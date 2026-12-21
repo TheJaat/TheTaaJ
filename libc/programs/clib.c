@@ -2979,7 +2979,11 @@ static void *would_take(void *unused)
     return NULL;
 }
 
-#define LEAVERS 8
+/* 11 threads of 12: more than the whole pool (128) - so a free left out
+ * shows with or without raise's part of it (the second review of
+ * sigqueue-1, finding 7: 8 of 12 fitted, and the check passed without
+ * the free). */
+#define LEAVERS 11
 #define LEFT_EACH 12
 static volatile int leavers_ready;
 
@@ -3138,6 +3142,203 @@ static void signal_queues(void)
 
     sigaction(SIGUSR1, &old_usr1, NULL);
     sigaction(SIGRTMIN, &old_rt, NULL);
+    alarm(0);
+}
+
+/* The second review of sigqueue-1 (independent, 2026-12-21): a
+ * process's signal deferred beside a thread's is not lost with that
+ * thread; a held signal sent to one thread is not another's
+ * sigtimedwait's; raise leaves the pool's last entries for what the
+ * kernel has delivered; kill is never refused for a full queue. */
+struct taaj_info_test {
+    uint32_t signal;
+    int32_t code;
+    uint32_t pid;
+    uint32_t uid;
+    int64_t status;
+    uint64_t value;
+};
+int __taaj_signal_queue_self(const struct taaj_info_test *info);
+int64_t __taaj_signal_target(int slot);
+int __taaj_signal_slot(void);
+
+static volatile int merge_step;
+
+/* Defers SIGUSR1 twice - a pthread_kill's to it, then the process's,
+ * which another thread blocking it hands on - then blocks it and ends:
+ * what was its own goes with it. It unblocks SIGUSR1 first: it starts
+ * with its creator's mask, which blocks it (and then both sends were
+ * kept, not deferred - the check's first run passed without the fix). */
+static void *merge_target(void *unused)
+{
+    (void)unused;
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &usr1, NULL);
+    __taaj_signals_wait_test(1);
+    merge_step = 1;
+    for (int i = 0; i < 300 && merge_step < 2; i++)
+        usleep(10000);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    __taaj_signals_wait_test(0);
+    return NULL;
+}
+
+static volatile int held_step;
+static volatile int64_t held_target;
+
+/* Blocks SIGRTMIN, says how a send names it, and later takes what was
+ * sent to it: 1 if that was the held SIGRTMIN, value 77. */
+static void *held_owner(void *unused)
+{
+    (void)unused;
+    sigset_t rtmin;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    held_target = __taaj_signal_target(__taaj_signal_slot());
+    held_step = 1;
+    for (int i = 0; i < 300 && held_step < 2; i++)
+        usleep(10000);
+    struct timespec two = {2, 0};
+    siginfo_t info;
+    int got = sigtimedwait(&rtmin, &info, &two);
+    return (void *)(intptr_t)(got == SIGRTMIN && info.si_code == SI_TKILL && info.si_value.sival_int == 77);
+}
+
+static volatile int rt2_seen;
+
+static void on_rt2(int signal)
+{
+    (void)signal;
+    rt2_seen++;
+}
+
+static void signal_queues_again(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, counting = {0}, old_usr1, old_rt, old_rt2;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    counting.sa_handler = on_rt2;
+    sigaction(SIGRTMIN + 2, &counting, &old_rt2);
+    sigset_t rtmin, rtmin2, rt34, usr1, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rtmin2);
+    sigaddset(&rtmin2, SIGRTMIN + 2);
+    sigemptyset(&rt34);
+    sigaddset(&rt34, SIGRTMIN + 3);
+    sigaddset(&rt34, SIGRTMIN + 4);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 2: T defers a pthread_kill's SIGUSR1 to it, and the
+     * process's (this thread blocks it and hands it on); T then blocks
+     * it and ends. The process's must still run - here, once unblocked.
+     * It merged into T's, and went with T. */
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    merge_step = 0;
+    pthread_t merger;
+    int merge_sent = 0;
+    if (pthread_create(&merger, NULL, merge_target, NULL) == 0) {
+        for (int i = 0; i < 300 && merge_step < 1; i++)
+            usleep(10000);
+        merge_sent = pthread_kill(merger, SIGUSR1) == 0;
+        usleep(50000);
+        merge_sent &= kill(getpid(), SIGUSR1) == 0;
+        usleep(50000);
+        merge_step = 2;
+        pthread_join(merger, NULL);
+    }
+    int before = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int delivered = infos_after(1);
+    check(merge_sent && before == 0 && delivered == 1 && pthread_equal(info_threads[0], pthread_self()) &&
+              info_codes[0] == SI_USER,
+          "a process's SIGUSR1 deferred beside a pthread_kill's: run after that thread ends blocking it");
+
+    /* Finding 4: a SIGRTMIN sent to T while every thread blocks it -
+     * held by the kernel - is T's: this thread's sigtimedwait does not
+     * take it, T's does. Sent as pthread_kill marks its own (a program
+     * may tell itself any info). */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    held_step = 0;
+    pthread_t owner;
+    void *owner_got = 0;
+    int queued = 0, main_took = 0;
+    if (pthread_create(&owner, NULL, held_owner, NULL) == 0) {
+        for (int i = 0; i < 300 && held_step < 1; i++)
+            usleep(10000);
+        struct taaj_info_test forged = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
+                                        (int64_t)(1ULL << 62) | held_target, 77};
+        queued = __taaj_signal_queue_self(&forged) == 0;
+        struct timespec none = {0, 0};
+        siginfo_t info;
+        main_took = sigtimedwait(&rtmin, &info, &none);
+        held_step = 2;
+        pthread_join(owner, &owner_got);
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(queued && main_took == -1 && owner_got,
+          "a held SIGRTMIN sent to thread T: not another thread's sigtimedwait's, T's");
+
+    /* Finding 5: raise keeps at most the pool less the kernel's queue
+     * (64): what the kernel delivered and libc must keep - here five
+     * deferred SIGRTMIN - still has an entry each. */
+    sigprocmask(SIG_BLOCK, &rtmin2, NULL);
+    int raised = 0;
+    errno = 0;
+    while (raised < 200 && raise(SIGRTMIN + 2) == 0)
+        raised++;
+    int refused = errno == EAGAIN;
+    infos_seen = 0;
+    rt2_seen = 0;
+    __taaj_signals_wait_test(1);
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    __taaj_signals_wait_test(0);
+    delivered = infos_after(5);
+    int in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    for (int i = 0; i < 200 && rt2_seen < raised; i++)
+        usleep(10000);
+    check(refused && raised > 0 && raised <= 64 && sent == 5 && delivered == 5 && in_order && rt2_seen == raised,
+          "raise refused past 64 kept: 5 deferred SIGRTMIN after still each run, in order");
+
+    /* Finding 8: kill of a real-time signal with the kernel's queue
+     * full is not refused - SI_USER merges, as on Linux - and is taken
+     * once. */
+    sigprocmask(SIG_BLOCK, &rt34, NULL);
+    int filled = 0;
+    while (filled < 1000 && sigqueue(getpid(), SIGRTMIN + 3, int_value(filled)) == 0)
+        filled++;
+    int full = errno == EAGAIN;
+    errno = 0;
+    int killed = kill(getpid(), SIGRTMIN + 4);
+    int kill_errno = errno;
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int got3 = 0, got4 = 0, got;
+    while ((got = sigtimedwait(&rt34, &info, &none)) > 0) {
+        got3 += got == SIGRTMIN + 3;
+        got4 += got == SIGRTMIN + 4;
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(full && filled >= 32 && killed == 0 && kill_errno == 0 && got3 == filled && got4 == 1,
+          "kill of a real-time signal with the queue full: not refused, and taken once");
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigaction(SIGRTMIN + 2, &old_rt2, NULL);
     alarm(0);
 }
 
@@ -5180,6 +5381,7 @@ int main(int argc, char **argv)
     child_stop_signals();
     signal_infos();
     signal_queues();
+    signal_queues_again();
     child_infos();
     big_reads();
     for_python();

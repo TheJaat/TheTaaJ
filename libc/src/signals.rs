@@ -147,12 +147,15 @@ pub unsafe extern "C" fn sigaltstack(new: *const StackT, old: *mut StackT) -> c_
 /// `__taaj_signal_self(signal)`: sends `signal` to this program, through
 /// the kernel - which delivers it, if it is caught, before this
 /// returns; ends the program, if that is what it does. 0, or -1 with
-/// EINVAL for a number that is no signal.
+/// errno: EINVAL for a number that is no signal. A real-time signal
+/// with abi::signal::QUEUE_MAX waiting is not refused - kill's SI_USER
+/// merges, as on Linux (the kernel's `Queue::put`; sigqueue-1, the
+/// second review, finding 8): kill(getpid(), SIGRTMIN) was EINVAL then.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_self(signal: c_int) -> c_int {
     match taaj::signal_send(abi::signal::SELF, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::descriptors::fail(EINVAL),
+        Err(error) => crate::descriptors::fail(send_errno(error)),
     }
 }
 

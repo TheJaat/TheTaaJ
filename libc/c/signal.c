@@ -174,16 +174,42 @@ static uint32_t kept;
  * the set means only one kept with no entry free: libc's guess for its
  * info, and later ones merge into it, taken after every entry.
  *
- * Each entry also says the thread the signal was sent to (`to`: a
- * pthread_kill's, or TO_PROCESS) - for a deferred one, which is routed
- * later; a thread's own pending set is already its.
+ * Each entry also says where the signal was sent (`to`): the thread -
+ * its slot and generation (`target_of`) - or TO_PROCESS. In a thread's
+ * pending set it is that thread, as it was when the signal was kept: a
+ * keep that raced the thread's end and its slot's reuse is told apart
+ * from the new thread's own and dropped as it is taken (`take_from`; the
+ * second review, finding 3 - it ran on the new thread). In a deferred
+ * set it says how the signal is routed later. A standard signal merges
+ * only into an entry sent to the same place: a process's send kept
+ * beside a pthread_kill's deferred one stays the process's (the second
+ * review, finding 2 - it merged into the thread's, and went with it).
  *
  * With every entry in use, a standard signal is kept with no info -
  * libc's guess (`info_for`) stands in - and so is a real-time one the
  * kernel gave; one raise or pthread_kill would keep is refused, EAGAIN.
- * The real-time signals every thread blocks are not here at all: the
+ * Those two may use only REFUSABLE_INFOS of the entries (below). The
+ * real-time signals every thread blocks are not here at all: the
  * kernel holds them, each send with its own info (`tell_kernel`). */
 #define KEPT_INFOS 128
+/* abi::signal::QUEUE_MAX: how many real-time sends the kernel holds for
+ * the process at most. */
+#define KERNEL_QUEUE_MAX 64
+/* What raise and pthread_kill may keep (`put_info`'s `refuse`): never
+ * the last KERNEL_QUEUE_MAX entries (the second review, finding 5 - a
+ * program raising blocked real-time signals used all 128, and every
+ * send the kernel had already taken from its queue then merged into
+ * one bit). Those senders can be told EAGAIN; a signal the kernel has
+ * delivered cannot be refused any more. The kernel delivers what it
+ * queued, at most KERNEL_QUEUE_MAX at once; so the reserve holds a
+ * whole queue's worth handed to libc at once - a thread deferring every
+ * send the kernel held, or taking them to keep for a thread that blocks
+ * them - whatever raise kept before. More than that is kept only if
+ * libc keeps signals longer than the kernel would have (a thread that
+ * stays deferring while the queue fills again); those fall back to the
+ * bit, as before. */
+#define REFUSABLE_INFOS (KEPT_INFOS - KERNEL_QUEUE_MAX)
+typedef char refusable_leaves_a_queue[REFUSABLE_INFOS > 0 && REFUSABLE_INFOS >= KERNEL_QUEUE_MAX ? 1 : -1];
 #define WHERE_PROCESS (2 * SLOTS)
 #define WHERE_DEFERRED(slot) (SLOTS + (slot))
 /* Where a signal was sent: a thread (`target_of`), or the process. */
@@ -197,8 +223,10 @@ struct kept_info {
     siginfo_t info;
 };
 static struct kept_info kept_infos[KEPT_INFOS];
-/* The next entry's `seq`; how many entries are not free (so that a look
- * for kept real-time signals costs nothing while there are none). */
+/* The next entry's `seq`; how many entries are not free, and being
+ * looked for (`put_info` counts one before it looks; `free_entry` after
+ * it is free) - so that a look for kept real-time signals costs nothing
+ * while there are none, and raise's part of the pool is exact. */
 static uint32_t kept_seq;
 static uint32_t kept_count;
 /* Kept pending, for a thread that would take them now, after a send to
@@ -291,187 +319,6 @@ static uint32_t load32(uint32_t *word)
     return __atomic_load_n(word, __ATOMIC_SEQ_CST);
 }
 
-/* `info` kept for `signal` in the set `where`, sent to `to`: the entry,
- * or -1 if there is no info or no free entry. `seq` its place in the
- * order (one taken out and kept again keeps its own), or -1 for a new
- * one: after every other. */
-static int put_info(int where, int signal, const siginfo_t *info, int64_t to, int64_t seq)
-{
-    if (info == 0)
-        return -1;
-    for (int i = 0; i < KEPT_INFOS; i++) {
-        uint32_t free = 0;
-        if (!__atomic_compare_exchange_n(&kept_infos[i].state, &free, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue;
-        struct kept_info *entry = &kept_infos[i];
-        entry->where = where;
-        entry->signal = signal;
-        entry->to = to;
-        entry->info = *info;
-        uint32_t order = seq >= 0 ? (uint32_t)seq : __atomic_fetch_add(&kept_seq, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&entry->seq, order, __ATOMIC_SEQ_CST);
-        /* Counted before it can be seen (`realtime_kept`). */
-        __atomic_fetch_add(&kept_count, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
-        return i;
-    }
-    return -1;
-}
-
-/* A claimed entry (state 3) made free. */
-static void free_entry(struct kept_info *entry)
-{
-    __atomic_fetch_sub(&kept_count, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&entry->state, 0, __ATOMIC_SEQ_CST);
-}
-
-/* The entry `put_info` gave, let go again: a standard signal that
- * merged into one already kept. Unless a thread taking the signal
- * claimed it meanwhile - it is then that thread's to free. */
-static void release_info(int entry)
-{
-    uint32_t kept_one = 2;
-    if (entry >= 0 &&
-        __atomic_compare_exchange_n(&kept_infos[entry].state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        free_entry(&kept_infos[entry]);
-}
-
-/* Claims the oldest entry kept for `signal` in the set `where`: it is
- * then this thread's alone (state 3). Its number, or -1 if none is. */
-static int claim_oldest(int where, int signal)
-{
-    for (;;) {
-        int oldest = -1;
-        uint32_t oldest_seq = 0;
-        for (int i = 0; i < KEPT_INFOS; i++) {
-            struct kept_info *entry = &kept_infos[i];
-            if (load32(&entry->state) != 2 || entry->where != where || entry->signal != signal)
-                continue;
-            uint32_t seq = load32(&entry->seq);
-            if (oldest < 0 || (int32_t)(seq - oldest_seq) < 0) {
-                oldest = i;
-                oldest_seq = seq;
-            }
-        }
-        if (oldest < 0)
-            return -1;
-        struct kept_info *entry = &kept_infos[oldest];
-        uint32_t kept_one = 2;
-        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue; /* taken meanwhile: look again */
-        /* Read again, now that it is this thread's: it may have been
-         * taken and used again for another between the look and here. */
-        if (entry->where == where && entry->signal == signal && load32(&entry->seq) == oldest_seq)
-            return oldest;
-        __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
-    }
-}
-
-/* Every info kept in the set `where`: freed (a thread ended, or its slot
- * is made new). */
-static void forget_infos(int where)
-{
-    for (int i = 0; i < KEPT_INFOS; i++) {
-        struct kept_info *entry = &kept_infos[i];
-        uint32_t kept_one = 2;
-        if (load32(&entry->state) != 2 || entry->where != where)
-            continue;
-        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            continue;
-        /* Read again, as claim_oldest does. */
-        if (entry->where == where)
-            free_entry(entry);
-        else
-            __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
-    }
-}
-
-/* The real-time signals with an entry kept in the set `where`. */
-static sigset_t realtime_kept(int where)
-{
-    sigset_t found = 0;
-    if (load32(&kept_count) == 0)
-        return 0;
-    for (int i = 0; i < KEPT_INFOS; i++) {
-        struct kept_info *entry = &kept_infos[i];
-        int signal = entry->signal;
-        if (load32(&entry->state) == 2 && entry->where == where && is_realtime(signal))
-            found |= bit(signal);
-    }
-    return found;
-}
-
-/* Every signal kept in `set` (the set `where`): its bits, and the
- * real-time signals' entries. */
-static sigset_t kept_in_set(sigset_t *set, int where)
-{
-    return load(set) | realtime_kept(where);
-}
-
-/* `signal` kept pending in `set` (the set `where`) with `info`, sent to
- * `to`, in its place `seq` (-1: a new one, last). A standard signal:
- * the info first, then the bit; already pending there, it is one signal
- * still, with the first one's info. A real-time one: an entry of its
- * own - or, with none free, the bit (libc's guess) unless `refuse`.
- * 1 kept with its info, 0 without, -1 refused. */
-static int keep_in(sigset_t *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
-{
-    int entry = put_info(where, signal, info, to, seq);
-    if (is_realtime(signal)) {
-        if (entry >= 0)
-            return 1;
-        if (refuse)
-            return -1;
-        __atomic_fetch_or(set, bit(signal), __ATOMIC_SEQ_CST);
-        return 0;
-    }
-    if (__atomic_fetch_or(set, bit(signal), __ATOMIC_SEQ_CST) & bit(signal)) {
-        release_info(entry);
-        return 1;
-    }
-    return entry >= 0;
-}
-
-/* A signal taken out of a pending set: its info, where it was sent, and
- * its place in the order (-1: none, it had no entry). */
-struct taken_one {
-    siginfo_t info;
-    int64_t to;
-    int64_t seq;
-};
-
-static void info_for(int signal, siginfo_t *info);
-
-/* `signal` taken out of `set` (the set `where`), into *one: 1, or 0 if
- * it was not there. A real-time one is its oldest entry - claimed, so
- * no other thread takes it too - or else the bit. A standard one: the
- * bit first, then the oldest info (the one that set it). */
-static int take_from(sigset_t *set, int where, int signal, struct taken_one *one)
-{
-    int entry = -1;
-    if (is_realtime(signal)) {
-        entry = claim_oldest(where, signal);
-        if (entry < 0 && !(__atomic_fetch_and(set, ~bit(signal), __ATOMIC_SEQ_CST) & bit(signal)))
-            return 0;
-    } else {
-        if (!(__atomic_fetch_and(set, ~bit(signal), __ATOMIC_SEQ_CST) & bit(signal)))
-            return 0;
-        entry = claim_oldest(where, signal);
-    }
-    if (entry < 0) {
-        info_for(signal, &one->info);
-        one->to = TO_PROCESS;
-        one->seq = -1;
-        return 1;
-    }
-    struct kept_info *kept_one = &kept_infos[entry];
-    one->info = kept_one->info;
-    one->to = kept_one->to;
-    one->seq = load32(&kept_one->seq);
-    free_entry(kept_one);
-    return 1;
-}
-
 /* A pthread_kill's or raise's signal says the thread it was sent to, in
  * the kernel's info: this mark and `target_of` in `status` (SI_TKILL
  * has no status of its own, and the kernel gives a program's info to
@@ -500,6 +347,310 @@ static int target_alive(int64_t to)
         return 0;
     struct thread_signals *slot = &slots[target_slot(to)];
     return load32(&slot->used) == 1 && load32(&slot->generation) == (uint32_t)(to >> 16);
+}
+
+/* `__taaj_signal_target(slot)`: the thread in `slot` now, as a send to
+ * it names it - its slot and generation. pthread_create keeps it in the
+ * thread's record, so pthread_kill names the thread, not its slot,
+ * which a thread made after its end may have (the second review,
+ * finding 10). */
+int64_t __taaj_signal_target(int slot)
+{
+    return slot >= 0 && slot < SLOTS ? target_of(slot) : -1;
+}
+
+/* An entry's set, signal and thread: atomic loads, as `put_info` stores
+ * them - a look at an entry that is not this thread's (state 2, kept)
+ * may meet its writer (the second review, finding 11). Relaxed: the
+ * state's load or compare-and-swap orders them. */
+static int entry_where(struct kept_info *entry)
+{
+    return __atomic_load_n(&entry->where, __ATOMIC_RELAXED);
+}
+
+static int entry_signal(struct kept_info *entry)
+{
+    return __atomic_load_n(&entry->signal, __ATOMIC_RELAXED);
+}
+
+static int64_t entry_to(struct kept_info *entry)
+{
+    return __atomic_load_n(&entry->to, __ATOMIC_RELAXED);
+}
+
+/* Whether a kept entry is one in the set `where` and `signal`'s. */
+static int entry_is(struct kept_info *entry, int where, int signal)
+{
+    return entry_where(entry) == where && entry_signal(entry) == signal;
+}
+
+/* `info` kept for `signal` in the set `where`, sent to `to`: the entry,
+ * and its place in the order in *order; -1 if there is no info or no
+ * entry free. `seq` its place (one taken out and kept again keeps its
+ * own), or -1 for a new one: after every other. With `refuse` (raise,
+ * pthread_kill) only while fewer than REFUSABLE_INFOS are in use.
+ *
+ * A place is counted in `kept_count` before the look, so the limit is
+ * exact however many threads put at once; and as at most KEPT_INFOS are
+ * counted, each holding at most one entry, one is free whenever this
+ * looks - a pass may still miss it if it was freed behind the pass, so
+ * there are a few. */
+static int put_info(int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse,
+                    uint32_t *order)
+{
+    if (info == 0)
+        return -1;
+    uint32_t used = __atomic_fetch_add(&kept_count, 1, __ATOMIC_SEQ_CST);
+    if (used >= (uint32_t)(refuse ? REFUSABLE_INFOS : KEPT_INFOS)) {
+        __atomic_fetch_sub(&kept_count, 1, __ATOMIC_SEQ_CST);
+        return -1;
+    }
+    for (int pass = 0; pass < 4; pass++) {
+        for (int i = 0; i < KEPT_INFOS; i++) {
+            uint32_t free = 0;
+            if (!__atomic_compare_exchange_n(&kept_infos[i].state, &free, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                continue;
+            struct kept_info *entry = &kept_infos[i];
+            __atomic_store_n(&entry->where, where, __ATOMIC_RELAXED);
+            __atomic_store_n(&entry->signal, signal, __ATOMIC_RELAXED);
+            __atomic_store_n(&entry->to, to, __ATOMIC_RELAXED);
+            /* Read only by a thread that has claimed the entry (state 3,
+             * after this one's store of 2): a plain copy. */
+            entry->info = *info;
+            *order = seq >= 0 ? (uint32_t)seq : __atomic_fetch_add(&kept_seq, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&entry->seq, *order, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+            return i;
+        }
+    }
+    __atomic_fetch_sub(&kept_count, 1, __ATOMIC_SEQ_CST);
+    return -1;
+}
+
+/* A claimed entry (state 3) made free; counted out after, so that
+ * `kept_count` is never below the entries in use. */
+static void free_entry(struct kept_info *entry)
+{
+    __atomic_store_n(&entry->state, 0, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&kept_count, 1, __ATOMIC_SEQ_CST);
+}
+
+/* The entry `put_info` gave (`entry`, kept in `where` for `signal` at
+ * `order`), let go again: a standard signal that merged into one
+ * already kept. Unless a thread taking the signal claimed it meanwhile
+ * - it is then that thread's to free - or it was freed and given to
+ * another signal: the entry is looked at again once claimed, as
+ * `claim_oldest` does. It was freed by its number alone, and a send
+ * kept there since - another thread's, a queued real-time signal - was
+ * lost (the second review, finding 1). Looked at before the claim too,
+ * so a stranger's is not claimed at all, even for a moment. */
+static void release_info(int entry, int where, int signal, uint32_t order)
+{
+    if (entry < 0)
+        return;
+    struct kept_info *kept_one = &kept_infos[entry];
+    uint32_t state = 2;
+    if (!entry_is(kept_one, where, signal) || load32(&kept_one->seq) != order)
+        return;
+    if (!__atomic_compare_exchange_n(&kept_one->state, &state, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return;
+    if (entry_is(kept_one, where, signal) && load32(&kept_one->seq) == order)
+        free_entry(kept_one);
+    else
+        __atomic_store_n(&kept_one->state, 2, __ATOMIC_SEQ_CST);
+}
+
+/* Claims the oldest entry kept for `signal` in the set `where`: it is
+ * then this thread's alone (state 3). Its number, or -1 if none is. */
+static int claim_oldest(int where, int signal)
+{
+    for (;;) {
+        int oldest = -1;
+        uint32_t oldest_seq = 0;
+        for (int i = 0; i < KEPT_INFOS; i++) {
+            struct kept_info *entry = &kept_infos[i];
+            if (load32(&entry->state) != 2 || !entry_is(entry, where, signal))
+                continue;
+            uint32_t seq = load32(&entry->seq);
+            if (oldest < 0 || (int32_t)(seq - oldest_seq) < 0) {
+                oldest = i;
+                oldest_seq = seq;
+            }
+        }
+        if (oldest < 0)
+            return -1;
+        struct kept_info *entry = &kept_infos[oldest];
+        uint32_t kept_one = 2;
+        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            continue; /* taken meanwhile: look again */
+        /* Read again, now that it is this thread's: it may have been
+         * taken and used again for another between the look and here. */
+        if (entry_is(entry, where, signal) && load32(&entry->seq) == oldest_seq)
+            return oldest;
+        __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Every info kept in the set `where`: freed (a thread ended, or its slot
+ * is made new). */
+static void forget_infos(int where)
+{
+    for (int i = 0; i < KEPT_INFOS; i++) {
+        struct kept_info *entry = &kept_infos[i];
+        uint32_t kept_one = 2;
+        if (load32(&entry->state) != 2 || entry_where(entry) != where)
+            continue;
+        if (!__atomic_compare_exchange_n(&entry->state, &kept_one, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            continue;
+        /* Read again, as claim_oldest does. */
+        if (entry_where(entry) == where)
+            free_entry(entry);
+        else
+            __atomic_store_n(&entry->state, 2, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Whether an entry kept in a thread's pending set is for the thread in
+ * that slot now, not one before it (finding 3). Every other set's are. */
+static int entry_current(struct kept_info *entry, int where)
+{
+    return where >= SLOTS || entry_to(entry) == target_of(where);
+}
+
+/* The real-time signals with an entry kept in the set `where`. */
+static sigset_t realtime_kept(int where)
+{
+    sigset_t found = 0;
+    if (load32(&kept_count) == 0)
+        return 0;
+    for (int i = 0; i < KEPT_INFOS; i++) {
+        struct kept_info *entry = &kept_infos[i];
+        int signal = entry_signal(entry);
+        if (load32(&entry->state) == 2 && entry_where(entry) == where && is_realtime(signal) &&
+            entry_current(entry, where))
+            found |= bit(signal);
+    }
+    return found;
+}
+
+/* How many entries are kept for `signal` in the set `where`. */
+static int count_kept(int where, int signal)
+{
+    int found = 0;
+    for (int i = 0; i < KEPT_INFOS; i++)
+        if (load32(&kept_infos[i].state) == 2 && entry_is(&kept_infos[i], where, signal))
+            found++;
+    return found;
+}
+
+/* Whether an entry other than `except` is kept for `signal` in the set
+ * `where`, sent to `to`: one a second send of a standard signal there
+ * merges into. */
+static int kept_for(int where, int signal, int64_t to, int except)
+{
+    for (int i = 0; i < KEPT_INFOS; i++) {
+        struct kept_info *entry = &kept_infos[i];
+        if (i != except && load32(&entry->state) == 2 && entry_is(entry, where, signal) && entry_to(entry) == to)
+            return 1;
+    }
+    return 0;
+}
+
+/* Every signal kept in `set` (the set `where`): its bits, and the
+ * real-time signals' entries. */
+static sigset_t kept_in_set(sigset_t *set, int where)
+{
+    return load(set) | realtime_kept(where);
+}
+
+/* `signal` kept pending in `set` (the set `where`) with `info`, sent to
+ * `to`, in its place `seq` (-1: a new one, last). A standard signal:
+ * the info first, then the bit; already pending there, sent to the same
+ * place, it is one signal still, with the first one's info. Sent to
+ * another place - a deferred process send beside a pthread_kill's
+ * (finding 2), a thread's own beside one kept for the thread its slot
+ * had (finding 3) - its entry is kept beside it, and taken as its own.
+ * A real-time one: an entry of its own - or, with none free, the bit
+ * (libc's guess) unless `refuse`. 1 kept with its info, 0 without, -1
+ * refused. */
+static int keep_in(sigset_t *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
+{
+    uint32_t order = 0;
+    int entry = put_info(where, signal, info, to, seq, refuse, &order);
+    if (is_realtime(signal)) {
+        if (entry >= 0)
+            return 1;
+        if (refuse)
+            return -1;
+        __atomic_fetch_or(set, bit(signal), __ATOMIC_SEQ_CST);
+        return 0;
+    }
+    if (__atomic_fetch_or(set, bit(signal), __ATOMIC_SEQ_CST) & bit(signal)) {
+        /* The process's set holds only sends to the process: always the
+         * same place. */
+        if (entry >= 0 && where != WHERE_PROCESS && !kept_for(where, signal, to, entry))
+            return 1;
+        release_info(entry, where, signal, order);
+        return 1;
+    }
+    return entry >= 0;
+}
+
+/* A signal taken out of a pending set: its info, where it was sent, and
+ * its place in the order (-1: none, it had no entry). */
+struct taken_one {
+    siginfo_t info;
+    int64_t to;
+    int64_t seq;
+};
+
+static void info_for(int signal, siginfo_t *info);
+
+/* A claimed entry's signal into *one, and the entry freed. */
+static void take_entry(int entry, struct taken_one *one)
+{
+    struct kept_info *kept_one = &kept_infos[entry];
+    one->info = kept_one->info;
+    one->to = entry_to(kept_one);
+    one->seq = load32(&kept_one->seq);
+    free_entry(kept_one);
+}
+
+/* `signal` taken out of `set` (the set `where`), into *one: 1, or 0 if
+ * it was not there. A real-time one is its oldest entry - claimed, so
+ * no other thread takes it too - or else the bit. A standard one: the
+ * bit first, then the oldest info (the one that set it). In a thread's
+ * pending set an entry kept for the thread its slot had before is
+ * dropped (finding 3): the next is taken; a standard signal's bit with
+ * only such entries was theirs, and is gone with them. */
+static int take_from(sigset_t *set, int where, int signal, struct taken_one *one)
+{
+    int had_bit = 0, dropped = 0;
+    if (!is_realtime(signal)) {
+        if (!(__atomic_fetch_and(set, ~bit(signal), __ATOMIC_SEQ_CST) & bit(signal)))
+            return 0;
+        had_bit = 1;
+    }
+    for (;;) {
+        int entry = claim_oldest(where, signal);
+        if (entry < 0)
+            break;
+        if (!entry_current(&kept_infos[entry], where)) {
+            free_entry(&kept_infos[entry]);
+            dropped = 1;
+            continue;
+        }
+        take_entry(entry, one);
+        return 1;
+    }
+    if (is_realtime(signal))
+        had_bit = (__atomic_fetch_and(set, ~bit(signal), __ATOMIC_SEQ_CST) & bit(signal)) != 0;
+    if (!had_bit || (dropped && !is_realtime(signal)))
+        return 0;
+    info_for(signal, &one->info);
+    one->to = TO_PROCESS;
+    one->seq = -1;
+    return 1;
 }
 
 /* A signal's info as the kernel gave it; where it was sent (a thread,
@@ -871,11 +1022,14 @@ static void deliver_pending(void)
  * first) - then the oldest kept is taken back and handed on. */
 static void keep_for_process(struct thread_signals *self, int signal, const siginfo_t *info);
 
-/* `signal`, pending for thread `slot`: kept, unless that thread unblocked
- * it meanwhile - then the oldest kept is taken back and sent to it
- * again. With `refuse` (raise, pthread_kill: the sender can be told), a
- * real-time one with no entry free is not kept: EAGAIN. 0, or that. */
-static int keep_for_thread(int slot, int signal, const siginfo_t *info, int refuse);
+/* `signal`, pending for the thread `to` (`target_of`): kept, unless that
+ * thread unblocked it meanwhile - then the oldest kept is taken back and
+ * sent to it again. With `refuse` (raise, pthread_kill: the sender can
+ * be told), a real-time one with no entry free is not kept: EAGAIN. 0,
+ * or that. Kept with `to` in its entry: if the thread has ended and its
+ * slot is another's by the time it is kept, the new thread drops it
+ * (`take_from`, finding 3). */
+static int keep_for_thread(int64_t to, int signal, const siginfo_t *info, int refuse);
 
 static void hand_off(struct thread_signals *self, int signal, int64_t to, const siginfo_t *info, int64_t seq);
 
@@ -888,13 +1042,14 @@ static void count_down(uint32_t *count)
         ;
 }
 
-/* Sends `signal` to thread `slot` through the kernel, marked for it,
+/* Sends `signal` to the thread `to` through the kernel, marked for it,
  * with `info` - which the kernel gives back as it delivers it. 0, or an
  * error number (EAGAIN: a real-time signal, too many waiting). */
-static int send_to(int slot, int signal, const siginfo_t *info)
+static int send_to(int64_t to, int signal, const siginfo_t *info)
 {
+    int slot = target_slot(to);
     struct taaj_info sent;
-    info_to(signal, info, target_of(slot), &sent);
+    info_to(signal, info, to, &sent);
     __atomic_fetch_add(&slots[slot].in_flight[signal], 1, __ATOMIC_SEQ_CST);
     int error = __taaj_signal_queue_self(&sent);
     if (error != 0)
@@ -926,23 +1081,24 @@ static void tell_waiters(void)
  * (`retry_stranded`). It was lost (TheJat-WSL's review, finding 4). */
 static void send_on(int slot, int signal, const struct taken_one *one)
 {
-    if (send_to(slot, signal, &one->info) == 0)
+    if (send_to(one->to, signal, &one->info) == 0)
         return;
-    keep_in(&slots[slot].pending, slot, signal, &one->info, TO_PROCESS, one->seq, 0);
+    keep_in(&slots[slot].pending, slot, signal, &one->info, one->to, one->seq, 0);
     __atomic_fetch_or(&stranded_slots, bit(slot), __ATOMIC_SEQ_CST);
 }
 
-static int keep_for_thread(int slot, int signal, const siginfo_t *info, int refuse)
+static int keep_for_thread(int64_t to, int signal, const siginfo_t *info, int refuse)
 {
-    struct thread_signals *to = &slots[slot];
-    if (keep_in(&to->pending, slot, signal, info, TO_PROCESS, -1, refuse) < 0)
+    int slot = target_slot(to);
+    struct thread_signals *thread = &slots[slot];
+    if (keep_in(&thread->pending, slot, signal, info, to, -1, refuse) < 0)
         return EAGAIN;
     tell_waiters();
     /* (One in a hand-off is left to find it there as the hand-off ends.) */
-    if (takes(to, signal)) {
+    if (takes(thread, signal)) {
         struct taken_one one;
-        if (take_from(&to->pending, slot, signal, &one)) {
-            if (to == me())
+        if (take_from(&thread->pending, slot, signal, &one)) {
+            if (thread == me())
                 deliver(signal, 0, &one.info);
             else
                 send_on(slot, signal, &one);
@@ -996,7 +1152,7 @@ static void hand_off(struct thread_signals *self, int signal, int64_t to, const 
         } else if (target_alive(to)) {
             int slot = target_slot(to);
             arrived(slot, signal);
-            keep_in(&slots[slot].pending, slot, signal, info, TO_PROCESS, seq, 0);
+            keep_in(&slots[slot].pending, slot, signal, info, to, seq, 0);
             __atomic_fetch_or(&stranded_slots, bit(slot), __ATOMIC_SEQ_CST);
         }
         tell_waiters();
@@ -1078,7 +1234,7 @@ static void route(struct thread_signals *self, int signal, void *context, uint32
                 keep_for_process(self, signal, info);
             } else if (target_alive(to)) {
                 arrived(target_slot(to), signal);
-                keep_for_thread(target_slot(to), signal, info, 0);
+                keep_for_thread(to, signal, info, 0);
             }
             return;
         }
@@ -1087,7 +1243,10 @@ static void route(struct thread_signals *self, int signal, void *context, uint32
      * and it does not block it; handed on to it, or pending for it while
      * it blocks it; nothing if it has ended. Each delivery says its own
      * thread (`info_from`), so a second of one real-time signal stays
-     * that thread's too (finding 3). */
+     * that thread's too (finding 3). The thread may end between the look
+     * and the keep, and its slot be given to a new one: the entry says
+     * the thread it was kept for, and the new one drops it (the second
+     * review, finding 3). */
     if (to != TO_PROCESS) {
         if (!target_alive(to))
             return;
@@ -1095,14 +1254,14 @@ static void route(struct thread_signals *self, int signal, void *context, uint32
         if (&slots[slot] == self) {
             arrived(slot, signal);
             if (is_blocked)
-                keep_for_thread(slot, signal, info, 0);
+                keep_for_thread(to, signal, info, 0);
             else
                 deliver(signal, context, info);
         } else if (takes(&slots[slot], signal)) {
             hand_off(self, signal, to, info, -1);
         } else {
             arrived(slot, signal);
-            keep_for_thread(slot, signal, info, 0);
+            keep_for_thread(to, signal, info, 0);
         }
         return;
     }
@@ -1181,8 +1340,33 @@ void __taaj_signal_run_waiting(void)
     sigset_t waiting = kept_in_set(&self->deferred, where);
     for (int signal = 1; signal < NSIG; signal++) {
         struct taken_one one;
-        while ((waiting & bit(signal)) && take_from(&self->deferred, where, signal, &one))
+        if (!(waiting & bit(signal)))
+            continue;
+        if (is_realtime(signal)) {
+            while (take_from(&self->deferred, where, signal, &one))
+                route(self, signal, 0, 0, 0, &one.info, one.to);
+            continue;
+        }
+        /* A standard one: its bit, and an entry for each place it was
+         * sent - a pthread_kill's and the process's are kept apart
+         * (`keep_in`, the second review, finding 2) - each routed, the
+         * oldest first. Only those there now: a handler routed meanwhile
+         * may defer it again (a write inside it), and that one is the
+         * next run_waiting's. */
+        if (!(__atomic_fetch_and(&self->deferred, ~bit(signal), __ATOMIC_SEQ_CST) & bit(signal)))
+            continue;
+        int entries = count_kept(where, signal), routed = 0;
+        for (; routed < entries; routed++) {
+            int entry = claim_oldest(where, signal);
+            if (entry < 0)
+                break;
+            take_entry(entry, &one);
             route(self, signal, 0, 0, 0, &one.info, one.to);
+        }
+        if (routed == 0) {
+            info_for(signal, &one.info);
+            route(self, signal, 0, 0, 0, &one.info, TO_PROCESS);
+        }
     }
     retry_stranded(self);
     deliver_pending();
@@ -1425,27 +1609,32 @@ sighandler_t signal(int signal, sighandler_t handler)
     return old.sa_handler;
 }
 
-/* `signal` to thread `slot` (pthread_kill, raise): pending for it while
- * it blocks the signal; otherwise through the kernel, marked for it -
- * a handler runs on that thread, and on the calling one before this
- * returns, if it is the one. With no handler, what the signal does by
- * default is the process's, whichever thread takes it. Its si_code is
- * SI_TKILL (sigqueue-1). 0, EINVAL, or EAGAIN for a real-time signal
- * with too many waiting - in the kernel's queue, or, kept here for a
- * thread that blocks it, with no entry of `kept_infos` free. */
-int __taaj_signal_thread(int slot, int signal)
+/* `signal` to the thread `target` (`__taaj_signal_target`: pthread_kill,
+ * raise): pending for it while it blocks the signal; otherwise through
+ * the kernel, marked for it - a handler runs on that thread, and on the
+ * calling one before this returns, if it is the one. With no handler,
+ * what the signal does by default is the process's, whichever thread
+ * takes it. Its si_code is SI_TKILL (sigqueue-1). 0, EINVAL, ESRCH if
+ * that thread has ended (its slot may be a new thread's: the
+ * generation tells, finding 10 of the second review), or EAGAIN for a
+ * real-time signal with too many waiting - in the kernel's queue, or,
+ * kept here for a thread that blocks it, with no entry of `kept_infos`
+ * free to raise (REFUSABLE_INFOS). */
+int __taaj_signal_thread(int64_t target, int signal)
 {
-    if (!valid(signal) || slot < 0 || slot >= SLOTS)
+    if (!valid(signal) || target < 0 || target_slot(target) >= SLOTS)
         return EINVAL;
-    struct thread_signals *to = &slots[slot];
+    if (!target_alive(target))
+        return ESRCH;
+    struct thread_signals *to = &slots[target_slot(target)];
     sighandler_t handler = actions[signal].sa_handler;
     siginfo_t info;
     own_info(signal, SI_TKILL, &info);
     if (load(&to->blocked) & bit(signal))
-        return keep_for_thread(slot, signal, &info, 1);
+        return keep_for_thread(target, signal, &info, 1);
     if (handler == SIG_IGN || handler == SIG_DFL)
         return __taaj_signal_self(signal) == 0 ? 0 : EINVAL;
-    int error = send_to(slot, signal, &info);
+    int error = send_to(target, signal, &info);
     if (error != 0)
         return error;
     /* To this thread: the kernel delivers it on the way back from the
@@ -1471,7 +1660,7 @@ int __taaj_signal_thread(int slot, int signal)
  * blocked, it waits for this thread; not caught, it ends the program. */
 int raise(int signal)
 {
-    int error = __taaj_signal_thread((int)(me() - slots), signal);
+    int error = __taaj_signal_thread(target_of((int)(me() - slots)), signal);
     if (error) {
         errno = error;
         return -1;
@@ -1663,18 +1852,35 @@ static int take_waited(struct thread_signals *self, sigset_t set, siginfo_t *inf
     return 0;
 }
 
-/* A held signal SIGNAL_TAKE gave sigtimedwait: its info out (if `info`),
- * and, as a delivery does, room in the kernel's queue now for what a
- * full one refused. */
-static void took_held(struct thread_signals *self, int signal, const struct taaj_info *held, siginfo_t *info)
+/* A held signal SIGNAL_TAKE gave sigtimedwait: 1 and its info out (if
+ * `info`) if it is the caller's - sent to the process, or to this
+ * thread. One sent to another thread is kept for it (it blocks it: the
+ * kernel held it), and one sent to a thread that has ended is dropped,
+ * as `route` drops it: 0, and the caller looks again. Either way, as a
+ * delivery does, there is room in the kernel's queue now for what a
+ * full one refused. It was every one the caller's: a pthread_kill's
+ * signal to T, held, went to another thread's sigtimedwait (the second
+ * review, finding 4). */
+static int took_held(struct thread_signals *self, int signal, const struct taaj_info *held, siginfo_t *info)
 {
     siginfo_t got;
     int64_t to = info_from(held, &got);
-    if (to != TO_PROCESS && target_alive(to))
-        arrived(target_slot(to), signal);
-    if (info)
+    int mine = 1;
+    if (to != TO_PROCESS) {
+        if (!target_alive(to)) {
+            mine = 0;
+        } else {
+            arrived(target_slot(to), signal);
+            if (&slots[target_slot(to)] != self) {
+                keep_for_thread(to, signal, &got, 0);
+                mine = 0;
+            }
+        }
+    }
+    if (mine && info)
         *info = got;
     retry_stranded(self);
+    return mine;
 }
 
 static long long monotonic_ns(void)
@@ -1725,8 +1931,9 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ti
         struct taaj_info held;
         signal = __taaj_signal_take(wanted, &held, 0, 0, 0);
         if (signal > 0) {
-            took_held(self, signal, &held, info);
-            return signal;
+            if (took_held(self, signal, &held, info))
+                return signal;
+            continue;
         }
         if (load32(&self->handled) != handled) {
             errno = EINTR;
@@ -1745,10 +1952,8 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ti
          * `set` coming - or one there by now, taken at once - or timed
          * out. */
         signal = __taaj_signal_take(wanted, &held, &kept, seen, (uint64_t)left);
-        if (signal > 0) {
-            took_held(self, signal, &held, info);
+        if (signal > 0 && took_held(self, signal, &held, info))
             return signal;
-        }
     }
 }
 
