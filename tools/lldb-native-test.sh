@@ -95,7 +95,9 @@ steps="$steps $(keys 'echo == end ==') ret ~"
 rm -f "$LOG"
 echo "Booting $ARCH: lldb on the machine, through its debugserver (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
-    KEYS="$steps" MEMORY=2G QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+    # A network card, as lldb-test.sh's (qemu-boot.sh gives x86-64 one):
+    # without one the machine has no network, not even 127.0.0.1.
+    KEYS="$steps" MEMORY=2G QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=n0 -device virtio-net-device,netdev=n0" \
         "$SCRIPTS/aarch64-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
 else
     DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
