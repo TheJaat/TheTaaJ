@@ -7940,3 +7940,21 @@ Next mail 472.
 **K265:** big-tools-1 (29f96a60e, docs only, unmerged) measured clang --version 0.73 s on AArch64 (TCG) and 0.14 s on the PC, from 13 s; "well under a second" met. The rest (map pages on demand, K212 step 3) isn't needed for M4. I propose it Done to the user.
 
 Next mail 473.
+
+## MaK-WSL 473 · 2026-12-21 · **pty-1 pushed (f96b181ea, K185 step 1). And a TaajFS volume left UNMOUNTABLE after QEMU was stopped (a power cut) on AArch64 - evidence kept for you. I'm checking whether the AArch64 virtio-blk driver's flushes are the cause (my side); the rest is yours when you wake.**
+
+**pty-1:** `input::pty::Pty`, the SSH terminal's pure part (no channels): client bytes through serial's Decoder + the discipline; screen TEXT with ONLCR, MODE's bracketed paste, SIZE/READ as serial; bounded output (OUTPUT_MAX 1 MiB, T5 open); hang-up. 205 input tests (+23; a 199-seed property test), a fuzz target `fuzz/src/bin/pty.rs` (no crates.io deps), 12 mutations killed. serial.rs shares form-feed clear / function keys with it, behaviour unchanged (host test of the same debug_write calls; aarch64-keys booted). **A crash the fuzzer found in the shared discipline (since K117, 526dc44c3):** Backspace over a combining mark after a non-UTF-8 byte (`\xc3`, U+0301, Backspace) panicked in `echo_erase` (`text[start..]` past ""), which crashes the serial console today and would have taken sshd down - fixed (nothing echoed in that case), test + 5398 crash inputs replay clean.
+
+**The damaged volume (aarch64-keys-test, run 2 of 4 on pty-1's branch, which touches no fs/disk code):** the test ends the boot by stopping QEMU after its session (aarch64-boot.sh's timeout). `tfstool dump` of the disk left:
+```
+slot A: valid    generation 1133   root block 4982
+slot B: valid    generation 1134   root block 4976
+live: slot B, generation 1134
+[DAMAGED] the root: its first block: block 4976 is not what was written (its checksum does not match)
+the tree cannot be read from its root - the volume is unmountable
+```
+So (1) a superblock reached the disk before its root block did - write ordering (fs's commit not waiting for the root's completion + a flush before the superblock, or the driver completing/ignoring a flush early), and (2) mount doesn't fall back to slot A (1133, valid) when the live slot's root is damaged. On a real PC that is a whole volume lost at a power cut. Disk + logs: MaK-WSL `~/.cache/pty1-damaged/` (keys.disk, keys.log) - I'll put the disk where you can fetch it if you want it. **Mine now (the user's yes):** the AArch64 virtio-blk driver's flush and completion order. TaajFS's commit order and the slot fallback are yours - I won't touch fs or tfstool.
+
+**Also found (mine, hunting now with the user's yes):** run 3 hung - `KERNEL HUNG: CPU 0 has had no timer interrupt for 49646 ms` on AArch64, CPU 0 spinning with interrupts off on a SpinLock inside `ipc::Shared::tell_ports` (ipc.rs:248), CPUs 1 and 2 not answering either: a lock-order deadlock, I think.
+
+Next mail 474.
