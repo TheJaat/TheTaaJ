@@ -341,8 +341,12 @@ fn only_exec_once_and_the_rest_refused() {
     feed(&mut server, &request("env", false, &env)).unwrap();
     assert!(sent(&mut server).is_empty());
     feed(&mut server, &request("env", true, &env)).unwrap();
+    // A pty-req not in its form (sshd-3: refused, nothing asked).
     feed(&mut server, &request("pty-req", true, b"")).unwrap();
-    feed(&mut server, &request("shell", true, b"")).unwrap();
+    let mut sftp = Vec::new();
+    wire::string(&mut sftp, b"sftp");
+    feed(&mut server, &request("subsystem", true, &sftp)).unwrap();
+    assert_eq!(server.question(), None);
     assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {}); 3]);
     feed(&mut server, &exec("date")).unwrap();
     server.answer(true).unwrap();
@@ -729,4 +733,131 @@ fn our_client_and_server() {
 fn our_client_and_server_with_the_audited_suite_on_either_side() {
     session::<crypto::Audited, Ours>();
     session::<Ours, crypto::Audited>();
+}
+
+/// pty-req's fields after want-reply: TERM, the size, the modes.
+fn pty_fields(term: &str, columns: u32, rows: u32, modes: &[u8]) -> Vec<u8> {
+    let mut more = Vec::new();
+    wire::string(&mut more, term.as_bytes());
+    for n in [columns, rows, 640, 480] {
+        wire::u32(&mut more, n);
+    }
+    wire::string(&mut more, modes);
+    more
+}
+
+/// OpenSSH's kind of modes: VINTR 3, ECHO 1, the end.
+const MODES: [u8; 11] = [1, 0, 0, 0, 3, 53, 0, 0, 0, 1, 0];
+
+fn window_change(columns: u32, rows: u32, want_reply: bool) -> Vec<u8> {
+    let mut more = Vec::new();
+    for n in [columns, rows, 0, 0] {
+        wire::u32(&mut more, n);
+    }
+    request("window-change", want_reply, &more)
+}
+
+/// `ssh -t host`: a terminal, then the shell; its size changed twice
+/// and only the last kept; output as a command's.
+#[test]
+fn a_terminal_then_a_shell() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", true, &pty_fields("xterm-256color", 100, 30, &MODES))).unwrap();
+    assert_eq!(
+        server.question(),
+        Some(&Question::Terminal { term: String::from("xterm-256color"), columns: 100, rows: 30, width: 640, height: 480, modes: MODES.to_vec() })
+    );
+    // Nothing more is read until it is answered.
+    feed(&mut server, &request("shell", true, b"")).unwrap();
+    assert!(!server.terminal());
+    server.answer(true).unwrap();
+    assert!(server.terminal());
+    assert_eq!(server.question(), Some(&Question::Shell));
+    server.answer(true).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {}); 2]);
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &window_change(120, 40, false)).unwrap();
+    feed(&mut server, &window_change(132, 43, false)).unwrap();
+    assert!(sent(&mut server).is_empty(), "window-change wants no reply");
+    assert_eq!(server.take_resize(), Some((132, 43, 0, 0)));
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &window_change(80, 24, true)).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {})]);
+    assert_eq!(server.take_resize(), Some((80, 24, 0, 0)));
+    server.write(b"taaj:/> ");
+    assert_eq!(sent(&mut server), vec![data(7, b"taaj:/> ")]);
+    server.exit(0);
+    let sent = sent(&mut server);
+    assert_eq!(sent.first().unwrap(), &to_them(CHANNEL_EOF, 7, |_| {}));
+    assert_eq!(sent.last().unwrap(), &to_them(CHANNEL_CLOSE, 7, |_| {}));
+}
+
+/// A terminal refused: the client is told, nothing is closed, and a
+/// command still runs; its size changes are then refused, not kept.
+#[test]
+fn a_terminal_refused_and_the_session_goes_on() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &[]))).unwrap();
+    assert!(matches!(server.question(), Some(Question::Terminal { .. })));
+    server.answer(false).unwrap();
+    assert!(!server.terminal());
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    feed(&mut server, &window_change(100, 30, true)).unwrap();
+    feed(&mut server, &window_change(100, 30, false)).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &exec("date")).unwrap();
+    server.answer(true).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {})]);
+}
+
+/// pty-req refused without asking: a second one, one after the shell or
+/// a command, a TERM too long or not UTF-8, modes too long or not in
+/// their form. And `shell` refused closes the channel, as `exec` does.
+#[test]
+fn terminal_requests_out_of_place_or_form_and_a_shell_refused() {
+    let refused = |more: Vec<u8>| {
+        let mut server = at(State::Connected);
+        feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+        sent(&mut server);
+        feed(&mut server, &request("pty-req", true, &more)).unwrap();
+        assert_eq!(server.question(), None, "{more:?}");
+        assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    };
+    refused(pty_fields(&"x".repeat(TERM_MAX + 1), 80, 24, &MODES));
+    refused(pty_fields("vt100", 80, 24, &[1, 0, 0]));
+    refused(pty_fields("vt100", 80, 24, &[1, 0, 0, 0, 1]));
+    refused(pty_fields("vt100", 80, 24, &vec![0; MODES_MAX + 1]));
+    let mut bad = Vec::new();
+    wire::string(&mut bad, &[0xff, 0xfe]);
+    bad.extend_from_slice(&pty_fields("", 80, 24, &MODES)[4..]);
+    refused(bad);
+
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", false, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    server.answer(true).unwrap();
+    assert!(sent(&mut server).is_empty(), "no reply wanted");
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    assert_eq!(server.question(), None, "a second pty-req");
+    feed(&mut server, &request("shell", true, b"")).unwrap();
+    server.answer(false).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {}), to_them(CHANNEL_FAILURE, 7, |_| {}), to_them(CHANNEL_CLOSE, 7, |_| {})]);
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    assert_eq!(server.question(), None, "a pty-req after the shell");
+}
+
+#[test]
+fn modes_and_their_form() {
+    assert!(modes_well_formed(&[]));
+    assert!(modes_well_formed(&[0]));
+    assert!(modes_well_formed(&MODES));
+    assert!(modes_well_formed(&[1, 0, 0, 0, 3, 160, 9]), "160 and up end what can be read");
+    assert!(!modes_well_formed(&[1, 0, 0, 0, 3]), "no end");
+    assert!(!modes_well_formed(&[53, 0, 0]), "an argument cut short");
 }
