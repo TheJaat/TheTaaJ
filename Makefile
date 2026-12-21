@@ -4271,6 +4271,29 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# A terminal and a shell over SSH (K185 step 2, sshd-3;
+# tools/sshpty-test.sh): OpenSSH's ssh -tt from this host, on a terminal
+# of this host's, gets the machine's shell on a terminal sshd makes
+# (pty-2's Session): its size and a resize, the client's TERM, Ctrl+C,
+# exit; and ssh -T with a script runs sh on it.
+SSHPTY64_LOG   = $(BUILD_DIR)/sshpty64.log
+SSHPTY_A64_LOG = $(BUILD_DIR)/aarch64/sshpty.log
+.PHONY: sshpty64-test aarch64-sshpty-test
+sshpty64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHPTY64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh x86_64 $(ISO64_IMG) $(SSHPTY64_LOG).disk $(SSHPTY64_LOG)
+	@echo "sshpty64-test passed"
+
+aarch64-sshpty-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSHPTY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHPTY_A64_LOG).disk $(SSHPTY_A64_LOG)
+	@echo "aarch64-sshpty-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The CPU's cryptographic instructions against the portable code on
 # TheTaaJ itself (K181, k181-a64-1): hwcrypto on x86_64's max, and on
 # AArch64's cortex-a72 (no SHA512) and max - the AArch64 routines, and
