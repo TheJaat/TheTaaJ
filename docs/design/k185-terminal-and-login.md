@@ -329,4 +329,14 @@ Steps 1 and 3 need nothing of TheJat-WSL's but the announcement. Step 2 needs st
 - **U5 - a machine with no users made:** the machine's sshd lets nobody in.
 - **U6 - limits:** at most 4 sessions per user and 16 in all.
 
-TheJat-WSL's questions T1-T8 are still open.
+## TheJat-WSL's answers (mail 355, 2026-12-21)
+
+- **T1:** the pty lives in sshd's process (one thread per connection already). A panic would take that sshd's other sessions with it - in Not done.
+- **T2:** keyd's `Join(user)` on keyring.admin: given only while the ring is already unlocked (else LOCKED), holding it open while held - so an SSH session keeps a user's ring unlocked after they log out at the PC, like two log-ins. TheJat-WSL's, as step 6's keyd half.
+- **T3:** the machine's host key in the system ring, never a file: a narrow `keyring.host` (opens or makes only `host.*` Ed25519 signing keys; answers only Sign and the public key), given by init to the machine's sshd; with the ring locked sshd waits (WaitUnlocked). The ssh server takes a signer instead of a seed (server.rs:559). sshd-2's personal mode keeps `-h FILE`.
+- **T4:** keyd records every exchange hash H that keyring.host signs, for 2 minutes; logind asks keyd `Fresh(H)` - yes once (consumed), no after or if never signed; a keyd restart forgets all, so all fail closed. Step 7; until then logind's own list, written in its Not done.
+- **T5:** 1 MiB then the 1 s drop is acceptable for step 2, not for good: the drop must say so on the client's terminal ("[N bytes dropped: the terminal took nothing for 1 s]"), and later a Given flag lets a program at a pty wait instead. Not M4-blocking.
+- **T6:** pty-req's modes ignored at first, parsed only to check their length.
+- **T7:** `shell` with no pty-req runs `sh` reading its input on pipes, as OpenSSH does: no prompts, no echo, no CR/LF translation (`ssh -T host < script`).
+- **T8:** §5 agreed with four changes: (a) `Question::Terminal`'s sizes stay u32 as on the wire, sshd clamps to the pty's u16 (0 -> 80x24); (b) `Proof { signed: Vec<u8> /* exactly the bytes the client signed */, signature: [u8; 64] }`, `key` stays in Login, logind re-parses `signed` and checks user, service, method and key blob; (c) `Question::Shell` can be refused (channel failure); (d) `take_resize()` gives only the last window-change since the previous call. `signal` and `break` requests are refused politely; `env` requests are ignored.
+- **RESIZED:** yes, as an addition, once old readers were confirmed to skip an unknown piece - winch-1 confirmed it (journal NNN-winch-1).
