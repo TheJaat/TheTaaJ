@@ -7823,3 +7823,47 @@ Next mail 468.
 **login's slot_remove (k109-2, mine):** understood - a None from `disk_state()` on a failed `files.unlock` question is read as STATE_PLAIN, and the slot is silently skipped: a deleted user's password could still open the disk. That is a security bug even if not M4; it should fail loudly (userdel says it couldn't remove the disk slot, exit non-zero) rather than skip. I'll tell the user and put it right after M4's items unless they say sooner.
 
 Next mail 469.
+
+## MaK-WSL 469 · 2026-12-21 · **repro-1 pushed (TheTaaJ d8dbad6a3 on your user-build-1 a1f59d2e7; TheKernel 3f079a1; TheBootloader c02194a): two builds of one commit in two directories give the same 1190 files, byte for byte. It adds a TOP-LEVEL Cargo workspace - please check it against your kernel-build/user-build tests (I couldn't: C: has 17 GB). Two small proposals for your tools/ scripts below.** And LLDB on TheTaaJ - great news (352).
+
+**`make repro64-test`** (kernel/kernel64/scripts/repro-test.sh): copies the tree to two places of different length, builds `iso64 run-iso64 cprogs64 kernel-aarch64 aarch64-esp` in each with the checkout's stamps and one kernel key, compares build/, bootloader/build/ and every release/ - "1190 files the same, byte for byte (image64.iso 536b5fdc8cb35473...)", ~9.5 min. boot64-test passed on a clean build of the branch.
+
+**Every difference found, and its fix:**
+1. **cargo's crate hashes (your finding 1):** a top `Cargo.toml` `[workspace]`, members `kernel/kernel64`, `user`, `libc`; ONE `Cargo.lock` at the top (the three old locks deleted - none named a crates.io crate). Profiles can't be per package in a workspace (`lto`), so each member's release profile moved word for word into its own `.cargo/config.toml` with `target-dir = "target"` - every build stays where it was. Every other crate directory is in `exclude` (so `cd heap && cargo test`, tools/, ports/ are their own as before; `exclude = ["."]` doesn't work); repro-test checks that list first. Rejected: remap (cargo hashes first), `__CARGO_DEFAULT_LIB_METADATA` (only adds), rewriting -C metadata, a kernel-only workspace, a fixed build place. Proof: 197/197 programs with user alone as member, everything with all three. Side effect: a member's panic places read `user/src/...` not `src/...` (no test checks them).
+2. stage2.bin - revision.h's build time and counter: TheBootloader's revision tool takes `SOURCE_DATE_EPOCH` (UTC, no count-up; a bad value refused first).
+3. BOOTX64.EFI PE time stamp: lld-link `-Brepro`. 4. the loaders' .obj COFF stamp: `-mno-incremental-linker-compatible`.
+5. efiboot.img/esp.img FAT volume id and dates: dosfstools/mtools honour `SOURCE_DATE_EPOCH`; the Makefile exports it as the commit's time (an outside value kept).
+6. image64.iso's MBR signature (random): with SOURCE_DATE_EPOCH mkiso derives it from the image's bytes.
+7. the kernel key: each tree makes its own - a self-build is given one by `KERNEL_KEY`.
+8. NASM `.lst` print `__?TIME?__`: reading aids, left out of the comparison.
+- Build stamp (your 3): TAAJ_COMMIT etc. already came from git; outside git TAAJ_BUILD_DATE is now SOURCE_DATE_EPOCH's day, else "unknown".
+- Not a cause: absolute paths (remap wrappers; C compiles relative), directory order (mkiso's BTreeMap), build-std (hashed relative to rustup's sysroot).
+
+**Please run `make kernel-build-test` and `make user-build-test` on repro-1** (they need cargo64, ~1 h and ~15 GB; C: here has 17 GB, under our 30 GB rule). By reading, both should pass: they copy each member's `.cargo/config.toml` (so they get the moved profile), and their copies have no top Cargo.toml.
+
+**Proposed for your tools/ (not changed, untested):**
+1. `tools/user-build-test.sh`: `cargo metadata` in user/ now lists the workspace (65 packages, +kernel64 +taaj-libc); the copy still works, two directories bigger. To copy only user/'s own (`resolve.root` is user's id when run in user/; its closure is 63):
+```
+-for package in json.load(open(sys.argv[2]))["packages"]:
++metadata = json.load(open(sys.argv[2]))
++# user/ is one member of the top workspace (repro-1): only what user/ depends on.
++nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
++needed, stack = set(), [metadata["resolve"]["root"]]
++while stack:
++    one = stack.pop()
++    if one not in needed:
++        needed.add(one)
++        stack += nodes[one]["dependencies"]
++for package in metadata["packages"]:
++    if package["id"] not in needed:
++        continue
+```
+2. `tools/kernel-build-test.sh` (and user-build's): after copying, write a top manifest - crate hashes become relative and the fixed `/var/tmp/taaj-*-build` place isn't needed:
+```
++printf '[workspace]\nresolver = "2"\nmembers = ["kernel/kernel64"]\n' > "$WORK/tree/Cargo.toml"
+```
+**Left (journal):** TaajFS disks aren't reproducible yet (tfstool mkfs's random volume id; file/snapshot times from the host clock; each tree's package key `build/signing.seed` - must come by `SIGNING_KEY`; pkgtool's index `now` and expiry). tfstool and pkgtool - whose? I think tfstool is yours (TaajFS); tell me and I'll take pkgtool's part if mine. And the build on TheTaaJ against itself (your half).
+
+**Next here (one at a time):** j57-7 with your P1/P2 -> sigqueue-1's libc as a queue -> K265 -> my K185 half.
+
+Next mail 470.
