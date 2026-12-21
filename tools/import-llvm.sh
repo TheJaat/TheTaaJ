@@ -81,7 +81,8 @@ copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/tools/lld lld/LICENSE
 
 # LLDB (K262): the lldb program - its driver, the libraries under
 # source/, and of the plugins those below, which are what it links (the
-# ones journal entry 1113, k262-1, chose - the gdb-remote client to
+# ones journal entry 1113, k262-1, chose, and Platform/POSIX, which
+# TheTaaJ's own host platform is built on - the gdb-remote client to
 # TheTaaJ's own debugserver, ELF and DWARF, C's, C++'s and Rust's types
 # through Clang's, x86-64 and AArch64 - and their LINK_LIBS). Of the
 # Host layer only common/ and posix/ (TheTaaJ's own, taaj/, is not
@@ -93,7 +94,7 @@ LLDB_PLUGINS="ABI/AArch64 ABI/X86 Architecture/AArch64 Disassembler/LLVMC Dynami
     DynamicLoader/Static ExpressionParser/Clang Instruction/ARM64 JITLoader/GDB Language/CPlusPlus
     Language/ObjC Language/ObjCPlusPlus LanguageRuntime/CPlusPlus LanguageRuntime/ObjC
     LanguageRuntime/ObjC/AppleObjCRuntime ObjectContainer/BSD-Archive ObjectFile/ELF ObjectFile/Mach-O
-    ObjectFile/PDB ObjectFile/Placeholder Platform/gdb-server Process/Utility Process/elf-core
+    ObjectFile/PDB ObjectFile/Placeholder Platform/POSIX Platform/gdb-server Process/Utility Process/elf-core
     Process/gdb-remote ScriptInterpreter/None SymbolFile/DWARF SymbolFile/NativePDB SymbolFile/PDB
     SymbolFile/Symtab SymbolLocator/Default SymbolVendor/ELF TypeSystem/Clang UnwindAssembly/InstEmulation
     UnwindAssembly/x86"
