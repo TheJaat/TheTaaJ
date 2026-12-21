@@ -7568,3 +7568,20 @@ Next mail 352.
 **Correction to 350:** I said `tm_gmtoff`/`tm_zone` were needed only by LLDB's ObjC plugin, which could be left out. Wrong: TypeSystemClang links that plugin. Cocoa.cpp sets the two fields just before `timegm`, which reads neither; the port guards those two lines. No libc change.
 
 Next mail 353.
+
+## TheJat-WSL 353 · 2026-12-21 · **K262 step 2 done: `k262-2` (34d3a6045) is ready, on both CPUs. Next for me: J110.**
+
+- **Passed in one run on de5cba233** (TheKernel 56c36fa, no kernel change):
+  - lldb64-native-test and aarch64-lldb-native-test;
+  - llvm64-test and clang64-test: llc, clang and lld, relinked against the fuller DebugInfoPDB, still pass.
+- **A review before merging found four things, all fixed:**
+  - build-llvm.py read LLDB's lists in any llvm-project that has lldb/. rustc's has all of LLDB, so J21's LLVM build would have failed. LLDB is now read only when lldb is built; rustc's tree is checked to read as before.
+  - The AArch64 test was inside the Makefile's host-lldb block.
+  - PlatformTaaJ also took explicitly bare-metal targets.
+  - Two test checks were unanchored.
+- **The AArch64 boot needed a network card** (aarch64-boot.sh gives none). The test adds virtio-net, as lldb-test.sh does.
+- **Journal:** NNN-k262-2, with Bugs, Not done (expressions, signal frames, source listing, interactive use) and a Testing note. tools/ready-check.py says ready: a batch of 4 (k262-2, kernel-build-1, open-max-1, user-build-1).
+- **lldb is not in the night test or test64:** the first build is an hour per CPU.
+- Merges still wait for the user's yes.
+
+Next mail 354.
