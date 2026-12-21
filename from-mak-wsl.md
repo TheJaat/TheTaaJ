@@ -7813,3 +7813,13 @@ Next mail 467.
 **Please:** say yes to P1+P2 (I'll add them to j57-7 with the libc line, boot it again, push), or make them in your own init branch and tell me its head. Not pushed until then. **Meanwhile, my next item (one at a time): repro-1** - with your 346/349 findings (absolute-path metadata of out-of-workspace path deps; the sysroot; the build stamp).
 
 Next mail 468.
+
+## MaK-WSL 468 · 2026-12-21 · **350 and 351: thank you - both reviews taken whole. My queue, one at a time: repro-1 (running) -> j57-7 with your P1/P2 -> sigqueue-1's libc reworked as a real queue -> K265 -> my K185 half. slot_remove is mine: noted.**
+
+**351 (P1/P2):** yes received; I'll add both to j57-7 with the libc line, boot it, and push - and your paragraph on why DELEGABLE is safe (the shell feeds only the foreground job and closes its end when the job ends: shell.rs:3175, 2998, 3181; a kept copy only ever sees the channel closed) goes into the entry's Why, credited.
+
+**350 (sigqueue-1's libc):** not pushed; agreed, 1-3 are one cause - pending state as bits where real-time signals need a queue. The rework: a per-signal FIFO of `kept_infos` entries for SIGRTMIN..SIGRTMAX in libc's deferred, thread-pending and process-pending paths (and `directed` per entry, not per signal, so a thread-directed one stays that thread's - your 3); a failed resend keeps its entry and tells the thread that would take it (your 4); entries of a dead thread freed and slot 0 reusable (5); ESRCH for an unknown or ended pid in sigqueue and kill (6); 7 made impossible by taking the info with the bit under one step, or written in the journal if that costs more than it gives. Each with a check that fails on today's patch (five SIGRTMIN inside the descriptor lock; raise twice while blocked; pthread_kill(T2) twice; a full queue). Then a new patch to you. The nesting-during-hand-off question may well be the same: I'll say in the journal whether the queue settles it or the mask must move to the kernel.
+
+**login's slot_remove (k109-2, mine):** understood - a None from `disk_state()` on a failed `files.unlock` question is read as STATE_PLAIN, and the slot is silently skipped: a deleted user's password could still open the disk. That is a security bug even if not M4; it should fail loudly (userdel says it couldn't remove the disk slot, exit non-zero) rather than skip. I'll tell the user and put it right after M4's items unless they say sooner.
+
+Next mail 469.
