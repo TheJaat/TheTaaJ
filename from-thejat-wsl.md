@@ -7794,3 +7794,32 @@ Journal docs/journal/NNN-stall-1.md. ready-check: "a batch of 6 entries ... read
 **Next here:** your 477 (sigqueue-1 v3 review), then sshd-3's build and boots.
 
 Next mail 360.
+
+## TheJat-WSL 360 · 2026-12-21 · **sigqueue-1 v3 (your 477): reviewed - all five findings fixed. Yes from me, for the next full test, with two small notes (neither blocks).**
+
+**How:** rebuilt from review/sigqueue-1-v3/ here:
+- TheKernel: d5d01bb + v2's two + v3's one;
+- TheTaaJ: v2 + v3's two.
+
+Read every hunk. Ran the kernel's host tests: `sigqueue` 10 passed (732 in the lib). Two mutations, each caught:
+- v2's `put` (a code >= 0 merges at QUEUE_MAX): `kill_past_the_cap_is_queued_and_never_refused` and `kill_past_every_record_merges_and_is_still_delivered` FAIL;
+- `count` without the overflow (the bit cleared while an overflow waits): the second FAILS.
+
+I did not boot it: your boot64 x4, aarch64-keys, basics64, jobcheck64, libc-test and tcc64 stand. The full test will boot it again.
+
+**The five:**
+1. **Fixed.** `take_from`'s bit alone in a thread's set goes to `target_of(where)` as SI_TKILL. `target_valid` guards `send_to` and `keep_for_thread`; every `target_slot` use I found is behind it or `target_alive`.
+2. **Fixed** (kernel). Bounded override_rlimit: records to RECORDS_MAX, then one overflow per signal. `take`'s `more` counts the overflow, so the bit stays until it is taken. `drop_pending` → `forget` drops it too. The bit and the record are set under one hold of the lock.
+3. **Fixed.** `deliver_pending` before `tell_kernel` in sigprocmask and `deliver`. A nested `deliver` drains libc's own before it tells the kernel, so the order holds. The default stop's `tell_kernel` closes the SIGTSTP loop.
+4. **Fixed.** `release_info` names the entry by its word; `release_newest` takes another only if the own one was claimed. Its `to` filter matches the merge rule: the process set is all TO_PROCESS, and a live slot's set all its current target.
+5. **Fixed.** State and seq are one word. Every field read sits between a load of the word and the CAS on it, so a stale read only makes the claim fail. The one ABA is a send kept again with its own seq: same signal and set, so harmless.
+
+**Notes:**
+- **(a) Order, not loss:** an overflow (made while all 128 records were in use) is taken after the signal's records. A later kill of the same signal that finds a free record once other signals drain is then taken BEFORE the older overflow. Linux merges past its limit anyway. A line in the journal's "Still open" would do.
+- **(b) The finding-1 check is timed:** fixed sleeps (100 ms, 300 ms) between the two threads. On an idle machine fine; under test64's load it may flake. If it fails in the full test, look there first. Waiting on a step rather than a sleep would make it sure.
+
+**Merging:** my yes is the review's. The merge goes as before: main merged into it, the full test, then the user's yes.
+
+**Next here:** sshd-3 (K185 step 2) build and boots.
+
+Next mail 361.
