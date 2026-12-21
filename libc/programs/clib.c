@@ -2223,7 +2223,7 @@ static void for_llvm(void)
     int waited = caught == 0;
     sigprocmask(SIG_UNBLOCK, &block, NULL);
     check(waited && caught == SIGUSR1, "a blocked signal waits until it is unblocked");
-    check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == EPERM, "the defaults, and kill");
+    check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH, "the defaults, and kill");
     check(strcmp(strsignal(SIGSEGV), "bad memory access") == 0, "strsignal");
 
     /* pthreads (threads.c, beside the threads test, checks them with
@@ -2784,6 +2784,8 @@ static void child_stop_signals(void)
 static volatile sig_atomic_t infos_seen;
 static volatile int info_signals[INFOS_KEPT], info_codes[INFOS_KEPT], info_pids[INFOS_KEPT], info_values[INFOS_KEPT],
     info_statuses[INFOS_KEPT];
+/* The thread each ran on (signal_queues). */
+static pthread_t info_threads[INFOS_KEPT];
 
 static void on_info(int signal, siginfo_t *info, void *context)
 {
@@ -2795,6 +2797,7 @@ static void on_info(int signal, siginfo_t *info, void *context)
         info_pids[n] = info->si_pid;
         info_values[n] = info->si_value.sival_int;
         info_statuses[n] = info->si_status;
+        info_threads[n] = pthread_self();
     }
     infos_seen = n + 1;
 }
@@ -2934,6 +2937,210 @@ static void signal_infos(void)
     alarm(0);
 }
 
+/* TheJat-WSL's review of sigqueue-1 (mail 350): the real-time signals
+ * libc keeps itself - deferred, pending for a thread, pending for the
+ * process - are queued as the kernel's are, every send its own
+ * delivery in order; a pthread_kill's stays its thread's; a hand-off a
+ * full queue refuses is not lost; a thread that ends frees what was
+ * kept for it. */
+void __taaj_signals_wait_test(int on);
+
+static volatile int queue_step;
+
+/* pthread_kill's target: two SIGRTMIN come while it is where no handler
+ * may run (deferred); it then blocks SIGRTMIN, so both are kept for it,
+ * and runs them as it unblocks it. 1 if none ran before. */
+static void *directed_target(void *unused)
+{
+    (void)unused;
+    sigset_t rtmin;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    __taaj_signals_wait_test(1);
+    queue_step = 1;
+    for (int i = 0; i < 300 && queue_step < 2; i++)
+        usleep(10000);
+    pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+    __taaj_signals_wait_test(0);
+    int none_yet = infos_seen == 0;
+    pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
+    return (void *)(intptr_t)none_yet;
+}
+
+static volatile int stranded_done;
+
+/* A thread that would take SIGRTMIN, doing nothing that looks at its
+ * signals (no mask change): only a delivery tells it of one. */
+static void *would_take(void *unused)
+{
+    (void)unused;
+    for (int i = 0; i < 300 && !stranded_done; i++)
+        usleep(10000);
+    return NULL;
+}
+
+#define LEAVERS 8
+#define LEFT_EACH 12
+static volatile int leavers_ready;
+
+/* Ends with LEFT_EACH real-time signals kept pending for it. */
+static void *leave_entries(void *unused)
+{
+    (void)unused;
+    sigset_t rt;
+    sigemptyset(&rt);
+    for (int k = 0; k < LEFT_EACH; k++)
+        sigaddset(&rt, SIGRTMIN + k);
+    pthread_sigmask(SIG_BLOCK, &rt, NULL);
+    for (int k = 0; k < LEFT_EACH; k++)
+        raise(SIGRTMIN + k);
+    __atomic_fetch_add(&leavers_ready, 1, __ATOMIC_SEQ_CST);
+    /* All alive at once: their slots are not given again before the
+     * checks below. */
+    for (int i = 0; i < 300 && __atomic_load_n(&leavers_ready, __ATOMIC_SEQ_CST) < LEAVERS; i++)
+        usleep(10000);
+    return NULL;
+}
+
+static void signal_queues(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_usr1, old_rt;
+    action.sa_sigaction = on_info;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, &old_usr1);
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigset_t rtmin, rtmin1, usr1, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigemptyset(&rtmin1);
+    sigaddset(&rtmin1, SIGRTMIN + 1);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_SETMASK, NULL, &old);
+
+    /* Finding 1: five sent while this thread, not blocking SIGRTMIN, is
+     * where no handler may run (as inside libc's descriptor lock). */
+    infos_seen = 0;
+    __taaj_signals_wait_test(1);
+    int sent = 0;
+    for (int i = 0; i < 5; i++)
+        sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    int during = infos_seen;
+    __taaj_signals_wait_test(0);
+    int delivered = infos_after(5), in_order = 1;
+    for (int i = 0; i < 5; i++)
+        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    usleep(50000);
+    check(sent == 5 && during == 0 && delivered == 5 && in_order && infos_seen == 5,
+          "5 SIGRTMIN deferred (inside libc's descriptor lock): 5 handlers after, each with its value, in order");
+
+    /* Finding 2: raise of a blocked real-time signal, twice. */
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    int raised = (raise(SIGRTMIN) == 0) + (raise(SIGRTMIN) == 0);
+    during = infos_seen;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(2);
+    usleep(50000);
+    check(raised == 2 && during == 0 && delivered == 2 && infos_seen == 2 && info_codes[0] == SI_TKILL &&
+              info_codes[1] == SI_TKILL,
+          "raise(SIGRTMIN) twice while blocked: two handlers once unblocked");
+
+    /* Finding 3: pthread_kill(T2, SIGRTMIN) twice, both taken while T2
+     * defers them; T2 then blocks it, and they are kept for it - none
+     * runs on this thread. */
+    infos_seen = 0;
+    queue_step = 0;
+    pthread_t target;
+    int both_sent = 0;
+    void *none_before = 0;
+    if (pthread_create(&target, NULL, directed_target, NULL) == 0) {
+        for (int i = 0; i < 300 && queue_step < 1; i++)
+            usleep(10000);
+        both_sent = pthread_kill(target, SIGRTMIN) == 0 && pthread_kill(target, SIGRTMIN) == 0;
+        queue_step = 2;
+        pthread_join(target, &none_before);
+    }
+    delivered = infos_after(2);
+    check(both_sent && none_before && delivered == 2 && pthread_equal(info_threads[0], target) &&
+              pthread_equal(info_threads[1], target) && info_codes[0] == SI_TKILL && info_codes[1] == SI_TKILL,
+          "pthread_kill(T2, SIGRTMIN) twice: both run on T2");
+
+    /* Finding 4: a hand-off the kernel's full queue refuses. SIGRTMIN
+     * comes while this thread defers it; a thread that would take it is
+     * made, this one blocks it, and the queue is filled with SIGRTMIN+1
+     * (every thread blocks it: held). The hand-off then fails: the
+     * signal is kept, and goes to that thread once there is room. */
+    sigprocmask(SIG_BLOCK, &rtmin1, NULL);
+    infos_seen = 0;
+    stranded_done = 0;
+    __taaj_signals_wait_test(1);
+    int first = sigqueue(getpid(), SIGRTMIN, int_value(99)) == 0;
+    pthread_t taker;
+    int made = pthread_create(&taker, NULL, would_take, NULL) == 0;
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    int filled = 0, full = 0;
+    while (filled < 1000) {
+        if (sigqueue(getpid(), SIGRTMIN + 1, int_value(filled)) != 0) {
+            full = errno == EAGAIN;
+            break;
+        }
+        filled++;
+    }
+    __taaj_signals_wait_test(0);
+    struct timespec none = {0, 0};
+    siginfo_t info;
+    int drained = 0;
+    while (sigtimedwait(&rtmin1, &info, &none) == SIGRTMIN + 1)
+        drained++;
+    int ran = infos_after(1);
+    stranded_done = 1;
+    if (made)
+        pthread_join(taker, NULL);
+    check(first && made && full && drained == filled && ran == 1 && pthread_equal(info_threads[0], taker) &&
+              info_values[0] == 99,
+          "a hand-off a full queue refuses: kept, and run on the thread that would take it once there is room");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    infos_after(1);
+
+    /* Finding 5: threads that end with signals kept for them free their
+     * entries: what this thread keeps afterwards still has its info, and
+     * real-time signals are still each kept. */
+    leavers_ready = 0;
+    pthread_t leavers[LEAVERS];
+    int started = 0;
+    for (int i = 0; i < LEAVERS; i++)
+        if (pthread_create(&leavers[started], NULL, leave_entries, NULL) == 0)
+            started++;
+    for (int i = 0; i < started; i++)
+        pthread_join(leavers[i], NULL);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    infos_seen = 0;
+    raise(SIGUSR1);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(started == LEAVERS && infos_after(1) == 1 && info_codes[0] == SI_TKILL,
+          "threads that ended with signals kept for them: a blocked raise after still keeps its info");
+    sigprocmask(SIG_BLOCK, &rtmin, NULL);
+    infos_seen = 0;
+    raised = 0;
+    for (int i = 0; i < 40; i++)
+        raised += raise(SIGRTMIN) == 0;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    delivered = infos_after(40);
+    check(raised == 40 && delivered == 40, "and 40 raise(SIGRTMIN) while blocked: 40 handlers");
+
+    /* Finding 6: no such process. */
+    errno = 0;
+    check(sigqueue(getpid() + 1000, SIGUSR1, int_value(1)) == -1 && errno == ESRCH, "sigqueue to a pid that is no process of its own: ESRCH");
+    errno = 0;
+    check(kill(getpid() + 1000, SIGUSR1) == -1 && errno == ESRCH, "kill to one: ESRCH");
+
+    sigaction(SIGUSR1, &old_usr1, NULL);
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    alarm(0);
+}
+
 /* SIGCHLD's info at a child's stop and continue (K45's last piece,
  * TheJat-WSL's mail 345): CLD_STOPPED and CLD_CONTINUED with the
  * child's pid; with SA_NOCLDSTOP none; CLD_KILLED at its end. */
@@ -2942,7 +3149,7 @@ static void child_infos(void)
     int output, status;
     pid_t child = start_job_child("wait", &output, NULL);
     if (child <= 0) {
-        skip(3, "SIGCHLD's info at stops", "this program may not start programs");
+        skip(5, "SIGCHLD's info at stops", "this program may not start programs");
         return;
     }
     alarm(60);
@@ -2975,6 +3182,12 @@ static void child_infos(void)
     check(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child && infos_after(1) == 1 &&
               info_codes[0] == CLD_KILLED && info_pids[0] == child && info_statuses[0] == SIGKILL,
           "its end: CLD_KILLED, SIGKILL, the child's pid");
+    /* Waited for, it is no process of this one's any more (TheJat-WSL's
+     * review of sigqueue-1, mail 350): ESRCH, as POSIX has it. */
+    errno = 0;
+    check(kill(child, SIGTERM) == -1 && errno == ESRCH, "kill to a child that ended and was waited for: ESRCH");
+    errno = 0;
+    check(sigqueue(child, SIGUSR1, int_value(1)) == -1 && errno == ESRCH, "sigqueue to it: ESRCH");
     sigaction(SIGCHLD, &old, NULL);
     close(output);
     alarm(0);
@@ -4966,6 +5179,7 @@ int main(int argc, char **argv)
     broken_pipes();
     child_stop_signals();
     signal_infos();
+    signal_queues();
     child_infos();
     big_reads();
     for_python();

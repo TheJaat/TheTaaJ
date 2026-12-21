@@ -689,6 +689,26 @@ pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
     (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
 }
 
+/// `__taaj_signals_wait_test(on)`, for clib's checks only (sigqueue-1,
+/// TheJat-WSL's review, mail 350): 1 puts the running thread where no
+/// handler may run, as `descriptors::with` does around the table's lock
+/// (`signals_wait`) - a signal that comes meanwhile waits, deferred; 0
+/// ends that, and what came is seen to, as `with` does. No descriptor
+/// operation holds the lock long enough for a test to send a thread
+/// signals while it is there.
+#[no_mangle]
+pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
+    if on != 0 {
+        signals_wait();
+    } else if signals_go() {
+        extern "C" {
+            fn __taaj_signal_run_waiting();
+        }
+        // SAFETY: signal.c's; delivers what came meanwhile.
+        unsafe { __taaj_signal_run_waiting() };
+    }
+}
+
 /// The running thread's malloc cache (memory.rs): its own, so used
 /// with no lock - by this thread alone, and never from a signal handler
 /// (malloc is not async-signal-safe).
