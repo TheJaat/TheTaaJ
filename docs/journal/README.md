@@ -1161,6 +1161,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1151 | [user-build-1 (J22 step 2): TheTaaJ builds its programs with cargo](1151-user-build-1.md) | written | `3c2ecf74` (TheKernel `56c36fa`) |
 | 1152 | [k262-2 (K262 step 2): LLDB runs on TheTaaJ](1152-k262-2.md) | written | `34d3a604` (TheKernel `56c36fa`) |
 | 1153 | [j110-1 (J110): AArch64's LLVM and rustc tests back in test64](1153-j110-1.md) | written | `4c0844ec` (TheKernel `56c36fa`) |
+| 1154 | [stall64-test's stall in the middle of the writing again: stall-test.sh writes 3000 files on x86_64 (400 on AArch64), killcheck takes up to 10000 - faster small-file writes had finished all 400 before the stall took hold (full-m4a's one failure)](1154-stall-1.md) | written | `e5739ca2` (TheKernel `dd10c87`) |
 
 ## How to run what the entries describe
 
