@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -6478,6 +6478,36 @@ ifeq ($(HAVE_CC),yes)
 	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS)
 else
 	@echo "Clang or lld not found: no LLVM for AArch64 (sudo apt install clang lld)"
+endif
+
+# LLDB on TheTaaJ (K262, journal NNN-k262-2): the lldb program, built by
+# tools/build-llvm.py beside clang - in llvm64's tree and with its tools
+# named too, since LLDB is made of Clang's libraries and an object built
+# with another include path would be built again. Not in llvm64 itself:
+# some 800 more files, which clang's users need not wait for. Its
+# TableGen jobs need the host's lldb-tblgen (tools/build-host-lldb-
+# tblgen.sh: a minute or two, once). Kind to the machine:
+#   CARGO_BUILD_JOBS=2 nice -n 19 make lldb64 LLVM_JOBS=2
+LLDB_TBLGEN   = $(HOST_LLVM)/bin/lldb-tblgen
+host-lldb-tblgen: host-llvm
+	@sh tools/build-host-lldb-tblgen.sh
+
+lldb64: llvm64 host-lldb-tblgen
+ifeq ($(HAVE_CC),yes)
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLDB_TBLGEN=$(abspath $(LLDB_TBLGEN)) \
+	    LLVM_AR=$(LLVM_AR) TAAJ_LLVM_LINK="ld.lld $(TAAJ_CXX_LDFLAGS) {objects} $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o {output}" \
+	    python3 tools/build-llvm.py x86_64 $(LLVM_X86_DIR) "$(TAAJ_LLVM_CXXFLAGS)" "$(TAAJ_LLVM_CFLAGS)" $(LLVM_TOOLS) lldb
+else
+	@echo "Clang or lld not found: no LLDB (sudo apt install clang lld)"
+endif
+
+lldb-aarch64: llvm-aarch64 host-lldb-tblgen
+ifeq ($(HAVE_CC),yes)
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLDB_TBLGEN=$(abspath $(LLDB_TBLGEN)) \
+	    LLVM_AR=$(LLVM_AR) TAAJ_LLVM_LINK="ld.lld $(TAAJ_A64_CXX_LDFLAGS) {objects} $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a -o {output}" \
+	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS) lldb
+else
+	@echo "Clang or lld not found: no LLDB for AArch64 (sudo apt install clang lld)"
 endif
 
 # LLVM's tools - llvm-tblgen, llc, llvm-mc, clang, ld.lld - and work for
