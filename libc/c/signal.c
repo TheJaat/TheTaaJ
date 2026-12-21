@@ -877,6 +877,15 @@ uint64_t __taaj_signal_kept(void)
            kept_in_set(&self->deferred, WHERE_DEFERRED(slot));
 }
 
+/* How many threads wait now for another to take a signal: in a hand-off
+ * (`hand_off`), or a send to itself another thread took. Only clib's
+ * check of mail 356's finding 1 asks: it waits for a hand-off to begin,
+ * where it slept a fixed time (TheJat-WSL's review, mail 360). */
+int __taaj_signal_handing_off(void)
+{
+    return (int)load32(&taken_waiters);
+}
+
 /* A program started by an exec (J57, abi::startup::EXEC) learns the mask
  * and the ignored signals of the program before, as Unix's exec leaves
  * them - caught ones are back to their default, which the kernel did

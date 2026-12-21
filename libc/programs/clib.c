@@ -3348,10 +3348,14 @@ static void signal_queues_again(void)
  * records of it queued is delivered, after them; what libc kept runs
  * before what the kernel held. */
 void __taaj_signal_refuse(int refuse);
+int __taaj_signal_handing_off(void);
 
 static volatile int refuser_step;
 static volatile int64_t refuser_target;
 static volatile int rt3_seen;
+/* The step of finding 1's check that did not come in time, if one did
+ * not: said as the check fails. */
+static const char *volatile step_missed;
 
 static void on_rt3(int signal)
 {
@@ -3359,10 +3363,46 @@ static void on_rt3(int signal)
     rt3_seen++;
 }
 
-/* Waits up to three seconds for `*step` to reach `at`. */
-static void step_reaches(volatile int *step, int at)
+/* Finding 1's check waits on its steps, never a fixed sleep (TheJat-WSL's
+ * review, mail 360): each wait is a poll of what the step changes, for
+ * at most five seconds of the clock - not a count of sleeps, which
+ * test64's load stretches. `what` is said if it does not come. Polled
+ * with usleep: the main thread must come back to user mode to be given
+ * a signal (each usleep's end). */
+#define STEP_WAIT_NS 5000000000LL
+static int step_waited(int done, long long since, const char *what)
 {
-    for (int i = 0; i < 300 && *step < at; i++)
+    if (done)
+        return 1;
+    if (now_ns(CLOCK_MONOTONIC) - since < STEP_WAIT_NS)
+        return 0;
+    if (!step_missed)
+        step_missed = what;
+    return 1;
+}
+
+/* Waits for `*step` to reach `at`. */
+static void step_reaches(volatile int *step, int at, const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(*step >= at, since, what))
+        usleep(1000);
+}
+
+/* Waits for a thread to be in a hand-off: libc's count of threads
+ * waiting for another to take a signal (`__taaj_signal_handing_off`). */
+static void hand_off_begins(const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(__taaj_signal_handing_off() != 0, since, what))
+        usleep(1000);
+}
+
+/* Waits for SIGRTMIN's handler to have run. */
+static void handler_runs(const char *what)
+{
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(infos_seen >= 1, since, what))
         usleep(10000);
 }
 
@@ -3383,23 +3423,27 @@ static void *refuser(void *unused)
     refuser_target = __taaj_signal_target(__taaj_signal_slot());
     __taaj_signal_refuse(1);
     refuser_step = 1;
-    step_reaches(&refuser_step, 2);
-    /* The main thread is in its hand-off of SIGRTMIN to this one now;
-     * blocked, the hand-off gives up (no thread would take it), and
-     * the kernel holds the signal it sent again. */
-    usleep(100000);
+    step_reaches(&refuser_step, 2, "the main thread's 140 sends of SIGRTMIN+3");
+    /* The main thread hands SIGRTMIN on to this one now (it was a fixed
+     * 100 ms sleep). Blocked, the hand-off gives up (no thread would
+     * take it), and the kernel holds the signal it sent again. (A
+     * hand-off that ran out of time first ends the same way, taken
+     * back - and the next, of the same signal, is waited for.) */
+    hand_off_begins("the main thread's hand-off of SIGRTMIN to the refusing thread");
     pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
     refuser_step = 3;
-    step_reaches(&refuser_step, 4);
+    step_reaches(&refuser_step, 4, "the end of the main thread's hand-off");
     /* Unblocked: the hold ends, the main thread takes it back (this one
      * still refuses) and keeps it for this one - with every entry in
      * use, as its bit alone - which takes it at once: so the main
-     * thread takes it out again and sends it on, to this thread. */
+     * thread takes it out again and sends it on, to this thread - which
+     * refuses it, and the main thread hands it on: that hand-off is the
+     * step waited for (it was a fixed 300 ms sleep). Only then does
+     * this one take signals again. */
     pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
-    usleep(300000);
+    hand_off_begins("the main thread's hand-off of SIGRTMIN sent on as its bit alone");
     __taaj_signal_refuse(0);
-    for (int i = 0; i < 300 && infos_seen < 1; i++)
-        usleep(10000);
+    handler_runs("SIGRTMIN's handler on the refusing thread");
     return NULL;
 }
 
@@ -3432,10 +3476,11 @@ static void signal_queues_third(void)
     infos_seen = 0;
     rt3_seen = 0;
     refuser_step = 0;
+    step_missed = NULL;
     pthread_t refusing;
     int made = pthread_create(&refusing, NULL, refuser, NULL) == 0, sent = 0, queued = 0;
     if (made) {
-        step_reaches(&refuser_step, 1);
+        step_reaches(&refuser_step, 1, "the refusing thread's start");
         int64_t mine = __taaj_signal_target(__taaj_signal_slot());
         for (int i = 0; i < 140; i++) {
             struct taaj_info_test own = {(uint32_t)(SIGRTMIN + 3), SI_TKILL, (uint32_t)getpid(), 0,
@@ -3446,13 +3491,13 @@ static void signal_queues_third(void)
         struct taaj_info_test for_it = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
                                         (int64_t)(1ULL << 62) | refuser_target, 55};
         queued = __taaj_signal_queue_self(&for_it) == 0;
-        step_reaches(&refuser_step, 3);
+        /* Its hand-off has ended as the send returns. */
+        step_reaches(&refuser_step, 3, "the refusing thread's block of SIGRTMIN");
         refuser_step = 4;
         /* Not pthread_join's sleep: this thread must come back to user
          * mode (each usleep's end) to be given the signal the hold kept,
-         * well before the refuser takes signals again. */
-        for (int i = 0; i < 300 && infos_seen < 1; i++)
-            usleep(10000);
+         * before the refuser takes signals again. */
+        handler_runs("SIGRTMIN's handler, as the main thread waits");
         pthread_join(refusing, NULL);
     }
     struct timespec none = {0, 0};
@@ -3464,7 +3509,9 @@ static void signal_queues_third(void)
     usleep(20000);
     /* Its info is libc's guess for a thread's own (SI_TKILL, value 0):
      * the pool was full, so the value 55 had nowhere to be kept. */
-    check(made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
+    if (step_missed)
+        printf("clib: finding 1's check: %s did not come within 5 s\n", step_missed);
+    check(!step_missed && made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
               pthread_equal(info_threads[0], refusing) && info_codes[0] == SI_TKILL && info_values[0] == 0,
           "a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own");
 
