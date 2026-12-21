@@ -158,11 +158,17 @@ pub extern "C" fn __taaj_signal_self(signal: c_int) -> c_int {
 
 /// An error of a send as errno's number: EAGAIN for a real-time signal
 /// the target has abi::signal::QUEUE_MAX of waiting (sigqueue), EPERM
-/// for a code it may not be sent, EINVAL for the rest.
+/// for a code it may not be sent or a handle without the right to
+/// signal it, ESRCH for a handle that names no process (TheJat-WSL's
+/// review of sigqueue-1, finding 6: it was EINVAL), EINVAL for the rest
+/// (a signal out of range). A child that has ended but not been waited
+/// for is still there: the kernel takes the send, and drops it, as
+/// Linux does for a zombie.
 pub(crate) fn send_errno(error: abi::Error) -> c_int {
     match error {
         abi::Error::QueueFull => crate::errno::EAGAIN,
         abi::Error::AccessDenied => EPERM,
+        abi::Error::InvalidHandle | abi::Error::WrongType | abi::Error::NotFound => crate::errno::ESRCH,
         _ => EINVAL,
     }
 }

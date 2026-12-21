@@ -2120,27 +2120,31 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
 
 /// `__taaj_signal_child(id, signal)` (for signal.c's kill): `signal` to
 /// the child numbered `id` - 0 only asks whether there is one. 0, or an
-/// error number: EPERM if this program started no such child (it may
-/// be anyone's; TheTaaJ gives a program no way to reach a process it
-/// was not handed, and so no way to know).
+/// error number: ESRCH if this program has no such child - it never
+/// started one with that number, or it ended and was waited for. The
+/// numbers are this program's own (`adopt`), and TheTaaJ gives it no way
+/// to reach a process it was not handed: such a number is no process it
+/// could signal, which POSIX calls ESRCH. (It was EPERM, as if the
+/// process were there and someone else's; TheJat-WSL's review of
+/// sigqueue-1, finding 6.) The kernel's refusal: `send_errno`.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
     let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
-        return EPERM;
+        return crate::errno::ESRCH;
     };
     if signal == 0 {
         return 0;
     }
     match taaj::signal_send(handle, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::errno::EINVAL,
+        Err(error) => crate::signals::send_errno(error),
     }
 }
 
 /// `__taaj_signal_queue_child(id, info)` (for signal.c's sigqueue,
 /// sigqueue-1): `info`'s signal to the child numbered `id`, with its
 /// code and value - the kernel says who sent it. 0, or an error number:
-/// EPERM as `__taaj_signal_child`, or for a code no program may send;
+/// ESRCH as `__taaj_signal_child`; EPERM for a code no program may send;
 /// EAGAIN for a real-time signal the child has too many of waiting.
 ///
 /// # Safety
@@ -2148,7 +2152,7 @@ pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_signal_queue_child(id: c_int, info: *const abi::signal::Info) -> c_int {
     let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
-        return EPERM;
+        return crate::errno::ESRCH;
     };
     // SAFETY: the caller's promise.
     match taaj::signal_queue(handle, unsafe { &*info }) {

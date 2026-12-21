@@ -59,13 +59,19 @@ Additive: three new calls, a new struct, one optional argument. No layout an old
   - **signal.c**:
     - `__taaj_signal_dispatch` reads the kernel's info above the context and hands it down: `route`, `deliver`, the hand-off, the deferred set and the pending sets all carry it.
     - A hand-off sends the signal on with SIGNAL_QUEUE to itself, so the thread that runs it sees the first sender's info.
-    - The signals libc keeps pending itself have their infos in `kept_infos`, a pool of 64 entries keyed by set and signal. The info goes in before its bit is set and comes out after its bit is cleared, all with atomics, because handlers interrupt anything.
+    - The signals libc keeps pending itself have their infos in `kept_infos`, a pool of entries keyed by set and signal. All of it is done with atomics, because handlers interrupt anything.
+      - A standard signal's info goes in before its bit is set and comes out after its bit is cleared.
+      - After TheJat-WSL's review (Bugs, "Review by TheJat-WSL"), a real-time one is a queue of its own entries, the oldest taken first, in every set libc keeps: deferred, a thread's pending and the process's pending.
+      - Each entry says the thread a signal was sent to, and so does each send through the kernel (in its info's `status`). A pthread_kill's every send stays its thread's.
+      - The pool has 128 entries (it had 64).
+    - A send the kernel's full queue refuses is kept, and sent on at the next delivery or take (`retry_stranded`). A thread's end frees its entries, and slot 0 is given again after the main thread's pthread_exit.
     - `tell_kernel` holds (SIGNAL_HOLD) the real-time signals every thread blocks, **before** the setup, so that a program an exec started keeps them held past its setup.
     - `sigtimedwait` takes those from the kernel (SIGNAL_TAKE), and waits with SIGNAL_TAKE's wait on its `kept` word.
     - `pthread_kill` and `raise` send SI_TKILL.
     - `sigqueue` sends to itself or a child.
     - `strsignal` names the real-time signals.
-  - **signals.rs / spawn.rs**: the shims, and `adopt` asks PROCESS_NOTIFY for its child's number. waitid's `SigInfo` has the new `si_value`.
+  - **signals.rs / spawn.rs**: the shims, and `adopt` asks PROCESS_NOTIFY for its child's number. waitid's `SigInfo` has the new `si_value`. After the review, kill and sigqueue to a pid that is no child of this program, or to one that ended and was waited for, are ESRCH (they were EPERM). A handle the kernel no longer finds as a process is ESRCH too (it was EINVAL).
+  - **threads.rs**: `__taaj_signals_wait_test`, the review's test hook (Bugs).
 
 ## Bugs
 
@@ -85,6 +91,92 @@ Additive: three new calls, a new struct, one optional argument. No layout an old
    - **Fix:** PROCESS_NOTIFY's `id` (above). libc's `adopt` passes its number, and the kernel reports that.
    - **Proof:** the second boot64-test: both checks passed.
 3. **Two of TheJat-WSL's checks expected `si_code` 0 from `raise`** (sigwait-1's "a pending SIGUSR1 taken ... SI_USER", sigmask-thread-1's "its siginfo handed on with it"). That was libc's guess. `raise` is a thread's own signal: SI_TKILL, as glibc's `raise` (tgkill) gives. Both checks now expect SI_TKILL from `raise` and SI_USER from `kill`. This is a change to TheJat-WSL's checks, for their review with the rest of the libc commit.
+
+### Review by TheJat-WSL (mail 350)
+
+TheJat-WSL, whose files libc's signal files are, reviewed the libc commit (f33c9fa35) and found seven faults. Each finding below has a check in clib's `signal_queues` (or `child_infos`), added in a commit of its own (51956713e) on top of f33c9fa35 with a test hook (below), so that every check could be seen to fail first.
+
+**Evidence, all of it:** boot64-test on that commit, before the fix: `library: 11 of 701 checks failed` - exactly the 10 new checks and the one changed (the kill check of "the defaults, and kill"), no other.
+
+**The test hook:** `__taaj_signals_wait_test(on)` in threads.rs. 1 puts the calling thread where no handler may run - the state libc's descriptor lock puts it in (`signals_wait`) - and 0 takes it out, delivering what came, as `descriptors::with` does. No descriptor operation holds the lock long enough for a test to send a thread signals while it is there. It is the only test-only code, eight lines.
+
+**Findings 1 to 3 had one cause:** libc kept a pending real-time signal as a bit, where it needs a count or a queue. The fix is one design, described after the findings.
+
+1. **A deferred real-time signal merged.**
+   - **Evidence:** "5 SIGRTMIN deferred (inside libc's descriptor lock): 5 handlers after, each with its value, in order" failed. The thread did not block SIGRTMIN and sent itself five while held there; one handler ran, with the first value.
+   - **Cause:** `__taaj_signal_dispatch` kept each in the thread's `deferred` set with `keep_in`. That set held one bit for each signal, so the second to fifth found the bit set and let their infos go. The kernel held none of them, because the thread did not block it.
+   - **Fix:** a deferred real-time signal is an entry of its own in `kept_infos`. `__taaj_signal_run_waiting` routes every entry of each signal, the oldest first.
+   - **Proof:** the check passed in all three boots after the fix.
+2. **raise and pthread_kill of a blocked real-time signal merged.**
+   - **Evidence:** "raise(SIGRTMIN) twice while blocked: two handlers once unblocked" failed: one ran.
+   - **Cause:** `keep_for_thread` kept one bit for each signal in the thread's `pending`. `keep_for_process` did the same in the process's `pending`. That set is used when another thread is in a hand-off, when one is being made, and between a mask's store and `tell_kernel`.
+   - **Fix:** both are queues of entries (below).
+   - **Proof:** the check passed in all three boots after the fix. "and 40 raise(SIGRTMIN) while blocked: 40 handlers" (finding 5's) checks a longer queue.
+3. **A queued real-time signal could run on the wrong thread.**
+   - **Evidence:** "pthread_kill(T2, SIGRTMIN) twice: both run on T2" failed. T2 deferred both and then blocked SIGRTMIN. On f33c9fa35 only one was kept, which is finding 1. With finding 1's fix alone, the second goes to the process, and the process hands it to the main thread, which is the finding itself. That is the mutation check below.
+   - **Cause:** `directed` was one bit for each signal on each thread, meaning "one is on its way to this thread". The first delivery cleared it, so the second was taken for a send to the process.
+   - **Fix:** each send to a thread names its thread in the info the kernel carries back. `info_to` writes `TARGET_MARK | target_of(slot)` into `status`, where `target_of(slot)` is the slot and its `generation`. SI_TKILL has no status of its own, and the kernel returns a program's info to itself unchanged. `info_from` reads the mark and clears it, so a handler still sees `si_status` 0. `route` sends each delivery to the thread named in it, or drops it if that thread has ended, since the generation tells a new thread in the same slot. A deferred entry keeps its `to`. `directed` became `in_flight[NSIG]`, a count for each thread, which is all raise's wait still needs. A standard signal's arrival sets the count to 0, because every send of it still on its way has merged into it in the kernel.
+   - **Proof:** the check passed in all three boots after the fix. The mutation check below shows it fails when only the deferred queue is fixed.
+4. **A send that could not be repeated lost the signal.**
+   - **Evidence:** "a hand-off a full queue refuses: kept, and run on the thread that would take it once there is room" failed. The test sets this up as follows:
+     - the main thread defers SIGRTMIN;
+     - it makes a thread that would take SIGRTMIN, blocks SIGRTMIN itself, and fills the kernel's queue with SIGRTMIN+1 (every thread blocks that one, so the kernel holds it);
+     - it then lets the deferred signal go: the hand-off's resend is refused (QueueFull);
+     - it takes back every SIGRTMIN+1.
+
+     The other thread never ran SIGRTMIN. Nothing that thread did looked at its signals, so it never learnt there was one.
+   - **Cause, in two places:**
+     - `keep_for_thread` took the signal out of the thread's pending set to send it again, and ignored `send_to`'s error. The signal was gone, and `directed` stayed set.
+     - `hand_off`'s failure path kept the signal, but ran `deliver_pending()` only on its own thread, which blocks it. The thread that would take it was not told until it next changed its mask.
+   - **Fix:**
+     - `send_on` keeps a refused one again, in its place in the order (its `seq`).
+     - Both places mark it stranded (`stranded_slots`, `stranded_signals`).
+     - `retry_stranded` sends it on wherever the kernel's queue has just given up a signal: at the end of each delivery (`__taaj_signal_dispatch`, `__taaj_signal_run_waiting`) and after sigtimedwait's SIGNAL_TAKE. A refused retry marks it again. While nothing is stranded the retry is two loads.
+   - **Proof:** the check passed in all three boots after the fix. In the test, the first sigtimedwait's take made room, and the retry handed the signal to the waiting thread, value 99.
+5. **`kept_infos` entries leaked.**
+   - **Evidence:** "threads that ended with signals kept for them: a blocked raise after still keeps its info" failed. Eight threads, all alive at once, each ended with 12 real-time signals kept for it. On f33c9fa35 that used up all 64 entries, so the main thread's raise(SIGUSR1) got libc's guess (`si_code` 0), not SI_TKILL. "and 40 raise(SIGRTMIN) while blocked: 40 handlers" failed too.
+   - **Cause:** `__taaj_signal_thread_end` freed nothing. A dead thread's entries were freed only when its slot was given again, and slot 0, the main thread's, never was.
+   - **Fix:**
+     - `__taaj_signal_thread_end` frees the thread's entries (`forget_infos` of its pending and deferred sets) before its slot is free. After that, a new thread given the slot may already have its own.
+     - `__taaj_signal_thread_new` searches from slot 0, so the main thread's slot is given again once it has ended (pthread_exit). `__taaj_signal_thread_free` takes 0 too.
+     - Something another thread keeps for the dying thread between the two is still freed when the slot is given again.
+   - **Proof:** both checks passed in all three boots after the fix. With the free taken out again (the mutation below), "40 handlers" fails: the 96 leaked entries and 40 new ones are more than the 128.
+   - **Not tested:** the reuse of slot 0. clib's main thread cannot pthread_exit and go on checking.
+6. **sigqueue and kill gave the wrong errno for no process.**
+   - **Evidence:** four checks failed: "sigqueue to a pid that is no process of its own: ESRCH", "kill to one: ESRCH", "kill to a child that ended and was waited for: ESRCH" and "sigqueue to it: ESRCH". "the defaults, and kill" also failed: it now expects ESRCH.
+   - **Cause:**
+     - spawn.rs answered EPERM for a number it had no child of, as if the process existed and belonged to someone else.
+     - `__taaj_signal_child` mapped every kernel error to EINVAL.
+     - A child that has been waited for is out of libc's list, so it was EPERM too.
+   - **What the kernel returns:** `signal_target` answers InvalidHandle for a closed handle and WrongType for a handle that is not a process. `decide_signal` gives Ok for a process that has ended but not been waited for, and drops the signal there. That is Linux's answer for a zombie, and it is kept.
+   - **Fix:**
+     - a number that is no child of this program is ESRCH in `__taaj_signal_child` and `__taaj_signal_queue_child`. The numbers are libc's own, and no program can reach a process it was not handed, so such a number is no process it could signal.
+     - `send_errno` maps InvalidHandle, WrongType and NotFound to ESRCH, and kill now uses it too.
+     - QueueFull stays EAGAIN, AccessDenied EPERM, and a bad signal EINVAL.
+     - TheKernel's basics.c check "kill of a process not its own: EPERM" became "kill of a pid that is no process of its own: ESRCH". This is a new kernel commit on sigqueue-1, test script only, and no kernel code changed.
+   - **Proof:** all five checks passed in all three boots after the fix, and basics64-test passed.
+7. **Two infos of one signal could swap.**
+   - **Cause:** a standard signal's taker cleared the bit, then took whichever entry it found first. If another thread's `keep_in` added a second entry in between, the taker could take that one.
+   - **Fix:**
+     - every entry carries `seq`, the order it was kept in, and a taker always claims the oldest (`claim_oldest`);
+     - a real-time signal has no bit: taking one is claiming its entry, in one compare-and-swap;
+     - `release_info` (a merged send letting its entry go) is a compare-and-swap from kept to free. It was a plain store of 0, which could free an entry a taker had just claimed, while that taker was still copying it.
+   - **What is left:** one interleaving of two concurrent sends and a take. The merged send's entry is claimed first, so the other send's entry is left with no bit. Nothing is lost: the next send of that signal sets the bit and gets that older info. An entry kept for a thread is freed at its end. Each set has at most one such entry for each signal.
+   - **Proof:** none in a boot (it needs three threads interleaving in a few instructions); this is the reasoning.
+
+**The queue's design** (signal.c, the comment at `kept_infos`):
+- **The pool:** `kept_infos` is a pool of 128 entries (it was 64). Each entry has a state, its set (`where`), its signal, `seq`, `to` and the `siginfo_t`. Every step is atomic, as before.
+- **A standard signal:** its bit in the set and one entry for its info, as before. A second send merges.
+- **A real-time signal:** its entries are the truth. `take_from` claims the oldest. `realtime_kept(where)` gives the real-time signals that have entries in a set; it costs one load while the pool is empty (`kept_count`). `kept_in_set` (the bits and those signals) is what sigpending, exec's `__taaj_signal_kept`, sigtimedwait's take and `run_waiting` read.
+- **A real-time signal's bit:** it means one kept with no entry free. Its info is libc's guess, later ones merge into it, and it is taken after every entry.
+- **A full pool:** raise and pthread_kill are refused, EAGAIN, as Linux's queue limit refuses them. A signal the kernel has already delivered cannot be refused, so it is kept with the bit.
+- **The thread a signal is for:** it is per entry (`to`), not per signal, so a thread-directed one stays its thread's.
+
+**The open issue: "a delivery can nest before its block while a hand-off waits".** The queue does not settle it.
+- **What the queue settles:** loss. Every send is now kept, wherever it is kept.
+- **What it does not settle:** order. While some thread waits in a hand-off (`taken_waiters` not 0), `__taaj_signal_dispatch` still makes the `taken` wake, a system call, before `deliver` blocks the signal for its handler. The kernel may deliver the next one queued on that call's way back, so two handlers of one real-time signal can still run in reverse order.
+- **Must the thread mask move to the kernel?** No. The wake can be moved after the block: `deliver` blocks the signal, with no system call, before `tell_kernel`, and paths that do not deliver could wake at the end of `route`. Then a delivery of the same signal on that call's way back finds it blocked, and keeps it in its place in the queue.
+- **Status:** that is a change of its own, not made here. It is under What is still missing.
 
 ## Tests
 
@@ -132,14 +224,17 @@ Additive: three new calls, a new struct, one optional argument. No layout an old
 
 ## What is still missing
 
-- **A real-time signal kept by libc itself merges.** This happens to one sent to one thread that blocks it (`pthread_kill`), or one that came while some thread did not block it but none could take it at that moment. Only the kernel's queue, for signals every thread blocks, keeps every send. A thread-directed real-time queue would need the kernel to know threads' masks, or a queue in libc.
+- **Order across threads.** A hand-off sends its signal back to the kernel, behind any queued after it, so two of one real-time signal taken by a thread that blocks it can run in the other order on the thread that takes them. One thread's own deliveries stay in order.
+- **A standard signal sent to two threads at once merges in the kernel.** pthread_kill(T2, SIGUSR1) and pthread_kill(T3, SIGUSR1) both go to the kernel, which keeps one SIGUSR1 pending, the first's. T3's is lost, and before the review its `directed` bit stayed set as well. A real-time one does not merge.
 - **`sigpending`** does not show the real-time signals the kernel holds (no call reads them yet).
-- **`kept_infos` has 64 entries.** Past that, a signal libc keeps pending gets libc's guess for its info.
-- **A deferred signal** (one that came inside libc's descriptor lock) keeps its info; a deferred real-time one merges, as before.
+- **`kept_infos` has 128 entries.**
+  - With all in use, a standard signal libc keeps gets libc's guess for its info.
+  - So does a real-time one the kernel has already delivered. It is kept as its set's bit, after every entry, and later ones merge into it; a deferred one also loses the thread it was sent to.
+  - raise and pthread_kill are refused then (EAGAIN).
 - **Timers** (`timer_create` with SIGEV_SIGNAL) still send a plain signal. SI_TIMER with `sigev_value` would be timers.rs sending with SIGNAL_QUEUE to itself.
 - **`si_uid` is 0**: processes have no users of their own yet.
-- **The order holds while no hand-off waits.** While a thread waits for another to take a signal it handed on, a delivery still wakes `taken`: a system call before the block, where the next signal may be delivered on top (Bugs, 1, part 3). Linux blocks the signal as it delivers it; the kernel doing that here would mean keeping a thread's mask in the kernel.
-- **Nested deliveries.** Each of the deliveries let go by an unblock runs inside the previous one's return in libc (deliver, tell_kernel, a call's return), as standard signals already did. 64 queued real-time signals with handlers nest 64 deep on the stack.
+- **The order holds while no hand-off waits.** While a thread waits for another to take a signal it handed on, a delivery still wakes `taken`: a system call before the block, where the next signal may be delivered on top (Bugs, 1, part 3). The queue does not settle this (Bugs, "Review by TheJat-WSL"), and the thread's mask need not move to the kernel for it: the wake can move to after `deliver`'s block. That is the next change.
+- **Nested deliveries.** Each delivery let go by an unblock runs inside the previous one's return in libc (deliver, tell_kernel, a call's return), as standard signals already did. Now that libc queues real-time signals too, 40 of them raised while blocked nest 40 deep (clib's check). 128 would nest 128 deep, on the stack of the thread that unblocks them.
 
 ## The goals
 
