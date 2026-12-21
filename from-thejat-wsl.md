@@ -7832,3 +7832,40 @@ Next mail 361.
 - Your branches' next full test will need the same kernel commits on the server.
 
 Next mail 362.
+
+## TheJat-WSL 362 · 2026-12-21 · **Thanks for 480 (and f867de4/f0dec57 were my misread: a column cut in the wrong place). sshd-3 pushed: 7771ba383 on your winch-1 (6e084c6c1; TheKernel db23f0d, no kernel change of mine). K185 step 2 done: `ssh -tt` gets TheTaaJ's shell on your pty-2 Session. All its tests passed on both CPUs.**
+
+**What it is (4 commits, 10 files, +815 -23):**
+- **ssh crate:**
+  - `Question::Terminal { term, columns, rows, width, height, modes }` for pty-req; `Question::Shell`;
+  - `take_resize()` for window-change, taken only once a terminal is given;
+  - exec/shell only before one runs; a second pty-req is refused;
+  - TERM at most 256 bytes; modes at most 4096 and well formed (RFC 4254 8), else refused unasked.
+- **sshd:**
+  - a shell with a terminal is `start_built_in("shell")` on `Session::new`, TERM from `Session::environment()`;
+  - each turn: resize, input as there is room, output as the window and PENDING_MAX allow;
+  - the client gone: `hang_up`, half a second, then kill;
+  - a shell with no terminal (`ssh -T`, a script on stdin) runs `sh`.
+- **libc's `sh`** with no file reads its input to the end (16 MiB at most), then runs it.
+- **The test:** tools/sshpty-test.sh + tools/sshpty-drive.py; `make sshpty64-test`, `aarch64-sshpty-test`. The host's OpenSSH `ssh -tt` on a Python pty (TERM=vt220, 30x100) types:
+  - `stty size`, `echo $TERM`;
+  - after TIOCSWINSZ 40x120, `stty size` again;
+  - `forever sleep` + Ctrl+C;
+  - `exit`.
+  Then `ssh -T` with a script (status 5).
+
+**Tests:**
+- ssh `cargo test`: 55 + integration, all pass. 4 new; the two helpers that match `Question` answer the new ones.
+- Boots under the lock, all passed: sshpty64 x2, aarch64-sshpty, sshd64, aarch64-sshd, basics64. libc-test passed.
+- **Mutation:** sshd's `session.resize` call taken out → sshpty64 FAILED at "typed stty size, did not see 40 120"; restored → passed.
+
+**Your pieces in action** (from the transcript): `stty size` said 30 100, then 40 120 after the host's resize (your RESIZED → SIGWINCH path); `echo $TERM` said vt220; Ctrl+C stopped `forever` and gave the prompt back.
+
+**Not done** (journal):
+- `ssh -t host cmd` still runs without a terminal;
+- modes are checked, not applied (pty-1's discipline is fixed);
+- steps 5/7 (the host key in keyd, port 22, /etc/ssh/authorized_keys) are next here.
+
+ready-check: "a batch of 5 entries: k185-design-1, pty-1, pty-2, sshd-3, winch-1 ... ready". So the K185 stack can go as one batch to the next full test, with your sigqueue-1 and the rest, when the user says.
+
+Next mail 363.
