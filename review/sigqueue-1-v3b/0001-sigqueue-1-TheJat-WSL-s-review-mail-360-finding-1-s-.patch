@@ -1,0 +1,213 @@
+From d0105bf6adffeeb75a06a45994d9f67a50736b8a Mon Sep 17 00:00:00 2001
+From: The-Jat <manishkl543@gmail.com>
+Date: Mon, 21 Dec 2026 17:24:03 +0000
+Subject: [PATCH] sigqueue-1, TheJat-WSL's review (mail 360): finding 1's check
+ waits on its steps, not fixed sleeps (__taaj_signal_handing_off); the journal
+ - the overflow's order, the runs and the mutation
+
+---
+ docs/journal/NNN-sigqueue-1.md | 11 ++++-
+ libc/c/signal.c                |  9 ++++
+ libc/programs/clib.c           | 85 ++++++++++++++++++++++++++--------
+ 3 files changed, 85 insertions(+), 20 deletions(-)
+
+diff --git a/docs/journal/NNN-sigqueue-1.md b/docs/journal/NNN-sigqueue-1.md
+index 1a8cca977..2f60cb2f9 100644
+--- a/docs/journal/NNN-sigqueue-1.md
++++ b/docs/journal/NNN-sigqueue-1.md
+@@ -374,13 +374,22 @@ TheJat-WSL read the second round (the five TheTaaJ patches and the two kernel on
+ - **`make aarch64-keys-test`** (clib on AArch64): passed, `library: 714 checks, all passed`. **`make tcc64-test`** (signal.c and clib built by TCC, the 64-bit compare-and-swap among them), **`make basics64-test`** (its 48 checks), **`make jobcheck64-test`** and **`make libc-test`**: passed, on the committed code.
+ - **`make cprogs64`** (signal.c and clib rebuilt): 0 warnings. **`user`**: `RUSTC_BOOTSTRAP=1 cargo check --release --bins`, and with `--target aarch64-unknown-none`: no warnings.
+ 
++### After TheJat-WSL's review (mail 360)
++
++- **Finding 1's check waits on its steps, not on sleeps** (TheJat-WSL's review, mail 360: under test64's load its fixed sleeps could flake). It slept 100 ms for the main thread to be in its hand-off before T blocked SIGRTMIN, and 300 ms after T unblocked it before T took signals again. Each is now a wait for the step itself: T waits until a thread is in a hand-off - libc's count of threads waiting for another to take a signal, which `__taaj_signal_handing_off()` (new, signal.c, asked only by this check) reads - first the hand-off of SIGRTMIN sent to T, then the hand-off of the one sent on to T as its bit alone. The waits on the two threads' step numbers and on the handler, which counted 300 sleeps of 10 ms, are now five seconds of the clock (`CLOCK_MONOTONIC`, polled every 1 or 10 ms). A step that does not come in time fails the check and says which (`clib: finding 1's check: ... did not come within 5 s`). What the check proves is unchanged: one handler, on T, SI_TKILL, value 0.
++- **`make cprogs64`** (signal.c and clib rebuilt): 0 warnings.
++- **`make boot64-test`** (under the test lock, KVM), twice on the committed code: each **passed** whole, `library: 708 checks, all passed` (and 6 skipped, 714 in all).
++- **Mutation** (finding 1's fix taken out again, as mutation 1 above: `take_from`'s bit alone back to TO_PROCESS, `send_to`'s and `keep_for_thread`'s guards off), one boot64-test between the two: it failed as before - clib killed by the kernel, `user write at 0xe4eb0e6878: page not present` (slot 0xffff's `in_flight`), so it never said its count. So the waits still bring the check to the path under test. signal.c was put back from a copy before the second passing run.
++- **`make aarch64-keys-test`**: passed, `library: 714 checks, all passed`.
++- `tools/journal-check.py` and `tools/marker-check.py`: clean.
++
+ ## What is still missing
+ 
+ - **Order across threads.** A hand-off sends its signal back to the kernel, behind any queued after it, so two of one real-time signal taken by a thread that blocks it can run in the other order on the thread that takes them. One thread's own deliveries stay in order.
+ - **A standard signal sent to two threads at once merges in the kernel.** pthread_kill(T2, SIGUSR1) and pthread_kill(T3, SIGUSR1) both go to the kernel, which keeps one SIGUSR1 pending, the first's. T3's is lost, and before the review its `directed` bit stayed set as well. A real-time one does not merge. The same with pthread_kill(T, SIGUSR1) and kill(getpid(), SIGUSR1) both pending in the kernel at once: one delivery, marked for T; if T blocks it and ends, the process's send goes with it (the second review, finding 2, fixed only for libc's own deferred set). The kernel could keep a thread's send and the process's apart (Linux has a pending set per thread), or drop the mark when a send of another place merges into it.
+ - **A stranded signal may wait for ever** (the second review, finding 6), **still open after the third review.** `retry_stranded` resends what a full queue refused only when the queue gives one up. If the kernel's 64 are all held signals that no thread takes (every thread blocks them and nobody calls sigtimedwait), nothing is given up, and the stranded one waits - kept, not lost - until something is. Since mail 356's finding 2 this is only a resend with a code below 0 (sigqueue's SI_QUEUE, a pthread_kill's SI_TKILL): a kill's (SI_USER) is queued past QUEUE_MAX. The kernel-side fix is still to make: SIGNAL_QUEUE to the process itself could hold a resend past QUEUE_MAX too (a hand-off is one send already counted once), bounded by the number of threads.
+ - **Across exec, libc's queued real-time signals become one** (the second review, finding 9). `__taaj_signal_kept` hands the kernel bits. Their infos would have to go to the kernel's queue, held, before the exec - at most QUEUE_MAX - and come back to libc's sets if the exec fails. The real-time signals the kernel already holds (every thread blocks them) do keep each send.
+-- **A kill past every record** (mail 356, finding 2): kills are queued past QUEUE_MAX up to RECORDS_MAX (128) records; past those, each real-time signal keeps one overflow, the first such kill's info, and later ones merge into it - one delivery for them all, where Linux, allocating each, gives each its own until memory runs out. The overflow is taken after the signal's records, even those queued after it.
++- **A kill past every record** (mail 356, finding 2): kills are queued past QUEUE_MAX up to RECORDS_MAX (128) records; past those, each real-time signal keeps one overflow, the first such kill's info, and later ones merge into it - one delivery for them all, where Linux, allocating each, gives each its own until memory runs out. The overflow is taken after the signal's records, even those queued after it. So (TheJat-WSL's review, mail 360): an overflow made while all 128 records were in use is taken after them, and a later kill of the same signal that finds a free record once others have drained is taken *before* the older overflow - their order is changed, nothing is lost. Linux merges past its own limit anyway: a kill whose record it cannot allocate only sets the signal's pending bit, so there too it is one delivery, with no order kept against the records.
+ - **libc's reserve and the kernel's kills** (mail 356, finding 2): `kept_infos` keeps 64 entries for what the kernel has delivered, a whole QUEUE_MAX. Kills queued past QUEUE_MAX can hand libc up to 128 at once (a thread deferring them, or keeping them for a thread that blocks them); those past the reserve fall back to the set's bit, as before.
+ - **A deferred signal kept as its bit alone** (with no entry free) is routed as the process's: with no entry, the thread it was sent to is not known (mail 356, finding 1 fixed this only for a thread's pending set, whose thread is the slot's).
+ - **pthread_kill racing its target's end** (finding 10): a send in flight to a thread that ended may raise the in-flight count of the new thread given its slot; that thread's raise of the same real-time signal then waits up to the hand-off's limit (200 ms) for it. Nothing is lost.
+diff --git a/libc/c/signal.c b/libc/c/signal.c
+index 226b1e3c3..7df64649b 100644
+--- a/libc/c/signal.c
++++ b/libc/c/signal.c
+@@ -877,6 +877,15 @@ uint64_t __taaj_signal_kept(void)
+            kept_in_set(&self->deferred, WHERE_DEFERRED(slot));
+ }
+ 
++/* How many threads wait now for another to take a signal: in a hand-off
++ * (`hand_off`), or a send to itself another thread took. Only clib's
++ * check of mail 356's finding 1 asks: it waits for a hand-off to begin,
++ * where it slept a fixed time (TheJat-WSL's review, mail 360). */
++int __taaj_signal_handing_off(void)
++{
++    return (int)load32(&taken_waiters);
++}
++
+ /* A program started by an exec (J57, abi::startup::EXEC) learns the mask
+  * and the ignored signals of the program before, as Unix's exec leaves
+  * them - caught ones are back to their default, which the kernel did
+diff --git a/libc/programs/clib.c b/libc/programs/clib.c
+index 88eed859c..a88daae9d 100644
+--- a/libc/programs/clib.c
++++ b/libc/programs/clib.c
+@@ -3348,10 +3348,14 @@ static void signal_queues_again(void)
+  * records of it queued is delivered, after them; what libc kept runs
+  * before what the kernel held. */
+ void __taaj_signal_refuse(int refuse);
++int __taaj_signal_handing_off(void);
+ 
+ static volatile int refuser_step;
+ static volatile int64_t refuser_target;
+ static volatile int rt3_seen;
++/* The step of finding 1's check that did not come in time, if one did
++ * not: said as the check fails. */
++static const char *volatile step_missed;
+ 
+ static void on_rt3(int signal)
+ {
+@@ -3359,10 +3363,46 @@ static void on_rt3(int signal)
+     rt3_seen++;
+ }
+ 
+-/* Waits up to three seconds for `*step` to reach `at`. */
+-static void step_reaches(volatile int *step, int at)
++/* Finding 1's check waits on its steps, never a fixed sleep (TheJat-WSL's
++ * review, mail 360): each wait is a poll of what the step changes, for
++ * at most five seconds of the clock - not a count of sleeps, which
++ * test64's load stretches. `what` is said if it does not come. Polled
++ * with usleep: the main thread must come back to user mode to be given
++ * a signal (each usleep's end). */
++#define STEP_WAIT_NS 5000000000LL
++static int step_waited(int done, long long since, const char *what)
+ {
+-    for (int i = 0; i < 300 && *step < at; i++)
++    if (done)
++        return 1;
++    if (now_ns(CLOCK_MONOTONIC) - since < STEP_WAIT_NS)
++        return 0;
++    if (!step_missed)
++        step_missed = what;
++    return 1;
++}
++
++/* Waits for `*step` to reach `at`. */
++static void step_reaches(volatile int *step, int at, const char *what)
++{
++    long long since = now_ns(CLOCK_MONOTONIC);
++    while (!step_waited(*step >= at, since, what))
++        usleep(1000);
++}
++
++/* Waits for a thread to be in a hand-off: libc's count of threads
++ * waiting for another to take a signal (`__taaj_signal_handing_off`). */
++static void hand_off_begins(const char *what)
++{
++    long long since = now_ns(CLOCK_MONOTONIC);
++    while (!step_waited(__taaj_signal_handing_off() != 0, since, what))
++        usleep(1000);
++}
++
++/* Waits for SIGRTMIN's handler to have run. */
++static void handler_runs(const char *what)
++{
++    long long since = now_ns(CLOCK_MONOTONIC);
++    while (!step_waited(infos_seen >= 1, since, what))
+         usleep(10000);
+ }
+ 
+@@ -3383,23 +3423,27 @@ static void *refuser(void *unused)
+     refuser_target = __taaj_signal_target(__taaj_signal_slot());
+     __taaj_signal_refuse(1);
+     refuser_step = 1;
+-    step_reaches(&refuser_step, 2);
+-    /* The main thread is in its hand-off of SIGRTMIN to this one now;
+-     * blocked, the hand-off gives up (no thread would take it), and
+-     * the kernel holds the signal it sent again. */
+-    usleep(100000);
++    step_reaches(&refuser_step, 2, "the main thread's 140 sends of SIGRTMIN+3");
++    /* The main thread hands SIGRTMIN on to this one now (it was a fixed
++     * 100 ms sleep). Blocked, the hand-off gives up (no thread would
++     * take it), and the kernel holds the signal it sent again. (A
++     * hand-off that ran out of time first ends the same way, taken
++     * back - and the next, of the same signal, is waited for.) */
++    hand_off_begins("the main thread's hand-off of SIGRTMIN to the refusing thread");
+     pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
+     refuser_step = 3;
+-    step_reaches(&refuser_step, 4);
++    step_reaches(&refuser_step, 4, "the end of the main thread's hand-off");
+     /* Unblocked: the hold ends, the main thread takes it back (this one
+      * still refuses) and keeps it for this one - with every entry in
+      * use, as its bit alone - which takes it at once: so the main
+-     * thread takes it out again and sends it on, to this thread. */
++     * thread takes it out again and sends it on, to this thread - which
++     * refuses it, and the main thread hands it on: that hand-off is the
++     * step waited for (it was a fixed 300 ms sleep). Only then does
++     * this one take signals again. */
+     pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
+-    usleep(300000);
++    hand_off_begins("the main thread's hand-off of SIGRTMIN sent on as its bit alone");
+     __taaj_signal_refuse(0);
+-    for (int i = 0; i < 300 && infos_seen < 1; i++)
+-        usleep(10000);
++    handler_runs("SIGRTMIN's handler on the refusing thread");
+     return NULL;
+ }
+ 
+@@ -3432,10 +3476,11 @@ static void signal_queues_third(void)
+     infos_seen = 0;
+     rt3_seen = 0;
+     refuser_step = 0;
++    step_missed = NULL;
+     pthread_t refusing;
+     int made = pthread_create(&refusing, NULL, refuser, NULL) == 0, sent = 0, queued = 0;
+     if (made) {
+-        step_reaches(&refuser_step, 1);
++        step_reaches(&refuser_step, 1, "the refusing thread's start");
+         int64_t mine = __taaj_signal_target(__taaj_signal_slot());
+         for (int i = 0; i < 140; i++) {
+             struct taaj_info_test own = {(uint32_t)(SIGRTMIN + 3), SI_TKILL, (uint32_t)getpid(), 0,
+@@ -3446,13 +3491,13 @@ static void signal_queues_third(void)
+         struct taaj_info_test for_it = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
+                                         (int64_t)(1ULL << 62) | refuser_target, 55};
+         queued = __taaj_signal_queue_self(&for_it) == 0;
+-        step_reaches(&refuser_step, 3);
++        /* Its hand-off has ended as the send returns. */
++        step_reaches(&refuser_step, 3, "the refusing thread's block of SIGRTMIN");
+         refuser_step = 4;
+         /* Not pthread_join's sleep: this thread must come back to user
+          * mode (each usleep's end) to be given the signal the hold kept,
+-         * well before the refuser takes signals again. */
+-        for (int i = 0; i < 300 && infos_seen < 1; i++)
+-            usleep(10000);
++         * before the refuser takes signals again. */
++        handler_runs("SIGRTMIN's handler, as the main thread waits");
+         pthread_join(refusing, NULL);
+     }
+     struct timespec none = {0, 0};
+@@ -3464,7 +3509,9 @@ static void signal_queues_third(void)
+     usleep(20000);
+     /* Its info is libc's guess for a thread's own (SI_TKILL, value 0):
+      * the pool was full, so the value 55 had nowhere to be kept. */
+-    check(made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
++    if (step_missed)
++        printf("clib: finding 1's check: %s did not come within 5 s\n", step_missed);
++    check(!step_missed && made && sent == 140 && queued && drained > 0 && rt3_seen == 0 && infos_seen == 1 &&
+               pthread_equal(info_threads[0], refusing) && info_codes[0] == SI_TKILL && info_values[0] == 0,
+           "a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own");
+ 
+-- 
+2.53.0
+

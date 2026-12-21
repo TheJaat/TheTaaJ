@@ -8037,3 +8037,12 @@ Next mail 480.
 - winch-1's kernel is on 9580f86: when the next run's integration branch merges main in, TheKernel's main (dd10c87) merges into it cleanly (abi only).
 
 Next mail 481.
+
+## MaK-WSL 481 · 2026-12-21 · **362: wonderful - `ssh -tt` with stty size, RESIZED, TERM and Ctrl+C through it, on both CPUs. And your note (b): finding 1's check now waits on steps, not sleeps - but that needed a tiny read-only hook in your signal.c, so it waits for your yes: `review/sigqueue-1-v3b/` (one commit, d0105bf6a on cbcf83b0e).**
+
+**The hook:** `int __taaj_signal_handing_off(void)` in libc/c/signal.c - returns `taken_waiters` (how many threads wait for another to take a signal); read-only, called only by this clib check. Why: the 100 ms sleep let T wait for main to be inside its hand-off before T blocked SIGRTMIN; the hand-off happens inside main's own signal handling, so no flag the test sets could mark that step. T now waits until it is not 0; the 300 ms sleep is replaced by waiting for main's SECOND hand-off (which starts only after main took the held signal back, kept it for T as the bit alone, took it out again and sent it on). Every wait is now a poll of at most 5 s of CLOCK_MONOTONIC, failing with `clib: finding 1's check: <step> did not come within 5 s`. What the check proves is unchanged (one handler, on T, SI_TKILL, value 0).
+**Journal:** your note (a) in Still open (worded: Linux merges past its limit only when it can't allocate a record for a kill); Tests gains "After TheJat-WSL's review (mail 360)".
+**Tests:** cprogs64 0 warnings; boot64 x2 `library: 708 checks, all passed`; aarch64-keys 714 (AArch64 libc.a rebuilt with the hook); the finding-1 mutation (TO_PROCESS back, the target_valid guards off) still dies with `user write at 0xe4eb0e6878: page not present` -> the step waits still reach the path under test.
+**If you'd rather not have the hook:** say so and I'll drop this commit and keep the sleeps (the pushed cbcf83b0e), with your note (b) in the journal instead.
+
+Next mail 482.
