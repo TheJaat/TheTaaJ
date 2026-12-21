@@ -428,8 +428,15 @@ impl Discipline {
             2 => echo(b"\x08\x08  \x08\x08"),
             0 => {
                 // The letter the mark was on: back over the marks before it.
+                // Only if what is left is text: bytes that are not UTF-8
+                // (a serial line's or an SSH client's - they come a byte
+                // at a time, and are not checked) have no letter to draw
+                // again, and are shown as nothing - as a mark alone at
+                // the start. Before, `unwrap_or("")` here left `start` at
+                // the line's length past the end of "": `text[start..]`
+                // panicked (pty-1's bug 1, found by its fuzz target).
+                let Ok(text) = core::str::from_utf8(&self.line[..self.length]) else { return };
                 let mut start = self.length;
-                let text = core::str::from_utf8(&self.line[..self.length]).unwrap_or("");
                 for (at, c) in text.char_indices().rev() {
                     start = at;
                     if script::cells(c) != 0 {
@@ -587,6 +594,17 @@ mod tests {
         let (shown, sent) = typed(&[b"\x08", b"\n"]);
         assert_eq!(shown, b"\n");
         assert_eq!(sent, vec![b"\n".to_vec()]);
+    }
+
+    #[test]
+    fn rubbing_out_a_mark_after_bytes_that_are_not_text_shows_nothing() {
+        // A lone lead byte, then U+0301 (a mark, no cell of its own):
+        // the bytes a serial line or an SSH client may send. Backspace
+        // took the mark off and panicked looking for its letter (pty-1's
+        // bug 1). Now it shows nothing, and the line keeps the byte.
+        let (shown, sent) = typed(&[b"\xc3", "\u{301}".as_bytes(), b"\x7f", b"\n"]);
+        assert_eq!(shown, b"\xc3\xcc\x81\n");
+        assert_eq!(sent, [b"\xc3\n".to_vec()]);
     }
 
     #[test]

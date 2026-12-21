@@ -68,6 +68,7 @@ name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "aac",
+ "abi",
  "acpi",
  "bluetooth",
  "crypto",
@@ -75,6 +76,7 @@ dependencies = [
  "flac",
  "hid",
  "image",
+ "input",
  "kernel64",
  "midi",
  "mp3",
@@ -106,6 +108,19 @@ dependencies = [
 [[package]]
 name = "image"
 version = "0.1.0"
+
+[[package]]
+name = "imedict"
+version = "0.1.0"
+
+[[package]]
+name = "input"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "imedict",
+ "script",
+]
 
 [[package]]
 name = "kernel64"

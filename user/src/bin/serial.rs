@@ -187,8 +187,6 @@ mod ns16550 {
     }
 }
 
-/// Shows `text` (terminal bytes, as the display takes them). A form
-/// feed clears the PC's screen; a terminal is asked to in its own way.
 /// The next display message, and the channel that came with it if it
 /// is a SIZE question (K44). Any other handles are closed: a message
 /// whose handles found no room would stay at the head of the queue,
@@ -205,18 +203,13 @@ fn receive(channel: Handle, message: &mut [u8]) -> Result<(usize, Option<Handle>
     Ok((n, keep.then_some(handles[0])))
 }
 
+/// Shows `text` (terminal bytes, as the display takes them). A form
+/// feed clears the PC's screen; a terminal is asked to in its own way.
 fn show(text: &[u8]) {
-    for piece in text.split_inclusive(|&byte| byte == 0x0C) {
-        match piece.split_last() {
-            Some((0x0C, before)) => {
-                let _ = taaj::debug_write(before);
-                let _ = taaj::debug_write(b"\x1b[2J\x1b[H");
-            }
-            _ => {
-                let _ = taaj::debug_write(piece);
-            }
-        }
-    }
+    // Shared with the SSH pty (pty-1), whose far end is a terminal too.
+    input::serial::form_feeds_cleared(text, &mut |piece: &[u8]| {
+        let _ = taaj::debug_write(piece);
+    });
 }
 
 fn main() -> i64 {
@@ -359,7 +352,7 @@ fn main() -> i64 {
                 // of. The far end may be bigger; a program that lays out a
                 // screen fits in it.
                 Ok((1, Some(answer_to))) if message[0] == abi::display::SIZE => {
-                    let _ = taaj::send(answer_to, &abi::display::size_answer(80, 24), &[]);
+                    let _ = taaj::send(answer_to, &abi::display::size_answer(input::serial::COLUMNS_UNKNOWN, input::serial::ROWS_UNKNOWN), &[]);
                     let _ = taaj::close(answer_to);
                 }
                 Ok((n, _)) if n == 9 && message[0] == abi::display::STALL => {
