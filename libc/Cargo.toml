@@ -25,11 +25,6 @@ gui = { path = "../gui" }
 # (K177): their C names, include/taaj/crypto.h.
 crypto = { path = "../crypto", features = ["c", "audited"] }
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-lto = true
-panic = "abort"
-opt-level = "s"
-codegen-units = 1
+# The profiles are in .cargo/config.toml (repro-1): this crate is a
+# member of the workspace at the tree's top (../Cargo.toml says why),
+# and a member's own [profile] would be ignored.

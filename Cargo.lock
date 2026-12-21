@@ -168,6 +168,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel64"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "console",
+ "e1000",
+ "heap",
+ "virtio",
+]
+
+[[package]]
 name = "keyring"
 version = "0.1.0"
 dependencies = [
@@ -283,6 +294,18 @@ dependencies = [
 [[package]]
 name = "syslog"
 version = "0.1.0"
+
+[[package]]
+name = "taaj-libc"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "crypto",
+ "gfx",
+ "gui",
+ "heap",
+ "user",
+]
 
 [[package]]
 name = "taajfs"
