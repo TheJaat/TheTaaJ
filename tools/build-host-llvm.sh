@@ -33,9 +33,9 @@ JOBS=${1:-$(nproc)}
 # Linking LLVM's tools takes a few GB each: two at a time fit in 15 GB.
 LINK_JOBS=${LINK_JOBS:-2}
 
-TOOLS="clang lld llvm-tblgen clang-tblgen lldb-tblgen llc llvm-mc llvm-ar llvm-ranlib llvm-objcopy llvm-strip llvm-nm llvm-readelf llvm-objdump llvm-config"
+TOOLS="clang lld llvm-tblgen clang-tblgen llc llvm-mc llvm-ar llvm-ranlib llvm-objcopy llvm-strip llvm-nm llvm-readelf llvm-objdump llvm-config"
 done_already() {
-    for tool in clang ld.lld llvm-tblgen clang-tblgen lldb-tblgen llc llvm-mc llvm-ar llvm-objcopy; do
+    for tool in clang ld.lld llvm-tblgen clang-tblgen llc llvm-mc llvm-ar llvm-objcopy; do
         [ -x "$PREFIX/bin/$tool" ] || return 1
     done
     "$PREFIX/bin/clang" --version | grep -q "^clang version $VERSION\$"
@@ -82,13 +82,11 @@ cmake -G "$GENERATOR" -S "$SOURCE/llvm" -B "$BUILD" \
     -DCMAKE_C_COMPILER="$(command -v clang-18 || command -v clang)" \
     -DCMAKE_CXX_COMPILER="$(command -v clang++-18 || command -v clang++)" \
     -DLLVM_USE_LINKER=lld \
-    -DLLVM_ENABLE_PROJECTS="clang;lld;lldb" \
+    -DLLVM_ENABLE_PROJECTS="clang;lld" \
     -DLLVM_TARGETS_TO_BUILD="X86;AArch64" \
     -DLLVM_ENABLE_ASSERTIONS=OFF \
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
     -DCLANG_INCLUDE_TESTS=OFF \
-    -DLLDB_INCLUDE_TESTS=OFF -DLLDB_ENABLE_PYTHON=OFF -DLLDB_ENABLE_LUA=OFF -DLLDB_ENABLE_LIBEDIT=OFF \
-    -DLLDB_ENABLE_CURSES=OFF -DLLDB_ENABLE_LZMA=OFF -DLLDB_ENABLE_LIBXML2=OFF -DLLDB_ENABLE_FBSDVMCORE=OFF \
     -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF \
     -DLLVM_PARALLEL_LINK_JOBS="$LINK_JOBS" \
     -DLLVM_INSTALL_UTILS=ON \
@@ -103,9 +101,7 @@ cmake --build "$BUILD" -j "$JOBS" --target install-clang install-clang-resource-
     install-llvm-ar install-llvm-ranlib install-llvm-objcopy install-llvm-strip \
     install-llvm-nm install-llvm-readelf install-llvm-objdump install-llvm-config
 mkdir -p "$PREFIX/bin"
-# lldb-tblgen (K262): LLDB's options and properties tables, for
-# TheTaaJ's LLDB (tools/build-llvm.py). Only it of LLDB is built here.
-cp -f "$BUILD/bin/clang-tblgen" "$BUILD/bin/llvm-tblgen" "$BUILD/bin/lldb-tblgen" "$PREFIX/bin/"
+cp -f "$BUILD/bin/clang-tblgen" "$BUILD/bin/llvm-tblgen" "$PREFIX/bin/"
 for alias in clang++ clang-cpp; do
     [ -e "$PREFIX/bin/$alias" ] || ln -sf clang "$PREFIX/bin/$alias"
 done
