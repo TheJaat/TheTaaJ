@@ -222,6 +222,36 @@ TheJat-WSL, whose files libc's signal files are, reviewed the libc commit (f33c9
 
   Restored: the third run above.
 
+### After TheJat-WSL's review (mail 350)
+
+- **clib's new checks**: 8 in `signal_queues` and 2 in `child_infos` (691 to 701), each one `check(...)`. One existing check was changed: the kill of "the defaults, and kill" now expects ESRCH. The checks are:
+  - 5 SIGRTMIN sent while the thread defers them (the test hook): 5 handlers after, with their values, in order;
+  - raise(SIGRTMIN) twice while blocked: two handlers;
+  - pthread_kill(T2, SIGRTMIN) twice, deferred by T2 and then kept for it: both run on T2;
+  - a hand-off a full queue refuses: run on the thread that would take it, once a take has made room;
+  - eight threads ended with 12 signals each kept: a blocked raise after still has its info (SI_TKILL), and 40 raise(SIGRTMIN) while blocked run 40 handlers;
+  - sigqueue and kill to a pid that is no process of its own: ESRCH;
+  - kill and sigqueue to a child that has been waited for: ESRCH.
+- **Before the fix** (the checks' commit, 51956713e, on f33c9fa35), boot64-test reported `library: 11 of 701 checks failed`: the 10 new checks and the changed one. Every other check passed.
+- **`make boot64-test`** (under the test lock, KVM), three runs after the fix: each **passed** whole, with `library: 701 checks, all passed` (and 6 skipped, 707 in all).
+- **`make aarch64-keys-test`**: passed, `library: 707 checks, all passed`.
+- **`make basics64-test`** (basics.c's ESRCH): passed, its 48 checks. **`make jobcheck64-test`**, **`make libc-test`** and **`make tcc64-test`** (signal.c and clib built by TCC): passed.
+- **`make cprogs64`**: 0 warnings. **`user`**: `RUSTC_BOOTSTRAP=1 cargo check --release --bins`, and with `--target aarch64-unknown-none`: no warnings.
+- **Mutation A** (the FIFO back to one bit: `is_realtime` answers 0, so a real-time signal libc keeps is kept as a standard one): boot64-test reported `library: 4 of 701 checks failed`:
+  - "5 SIGRTMIN deferred ...";
+  - "raise(SIGRTMIN) twice while blocked ...";
+  - "pthread_kill(T2, SIGRTMIN) twice: both run on T2";
+  - "and 40 raise(SIGRTMIN) while blocked: 40 handlers".
+- **Mutations B and C** in one boot:
+  - B: a deferred entry's thread forgotten, so it is routed as the process's;
+  - C: a thread's end frees nothing.
+
+  `library: 2 of 701 checks failed`:
+  - "pthread_kill(T2, SIGRTMIN) twice: both run on T2", which is B: the queue alone does not keep a send its thread's;
+  - "and 40 raise(SIGRTMIN) while blocked: 40 handlers", which is C: 96 leaked and 40 more do not fit in 128.
+
+  Both were restored, and tcc64-test and cprogs64 ran after on the restored file. The three passing runs above were made before the mutations, on the committed code.
+
 ## What is still missing
 
 - **Order across threads.** A hand-off sends its signal back to the kernel, behind any queued after it, so two of one real-time signal taken by a thread that blocks it can run in the other order on the thread that takes them. One thread's own deliveries stay in order.
