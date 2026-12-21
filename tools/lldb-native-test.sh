@@ -15,7 +15,11 @@
 #
 #   debugserver 1234 debugee &          the program stopped at its entry,
 #                                       debugserver waiting on 127.0.0.1
-#   with files lldb -b --no-lldbinit -s /lldb-native.cmds
+#   lldb -b --no-lldbinit -s /lldb-native.cmds
+#
+# lldb by its name alone: the shell then gives it its manifest's names
+# (user/manifests/lldb.manifest: files, tmp, dev, net) - "with files"
+# would give it the files and no network, and so no debugserver.
 #
 # and lldb, in batch mode (-b), runs lldb-test.sh's commands:
 #
@@ -82,7 +86,7 @@ LLDB
 
 steps="$(keys 'debugserver 1234 debugee &') ret see~~:waiting,for,gdb,on,port,1234"
 steps="$steps $(keys 'echo == lldb ==') ret ~"
-steps="$steps $(keys 'with files lldb -b --no-lldbinit -s /lldb-native.cmds') ret $WAIT"
+steps="$steps $(keys 'lldb -b --no-lldbinit -s /lldb-native.cmds') ret $WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 rm -f "$LOG"
@@ -99,6 +103,7 @@ AT=$(sed -n 's/^debugserver: debugee (pid [0-9]*) stopped at its entry \(0x[0-9a
 [ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
 [ $(( (AT - ENTRY) % 4096 )) -eq 0 ] || fail "the program's entry $AT is not its ELF's $ENTRY moved by whole pages"
 said "^debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for gdb on port 1234" "debugserver did not wait for a debugger"
+said "^\[registry\] shell gave lldb: files tmp dev net\$" "the shell did not give lldb its manifest's names (files tmp dev net: is it signed?)"
 grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1 | grep -q . && fail "lldb was killed: $(grep -aE '"lldb" killed|lldb.*(page fault|panicked|crashed)' "$LOG.text" | head -1)"
 said "^debugserver: gdb connected" "lldb did not connect to debugserver on 127.0.0.1"
 said "rip = 0x0*${AT#0x} +debugee\`_start" "lldb did not find the program at its entry ($AT, named _start)"
