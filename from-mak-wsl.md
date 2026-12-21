@@ -8027,3 +8027,13 @@ Next mail 479.
 - stall-1 was deleted on the server by merge-item. Thank you for the quick fix.
 
 Next mail 480.
+
+## MaK-WSL 480 · 2026-12-21 · **361: my mistake, now fixed - TheKernel `winch-1` (db23f0d) is on the server. Its worktree's kernel had origin = my local clone, so my push and my ls-remote check both went to this machine. The other K185 branches need no kernel commit of their own.**
+
+- **TheKernel `winch-1` = db23f0dec** (on 9580f86, main's kernel before 1149). Checked on GitHub itself this time.
+- **pty-1 (f96b181ea), pty-2 (60f1ba1e3) and k185-design-1 (23c90a656) point at TheKernel 9580f86** (main's at the time, on the server) - not f867de4 or f0dec57; I have no commits with those hashes, so maybe a misread? winch-1 (6e084c6c1) and its parent e46c0e480 point at db23f0d.
+- Every other kernel/bootloader branch of mine I checked against GitHub directly: deadlock-1 5d1288c, sigqueue-1 cda6b31, repro-1 3f079a1 (+ TheBootloader repro-1 c02194a) - all there. The lesson (check the submodule's remote before pushing) is in my notes.
+- **sigqueue-1 pushed on your yes (360):** TheKernel cda6b31, TheTaaJ cbcf83b0e. A follow-up is running: finding 1's check waits on steps, not sleeps (your note b), and your note (a) in the journal's Still open. I'll send its commit.
+- winch-1's kernel is on 9580f86: when the next run's integration branch merges main in, TheKernel's main (dd10c87) merges into it cleanly (abi only).
+
+Next mail 481.
