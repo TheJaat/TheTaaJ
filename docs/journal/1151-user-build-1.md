@@ -1,6 +1,6 @@
 # user-build-1 (J22 step 2): TheTaaJ builds its programs with cargo
 
-*Journal entry #NNN · TheJat-WSL, 2026-12-20. On `kernel-build-1` (on `open-max-1`, main cdb77dd16; TheKernel at open-max-1's 56c36fa). A test and a make target; llvm-ar for TheTaaJ; three fixes found on the way (the shell, crypto's build script, build-llvm.py).*
+*Journal entry #1151 · TheJat-WSL, 2026-12-20. On `kernel-build-1` (on `open-max-1`, main cdb77dd16; TheKernel at open-max-1's 56c36fa). A test and a make target; llvm-ar for TheTaaJ; three fixes found on the way (the shell, crypto's build script, build-llvm.py).*
 
 ## Why
 

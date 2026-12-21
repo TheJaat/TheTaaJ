@@ -1156,6 +1156,11 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1146 | [k232-design-1 (K232): high-DPI, several monitors, touch - a design note before any code](1146-k232-design-1.md) | written | `3f1591a4` (TheKernel `9580f86`) |
 | 1147 | [Every line of `devices/` run by its host tests again (devices-cover-1)](1147-devices-cover-1.md) | written | `b77830a0` (TheKernel `9580f86`) |
 | 1148 | [Three test scripts that full-1222 outgrew, and suspend64 left known-failing (fix1222-scripts-1)](1148-fix1222-scripts-1.md) | written | `f7ea6f0f` (TheKernel `9580f86`) |
+| 1149 | [open-max-1 (K264, J22): 256 descriptors a program](1149-open-max-1.md) | written | `de97e6bb` (TheKernel `56c36fa`) |
+| 1150 | [kernel-build-1 (J22 step 1): TheTaaJ builds its kernel with cargo](1150-kernel-build-1.md) | written | `3e95aa91` (TheKernel `56c36fa`) |
+| 1151 | [user-build-1 (J22 step 2): TheTaaJ builds its programs with cargo](1151-user-build-1.md) | written | `3c2ecf74` (TheKernel `56c36fa`) |
+| 1152 | [k262-2 (K262 step 2): LLDB runs on TheTaaJ](1152-k262-2.md) | written | `34d3a604` (TheKernel `56c36fa`) |
+| 1153 | [j110-1 (J110): AArch64's LLVM and rustc tests back in test64](1153-j110-1.md) | written | `4c0844ec` (TheKernel `56c36fa`) |
 
 ## How to run what the entries describe
 
