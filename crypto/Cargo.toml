@@ -15,6 +15,12 @@ audited = []
 
 [dependencies]
 
+# TheTaaJ's own system (J15's std, ports/rust): hw.rs leaves its routines
+# to libc.a there. rustc does not know the name, and says so in every
+# build without this.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("taaj"))'] }
+
 # The timing check (K179) compares both suites.
 [[example]]
 name = "constant_time"

@@ -1334,6 +1334,38 @@ pub(crate) mod tests {
         assert_eq!(contents(&mut remount(s), "new"), b"\0\0\0");
     }
 
+    /// A file grown by truncate is sparse (selfbuild-5): ftruncate - std's
+    /// `File::set_len` - on TheTaaJ makes holes, not blocks of zeros, so
+    /// tfstool's mkfs on TheTaaJ makes a 128 MiB run disk without taking
+    /// 128 MiB, as on the host. Here an image as big as the whole volume
+    /// (the most a file may be on version 8 and later: `max_file_size`,
+    /// holes or not - one block more is TooBig), then one block written in
+    /// its middle, as tfstool writes.
+    #[test]
+    fn a_file_grown_by_truncate_takes_no_blocks_for_its_zeros() {
+        const BLOCK_SIZE: usize = taajfs::format::BLOCK_SIZE;
+        let mut s = fresh();
+        let free = s.free_blocks();
+        let image = u64::from(BLOCKS) * BLOCK_SIZE as u64;
+        assert_eq!(s.truncate("too.img", image + 1), Err(Status::TooBig));
+        s.truncate("disk.img", image).unwrap();
+        assert_eq!(s.size("disk.img"), Ok(image));
+        let made = free - s.free_blocks();
+        assert!(made < 8, "a grown file of {BLOCKS} blocks took {made} of the {free} free");
+        let block = [0x5Au8; BLOCK_SIZE];
+        let middle = image / 2;
+        s.write("disk.img", middle, &block).unwrap();
+        let written = free - s.free_blocks();
+        assert!(written < made + 4, "one block written took {} blocks", written - made);
+        let mut s = remount(s);
+        assert_eq!(s.size("disk.img"), Ok(image));
+        let mut out = vec![0xFFu8; 3 * BLOCK_SIZE];
+        assert_eq!(s.read("disk.img", middle - BLOCK_SIZE as u64, &mut out), Ok(3 * BLOCK_SIZE));
+        assert!(out[..BLOCK_SIZE].iter().all(|&b| b == 0), "the hole before reads as zeros");
+        assert_eq!(&out[BLOCK_SIZE..2 * BLOCK_SIZE], &block[..]);
+        assert!(out[2 * BLOCK_SIZE..].iter().all(|&b| b == 0), "the hole after reads as zeros");
+    }
+
     #[test]
     fn refusals_change_nothing() {
         let mut s = fresh();

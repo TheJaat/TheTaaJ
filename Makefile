@@ -3953,6 +3953,15 @@ STD_A64_LOG   = $(BUILD_DIR)/aarch64/std.log
 rust-std:
 	@sh tools/build-std.sh
 
+# rust-std-libs ARCH LIBC_DIR CXX_DIR: the libraries a std program for
+# ARCH links with, in RUST_STD_DIR/ARCH (below; rust-hello's, and the disk
+# tools' since selfbuild-5).
+define rust-std-libs
+	@mkdir -p $(RUST_STD_DIR)/$(1)
+	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
+	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
+	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+endef
 # rust-hello ARCH LIBC_DIR CXX_DIR: rusthello for ARCH, linked as a C++
 # program is (user/cxx.ld, which keeps the unwind tables), with LIBC_DIR's
 # libc.a (its -lm, -lrt and -lpthread empty: all of it is in libc.a) and
@@ -3960,10 +3969,7 @@ rust-std:
 # and panics use - one, the same as C++ programs': a stand-in in libc
 # clashed with it).
 define rust-hello
-	@mkdir -p $(RUST_STD_DIR)/$(1)
-	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
-	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
-	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+	$(call rust-std-libs,$(1),$(2),$(3))
 	@# cargo does not see libc.a change (it is only -L'd): a libc.a newer than
 	@# the program, and cargo's copy of the program goes, so it is linked
 	@# again - never left linked with an older C library (hardfloat-1).
@@ -5261,11 +5267,18 @@ endif
 	@echo "repro-disk-test passed"
 
 # The disks of one place (repro-disk-test; REPRO_DISK_AT, a directory).
-repro-disks:
-	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make repro-disks REPRO_DISK_AT=DIR (repro-disk-test runs it)"; exit 2; }
+# repro-test-disk: its test.disk alone (diskbuild-test's reference).
+define repro-test-disk
+	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make $@ REPRO_DISK_AT=DIR (repro-disk-test and diskbuild-test run it)"; exit 2; }
 	@mkdir -p $(REPRO_DISK_AT)
 	$(call make-test-disk,$(REPRO_DISK_AT)/test.disk)
 	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
+endef
+.PHONY: repro-test-disk
+repro-test-disk:
+	$(repro-test-disk)
+repro-disks:
+	$(repro-test-disk)
 	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
 	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
 	@for program in $(DISK_PROGRAMS); do \
@@ -5280,6 +5293,88 @@ repro-disks:
 	$(call sign-run-disk,$(REPRO_DISK_AT)/run.disk)
 	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
 	@$(TFSTOOL_RS) gpt $(REPRO_DISK_AT)/gpt.disk $(REPRO_DISK_AT)/test.disk
+
+# tfstool and pkgtool for TheTaaJ (selfbuild-5, J97/J25 step 5): both
+# built with Rust's std for TheTaaJ (J15, rust-std), as rusthello is - the
+# same libraries (rust-std-libs), the same target - and through
+# tools/rustc-remap.sh, so that neither says where it was built. In a
+# target directory of their own, under the std's stamp, beside
+# rusthello's. Each is then RUST_STD_DIR/NAME-ARCH, checked by
+# tools/disktools-check.sh: a static TheTaaJ program, with TheTaaJ's libc,
+# none of this machine's paths in it.
+DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
+.PHONY: disktools64 disktools-aarch64
+define disk-tools
+	$(call rust-std-libs,$(1),$(2),$(3))
+	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in tfstool-rs/tfstool pkgtool/pkgtool; do \
+	    name=$${tool#*/}; built=$(abspath $(DISKTOOLS_DIR))/$$stamp/$(1)-unknown-taaj/release/$$name; \
+	    [ $(RUST_STD_DIR)/$$name-$(1) -nt $(2)/libc.a ] || rm -f $$built; \
+	    echo "  CARGO   $$name for $(1)-unknown-taaj"; \
+	    (cd tools/$${tool%/*} && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc RUSTC_WRAPPER=$(abspath tools/rustc-remap.sh) \
+	        RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
+	        $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	        --target $(abspath ports/rust/$(1)-unknown-taaj.json) --target-dir $(abspath $(DISKTOOLS_DIR))/$$stamp) || exit 1; \
+	    cp $$built $(RUST_STD_DIR)/$$name-$(1) || exit 1; \
+	done
+	@tools/disktools-check.sh $(1) $(RUST_STD_DIR)/tfstool-$(1) $(RUST_STD_DIR)/pkgtool-$(1)
+endef
+
+disktools64: rust-std libc64 cxx64
+	$(call disk-tools,x86_64,$(C_BIN),$(CXX_X86_DIR))
+
+disktools-aarch64: rust-std cprogs-aarch64 cxx-aarch64
+	$(call disk-tools,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
+
+# TheTaaJ makes a disk the host made, byte for byte (selfbuild-5): the
+# test disk of repro-disks (make-test-disk in the reproducible mode, with
+# one signing key) made on TheTaaJ by its own tfstool and pkgtool.
+# tools/diskbuild-plan.sh writes the recipe's inputs and its tfstool and
+# pkgtool commands out as a script (make-disk.sh) in DISKBUILD_DIR/plan;
+# diskbuild-plan-test runs that script on the host with the host's tools
+# and compares its disk with repro-test-disk's (host only, about a
+# minute: the plan must be the recipe, or the boot test means nothing).
+# diskbuild-test (x86_64, a boot) does that first, then puts the plan, the
+# two tools for TheTaaJ and the key on a test disk; TheTaaJ runs
+# make-disk.sh there in the mode (tools/diskbuild-test.sh), and its
+# test.disk is compared with the host's (tools/repro-disk-compare.sh).
+# The boot disk: 256 MiB - the plan (the programs and their manifests),
+# the two tools, the 32 MiB disk made, its packages' directory, and room
+# for copy-on-write while tfstool writes the disk made a block at a
+# time. Not in test64: a night's test.
+DISKBUILD_DIR    = $(BUILD_DIR)/diskbuild
+DISKBUILD_LOG    = $(BUILD_DIR)/diskbuild.log
+DISKBUILD_BLOCKS = 65536
+.PHONY: diskbuild-plan diskbuild-plan-test diskbuild-test
+diskbuild-plan:
+	@[ -n "$(SOURCE_DATE_EPOCH)" ] || { echo "FAIL: $@ needs SOURCE_DATE_EPOCH (a git checkout, or given)"; exit 1; }
+	@rm -rf $(DISKBUILD_DIR) && mkdir -p $(DISKBUILD_DIR)
+	@$(PKGTOOL) key $(DISKBUILD_DIR)/signing > /dev/null
+	@$(MAKE) --no-print-directory repro-test-disk REPRO_DISKS=yes SIGNING_KEY=$(DISKBUILD_DIR)/signing REPRO_DISK_AT=$(DISKBUILD_DIR)/host
+	@sh tools/diskbuild-plan.sh $(DISKBUILD_DIR)/plan $(USER_BIN) $(C_BIN) $(DISKBUILD_DIR)/signing $(TEST_DISK_BLOCKS) $(PACKAGE_VERSION) \
+	    "$(DISK_PROGRAMS)" "$(C_PROGRAMS)" "$(TZ_TEST_ZONES)"
+
+# The plan run on the host, in a copy (the plan itself goes to TheTaaJ
+# as it was written), its disk compared with repro-test-disk's.
+define diskbuild-plan-on-host
+	@rm -rf $(DISKBUILD_DIR)/on-host && cp -r $(DISKBUILD_DIR)/plan $(DISKBUILD_DIR)/on-host
+	@cd $(DISKBUILD_DIR)/on-host && TAAJ_REPRODUCIBLE=1 TFSTOOL=$(abspath $(TFSTOOL_RS)) PKGTOOL=$(abspath $(PKGTOOL)) sh make-disk.sh
+	@tools/repro-disk-compare.sh $(DISKBUILD_DIR)/host/test.disk $(DISKBUILD_DIR)/on-host/test.disk
+	@rm -rf $(DISKBUILD_DIR)/on-host
+endef
+
+diskbuild-plan-test: user64 cprogs64 tfstool-rs
+	@$(MAKE) --no-print-directory diskbuild-plan
+	$(diskbuild-plan-on-host)
+	@echo "diskbuild-plan-test passed"
+
+diskbuild-test: iso64 user64 cprogs64 tfstool-rs disktools64
+	@$(MAKE) --no-print-directory diskbuild-plan
+	$(diskbuild-plan-on-host)
+	$(call make-test-disk,$(DISKBUILD_LOG).disk,$(DISKBUILD_BLOCKS))
+	$(call sign-disk-for,$(DISKBUILD_LOG).disk,tfstool=$(RUST_STD_DIR)/tfstool-x86_64 pkgtool=$(RUST_STD_DIR)/pkgtool-x86_64)
+	@TFSTOOL=$(TFSTOOL_RS) tools/diskbuild-test.sh $(ISO64_IMG) $(DISKBUILD_LOG).disk $(DISKBUILD_LOG) \
+	    $(RUST_STD_DIR)/tfstool-x86_64 $(RUST_STD_DIR)/pkgtool-x86_64 $(DISKBUILD_DIR)/plan $(DISKBUILD_DIR)/host/test.disk
+	@echo "diskbuild-test passed"
 
 # The same bytes from any checkout (repro-1, J25/J97's host half): the
 # tree copied to two places and built twice there from nothing, every

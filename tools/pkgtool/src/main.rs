@@ -47,7 +47,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::process::ExitCode;
 
 use crypto::Audited;
@@ -189,9 +188,10 @@ fn signing_rnd() -> Result<[u8; 32], String> {
     }
 }
 
-/// `out` filled from the host's random source.
+/// `out` filled from the system's random source (tfstool::random:
+/// /dev/urandom on the host, getrandom on TheTaaJ).
 fn random(out: &mut [u8]) -> Result<(), String> {
-    fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(out)).map_err(|error| format!("no random bytes: {error}"))
+    tfstool::random::fill(out).map_err(|error| format!("no random bytes: {error}"))
 }
 
 /// A private key's file: an Ed25519 seed (32 bytes) or a hybrid key's

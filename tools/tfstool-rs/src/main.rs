@@ -646,8 +646,7 @@ fn gpt(disk: &str, image: &str, esp: Option<&str>) -> Result<ExitCode, String> {
         repro::guid_seed(&[&volume, esp_image.as_deref().unwrap_or(&[])])
     } else {
         let mut random = [0u8; 48];
-        File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut random))
+        tfstool::random::fill(&mut random)
             .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
         random
     };
@@ -797,10 +796,11 @@ fn volume_id_option(options: &[&str], image: &str) -> Result<Option<[u8; 16]>, S
     }
 }
 
-/// 16 random bytes from the host (/dev/urandom, as getrandom).
+/// 16 random bytes from the system (tfstool::random: /dev/urandom on
+/// the host, getrandom on TheTaaJ).
 fn random_volume_id() -> Result<[u8; 16], String> {
     let mut id = [0u8; 16];
-    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
+    tfstool::random::fill(&mut id).map_err(|e| format!("no random bytes for a volume id: {e}"))?;
     Ok(id)
 }
 
