@@ -165,6 +165,9 @@ fn serve<S: Suite>(listener: TcpListener, host: Identity, user: String, key: [u8
                     command = Some(Command_ { words: words.clone(), written: 0, input: Vec::new(), exited: false });
                     true
                 }
+                // These tests run commands; a terminal or a shell is
+                // refused (sshd-3's own tests ask for them).
+                Question::Terminal { .. } | Question::Shell => false,
             };
             if let Err(error) = server.answer(yes) {
                 seen.error = Some(ssh::server::describe(&error));

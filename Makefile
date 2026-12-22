@@ -661,6 +661,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                s e t t i n g spc s e t spc t i m e dot z o n e spc u t c ret s e t t i n g spc g e t spc t i m e dot z o n e ret \
                s e t t i n g spc l i s t spc t i m e ret a u d i t ret \
                w i t h spc p r o g r a m s spc l o g c h e c k ret \
+               w i t h spc p r o g r a m s spc p t y t e s t ret ~~ \
                w i t h spc p r o g r a m s spc a s k o f f ret \
                s e r v i c e spc r e s t a r t spc i n i t ret see:adopted s e r v i c e spc s t a t u s spc s h e l l ret \
                c a t spc w e l c o m e ret \
@@ -688,7 +689,7 @@ TEST_TYPED   = Hi there
 # What those commands must print (grep patterns, separated by ";").
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
-EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
+EXPECT_SHELL = \[logind\] ready: logging in over SSH;unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
 EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^11 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
@@ -724,6 +725,10 @@ EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.z
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
+# The SSH session's terminal without SSH (K185, pty-2): ptytest is the
+# client of a taaj::pty::Session with a real shell on its other end -
+# typing, echo, CRLF, stty size before and after a resize, Ctrl+C, exit.
+EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
 EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
@@ -789,7 +794,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1);$(EXPECT_SH1_DRAWN)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_PTY);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1);$(EXPECT_SH1_DRAWN)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -896,6 +901,8 @@ DISK_PROGRAMS += temp energy
 DISK_PROGRAMS += hibernate
 # The volume (K237), on a line of its own.
 DISK_PROGRAMS += volume
+# The SSH session's terminal, tested without SSH (K185, pty-2).
+DISK_PROGRAMS += ptytest
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
@@ -4277,6 +4284,29 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SSHD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
 	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/sshd-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHD_A64_LOG).disk $(SSHD_A64_LOG)
 	@echo "aarch64-sshd-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# A terminal and a shell over SSH (K185 step 2, sshd-3;
+# tools/sshpty-test.sh): OpenSSH's ssh -tt from this host, on a terminal
+# of this host's, gets the machine's shell on a terminal sshd makes
+# (pty-2's Session): its size and a resize, the client's TERM, Ctrl+C,
+# exit; and ssh -T with a script runs sh on it.
+SSHPTY64_LOG   = $(BUILD_DIR)/sshpty64.log
+SSHPTY_A64_LOG = $(BUILD_DIR)/aarch64/sshpty.log
+.PHONY: sshpty64-test aarch64-sshpty-test
+sshpty64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHPTY64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh x86_64 $(ISO64_IMG) $(SSHPTY64_LOG).disk $(SSHPTY64_LOG)
+	@echo "sshpty64-test passed"
+
+aarch64-sshpty-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSHPTY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHPTY_A64_LOG).disk $(SSHPTY_A64_LOG)
+	@echo "aarch64-sshpty-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif

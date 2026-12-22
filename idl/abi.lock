@@ -532,3 +532,9 @@ keyring 6 WaitUnlocked 24 name:text8 &answer
 keyring 6 Answer reply status:u8 data:bytes
 swap 1 Heap 3 &answer &session
 swap 1 Piece 4 key:u64 size:u64 &answer &memory
+login 1 Version 0 version:u16 &answer
+login 1 Check 1 user:text8 key:bytes8 &answer
+login 1 Shell 2 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 term:text8 &answer &keys &screen &session
+login 1 Exec 3 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 command:bytes &answer &input &output &errors &session
+login 1 Answer reply status:u8
+login 1 Ended reply status:i64

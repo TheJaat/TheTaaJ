@@ -24,14 +24,26 @@
 //! `archive` run over SSH - run as `git upload-pack ...` and so on, as
 //! gitlab-shell and Gitea run them (git-ssh-1): git is one program.
 //!
+//! **A terminal and a shell** (sshd-3, K185 step 2; `ssh -t HOST`, or
+//! `ssh HOST` with no command): the client's pty-req is answered yes and
+//! its `shell` runs TheTaaJ's own shell on a terminal made here - pty-2's
+//! `taaj::pty::Session`, the line discipline and the screen turned into
+//! a terminal's bytes - with the client's TERM and size; window-change
+//! resizes it (the shell sends SIGWINCH to what runs). The client's EOF
+//! is not the end there (a terminal has none): the session ends when the
+//! shell has, and all its output went; the client leaving hangs it up.
+//! A `shell` with no terminal (`ssh -T HOST < SCRIPT`) runs `sh`, its
+//! commands its input, as OpenSSH runs the login shell with pipes. A
+//! command with a terminal asked for (`ssh -t HOST COMMAND`) runs as one
+//! without (the terminal is not used for it yet).
+//!
 //! COUNT: serve that many connections, then end (for tests). Several
 //! connections are served at a time, each on its own thread (WORKERS).
 //!
 //! The protocol is the `ssh` crate's `Server` (sshd-1); this is the
 //! program around it: the files, the network, the command, the loop.
 //! `crypto::Chosen`'s cryptography (K180). Not yet: logging in as another
-//! user (K108's users: the command started as them, by init), terminals
-//! and shells (pty-req), port 22.
+//! user (K108's users, through logind: k185-design's sshd-4), port 22.
 
 #![no_std]
 #![no_main]
@@ -51,6 +63,7 @@ use ssh::keys::{self, Identity};
 use ssh::{Question, Server, ServerConfig};
 use taaj::files::{FileError, Files};
 use taaj::net::{Net, TcpStream};
+use taaj::pty::{Session, Terminal};
 use taaj::start::Given;
 use taaj::{eprintln, println, Handle};
 
@@ -71,6 +84,9 @@ const PENDING_MAX: usize = 256 * 1024;
 /// Input held for the command: past this much, the client's window is
 /// not given back until the command reads.
 const INPUT_MAX: usize = 256 * 1024;
+/// How long a shell whose client went has to end, after its terminal
+/// hung up, before it is ended: half a second.
+const HANG_UP_WAIT: u64 = 50;
 /// The longest authorized_keys file read.
 const AUTHORIZED_MAX: usize = 1024 * 1024;
 
@@ -246,7 +262,9 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         }
     };
     let started = taaj::ticks();
-    let mut command: Option<Command> = None;
+    let mut command: Option<Running> = None;
+    // pty-req's terminal, once given: its name, columns and rows.
+    let mut terminal: Option<(Vec<u8>, u32, u32)> = None;
     let mut buffer = vec![0u8; 16 * 1024];
     let mut said_why = false;
     loop {
@@ -278,14 +296,36 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
                 }
                 Question::Run { command: words } => {
                     let text = git_command(&String::from_utf8_lossy(&words));
-                    match Command::start(&text, &shared.environment) {
+                    match Command::start(&["-c", &text], &shared.environment) {
                         Ok(started) => {
                             println!("sshd: {from}: running {text:?}");
-                            command = Some(started);
+                            command = Some(Running::Command(started));
                             true
                         }
                         Err(why) => {
                             println!("sshd: {from}: could not run {text:?}: {why}");
+                            false
+                        }
+                    }
+                }
+                Question::Terminal { term, columns, rows, .. } => {
+                    terminal = Some((term.into_bytes(), columns, rows));
+                    true
+                }
+                Question::Shell => {
+                    let started = match &terminal {
+                        Some((term, columns, rows)) => ShellSession::start(term, *columns, *rows, &shared.environment).map(Running::Shell),
+                        None => Command::start(&[], &shared.environment).map(Running::Command),
+                    };
+                    match started {
+                        Ok(started) => {
+                            let kind = if terminal.is_some() { "a shell on a terminal" } else { "sh, its commands its input" };
+                            println!("sshd: {from}: running {kind}");
+                            command = Some(started);
+                            true
+                        }
+                        Err(why) => {
+                            println!("sshd: {from}: could not start a shell: {why}");
                             false
                         }
                     }
@@ -322,14 +362,20 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         }
         if !sent_some {
             let mut waits = vec![[stream.channel(), abi::wait::READY]];
+            let mut until = taaj::ticks() + LOOK;
             if let Some(running) = &command {
                 running.waits(&mut waits, server.pending() < PENDING_MAX);
+                // A lone ESC typed at a terminal becomes the Escape key
+                // when its time is up, with nothing else coming.
+                if let Some(at) = running.deadline() {
+                    until = until.min(at);
+                }
             }
-            let _ = taaj::object_wait_for(&waits, Some(taaj::ticks() + LOOK));
+            let _ = taaj::object_wait_for(&waits, Some(until));
         }
     }
     let _ = stream.write(&server.take_output());
-    let status = command.as_ref().and_then(|running| running.ended.filter(|_| running.reported));
+    let status = command.as_ref().and_then(Running::status);
     if let Some(mut running) = command {
         running.stop();
     }
@@ -369,7 +415,9 @@ fn git_command(text: &str) -> String {
 }
 
 impl Command {
-    fn start(text: &str, environment: &[String]) -> Result<Command, String> {
+    /// `sh` with `arguments` (`-c TEXT`, or none: its input is its
+    /// commands).
+    fn start(arguments: &[&str], environment: &[String]) -> Result<Command, String> {
         let pairs: Vec<(Handle, Handle)> = (0..3).map_while(|_| taaj::channel_create().ok()).collect();
         if pairs.len() < 3 {
             for (a, b) in pairs {
@@ -381,7 +429,7 @@ impl Command {
         // Each pair: (ours, theirs).
         let given = Given { input: Some(pairs[0].1), output: Some(pairs[1].1), error: Some(pairs[2].1), no_log: true, services: true, ..Default::default() };
         let environment: Vec<&str> = environment.iter().map(String::as_str).collect();
-        match taaj::start::start_with_environment("sh", &["-c", text], &environment, given) {
+        match taaj::start::start_with_environment("sh", arguments, &environment, given) {
             Ok(process) => Ok(Command {
                 process,
                 input: Some(pairs[0].0),
@@ -514,6 +562,150 @@ impl Command {
 }
 
 impl Drop for Command {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = taaj::close(self.process);
+    }
+}
+
+/// What a connection runs: a command (or sh reading its input), or a
+/// shell on a terminal.
+enum Running {
+    Command(Command),
+    Shell(ShellSession),
+}
+
+impl Running {
+    fn waits(&self, waits: &mut Vec<[Handle; 2]>, room: bool) {
+        match self {
+            Running::Command(command) => command.waits(waits, room),
+            Running::Shell(shell) => shell.waits(waits),
+        }
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        match self {
+            Running::Command(_) => None,
+            Running::Shell(shell) => shell.session.deadline(),
+        }
+    }
+
+    fn step(&mut self, server: &mut Server<Chosen>) {
+        match self {
+            Running::Command(command) => command.step(server),
+            Running::Shell(shell) => shell.step(server),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Running::Command(command) => command.stop(),
+            Running::Shell(shell) => shell.stop(),
+        }
+    }
+
+    /// Its exit status, once told to the client.
+    fn status(&self) -> Option<i64> {
+        match self {
+            Running::Command(command) => command.ended.filter(|_| command.reported),
+            Running::Shell(shell) => shell.ended.filter(|_| shell.reported),
+        }
+    }
+}
+
+/// TheTaaJ's shell on a terminal for the client (sshd-3): pty-2's
+/// Session holds the terminal's two channels; the shell has the other
+/// ends as its input and output.
+struct ShellSession {
+    session: Session,
+    process: Handle,
+    /// The client's bytes taken from the server and not yet by the
+    /// terminal: offered again as it has room (its keys may be full).
+    held: Vec<u8>,
+    ended: Option<i64>,
+    reported: bool,
+}
+
+impl ShellSession {
+    fn start(term: &[u8], columns: u32, rows: u32, environment: &[String]) -> Result<ShellSession, String> {
+        let (session, ends) = Session::new(&Terminal { term, columns, rows }).map_err(|error| format!("no terminal: {error:?}"))?;
+        // sshd's environment, with the client's TERM if it named one
+        // the terminal takes (not sshd's own).
+        let term = session.environment();
+        let mut words: Vec<&str> = environment.iter().map(String::as_str).filter(|word| term.is_none() || !word.starts_with("TERM=")).collect();
+        if let Some(term) = &term {
+            words.push(term);
+        }
+        let given = Given { input: Some(ends.keys), output: Some(ends.screen), no_log: true, services: true, ..Default::default() };
+        // The shell's ends go with the start, started or not.
+        let process = taaj::start::start_built_in("shell", &[], &words, given)?;
+        Ok(ShellSession { session, process, held: Vec::new(), ended: None, reported: false })
+    }
+
+    fn waits(&self, waits: &mut Vec<[Handle; 2]>) {
+        self.session.waits(waits);
+        if self.ended.is_none() {
+            waits.push([self.process, abi::wait::READY]);
+        }
+    }
+
+    /// The client's keys to the terminal as it has room, a new size
+    /// passed on, the screen to the client as the server has room; the
+    /// shell's status once it has ended and all its output went. The
+    /// client's EOF is passed over: a terminal has none.
+    fn step(&mut self, server: &mut Server<Chosen>) {
+        if let Some((columns, rows, _, _)) = server.take_resize() {
+            self.session.resize(columns, rows);
+        }
+        // Taken from the server - which gives the client its window back
+        // - only once the last were taken by the terminal.
+        if self.held.is_empty() && self.session.input_room() {
+            self.held = server.take_input();
+        }
+        while !self.held.is_empty() && self.session.input_room() {
+            let taken = self.session.input(&self.held);
+            if taken == 0 {
+                break;
+            }
+            self.held.drain(..taken);
+        }
+        self.session.step(&mut |bytes| {
+            if server.pending() < PENDING_MAX {
+                server.write(bytes);
+                bytes.len()
+            } else {
+                0
+            }
+        });
+        if self.ended.is_none() && taaj::object_wait_until(&[self.process], taaj::ticks()).ok().flatten().is_some() {
+            self.ended = Some(taaj::wait_any(&[self.process]).map(|(_, code)| code).unwrap_or(-1));
+        }
+        if let (Some(code), true, false) = (self.ended, self.session.finished(), self.reported) {
+            server.exit(u32::try_from(code).ok().filter(|&code| code <= 255).unwrap_or(255));
+            self.reported = true;
+            let dropped = self.session.take_dropped();
+            if dropped != Default::default() {
+                println!("sshd: a terminal dropped {} keys, {} output bytes, {} messages", dropped.keys, dropped.output, dropped.messages);
+            }
+        }
+    }
+
+    /// The client went: the terminal hung up (the shell's keys closed:
+    /// it hangs up its jobs and ends); a shell still there after a
+    /// moment is ended.
+    fn stop(&mut self) {
+        self.session.hang_up();
+        if self.ended.is_none() {
+            let gone = taaj::object_wait_until(&[self.process], taaj::ticks() + HANG_UP_WAIT).ok().flatten().is_some();
+            if !gone {
+                let _ = taaj::kill(self.process);
+            }
+            self.ended = Some(taaj::wait_any(&[self.process]).map(|(_, code)| code).unwrap_or(-1));
+        }
+    }
+}
+
+impl Drop for ShellSession {
     fn drop(&mut self) {
         self.stop();
         let _ = taaj::close(self.process);

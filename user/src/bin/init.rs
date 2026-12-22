@@ -2265,6 +2265,10 @@ fn main() -> i64 {
     // alone holds it, and hands a copy to the one `hibernate` run it
     // starts (hibernate-key-1).
     let Ok((keyring_hibernate_in, keyring_hibernate_out)) = keeper.pair("keyring.hibernate.in") else { return 2 };
+    // Logging in from another machine (K185, logind-1): logind's requests,
+    // "login.remote", from the machine's sshd. Kept by init as the others,
+    // so a restarted logind serves the same channel.
+    let Ok((login_remote_in, login_remote_out)) = keeper.pair("login.remote.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -2442,7 +2446,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 179] = [
+    let named: [(&str, Handle); 181] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2480,6 +2484,9 @@ fn main() -> i64 {
         ("keyring.volumes.in", keyring_volumes_in),
         ("keyring.volumes.out", keyring_volumes_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
+        // Logging in over SSH, asked of logind (K185, logind-1).
+        ("login.remote.in", login_remote_in),
+        ("login.remote.out", login_remote_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),
         // And reading memory itself (DEBUG): hibernation (K245).

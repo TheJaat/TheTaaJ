@@ -8,6 +8,11 @@
 //!     first when the client only asks whether a key would do, then
 //!     again once it has signed with it - the signature already checked;
 //!   - `Question::Run`: run this command for the user who logged in?
+//!   - `Question::Terminal`: give the session a terminal of this kind
+//!     and size (pty-req, sshd-3)? Asked before the command or shell;
+//!   - `Question::Shell`: start the user's shell (the `shell` request)?
+//!     As Run, with no command - on a terminal if one was given, else
+//!     reading its input.
 //!
 //! Nothing is decided here about who may do what: that is the caller's,
 //! who knows the users and their authorized keys. Until a question is
@@ -20,12 +25,17 @@
 //! as the client's: no more is sent than the client has room for, and
 //! the room the client has is given back as the caller takes input.
 //!
+//! A terminal's new size (window-change) is kept, the last one only, for
+//! `take_resize`. A terminal's modes (pty-req's last field) are checked
+//! for their form and otherwise not used (TheJat-WSL's T6, k185-design).
+//!
 //! What it speaks is the client's (lib.rs): the same key exchange
 //! methods, the strict one against Terrapin, ciphers and host key type;
 //! a new key exchange whenever the client asks; publickey with
 //! ssh-ed25519. What it does not: asking for a new exchange itself;
-//! other methods (password, keyboard-interactive); terminals (pty-req)
-//! and shells; subsystems (sftp); forwarding; more than one channel.
+//! other methods (password, keyboard-interactive); subsystems (sftp);
+//! forwarding; signals and breaks; the client's environment (env, as
+//! OpenSSH's default AcceptEnv); more than one channel.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -76,7 +86,21 @@ pub enum Question {
     /// Run `command` (bytes, as the client sent them) for the user who
     /// logged in?
     Run { command: Vec<u8> },
+    /// A terminal for the session (pty-req): its kind (TERM, as the
+    /// client sent it), its size in characters and in pixels (0: not
+    /// given), as on the wire - the caller limits them - and its modes
+    /// (RFC 4254 8), whose form was checked. No reply closes nothing: the
+    /// client may go on without one.
+    Terminal { term: String, columns: u32, rows: u32, width: u32, height: u32, modes: Vec<u8> },
+    /// Start the user's shell (the `shell` request)? No: the channel is
+    /// closed, as for a command refused.
+    Shell,
 }
+
+/// The longest TERM taken (OpenSSH's own client sends at most 64 or so).
+pub const TERM_MAX: usize = 256;
+/// The most bytes of terminal modes taken (OpenSSH sends about 250).
+pub const MODES_MAX: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -139,8 +163,15 @@ pub struct Server<S: Suite> {
     their_max: u32,
     our_window: u32,
     asked_to_run: bool,
-    /// Whether `exec` wanted a reply.
+    /// Whether `exec` or `shell` wanted a reply.
     run_reply: bool,
+    /// pty-req: asked (once, before the command or shell), whether it
+    /// wanted a reply, whether it was given.
+    terminal_asked: bool,
+    terminal_reply: bool,
+    terminal: bool,
+    /// The last window-change not yet taken: columns, rows, width, height.
+    resize: Option<(u32, u32, u32, u32)>,
     started: bool,
     input_data: Vec<u8>,
     input_closed: bool,
@@ -188,6 +219,10 @@ impl<S: Suite> Server<S> {
             our_window: WINDOW,
             asked_to_run: false,
             run_reply: false,
+            terminal_asked: false,
+            terminal_reply: false,
+            terminal: false,
+            resize: None,
             started: false,
             input_data: Vec::new(),
             input_closed: false,
@@ -234,13 +269,29 @@ impl<S: Suite> Server<S> {
         let Some(question) = self.question.take() else { return Ok(()) };
         let result = match question {
             Question::Login { key, signed, .. } => self.login(key, signed, yes),
-            Question::Run { .. } => {
+            Question::Run { .. } | Question::Shell => {
                 self.run(yes);
+                Ok(())
+            }
+            Question::Terminal { .. } => {
+                self.terminal_answer(yes);
                 Ok(())
             }
         };
         let result = result.and_then(|()| self.process());
         self.after(result)
+    }
+
+    /// Whether the session was given a terminal (pty-req answered yes).
+    pub fn terminal(&self) -> bool {
+        self.terminal
+    }
+
+    /// The terminal's last new size since the last call (window-change):
+    /// columns, rows, width and height, as the client sent them. None:
+    /// no change, or no terminal.
+    pub fn take_resize(&mut self) -> Option<(u32, u32, u32, u32)> {
+        self.resize.take()
     }
 
     /// The user who logged in.
@@ -758,23 +809,62 @@ impl<S: Suite> Server<S> {
             CHANNEL_REQUEST => {
                 let name = r.string()?;
                 let want_reply = r.boolean()?;
-                if name == b"exec" && !self.asked_to_run && !self.close_sent {
+                let fresh = !self.asked_to_run && !self.close_sent;
+                if name == b"exec" && fresh {
                     let command = r.string()?.to_vec();
                     r.end()?;
                     self.asked_to_run = true;
                     self.run_reply = want_reply;
                     self.question = Some(Question::Run { command });
-                } else if want_reply {
-                    // env, pty-req, shell, subsystem, a second exec, ...
-                    let mut out = alloc::vec![CHANNEL_FAILURE];
-                    wire::u32(&mut out, self.channel);
-                    self.packet(&out);
+                } else if name == b"shell" && fresh {
+                    r.end()?;
+                    self.asked_to_run = true;
+                    self.run_reply = want_reply;
+                    self.question = Some(Question::Shell);
+                } else if name == b"pty-req" && fresh && !self.terminal_asked {
+                    self.terminal_asked = true;
+                    match terminal_request(r) {
+                        Some(question) => {
+                            self.terminal_reply = want_reply;
+                            self.question = Some(question);
+                        }
+                        // Not a terminal request's form: refused, as a
+                        // terminal not given (the client goes on).
+                        None => self.reply(want_reply, false),
+                    }
+                } else if name == b"window-change" && self.terminal && !self.close_sent {
+                    let size = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    r.end()?;
+                    self.resize = Some(size);
+                    // RFC 4254 6.7: it wants no reply; one asked is given.
+                    self.reply(want_reply, true);
+                } else {
+                    // env, signal, break, subsystem, a second exec, shell
+                    // or pty-req, window-change with no terminal, ...
+                    self.reply(want_reply, false);
                 }
             }
             // We ask nothing that wants a reply.
             _ => return Err(Error::Unexpected(kind)),
         }
         Ok(())
+    }
+
+    /// CHANNEL_SUCCESS or CHANNEL_FAILURE, if the request wanted one.
+    fn reply(&mut self, want_reply: bool, yes: bool) {
+        if want_reply && !self.close_sent && !self.close_received {
+            let mut out = alloc::vec![if yes { CHANNEL_SUCCESS } else { CHANNEL_FAILURE }];
+            wire::u32(&mut out, self.channel);
+            self.packet(&out);
+        }
+    }
+
+    /// The caller's answer about a terminal: given or not, the session
+    /// goes on (a client then runs without one, or ends itself).
+    fn terminal_answer(&mut self, yes: bool) {
+        self.terminal = yes && !self.close_sent && !self.close_received;
+        let want_reply = self.terminal_reply;
+        self.reply(want_reply, yes);
     }
 
     /// The caller's answer about the command: refused, the channel is
@@ -864,6 +954,38 @@ impl<S: Suite> Server<S> {
             self.our_window = room;
         }
     }
+}
+
+/// pty-req's fields after want-reply (RFC 4254 6.2): TERM, the size in
+/// characters and pixels, the modes. None: not that form, a TERM not
+/// UTF-8 or too long, or modes too long or not well formed (8: an
+/// opcode and a uint32 each, 1 to 159; 0 ends them; 160 and up end what
+/// can be read, as OpenSSH's own parser stops there).
+fn terminal_request(r: &mut Reader) -> Option<Question> {
+    let term = core::str::from_utf8(r.string().ok()?).ok()?;
+    let (columns, rows, width, height) = (r.u32().ok()?, r.u32().ok()?, r.u32().ok()?, r.u32().ok()?);
+    let modes = r.string().ok()?;
+    r.end().ok()?;
+    if term.len() > TERM_MAX || modes.len() > MODES_MAX || !modes_well_formed(modes) {
+        return None;
+    }
+    Some(Question::Terminal { term: String::from(term), columns, rows, width, height, modes: modes.to_vec() })
+}
+
+/// Whether `modes` is RFC 4254 8's encoding: opcode, uint32 argument,
+/// ..., then TTY_OP_END (0) - or nothing at all, which clients send for
+/// "no modes".
+fn modes_well_formed(modes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < modes.len() {
+        match modes[at] {
+            0 => return true,
+            1..=159 if at + 5 <= modes.len() => at += 5,
+            160..=255 => return true,
+            _ => return false,
+        }
+    }
+    modes.is_empty()
 }
 
 /// An error as the server's side says it: lib.rs's `describe` speaks of

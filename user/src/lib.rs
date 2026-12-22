@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod allocator;
 pub mod block_service;
+pub mod caught;
 pub mod device;
 pub mod disk;
 pub mod audio;
@@ -23,6 +24,7 @@ pub mod net;
 pub mod nic;
 pub mod nic_service;
 pub mod services;
+pub mod session;
 pub mod settings;
 pub mod settings_retry;
 // One write out at a time, only the latest value (settings-sound-2).
@@ -40,6 +42,8 @@ pub mod signed;
 pub mod stop;
 pub mod sync;
 pub mod pool;
+// The SSH session's terminal (K185, pty-2): input::pty on channels.
+pub mod pty;
 pub mod thread;
 pub mod window;
 pub mod wav;

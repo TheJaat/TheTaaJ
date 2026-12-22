@@ -1,0 +1,18 @@
+# Logging in from another machine (K185 step 4, logind-1;
+# docs/design/k185-terminal-and-login.md): the machine's sshd asks on
+# "login.remote" (idl/login.idl) whose session a connection may start,
+# with the client's signed proof; logind checks it again itself, the key
+# against etc/ssh/authorized/NAME, and starts the user's shell or command
+# through init with that user's names - their view of the disk, their
+# /tmp, and init, imaged, net, dev and settings (U3: a shell only). So
+# sshd holds none of what makes a session: the root's files, the tmp
+# service's root, registry.give.
+grant login.remote.in receive
+grant names send
+uses files tmp init imaged net dev settings
+# A user's session's names are made by the registry's GIVE (users-2), as
+# the console's log-in makes them.
+uses registry.give
+# "login.remote": in the registry, but only a program whose names list it
+# can reach it - the machine's sshd (its manifest, sshd-4).
+serves login.remote login.remote.out send
