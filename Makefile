@@ -501,7 +501,7 @@ TAAJ_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) $(TAAJ_PIE_LDFLAGS)
 # test is still typing, and the typed echo then comes first in the line -
 # as on any terminal. Under KVM this happens every time.
 ifeq ($(HAVE_CC),yes)
-C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib cexec ccrypto ctty less sh $(C_TOOLS)
+C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib cexec ccrypto ckeys ctty less sh $(C_TOOLS)
 # The exec that keeps the pid (J57): cexec tries an exec that fails, then
 # execs itself, and the new program checks the pid, the close-on-exec
 # end closed, the other end open, the mask and the ignored signal kept

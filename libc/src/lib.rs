@@ -139,6 +139,9 @@ pub mod fsquery;
 pub mod xattr;
 /// taaj/window.h: windows for C programs (c-window-1).
 pub mod window;
+/// taaj/keys.h: the kernel's signing key, kept by keyd, for C programs
+/// (kernel-keyring-1).
+pub mod keys;
 
 use alloc::string::String;
 use alloc::vec::Vec;

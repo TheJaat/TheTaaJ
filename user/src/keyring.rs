@@ -8,7 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
+pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA, SIGN_MEMORY_MAX};
 use protocols::keyring as protocol;
 
 use crate::{Error, Handle};
@@ -520,6 +520,24 @@ impl Key {
         let mut request = alloc::vec![0u8; 1 + message.len()];
         let length = protocol::Sign { data: message }.encode(&mut request).ok_or(KeyError::Refused(LENGTH, String::new()))?;
         let bytes = self.bytes(&request[..length])?;
+        bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
+    }
+
+    /// An Ed25519 signature of the first `length` bytes of `memory`
+    /// (kernel-keyring-1): what is longer than `sign` carries - a kernel.
+    /// Only a kernel signing key takes it (kept as `kernel.*` in the
+    /// system ring, had on keyring.admin). keyd is given a read-only copy
+    /// of the handle, and signs a copy of the bytes it makes first: what
+    /// this program writes into `memory` meanwhile is either in that copy
+    /// or not, never half of a signature.
+    pub fn sign_memory(&self, memory: Handle, length: u64) -> Result<[u8; 64], KeyError> {
+        // READ alone for keyd (it copies, never writes), and TRANSFER, or
+        // the handle cannot be sent (kernel-keyring-1's first boot: the
+        // send refused, AccessDenied, before keyd saw the request).
+        let given = crate::duplicate(memory, abi::rights::READ | abi::rights::TRANSFER).map_err(KeyError::Unreachable)?;
+        let mut request = [0u8; 16];
+        let size = protocol::SignMemory { length }.encode(&mut request).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (_, bytes) = ask(self.channel, &request[..size], Some(given))?;
         bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
     }
 
