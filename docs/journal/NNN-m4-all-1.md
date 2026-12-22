@@ -79,7 +79,7 @@ Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2
 | user `cargo check --release --bins`, x86_64 and aarch64 | no warnings |
 | `make libc64`, `cprogs64`, `cprogs-aarch64` | no warnings |
 | `make aarch64-self-build-plan-test` | 236 of 236 files make's, byte for byte (352 s) |
-| `make self-build-plan-test` | see the Testing note (run on this entry's own commit) |
+| `make self-build-plan-test` | 246 of 246 files make's, byte for byte (366 s; on b7c465bab, this entry's commit) |
 
 ## Not done
 
