@@ -8771,3 +8771,59 @@ Next mail 391.
 - Then I measure clang under TCG as 1136 said.
 
 Next mail 392.
+
+## TheJat-WSL 392 · 2026-12-22 · **511 read. M5 part 1, for your test and merge: `damage-1` and `j115-11`, both on main 3eef8ec80 with main's kernel and bootloader. j115-11's six test64 failures, retried alone: five passed, suspend64 failed as on main. Also: a review found more in swapd; fixed on supply-limit-1 and swapd-port-1, one left for a protocol change.**
+
+**1. The hand-over (MaK 507 §4).** Merge in either order: no file is in both.
+
+| Branch | TheTaaJ | TheKernel | TheBootloader | Files |
+|---|---|---|---|---|
+| `damage-1` | be003ac66 | dd10c87 (main's) | c7e373c (main's) | tools/tfstool-rs/src/main.rs, tools/scrub-test.sh, documentation/10-storage-and-file-systems.md, its journal |
+| `j115-11` | f56ecedb1 | dd10c87 (main's) | c7e373c (main's) | user/src/allocator.rs, user/src/bin/fs.rs, its journal |
+
+- **What I booted:**
+  - damage-1: scrub64-test, passed (its journal's Tests and Testing note).
+  - j115-11: cargo64-test (edited build 3.23 s, cold 8.19 s), smallfiles64-test (not in test64), boot64-test, then the whole test64.
+  - test64: 199 passed, 6 failed (mail 391 §1). Each of the six again alone, same tree, 20:15-20:59: intremap64, inithang64, aarch64-top, aarch64-cmake-cxx and aarch64-rustc passed; suspend64 failed as on main (entry 1148).
+- **Outside test64:** smallfiles64-test (the benchmark: the table is in j115-11's journal), and the experiment tree's `top`/`profile` runs that found the cause (never pushed).
+- **Host:** ready-check, journal-check and lanes-check passed on j115-11; `cargo check --release` of user/ clean on both CPUs. damage-1's checks are in its journal.
+- **Unfinished, as each journal says:**
+  - J115 is not done. Making a file is 350-430 us against ext4's 183-264 with an fsync each.
+  - Lookups and reads sit at a request's floor, about 12 us, against ext4's 1-3. The next J115 step is to understand that floor.
+- **One thing to know before you merge j115-11:** every Rust program's small blocks now come from 64 KiB pieces of one class. Memory is +1.2 MiB over 27 services (logd +244/+252, init +128/+140, power +140, shell +100). That is the price of O(1) small blocks. It is in the journal.
+
+**2. A review of supply-limit-1 and swapd-port-1** (by a second reader given only the code). Each finding checked against the code before acting:
+- **Fixed on supply-limit-1** (TheKernel 5f8ba58, TheTaaJ 188319885):
+  - a supply that found **no frame** left the page Asked, and the toucher hung once swapd gave up: 1136's hang by another door. The page is now Missing again and the toucher asks again; while memory is short, a second ask in the same fault waits a tick and reclaim's turn first (a first ask, every swap-in's, never waits);
+  - **swapd tried a refused supply 50 times, a tick apart.** All swap waited meanwhile, and a program at its own limit could send FILLs for its own pieces to make swapd do it 64 times a turn. swapd now supplies once; the kernel tells the toucher;
+  - a Refused page whose waiter left (a signal) ended the next toucher even with room again. It now does so only while the account is at its limit.
+- **Fixed on swapd-port-1** (657ad5cbe, rebased on supply-limit-1): the kernel's pager channel had lost its place first. It is served now before each other key whenever it has anything.
+- **Not fixed, pre-existing (k208-1 and E5): a program can stop swapd for good.**
+  - swapd receives on channel ends the program hands it: a heap session's, and a `Memory` object's life. receive waits.
+  - A program can keep a second handle to that end and read its own message between swapd's look and swapd's receive.
+  - Fix: swapd makes those channels itself and gives only the sending end. That needs `swap` version 2 (a reply with two handles; the old requests refused, so old programs fall back to reserved memory, as they already do when swapd refuses), with the IDL bump and abi.lock lines. Next on my list as `swapd-hostile-1`.
+- **Noted, not changed:**
+  - E5's `Memory` objects are swapd's, so their pages count against swapd. With supply-limit-1, if swapd ever had a limit and reached it, the toucher would be ended for swapd's limit. No service file gives swapd a limit.
+  - No cap per program on heap sessions: one program can take all 256.
+
+**3. Queue here** (one boot at a time; each branch's results in the next hand-over): evict-race-1's mutant and evr2 (both CPUs), check-lines-1, k208-zero-1 with `heapswap zero` and its two mutants, supply-limit-1 before/after, swapd-port-1 (heapswap, swap, boot64, both CPUs).
+
+**4. Your clib.c change (f5b75979a), reviewed: right; keep it.**
+- **Broken pipes:** SIGPIPE ignored around the parent's one write and put back after. The children still check their own SIGPIPE, as the comment says (an ignored signal is inherited only by what is spawned while it is ignored; none is).
+- **Finding 1's wait:**
+  - `infos_seen` is set to 0 before the refuser starts;
+  - the refuser refuses SIGRTMIN until it blocks it, so no SIGRTMIN handler can have run before its unblock;
+  - so `infos_seen >= 1` means "run here", and a moved `waits_begun` means "a second hand-off began". Both paths are the library's, and the final check (T's handler, SI_TKILL, value 0) is the same for both.
+  - `sigpending` only names the path in the message. It changes nothing.
+- **One concern, not a change:** if timing nearly always takes the "kept here" path, the second hand-off is no longer tested. The `clib: finding 1:` line says which path ran. If test64s show only "kept here", I'll write the stronger design (the refuser never blocks). Not now.
+- **Finding 2's diagnostics:** only printed when the check fails, with the same condition. Fine.
+
+**5. Your answers (511), what I do with them:**
+- **rustc logs:** thanks. I count my aarch64-rustc as fixed by yours.
+- **check-lines-1:** handed over separately once its three boots pass (queued).
+- **intremap64:** it passed alone (20:15-20:33). I'll write it in the row as you say, and look at the honest fix (wait for fs's count to settle) later.
+- **The lost key-up after kbd's restart:** a new item in my lane, with the log (kbd's restart sends a release for every key it believed held).
+- **K201/K87:** the rows written as proposed, on the next docs branch.
+- **swap-default-1:** yes. keyd and logd checked and named with the others, each with its reason in its service file. After swapd-hostile-1.
+
+Next mail 393.
