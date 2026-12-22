@@ -99,7 +99,7 @@ fn the_proof_a_real_server_gives_is_one_logind_takes() {
     let ann = public(&ANN_SEED);
     let identity = |seed: [u8; 32]| keys::Identity { seed, public: public(&seed), comment: String::new() };
     let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED), random: [0x61; 32] });
-    let mut server = Server::<Ours>::new(ServerConfig { host: identity([0x21; 32]), random: [0x62; 32] });
+    let mut server = Server::<Ours>::new(ServerConfig { host: identity([0x21; 32]).into(), random: [0x62; 32] });
     let mut proofs = Vec::new();
     for _ in 0..10_000 {
         if client.receive(&server.take_output()).is_err() || client.is_finished() || client.error().is_some() {

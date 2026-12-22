@@ -14,6 +14,12 @@
 //!     As Run, with no command - on a terminal if one was given, else
 //!     reading its input.
 //!
+//! The host key (`HostKey`) is a seed held here - sshd-2's personal
+//! sshd, its key file - or a signer that holds the key elsewhere and
+//! signs each exchange hash on request: the machine's sshd, whose key
+//! keyd keeps (K185 step 7, T3; `keyring.host`). A signer that cannot
+//! sign ends the key exchange with a disconnect (`Error::HostKeyFailed`).
+//!
 //! Nothing is decided here about who may do what: that is the caller's,
 //! who knows the users and their authorized keys. Until a question is
 //! answered nothing more of what came is read.
@@ -37,6 +43,7 @@
 //! forwarding; signals and breaks; the client's environment (env, as
 //! OpenSSH's default AcceptEnv); more than one channel.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -69,9 +76,58 @@ pub const AHEAD: usize = 64 * 1024;
 /// MaxAuthTries. A key only asked about and refused counts as one.
 pub const AUTH_TRIES_MAX: u32 = 6;
 
+/// What signs a key exchange for a host key kept somewhere else
+/// (sshd-k7, T3): keyd, through `keyring.host`. The key never comes
+/// here; only H goes out, and its signature comes back.
+pub trait HostSigner: Send {
+    /// The host key's Ed25519 public key. Asked at each exchange, just
+    /// before `sign`: a signer that had to reach its key again may find
+    /// another key, and the reply must name the key that signed.
+    fn public(&mut self) -> Option<[u8; 32]>;
+    /// The Ed25519 signature of `h`, the exchange hash (32 bytes for
+    /// curve25519-sha256 and mlkem768x25519-sha256), or None if it could
+    /// not be made: the exchange then ends, said to the client.
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]>;
+}
+
+/// The host key: held here, or signing elsewhere.
+pub enum HostKey {
+    /// A key held in this process (sshd-2's `-h FILE`, the tests).
+    Seed(Identity),
+    /// A key kept by another program, asked to sign (the machine's sshd).
+    Signer(Box<dyn HostSigner>),
+}
+
+impl From<Identity> for HostKey {
+    fn from(identity: Identity) -> HostKey {
+        HostKey::Seed(identity)
+    }
+}
+
+impl HostKey {
+    /// The public key: a seed's, or the signer's now.
+    fn public(&mut self) -> Option<[u8; 32]> {
+        match self {
+            HostKey::Seed(identity) => Some(identity.public),
+            HostKey::Signer(signer) => signer.public(),
+        }
+    }
+
+    /// `h` signed by the key whose public key is `public`. A signer's
+    /// signature is checked against it before it is sent: one made by
+    /// another key (reached again in between), or not a signature at
+    /// all, is None - a reply no client would take is not sent.
+    fn sign<S: Suite>(&mut self, public: &[u8; 32], h: &[u8]) -> Option<[u8; 64]> {
+        match self {
+            HostKey::Seed(identity) => Some(S::ed25519_sign(&identity.seed, h)),
+            HostKey::Signer(signer) => signer.sign(h).filter(|signature| S::ed25519_verify(public, h, signature).is_ok()),
+        }
+    }
+}
+
 pub struct ServerConfig {
     /// The host key, which signs each key exchange.
-    pub host: Identity,
+    pub host: HostKey,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
 }
@@ -415,6 +471,7 @@ impl<S: Suite> Server<S> {
         let (reason, text) = match &error {
             Error::Forged => (MAC_ERROR, "MAC error"),
             Error::NoCommon(_) | Error::BadShare => (KEY_EXCHANGE_FAILED, "key exchange failed"),
+            Error::HostKeyFailed => (KEY_EXCHANGE_FAILED, "the host key could not sign"),
             Error::TooManyAttempts => (NO_MORE_AUTH_METHODS_AVAILABLE, "too many authentication failures"),
             Error::ServiceRefused => (SERVICE_NOT_AVAILABLE, "no such service"),
             _ => (PROTOCOL_ERROR, "protocol error"),
@@ -625,12 +682,22 @@ impl<S: Suite> Server<S> {
         ct::wipe(&mut x25519);
         ct::wipe(&mut mlkem);
         let (server_share, mut k) = shared?;
-        let host_blob = keys::blob(&self.config.host.public);
+        // H covers the host key's blob, so the key is asked for first,
+        // then H signed with it (a signer: checked to be that key's).
+        let Some(public) = self.config.host.public() else {
+            ct::wipe(&mut k);
+            return Err(Error::HostKeyFailed);
+        };
+        let host_blob = keys::blob(&public);
         let h = kex::exchange_hash::<S>(self.client_version.as_bytes(), VERSION.as_bytes(), &self.client_init, &self.server_init, &host_blob, client_share, &server_share, &k);
+        let Some(host_signature) = self.config.host.sign::<S>(&public, &h) else {
+            ct::wipe(&mut k);
+            return Err(Error::HostKeyFailed);
+        };
         let session_id = *self.session_id.get_or_insert(h);
         let mut signature = Vec::new();
         wire::string(&mut signature, keys::ED25519.as_bytes());
-        wire::string(&mut signature, &S::ed25519_sign(&self.config.host.seed, &h));
+        wire::string(&mut signature, &host_signature);
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);

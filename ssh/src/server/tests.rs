@@ -21,7 +21,7 @@ fn identity(seed: [u8; 32]) -> Identity {
 }
 
 fn server() -> Server<Ours> {
-    Server::new(ServerConfig { host: identity(HOST_SEED), random: [9; 32] })
+    Server::new(ServerConfig { host: identity(HOST_SEED).into(), random: [9; 32] })
 }
 
 /// A server past the key exchange, at `state`: no exchange made keys,
@@ -643,9 +643,14 @@ fn a_new_exchange_the_client_asks_for_holds_our_output_until_newkeys() {
 /// This crate's client against this server, in memory, until the
 /// client is done: the server lets in `USER_SEED`'s key and runs what
 /// `run` does with the command and the input so far.
-fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+    talk_with(identity(HOST_SEED).into(), user, command, input, run)
+}
+
+/// `talk`, with the host key given: a seed or a signer (sshd-k7).
+fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: identity(user), random: [0x61; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x62; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host, random: [0x62; 32] });
     client.write(input);
     client.close_input();
     let mut stdout = Vec::new();
@@ -741,7 +746,7 @@ fn session<C: Suite, S: Suite>() {
     let mut liar = identity(OTHER_SEED);
     liar.public = Ours::ed25519_public(&USER_SEED);
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar, random: [0x63; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x64; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED).into(), random: [0x64; 32] });
     for _ in 0..20 {
         let _ = client.receive(&server.take_output());
         if client.host_key().is_some() {
@@ -890,4 +895,83 @@ fn modes_and_their_form() {
     assert!(modes_well_formed(&[1, 0, 0, 0, 3, 160, 9]), "160 and up end what can be read");
     assert!(!modes_well_formed(&[1, 0, 0, 0, 3]), "no end");
     assert!(!modes_well_formed(&[53, 0, 0]), "an argument cut short");
+}
+
+/// A host key kept elsewhere, as keyd keeps the machine's (sshd-k7): it
+/// signs with `seed`, says `public`, and writes down every message it
+/// was asked to sign. `works` false: it signs nothing (keyd stopped).
+struct Keeper {
+    seed: [u8; 32],
+    public: Option<[u8; 32]>,
+    works: bool,
+    signed: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl HostSigner for Keeper {
+    fn public(&mut self) -> Option<[u8; 32]> {
+        self.public
+    }
+
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]> {
+        self.signed.lock().unwrap().push(h.to_vec());
+        self.works.then(|| Ours::ed25519_sign(&self.seed, h))
+    }
+}
+
+fn keeper(seed: [u8; 32], public: Option<[u8; 32]>, works: bool) -> (HostKey, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    let signed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keeper = Keeper { seed, public, works, signed: std::sync::Arc::clone(&signed) };
+    (HostKey::Signer(Box::new(keeper)), signed)
+}
+
+/// A signer in place of the seed: the client logs in and runs its
+/// command as with a seed, trusting the signer's key; the signer was
+/// asked to sign exactly once, exactly the exchange hash - which is the
+/// session id, what logind asks keyd about (keyhost-1's Fresh).
+#[test]
+fn a_signer_signs_the_exchange_hash_and_nothing_else() {
+    let (host, signed) = keeper(HOST_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true);
+    let mut done = false;
+    let (client, server, stdout) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |server, _| {
+        if !done {
+            server.write(b"signed elsewhere\n");
+            server.exit(0);
+            done = true;
+        }
+    });
+    assert_eq!(client.error(), None);
+    assert_eq!(client.exit(), Some(&Exit::Status(0)));
+    assert_eq!(stdout, b"signed elsewhere\n");
+    assert_eq!(*signed.lock().unwrap(), vec![server.session_id.unwrap().to_vec()]);
+}
+
+/// A signer that cannot sign, says no key, or signs with another key
+/// than the one it named: the exchange ends with a DISCONNECT the
+/// client reads ("key exchange failed"), never a panic, and the server
+/// has no session id - nothing for logind to find fresh.
+#[test]
+fn a_signer_that_cannot_sign_ends_the_exchange() {
+    let cases = [
+        // keyd stopped: no signature.
+        (HOST_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true, false),
+        // No public key: not even asked to sign.
+        (HOST_SEED, None, false, true),
+        // Signed by another key than the one named.
+        (OTHER_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true, true),
+    ];
+    for (seed, public, asked, works) in cases {
+        let (host, signed) = keeper(seed, public, works);
+        let (client, server, _) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |_, _| panic!("no session"));
+        assert_eq!(server.error(), Some(&Error::HostKeyFailed));
+        assert_eq!(server.session_id, None);
+        assert!(server.is_closed());
+        match client.error() {
+            Some(Error::Disconnected { reason, text }) => {
+                assert_eq!(*reason, KEY_EXCHANGE_FAILED);
+                assert_eq!(text, "the host key could not sign");
+            }
+            other => panic!("the client saw {other:?}"),
+        }
+        assert_eq!(signed.lock().unwrap().len(), usize::from(asked));
+    }
 }

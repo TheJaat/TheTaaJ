@@ -52,7 +52,7 @@ use packet::{Direction, Keys, Random};
 use wire::Reader;
 
 pub use keys::{Known, KeyError};
-pub use server::{Proof, Question, Server, ServerConfig};
+pub use server::{HostKey, HostSigner, Proof, Question, Server, ServerConfig};
 
 // Message numbers (RFC 4250 4.1).
 pub const DISCONNECT: u8 = 1;
@@ -138,6 +138,9 @@ pub enum Error {
     TooManyAttempts,
     /// To a server: a service other than ssh-userauth asked for.
     ServiceRefused,
+    /// To a server: its host key's signer could not sign the exchange
+    /// (sshd-k7: keyd stopped, or its key gone).
+    HostKeyFailed,
 }
 
 impl Error {
@@ -162,6 +165,7 @@ impl Error {
             Error::Ended => String::from("ended"),
             Error::TooManyAttempts => String::from("too many refused attempts to log in"),
             Error::ServiceRefused => String::from("a service other than ssh-userauth asked for"),
+            Error::HostKeyFailed => String::from("the host key could not sign the key exchange"),
         }
     }
 }
