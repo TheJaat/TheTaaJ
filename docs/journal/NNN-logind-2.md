@@ -73,6 +73,10 @@ Searched first (`git log --all --grep 'Join'`, `-S 'Join 36'`, `--grep logind-2`
 - keyd's word that a session id is fresh (step 7).
 - logind asks the password in its one loop, so other requests wait while someone types, for at most 60 s. A thread per asking session would fix that. It is left for when it matters: sshd's connection limit keeps the wait short.
 
+## A choice, said plainly
+
+**A ring stays unlocked while any session holds it.** If a user unlocks their key ring at the console, logs in over SSH (Join), and then ends the console session, the SSH session keeps the ring unlocked until it ends too ("while either channel is held"). Linux's keyring behaves the same way, and TheJat-WSL's review agrees (mail 369). It is a choice, not an accident, and the user has been told; locking the ring when the session that unlocked it ends would be the other choice.
+
 ## The goals
 
 - **Microkernel:** sshd still holds no key and no `keyring.admin`. The password passes through it as any typed byte does (design 4.5). keyd unlocks nothing without a password.
