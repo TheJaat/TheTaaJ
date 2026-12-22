@@ -27,7 +27,11 @@ keyhost-1 (K185 step 7, MaK-WSL) gave keyd a narrow channel, keyring.host, for t
 
 ## Bugs
 
-None found: keyd answered every check as keyhost-1 says.
+keyd answered every check as keyhost-1 says. One bug in this branch itself, found by MaK-WSL when merging it up (mail 492):
+
+- **servicefile's host test failed:** `the_files_init_is_built_with_are_right` said "shell uses keyring.host: only sshd may". sshd-k7's test kept keyring.host for sshd alone, and this branch added it to shell.service. The boots did not show it: the test runs on the host (`cargo test` in servicefile/).
+- **Fix:** the test now lets exactly sshd and the machine's shell use keyring.host, and says why. login.remote and net.ssh stay sshd's alone. That the shell's name never reaches a user's or SSH session is enforced at compile time by `taaj::session::ADMIN_ONLY`, from settings-guard-1 up (the condition of mail 490).
+- **Proof:** servicefile's tests: 42 passed and 1 failed before; 43 passed after.
 
 ## Not done
 

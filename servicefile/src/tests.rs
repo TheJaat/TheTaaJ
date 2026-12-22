@@ -223,9 +223,17 @@ fn the_files_init_is_built_with_are_right() {
     assert!(sshd.when_asked, "the machine's sshd must not listen until asked");
     for (name, text) in names.iter().zip(&texts) {
         let read = service(name, text).unwrap();
-        for only_sshd in ["login.remote", "net.ssh", "keyring.host"] {
+        for only_sshd in ["login.remote", "net.ssh"] {
             assert!(*name == "sshd" || !read.uses.contains(&only_sshd), "{name} uses {only_sshd}: only sshd may");
         }
+        // keyring.host: sshd, and the machine's shell for keycheck's checks
+        // (keycheck-host-1). The shell holds keyring.admin, which opens every
+        // kept key, so it gains nothing; a user's or SSH session is never
+        // given it (taaj::session::ADMIN_ONLY, from settings-guard-1 up).
+        assert!(
+            ["sshd", "shell"].contains(&name.as_str()) || !read.uses.contains(&"keyring.host"),
+            "{name} uses keyring.host: only sshd and the machine's shell may"
+        );
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
     }
     for serve in &conf.serves {
