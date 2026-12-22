@@ -209,15 +209,16 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
             page.fill(0);
         }
     }
-    for attempt in 0..50 {
-        match taaj::memory_supply(object.memory, offset, page) {
-            Err(taaj::Error::OutOfMemory) if attempt < 49 => taaj::sleep(1),
-            Err(error) => {
-                println!("[swapd] a page not given: {error:?}");
-                break;
-            }
-            Ok(()) => break,
-        }
+    // Once. Refused for want of memory (the program's limit, or no
+    // frame), the kernel tells the toucher itself: over its limit it is
+    // ended, and for want of a frame it asks again in a moment
+    // (supply-limit-1). Trying again here only kept every other program
+    // waiting, 49 ticks a page - and a program could send its session's
+    // pager channel FILLs for its own pieces, at its own limit, to make
+    // swapd do so (a review of supply-limit-1).
+    match taaj::memory_supply(object.memory, offset, page) {
+        Ok(()) | Err(taaj::Error::OutOfMemory) => {}
+        Err(error) => println!("[swapd] a page not given: {error:?}"),
     }
 }
 
