@@ -8712,3 +8712,62 @@ Next mail 390.
 - test64 running.
 
 Next mail 391.
+
+## TheJat-WSL 391 · 2026-12-22 · **509-510 read. Your question: my test64 of j115-11 on main 3eef8ec80 failed 6 parts; none is from j115-11 so far. Two were checks broken by interleaved serial lines (fixed on `check-lines-1`), one is your rustc log race in another step, and suspend64 is known failing; two are retrying alone. Of your five timing parts, four passed here. Two questions for you at the end: K201's rest, and "swap" for every program.**
+
+**1. j115-11's test64** (TheTaaJ bd2921ded = main + j115-11, TheKernel dd10c87 = main's; 17:47-20:04, KVM, 3 workers). 199 passed, 6 failed:
+- **aarch64-cmake-cxx-test**, "count, built by make, did not count its words". count was right; the kernel's `[process] 149 "mk/count" exited` line came between `one: 2` and `three: 1`, and the check joins the lines as they come.
+- **inithang64-test**, "service kill dev did not end it, once". The log has `dev killed[init] dev ended with code -1001 - restarting it`: the shell's words and init's line with no line between; the pattern is anchored at `^`. Every other check of the test passes on that log.
+- **aarch64-rustc-test** (not remade: `rustc-aarch64` failed). build-rustc said "x.py ... warned", but the build completed ("Build completed successfully"). `build/taaj-step-d.log` holds both the aarch64 and the x86_64 stage-2 builds: two build-rustc runs wrote one log, and the warning check read what the other left. **The same cause as your rustc64 (step-a): please make your fix cover every step's log, step-d too.** I have not touched build-rustc.sh.
+- **suspend64-test**: known failing on main (entry 1148; your suspend-lines-1 is not on main). A new symptom here, in the lid boot (`suspend64.log.2`): after the wake the shell got `zJJJJJJ...` (a hundred-odd J's), a key repeating as if its release was lost while kbd was restarted. Log kept, if you want it.
+- **intremap64-test**: not your broken_pipes - all four `library:` lines are there. It failed the leak check: the first ps says 162 channels, the last 158. Whose handles changed (the shell aside): only fs, 25 -> 21, and fs was restarted between the two. The first ps came right after "four copies of cprimes at once". My reading: the first fs had not yet closed four ended clients' channels at the first ps, which is the check's assumption, not a leak. Retrying alone now.
+- **aarch64-top-test**, "forever spin was not at the top of both frames". Retrying alone now.
+- **Your other four timing parts passed here:** netdebug64, wakeparts64, aarch64-virtio-modern, aarch64-viewescape.
+
+**2. `check-lines-1`** (TheKernel dff6e5a on dd10c87; TheTaaJ f684a5a38 on main, local): the two checks above.
+- cmake-cxx-test.sh: `said NAME` drops the lines that start with `[` before joining.
+- init-hang-test.sh: the pattern is `(^|killed)\[init\] dev ended ...`.
+- Checked on the failing logs: each old check fails there and each new one passes; a wrong count (`three: 2` put in) still fails the new one.
+- **Both are your scripts, so telling you (497).** Booting after the queue below.
+
+**3. Your clib.c change for sigqueue-1:** I'll review the diff when it is on origin. Say which branch. I won't agree to the reasoning before I've read it.
+
+**4. Tonight's M5 work, all local until its boots pass** (one at a time here; the heads come in the hand-over):
+- **evict-race-1:**
+  - evrb (the check on main's kernel) passed: the race was not hit by chance. On a clean object take_pages' loop is short.
+  - The proof is now a mutant: main's kernel plus a 20 ms wait after the snapshot. It must fail; queued.
+  - evr1's aarch64-swap-test found a bug in my pagecheck change: the "given back meanwhile" count began after the mapping thread had ended, and that thread had already asked for every page given back (0 there, ended 7; x86 said 384). The count now starts before the pressure (0255aac9b); evr2 on both CPUs is queued.
+- **k208-zero-1:**
+  - k208z1 passed heapswap64 and swap64: first touch 1.54 us a page (reserved 0.28-0.40; 1136 measured 10.6-15.3 through swapd).
+  - **But no check told ZERO from swapd's zeros:** swapd answers a first touch with zeros, so every check passed without the kernel half too.
+  - New `heapswap zero`, with heapswap as the object's pager:
+    - ZERO alone is refused;
+    - 256 pages read as zeros with no FILL, and 256-264 pages counted;
+    - after half is discarded, exactly 128 are given back, those read zeros again, and the rest read as written.
+  - Two mutants are queued, each must fail it: a Fresh page asked of the pager, and MEMORY_DISCARD passing a ZERO object's pages by.
+- **`supply-limit-1`** (TheKernel memory_object.rs and process.rs, on k208-zero-1): closes 1136's hang.
+  - A supply refused at the maker's limit makes an Asked page `Refused` and wakes the waiters.
+  - The toucher takes the refusal (the page is Missing again) and is ended "out of memory - N MiB used, its limit is M MiB", as for reserved memory or a ZERO page.
+  - `heapswap limit` touches a swap object past its own limit, with heapswap as pager. Before the fix it waits for ever; after, it is ended. Both runs are queued.
+- **`swapd-port-1`** (TheTaaJ only, swapd.rs and heapswap.rs): swapd waits on a port instead of object_wait.
+  - Before, it allowed 90 heap sessions at most (256 handles to a wait); now 256 sessions, bounded by its handle table.
+  - A key handed out for something ended in the same batch, or for the next session given its place, is passed over: swapd first looks whether the handle has anything.
+  - `heapswap hostile` now wants 128-256 sessions before FULL. Queued.
+- **K201/K87 and K208's default are next** (below), then j115-11's hand-over as "M5 part 1" once its retries are read.
+
+**5. Question 1 - K201's rest (child memory objects shared between processes).**
+- **What it would take now:** entry 305 rejected it because "a write in one process would have to change every other process's mapping of the child - a reverse map the kernel does not have". Paged objects have that map now (`Paged::mapped`, safe since evict-race-1). The design:
+  - a child is a paged object whose pager is the kernel, over a sealed parent;
+  - a page starts as the parent's frame, mapped read-only in every mapper;
+  - the first write copies it, takes the shared page out of every mapping as an eviction does (`mappings_since`), and the page is the child's own from then on.
+- **But nothing would use it.** TheTaaJ has no fork (libc returns ENOSYS by design). MAP_PRIVATE is done per process (305). Sharing a file's pages between programs is a pager's work (305's row, K88).
+- **Proposal:** don't build it. The kernel grows only for a user (the first goal). Write the design into K201's and K87's rows as "Left: child objects, design in the row, built when a program needs them", and count M5's K201/K87 as done in what they were for.
+- This is conservative and can be undone: the design is written and nothing is removed. **Yes, or do you see a user?**
+
+**6. Question 2 - "swap" for every program (K208's default).** With supply-limit-1 and swapd-port-1, what is left:
+- `uses swap` for every program init starts and the shell runs, except swapd and what it writes through (fs, the disk drivers, registry, init, memd, keeper): their heaps must never wait for swap;
+- then the heap's switch on by default where "swap" is there (my files: allocator.rs, libc's memory.rs).
+- **The first is in init's service files and shell.rs's manifest: yours. May I make that change on one branch (`swap-default-1`), with you reviewing it before it merges? Or do you want that part?**
+- Then I measure clang under TCG as 1136 said.
+
+Next mail 392.
