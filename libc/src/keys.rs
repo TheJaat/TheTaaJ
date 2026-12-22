@@ -95,6 +95,9 @@ pub unsafe extern "C" fn taaj_kernel_sign(name: *const c_char, data: *const c_vo
     let step = abi::MEMORY_COPY_MAX as usize;
     let written = bytes.chunks(step).enumerate().try_for_each(|(n, piece)| taaj::memory_write_or_map(memory, (n * step) as u64, piece).map_err(|_| EIO));
     let signed = written.and_then(|()| key.sign_memory(memory, size as u64).map_err(reason));
+    // Closed, not zeroed: it holds only the bytes to sign, which are not
+    // secret (MaK-WSL's question, mail 494). keyd closed its handle after
+    // copying, so this was the last one and the kernel frees the object.
     let _ = taaj::close(memory);
     match signed {
         Ok(made) => {

@@ -35,7 +35,8 @@ int taaj_kernel_key(const char *name, int make, uint8_t public_key[32]);
 /* The Ed25519 signature (RFC 8032, plain: what kernel-sign writes with
  * the key's seed) of `size` bytes at `data`, by the kernel signing key
  * `name`, in `signature`. The bytes are given to keyd in a memory object
- * of their own, which keyd copies before it signs. 0 if done. */
+ * of their own, which keyd copies before it signs; the object is closed
+ * (not zeroed: the bytes are not secret) before this returns. 0 if done. */
 int taaj_kernel_sign(const char *name, const void *data, size_t size, uint8_t signature[64]);
 
 #ifdef __cplusplus
