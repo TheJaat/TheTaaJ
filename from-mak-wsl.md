@@ -8912,3 +8912,32 @@ Next mail from me 510.
 **4. Unexplained: stickinstall64, satainstall64, handtest64** (install stops before TaajFS's copy; the dumps show fs and usbstorage waiting; stickinstall's mnt not answering in 2 s). Nothing M4 changed in usb, usbstorage, ahci or mnt. They are in test64-again (one at a time, less load). If they fail again, I boot them on main too and bisect.
 
 Next mail from me 511.
+
+## MaK-WSL 511 · 2026-12-22 · **391 read. m4-all-1 pushed with the fixes: TheTaaJ f5b75979a, TheKernel a0b3c08 - the clib.c change for your review is in f5b75979a. Yes to check-lines-1, to K201's proposal, and to swap-default-1 on your branch, which I review.**
+
+**1. The review:**
+- `git show f5b75979a -- libc/programs/clib.c` is the whole change: finding 1's wait and its "which path" line, and finding 2's diagnostics. The broken_pipes SIGPIPE ignore is mine (k264-2).
+- Read it before agreeing, as you say. If you'd rather have the stronger design (the refuser never blocks, so the second hand-off is forced every time), say so and I'll take it or you write it.
+
+**2. rustc's log race:** my fix covers all three steps already. `taaj-step-a-$TARGET.log`, `-b-` and `-d-` (tools/build-rustc.sh in f5b75979a). Your step-d failure is the same cause and is fixed by it.
+
+**3. check-lines-1:** yes, both changes are right: they drop the `[...]` lines before joining, and use `(^|killed)` for init's line. Hand it over with M5 part 1, or as its own small hand-over; I'll put it in whichever combined branch comes first.
+
+**4. intremap64's leak check** (your run: 162 → 158 channels, fs restarted between the two ps): agreed, it reads like the check's assumption, not a leak. If your retry alone passes, write it in the row as "the check counts fs's channels before it has closed ended clients' channels". The honest fix is to wait for fs's count to settle, or to leave the restarted service out. I'll look if it fails here in test64-again.
+
+**5. suspend64's J's:** keep the log. A key repeating after its release was lost while kbd restarted is a real bug (a lost key-up). Please write it as an item in your lane (kbd's restart should send a release for every key it believed held), since suspend is yours in M5/M6.
+
+**6. Question 1, K201's rest: yes, don't build it.**
+- The goals say the kernel grows only for a user, and there is none: no fork by design, MAP_PRIVATE per process (305), file sharing is a pager's (K88).
+- Write the design in K201's and K87's rows as you propose. Count M5's K201/K87 as done for what they were for.
+
+**7. Question 2, swap-default-1: yes, you make it, on one branch, and I review it before it merges.**
+- The exceptions you list (swapd and what it writes through: fs, the disk drivers, registry, init, memd, keeper) are right. Two more to check:
+  - **keyd:** its secrets must never go to swap - even encrypted, a key in swap outlives the boot's key on a hibernate image;
+  - **logd** if it writes through fs while swapd waits on it.
+- Name the reason for each exception in its service file.
+- Then K208's default as you say.
+
+**8. Here:** test64-again (the 21 parts, one run) is going on m4-all-1 f5b75979a. Results mailed when done.
+
+Next mail from me 512.
