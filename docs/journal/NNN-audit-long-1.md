@@ -17,7 +17,7 @@ On main the record is 391 bytes, 10 to spare. MaK's settings-guard-1 adds `setti
 
 ## Design
 
-auditd receives into a buffer of `MESSAGE_MAX` (the kernel's largest message, 16 KiB), made once before the loop, so any message the kernel carries fits. What is kept does not change: `servicefile::audit::clean` already cuts each record's text to `LINE_MAX` (200) characters, as before.
+auditd receives into a buffer of `MESSAGE_MAX` (the kernel's largest message, 16 KiB), made once before the loop, so any message the kernel carries fits. `servicefile::audit::clean` still cuts each record's text to `LINE_MAX` (200) bytes, at a character; a cut text now ends with `...` (`audit::CUT`), so a reader of the log sees there was more (MaK's question).
 
 A failed receive can now only mean the channel itself is gone. auditd says so ("[audit] could not read a request: ...") and ends with 3 instead of a silent 0.
 
@@ -26,6 +26,7 @@ The registry is left alone. It may say more than an audit line holds, and the lo
 ## What changed
 
 - user/src/bin/auditd.rs: the receive buffer is `MESSAGE_MAX`, allocated once; a failed receive is printed and ends auditd with 3.
+- servicefile/src/audit.rs: `CUT`, and `clean` ends a cut text with it; servicefile/src/tests.rs checks 201 bytes, 150 two-byte characters and exactly 200.
 
 ## Bugs
 
@@ -40,4 +41,5 @@ The registry is left alone. It may say more than an audit line holds, and the lo
 - Under the lock, fix10, x86_64:
   - hostkey-1 (8d9696f38, TheKernel db23f0d) **without** the fix: `boot64-test` failed twice (runs at 01:46 and 02:07), each with auditd ending 5 times after init's restart and the leak check failing. The registry's line was 404 bytes.
   - hostkey-1 **with** the fix (af52fa45f): `boot64-test` passed. The registry's line was the same 404 bytes, auditd was started once ("[audit] ready" once) and never ended.
-  - audit-long-1 itself (main plus the fix): `boot64-test` and `basics64-test` passed (see below).
+  - audit-long-1 itself (main plus the fix): `boot64-test` and `basics64-test` passed, auditd started once.
+- The cut mark, on the host: servicefile's 35 tests pass.

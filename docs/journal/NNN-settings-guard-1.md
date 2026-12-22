@@ -109,6 +109,10 @@ Names that only *start* like a guarded one are not guarded: `ssh`, `sshd.x`, `SS
   - no `[settings] ssh.admins=no`; then `setting get ssh.admins` is typed on the machine.
 - No test set `ssh.admins` through settings.change: sshusers64-test was the only one that named it, and only to check the refusal while it is unset.
 
+### keyring.host joins ADMIN_ONLY (merged from keycheck-host-1)
+
+TheJat-WSL's keycheck-host-1 gives the machine's shell keyring.host, so keycheck can check keyd's host-key answers. The condition of that yes (mail 490) is here: `ADMIN_ONLY` is now `["settings.admin", "keyring.host"]`. So USER_NAMES and logind's REMOTE_NAMES are asserted at compile time never to hold the host key's signer, even after a later edit. A user holding it could make sshd's proof for any host it pretended to be. The shell itself gains nothing: it already holds keyring.admin, which opens every kept key.
+
 ## Bugs
 
 None found in the code changed, by the review of the diff and the host tests. One finding in the documents:

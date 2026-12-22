@@ -21,7 +21,11 @@ use crate::{println, Handle};
 /// - `settings.admin` (settings-guard-1): changes the guarded settings,
 ///   ssh.admins among them - an ordinary user with it could let
 ///   administrators log in over SSH.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin"];
+/// - `keyring.host` (keyhost-1): signs with the machine's SSH host key.
+///   sshd and the machine's shell (for keycheck) have it; a user with it
+///   could make sshd's proof for any host it pretends to be (TheJat-WSL's
+///   keycheck-host-1, the condition of mail 490).
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

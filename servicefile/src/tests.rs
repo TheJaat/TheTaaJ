@@ -223,9 +223,17 @@ fn the_files_init_is_built_with_are_right() {
     assert!(sshd.when_asked, "the machine's sshd must not listen until asked");
     for (name, text) in names.iter().zip(&texts) {
         let read = service(name, text).unwrap();
-        for only_sshd in ["login.remote", "net.ssh", "keyring.host"] {
+        for only_sshd in ["login.remote", "net.ssh"] {
             assert!(*name == "sshd" || !read.uses.contains(&only_sshd), "{name} uses {only_sshd}: only sshd may");
         }
+        // keyring.host: sshd, and the machine's shell for keycheck's checks
+        // (keycheck-host-1). The shell holds keyring.admin, which opens every
+        // kept key, so it gains nothing; a user's or SSH session is never
+        // given it (taaj::session::ADMIN_ONLY, from settings-guard-1 up).
+        assert!(
+            ["sshd", "shell"].contains(&name.as_str()) || !read.uses.contains(&"keyring.host"),
+            "{name} uses keyring.host: only sshd and the machine's shell may"
+        );
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
     }
     for serve in &conf.serves {
@@ -467,7 +475,14 @@ fn the_audit_log_numbers_cleans_and_keeps_the_newest() {
     assert_eq!(log.from(0).collect::<std::vec::Vec<_>>(), vec!["1 20 power off asked", "2 30 third"]);
     assert_eq!(log.from(2).count(), 1);
     assert_eq!(log.from(9).count(), 0);
-    assert_eq!(clean(&"\u{e9}".repeat(150)).len(), 200);
+    // Cut at a character, and marked as cut (audit-long-1).
+    let cut = clean(&"\u{e9}".repeat(150));
+    assert_eq!(cut, std::format!("{}...", "\u{e9}".repeat(98)));
+    assert!(cut.len() <= 200);
+    let cut = clean(&"x".repeat(201));
+    assert_eq!(cut, std::format!("{}...", "x".repeat(197)));
+    // At LINE_MAX, nothing is cut, and nothing marked.
+    assert_eq!(clean(&"x".repeat(200)), "x".repeat(200));
     assert_eq!(Log::new(0).add(1, "one at least"), 0);
 }
 
