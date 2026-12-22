@@ -761,7 +761,11 @@ impl Shell {
 /// `init` starts programs, with no more names than the asker has
 /// (`init.services`, which starts services with init's own, is not here);
 /// the screen and keys come as the session's standard output and input.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev"];
+/// `packages` is /system, read-only (the user's decision of 2026-12-22,
+/// users-system-1): the signed packages in use - libc.so, the C
+/// library's headers - which a user's compiler needs (M4), and which
+/// nobody can change through it.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev", "packages"];
 
 impl Shell {
     /// A user's home, made if it is not there (`taaj::session::make_home`,

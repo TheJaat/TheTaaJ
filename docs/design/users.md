@@ -88,8 +88,9 @@ Built in `users-2` (TheJat-WSL), host-tested in the `registry` crate:
 | `init` | Given (as built, users-3) | Starting the session's own programs. init gives a program it starts only the names its asker passed - the session's, already narrowed - and none of init's own (`init.rs`, the start request's handles); a program started stopped is the asker's to debug, no one else's. Not `init.services` or `init.power` |
 | `imaged` | Given (as built, users-3) | libc's posix_spawn asks it for a program with shared libraries (K216). It reads only the program handed to it and the signed packages' `/system/lib`, and holds no files |
 | `dev` | Given (as built, users-3) | Only null, zero, full, random and urandom (J65's `dev`): nothing of the machine's, nothing kept |
+| `packages` | Given, read-only (the user's decision of 2026-12-22, users-system-1; refused before) | /system: the signed packages in use, served read-only by packagefs - libc.so and, with libc-dev, the C library's headers and libc.a, which a user's compiler needs (M4: a developer logs in over SSH and builds). Nothing in it can be changed through it; installing stays `pkg`'s, an administrator's |
 | `init.services`, `init.power`, `system`, `system.debug`, `trace`, `trace.symbols` | Refused | Starting and stopping services is an escalation; debugging and tracing read other programs |
-| `mnt`, `disk.look`, `nic`, `net.admin`, `install.disk*`, `boot.disk`, `swap`, `screen.mode`, `bluetooth`, `settings.change`, `audit`, `packages`, `keyring.admin` | Refused | The machine's own: an administrator's |
+| `mnt`, `disk.look`, `nic`, `net.admin`, `install.disk*`, `boot.disk`, `swap`, `screen.mode`, `bluetooth`, `settings.change`, `audit`, `keyring.admin` | Refused | The machine's own: an administrator's |
 | `query`, `index`, `names-tree` (pkgfs lane, TheJat-WSL's) | Filtered by the asker's view, or one per session | They answer from the whole disk |
 
 `proc`, `system.debug` and `service` are MaK-WSL's to give per session later; `query`/`index`/`names` and keyd are TheJat-WSL's.

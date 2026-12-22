@@ -2111,6 +2111,24 @@ signcheck64-test: iso64 cprogs64 tfstool-rs
 	    $(SIGNING_KEY).pub $(USER_BIN)/ls
 	@echo "signcheck64-test passed"
 
+# /system read-only for an ordinary user (users-system-1, the user's
+# decision of 2026-12-22): DISK gets a package of one file,
+# share/probe ("probe: the system, read only"), signed by the build's
+# key (which the test disks trust) and in use - users64-test's bob and
+# sshusers64-test's ann read it in /system, and bob cannot write it.
+# Any other package in use on DISK is replaced: test disks have none.
+define put-probe-package
+	@rm -rf $(1).probe && mkdir -p $(1).probe
+	@echo "probe: the system, read only" > $(1).probe/probe
+	@$(PKGTOOL) pack $(1).probe/probe-1.0.0.pkg --key $(SIGNING_KEY).seed --name probe --version 1.0.0 \
+	    --summary "the tests' /system probe" --dir share --file share/probe=$(1).probe/probe > /dev/null
+	@echo "probe 1.0.0" > $(1).probe/active
+	@$(TFSTOOL_RS) put $(1) packages/probe-1.0.0.pkg $(1).probe/probe-1.0.0.pkg > /dev/null
+	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/active $(1).probe/active > /dev/null
+	@rm -rf $(1).probe
+endef
+
 # Users and the log-in (K108, users-1 to 3): a user list made in the
 # shell, a log-in at the next start, an administrator's session and a
 # user's with only their view of the disk, no password logged, and a
@@ -2119,6 +2137,7 @@ signcheck64-test: iso64 cprogs64 tfstool-rs
 USERS64_LOG = $(BUILD_DIR)/users64.log
 users64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(USERS64_LOG).disk)
+	$(call put-probe-package,$(USERS64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
 	@echo "users64-test passed"
 
@@ -4349,6 +4368,7 @@ SSHUSERS64_LOG = $(BUILD_DIR)/sshusers64.log
 .PHONY: sshusers64-test
 sshusers64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SSHUSERS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call put-probe-package,$(SSHUSERS64_LOG).disk)
 	@sh tools/sshusers-test.sh $(ISO64_IMG) $(SSHUSERS64_LOG).disk $(SSHUSERS64_LOG)
 	@echo "sshusers64-test passed"
 

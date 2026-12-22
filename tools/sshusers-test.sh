@@ -22,7 +22,7 @@
 # and from here, once it says it listens (the machine's host key's line,
 # from the log, is the only one known_hosts has):
 #
-#   ann: 'pwd; cat hers; ls /home; cat /etc/users; echo user $USER'
+#   ann: 'pwd; cat hers; ls /home; cat /etc/users; cat /system/share/probe; echo user $USER'
 #                                her home, her file, her view of /home
 #                                only, no user list               session 1
 #   ann: 'exit 3'                status 3                         session 2
@@ -115,7 +115,7 @@ login() {
     hostkey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: the machine's host key: " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
     [ -n "$hostkey" ] || exit 1
     printf '[127.0.0.1]:%s %s\n' "$port" "$hostkey" > "$WORK/known_hosts"
-    login home ann ann 'pwd; cat hers; ls /home; cat /etc/users; echo user $USER'
+    login home ann ann 'pwd; cat hers; ls /home; cat /etc/users; cat /system/share/probe; echo user $USER'
     login status ann ann 'exit 3'
     login annasbob ann bob 'echo no'
     login stranger stranger ann 'echo no'
@@ -195,6 +195,9 @@ out home '^user ann$' "ann's command did not have USER=ann"
 out home 'ann/' "ls /home did not show ann's home"
 grep -aEq 'bob/' "$WORK/home.out" && fail "ann saw bob's home"
 grep -aEq '/etc/users: no such file or directory' "$WORK/home.err" || fail "ann read the user list: $(head -c 300 "$WORK/home.err")"
+# /system, read-only, over SSH too (users-system-1): the Makefile's
+# probe package.
+grep -aEq '^probe: the system, read only$' "$WORK/home.out" || fail "ann could not read /system over SSH: $(head -c 300 "$WORK/home.err")"
 # 2: an Exec's status.
 code status 3 "exit 3 did not come back as status 3"
 # Refusals: another's key, a stranger's, an administrator while off.

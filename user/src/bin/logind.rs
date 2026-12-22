@@ -107,7 +107,10 @@ taaj::program!(main);
 /// `windows`, `screen.text`, `audio`, `mnt.look` or `power.watch`: a
 /// remote user does not draw on, sound in, or read the sticks of the PC
 /// in front of someone else.
-const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "dev", "settings"];
+/// And /system, read-only (`packages`; the user's decision of
+/// 2026-12-22, users-system-1): the signed packages in use, which a
+/// developer's compiler over SSH needs (M4) and nobody can change.
+const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "dev", "settings", "packages"];
 
 /// The setting that lets administrators log in over SSH (U2): `yes`, or
 /// they may not.
