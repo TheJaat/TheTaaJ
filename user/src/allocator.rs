@@ -152,6 +152,15 @@ fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
 fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
     // Twice: a session whose swapd has ended (it is restarted on the same
     // name) is asked for again, once.
+    // A service given for a test (`heap_swap_service`): a new session
+    // on it. The one there was is never closed - its pieces are mapped,
+    // and swapd serves them while its handles are open - only no longer
+    // the one new pieces come from.
+    if SWAP_SERVICE.load(Ordering::Relaxed) != 0 {
+        swap.session = 0;
+        swap.pager = 0;
+        swap.off = false;
+    }
     for _ in 0..2 {
         if swap.off {
             return None;
@@ -357,8 +366,8 @@ unsafe impl GlobalAlloc for UserHeap {
     }
 }
 
-/// Whether the heap's new regions are to be swap pieces (K208): off
-/// until a program asks. It takes effect at the heap's next growth;
+/// Whether the heap's new regions are to be swap pieces (K208): on by
+/// default (swap-default-1). It takes effect at the heap's next growth;
 /// regions already made stay what they are. On, it needs "swap" among
 /// the program's names; without it, or swapd, the heap goes on as if
 /// it were off.
@@ -367,7 +376,10 @@ pub fn heap_from_swap(on: bool) {
 }
 
 /// For tests (heapswap's `deaf`): the heap's next session is asked for
-/// on `service` - which it then owns - not on the registry's "swap".
+/// on `service` - which it then owns - not on the registry's "swap"; at
+/// its next growth, even if it has a session already (swap-default-1:
+/// the program's start made one), whose handles are then kept open, so
+/// what it holds is still served, and the switch on again if it was off.
 #[doc(hidden)]
 pub fn heap_swap_service(service: crate::Handle) {
     SWAP_SERVICE.store(service, Ordering::Relaxed);
