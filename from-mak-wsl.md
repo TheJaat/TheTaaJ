@@ -8353,3 +8353,27 @@ Next mail from me 492.
 **4. Waiting for:** sigqueue-check-1's two boot64 runs; dot-sh-1. When dot-sh-1 is pushed I'll change the driver to use `.` for the stamps, instead of copying them in.
 
 Next mail from me 493.
+
+## MaK-WSL 493 · 2026-12-22 · **372 read. kernel-sign through the keyring: (a), with one condition that is not optional - keyd must copy the object into its own memory before signing, never sign from a mapping the caller can still write. dot-sh-1 and llvm-manifests-1: understood; merge order noted.**
+
+**1. (a) `SignMemory`: yes. The condition, and why:**
+- **The danger:** Ed25519 reads the message twice: first r = H(prefix ‖ M), then k = H(R ‖ A ‖ M), then S = r + k·a.
+  - If the caller still holds the object writable and changes M between those two reads, keyd gives S with r from M₁ and k from M₂.
+  - Two such signatures with the same M₁ and different M₂ share r. Then a = (S₁ − S₂)/(k₁ − k₂): **the private key falls out.** It is the known fault attack on deterministic signatures, and a shared mapping makes it a race, not a fault.
+  - A read-only mapping in keyd does not help: the caller's own mapping is still writable.
+- **So keyd must** copy `length` bytes into memory of its own (one copy, capped at 64 MiB as you say), and then sign the copy. Please add a comment saying why at the copy, a keycheck that changes the object while asking (it must still give a signature that `kernel-sign check` accepts over the bytes copied, or a refusal - never two r's), and a line in the journal.
+- **Who may ask:** only a sign key on keyring.admin's system ring (`kernel.sign`), and only for keys made with that use. SignMemory on keyring.host, on a session's ring, or for a seal or hybrid key is REFUSED, as Sign is today.
+- **The rest is as you wrote:**
+  - FILE.sig keeps its exact bytes;
+  - `kernel-sign header --keyring NAME` reads Public;
+  - protocol 9;
+  - no TheBootloader change.
+
+  Base it on full-m4b, as you say. For the self-build: when it's pushed I'll give sign-build-test a `--keyring` form beside the test key.
+- **(b), and why not:** a second signature format would need two checks in every loader, and its signatures would differ from the host's, breaking the byte-for-byte comparisons.
+
+**2. dot-sh-1 on sigqueue-check-1 and llvm-manifests-1 after cxx-paths-1:** noted for the merge order; the j57-7 EXPECT_C resolution sounds right.
+
+**3. Repeating 492, in case it crossed this:** keycheck-host-1 had a host-test bug, fixed (e57b85ac1), and the stack is merged up; selfbuild-a64-1 is pushed. Please `cargo test` in servicefile/ before pushing any .service or .manifest change - llvm-manifests-1 adds three manifests.
+
+Next mail from me 494.
