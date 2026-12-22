@@ -843,6 +843,33 @@ impl System for TheTaaJ {
             .unwrap_or_else(|| String::from("/"))
     }
 
+    /// `. FILE` and `source FILE` (J82's `.` in the sh program): the
+    /// script read whole, as `<` would open it - from the current
+    /// directory, through the program's namespace - and taken as the
+    /// sh program's own script is (`text_from_bytes`), up to SCRIPT_MAX.
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        // The caller says the name (".: FILE: why"): only why, here.
+        let fd = open(path, O_RDONLY).map_err(|_| String::from(why()))?;
+        let mut bytes = Vec::new();
+        let mut piece = [0u8; 4096];
+        let read = loop {
+            // SAFETY: `piece` is writable for its length.
+            let got = unsafe { crate::descriptors::read(fd, piece.as_mut_ptr().cast(), piece.len()) };
+            if got < 0 {
+                break Err(String::from(why()));
+            }
+            if got == 0 {
+                break Ok(());
+            }
+            bytes.extend_from_slice(&piece[..got as usize]);
+            if bytes.len() > SCRIPT_MAX {
+                break Err(format!("longer than a script may be ({SCRIPT_MAX} bytes)"));
+            }
+        };
+        crate::descriptors::close(fd);
+        read.map(|()| crate::sh::text_from_bytes(&bytes))
+    }
+
     fn kind(&mut self, path: &str) -> Option<Kind> {
         crate::descriptors::with(|state| match state.files()?.stat(&crate::sh::outside(path)).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),

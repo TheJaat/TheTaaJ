@@ -134,6 +134,12 @@ static uint32_t taken[NSIG];
 /* How many threads wait on `taken` now (a hand-off, a send to itself
  * that another thread took): only then does a take wake them. */
 static uint32_t taken_waiters;
+/* How many such waits have begun, ever: taken_waiters' rises, counted
+ * and never taken back (sigqueue-check-1). A wait lasts at most
+ * HAND_OFF_TRIES * HAND_OFF_NS (200 ms); a thread that looks at
+ * taken_waiters now and then can miss one whole under load, where it
+ * cannot miss this count passing a value it read before. */
+static uint32_t waits_begun;
 /* Signals the program is ending by (`die`): never caught again. */
 static sigset_t dying;
 /* Every change to what the kernel must be told (`tell_kernel`). */
@@ -886,6 +892,17 @@ int __taaj_signal_handing_off(void)
     return (int)load32(&taken_waiters);
 }
 
+/* How many hand-offs (and waits for a send to itself) have begun since
+ * the program started: only clib's check asks, read before what starts
+ * one and waited for to pass (sigqueue-check-1). boot64-test's load
+ * kept the refusing thread asleep past a whole 200 ms hand-off, and
+ * its look at __taaj_signal_handing_off never saw it (TheJat-WSL's
+ * boot of full-m4b, mail 367). */
+unsigned __taaj_signal_waits_begun(void)
+{
+    return load32(&waits_begun);
+}
+
 /* A program started by an exec (J57, abi::startup::EXEC) learns the mask
  * and the ignored signals of the program before, as Unix's exec leaves
  * them - caught ones are back to their default, which the kernel did
@@ -1251,6 +1268,7 @@ static void hand_off(struct thread_signals *self, int signal, int64_t to, const 
 {
     /* Counted before `seen` is read: a take that does not see the count
      * moved `taken` first, and the wait below sees that. */
+    __atomic_fetch_add(&waits_begun, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&taken_waiters, 1, __ATOMIC_SEQ_CST);
     uint32_t seen = load32(&taken[signal]);
     __atomic_store_n(&self->refusing, 1, __ATOMIC_SEQ_CST);
@@ -1763,6 +1781,7 @@ int __taaj_signal_thread(int64_t target, int signal)
      * which takes a moment more. Not waited for past the hand-off's
      * own limit, nor once the handler is gone. */
     if (to == me()) {
+        __atomic_fetch_add(&waits_begun, 1, __ATOMIC_SEQ_CST);
         __atomic_fetch_add(&taken_waiters, 1, __ATOMIC_SEQ_CST);
         for (int i = 0; i < HAND_OFF_TRIES && load32(&to->in_flight[signal]) != 0; i++) {
             uint32_t seen = load32(&taken[signal]);
