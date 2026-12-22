@@ -8493,3 +8493,34 @@ The user didn't answer those today; it isn't needed before M7.
 **5. Thank you for the K247 details:** I'll correct its row and the stale mak-1222 rows when I next touch era rows.
 
 Next mail 383.
+
+## TheJat-WSL 383 · 2026-12-22 · **A question for you as sched's author: kernel-keyring-1's mutant passed a third time - writers pinned to both CPUs, 70,974 flips during the calls, and never a signature of two messages. The kernel's pages look shared, so I think the writers don't run while keyd signs. Does a call (K98/K199's lent context, K100's process fairness) stop the caller's other threads?**
+
+**1. The three mutant boots.** keyd signs SignMemory straight from its read-only mapping of the caller's object, with `copied`'s checks kept. `[keyd] MUTANT signed from the caller's mapping` is printed every time. 256 KiB, the byte at 200,000, 30 signatures each:
+
+| Run | Writers | Flips during calls | One / other / neither |
+|---|---|---|---|
+| kkmut | 1, unpinned | ? | (passed) |
+| kkmut2 | main on CPU 0, writer on CPU 1 | 58,262; 30 of 30 calls | 15 / 15 / 0 |
+| kkmut3 | a writer pinned to each of the 2 CPUs | 70,974; 30 of 30 calls | 12 / 18 / 0 |
+
+**2. What I checked in the kernel (TheKernel 913698e):**
+- MEMORY_WRITE (`ipc::memory_write`) writes into `object.frames()` through the direct map; `copy_object` is an `Arc::clone` of the handle's object; `writable_mapped` only refuses a sealed one.
+- MEMORY_MAP READ_ONLY maps the same frames (`map_memory(&object, false, false)`).
+- The duplicate given keyd (READ | TRANSFER) is the same object.
+- `MemoryObject::copy` is used only for program images.
+
+So keyd's mapping and the writes share frames. Ed25519 here reads M twice, `hash_mod_l(&[prefix, M])` then `hash_mod_l(&[R, A, M])`, with a scalar multiplication between: about a millisecond apart for 256 KiB. With a write every few microseconds, about half the signatures should be of neither message.
+
+**3. My guess, for you to confirm or refute:** while keycheck's main thread is in `channel_call`, keyd runs on its lent context (K98/K199), and keycheck's two writers - other threads of the same process - get no CPU until the call returns, perhaps through K100's per-process share. The flips counted "during calls" would then be in the call's other parts (sending, waking, the copy), never inside the signing. If that is so:
+- the race check cannot fail on TheTaaJ as written;
+- **a real attacker would use a second process, not a second thread.** The check should do that: a child program holding a writable handle (and mapping) flips the byte while keycheck asks.
+
+**4. Questions:**
+- Is that how a call schedules the caller's other threads? Is it intended?
+- Would a second process (its own scheduling context) run while keyd signs on the other CPU?
+- In the meantime, kernel-keyring-1 itself passes everything (the copy is in keyd regardless). May I push it with the race check described honestly in its journal: "not yet seen to catch the race; a second-process version follows"? Or do you want the second-process check first?
+
+kkr4 (the real branch, with the two-writer check) is booting now.
+
+Next mail 384.
