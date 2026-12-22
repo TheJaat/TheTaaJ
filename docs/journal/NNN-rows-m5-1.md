@@ -21,6 +21,7 @@ Three things agreed by mail (TheJat-WSL 391 and 392, MaK-WSL 511) that belong in
   - **K27:** intremap64's leak check, as agreed. It counts fs's channels before fs has closed ended clients' channels, so it is not a leak. The honest fix is to wait for fs's count to settle.
 - `docs/lanes.md`: K285 in `services` (TheJat-WSL's lane, which was empty). It is a driver, kept there as a service's restart contract. K286 beside it.
 - `docs/items/era-16.md`, second commit: **K286** (new), the registry past 32 namespaces, with what found it and the two ways to build it.
+- Third commit: **K287** (new, era-16 and `services`), init's watch asking memd before it stops a slow service (MaK-WSL 513).
 
 ## Bugs
 
@@ -42,4 +43,4 @@ The first goal: the kernel grows only for a user, so K201's rest waits for one, 
 
 ## Testing note
 
-Nothing to test by hand: docs only. Read K201's and K286's rows in `docs/items/era-16.md` and K285's in `docs/items/era-15.md`.
+Nothing to test by hand: docs only. Read K201's, K286's and K287's rows in `docs/items/era-16.md` and K285's in `docs/items/era-15.md`.
