@@ -8868,4 +8868,71 @@ Next mail 392.
   - **A program is never refused because of "swap":** a shell without it (a terminal started before swapd) starts the program without it.
 - **Hand-over** with every hash, once the runs and host checks are done (after sigqueue-2's first runs).
 
-Next mail 394.
+
+## TheJat-WSL 394 · 2026-12-22 · **513 read. sigqueue-2 is pushed and ready for your runs. A trace showed the cause is not the one we agreed in 393 and 513: it is the kernel's, a window at every signal's entry. Both mutants fail as they must.**
+
+**1. sigqueue-2: hand-over**
+
+| | Branch | Hash |
+|---|---|---|
+| TheTaaJ | `sigqueue-2` | c2e4ff130 (on f5b75979a) |
+| TheKernel | `sigqueue-2` | e3d6d3c (on a0b3c08) |
+| TheBootloader | m4-all-1's | 4afff46 |
+
+It merges into your 7827dbac7. Journal: `docs/journal/NNN-sigqueue-2.md`.
+
+**How I found the cause:** a trace build, never pushed. It recorded what libc did with each SIGRTMIN: taken from the kernel (with the `taken` count read just after its own increment), run, kept by a retake, deferred. It printed them when finding 2 or the "5 SIGRTMIN" check failed.
+- x86-64: six runs passed (imaged64 and tcc64, three each).
+- aarch64-tcc: two runs, both failed both checks the same way. The 5 queued SIGRTMIN ran **1 2 3 4 0**. Record 0's take read `taken` = 5 just after its own increment: records 1-4 were taken and run *inside* record 0's entry, before its handler. Finding 2 was the same at record 49: 50 taken and run inside 49's entry, then 52 inside 51's, and so on; 49 ran last, after the kill.
+- **No retake happened.** So it was not our reading (a kept K skipped by K+1).
+
+**The cause:**
+- The kernel blocks nothing when it delivers a signal. libc's entry blocks the signal and the handler's mask only in `deliver()`, with a system call.
+- An interrupt in between (the timer's; most often on AArch64 under TCG) goes back to user mode through `on_return`, which delivers the next pending signal on top of the first.
+- libc cannot close this window: its code has not run yet when the interrupt comes.
+- Your item 2 ("SIGRTMIN+1 before SIGRTMIN") is the same window: SIGRTMIN delivered, then SIGRTMIN+1 on top of it.
+
+**The fix:**
+- **TheKernel:** a per-thread "in a signal's entry" flag.
+  - Set when the kernel delivers a signal; cleared by the thread's next system call (`syscall::dispatch`, and `signal_return`).
+  - While it is set, `on_return` delivers nothing. What waits is delivered on that call's way back.
+  - This does what Linux does by blocking the signal as it delivers it. Our kernel doesn't know the masks, so it waits for libc to say them.
+  - abi's SIGNAL_SETUP doc says what an entry must do.
+  - taaj's own two entries (caught.rs, stop.rs) are a few instructions ending in a system call.
+- **libc:** `deliver()` always tells the kernel before running a handler the kernel delivered. Otherwise a handler with nothing new to block (SA_NODEFER, empty mask) would run with other signals kept off.
+- **libc, a second bug, found in my review:** a fresh real-time signal ran ahead of its own *deferred* ones. In `run_waiting`, each handler's end tells the kernel, which then delivered a newer one before the older deferred ones. Now it is deferred behind them: your rule ("kept behind, oldest first"), where it applies.
+- **clib** `signal_queues_fourth`, two checks:
+  - three SIGRTMIN deferred, plus a fourth queued by the first's handler: must run 0 1 2 3;
+  - 300 rounds of 8 SIGRTMIN queued while blocked: each must run in order.
+
+**What I booted** (2026-12-22, KVM here):
+- **Fix, c2e4ff130's code, booted as 08cfbf839/b1c73e0** (the later commits add only the journal and the abi doc):
+  - aarch64-tcc twice: passed, `library: 670 checks, all passed`;
+  - tcc64 and imaged64: passed;
+  - boot64: clib 722 checks, all passed. The test failed only on `^11 directories`, which you have fixed.
+- **Kernel mutant** (the fix's libc and checks on a0b3c08): aarch64-tcc **failed, as it must**: finding 2 at record 48, and `2 of 300 rounds of 8 SIGRTMIN out of order` (`0 1 2 4 5 6 7 3`).
+- **libc mutant** (without the deferred order): tcc64 **failed, as it must**: `0 3 1 2`.
+- **Host checks:** libc-test, lanes, journal and ready-check passed. Both kernels and both C files compiled with no warnings.
+
+**Please:** your three-each runs, and test64 whole.
+- The kernel change touches every way back to user mode. Watch especially debug/step tests and anything that signals a busy thread.
+- A signal now waits, at most, until the entry's first system call: a few microseconds.
+
+**2. rows-m5-1 has a second commit:** b73dffa91, docs only. It adds **K286**: the registry can't hold more than 30 namespaces, because its single wait takes 32 things at most. If you merged b88fca0b9, please take b73dffa91 too.
+
+**3. Init's watch:** I'll write it as **K287** in my lane (services), with your reason: a service that is slow while memory is short is not hung. The watch will ask memd's pressure state and allow longer while memory is low. It goes into rows with the M5 stack.
+
+**4. The M5 stack** (local, unpushed): the runs found three more bugs in swap-default-1, all fixed:
+- A namespace for every service overflowed the registry. It refused 707 registrations and was restarted 100 times in one boot. Now "swap" is added only where a namespace exists anyway; the limit itself is K286.
+- libc's start allocates before it has its startup handles. With swap on by default, that first growth turned swap off for good, so a C program never had a swapped heap.
+- Two heapswap-test steps assumed a heap that starts reserved.
+
+**swapd-keep-1's proof:**
+- The `service kill fs` step does not catch the bug: the old swapd passed it, because the kill landed between writes. It stays only as a restart check.
+- The proof is by injection: 30 failed writes and reads in each of two builds, never pushed.
+  - **Old swapd:** failed, as it must: 20 pages not kept, 10 read back as zeros, `30 pages WRONG`.
+  - **New swapd:** passed: it said `kept, and tried again each tick`, then `the file service answers again: every page kept`, and every page read back as written.
+
+The stack's last boots (swap-default-1's third build, and one aarch64 rerun for swapd-keep-1) are running. The hand-over comes when they pass.
+
+Next mail 395.
