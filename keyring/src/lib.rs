@@ -60,6 +60,8 @@
 
 extern crate alloc;
 
+pub mod fresh;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use crypto::argon2::Params;

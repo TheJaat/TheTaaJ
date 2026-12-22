@@ -1,7 +1,7 @@
 //! sshd - runs commands sent over SSH from another machine (K185;
 //! sshd-2):
 //!
-//!   sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]
+//!   sshd [-p PORT] [-h HOST_KEY | -k KEPT_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]
 //!
 //! It listens on PORT, 2222 by default. A port below 1024 needs the
 //! network's admin names, and a command run here has sshd's names.
@@ -16,6 +16,16 @@
 //!
 //! **The host key** is HOST_KEY ($HOME/.ssh/ssh_host_ed25519_key): an
 //! Ed25519 key as `ssh-keygen -t ed25519 -N ''` writes it.
+//!
+//! **The machine's sshd** (`-k KEPT_KEY`, hostkey-1, K185 step 7): the
+//! host key is the machine's, kept in keyd's system ring and never read
+//! here - KEPT_KEY (`host.ed25519`, say: it must start "host.") opened on
+//! keyring.host, made the first time; keyd signs each key exchange, and
+//! remembers what it signed for the log-in's freshness check. sshd waits
+//! for the ring to be unlocked first. Its users log in through logind
+//! (K185 step 5, not here yet): until then this sshd lets nobody in, and
+//! so never runs a command with its names - which hold keyring.host.
+//! It says the key's public line when it starts, for a known_hosts.
 //!
 //! **The command** is `sh -c COMMAND`, with the session's input, output
 //! and errors, and sshd's names (its manifest). Its exit status is the
@@ -43,7 +53,9 @@
 //! The protocol is the `ssh` crate's `Server` (sshd-1); this is the
 //! program around it: the files, the network, the command, the loop.
 //! `crypto::Chosen`'s cryptography (K180). Not yet: logging in as another
-//! user (K108's users, through logind: k185-design's sshd-4), port 22.
+//! user (K108's users, through logind: k185-design's sshd-4), port 22
+//! (below 1024: net.admin, which a command run here would get too, until
+//! sshd-4 runs commands through logind).
 
 #![no_std]
 #![no_main]
@@ -60,6 +72,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crypto::{ct, Chosen};
 use fileserver::protocol::Status;
 use ssh::keys::{self, Identity};
+use ssh::server::{HostKey, HostSigner};
 use ssh::{Question, Server, ServerConfig};
 use taaj::files::{FileError, Files};
 use taaj::net::{Net, TcpStream};
@@ -69,7 +82,7 @@ use taaj::{eprintln, println, Handle};
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]";
+const USAGE: &str = "usage: sshd [-p PORT] [-h HOST_KEY | -k KEPT_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]";
 
 /// Connections served at once; the next waits.
 const WORKERS: usize = 4;
@@ -90,24 +103,70 @@ const HANG_UP_WAIT: u64 = 50;
 /// The longest authorized_keys file read.
 const AUTHORIZED_MAX: usize = 1024 * 1024;
 
+/// The host key: its seed, read from a file (-h, the personal sshd), or
+/// a key keyd keeps and signs with (-k, the machine's: hostkey-1).
+enum Host {
+    Seed { seed: [u8; 32], public: [u8; 32] },
+    Kept { key: Arc<taaj::keyring::Key>, public: [u8; 32] },
+}
+
+impl Host {
+    fn public(&self) -> [u8; 32] {
+        match self {
+            Host::Seed { public, .. } | Host::Kept { public, .. } => *public,
+        }
+    }
+}
+
+/// A host key keyd keeps: each key exchange signed there (keyring.host).
+struct KeptSigner {
+    key: Arc<taaj::keyring::Key>,
+    public: [u8; 32],
+}
+
+impl HostSigner for KeptSigner {
+    fn public(&self) -> [u8; 32] {
+        self.public
+    }
+    fn sign(&self, data: &[u8]) -> Option<[u8; 64]> {
+        match self.key.sign(data) {
+            Ok(signature) => Some(signature),
+            Err(error) => {
+                eprintln!("sshd: keyd did not sign the key exchange: {}", error.describe());
+                None
+            }
+        }
+    }
+}
+
 /// What every connection's thread shares.
 struct Shared {
     files: Files,
-    host_seed: [u8; 32],
-    host_public: [u8; 32],
+    host: Host,
     authorized_path: String,
     environment: Vec<String>,
 }
 
 impl Shared {
-    fn host(&self) -> Identity {
-        Identity { seed: self.host_seed, public: self.host_public, comment: String::new() }
+    fn host(&self) -> HostKey {
+        match &self.host {
+            Host::Seed { seed, public } => Identity { seed: *seed, public: *public, comment: String::new() }.into(),
+            Host::Kept { key, public } => HostKey::Signer(alloc::boxed::Box::new(KeptSigner { key: Arc::clone(key), public: *public })),
+        }
+    }
+
+    /// The machine's sshd (-k): nobody logs in here (its users will,
+    /// through logind).
+    fn machine(&self) -> bool {
+        matches!(self.host, Host::Kept { .. })
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        ct::wipe(&mut self.host_seed);
+        if let Host::Seed { seed, .. } = &mut self.host {
+            ct::wipe(seed);
+        }
     }
 }
 
@@ -141,6 +200,27 @@ fn authorized(text: &str) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// The machine's host key, `name`, opened on keyring.host - made the
+/// first time - once the system ring is unlocked (waited for).
+fn kept_host_key(name: &str) -> Result<Host, String> {
+    let ring = taaj::keyring::Keyring::host().ok_or("no keyring.host for this program (-k is the machine's sshd's)")?;
+    let describe = |error: taaj::keyring::KeyError| String::from(error.describe());
+    if !ring.unlocked().map_err(describe)? {
+        println!("sshd: waiting for the keyring to be unlocked");
+        let waiting = ring.wait_unlocked("").map_err(describe)?;
+        loop {
+            match waiting.answered(taaj::ticks() + 60 * abi::TICKS_PER_SECOND) {
+                Some(Ok(())) => break,
+                Some(Err(error)) => return Err(describe(error)),
+                None => {}
+            }
+        }
+    }
+    let key = ring.open(name).map_err(|error| format!("{name}: {}", error.describe()))?;
+    let public = key.public().map_err(|error| format!("{name}: {}", error.describe()))?;
+    Ok(Host::Kept { key: Arc::new(key), public })
+}
+
 fn main() -> i64 {
     let line = taaj::command_line();
     let home = line.environment.iter().find_map(|word| word.strip_prefix("HOME=")).map(String::from);
@@ -149,6 +229,7 @@ fn main() -> i64 {
         None => format!(".ssh/{name}"),
     };
     let mut host_path = in_home("ssh_host_ed25519_key");
+    let mut kept: Option<String> = None;
     let mut authorized_path = in_home("authorized_keys");
     let mut port = 2222u16;
     let mut count = u64::MAX;
@@ -158,6 +239,7 @@ fn main() -> i64 {
         match (word.as_str(), value) {
             ("-p", Some(p)) if p.parse::<u16>().is_ok_and(|p| p != 0) => port = p.parse().unwrap_or(port),
             ("-h", Some(path)) => host_path = path.clone(),
+            ("-k", Some(name)) if name.starts_with("host.") => kept = Some(name.clone()),
             ("-a", Some(path)) => authorized_path = path.clone(),
             ("-n", Some(n)) if n.parse::<u64>().is_ok_and(|n| n > 0) => count = n.parse().unwrap_or(count),
             _ => {
@@ -170,27 +252,38 @@ fn main() -> i64 {
         eprintln!("sshd: no files for this program");
         return 1;
     };
-    let host = match read(&files, &host_path, 64 * 1024) {
-        Ok(Some(text)) => match core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>) {
-            Ok(identity) => identity,
-            Err(error) => {
-                eprintln!("sshd: {host_path}: {}", error.describe());
+    let host = match &kept {
+        Some(name) => match kept_host_key(name) {
+            Ok(host) => host,
+            Err(why) => {
+                eprintln!("sshd: {why}");
                 return 1;
             }
         },
-        Ok(None) => {
-            eprintln!("sshd: {host_path}: no host key (-h names one; ssh-keygen -t ed25519 -N '' makes one)");
-            return 1;
-        }
-        Err(why) => {
-            eprintln!("sshd: {why}");
-            return 1;
-        }
+        None => match read(&files, &host_path, 64 * 1024) {
+            Ok(Some(text)) => match core::str::from_utf8(&text).map_err(|_| keys::KeyError::NotAKey).and_then(keys::private_key::<Chosen>) {
+                Ok(identity) => Host::Seed { seed: identity.seed, public: identity.public },
+                Err(error) => {
+                    eprintln!("sshd: {host_path}: {}", error.describe());
+                    return 1;
+                }
+            },
+            Ok(None) => {
+                eprintln!("sshd: {host_path}: no host key (-h names one; ssh-keygen -t ed25519 -N '' makes one)");
+                return 1;
+            }
+            Err(why) => {
+                eprintln!("sshd: {why}");
+                return 1;
+            }
+        },
     };
-    match read(&files, &authorized_path, AUTHORIZED_MAX) {
-        Ok(Some(text)) if !authorized(&String::from_utf8_lossy(&text)).is_empty() => {}
-        Ok(_) => eprintln!("sshd: {authorized_path}: no ssh-ed25519 key in it yet: nobody can log in until there is"),
-        Err(why) => eprintln!("sshd: {why}"),
+    if kept.is_none() {
+        match read(&files, &authorized_path, AUTHORIZED_MAX) {
+            Ok(Some(text)) if !authorized(&String::from_utf8_lossy(&text)).is_empty() => {}
+            Ok(_) => eprintln!("sshd: {authorized_path}: no ssh-ed25519 key in it yet: nobody can log in until there is"),
+            Err(why) => eprintln!("sshd: {why}"),
+        }
     }
     let Some(net) = Net::find() else {
         eprintln!("sshd: no network for this program");
@@ -203,9 +296,14 @@ fn main() -> i64 {
             return 1;
         }
     };
-    println!("sshd: listening on port {port}; host key {}", keys::fingerprint(&host.public));
-    let shared = Arc::new(Shared { files, host_seed: host.seed, host_public: host.public, authorized_path, environment: line.environment.clone() });
-    drop(host);
+    let public = host.public();
+    if let Some(name) = &kept {
+        // For a known_hosts: the key's line, as its .pub file would hold it.
+        println!("sshd: host key {name}, kept by keyd: {}", keys::public_line(&public));
+        println!("sshd: its users log in through logind (K185 step 5), not here yet: nobody is let in");
+    }
+    println!("sshd: listening on port {port}; host key {}", keys::fingerprint(&public));
+    let shared = Arc::new(Shared { files, host, authorized_path, environment: line.environment.clone() });
     let busy = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..count {
@@ -254,6 +352,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     let mut server = Server::<Chosen>::new(ServerConfig { host: shared.host().into(), random: seed });
     ct::wipe(&mut seed);
     let allowed = match read(&shared.files, &shared.authorized_path, AUTHORIZED_MAX) {
+        _ if shared.machine() => Vec::new(),
         Ok(Some(text)) => authorized(&String::from_utf8_lossy(&text)),
         Ok(None) => Vec::new(),
         Err(why) => {

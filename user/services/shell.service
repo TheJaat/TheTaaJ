@@ -4,7 +4,7 @@ grant names send
 # Everything else uses "net".)
 uses keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc
 uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
-uses settings settings.change audit swap keyring keyring.admin keyring.volumes packages screen.mode tpm.check bluetooth power.watch imaged
+uses settings settings.change audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth power.watch imaged
 # The log-in (K108, users-3): the first terminal's shell gives a user's
 # session its names, its own view of the disk among them (users-2's Give).
 # Not a service: never found or listed, never given on.

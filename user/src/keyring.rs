@@ -140,6 +140,14 @@ impl Keyring {
         Keyring::named("keyring.volumes")
     }
 
+    /// "keyring.host" (hostkey-1, K185 step 7), if this program was given
+    /// it - the machine's sshd: `open` there opens, or the first time
+    /// makes, a host key named "host." and more, which signs and says its
+    /// public key alone.
+    pub fn host() -> Option<Keyring> {
+        Keyring::named("keyring.host")
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })
@@ -344,6 +352,19 @@ impl Keyring {
         let key: Option<[u8; 32]> = answer.get(..32).and_then(|bytes| bytes.try_into().ok());
         crypto::ct::wipe(&mut answer);
         key.ok_or(KeyError::Refused(LENGTH, String::from("keyd's answer is not a 32-byte key")))
+    }
+
+    /// keyring.admin's (hostkey-1): whether a key opened on keyring.host
+    /// signed `hash` in the last two minutes - true once, keyd then
+    /// forgets it.
+    pub fn fresh(&self, hash: &[u8]) -> Result<bool, KeyError> {
+        let mut message = [0u8; 4 + 1 + 255 + 8];
+        let length = protocol::Fresh { hash }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        match ask(self.channel, &message[..length], None) {
+            Ok(_) => Ok(true),
+            Err(KeyError::Refused(NO_SUCH, _)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The channel, given away (to a session's names): no longer closed

@@ -16,9 +16,15 @@ grant tpm.requests.out send
 # key unwrapped alone, and the wait for the ring - for mnt, which held
 # keyring.admin before.
 grant keyring.volumes.in receive
+# The machine's host keys (hostkey-1, K185 step 7): handle 6. Opened -
+# made the first time - only if named "host." and more; they sign, and
+# say their public key, alone. What they sign is kept two minutes, for
+# the log-in's Fresh on keyring.admin.
+grant keyring.host.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
+serves keyring.host keyring.host.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

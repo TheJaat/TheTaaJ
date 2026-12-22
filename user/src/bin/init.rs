@@ -2259,6 +2259,9 @@ fn main() -> i64 {
     // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
     // for mnt instead of keyring.admin.
     let Ok((keyring_volumes_in, keyring_volumes_out)) = keeper.pair("keyring.volumes.in") else { return 2 };
+    // keyring.host (hostkey-1, K185 step 7): the machine's host keys, for
+    // its sshd - they sign, and nothing else.
+    let Ok((keyring_host_in, keyring_host_out)) = keeper.pair("keyring.host.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -2479,6 +2482,8 @@ fn main() -> i64 {
         ("keyring.admin.out", keyring_admin_out),
         ("keyring.volumes.in", keyring_volumes_in),
         ("keyring.volumes.out", keyring_volumes_out),
+        ("keyring.host.in", keyring_host_in),
+        ("keyring.host.out", keyring_host_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),

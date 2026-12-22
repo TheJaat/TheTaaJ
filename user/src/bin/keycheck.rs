@@ -198,6 +198,7 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(kept_hybrid.public_key().ok().is_some_and(|key| key.len() == 1984) && kept_hybrid.public_key().ok() == hybrid_again.public_key().ok(), "and opened again it is the same key");
     volume_checks(checks, &kept, &kept_seal);
     let slot = keyd_volume_checks(checks, admin);
+    host_checks(checks, ring, admin);
     admin.forget("keycheck-hybrid").expect("forgotten");
     drop((kept_hybrid, hybrid_again));
 
@@ -258,6 +259,61 @@ fn volume_checks(checks: &mut Checks, kept: &Key, kept_seal: &[u8]) {
     checks.check(refused(key.unseal(&longer, &wrapped), REFUSED), "nor with an AAD that only begins as a volume's");
     checks.check(refused(key.seal(&taaj::sealed::aad(&id), b"x"), REFUSED), "and it seals nothing");
     checks.check(key.describe().ok() == Some((Kind::Seal, true)), "it says what it is");
+}
+
+/// keyring.host (hostkey-1, K185 step 7): the machine's sshd's channel
+/// opens - and the first time makes - a kept signing key named "host."
+/// and more, which signs, says its public key and what it is, and nothing
+/// else; what it signs is fresh for keyring.admin's Fresh once. The rest
+/// of the ring's requests are refused there.
+fn host_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
+    let Some(host) = Keyring::host() else {
+        checks.check(false, "given keyring.host");
+        return;
+    };
+    checks.check(matches!(host.unlocked(), Ok(true)), "keyring.host says the ring is unlocked");
+    checks.check(refused(host.list(), REFUSED), "list is not keyring.host's");
+    checks.check(refused(host.make_kept(Kind::Sign, "host.made"), REFUSED), "no key is made there by Make");
+    checks.check(refused(host.make(Kind::Sign), REFUSED), "not even for the moment");
+    checks.check(refused(host.forget("host.keycheck"), REFUSED), "nor forgotten");
+    checks.check(refused(host.lock(), REFUSED), "lock is not keyring.host's");
+    checks.check(refused(host.unlock(PASSPHRASE), REFUSED), "nor unlock");
+    checks.check(refused(host.open("keycheck"), BAD_NAME), "a kept key not named host. is not opened there");
+    checks.check(refused(host.open("host"), BAD_NAME), "nor host alone");
+    let key = host.open("host.keycheck").expect("the host key, made on keyring.host");
+    checks.check(key.describe().ok() == Some((Kind::Sign, true)), "it is a kept signing key");
+    let public = key.public().expect("its public key");
+    let again = host.open("host.keycheck").expect("opened again");
+    checks.check(again.public().ok() == Some(public), "opened again, the same key: it is kept");
+    checks.check(admin.list().is_ok_and(|names| names.iter().any(|name| name == "host.keycheck")), "in the system ring, by its name");
+    // What an SSH server has it sign: an exchange hash.
+    let hash = [0x48u8; 32];
+    let signature = key.sign(&hash).expect("it signs");
+    checks.check(Chosen::ed25519_verify(&public, &hash, &signature).is_ok(), "and the signature verifies with its public key");
+    checks.check(refused(key.seal(b"x", b"y"), REFUSED), "it seals nothing");
+    checks.check(refused(key.sign_block("taaj", &[0u8; 32]), REFUSED), "signs no package blocks");
+    checks.check(refused(key.derive(Kind::Seal, b"context"), REFUSED), "and derives nothing");
+    // Fresh: once, for what a host key signed.
+    checks.check(matches!(admin.fresh(&hash), Ok(true)), "Fresh: what the host key signed is fresh");
+    checks.check(matches!(admin.fresh(&hash), Ok(false)), "once: not twice");
+    checks.check(matches!(admin.fresh(&[0x49u8; 32]), Ok(false)), "what it never signed is not");
+    let other = ring.make(Kind::Sign).expect("a signing key for the moment");
+    let other_hash = [0x4Au8; 32];
+    other.sign(&other_hash).expect("it signs");
+    checks.check(matches!(admin.fresh(&other_hash), Ok(false)), "what a key not opened on keyring.host signed is not");
+    let opened = admin.open("host.keycheck").expect("the host key opened on keyring.admin");
+    let admin_hash = [0x4Bu8; 32];
+    opened.sign(&admin_hash).expect("it signs there too");
+    checks.check(matches!(admin.fresh(&admin_hash), Ok(false)), "nor what it signed when opened on keyring.admin");
+    let again_hash = [0x4Cu8; 32];
+    again.sign(&again_hash).expect("the second channel signs");
+    checks.check(matches!(admin.fresh(&again_hash), Ok(true)), "every channel opened on keyring.host is recorded");
+    checks.check(refused(admin.fresh(&[]), LENGTH), "an empty hash: LENGTH");
+    checks.check(refused(admin.fresh(&[1u8; 65]), LENGTH), "one over 64 bytes: LENGTH");
+    checks.check(refused(host.fresh(&hash), REFUSED), "Fresh is keyring.admin's: not keyring.host's");
+    checks.check(refused(ring.fresh(&hash), REFUSED), "nor keyring's");
+    drop((key, again, opened, other));
+    admin.forget("host.keycheck").expect("the host key forgotten");
 }
 
 /// keyd-volume's master key in keycheck's checks.
