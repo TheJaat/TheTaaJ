@@ -2363,6 +2363,9 @@ fn main() -> i64 {
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
     let Ok((net_admin_in, net_admin_out)) = keeper.pair("net.admin.in") else { return 2 };
+    // And "net.ssh"'s (sshd-k7, K185 step 7): "net"'s, and a listener on
+    // port 22 - the machine's sshd's, so it needs no net.admin.
+    let Ok((net_ssh_in, net_ssh_out)) = keeper.pair("net.ssh.in") else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
@@ -2461,7 +2464,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 183] = [
+    let named: [(&str, Handle); 185] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2556,6 +2559,8 @@ fn main() -> i64 {
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
         ("net.admin.out", net_admin_out),
+        ("net.ssh.in", net_ssh_in),
+        ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
@@ -2757,6 +2762,7 @@ fn main() -> i64 {
     if !net_runs {
         keeper.close_end("net.in", (net_in, net_out), 0);
         keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
     for name in conf.order(holds) {

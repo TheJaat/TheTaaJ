@@ -4,7 +4,8 @@
 //!   sshd [-p PORT] [-h HOST_KEY] [-a AUTHORIZED_KEYS] [-n COUNT]
 //!
 //! It listens on PORT, 2222 by default. A port below 1024 needs the
-//! network's admin names, and a command run here has sshd's names.
+//! network's admin names, and a command run here has sshd's names. (The
+//! machine's sshd, below, listens on 22.)
 //!
 //! **Who may log in.** A client whose key is in AUTHORIZED_KEYS
 //! ($HOME/.ssh/authorized_keys, read again for each connection): lines
@@ -56,16 +57,28 @@
 //!     the terminal's two ends (the pty stays here, as in sshd-3). logind
 //!     says the status on the session's channel (Ended); closing that
 //!     channel ends the session.
-//!   - Its names are `net` and `login.remote`, nothing else: no files,
-//!     no init, no tmp. So it reads no key list and no host key file:
-//!     the host key is made at each start (said in full in the log),
-//!     until keyd keeps the machine's (K185 step 7, `keyring.host`,
-//!     with port 22). `-h` and `-a` are refused in this mode.
+//!   - Its names are `net.ssh`, `login.remote` and `keyring.host`,
+//!     nothing else: no files, no init, no tmp. So it reads no key list
+//!     and no host key file. `-h` and `-a` are refused in this mode.
+//!   - **Port 22** (sshd-k7, K185 step 7) unless `-p` says another:
+//!     "net.ssh" is the network's "net" with a listener on port 22
+//!     allowed (`net::ports`) - not net.admin.
+//!   - **The host key is the machine's, kept by keyd** (sshd-k7; T3):
+//!     HOST_KEY_NAME in the system ring, through "keyring.host" - opened,
+//!     or made at the first start; while the ring is locked, sshd waits
+//!     for it before it listens. The key never comes here: each key
+//!     exchange's hash H is signed in keyd (`KeptHost`, the ssh crate's
+//!     `HostSigner`), which remembers it for logind's Fresh - so a
+//!     session id keyd did not sign just now is refused (keyhost-1).
+//!     The same key at every start and boot: a client's known_hosts
+//!     line stays right (the log says it at each start). keyd started
+//!     again closes the key's channel: it is opened again before the
+//!     next exchange; a session already running is not touched, but its
+//!     next exchange (a rekey) is signed by the new keyd too.
 //!
 //! The protocol is the `ssh` crate's `Server` (sshd-1); this is the
 //! program around it: the files, the network, the command, the loop.
-//! `crypto::Chosen`'s cryptography (K180). Not yet: port 22 and a host
-//! key kept across starts (step 7).
+//! `crypto::Chosen`'s cryptography (K180).
 
 #![no_std]
 #![no_main]
@@ -79,15 +92,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crypto::{ct, Chosen, Suite};
+use crypto::{ct, Chosen};
 use fileserver::protocol::Status;
 use protocols::login as wire;
 use ssh::keys::{self, Identity};
-use ssh::{Proof, Question, Server, ServerConfig};
+use ssh::{HostKey, HostSigner, Proof, Question, Server, ServerConfig};
 use taaj::files::{FileError, Files};
+use taaj::keyring::{Key, KeyError, Keyring};
 use taaj::net::{Net, TcpStream};
 use taaj::pty::{Session, Terminal};
 use taaj::start::Given;
+use taaj::sync::Mutex;
 use taaj::{eprintln, println, Handle};
 
 taaj::program!(main);
@@ -134,22 +149,140 @@ enum Mode {
     Machine { login: Handle },
 }
 
+/// The personal sshd's port; the machine's is ssh's own, 22.
+const PORT_PERSONAL: u16 = 2222;
+const PORT_MACHINE: u16 = 22;
+
+/// The machine's host key's name in the system ring (sshd-k7; keyd lets
+/// keyring.host reach only `host.*` Ed25519 keys).
+const HOST_KEY_NAME: &str = "host.ssh-ed25519";
+
+/// The host key, as every connection's thread finds it.
+enum Host {
+    /// sshd-2's: read from HOST_KEY, held here.
+    Seed { seed: [u8; 32], public: [u8; 32] },
+    /// The machine's (sshd-k7): kept by keyd, signing there.
+    Kept(Arc<KeptHost>),
+}
+
 /// What every connection's thread shares.
 struct Shared {
-    host_seed: [u8; 32],
-    host_public: [u8; 32],
+    host: Host,
     mode: Mode,
 }
 
 impl Shared {
-    fn host(&self) -> Identity {
-        Identity { seed: self.host_seed, public: self.host_public, comment: String::new() }
+    /// This connection's host key, for its `Server`.
+    fn host(&self) -> HostKey {
+        match &self.host {
+            Host::Seed { seed, public } => HostKey::Seed(Identity { seed: *seed, public: *public, comment: String::new() }),
+            Host::Kept(kept) => HostKey::Signer(alloc::boxed::Box::new(Signer(Arc::clone(kept)))),
+        }
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        ct::wipe(&mut self.host_seed);
+        if let Host::Seed { seed, .. } = &mut self.host {
+            ct::wipe(seed);
+        }
+    }
+}
+
+/// The machine's host key in keyd (sshd-k7): keyring.host, and the key
+/// had on it - None once its channel was found closed (keyd started
+/// again), opened again by the next exchange. One lock: the connections'
+/// threads sign one at a time (keyd answers one at a time anyway).
+struct KeptHost {
+    ring: Keyring,
+    key: Mutex<Option<Key>>,
+    /// The public key last said in the log: a key found changed when
+    /// opened again is said too.
+    said: Mutex<[u8; 32]>,
+}
+
+impl KeptHost {
+    /// `what` done with the key, opened again once if its channel was
+    /// closed - keyd started again, which forgot every channel it had.
+    /// keyd's refusal (LOCKED: the new keyd's ring not unlocked yet; a
+    /// signature too long) is not tried again: the exchange fails.
+    fn with_key<T>(&self, what: impl Fn(&Key) -> Result<T, KeyError>) -> Option<T> {
+        let mut key = self.key.lock();
+        for _ in 0..2 {
+            if key.is_none() {
+                match self.ring.host_key(HOST_KEY_NAME) {
+                    Ok(opened) => {
+                        println!("sshd: the host key opened again in keyd");
+                        *key = Some(opened);
+                    }
+                    Err(error) => {
+                        println!("sshd: the host key could not be opened again: {}", error.describe());
+                        return None;
+                    }
+                }
+            }
+            match what(key.as_ref()?) {
+                Ok(done) => return Some(done),
+                // Its channel closed (or gone): keyd is not the one it
+                // was opened on.
+                Err(KeyError::Unreachable(_)) => *key = None,
+                Err(error) => {
+                    println!("sshd: keyd: {}", error.describe());
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A connection's signer: the shared KeptHost.
+struct Signer(Arc<KeptHost>);
+
+impl HostSigner for Signer {
+    fn public(&mut self) -> Option<[u8; 32]> {
+        let public = self.0.with_key(Key::public)?;
+        let mut said = self.0.said.lock();
+        if *said != public {
+            // Made again (forgotten by an administrator since): clients
+            // will see a changed host key, so the new line is said.
+            println!("sshd: the host key is now {}", keys::public_line(&public));
+            *said = public;
+        }
+        Some(public)
+    }
+
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]> {
+        self.0.with_key(|key| key.sign(h))
+    }
+}
+
+/// The machine's host key (sshd-k7): opened in keyd, or made the first
+/// time. While the system ring is locked (keyd says LOCKED), sshd waits
+/// for it - keyd answers a WaitUnlocked once it is - and says so once;
+/// while keyd cannot be reached (starting, or started again), it looks
+/// again each second. Any other refusal ends sshd.
+fn kept_host_key(ring: &Keyring) -> Result<Key, String> {
+    let mut said = false;
+    loop {
+        match ring.host_key(HOST_KEY_NAME) {
+            Ok(key) => return Ok(key),
+            Err(KeyError::Refused(taaj::keyring::LOCKED, _)) => {
+                if !said {
+                    println!("sshd: the system key ring is locked: waiting for it, to have the host key");
+                    said = true;
+                }
+                // Whatever the answer - unlocked, or keyd gone - the key
+                // is asked for again; a short sleep so a keyd that answers
+                // at once does not make this spin.
+                if let Ok(waiting) = ring.wait_unlocked("") {
+                    let _ = waiting.answered(u64::MAX);
+                }
+                taaj::sleep(10);
+            }
+            Err(KeyError::Unreachable(_)) => taaj::sleep(100),
+            Err(error) => return Err(format!("the host key {HOST_KEY_NAME}: {}", error.describe())),
+        }
     }
 }
 
@@ -192,13 +325,13 @@ fn main() -> i64 {
     };
     let mut host_path = None;
     let mut authorized_path = None;
-    let mut port = 2222u16;
+    let mut port = None;
     let mut count = u64::MAX;
     let mut words = line.arguments.iter();
     while let Some(word) = words.next() {
         let value = words.next();
         match (word.as_str(), value) {
-            ("-p", Some(p)) if p.parse::<u16>().is_ok_and(|p| p != 0) => port = p.parse().unwrap_or(port),
+            ("-p", Some(p)) if p.parse::<u16>().is_ok_and(|p| p != 0) => port = p.parse().ok(),
             ("-h", Some(path)) => host_path = Some(path.clone()),
             ("-a", Some(path)) => authorized_path = Some(path.clone()),
             ("-n", Some(n)) if n.parse::<u64>().is_ok_and(|n| n > 0) => count = n.parse().unwrap_or(count),
@@ -212,25 +345,34 @@ fn main() -> i64 {
     // service has it: a user's shell has not, so a user's sshd is always
     // sshd-2's).
     let login = taaj::services().and_then(|services| services.lookup("login.remote").ok());
-    let (host, mode) = match login {
+    let (host, public, mode) = match login {
         Some(login) => {
             if host_path.is_some() || authorized_path.is_some() {
-                eprintln!("sshd: the machine's sshd reads no files: logind keeps the users' keys, and the host key is made at each start (no -h, no -a)");
+                eprintln!("sshd: the machine's sshd reads no files: logind keeps the users' keys, and keyd the host key (no -h, no -a)");
                 return 2;
             }
-            // No file to keep a host key in (this sshd has no files, by
-            // design): one made now, for as long as this sshd runs. Until
-            // keyd keeps the machine's (K185 step 7, keyring.host), a
-            // client sees a new one after each start of the service, and
-            // its line is in the log to be checked against.
-            let mut seed = [0u8; 32];
-            if taaj::random(&mut seed).is_err() {
-                eprintln!("sshd: no random numbers for a host key");
+            // The machine's host key, kept by keyd (sshd-k7; T3): no file,
+            // and no copy here - keyd signs each exchange.
+            let Some(ring) = Keyring::host() else {
+                eprintln!("sshd: no keyring.host: the machine's sshd has its host key from keyd (sshd.service)");
                 return 1;
-            }
-            let identity = Identity { seed, public: Chosen::ed25519_public(&seed), comment: String::new() };
-            ct::wipe(&mut seed);
-            (identity, Mode::Machine { login })
+            };
+            let key = match kept_host_key(&ring) {
+                Ok(key) => key,
+                Err(why) => {
+                    eprintln!("sshd: {why}");
+                    return 1;
+                }
+            };
+            let public = match key.public() {
+                Ok(public) => public,
+                Err(error) => {
+                    eprintln!("sshd: the host key {HOST_KEY_NAME}: {}", error.describe());
+                    return 1;
+                }
+            };
+            let kept = KeptHost { ring, key: Mutex::new(Some(key)), said: Mutex::new(public) };
+            (Host::Kept(Arc::new(kept)), public, Mode::Machine { login })
         }
         None => {
             let host_path = host_path.unwrap_or_else(|| in_home("ssh_host_ed25519_key"));
@@ -261,10 +403,17 @@ fn main() -> i64 {
                 Ok(_) => eprintln!("sshd: {authorized_path}: no ssh-ed25519 key in it yet: nobody can log in until there is"),
                 Err(why) => eprintln!("sshd: {why}"),
             }
-            (host, Mode::Personal { files, authorized_path, environment: line.environment.clone() })
+            let held = Host::Seed { seed: host.seed, public: host.public };
+            (held, host.public, Mode::Personal { files, authorized_path, environment: line.environment.clone() })
         }
     };
-    let Some(net) = Net::find() else {
+    // The machine's sshd listens on "net.ssh" (sshd-k7: port 22 allowed,
+    // nothing more of net.admin's); a personal one on "net".
+    let (net, port) = match mode {
+        Mode::Personal { .. } => (Net::find(), port.unwrap_or(PORT_PERSONAL)),
+        Mode::Machine { .. } => (taaj::services().and_then(|services| services.lookup("net.ssh").ok()).map(Net::new), port.unwrap_or(PORT_MACHINE)),
+    };
+    let Some(net) = net else {
         eprintln!("sshd: no network for this program");
         return 1;
     };
@@ -276,16 +425,15 @@ fn main() -> i64 {
         }
     };
     match mode {
-        Mode::Personal { .. } => println!("sshd: listening on port {port}; host key {}", keys::fingerprint(&host.public)),
+        Mode::Personal { .. } => println!("sshd: listening on port {port}; host key {}", keys::fingerprint(&public)),
         Mode::Machine { .. } => {
-            println!("sshd: listening on port {port} for the machine's users, through logind; host key {}", keys::fingerprint(&host.public));
-            // The whole public key, for a client's known_hosts: it is
-            // this start's only (above).
-            println!("sshd: this start's host key: {}", keys::public_line(&host.public));
+            println!("sshd: listening on port {port} for the machine's users, through logind; host key {}", keys::fingerprint(&public));
+            // The whole public key, for a client's known_hosts: the
+            // machine's, kept by keyd, the same at every start.
+            println!("sshd: the machine's host key: {}", keys::public_line(&public));
         }
     }
-    let shared = Arc::new(Shared { host_seed: host.seed, host_public: host.public, mode });
-    drop(host);
+    let shared = Arc::new(Shared { host, mode });
     let busy = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
     for _ in 0..count {

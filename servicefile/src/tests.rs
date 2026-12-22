@@ -212,16 +212,20 @@ fn the_files_init_is_built_with_are_right() {
         assert!(names.iter().any(|name| name == start), "init.conf starts {start}, which has no file");
     }
     // The machine's sshd (sshd-4) faces the network: its names are the
-    // network and logind's, nothing that starts or reads anything; it
-    // starts only when an administrator asks; and nobody else is given
-    // login.remote.
+    // network's narrow net.ssh (port 22, never net.admin), logind's, and
+    // keyd's narrow keyring.host (sshd-k7: the host key signs, never
+    // keyring.admin) - nothing that starts or reads anything; it starts
+    // only when an administrator asks; and nobody else is given
+    // login.remote, net.ssh or keyring.host.
     let sshd = names.iter().position(|name| name == "sshd").expect("sshd.service");
     let sshd = service("sshd", &texts[sshd]).unwrap();
-    assert_eq!(sshd.uses, vec!["net", "login.remote"]);
+    assert_eq!(sshd.uses, vec!["net.ssh", "login.remote", "keyring.host"]);
     assert!(sshd.when_asked, "the machine's sshd must not listen until asked");
     for (name, text) in names.iter().zip(&texts) {
         let read = service(name, text).unwrap();
-        assert!(*name == "sshd" || !read.uses.contains(&"login.remote"), "{name} uses login.remote: only sshd may");
+        for only_sshd in ["login.remote", "net.ssh", "keyring.host"] {
+            assert!(*name == "sshd" || !read.uses.contains(&only_sshd), "{name} uses {only_sshd}: only sshd may");
+        }
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
     }
     for serve in &conf.serves {
@@ -236,6 +240,9 @@ fn the_files_init_is_built_with_are_right() {
         assert!(*used == "registry.give" || all_names.contains(used), "the shell uses {used}, which nobody serves");
     }
     assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
+    for used in &sshd.uses {
+        assert!(all_names.contains(used), "sshd uses {used}, which nobody serves");
+    }
     // A PC with a disk, a card and a screen: the disk's driver before
     // the file service, the shell before the keyboard, power last.
     let pc = |fact: &str| ["framebuffer", "terminal", "disk", "card", "ps2", "power", "log"].contains(&fact);

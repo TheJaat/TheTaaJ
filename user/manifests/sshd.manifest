@@ -6,8 +6,9 @@
 # This is the personal sshd's: a user's, started at their shell, which
 # logs in only that user. The machine's sshd - every user, each as
 # themselves, through logind - is the `sshd` service (sshd-4,
-# user/services/sshd.service): only `net` and `login.remote`, given by
-# init; a shell has no login.remote to give.
+# user/services/sshd.service): only `net.ssh` (port 22 too, sshd-k7),
+# `login.remote` and `keyring.host`, given by init; a shell has none of
+# those to give.
 uses files
 uses tmp
 uses mnt

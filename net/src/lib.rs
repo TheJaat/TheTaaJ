@@ -33,6 +33,7 @@ pub mod dns;
 pub mod hosts;
 pub mod hotplug;
 pub mod ntp;
+pub mod ports;
 pub mod http;
 pub mod stack;
 pub mod tcp;

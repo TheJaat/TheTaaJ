@@ -20,8 +20,8 @@ grant keyring.volumes.in receive
 # Ed25519 key named host.* opened or made, its use signing (each
 # signature remembered 2 minutes for logind's Fresh) and its public key
 # alone, and the wait for the ring - for the machine's sshd, which then
-# holds no other key. No program uses it yet: sshd's manifest asks for it
-# in its own step (sshd-4).
+# holds no other key. The machine's sshd uses it (sshd.service, sshd-k7):
+# its host key, host.ssh-ed25519, opened or made there.
 grant keyring.host.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send

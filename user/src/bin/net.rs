@@ -62,6 +62,7 @@
 extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
+use net::ports::Asker;
 use net::{dhcp, hotplug, ntp};
 use net::stack::{Config, Hint, Offloads, Received, RouteKind, RouteOrigin, RouteRefused, RouteRule, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
@@ -299,6 +300,9 @@ const KEY_FRAMES: u64 = 0;
 const KEY_REQUESTS: u64 = 1;
 /// "net.admin"'s requests (K56): the same, and more allowed.
 const KEY_ADMIN: u64 = 2;
+/// "net.ssh"'s requests (sshd-k7): "net"'s, and listening on port 22.
+/// (3 to 5 are the cards' frames and the USB answer, below.)
+const KEY_SSH: u64 = 6;
 const KEY_SOCKET: u64 = 1 << 16;
 const KEY_LISTENER: u64 = 2 << 16;
 const KEY_STREAM: u64 = 3 << 16;
@@ -1256,12 +1260,12 @@ impl Service {
         }
     }
 
-    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
+    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, asker: Asker, six: bool) {
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
-        if !may_use(asked, admin) {
+        if !net::ports::may_listen(asked, asker) {
             return refuse(protocol::NOT_ALLOWED);
         }
         let Some(slot) = self.listeners.iter().position(|listener| listener.is_none()) else {
@@ -1614,7 +1618,7 @@ impl Service {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
-        if !may_use(asked, admin) {
+        if !net::ports::may_bind(asked, if admin { Asker::Admin } else { Asker::Net }) {
             return refuse(protocol::NOT_ALLOWED);
         }
         let Some(slot) = self.sockets.iter().position(|socket| socket.is_none()) else {
@@ -1646,7 +1650,7 @@ impl Service {
     /// (K148): that is refused. (The sockets' and connections' own
     /// channels, and the frames from the wire, are not looked at: a hash
     /// of every byte that comes by would cost more than it gives.)
-    fn request_that_lives(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
+    fn request_that_lives(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, asker: Asker) {
         if let Some(Err(deaths)) = self.crashes.as_mut().map(|crashes| crashes.begin(request)) {
             println!("[net] a request it died serving {deaths} times: refused");
             if let Some(&reply) = handles.first() {
@@ -1657,15 +1661,16 @@ impl Service {
             }
             return;
         }
-        self.request(request, handles, card, now, admin);
+        self.request(request, handles, card, now, asker);
         if let Some(crashes) = self.crashes.as_mut() {
             crashes.end();
         }
     }
 
-    /// One message on a request channel: "net"'s, or "net.admin"'s
-    /// (`admin`, K56).
-    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
+    /// One message on a request channel: "net"'s, "net.ssh"'s (sshd-k7:
+    /// "net"'s, and a listener on port 22), or "net.admin"'s (K56).
+    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, asker: Asker) {
+        let admin = asker == Asker::Admin;
         match (request, handles) {
             // Frames dropped on purpose (K35's test of a lossy network).
             (&[protocol::LOSS_SET, percent], &[reply]) => {
@@ -1864,8 +1869,8 @@ impl Service {
             }
             (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, false),
             (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, true),
-            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, false),
-            (&[protocol::TCP_LISTEN6, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, asker, false),
+            (&[protocol::TCP_LISTEN6, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, asker, true),
             ([protocol::TCP_CONNECT | protocol::TCP_CONNECT6, ..], &[reply, channel]) => {
                 let to = protocol::connect_decode(request)
                     .map(|(to, port)| (Ip::V4(Ipv4(to)), port))
@@ -1948,12 +1953,9 @@ fn waiting(channel: Handle) -> bool {
     matches!(taaj::poll(&[channel]), Ok(Some(_)))
 }
 
-/// Whether a program may bind or listen on port `asked` (K56): any
-/// port above the first 1024 (0 is "any free one", which is), and
-/// those only with "net.admin".
-fn may_use(asked: u16, admin: bool) -> bool {
-    admin || asked == 0 || asked >= protocol::PORTS_FOR_ALL
-}
+// Who may bind or listen on which port is `net::ports`'s (K56; sshd-k7's
+// "net.ssh"), host-tested there; its line is abi's.
+const _: () = assert!(net::ports::PORTS_FOR_ALL == protocol::PORTS_FOR_ALL);
 
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
@@ -1974,6 +1976,9 @@ fn main() -> i64 {
     };
     // "net.admin"'s requests (K56), if init gave them.
     let mut admin_requests = taaj::startup_handle(2);
+    // "net.ssh"'s (sshd-k7), if init gave them: the 7th grant of
+    // net.service, after the crash record and the hold.
+    let mut ssh_requests = taaj::startup_handle(6);
     // The cards (K57): the first, and a second if there is one - or none
     // yet: a machine whose network is a USB adapter alone (net-usb-1)
     // waits for one, its first interface kept for it.
@@ -2195,6 +2200,9 @@ fn main() -> i64 {
         if let Some(admin) = admin_requests {
             wanted.push((KEY_ADMIN, admin));
         }
+        if let Some(ssh) = ssh_requests {
+            wanted.push((KEY_SSH, ssh));
+        }
         service.watched(&mut wanted);
         bindings.update(&wanted);
         let mut keys = [0u64; 1];
@@ -2290,7 +2298,7 @@ fn main() -> i64 {
             KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(requests, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, false),
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, Asker::Net),
                     Err(Error::PeerClosed) => return 0, // no clients left, and none can come
                     Err(error) => {
                         println!("[net] cannot receive: {error:?}");
@@ -2302,9 +2310,21 @@ fn main() -> i64 {
                 let Some(admin) = admin_requests else { continue };
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(admin, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, true),
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, Asker::Admin),
                     // Nobody can send on it any more: not waited on.
                     Err(Error::PeerClosed) => admin_requests = None,
+                    Err(error) => {
+                        println!("[net] cannot receive: {error:?}");
+                        return 4;
+                    }
+                }
+            }
+            KEY_SSH => {
+                let Some(ssh) = ssh_requests else { continue };
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(ssh, &mut message, &mut handles) {
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], &mut card, now, Asker::Ssh),
+                    Err(Error::PeerClosed) => ssh_requests = None,
                     Err(error) => {
                         println!("[net] cannot receive: {error:?}");
                         return 4;
