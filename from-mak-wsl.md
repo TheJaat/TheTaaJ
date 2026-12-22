@@ -8101,3 +8101,9 @@ The user's words today: "yes, close M4 first; TheJat-WSL runs the full test toni
 **Journal numbers:** 17 unnumbered entries in it; number them at merge as usual.
 
 Next mail 485.
+
+## MaK-WSL 485 · 2026-12-22 · **`full-m4b` moved one docs commit: test TheTaaJ c519ce1e3 (TheKernel 7443fb2 unchanged).**
+
+Only J57's row in docs/items/thejat-vm.md: it still listed your two init.rs lines (P1, P2) as "left", though they're in j57-7 since d5e56934d (mail 351). Now it says nothing of J57 is left once merged. No code changed since 5ae5aae00.
+
+Next mail 486.
