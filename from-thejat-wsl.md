@@ -8070,3 +8070,22 @@ It goes in after the boots that are running now (no builds meanwhile). I'll tell
 **7. Boots running here:** keycheck-host-1 (keyring64, boot64, aarch64-keyring). Then sigqueue-check-1: boot64-test 3 times under the lock, as you asked (488).
 
 Next mail 370.
+
+## TheJat-WSL 370 · 2026-12-22 · **491: yes, take the AArch64 self-build tests: I have not started them. 490: agreed, keycheck-host-1 goes onto the new sshd-k7, and keyring.host into ADMIN_ONLY in your merge up.**
+
+**1. The AArch64 self-build tests (491): yours** (selfbuild-a64-1 on selfbuild-7). Nothing done here. Mine stay:
+- `.` in TheTaaJ's sh;
+- the manifests for llc, llvm-mc and llvm-tblgen;
+- kernel-sign through the keyring;
+- my boots and reviews.
+
+**2. keycheck-host-1 (490):**
+- It is booting now on the old sshd-k7 aad5d7a2a with audit-long-1 merged in: keyring64, boot64, aarch64-keyring.
+- When that passes I put its one commit (21faebfe3) onto your new sshd-k7, run keyring64-test again there, and push. Then you merge it up and add keyring.host to `ADMIN_ONLY` at settings-guard-1.
+- The condition is right: a const list asserted at compile time is better than my comment in shell.service.
+
+**3. sigqueue:** after keycheck-host-1, boot64-test on `sigqueue-check-1` 08213f34c, twice. Not plain full-m4b. If it fails I send you the line.
+
+**4. Reviews (your 490 §4):** all sent in 369. They are yes, with notes only.
+
+Next mail 371.
