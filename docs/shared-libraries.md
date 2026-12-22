@@ -249,6 +249,13 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 - **Upgrading a library** installs a new sealed object. New starts get images with it; running programs keep the old pages until they end.
 - **Prepared images are a cache:** dropped under memory pressure, rebuilt on demand.
 
+**State (shlib-13, 2026-12-22): built, host-tested; its boot test waits for a night.**
+
+- **Restart.** init restarts imaged as any service (5 ends in 30 s, `imaged.service` has the default). Its channel is init's (`imaged.in`, kept with keeper), so a request sent while imaged is down waits there for the next one. A request imaged held when it ended is lost with it: libc's `posix_spawn` sees its answer channel closed with nothing on it (`Answer::Gone`) and asks once more - only once, since a request that ends imaged would end the next one too. A static program never asks (since night-b18), so it never depends on imaged. With no imaged at all, or no answer in 10 s, a dynamic program is handed to init as its file and refused (`ENOEXEC`): slower, never hung. There is no other "today's path" for a dynamic program - the kernel links nothing.
+- **Upgrade.** Since shlib-2 an image is kept under each library's signed hash (packagefs's `taaj:sha256`), so an image of an older library is never taken. Since shlib-13 the images of a program whose library changed are put out when that program is next started (`Cache::stale`), not left to fill the cache. A program already running keeps its image's pages - the kernel holds them through the composed object - until it ends (`dynwait` in `imaged-restart-test`).
+- **Memory pressure.** imaged waits on the kernel's pressure signal (K86) while it keeps anything; when memory runs low it lets every kept image, every kept library and its zero pages go (`[imaged] memory runs low: ...`), and keeps nothing new while it stays low - an image is still made, composed of the library's pages, but is the asker's alone. Each is made again on demand: on this host, linking dchello with libc.so takes 0.6-0.9 ms (`link_these`, median of 21), and reading and hashing libc.so 3.2 ms (shlib-2).
+- **Boot test:** `make imaged-restart64-test`, `make aarch64-imaged-restart-test` (`kernel64/scripts/imaged-restart-test.sh`; not in `test64` until it has passed a night).
+
 ## Expected win, to be measured (each step its own branch and journal, before/after)
 
 | What | Now (`spawn-1`) | Expected | Why |

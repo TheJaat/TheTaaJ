@@ -197,6 +197,11 @@ pub enum Answer<'a, H> {
     /// No imaged, no answer within PATIENCE_TICKS, or one that could
     /// not be read.
     None,
+    /// imaged ended while it held this request: the answer's channel
+    /// closed with nothing on it (K216 step 7). init starts it again on
+    /// the same "imaged" channel, so the request is worth sending once
+    /// more.
+    Gone,
 }
 
 /// What posix_spawn does next.
@@ -233,7 +238,22 @@ pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mu
     let Some(length) = prepare(path, &mut request) else {
         return Start::File;
     };
-    match asker.ask(&request[..length], reason) {
+    // Asked once more if imaged went down with the request (K216 step 7:
+    // init starts it again, and requests sent meanwhile wait on its
+    // channel for the next one) - only once: a program whose request
+    // itself ends imaged would end each new one too. The first answer's
+    // reason is copied into `reason` - the second ask needs it free.
+    let mut first_reason = [0u8; REASON_MAX];
+    let answer = match asker.ask(&request[..length], &mut first_reason) {
+        Answer::Gone => asker.ask(&request[..length], reason),
+        Answer::Given { status, reason: text, image } => {
+            let length = text.len();
+            reason[..length].copy_from_slice(text.as_bytes());
+            Answer::Given { status, reason: core::str::from_utf8(&reason[..length]).unwrap_or(""), image }
+        }
+        Answer::None => Answer::None,
+    };
+    match answer {
         Answer::Given { status: IMAGE, image: Some(image), .. } => Start::Image(image),
         Answer::Given { status: REFUSED, reason, image } => {
             if let Some(image) = image {
@@ -250,7 +270,7 @@ pub fn decide<'a, A: Ask>(asker: &mut A, file: &[u8], path: &str, reason: &'a mu
             }
             Start::File
         }
-        Answer::None => Start::File,
+        Answer::None | Answer::Gone => Start::File,
     }
 }
 
@@ -378,6 +398,8 @@ mod tests {
     #[derive(Default)]
     struct Pretend {
         answer: Option<(u32, &'static str, Option<u32>)>,
+        /// How many asks, first, end with imaged gone (K216 step 7).
+        gone: usize,
         asked: Vec<Vec<u8>>,
         closed: Vec<u32>,
     }
@@ -386,6 +408,9 @@ mod tests {
         type Handle = u32;
         fn ask<'a>(&mut self, request: &[u8], reason: &'a mut [u8; REASON_MAX]) -> Answer<'a, u32> {
             self.asked.push(request.to_vec());
+            if self.asked.len() <= self.gone {
+                return Answer::Gone;
+            }
             match self.answer {
                 Some((status, text, image)) => {
                     reason[..text.len()].copy_from_slice(text.as_bytes());
@@ -397,6 +422,72 @@ mod tests {
         fn close(&mut self, handle: u32) {
             self.closed.push(handle);
         }
+    }
+
+    /// A program linked with libc.so (its PT_DYNAMIC names a library).
+    fn needing_a_library() -> Vec<u8> {
+        with_dynamic(&[(1, 1), (0, 0)])
+    }
+
+    #[test]
+    fn imaged_gone_with_the_request_is_asked_once_more() {
+        // init starts it again on the same channel: the second answers.
+        let mut imaged = Pretend { answer: Some((IMAGE, "", Some(7))), gone: 1, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::Image(7));
+        assert_eq!(imaged.asked.len(), 2);
+        assert_eq!(imaged.asked[0], imaged.asked[1], "the same request, sent again");
+    }
+
+    #[test]
+    fn a_refusal_after_imaged_came_back_keeps_its_reason() {
+        let mut imaged = Pretend { answer: Some((REFUSED, "its library libmissing.so is not in /system/lib", None)), gone: 1, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(
+            decide(&mut imaged, &needing_a_library(), "/dynmissing", &mut reason),
+            Start::Refused("its library libmissing.so is not in /system/lib")
+        );
+    }
+
+    #[test]
+    fn a_first_answer_keeps_its_reason_and_is_not_asked_again() {
+        let mut imaged = Pretend { answer: Some((REFUSED, "why not", Some(9))), ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/x", &mut reason), Start::Refused("why not"));
+        assert_eq!(imaged.asked.len(), 1);
+        // An image that came with a refusal is let go of.
+        assert_eq!(imaged.closed, vec![9]);
+    }
+
+    #[test]
+    fn imaged_gone_twice_starts_the_file_as_before() {
+        // Only once more: a request that ends imaged would end each new
+        // one too. Then as with no imaged: the file, which the kernel
+        // refuses for a program that needs its libraries (ENOEXEC).
+        let mut imaged = Pretend { answer: Some((IMAGE, "", Some(7))), gone: 2, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::File);
+        assert_eq!(imaged.asked.len(), 2);
+    }
+
+    #[test]
+    fn no_answer_at_all_is_not_asked_again() {
+        // Its patience (10 s) used up, or no imaged: not twice the wait.
+        let mut imaged = Pretend { answer: None, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &needing_a_library(), "/dchello", &mut reason), Start::File);
+        assert_eq!(imaged.asked.len(), 1);
+    }
+
+    #[test]
+    fn a_static_program_never_asks_even_with_imaged_gone() {
+        // A static program is never imaged's: it starts as always,
+        // whatever became of imaged (K216 step 7: "never broken").
+        let file = elf(&[(1, 0x1000), (1, 0x200), (2, 0)]);
+        let mut imaged = Pretend { gone: 5, ..Default::default() };
+        let mut reason = [0; REASON_MAX];
+        assert_eq!(decide(&mut imaged, &file, "/bin/chello", &mut reason), Start::File);
+        assert!(imaged.asked.is_empty());
     }
 
     #[test]

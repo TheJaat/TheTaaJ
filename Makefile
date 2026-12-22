@@ -5368,7 +5368,7 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program.
 export LIBC_SO_LIBRARIES = tls latedep late latetls
@@ -5471,6 +5471,37 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
+endif
+
+# imaged's restart and the libraries' upgrade (K216 step 7, shlib-13;
+# scripts/imaged-restart-test.sh): imaged restarted and stopped - a
+# static program never needs it, a dynamic one is refused rather than
+# left waiting, and the new imaged makes every image again; libc's
+# package upgraded by `pkg add` under a running dynamic program
+# (dynwait), which finishes on the old pages while dchello is linked with
+# the new libc.so; and the kept images let go when memory runs low
+# (memuser hold), made again on demand. A test disk with the base libc
+# package (TEST_LIBC_PACKAGE) and pkg; 256 MiB of memory. Not in test64
+# until it has passed a night on both CPUs.
+IMAGED_RESTART64_LOG   = $(BUILD_DIR)/imaged-restart64.log
+IMAGED_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/imaged-restart.log
+.PHONY: imaged-restart64-test aarch64-imaged-restart-test
+imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
+imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
+	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,8192,pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) \
+	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh x86_64 $(ISO64_IMG) $(IMAGED_RESTART64_LOG).disk $(IMAGED_RESTART64_LOG)
+	@echo "imaged-restart64-test passed"
+
+aarch64-imaged-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),8192,pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) \
+	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_RESTART_A64_LOG).disk $(IMAGED_RESTART_A64_LOG)
+	@echo "aarch64-imaged-restart-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged-restart boot is not run"
 endif
 
 # A script's & and its jobs (J84: shell-4b, sh-jobs-2): sh runs
