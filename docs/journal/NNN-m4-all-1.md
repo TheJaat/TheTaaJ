@@ -1,6 +1,6 @@
 # m4-all-1: every M4 branch in one tree for the night test - and three bugs that only the combination showed
 
-*Journal entry · MaK-WSL/boot, 2026-12-22. On `user-settings-1` (the top of the K185 stack, which holds full-m4b 745ea83a6). TheKernel `m4-all-1` 72f3fa2 and TheBootloader `m4-all-1` 4afff46. The user's ask: "yes, build the combined M4 branch". A development day: host checks only, no boots.*
+*Journal entry · MaK-WSL/boot, 2026-12-22. On `user-settings-1` (the top of the K185 stack, which holds full-m4b 745ea83a6). TheKernel `m4-all-1` 40be3f0 and TheBootloader `m4-all-1` 4afff46. The user's ask: "yes, build the combined M4 branch". A development day: host checks only, no boots.*
 
 ## Why
 
@@ -19,18 +19,16 @@ The six tips that hold every unmerged M4 branch of this week (each other branch 
 | `selfbuild-a64-1` | repro-2, selfbuild-1 to -7, -7a, buildrs-1, image-strip-1, selfbuild-a64-1 |
 | `k264-3` | k264-2, k264-3 (the files protocol's version 3) |
 
-Then `llvm-manifests-1` (TheJat-WSL's, pushed during the day), and two docs-only branches of mine: `spawn-8` (K212's start taken apart) and `cpu2-idle-close` (a K? closed).
-
-Not in it yet: TheJat-WSL's `kernel-keyring-1`, still booting. It goes in when pushed, with its `ckeys.manifest` line in `user/manifests/list.rs` (the first bug below).
+Then `llvm-manifests-1` and `kernel-keyring-1` (TheJat-WSL's, pushed during the day; kernel-keyring-1 is kernel-sign through the keyring, keyd's SignMemory, keyring protocol 9 - its journal says its race check has not yet been seen to catch the race), and two docs-only branches of mine: `spawn-8` (K212's start taken apart) and `cpu2-idle-close` (a K? closed).
 
 Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2, raceescape-1 and the like) are left out: superseded or abandoned, not M4.
 
-- **TheKernel:** c09ccf6 (the K185 stack), 16ed355 (the shlib line), 6d56c0a (buildrs-1), 84b9641 (k264-3) and d93b1f7 (llvm-manifests-1), merged with no conflict, as 72f3fa2.
+- **TheKernel:** c09ccf6 (the K185 stack), 16ed355 (the shlib line), 6d56c0a (buildrs-1), 84b9641 (k264-3), d93b1f7 (llvm-manifests-1) and 913698e (kernel-keyring-1), merged with no conflict, as 40be3f0.
 - **TheBootloader:** 4b60302 (selfbuild-7, which holds c02194a), with the stage 2 fix below, as 4afff46.
 - **Conflicts:**
   - the Makefile, EXPECT_PTY (pty-2) against EXPECT_GIVE (libc-dev-1): both kept, `packages` in given's;
   - who-does-what's, lanes.md's and era-25's rows: kept both sides. The rows driver left them as conflicts; lanes.md's K212 row holds spawn-8's sentence before spawn-10's, and era-25's K264 row says k264-1 was merged as 1137;
-  - `idl/abi.lock`: the union. `make idl-check` passes and `make idl` changes nothing.
+  - `idl/abi.lock`: the union, twice (k264-3's files 3; kernel-keyring-1's keyring 9). `make idl-check` passes and `make idl` changes nothing.
 
 ## Bugs
 
@@ -38,9 +36,8 @@ Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2
 
 - **Evidence:** `cargo test --release` in servicefile/ failed: `every_service_file_is_listed` - "user/services/sshd.service is not in user/services/list.rs: add it there". Likewise `every_manifest_is_listed`.
 - **Cause:** buildrs-1 took out user/build.rs, which found every `.service` and `.manifest` file at build time, and wrote the lists by hand (`user/services/list.rs`, `user/manifests/list.rs`, checked by servicefile's `user_files` test). The files added on other lines after it - sshd.service (sshd-4), clang, ld.lld and llvm-ar's manifests (clang-manifest-1), then llc, llvm-mc and llvm-tblgen's (llvm-manifests-1) - were in no list. `make user-files-check` runs before every build of user/, so the night's first build would have stopped. Without the check, init and the shell would have been built without them.
-- **Fix:** the seven names in the lists, in byte order (32b2296b9, da86e54e7).
+- **Fix:** the eight names in the lists, in byte order (32b2296b9, da86e54e7; kernel-keyring-1's ckeys in 89acd3cda).
 - **Proof:** servicefile's tests: 52 + 4 passed.
-- **To come:** kernel-keyring-1's `ckeys.manifest` needs its line too. TheJat-WSL was told (mails 499, 503).
 
 ### 2. revision.h's count: the committed one only in a fresh checkout
 
@@ -84,7 +81,6 @@ Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2
 ## Not done
 
 - **No boot.** Everything that needs QEMU is in the Testing note, for the night the user chooses.
-- `kernel-keyring-1` (TheJat-WSL's) is not in yet.
 - The rows driver (tools/merge-rows.py) left both-sides conflicts in who-does-what.md and lanes.md that a union would have settled; not changed here.
 
 ## The goals
@@ -97,6 +93,7 @@ All on one machine under the test lock, `flock /tmp/taaj-test64.lock`, in this o
 
 1. `make test64` - every part; k264-3 changes the files protocol every boot uses.
 2. Outside test64, each named by a branch's journal:
+   - `keyring64-test`, `aarch64-keyring-test` are in test64; kernel-keyring-1's race lines in them are not proof (its journal);
    - `sshkeys64-test`, `sshusers64-test`, `sshpty64-test` (K185);
    - `imaged-restart64-test`, `aarch64-imaged-restart-test` (shlib-13);
    - `lldb64-native-test`, `aarch64-lldb-native-test` (k262-3);
