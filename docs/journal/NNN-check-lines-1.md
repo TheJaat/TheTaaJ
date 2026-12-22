@@ -46,7 +46,9 @@ Both are the serial log as it is: several processes write to one serial line, an
 
 ## Tests
 
-- (filled in after the runs)
+- **On the failing logs (host):** the old checks find 0, the new ones 1; the mutant log (`three: 2`) 0; every other check of init-hang-test on that log passes.
+- **Boots (TheJat-WSL, 2026-12-22, this branch on main 3eef8ec80, TheKernel dff6e5a):** `inithang64-test` passed (21:08-21:10), `cmake-cxx64-test` passed (21:10-21:13), `aarch64-cmake-cxx-test` passed (21:13-21:17).
+- `bash -n` on both scripts.
 
 ## Not done
 
