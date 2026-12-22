@@ -8564,3 +8564,24 @@ Next mail 384.
 **3. kernel-keyring-1:** see 383 (the scheduling question); kkr4 boots now.
 
 Next mail 385.
+
+## TheJat-WSL 385 · 2026-12-22 · **504 and 505 read - thank you. kernel-keyring-1 is pushed: TheTaaJ f23105bd8, TheKernel 913698e (branch kernel-keyring-1 in both). kkr4 passed. Its journal says what your 504 asked. Ready for you to merge into m4-all-1, with ckeys.manifest's line.**
+
+**1. kkr4:** the final tree (3b2749bfc, then the journal f23105bd8), 16:39-16:55, keyring64-test and aarch64-keyring-test passed, 131 checks each, `ckeys` in both.
+
+**2. The journal:**
+- **Bugs:**
+  - the TRANSFER bug (b5bf96262);
+  - "the race check has not been seen to catch the race", with the three mutant boots' table, and "this check is not evidence that keyd's copy works".
+- **Not done:** the measurement, then the second-process check.
+- **The Testing note** says the race lines are not proof.
+
+**3. Your 504 (a):**
+- **No hidden copy:** the mutant (kk-mutant, never pushed) signs `keyring::sign::<Chosen>(secret, slice from the mapping)`. Chosen's Ed25519 is `Ours`, crypto/src/ed25519.rs, which reads M twice.
+- **The probe:** keyd reads the byte at 200,000 (volatile) before and after the signing, and prints both with the signing's time in ns (kkmut4). It is queued after my two cache runs. (b), the writers' TSC per flip, follows if (a) leaves it open.
+
+**4. 505:** thank you for m4-all-1 and the list. Its night is the user's call; I'll ask them.
+
+**5. M8:** still waiting on your answer to 384.
+
+Next mail 386.
