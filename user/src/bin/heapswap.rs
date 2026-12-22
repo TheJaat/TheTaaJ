@@ -29,6 +29,10 @@
 //!                                  kernel's zeros, never asked of the
 //!                                  pager, counted, and given back by
 //!                                  MEMORY_DISCARD (k208-zero-1)
+//!   heapswap limit                 a swap object's pages touched past
+//!                                  this program's limit: it is ended
+//!                                  "out of memory", not left waiting
+//!                                  (supply-limit-1)
 //!
 //! Each turns the heap's switch on (`taaj::heap_from_swap`) unless
 //! `reserve` is said, and says how many of its regions were swap pieces.
@@ -66,8 +70,9 @@ fn main() -> i64 {
         Some("hostile") => hostile(),
         Some("deaf") => deaf(),
         Some("zero") => zero(),
+        Some("limit") => limit(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | limit");
             2
         }
     }
@@ -544,4 +549,51 @@ fn zero() -> i64 {
         if wrong == 0 { "every page zeros at its first touch, as written, and zeros again once discarded".into() } else { alloc::format!("{wrong} words WRONG") }
     );
     i64::from(!right)
+}
+
+/// Supplies refused at `limit`'s limit, counted by its pager thread.
+static LIMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// A swap object (no ZERO), this program its pager, touched past the
+/// program's own memory limit (supply-limit-1): the pager's answer is
+/// refused, and the toucher must be ended "out of memory" - as at a
+/// first touch of reserved memory - not left waiting for ever for a page
+/// that will not come (k208-1's hang, entry 1136). This program ends so;
+/// the line after the touch is never said.
+fn limit() -> i64 {
+    const PAGES: u64 = 256;
+    let page = taaj::page_size();
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let Ok(memory) = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::SWAP) else { return 4 };
+    let Ok(_pager) = taaj::thread::spawn(move || {
+        let mut message = alloc::vec![0u8; abi::pager::HEADER + page as usize];
+        let bytes = alloc::vec![0x77u8; page as usize];
+        loop {
+            if !matches!(taaj::object_wait_until(&[ours], taaj::ticks() + 10), Ok(Some(_))) {
+                continue;
+            }
+            let Ok((n, _)) = taaj::receive(ours, &mut message, &mut []) else { return };
+            if let Some((abi::pager::FILL, _, offset)) = abi::pager::decode(&message[..n]) {
+                if taaj::memory_supply(memory, offset, &bytes) == Err(taaj::Error::OutOfMemory) {
+                    LIMIT_REFUSED.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }) else {
+        return 5;
+    };
+    let Ok(base) = taaj::memory_map(memory, false) else { return 6 };
+    // Room for 16 of its pages (and a little for the rest), no more.
+    let limit = taaj::memory_limit(taaj::memory_used() + 16 * page);
+    println!("heapswap: limit: {} KiB, {} KiB used; touching {PAGES} pages of a swap object", limit >> 10, taaj::memory_used() >> 10);
+    let mut sum = 0u64;
+    for n in 0..PAGES {
+        // SAFETY: n < PAGES: inside the mapping, never unmapped.
+        sum += u64::from(unsafe { base.add((n * page) as usize).read_volatile() });
+    }
+    println!(
+        "heapswap: limit: WRONG: {PAGES} pages touched past the limit ({sum}), {} supplies refused",
+        LIMIT_REFUSED.load(Ordering::SeqCst)
+    );
+    1
 }
