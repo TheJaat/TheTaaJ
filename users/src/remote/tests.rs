@@ -87,6 +87,58 @@ fn the_bytes_the_server_checks_are_the_bytes_logind_checks() {
     assert_eq!(check_proof("ann", &ann, &signed, &signature), Ok(session));
 }
 
+/// The ssh crate's real client and server, in memory (sshd-4): the
+/// proof the server hands its caller in `Question::Login` - what sshd
+/// passes to logind - is one `check_proof` takes, for this user and key
+/// only, and its session id is the connection's. So the two sides agree
+/// on the bytes by running them, not only by building them alike.
+#[test]
+fn the_proof_a_real_server_gives_is_one_logind_takes() {
+    use crypto::Ours;
+    use ssh::{Client, Config, Question, Server, ServerConfig};
+    let ann = public(&ANN_SEED);
+    let identity = |seed: [u8; 32]| keys::Identity { seed, public: public(&seed), comment: String::new() };
+    let mut client = Client::<Ours>::new(Config { user: String::from("ann"), command: String::from("true"), identity: identity(ANN_SEED), random: [0x61; 32] });
+    let mut server = Server::<Ours>::new(ServerConfig { host: identity([0x21; 32]), random: [0x62; 32] });
+    let mut proofs = Vec::new();
+    for _ in 0..10_000 {
+        if client.receive(&server.take_output()).is_err() || client.is_finished() || client.error().is_some() {
+            break;
+        }
+        if client.host_key().is_some() {
+            let _ = client.trust_host_key();
+        }
+        let _ = server.receive(&client.take_output());
+        match server.question().cloned() {
+            Some(Question::Login { user, key, proof }) => {
+                assert_eq!((user.as_str(), key), ("ann", ann));
+                proofs.extend(proof);
+                let _ = server.answer(true);
+            }
+            Some(_) => {
+                // Logged in: the proof is all this test wanted.
+                break;
+            }
+            None => {}
+        }
+        if server.user().is_some() {
+            break;
+        }
+    }
+    assert_eq!(proofs.len(), 1, "the client signed once");
+    let proof = &proofs[0];
+    assert!(proof.signed.len() <= 175, "a proof fits login.idl's bytes8 with room: {} bytes", proof.signed.len());
+    let id = check_proof("ann", &ann, &proof.signed, &proof.signature).expect("logind takes the server's proof");
+    // The session id in it is the connection's: the first 4 + 32 bytes.
+    assert_eq!(&proof.signed[4..36], &id);
+    // And for nobody else, nor another key.
+    assert_eq!(check_proof("bob", &ann, &proof.signed, &proof.signature), Err(ProofError::OtherUser));
+    assert_eq!(check_proof("ann", &public(&BOB_SEED), &proof.signed, &proof.signature), Err(ProofError::OtherKey));
+    let mut changed = proof.signature;
+    changed[0] ^= 1;
+    assert_eq!(check_proof("ann", &ann, &proof.signed, &changed), Err(ProofError::BadSignature));
+}
+
 #[test]
 fn a_proof_for_another_name_key_or_request_is_refused_however_good_its_signature() {
     let ann = public(&ANN_SEED);

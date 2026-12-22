@@ -123,7 +123,25 @@ fn disconnect_reason(payload: &[u8]) -> u32 {
 fn a_signed_key_is_asked_about_then_let_in() {
     let mut server = at(State::Auth);
     feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
-    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), signed: true }));
+    // The proof (sshd-4): exactly what the client signed - the session
+    // id as a string, then the request up to its signature - and the
+    // signature, which is the key's over those bytes.
+    let request = publickey("bob", USER_SEED, Some((USER_SEED, SESSION)));
+    let mut signed = Vec::new();
+    wire::string(&mut signed, &SESSION);
+    let mut r = Reader::new(&request[1..]);
+    for _ in 0..3 {
+        r.string().unwrap();
+    }
+    r.boolean().unwrap();
+    r.string().unwrap();
+    r.string().unwrap();
+    signed.extend_from_slice(&request[..1 + r.position()]);
+    let signature = Ours::ed25519_sign(&USER_SEED, &signed);
+    let proof = Proof { signed: signed.clone(), signature };
+    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), proof: Some(proof) }));
+    assert!(server.question().unwrap().signed());
+    assert!(Ours::ed25519_verify(&Ours::ed25519_public(&USER_SEED), &signed, &signature).is_ok());
     assert!(sent(&mut server).is_empty());
     assert_eq!(server.user(), None);
     server.answer(true).unwrap();
@@ -136,7 +154,8 @@ fn a_signed_key_is_asked_about_then_let_in() {
 fn a_key_only_asked_about_gets_pk_ok_then_is_asked_about_signed() {
     let mut server = at(State::Auth);
     feed(&mut server, &publickey("bob", USER_SEED, None)).unwrap();
-    assert!(matches!(server.question(), Some(Question::Login { signed: false, .. })));
+    assert!(matches!(server.question(), Some(Question::Login { proof: None, .. })));
+    assert!(!server.question().unwrap().signed());
     server.answer(true).unwrap();
     let ok = message(USERAUTH_PK_OK, |out| {
         wire::string(out, keys::ED25519.as_bytes());
@@ -145,7 +164,7 @@ fn a_key_only_asked_about_gets_pk_ok_then_is_asked_about_signed() {
     assert_eq!(sent(&mut server), vec![ok]);
     assert_eq!(server.user(), None);
     feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
-    assert!(matches!(server.question(), Some(Question::Login { signed: true, .. })));
+    assert!(matches!(server.question(), Some(Question::Login { proof: Some(_), .. })));
 }
 
 #[test]
@@ -644,7 +663,16 @@ fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run
         }
         let _ = server.receive(&client.take_output());
         match server.question().cloned() {
-            Some(Question::Login { key, user, .. }) => {
+            Some(Question::Login { key, user, proof }) => {
+                // A real client's proof begins with this connection's
+                // session id, and its signature is the key's (sshd-4).
+                if let Some(proof) = &proof {
+                    let mut id = Vec::new();
+                    wire::string(&mut id, &server.session_id.unwrap());
+                    assert!(proof.signed.starts_with(&id));
+                    assert_eq!(proof.signed[id.len()], USERAUTH_REQUEST);
+                    assert!(S::ed25519_verify(&key, &proof.signed, &proof.signature).is_ok());
+                }
                 let _ = server.answer(user == "bob" && key == Ours::ed25519_public(&USER_SEED));
             }
             Some(Question::Run { command: asked }) => {

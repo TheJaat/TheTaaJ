@@ -68,8 +68,10 @@
 //! forgotten, is refused too - unless whoever shows it can have keyd
 //! sign that H again, which only a holder of keyring.host (sshd) can
 //! (the limit, in journal NNN-keyhost-1). The list is kept as well, as a
-//! second line. Until the machine's sshd signs through keyring.host (sshd-4), no
-//! H is ever recorded, and every SSH log-in is refused here: fail closed.
+//! second line. The machine's sshd (sshd-4's `sshd` service) signs H
+//! through keyring.host since sshd-k7; an sshd that signed any other way
+//! would have no H recorded, and every log-in through it refused here:
+//! fail closed.
 //!
 //! Not yet: a thread per session asked for a password. It is asked in
 //! logind's one loop, so other requests wait while someone types (at

@@ -2839,6 +2839,7 @@ fn main() -> i64 {
                 handle(on).map(|on| (step.finish, on))
             })
             .collect();
+        let when_asked = file.when_asked;
         services.push(Service {
             // The disk's and the card's drivers by their program's name;
             // a second card's by its file's (K57): its driver may be the
@@ -2852,9 +2853,12 @@ fn main() -> i64 {
             restarts: [0; servicefile::RESTARTS_MAX],
             renewing: false,
             restart_count: 0,
-            given_up: !present || wrong.is_some(),
+            // `start when-asked` (sshd-4): known, and "stopped" until
+            // `service start NAME` - never started at boot, nor again
+            // after an end until then.
+            given_up: !present || wrong.is_some() || when_asked,
             absent: !present,
-            stopped: false,
+            stopped: when_asked && present && wrong.is_none(),
             again_at: None,
             paused: false,
             started_at: 0,
@@ -3332,13 +3336,21 @@ fn main() -> i64 {
     if !recovering {
         start_pkg_boot(launcher, pkg_boot_names_tx);
     }
-    for service in services.iter_mut().filter(|s| !s.given_up) {
+    // A service started only when asked (sshd-4) is adopted too if the
+    // init before had been asked: it is running, and must stay watched -
+    // not left alone while `service start` started a second one.
+    for service in services.iter_mut().filter(|s| !s.given_up || (recovering && s.stopped)) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
                 service.process = process;
+                service.given_up = false;
+                service.stopped = false;
                 adopted.push(service.name);
                 continue;
             }
+        }
+        if service.stopped {
+            continue;
         }
         if routes.held.iter().any(|held| matches!(held.driver, HeldDriver::Service(name) if name == service.name)) {
             continue;

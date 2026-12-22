@@ -1,0 +1,17 @@
+# The machine's sshd (K185 step 5, sshd-4;
+# docs/design/k185-terminal-and-login.md, section 4.6): the users of
+# this machine log in over SSH, each as themselves. It carries the
+# connections' bytes and decides nothing: logind ("login.remote")
+# checks each key and each signed proof, and starts the user's shell or
+# command with that user's names. So sshd has the network and logind,
+# and nothing else - no files, no init, no tmp: a broken sshd can start
+# no one's session, read no one's files and no key list.
+#
+# Started only when an administrator asks (`service start sshd`): a
+# service that lets people in from the network does not listen on every
+# machine at every boot. Port 2222, and a host key made at each start
+# (it has no file to keep one in), until K185 step 7: port 22 and the
+# machine's host key kept by keyd (keyring.host).
+grant names send
+uses net login.remote
+start when-asked

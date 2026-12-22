@@ -18,5 +18,6 @@ uses registry.give
 # terminal, and VolumeKey for the file service - as the console's log-in.
 uses keyring.admin
 # "login.remote": in the registry, but only a program whose names list it
-# can reach it - the machine's sshd (its manifest, sshd-4).
+# can reach it - the machine's sshd (sshd.service, sshd-4); no manifest
+# may list it (servicefile's tests check both).
 serves login.remote login.remote.out send
