@@ -2640,7 +2640,19 @@ static void broken_pipes(void)
         if (i == 4)
             usleep(500000); /* the child's write waits; it ignores SIGPIPE at 100 ms */
         close(out[0]);
+        /* Some children (the writev, the late ignore, the part written)
+         * never wait for "g": they end as soon as the reader goes, and
+         * then this write has no reader. Since every stream sends
+         * SIGPIPE (k264-2), at its default that ended this program, with
+         * -1002 and none of the checks after it said (m4-all-1's first
+         * test64: intremap64's bridge boot). Ignored here only, around
+         * the write: an ignored signal is inherited by what is spawned,
+         * and the children's own SIGPIPE is what they check. */
+        struct sigaction ignore_pipe = {0}, old_pipe;
+        ignore_pipe.sa_handler = SIG_IGN;
+        sigaction(SIGPIPE, &ignore_pipe, &old_pipe);
         write(in[1], "g", 1);
+        sigaction(SIGPIPE, &old_pipe, NULL);
         close(in[1]);
         pid_t got = waitpid(child, &status, 0);
         if (i == 0)
@@ -3617,9 +3629,29 @@ static void *refuser(void *unused)
      * refuses it, and the main thread hands it on: that hand-off is the
      * step waited for (it was a fixed 300 ms sleep). Only then does
      * this one take signals again. */
+    /* Or the other way, as correct (m4-all-1's first test64: three
+     * boots waited 5 s here): the main thread's first hand-off ended
+     * before this block was held in the kernel - it sees `blocked`
+     * stored first, in sigprocmask, and gives up - or it ran out of
+     * time; the kernel gave the signal back to the main thread, which
+     * kept it for this one as its bit alone, not sent on while blocked.
+     * Then this unblock runs it here, from this thread's own pending set
+     * (deliver_pending): no second hand-off. Either way it is the
+     * finding's path - kept for T as its bit alone, run on T - and the
+     * check below sees the same: T's handler, SI_TKILL, value 0. Which
+     * way it went is said. */
+    sigset_t kept;
+    sigpending(&kept);
+    int was_kept_here = sigismember(&kept, SIGRTMIN);
     before = __taaj_signal_waits_begun();
     pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
-    hand_off_begins(before, "the main thread's hand-off of SIGRTMIN sent on as its bit alone");
+    long long since = now_ns(CLOCK_MONOTONIC);
+    while (!step_waited(__taaj_signal_waits_begun() != before || infos_seen >= 1, since,
+                        "the main thread's hand-off of SIGRTMIN sent on as its bit alone, or its run here"))
+        usleep(1000);
+    printf("clib: finding 1: %s\n", infos_seen >= 1 ? (was_kept_here ? "kept for this thread while it blocked it, run here as it unblocked"
+                                                                       : "run here as it unblocked")
+                                                   : "sent on as its bit alone, by a second hand-off");
     __taaj_signal_refuse(0);
     handler_runs("SIGRTMIN's handler on the refusing thread");
     return NULL;
@@ -3710,8 +3742,25 @@ static void signal_queues_third(void)
     int delivered = infos_after(filled + 1);
     usleep(50000);
     int in_order = 1;
-    for (int i = 0; i < filled && i < INFOS_KEPT; i++)
-        in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    int first_wrong = -1;
+    for (int i = 0; i < filled && i < INFOS_KEPT; i++) {
+        int right = info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+        if (!right && first_wrong < 0)
+            first_wrong = i;
+        in_order &= right;
+    }
+    /* What it saw, if it fails: it failed once in m4-all-1's first test64
+     * (clib built by tcc, both CPUs) with no word of which part. */
+    if (!(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
+          infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid())) {
+        printf("clib: finding 2: full %d, filled %d, killed %d, during %d, delivered %d, seen %d, last code %d pid %d",
+               full, filled, killed, during, delivered, (int)infos_seen, filled < INFOS_KEPT ? info_codes[filled] : -1,
+               filled < INFOS_KEPT ? (int)info_pids[filled] : -1);
+        if (first_wrong >= 0)
+            printf("; the first out of order: %d (signal %d, value %d, code %d)", first_wrong, info_signals[first_wrong],
+                   (int)info_values[first_wrong], info_codes[first_wrong]);
+        printf("\n");
+    }
     check(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
               infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid(),
           "sigqueue(SIGRTMIN) till the queue is full, then kill(SIGRTMIN): every one delivered, the kill last, SI_USER");

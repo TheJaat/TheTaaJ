@@ -233,7 +233,11 @@ for need in "$HOST_LLVM/bin/clang" "$LIBC" "$CXX_DIR/libc++.a"; do
 done
 
 # xpy LOG ARGS...: x.py, its output in LOG; any warning but the
-# dropped dylib one is a fault.
+# dropped dylib one is a fault. Each target has its own logs
+# (taaj-step-X-TARGET.log): test64 builds both targets at once in one
+# tree, x.py's lock takes them in turn, and with one shared log the
+# x86_64 build read aarch64's dylib warning as its own fault (m4-all-1's
+# first test64, journal NNN-m4-all-1).
 xpy() {
     log=$1
     shift
@@ -265,7 +269,7 @@ keep_std() {
 
 # a. The host's LLVM (the fork), stage 1, std for TheTaaJ.
 echo "build-rustc: stage 1 and std for $TARGET (and Rust's LLVM for the host, the first time: an hour or so)..."
-xpy build/taaj-step-a.log build --stage 1 library --target "$TARGET,x86_64-unknown-linux-gnu" --warnings warn
+xpy build/taaj-step-a-$TARGET.log build --stage 1 library --target "$TARGET,x86_64-unknown-linux-gnu" --warnings warn
 if [ -n "$STD_ONLY" ]; then
     keep_std
     exit 0
@@ -281,7 +285,7 @@ PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_VERSION_SUFFI
     LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" "$ARCH" "$DEST/build/taaj-llvm/$ARCH" \
     "$CPU_FLAGS -std=c++17 -O2 -fno-stack-protector -fno-pic -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $CXX_DIR/include/c++/v1 -isystem $CXX_DIR/include -isystem $ROOT/libc/include" \
     "$CPU_FLAGS -std=c11 -O2 -fno-stack-protector -fno-pic -nostdlibinc -isystem $ROOT/libc/include -w" \
-    $LIBRARIES > build/taaj-step-b.log 2>&1 || { tail -30 build/taaj-step-b.log >&2; echo "build-rustc: LLVM for $TARGET did not build" >&2; exit 1; }
+    $LIBRARIES > build/taaj-step-b-$TARGET.log 2>&1 || { tail -30 build/taaj-step-b-$TARGET.log >&2; echo "build-rustc: LLVM for $TARGET did not build" >&2; exit 1; }
 LAID=build/$TARGET/llvm
 rm -rf "$LAID"
 mkdir -p "$LAID/include"
@@ -310,7 +314,7 @@ if [ ! -f "$LINKED_WITH" ] || [ "$(cat "$LINKED_WITH")" != "$hash" ]; then
           "$DEST/build/$TARGET/stage2/bin/rustc"
 fi
 echo "build-rustc: rustc for $TARGET..."
-xpy build/taaj-step-d.log build --stage 2 compiler/rustc --host "$TARGET" --target "$TARGET" --warnings warn
+xpy build/taaj-step-d-$TARGET.log build --stage 2 compiler/rustc --host "$TARGET" --target "$TARGET" --warnings warn
 # Linked again, or x.py failed above: never an old rustc kept.
 [ -x "$DEST/build/$TARGET/stage2/bin/rustc" ] \
     || { echo "build-rustc: x.py made no $DEST/build/$TARGET/stage2/bin/rustc" >&2; exit 1; }

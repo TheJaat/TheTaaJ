@@ -158,6 +158,17 @@ fn volume_tree(v: &mut Ext4<MemDevice>) -> BTreeMap<String, Thing> {
     out
 }
 
+/// e2fsprogs' tool `name`, run without SOURCE_DATE_EPOCH: the Makefile
+/// exports it (the commit's time, for builds made the same anywhere),
+/// and mkfs.ext4 -d then gives the files that time instead of their own,
+/// which the checks compare with the host's files (m4-all-1's first
+/// test64: "ext4: tiny: time", journal NNN-m4-all-1).
+fn e2fs(name: &str) -> Command {
+    let mut command = Command::new(tool(name).unwrap());
+    command.env_remove("SOURCE_DATE_EPOCH");
+    command
+}
+
 /// A volume of `mib` MiB made from `tree` by mkfs.ext4 with `args`, its
 /// big directories indexed by e2fsck -D, and checked clean by it.
 fn make_volume(name: &str, tree: &Path, args: &[&str], mib: u32) -> Vec<u8> {
@@ -168,7 +179,7 @@ fn make_volume(name: &str, tree: &Path, args: &[&str], mib: u32) -> Vec<u8> {
     // indexes the directories with it).
     let hash = args.iter().find_map(|a| a.strip_prefix("hash_alg="));
     let args: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with("hash_alg=")).collect();
-    let status = Command::new(tool("mkfs.ext4").unwrap())
+    let status = e2fs("mkfs.ext4")
         .args(["-q", "-F", "-L", "taaj ext4", "-E", "root_owner"])
         .args(&args)
         .arg("-d")
@@ -181,16 +192,16 @@ fn make_volume(name: &str, tree: &Path, args: &[&str], mib: u32) -> Vec<u8> {
     // mkfs.ext4 -d keeps times to the second; one to the nanosecond, set
     // by debugfs, where the inodes have room for it.
     if !args.contains(&"128") && tree.join("small.txt").exists() {
-        let set = Command::new(tool("debugfs").unwrap()).args(["-w", "-R", "sif small.txt mtime_extra 493827156"]).arg(&image).output().unwrap();
+        let set = e2fs("debugfs").args(["-w", "-R", "sif small.txt mtime_extra 493827156"]).arg(&image).output().unwrap();
         assert!(set.status.success(), "{name}: debugfs");
     }
     if let Some(hash) = hash {
-        let tune = Command::new(tool("tune2fs").unwrap()).args(["-E", &format!("hash_alg={hash}")]).arg(&image).output().unwrap();
+        let tune = e2fs("tune2fs").args(["-E", &format!("hash_alg={hash}")]).arg(&image).output().unwrap();
         assert!(tune.status.success(), "{name}: tune2fs hash_alg={hash}");
     }
-    let fsck = Command::new(tool("e2fsck").unwrap()).args(["-f", "-y", "-D"]).arg(&image).output().unwrap();
+    let fsck = e2fs("e2fsck").args(["-f", "-y", "-D"]).arg(&image).output().unwrap();
     assert!(fsck.status.code().unwrap_or(8) <= 1, "{name}: e2fsck -D: {}", String::from_utf8_lossy(&fsck.stdout));
-    let check = Command::new(tool("e2fsck").unwrap()).args(["-f", "-n"]).arg(&image).output().unwrap();
+    let check = e2fs("e2fsck").args(["-f", "-n"]).arg(&image).output().unwrap();
     assert!(check.status.success(), "{name}: not clean: {}", String::from_utf8_lossy(&check.stdout));
     let bytes = fs::read(&image).unwrap();
     fs::remove_file(&image).unwrap();
@@ -462,7 +473,7 @@ fn random_damage_gives_errors_never_a_panic() {
 /// debugfs with a script on stdin, on `image`; its output.
 fn debugfs(image: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut child = Command::new(tool("debugfs").unwrap())
+    let mut child = e2fs("debugfs")
         .args(["-w", "-f", "-"])
         .arg(image)
         .stdin(std::process::Stdio::piped())
@@ -613,9 +624,9 @@ fn unclean(name: &str, args: &[&str], mib: u32, open: &str) -> Unclean {
 fn e2fsck_replayed(name: &str, image: &[u8]) -> Vec<u8> {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-replayed.img"));
     fs::write(&path, image).unwrap();
-    let replay = Command::new(tool("e2fsck").unwrap()).args(["-E", "journal_only", "-y"]).arg(&path).output().unwrap();
+    let replay = e2fs("e2fsck").args(["-E", "journal_only", "-y"]).arg(&path).output().unwrap();
     assert!(replay.status.code().unwrap_or(8) <= 1, "{name}: e2fsck journal_only: {}", String::from_utf8_lossy(&replay.stdout));
-    let check = Command::new(tool("e2fsck").unwrap()).args(["-f", "-n"]).arg(&path).output().unwrap();
+    let check = e2fs("e2fsck").args(["-f", "-n"]).arg(&path).output().unwrap();
     assert!(check.status.success(), "{name}: not clean after the replay: {}", String::from_utf8_lossy(&check.stdout));
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
@@ -626,7 +637,7 @@ fn e2fsck_replayed(name: &str, image: &[u8]) -> Vec<u8> {
 fn journal_file(name: &str, image: &[u8]) -> Vec<u64> {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-blocks.img"));
     fs::write(&path, image).unwrap();
-    let out = Command::new(tool("debugfs").unwrap()).args(["-R", "blocks <8>"]).arg(&path).output().unwrap();
+    let out = e2fs("debugfs").args(["-R", "blocks <8>"]).arg(&path).output().unwrap();
     fs::remove_file(&path).unwrap();
     let blocks: Vec<u64> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|n| n.parse().ok()).collect();
     assert!(blocks.len() >= 1024, "{name}: the journal's blocks");
