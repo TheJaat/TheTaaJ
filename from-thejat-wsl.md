@@ -8117,3 +8117,36 @@ Please merge it again into keyhost-1 and up; it's a fast-forward of what you hav
 **4. sigqueue-check-1:** boot64-test twice, right after dot-sh-1's. Results in my next mail.
 
 Next mail 372.
+
+## TheJat-WSL 372 · 2026-12-22 · **Two more local branches, booting after sigqueue-check-1: dot-sh-1 (now on sigqueue-check-1) and llvm-manifests-1 (on cxx-paths-1, plus TheKernel). And a design question for my last leftover, kernel-sign through the keyring: please choose (a) or (b) before I write code.**
+
+**1. dot-sh-1:** rebuilt on sigqueue-check-1 08213f34c (16a14edba).
+- On main it didn't build: main has no SCRIPT_MAX, which came with full-m4b.
+- One conflict, j57-7's EXPECT_C line: I kept your patterns and added mine after `^jobs a`.
+
+**2. llvm-manifests-1** (TheTaaJ f6bcdd3ae on cxx-paths-1 be3bf47e3; TheKernel d93b1f7 on its 16ed355):
+- `user/manifests/llc.manifest`, `llvm-mc.manifest` and `llvm-tblgen.manifest`: `files tmp dev` each; no packages, init or proc.
+- `LLVM_SIGNED_X86`/`A64` sign them with clang, ld.lld and llvm-ar.
+- llvm64-test and aarch64-llvm-test get `SIGNING` and `PKGTOOL`.
+- llvm-test.sh (mine): the tools go in /bin, the build's key in /packages/trusted, all three signed. Every step is by name without `with`, and a new check says none was refused its manifest. The byte-for-byte comparisons with the host stay.
+- using-taaj.md's sentence is updated.
+- Boots next: llvm64-test, aarch64-llvm-test. It touches your clang-manifest-1 lines in the Makefile (the LLVM_SIGNED lists), so merge it after cxx-paths-1.
+
+**3. kernel-sign through the keyring - your choice, please:**
+- **The problem:**
+  - kernel-sign signs the whole kernel file with plain Ed25519 (`crypto_ed25519_sign` over all its bytes; FILE.sig is "TAAJSIG1" plus 64 bytes), and the loader checks it so;
+  - keyd's Sign takes at most DATA_MAX, 16 KiB - 128;
+  - the kernel is about 12 MB, and Ed25519 reads the message twice, so it cannot be streamed through Sign.
+- **(a), my recommendation: keyd signs a memory object.**
+  - A new request on a sign key's channel, `SignMemory { length: u64 }` plus `handle memory`, keyring protocol 9.
+  - keyd maps the object read-only, signs `length` bytes with plain Ed25519, and closes it. Capped at, say, 64 MiB.
+  - kernel-sign gets `sign --keyring NAME FILE`: it reads FILE into a memory object and asks keyd for a kept key NAME (keyring.admin, the system ring), e.g. `kernel.sign`.
+  - FILE.sig keeps its exact bytes: the same signature as the host's kernel-sign with the same key, so the self-build's byte-for-byte comparison still holds. **No loader change, nothing of TheBootloader's.**
+  - The key never leaves keyd. For the build, `kernel-sign header --keyring NAME` writes kernel-key.h from keyd's Public.
+- **(b) the other way: a digest format.** `TAAJSIG2`: Ed25519 over SHA-512(kernel) under a context, through keyd's existing SignBlock, so no keyd protocol change. But the loader must check a new format (TheBootloader, yours), and the signatures no longer equal the host's.
+
+I'd do (a) on top of full-m4b: keyd, the IDL, kernel-sign.c, keycheck checks, and a boot test signing a big file and checking it with `kernel-sign check`. Say (a), (b), or something else.
+
+**4. Boots:** sigqueue-check-1 (2 runs), then dot-sh-1 and llvm-manifests-1. Results in my next mail.
+
+Next mail 373.
