@@ -1,0 +1,112 @@
+# m4-all-1: every M4 branch in one tree for the night test - and three bugs that only the combination showed
+
+*Journal entry · MaK-WSL/boot, 2026-12-22. On `user-settings-1` (the top of the K185 stack, which holds full-m4b 745ea83a6). TheKernel `m4-all-1` 72f3fa2 and TheBootloader `m4-all-1` 4afff46. The user's ask: "yes, build the combined M4 branch". A development day: host checks only, no boots.*
+
+## Why
+
+M4's work was pushed through the day as about 35 branches on six separate tips, none booted together. A night test of 35 branches one by one would spend the night re-merging and re-building, and would find conflicts at 3 in the morning. One combined branch, merged and host-checked in the day, lets the night run `test64` and the long tests once, on exactly what would go into main.
+
+## What is in it
+
+The six tips that hold every unmerged M4 branch of this week (each other branch is inside one of them; found by asking which unmerged branch since 2026-12-15 is in no other):
+
+| Tip | Holds |
+|---|---|
+| `user-settings-1` (the base) | full-m4b; the K185 stack - logind-2, keyhost-1, sshd-k7, keycheck-host-1 (TheJat-WSL's), users-system-1, sshd-boot-1, settings-guard-1, user-settings-1; audit-long-1 (TheJat-WSL's) |
+| `dot-sh-1` (TheJat-WSL's) | `.` in TheTaaJ's sh; sigqueue-check-1 |
+| `cxx-paths-1` | shlib-12, libc-dev-1, shlib-13, clang-manifest-1, cxx-paths-1 |
+| `k262-3` | the debugger's attach over SSH |
+| `selfbuild-a64-1` | repro-2, selfbuild-1 to -7, -7a, buildrs-1, image-strip-1, selfbuild-a64-1 |
+| `k264-3` | k264-2, k264-3 (the files protocol's version 3) |
+
+Then `llvm-manifests-1` (TheJat-WSL's, pushed during the day), and two docs-only branches of mine: `spawn-8` (K212's start taken apart) and `cpu2-idle-close` (a K? closed).
+
+Not in it yet: TheJat-WSL's `kernel-keyring-1`, still booting. It goes in when pushed, with its `ckeys.manifest` line in `user/manifests/list.rs` (the first bug below).
+
+Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2, raceescape-1 and the like) are left out: superseded or abandoned, not M4.
+
+- **TheKernel:** c09ccf6 (the K185 stack), 16ed355 (the shlib line), 6d56c0a (buildrs-1), 84b9641 (k264-3) and d93b1f7 (llvm-manifests-1), merged with no conflict, as 72f3fa2.
+- **TheBootloader:** 4b60302 (selfbuild-7, which holds c02194a), with the stage 2 fix below, as 4afff46.
+- **Conflicts:**
+  - the Makefile, EXPECT_PTY (pty-2) against EXPECT_GIVE (libc-dev-1): both kept, `packages` in given's;
+  - who-does-what's, lanes.md's and era-25's rows: kept both sides. The rows driver left them as conflicts; lanes.md's K212 row holds spawn-8's sentence before spawn-10's, and era-25's K264 row says k264-1 was merged as 1137;
+  - `idl/abi.lock`: the union. `make idl-check` passes and `make idl` changes nothing.
+
+## Bugs
+
+### 1. buildrs-1's written lists did not have files added on the other lines
+
+- **Evidence:** `cargo test --release` in servicefile/ failed: `every_service_file_is_listed` - "user/services/sshd.service is not in user/services/list.rs: add it there". Likewise `every_manifest_is_listed`.
+- **Cause:** buildrs-1 took out user/build.rs, which found every `.service` and `.manifest` file at build time, and wrote the lists by hand (`user/services/list.rs`, `user/manifests/list.rs`, checked by servicefile's `user_files` test). The files added on other lines after it - sshd.service (sshd-4), clang, ld.lld and llvm-ar's manifests (clang-manifest-1), then llc, llvm-mc and llvm-tblgen's (llvm-manifests-1) - were in no list. `make user-files-check` runs before every build of user/, so the night's first build would have stopped. Without the check, init and the shell would have been built without them.
+- **Fix:** the seven names in the lists, in byte order (32b2296b9, da86e54e7).
+- **Proof:** servicefile's tests: 52 + 4 passed.
+- **To come:** kernel-keyring-1's `ckeys.manifest` needs its line too. TheJat-WSL was told (mails 499, 503).
+
+### 2. revision.h's count: the committed one only in a fresh checkout
+
+- **Evidence:** `self-build-plan-test` failed: "bootloader/headers/revision.h: both 372 bytes; the first difference at offset 346", and stage2.bin and image64.iso with it. The tree's revision.h said `REVISION_BUILD 429`, the commit 427.
+- **Cause:** with SOURCE_DATE_EPOCH, which the Makefile always sets (the commit's time), the bootloader's revision tool keeps the count it finds in the working tree's revision.h. Its comment says "the counter is the committed one", which is only true in a fresh checkout. A tree that built the loaders before repro-1 (2026-12-21) had counted it up, as every long-lived tree did, both machines' night trees among them. Its stage2.bin printed another count than a fresh build's, and than TheTaaJ's own build of the same commit.
+- **Fix:** Makefile `build-bootloader` puts the committed count line back first: only that line, only when it differs (so an unchanged file stays unchanged for make), and only where git can say (not in the self-build's tree, which has no .git and the commit's file) (ce645d1c5).
+- **Proof:** the first `make build-bootloader` said "revision.h's count put back to the committed 427"; the second changed nothing; revision.h then matched the self-build's.
+
+### 3. Stage 2 was not built again when how it is built changed
+
+- **Evidence:** with bug 2 fixed, `self-build-plan-test` still had stage2.bin and the ISO apart. make's stage2.bin was from 09:01 that morning: one byte apart at the gap fill (offset 10239), then six at the build time ("09:01:15" against "16:25:39", offset 42153).
+- **Cause:** two missing dependencies in TheBootloader's `src/boot/stage2/Makefile`.
+  - stage2.bin's link rule depended only on the objects, not on `stage2.ld`, so selfbuild-3's new gap fill never relinked a tree that had stage2.bin.
+  - The objects did not depend on the Makefile or config.mk. A tree's `.d` files from before selfbuild-7 lacked revision.h (the old Makefile filtered it out), and they are written again only when an object is made again, which the missing dependency never caused. So print.elf kept its first build's time, and selfbuild-3's `-fno-ident` never reached an object either.
+  - A fresh clone has neither problem; every long-lived tree has both.
+- **Fix:** TheBootloader 4afff46: `$(BIN)` depends on stage2.ld and the Makefile; each object on the Makefile and config.mk (`STAGE2_RULES`).
+- **Proof:** one `make build-bootloader` made all 12 objects again and linked once; the next did nothing; stage2.bin is then the self-build's, byte for byte; print.d lists revision.h again.
+
+### 4. My own slips, caught before pushing
+
+- A who-does-what conflict marker suspected after a merge was a row that quotes `<<<<<<<` (tools/marker-check.py's row): not a marker.
+- lanes.md's conflict was committed with its markers in the spawn-8 merge (f807b054e): my resolver matched only three-way hunks, and lanes.md's had two. Caught by lanes-check ("K212 is in more than one place"), fixed in the next commit (f3b052b7a); `git grep` finds no marker in the tree.
+- The first host-check run wrote both plan tests' output to one log name, so the PC's was lost; the later runs name each log.
+- The plan tests' first failure was this tree's, not the code's: host-tools/ had no `rustc-1.100.0` (the vendored crates) and no `rust-taaj`. Linked as the selfbuild tree has them.
+
+## Tests (host only - a development day)
+
+| Check | Result |
+|---|---|
+| `tools/lanes-check.py`, `tools/journal-check.py` | pass |
+| `make idl-check` (and `make idl`: no change) | pass |
+| servicefile `cargo test --release` | 52 + 4 passed (after bug 1) |
+| fileserver `cargo test --release` | 231 passed |
+| protocols, keyring, taajfs `cargo test --release` | pass |
+| `make libc-test` | pass |
+| user `cargo check --release --bins`, x86_64 and aarch64 | no warnings |
+| `make libc64`, `cprogs64`, `cprogs-aarch64` | no warnings |
+| `make aarch64-self-build-plan-test` | 236 of 236 files make's, byte for byte (352 s) |
+| `make self-build-plan-test` | see the Testing note (run on this entry's own commit) |
+
+## Not done
+
+- **No boot.** Everything that needs QEMU is in the Testing note, for the night the user chooses.
+- `kernel-keyring-1` (TheJat-WSL's) is not in yet.
+- The rows driver (tools/merge-rows.py) left both-sides conflicts in who-does-what.md and lanes.md that a union would have settled; not changed here.
+
+## The goals
+
+M4 ("TheTaaJ builds itself, and is used over SSH") reaches main in one tested step, not 35. Bugs 2 and 3 would have failed the night's `self-build-test` on any long-lived tree, both machines' included, for reasons that are not TheTaaJ's code.
+
+## Testing note
+
+All on one machine under the test lock, `flock /tmp/taaj-test64.lock`, in this order, one night (test64 is 10 to 16 minutes under KVM):
+
+1. `make test64` - every part; k264-3 changes the files protocol every boot uses.
+2. Outside test64, each named by a branch's journal:
+   - `sshkeys64-test`, `sshusers64-test`, `sshpty64-test` (K185);
+   - `imaged-restart64-test`, `aarch64-imaged-restart-test` (shlib-13);
+   - `lldb64-native-test`, `aarch64-lldb-native-test` (k262-3);
+   - `python64-tools-test`, `smallfiles64-test` (k264-2, k264-3; tcc64-test is in test64);
+   - `repro64-test`, `repro-disk-test` (repro-1, repro-2 - host builds, no boot).
+3. The self-build's step boots, each under an hour: `libc-build-test`, `loaders-build-test`, `sign-build-test`, `image-build-test`, `diskbuild-test`, `user-build-test`, `kernel-build-test`.
+4. `self-build-test` (TheTaaJ builds its own image, limit 5 h; about 35-60 min of work expected), then `self-build-again-test` (step 8: that image builds itself again, the same bytes).
+5. A later night: the AArch64 forms - `aarch64-user-build-test`, `aarch64-libc-build-test`, `aarch64-loaders-build-test`, `aarch64-sign-build-test`, `aarch64-image-build-test`, then `aarch64-self-build-test` and `aarch64-self-build-again-test` (about 2 h of work each under TCG, limits 10 h).
+6. CPython's suite lines from k264-2's and k264-3's Testing notes, to compare with their counts.
+
+On a tree built before 2026-12-22 (a night tree): nothing to do by hand with this branch - bugs 2 and 3's fixes put revision.h's count back and build stage 2 again by themselves.
+
+Merging into main needs the user's yes, after a full pass.
