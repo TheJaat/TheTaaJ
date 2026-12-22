@@ -112,12 +112,23 @@ pub struct Metadata {
     /// known.
     pub modified: u64,
     pub meta: protocol::FileMeta,
+    /// Which file it is on its service's volume (protocol::file,
+    /// k264-3): the same for each of its names; 0 where the path that
+    /// reached it says which (`Files::metadata_reached`).
+    pub file: u64,
 }
 
 impl Metadata {
     fn of(payload: &[u8]) -> Result<Metadata, FileError> {
         let (kind, size) = protocol::stat(payload).ok_or(FileError::Refused(Status::BadRequest))?;
-        Ok(Metadata { kind, size, stamp: protocol::stamp(payload), modified: protocol::time(payload), meta: protocol::meta(payload) })
+        Ok(Metadata {
+            kind,
+            size,
+            stamp: protocol::stamp(payload),
+            modified: protocol::time(payload),
+            meta: protocol::meta(payload),
+            file: protocol::file(payload),
+        })
     }
 }
 
@@ -174,6 +185,14 @@ pub struct Files {
     /// has its own: those made from this one (`moved_to`, `mounted`)
     /// start without.
     windows: Mutex<Vec<(Handle, ReadWindow)>>,
+    /// A directory seen at a path, as a mount is, whose channel this
+    /// `Files` does not own (`beside`): libc's *at calls' directory
+    /// descriptor, held open by the descriptor while this lives. Never
+    /// closed here, never handed down (`mounts`).
+    borrowed: Option<(String, Handle)>,
+    /// Only `requests`' directory is there (`confined`): a symbolic link
+    /// leading out of it is refused, not followed.
+    confined: bool,
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -235,7 +254,48 @@ fn not_kept(error: FileError) -> Result<(), FileError> {
 
 impl Files {
     pub fn new(requests: Handle) -> Files {
-        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), windows: Mutex::new(Vec::new()) }
+        Files {
+            requests,
+            patience: crate::ANSWER_WAIT,
+            directory: String::new(),
+            mounts: Vec::new(),
+            windows: Mutex::new(Vec::new()),
+            borrowed: None,
+            confined: false,
+        }
+    }
+
+    /// The files of `directory` alone - an open directory's channel, all
+    /// a program was given (libc's *at calls with no namespace, k264-3):
+    /// names from it, as `new`; a symbolic link met on the way whose
+    /// target leads out of it - an absolute one, or one with more ".."
+    /// than it is deep - is refused CrossMount (EXDEV, as Linux's openat2
+    /// with RESOLVE_BENEATH says), not followed inside it. There is no
+    /// root to follow it from, and taking the directory for the root
+    /// (what `new` does) would hand the program a different file than
+    /// the link names - "/etc/x" read as the directory's own etc/x -
+    /// without a word.
+    pub fn confined(requests: Handle) -> Files {
+        Files { confined: true, ..Files::new(requests) }
+    }
+
+    /// The same namespace, with names taken from `at` and the open
+    /// directory `channel` seen there - over whatever the namespace has
+    /// at `at` - for as long as this lives: what libc's *at calls ask a
+    /// directory descriptor's names on (k264-2). A name in the
+    /// directory goes on `channel`, as on a `Files::new(channel)`, but a
+    /// symbolic link met on the way is followed in the namespace, as a
+    /// link met by any other name is: an absolute target ("/usr/lib")
+    /// from the namespace's root, a relative one from the link's own
+    /// directory, ".." in it up from `at`. On `Files::new(channel)` the
+    /// directory was the root, so an absolute target was looked for
+    /// inside it (os.fwalk saw a link to /tmp/x as a file, test_os).
+    /// The namespace's own mounts under `at` are seen as anywhere else
+    /// in it. `channel` is borrowed: the caller keeps it open while the
+    /// result lives; it is neither closed nor handed down here.
+    pub fn beside(&self, at: &str, channel: Handle) -> Files {
+        let at = path::resolve("", at);
+        Files { borrowed: Some((at.clone(), channel)), ..self.moved_to(&alloc::format!("/{at}")) }
     }
 
     /// The same, for someone in `directory`: names are taken from there.
@@ -252,7 +312,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -303,6 +363,15 @@ impl Files {
         path::resolve(&self.directory, name)
     }
 
+    /// Where in the namespace the resolved path `whole` is mounted: the
+    /// deepest mount it is under, its place ("tmp"); None for the
+    /// root's own files. What libc's st_dev tells apart (k264-3) - a
+    /// directory `beside` borrows is not a mount: what is under it is
+    /// on whatever the namespace has there.
+    pub fn mount_of(&self, whole: &str) -> Option<&str> {
+        self.mounts.iter().filter(|mount| under(&mount.at, whole).is_some()).max_by_key(|mount| mount.at.len()).map(|mount| mount.at.as_str())
+    }
+
     /// Where a request about `name` goes: the channel, and the name to
     /// send on it - the whole path on the root's, the rest of it on a
     /// mounted directory's. The deepest mount the path is under wins;
@@ -314,6 +383,15 @@ impl Files {
             .iter()
             .filter_map(|mount| under(&mount.at, &whole).map(|rest| (mount, rest)))
             .max_by_key(|(mount, _)| mount.at.len());
+        // The borrowed directory (`beside`) is over a mount at the same
+        // place, under any deeper one.
+        if let Some((at, channel)) = &self.borrowed {
+            if let Some(rest) = under(at, &whole) {
+                if deepest.as_ref().map_or(true, |(mount, _)| mount.at.len() <= at.len()) {
+                    return (*channel, String::from(rest), rest.is_empty());
+                }
+            }
+        }
         match deepest {
             Some((mount, rest)) => (mount.directory.channel(), String::from(rest), rest.is_empty()),
             None => (self.requests, whole, false),
@@ -337,12 +415,18 @@ impl Files {
     /// the answer (ELOOP). With `more` handles - gone with the first
     /// request - Link is the answer at once, for the caller to go on.
     fn call(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
+        self.call_reaching(op, name, number, more, reply).map(|(n, _)| n)
+    }
+
+    /// `call`, and where it was answered: the path the links met led to
+    /// - the name itself if none - as a path from the root (`path`).
+    fn call_reaching(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<(usize, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route(&name);
             match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
-                answered => return answered,
+                answered => return answered.map(|n| (n, self.path(&name))),
             }
         }
         Err(FileError::Refused(Status::Link))
@@ -376,7 +460,11 @@ impl Files {
         }
         let (head, rest) = whole.split_at(end);
         let parent = head.rsplit_once('/').map_or("", |(parent, _)| parent);
-        Ok(alloc::format!("/{}", path::resolve(parent, &alloc::format!("{target}{rest}"))))
+        let onward = alloc::format!("{target}{rest}");
+        if self.confined && path::leads_out(parent, &onward) {
+            return Err(FileError::Refused(Status::CrossMount));
+        }
+        Ok(alloc::format!("/{}", path::resolve(parent, &onward)))
     }
 
     /// `name` with every symbolic link on its way followed - the last
@@ -408,9 +496,18 @@ impl Files {
     }
 
     pub fn open(&self, name: &str, flags: u64) -> Result<File, FileError> {
-        let (channel, reply) = self.with_channel(protocol::OPEN, name, flags)?;
+        self.open_reached(name, flags).map(|(file, _)| file)
+    }
+
+    /// `open`, and the path it was opened at once the links on the way
+    /// were followed (as `metadata_reached`): what libc's descriptor
+    /// remembers, so that fstat says what stat of the same name does
+    /// (k264-3). With open::NOFOLLOW a link as the last name is refused
+    /// IsLink by the service (ELOOP).
+    pub fn open_reached(&self, name: &str, flags: u64) -> Result<(File, String), FileError> {
+        let (channel, reply, reached) = self.with_channel_reaching(protocol::OPEN, name, flags, &[])?;
         let (kind, _) = protocol::stat(&reply).unwrap_or((Kind::File, 0));
-        Ok(File { channel, kind, patience: self.patience })
+        Ok((File { channel, kind, patience: self.patience }, reached))
     }
 
     /// A request that sends one end of a new channel: our end, and the
@@ -422,13 +519,18 @@ impl Files {
 
     /// The same, with data.
     fn with_channel_data(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>), FileError> {
+        self.with_channel_reaching(op, name, number, data).map(|(ours, reply, _)| (ours, reply))
+    }
+
+    /// The same, and where it was answered (as `call_reaching`).
+    fn with_channel_reaching(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
             let (channel, sent, _) = self.route(&name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
-                Ok(n) => return Ok((ours, reply[1..=n].to_vec())),
+                Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
                     name = self.linked(&name, &sent, &reply[1..])?;
@@ -448,6 +550,19 @@ impl Files {
     /// directory, if the directory has nothing of that name - as a
     /// mount point is seen on Unix.
     pub fn list(&self, directory: &str, mut each: impl FnMut(&str, Kind, u64)) -> Result<usize, FileError> {
+        self.list_as(directory, &[], &mut |name, kind, size, _| each(name, kind, size))
+    }
+
+    /// `list`, with each one's file (protocol::LIST_IDS, k264-3) - 0 where
+    /// its path says which file it is, and from a service of version 2:
+    /// readdir's d_ino, which must be what stat says (`Metadata::file`).
+    /// A mount listed in it: 0.
+    pub fn list_identified(&self, directory: &str, mut each: impl FnMut(&str, Kind, u64, u64)) -> Result<usize, FileError> {
+        self.list_as(directory, &[protocol::LIST_IDS], &mut each)
+    }
+
+    /// `list` with LIST's `data`.
+    fn list_as(&self, directory: &str, data: &[u8], each: &mut dyn FnMut(&str, Kind, u64, u64)) -> Result<usize, FileError> {
         let whole = self.path(directory);
         // The mounts one step below it: their names, unless listed.
         let mut extra: Vec<&str> = self
@@ -459,11 +574,11 @@ impl Files {
         let mut reply = [0u8; MESSAGE_MAX];
         let mut count = 0;
         loop {
-            let n = self.call(protocol::LIST, directory, count as u64, &[], &mut reply)?;
+            let n = self.call_with(protocol::LIST, directory, count as u64, data, &mut reply)?;
             let before = count;
-            for (name, kind, size) in protocol::entries(&reply[1..=n]) {
+            for (name, kind, size, file) in protocol::entries_identified(&reply[1..=n]) {
                 extra.retain(|mounted| *mounted != name);
-                each(name, kind, size);
+                each(name, kind, size, file);
                 count += 1;
             }
             if count == before {
@@ -473,7 +588,7 @@ impl Files {
         extra.sort_unstable();
         extra.dedup();
         for name in &extra {
-            each(name, Kind::Directory, 0);
+            each(name, Kind::Directory, 0, 0);
         }
         Ok(count + extra.len())
     }
@@ -701,10 +816,20 @@ impl Files {
     /// owner, mode and other times. `follow`: a symbolic link the path
     /// ends in followed (`stat`) or not (`lstat`).
     pub fn metadata(&self, path: &str, follow: bool) -> Result<Metadata, FileError> {
+        self.metadata_reached(path, follow).map(|(found, _)| found)
+    }
+
+    /// `metadata`, and the path it was found at: `path` with every
+    /// symbolic link on its way followed (the last too if `follow`), as
+    /// a path from the root - where `path` itself is if it goes through
+    /// none. A link and what it leads to are found at the same path, so
+    /// libc numbers them alike (st_ino, k264-3); before, it numbered
+    /// each by the name it was asked by.
+    pub fn metadata_reached(&self, path: &str, follow: bool) -> Result<(Metadata, String), FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let number = if follow { protocol::STAT_FOLLOW } else { 0 };
-        let n = self.call(protocol::STAT, path, number, &[], &mut reply)?;
-        Metadata::of(&reply[1..=n])
+        let (n, reached) = self.call_reaching(protocol::STAT, path, number, &[], &mut reply)?;
+        Ok((Metadata::of(&reply[1..=n])?, reached))
     }
 
     /// Sets the mode (0o7777 at most): kept, not enforced (J76).

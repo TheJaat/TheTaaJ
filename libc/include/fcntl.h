@@ -20,7 +20,8 @@ extern "C" {
 
 /* Accepted, and meaning nothing more here: a program cannot replace
  * itself with another (exec), so there is nothing to close on it;
- * files never make a program wait; there are no links to follow. */
+ * files never make a program wait. O_NOFOLLOW is looked at: a name
+ * that is itself a symbolic link is not opened, ELOOP (k264-2). */
 #define O_NONBLOCK  04000
 #define O_NDELAY    O_NONBLOCK
 #define O_DIRECTORY 0200000
@@ -33,7 +34,7 @@ extern "C" {
  * directory the descriptor is open on - that directory, wherever it has
  * moved - or, with AT_FDCWD, from the current directory. */
 #define AT_FDCWD -100
-#define AT_SYMLINK_NOFOLLOW 0x100 /* no symbolic links: changes nothing */
+#define AT_SYMLINK_NOFOLLOW 0x100 /* a last symbolic link not followed */
 #define AT_REMOVEDIR 0x200        /* unlinkat: remove a directory */
 #define AT_EACCESS 0x200          /* faccessat: changes nothing */
 #define AT_EMPTY_PATH 0x1000      /* fstatat: "" is the descriptor itself */

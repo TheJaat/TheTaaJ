@@ -303,6 +303,10 @@ pub struct FileInfo {
     /// by '/' ("" for the root): what `read_at` names when it keeps the
     /// time a file was read (`keep_access_times`).
     pub path: String,
+    /// Its number in the inode table (J109), if a name of it was found
+    /// there - as `link_number` says, the same for each of its names -
+    /// else 0. Said by `list_in`, for LIST's ids (k264-3); 0 elsewhere.
+    pub number: u32,
 }
 
 impl From<&DirEntry> for FileInfo {
@@ -314,6 +318,7 @@ impl From<&DirEntry> for FileInfo {
             size: entry.size,
             kind: entry.kind,
             path: entry.name_lossy(),
+            number: 0,
         }
     }
 }
@@ -358,6 +363,11 @@ pub struct Metadata {
     /// Whose key seals its data (K184): a user's number, 0 for none. A
     /// directory's is what is made in it takes.
     pub key: u16,
+    /// Its number in the inode table (J109) if the name it was found by
+    /// is there - `link_number`'s - else 0: which file it is, whatever
+    /// name reached it (STAT's `file`, st_ino - k264-3). Found with the
+    /// name, by the same walk.
+    pub number: u32,
 }
 
 impl Metadata {
@@ -377,6 +387,7 @@ impl Metadata {
             stamp,
             links,
             key: meta.key,
+            number: 0,
         }
     }
 }
@@ -5903,8 +5914,11 @@ impl<D: BlockDevice> Volume<D> {
             if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE].iter().any(|name| entry.is_named(name)) {
                 continue;
             }
+            // A name in the inode table: its number, before `resolve`
+            // gives the file's own entry in its place.
+            let number = if entry.kind == TYPE_LINKED { entry.inode } else { 0 };
             let entry = self.resolve(root, entry)?;
-            listed.push(FileInfo::from(&entry).in_directory(&dirs));
+            listed.push(FileInfo { number, ..FileInfo::from(&entry).in_directory(&dirs) });
         }
         Ok(listed)
     }
@@ -5921,7 +5935,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
             let (inode, check) = root;
-            return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR, path: String::new() });
+            return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR, path: String::new(), number: 0 });
         };
         let firsts = self.descend_from(root, &dirs)?;
         let Some(entry) = self.find_in(firsts[dirs.len()], leaf)? else { return Err(Error::NotFound) };
@@ -5946,15 +5960,22 @@ impl<D: BlockDevice> Volume<D> {
     /// stamp and links - from its inode, or a directory's first block.
     pub fn metadata(&mut self, path: &str) -> Result<Metadata> {
         let names = components(path)?;
-        let (pointer, kind) = match names.split_last() {
-            None => (self.root(), TYPE_DIR),
+        let (pointer, kind, number) = match names.split_last() {
+            None => (self.root(), TYPE_DIR, 0),
             Some((leaf, dirs)) => {
-                let entry = self.find(dirs, leaf)?.ok_or(Error::NotFound)?;
-                ((entry.inode, entry.check), entry.kind)
+                // `find`, in two: the name as it is, then the file.
+                let named = self.find_name(dirs, leaf)?.ok_or(Error::NotFound)?;
+                let number = if named.kind == TYPE_LINKED { named.inode } else { 0 };
+                let root = self.root();
+                let entry = self.resolve(root, named)?;
+                ((entry.inode, entry.check), entry.kind, number)
             }
         };
+        // The number is the name's, not the block's: set on what the
+        // cache keeps by block (`NameCache`) as it is handed out, never
+        // kept with it.
         if let Some(found) = self.names.metadata(pointer, kind) {
-            return Ok(found);
+            return Ok(Metadata { number, ..found });
         }
         let found = if kind == TYPE_DIR {
             let block = self.first_block(pointer)?;
@@ -5967,7 +5988,7 @@ impl<D: BlockDevice> Volume<D> {
         };
         // Kept under the block it came from, as `NameCache` says.
         self.names.put_metadata(pointer, found);
-        Ok(found)
+        Ok(Metadata { number, ..found })
     }
 
     /// Sets the permission bits of `path` (`chmod`; 0o7777 at most, the

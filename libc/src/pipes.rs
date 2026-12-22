@@ -15,8 +15,11 @@
 //! gave one to - is closed. That is Unix's rule too, and why a program
 //! that hands a pipe's write end to another closes its own.
 //!
-//! Writing to a pipe nobody reads fails with EPIPE (no SIGPIPE: signals
-//! reach a program here only from itself).
+//! Writing to a pipe nobody reads is POSIX's broken pipe
+//! (descriptors.rs's `broken_pipe`, k264-2): SIGPIPE at its default
+//! ends the program, ignored the write fails with EPIPE, caught the
+//! handler runs and the write fails with EPIPE. (It was EPIPE alone:
+//! a program that ignores nothing went on writing into nowhere.)
 //!
 //! **O_NONBLOCK** (pipe-nonblock-1) is kept on the end, so every
 //! descriptor `dup` made of it shares it, as POSIX's open file
@@ -30,7 +33,7 @@
 //! says whether a message is there (taaj::poll) and whether a send
 //! would find room (abi::wait::WRITABLE), without waiting.
 
-use crate::descriptors::{fail, with, Open};
+use crate::descriptors::{broken_pipe, fail, with, Open};
 use crate::errno::{EAGAIN, EFAULT, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -215,24 +218,44 @@ pub(crate) type ReadEnd = Arc<Reader>;
 pub(crate) type WriteEnd = Arc<Writer>;
 
 /// Writes `bytes` on a write end, as stream DATA messages: waiting for
-/// room, or with O_NONBLOCK `write_now`.
-pub(crate) fn write(end: &WriteEnd, bytes: &[u8]) -> isize {
+/// room, or with O_NONBLOCK `write_now`. The reader gone: `broken_pipe`
+/// - SIGPIPE, unless `after_some` (a later buffer of a writev after
+/// bytes went: EPIPE alone, and writev says the count). The reader gone
+/// part way through: `went`.
+pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     if end.nonblocking.load(Ordering::Relaxed) {
-        return write_now(end, bytes);
+        return write_now(end, bytes, after_some);
     }
-    match taaj::write_to_stream(end.channel.0, bytes) {
+    match taaj::write_to_stream_counted(end.channel.0, bytes) {
         Ok(()) => bytes.len() as isize,
-        Err(Error::PeerClosed) => fail(EPIPE),
-        Err(_) => fail(EIO),
+        Err((went, error)) => went_or(went, error, after_some),
+    }
+}
+
+/// A blocking write to a stream that ended early, after `went` bytes:
+/// those bytes' count, if any went - as Linux's write of a pipe whose
+/// reader goes part way says (k264-3; it said EPIPE, as if nothing had
+/// gone) - and the next write meets the closed reader whole, SIGPIPE and
+/// all, as a later buffer of a writev and a non-blocking write already
+/// did (k264-1's review, `write_now`). (Linux raises SIGPIPE with the
+/// count too; here it comes with the next write, which a program that
+/// writes on after a short count makes at once.) None went: the reader
+/// gone, `broken_pipe`.
+pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
+    match error {
+        _ if went > 0 => went as isize,
+        Error::PeerClosed => broken_pipe(!after_some),
+        _ => fail(EIO),
     }
 }
 
 /// A write that never waits: a message of up to DATA_MAX bytes at a
 /// time while the queue has room. EAGAIN if not even the first found
 /// room - so DATA_MAX bytes or fewer go all or none (POSIX's PIPE_BUF
-/// rule) - else how many bytes went; a peer gone, EPIPE as for any
-/// write, unless some went first.
-fn write_now(end: &WriteEnd, bytes: &[u8]) -> isize {
+/// rule) - else how many bytes went; a peer gone, a broken pipe as for
+/// any write (SIGPIPE too, as Linux's non-blocking write), unless some
+/// went first: then the count, and the next write meets it.
+fn write_now(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
     let mut written = 0;
@@ -244,6 +267,7 @@ fn write_now(end: &WriteEnd, bytes: &[u8]) -> isize {
                 continue;
             }
             Err(Error::QueueFull) => EAGAIN,
+            Err(Error::PeerClosed) if written == 0 => return broken_pipe(!after_some),
             Err(Error::PeerClosed) => EPIPE,
             Err(_) => EIO,
         };

@@ -385,7 +385,7 @@ impl Nodes {
         };
         let view = self.view(id);
         let answered = match (request.op, &view) {
-            (protocol::LIST, Some(view)) => list_seen(store, &path, request.number, out, view),
+            (protocol::LIST, Some(view)) => list_seen(store, &path, request.number, protocol::wants_ids(request.data), out, view),
             (protocol::QUERY, Some(view)) => {
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
                 let found = store.query(&path, text)?;
@@ -509,6 +509,10 @@ impl Nodes {
         let exclusive = flags & (open::CREATE | open::EXCLUSIVE) == open::CREATE | open::EXCLUSIVE;
         let kind = match store.stat(&path) {
             Ok(_) if exclusive => return Err(Status::Exists),
+            // O_NOFOLLOW (k264-3): refused here, in the request that
+            // would open it - a client that looked first and then opened
+            // could be given a link put there in between.
+            Ok((Kind::Symlink, _)) if flags & open::NOFOLLOW != 0 => return Err(Status::IsLink),
             // A symbolic link is followed by the client: the reply says
             // where it points (`link_reply`).
             Ok((Kind::Symlink, _)) => return Err(Status::Link),
@@ -957,10 +961,11 @@ fn join(dir: &str, name: &str) -> String {
 
 /// LIST through a view (K108): only the names it shows, counted from
 /// `from` among those - so a client that pages on sees each once.
-fn list_seen(store: &mut impl Store, dir: &str, from: u64, out: &mut [u8], view: &View) -> Result<usize, Status> {
+fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut [u8], view: &View) -> Result<usize, Status> {
     let from = usize::try_from(from).unwrap_or(usize::MAX);
-    let (mut at, mut seen) = (0, 0);
-    store.list(dir, 0, &mut |name, kind, size| {
+    let mut seen = 0;
+    let mut listing = protocol::Listing::new(out, ids);
+    store.list_identified(dir, 0, &mut |name, kind, size, file| {
         if !view.visible(&join(dir, name)) {
             return true;
         }
@@ -968,19 +973,10 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, out: &mut [u8], view:
         if seen <= from {
             return true;
         }
-        let entry = 1 + name.len() + 1 + 8;
-        if at + entry > out.len() {
-            return false;
-        }
-        out[at] = name.len() as u8;
-        out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
-        out[at + 1 + name.len()] = kind as u8;
         let size = if kind == Kind::Directory && !view.mine(&join(dir, name)) { 0 } else { size };
-        out[at + 2 + name.len()..at + entry].copy_from_slice(&size.to_le_bytes());
-        at += entry;
-        true
+        listing.add(name, kind, size, file)
     })?;
-    Ok(at)
+    Ok(listing.length())
 }
 
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
@@ -1552,6 +1548,22 @@ mod tests {
         let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
         assert!(node.is_none());
         assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((3, &b"/elsewhere/x"[..]))));
+        // With NOFOLLOW (k264-3): the link itself refused, IsLink, in the
+        // same request - also to make a file there - and nothing opened;
+        // a link on the way still followed by the client; no link, opened.
+        for flags in [open::READ, open::READ | open::WRITE | open::CREATE, open::READ | open::DIRECTORY] {
+            let length = Request::new(protocol::OPEN, "abs", flags | open::NOFOLLOW).encode(&mut abs).unwrap();
+            let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
+            assert_eq!((node.is_none(), n, Status::from_u8(reply[0])), (true, 1, Status::IsLink), "flags {flags}");
+        }
+        assert!(!protocol::follows_last(protocol::OPEN, open::READ | open::NOFOLLOW));
+        assert!(protocol::follows_last(protocol::OPEN, open::READ));
+        let length = Request::new(protocol::OPEN, "alias/f", open::READ | open::NOFOLLOW).encode(&mut message).unwrap();
+        let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        assert!(node.is_none());
+        assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((5, &b"real"[..]))));
+        assert!(open_node(&mut nodes, &mut store, ROOT, "real/f", open::READ | open::NOFOLLOW).is_ok());
+        assert!(open_node(&mut nodes, &mut store, ROOT, "real", open::READ | open::DIRECTORY | open::NOFOLLOW).is_ok());
         // Removing it removes the link, not what it points to.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "alias", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "real/f"), Ok(b"in real".to_vec()));

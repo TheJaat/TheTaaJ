@@ -1,6 +1,6 @@
 # The `files` protocol
 
-*Version 2. Written by `tools/idl` from `idl/files.idl`.*
+*Version 3. Written by `tools/idl` from `idl/files.idl`.*
 
 The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
 
@@ -19,7 +19,7 @@ Handles, in order: answer.
 
 ## List (request 65)
 
-The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end.
+The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. With `data` the one byte 1 (LIST_IDS, version 3) each entry is followed by its file (u64, as Described's) and the payload starts with a 0 byte - no name is empty, so an older service's answer, which ignores `data`, is told apart.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -214,7 +214,7 @@ Handles, in order: answer, memory.
 
 ## Open (request 80)
 
-What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it.
+What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -682,7 +682,7 @@ Handles, in order: answer.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
+What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -700,7 +700,7 @@ What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new
 
 ## Described (a reply)
 
-What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count. An older service sends the first 26 bytes.
+What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -715,6 +715,7 @@ What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic
 | 38 | changed | u64 |
 | 46 | accessed | u64 |
 | 54 | links | u32 |
+| 58 | file | u64 |
 
 ## Linked (a reply)
 

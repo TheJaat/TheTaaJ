@@ -59,6 +59,8 @@ const O_EXCL: c_int = 0o200;
 const O_TRUNC: c_int = 0o1000;
 const O_APPEND: c_int = 0o2000;
 pub(crate) const O_DIRECTORY: c_int = 0o200000;
+/// fcntl.h's: open no name that is itself a symbolic link (ELOOP).
+pub(crate) const O_NOFOLLOW: c_int = 0o400000;
 
 const SEEK_SET: c_int = 0;
 const SEEK_CUR: c_int = 1;
@@ -416,8 +418,9 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // fscrypt says ENOKEY of a locked directory, which this libc has
         // not; EACCES, as for a file one may not read.
         FileError::Refused(No::Locked) => EACCES,
-        // Still a link after LINKS_MAX of them were followed (J77).
-        FileError::Refused(No::Link) => crate::errno::ELOOP,
+        // Still a link after LINKS_MAX of them were followed (J77); a
+        // link where O_NOFOLLOW said not to follow one (k264-3).
+        FileError::Refused(No::Link | No::IsLink) => crate::errno::ELOOP,
         // Locks (locks-1): another's in the way, and not to wait; or a
         // wait that would never end.
         FileError::Refused(No::WouldBlock) => crate::errno::EAGAIN,
@@ -500,7 +503,14 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
             };
         }
         // One request does all of it - the checks, making, emptying - in
-        // the service, so nothing can change in between.
+        // the service, so nothing can change in between. O_NOFOLLOW too
+        // (open::NOFOLLOW, k264-3): a name that is itself a symbolic
+        // link is refused there, ELOOP, as POSIX and Linux say; links on
+        // the way to it are followed, as there. Rust's std
+        // (remove_dir_all) and CPython's os.open(..., O_NOFOLLOW) ask it
+        // so as never to go through a link - which k264-2's lstat, then
+        // open, could not promise: a link put there in between was
+        // followed.
         // A directory is opened to read it, but what it gives is the
         // right to name things in it (the *at calls): to change them too,
         // if this program may - POSIX asks only what the program may do,
@@ -508,9 +518,9 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
         let open_as = |flags: c_int| {
             let wanted = open_flags(flags);
             match flags & O_DIRECTORY {
-                0 => place.files.open(&place.name, wanted),
-                _ => match place.files.open(&place.name, wanted | taaj::files::open::WRITE) {
-                    Err(FileError::Refused(taaj::files::Status::ReadOnly)) => place.files.open(&place.name, wanted),
+                0 => open_reaching(&place.files, &place.name, wanted),
+                _ => match open_reaching(&place.files, &place.name, wanted | taaj::files::open::WRITE) {
+                    Err(FileError::Refused(taaj::files::Status::ReadOnly)) => open_reaching(&place.files, &place.name, wanted),
                     opened => opened,
                 },
             }
@@ -534,41 +544,41 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
                 opened => opened,
             };
         }
-        let handle = match opened {
-            Ok(handle) => handle,
+        let (handle, reached) = match opened {
+            Ok(opened) => opened,
             Err(error) => return fail(reason(error)),
         };
-        let path = match handle.kind() {
-            Kind::Directory => directory_path(state, &place),
-            _ => place.shown.clone(),
-        };
+        // Where it was opened, every link on the way followed - the last
+        // one too (k264-3; open-dir-1 followed a directory's last one by
+        // a STAT more, `directory_path`): fstat numbers it as stat of the
+        // same name does, and a directory's *at names start there.
+        // CPython's shutil.rmtree opens what it is given, then refuses
+        // unless lstat and fstat agree, so as never to delete through a
+        // link (its GH-46010); os.fwalk checks the same way.
+        let path = place.whole(&reached);
         state.table[slot] = Some(self::file(File::new(handle, path, 0, flags & !O_CLOEXEC)));
         state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
 }
 
-/// The path a directory descriptor remembers (fchdir, fdopendir, the
-/// *at calls' `shown`) and fstat numbers it by (status.rs's `inode`,
-/// made from the path): the path it was opened by - or, if that ends in
-/// a symbolic link, where the link leads (open-dir-1). Else fstat of a
-/// directory opened through a link would say the link's number, as
-/// lstat of the link does, and CPython's shutil.rmtree - which opens
-/// what it is given, then refuses unless lstat and fstat agree, so as
-/// never to delete through a link (its GH-46010) - would go on into
-/// the directory the link leads to and empty it. os.fwalk checks the
-/// same way. One STAT more for each directory opened; a link only
-/// higher up the path (/tmp a link) changes nothing, as lstat of the
-/// whole path says the same number as before. Without the namespace
-/// (a program given only a directory) the link is not followed here:
-/// the path as opened, as before.
-fn directory_path(state: &mut State, place: &crate::at::Place) -> String {
-    if !matches!(place.files.lstat(&place.name), Ok((Kind::Symlink, _))) {
-        return place.shown.clone();
-    }
-    match state.files().map(|files| files.follow(&place.shown)) {
-        Some(Ok(target)) => target,
-        _ => place.shown.clone(),
+/// `files.open_reached(name, wanted)`: the file, and where it was opened
+/// (k264-3). With open::NOFOLLOW the service refuses a symbolic link as
+/// the last name itself (IsLink: ELOOP). A service of the protocol's
+/// version 2 refuses the flag (BadRequest): then the name is looked at
+/// first, as k264-2 did for every one - a link put there between the
+/// look and the open is followed, the window O_NOFOLLOW is to close,
+/// left only where the service cannot close it.
+pub(crate) fn open_reaching(files: &Files, name: &str, wanted: u64) -> Result<(taaj::files::File, String), FileError> {
+    use taaj::files::{open, Status};
+    match files.open_reached(name, wanted) {
+        Err(FileError::Refused(Status::BadRequest)) if wanted & open::NOFOLLOW != 0 => {
+            if matches!(files.lstat(name), Ok((Kind::Symlink, _))) {
+                return Err(FileError::Refused(Status::IsLink));
+            }
+            files.open_reached(name, wanted & !open::NOFOLLOW)
+        }
+        opened => opened,
     }
 }
 
@@ -609,7 +619,7 @@ pub(crate) fn open_flags(flags: c_int) -> u64 {
         O_WRONLY => open::WRITE,
         _ => open::READ | open::WRITE,
     };
-    for (c, service) in [(O_CREAT, open::CREATE), (O_EXCL, open::EXCLUSIVE), (O_TRUNC, open::TRUNCATE), (O_DIRECTORY, open::DIRECTORY)] {
+    for (c, service) in [(O_CREAT, open::CREATE), (O_EXCL, open::EXCLUSIVE), (O_TRUNC, open::TRUNCATE), (O_DIRECTORY, open::DIRECTORY), (O_NOFOLLOW, open::NOFOLLOW)] {
         if flags & c != 0 {
             wanted |= service;
         }
@@ -715,8 +725,17 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
     match open {
         Open::Output => output(bytes, after_some),
         Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
-        Open::Socket(socket) => socket.lock().write(bytes),
-        Open::PipeWrite(end) => crate::pipes::write(&end, bytes),
+        // The socket's lock let go before a broken pipe is said: a
+        // SIGPIPE handler may use the socket (k264-2).
+        Open::Socket(socket) => {
+            let sent = socket.lock().write(bytes);
+            match sent {
+                Ok(count) => count as isize,
+                Err(EPIPE) => broken_pipe(!after_some),
+                Err(code) => fail(code),
+            }
+        }
+        Open::PipeWrite(end) => crate::pipes::write(&end, bytes, after_some),
         Open::File(file) => {
             let mut file = file.lock();
             if !file.writes() {
@@ -1399,37 +1418,48 @@ extern "C" {
 /// SIGPIPE's number (Linux's, signal.h).
 const SIGPIPE: c_int = 13;
 
-/// A write to standard output. When it is a stream whose reader has
-/// gone, what SIGPIPE does decides: at its default the program ends
-/// there, with NO_READER (which waitpid says as SIGPIPE), as taaj::write
-/// ends it; ignored, write fails with EPIPE; caught (or blocked, to
-/// wait), SIGPIPE is raised and write fails with EPIPE - POSIX's write.
+/// A write whose reader is gone - on standard output, a pipe's write
+/// end (any descriptor dup'ed from it), or a socket whose connection is
+/// ended - as POSIX's write and Linux's send: with `signal`, what SIGPIPE
+/// does decides. At its default the program ends there, with NO_READER
+/// (which waitpid says as SIGPIPE), as taaj::write ends it; ignored,
+/// the call fails with EPIPE; caught (or blocked, to wait), SIGPIPE is
+/// raised and the call fails with EPIPE. Without `signal` - a later
+/// buffer of a writev after bytes went (write_part), a send with
+/// MSG_NOSIGNAL, a non-blocking write that wrote some - EPIPE alone.
 /// So Python - which ignores SIGPIPE - says BrokenPipeError, as on
-/// Linux, where it was ended (CPython's test_json, k264-1). What SIGPIPE
-/// does is read only once the reader is found gone: a write may wait
-/// long for room, and a sigaction on another thread meanwhile counts
-/// (k264-1's review). `after_some`: a later buffer of a writev, after
+/// Linux (CPython's test_json, k264-1, for standard output; k264-2
+/// for the rest, which said EPIPE and never raised SIGPIPE: `yes` into a
+/// pipe() whose reader ended went on). What SIGPIPE does is read only
+/// here, once the reader is found gone: a write may wait long for room,
+/// and a sigaction on another thread meanwhile counts (k264-1's review).
+/// The caller holds no lock: a handler may write again.
+pub(crate) fn broken_pipe(signal: bool) -> isize {
+    if signal {
+        // SAFETY: signal.c's; reads its table.
+        match unsafe { __taaj_signal_disposition(SIGPIPE) } {
+            0 => taaj::exit(abi::NO_READER),
+            1 => {}
+            // SAFETY: signal.c's raise: runs the handler, or keeps the
+            // signal pending while it is blocked.
+            _ => unsafe {
+                raise(SIGPIPE);
+            },
+        }
+    }
+    fail(EPIPE)
+}
+
+/// A write to standard output: when it is a stream whose reader has
+/// gone, `broken_pipe`. `after_some`: a later buffer of a writev, after
 /// bytes went - EPIPE alone (write_part).
 fn output(bytes: &[u8], after_some: bool) -> isize {
     let count = bytes.len() as isize;
     match taaj::stdout() {
-        Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream(stream, bytes) {
+        // The reader gone part way through: the count (k264-3).
+        Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream_counted(stream, bytes) {
             Ok(()) => count,
-            Err(Error::PeerClosed) if after_some => fail(EPIPE),
-            Err(Error::PeerClosed) => {
-                // SAFETY: signal.c's; reads its table.
-                match unsafe { __taaj_signal_disposition(SIGPIPE) } {
-                    0 => taaj::exit(abi::NO_READER),
-                    1 => {}
-                    // SAFETY: signal.c's raise: runs the handler, or
-                    // keeps the signal pending while it is blocked.
-                    _ => unsafe {
-                        raise(SIGPIPE);
-                    },
-                }
-                fail(EPIPE)
-            }
-            Err(_) => fail(EIO),
+            Err((went, error)) => crate::pipes::went_or(went, error, after_some),
         },
         _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),
     }

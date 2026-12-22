@@ -85,7 +85,11 @@ pub mod protocol {
     pub const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
 
     /// The protocol's version (idl/files.idl): what VERSION is answered.
-    pub const VERSION: u16 = 2;
+    /// 3 (k264-3): STAT's answer says which file it is (`file`), LIST
+    /// may say it of each entry (`LIST_IDS`), OPEN takes NOFOLLOW and
+    /// answers IsLink. Each is an addition a version 2 client never asks
+    /// for or reads past, so it is served as before.
+    pub const VERSION: u16 = 3;
     /// VERSION (op 0, every protocol's - K153): the client's version, a
     /// u16, in `number`; answered with the service's, the same way.
     pub const VERSION_OP: u8 = 0;
@@ -102,8 +106,15 @@ pub mod protocol {
     /// What is in the directory the path names ("" is the root), from
     /// the `number`th entry on: payload is entries of
     /// [name length: u8] [name] [kind: u8] [size: u64 LE], as many as
-    /// fit. An empty payload means there are no more.
+    /// fit. An empty payload means there are no more. With `data`
+    /// LIST_IDS (version 3) each entry is followed by the file it names
+    /// (u64 LE, as STAT's `file`), and the payload starts with a 0 byte -
+    /// no name is empty, so the client tells the two layouts apart, and
+    /// a service that does not know LIST_IDS (it ignores LIST's data)
+    /// is read as before.
     pub const LIST: u8 = LONG + 1;
+    /// LIST's `data`, one byte: each entry's file too.
+    pub const LIST_IDS: u8 = 1;
     /// Up to READ_MAX bytes from `number` (an offset). Fewer than asked
     /// for means the end of the file.
     pub const READ: u8 = LONG + 2;
@@ -214,8 +225,15 @@ pub mod protocol {
         /// paths in etc/private not there (K108, `view`). With WRITE the
         /// channel changes files in the home; without, it only reads.
         pub const VIEW: u64 = 64;
+        /// A symbolic link as the last name is not followed: the open is
+        /// refused IsLink (C's O_NOFOLLOW, ELOOP), in the same request
+        /// that would open what is there - so no link can be put there
+        /// between a look and the open (k264-3). Links on the way to it
+        /// are followed, as without it. A version 2 service refuses the
+        /// flag (BadRequest): the client may then look first itself.
+        pub const NOFOLLOW: u64 = 128;
         /// Every flag there is; others are a bad request.
-        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW;
+        pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW;
     }
     /// Most files and directories one service keeps open at once, for all
     /// its clients together. Each is a channel the service waits on,
@@ -731,7 +749,7 @@ pub mod protocol {
     /// times its metadata last changed and it was last read (u64 each),
     /// then how many names it has (u32). 57 bytes in all; an older
     /// service sends 25, and then these are what `FileMeta::default_for`
-    /// says.
+    /// says. Version 3 adds which file it is (`file`, u64): 65.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FileMeta {
         pub owner: u32,
@@ -742,7 +760,21 @@ pub mod protocol {
         pub links: u32,
     }
 
-    pub const STAT_SIZE: usize = 57;
+    /// STAT's payload, all of it (version 3).
+    pub const STAT_SIZE: usize = 65;
+    /// What a version 2 service sends: no `file`. Who checks that an
+    /// answer has the metadata asks for at least this.
+    pub const STAT_SIZE_META: usize = 57;
+
+    /// A STAT payload's `file` (version 3, k264-3): which file the path
+    /// led to, on the service's volume - the same number for each of its
+    /// names, and no other file's while it has one. 0: the store numbers
+    /// none, and the path it was reached by says which file it is (a file
+    /// with one name: TaajFS's, every file of the other stores); and from
+    /// a version 2 service. libc's st_ino.
+    pub fn file(payload: &[u8]) -> u64 {
+        payload.get(STAT_SIZE_META..STAT_SIZE).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+    }
 
     impl FileMeta {
         /// What a store that keeps none says: owner 0, a file 0o644, a
@@ -772,7 +804,7 @@ pub mod protocol {
     /// sent none.
     pub fn meta(payload: &[u8]) -> FileMeta {
         let kind = stat(payload).map_or(Kind::File, |(kind, _)| kind);
-        let Some(more) = payload.get(25..STAT_SIZE) else { return FileMeta::default_for(kind) };
+        let Some(more) = payload.get(25..STAT_SIZE_META) else { return FileMeta::default_for(kind) };
         let word = |at: usize| u32::from_le_bytes(more[at..at + 4].try_into().expect("4 bytes"));
         let long = |at: usize| u64::from_le_bytes(more[at..at + 8].try_into().expect("8 bytes"));
         FileMeta { owner: word(0), group: word(4), mode: word(8), changed: long(12), accessed: long(20), links: word(28) }
@@ -802,6 +834,8 @@ pub mod protocol {
         match op {
             REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK => false,
             STAT => number == STAT_FOLLOW,
+            // open::NOFOLLOW: the last name is looked at itself (IsLink).
+            OPEN => number & open::NOFOLLOW == 0,
             _ => true,
         }
     }
@@ -917,7 +951,10 @@ pub mod protocol {
         /// Never sent by a service: a client's namespace (J62) says it.
         /// The two names are under different mounts - different
         /// directories, perhaps of different services - and one
-        /// request can't reach both (C's EXDEV).
+        /// request can't reach both (C's EXDEV). Also a client given only
+        /// a directory (`Files::confined`, k264-3) whose path meets a
+        /// symbolic link leading out of it, as Linux's openat2 says with
+        /// RESOLVE_BENEATH.
         CrossMount = 14,
         /// Never sent by a service either: the name is where something
         /// is mounted in the client's namespace, and can't be removed
@@ -972,6 +1009,10 @@ pub mod protocol {
         /// sealed with a user's key, and that user is not logged in. C's
         /// EACCES.
         Locked = 29,
+        /// The last name is a symbolic link, and the request said not
+        /// to follow it (open::NOFOLLOW, version 3, k264-3). C's ELOOP,
+        /// as open's O_NOFOLLOW says it.
+        IsLink = 30,
     }
 
     impl Status {
@@ -1006,6 +1047,7 @@ pub mod protocol {
                 27 => Status::Deadlock,
                 28 => Status::NoMedium,
                 29 => Status::Locked,
+                30 => Status::IsLink,
                 _ => Status::BadRequest,
             }
         }
@@ -1042,6 +1084,7 @@ pub mod protocol {
                 Status::Deadlock => "waiting for the lock would never end",
                 Status::NoMedium => "nothing in the drive",
                 Status::Locked => "locked: the disk until someone logs in, or a file until its user does",
+                Status::IsLink => "is a symbolic link, and was not to be followed",
             }
         }
     }
@@ -1100,16 +1143,86 @@ pub mod protocol {
 
     /// The entries of a LIST reply's payload.
     pub fn entries(payload: &[u8]) -> impl Iterator<Item = (&str, Kind, u64)> {
-        let mut rest = payload;
+        entries_identified(payload).map(|(name, kind, size, _)| (name, kind, size))
+    }
+
+    /// The entries of a LIST reply's payload, each with its file (0 if
+    /// the service said none: a payload of version 2's layout, which
+    /// does not start with 0 - LIST_IDS).
+    pub fn entries_identified(payload: &[u8]) -> impl Iterator<Item = (&str, Kind, u64, u64)> {
+        let (ids, mut rest) = match payload.split_first() {
+            Some((0, tail)) => (true, tail),
+            _ => (false, payload),
+        };
         core::iter::from_fn(move || {
             let (&length, tail) = rest.split_first()?;
             let (name, tail) = tail.split_at_checked(length as usize)?;
             let (&kind, tail) = tail.split_first()?;
-            let (size, tail) = tail.split_at_checked(8)?;
+            let (size, mut tail) = tail.split_at_checked(8)?;
+            let mut file = 0;
+            if ids {
+                let (number, after) = tail.split_at_checked(8)?;
+                file = u64::from_le_bytes(number.try_into().ok()?);
+                tail = after;
+            }
             rest = tail;
             let name = core::str::from_utf8(name).unwrap_or("?");
-            Some((name, Kind::from_u8(kind), u64::from_le_bytes(size.try_into().ok()?)))
+            Some((name, Kind::from_u8(kind), u64::from_le_bytes(size.try_into().ok()?), file))
         })
+    }
+
+    /// Whether a LIST's `data` asks for each entry's file (LIST_IDS).
+    pub fn wants_ids(data: &[u8]) -> bool {
+        data == [LIST_IDS]
+    }
+
+    /// A LIST reply's payload, written an entry at a time - by the
+    /// service and by a view's listing (nodes) alike, so the two
+    /// layouts are written in one place.
+    pub struct Listing<'a> {
+        out: &'a mut [u8],
+        at: usize,
+        ids: bool,
+    }
+
+    impl<'a> Listing<'a> {
+        /// With `ids`, LIST_IDS's layout: a 0 byte first.
+        pub fn new(out: &'a mut [u8], ids: bool) -> Listing<'a> {
+            let ids = ids && !out.is_empty();
+            if ids {
+                out[0] = 0;
+            }
+            Listing { out, at: usize::from(ids), ids }
+        }
+
+        /// One entry, if it fits: false when it does not, and the
+        /// listing is full.
+        pub fn add(&mut self, name: &str, kind: Kind, size: u64, file: u64) -> bool {
+            let at = self.at;
+            let entry = 1 + name.len() + 1 + 8 + if self.ids { 8 } else { 0 };
+            if at + entry > self.out.len() {
+                return false;
+            }
+            self.out[at] = name.len() as u8;
+            self.out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
+            self.out[at + 1 + name.len()] = kind as u8;
+            self.out[at + 2 + name.len()..at + 10 + name.len()].copy_from_slice(&size.to_le_bytes());
+            if self.ids {
+                self.out[at + 10 + name.len()..at + entry].copy_from_slice(&file.to_le_bytes());
+            }
+            self.at += entry;
+            true
+        }
+
+        /// The payload's length: 0 - the end - if no entry was added,
+        /// LIST_IDS's first byte or not.
+        pub fn length(&self) -> usize {
+            if self.at == usize::from(self.ids) {
+                0
+            } else {
+                self.at
+            }
+        }
     }
 
     /// A u64 payload (WRITE; the size in STAT's).
@@ -1171,6 +1284,9 @@ pub struct StatAll {
     pub stamp: u64,
     pub time: u64,
     pub meta: protocol::FileMeta,
+    /// Which file (protocol::file): `Store::identity`'s number, 0 for
+    /// none.
+    pub file: u64,
 }
 
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1185,6 +1301,19 @@ pub trait Store {
         from: usize,
         each: &mut dyn FnMut(&str, Kind, u64) -> bool,
     ) -> Result<(), Status>;
+    /// As `list`, with each one's `identity` too (0 for none): LIST with
+    /// LIST_IDS (k264-3), for readdir's d_ino to be the st_ino stat
+    /// says. By default `list`'s, every one 0 - right for a store
+    /// without numbers of its own. A store that has them says them here
+    /// from the listing it reads anyway, not by a walk per name.
+    fn list_identified(
+        &mut self,
+        directory: &str,
+        from: usize,
+        each: &mut dyn FnMut(&str, Kind, u64, u64) -> bool,
+    ) -> Result<(), Status> {
+        self.list(directory, from, &mut |name, kind, size| each(name, kind, size, 0))
+    }
     /// What `path` names, and its size (0 for a directory).
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status>;
     /// Whether nothing here can ever be changed, whoever asks (/proc,
@@ -1227,8 +1356,9 @@ pub trait Store {
     /// `FileMeta::default_for` its kind does.
     /// Which file `path` is, where a file can have more than one name: the
     /// same number for every name of one file (`locks`: two names of one
-    /// file share their locks). None where the path says it - a store
-    /// without hard links, or a file with one name.
+    /// file share their locks; STAT's `file`, libc's st_ino - k264-3).
+    /// None where the path says it - a store without hard links, or a
+    /// file with one name. Never 0.
     fn identity(&mut self, _path: &str) -> Option<u64> {
         None
     }
@@ -1250,7 +1380,8 @@ pub trait Store {
         let stamp = self.stamp(path)?;
         let time = self.time(path)?;
         let meta = self.metadata(path)?;
-        Ok(StatAll { kind, size, stamp, time, meta })
+        let file = self.identity(path).unwrap_or(0);
+        Ok(StatAll { kind, size, stamp, time, meta, file })
     }
     /// Sets the mode (CHMOD). A store that keeps none: yes, forgotten -
     /// a program that sets a mode on /tmp should not fail for it.
@@ -2000,29 +2131,20 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
     };
     match request.op {
         protocol::LIST => {
-            let mut at = 0;
             let mut from = usize::try_from(request.number).unwrap_or(usize::MAX);
             if let Some((_, place)) = hidden {
                 if from >= place {
                     from = from.saturating_add(1);
                 }
             }
-            store.list(name, from, &mut |name, kind, size| {
+            let mut listing = protocol::Listing::new(out, protocol::wants_ids(request.data));
+            store.list_identified(name, from, &mut |name, kind, size, file| {
                 if hidden.is_some_and(|(hidden, _)| hidden == name) {
                     return true;
                 }
-                let entry = 1 + name.len() + 1 + 8;
-                if at + entry > out.len() {
-                    return false;
-                }
-                out[at] = name.len() as u8;
-                out[at + 1..at + 1 + name.len()].copy_from_slice(name.as_bytes());
-                out[at + 1 + name.len()] = kind as u8;
-                out[at + 2 + name.len()..at + entry].copy_from_slice(&size.to_le_bytes());
-                at += entry;
-                true
+                listing.add(name, kind, size, file)
             })?;
-            Ok(at)
+            Ok(listing.length())
         }
         protocol::READ => store.read(name, request.number, out),
         protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
@@ -2035,7 +2157,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             out[8] = all.kind as u8;
             out[9..17].copy_from_slice(&all.stamp.to_le_bytes());
             out[17..25].copy_from_slice(&all.time.to_le_bytes());
-            all.meta.write(&mut out[25..protocol::STAT_SIZE]);
+            all.meta.write(&mut out[25..protocol::STAT_SIZE_META]);
+            out[protocol::STAT_SIZE_META..protocol::STAT_SIZE].copy_from_slice(&all.file.to_le_bytes());
             put_number(out, all.size);
             Ok(protocol::STAT_SIZE)
         }
@@ -2226,10 +2349,15 @@ mod idl_tests {
         answer[10..18].copy_from_slice(&7u64.to_le_bytes());
         answer[18..26].copy_from_slice(&9u64.to_le_bytes());
         meta.write(&mut answer[26..]);
+        answer[1 + protocol::STAT_SIZE_META..].copy_from_slice(&0x1_0000_0005u64.to_le_bytes());
         let read = idl::Described::decode(&answer).unwrap();
         assert_eq!((read.size, read.kind, read.stamp, read.modified), (42, 0, 7, 9));
         assert_eq!((read.owner, read.group, read.mode, read.changed, read.accessed, read.links), (1, 2, 0o640, 3, 4, 1));
         assert_eq!(protocol::meta(&answer[1..]), meta);
+        // Version 3's `file` (k264-3); a version 2 answer has none: 0.
+        assert_eq!((read.file, protocol::file(&answer[1..])), (0x1_0000_0005, 0x1_0000_0005));
+        assert_eq!(protocol::file(&answer[1..=protocol::STAT_SIZE_META]), 0);
+        assert_eq!(protocol::meta(&answer[1..=protocol::STAT_SIZE_META]), meta);
         let mut link = [0u8; 16];
         link[0] = protocol::Status::Link as u8;
         let n = protocol::link_encode(&mut link[1..], 5, b"real");
@@ -2784,9 +2912,9 @@ mod tests {
         old[0] = 14;
         let (n, stream) = open_stream(&mut store, Access::ReadWrite, &old, &mut reply);
         assert_eq!((n, Status::from_u8(reply[0]), stream.is_none()), (1, Status::OldProtocol, true));
-        // VERSION, of any client: the service's, 2.
+        // VERSION, of any client: the service's, 3 (k264-3).
         let n = serve(&mut store, Access::ReadOnly, &[protocol::VERSION_OP, 1, 0], &mut reply);
-        assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &2u16.to_le_bytes()[..]));
+        assert_eq!((Status::from_u8(reply[0]), &reply[1..n]), (Status::Ok, &3u16.to_le_bytes()[..]));
         assert_eq!(protocol::VERSION, protocols::files::VERSION);
     }
 

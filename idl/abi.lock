@@ -605,3 +605,59 @@ keyring 8 WaitUnlocked 24 name:text8 &answer
 keyring 8 Answer reply status:u8 data:bytes
 init_services 1 Enable 8 name:text &answer
 init_services 1 Disable 9 name:text &answer
+files 3 Version 0 version:u16 &answer
+files 3 List 65 name:text16 number:u64 data:bytes &answer
+files 3 Read 66 name:text16 number:u64 data:bytes &answer
+files 3 Write 67 name:text16 number:u64 data:bytes &answer
+files 3 Truncate 68 name:text16 number:u64 data:bytes &answer
+files 3 Remove 69 name:text16 number:u64 data:bytes &answer
+files 3 Stat 70 name:text16 number:u64 data:bytes &answer
+files 3 Stall 71 name:text16 number:u64 data:bytes &answer
+files 3 Access 72 name:text16 number:u64 data:bytes &answer
+files 3 Mkdir 73 name:text16 number:u64 data:bytes &answer
+files 3 Rename 74 name:text16 number:u64 data:bytes &answer
+files 3 ReadInto 75 name:text16 number:u64 data:bytes &answer &memory
+files 3 Touch 76 name:text16 number:u64 data:bytes &answer
+files 3 StreamOut 77 name:text16 number:u64 data:bytes &answer &stream
+files 3 StreamIn 78 name:text16 number:u64 data:bytes &answer &stream
+files 3 WriteFrom 79 name:text16 number:u64 data:bytes &answer &memory
+files 3 Open 80 name:text16 number:u64 data:bytes &answer &node
+files 3 Watch 81 name:text16 number:u64 data:bytes &answer &events
+files 3 Chmod 82 name:text16 number:u64 data:bytes &answer
+files 3 Chown 83 name:text16 number:u64 data:bytes &answer
+files 3 Utimes 84 name:text16 number:u64 data:bytes &answer
+files 3 Symlink 85 name:text16 number:u64 data:bytes &answer
+files 3 Readlink 86 name:text16 number:u64 data:bytes &answer
+files 3 Crash 87 name:text16 number:u64 data:bytes &answer
+files 3 Link 88 name:text16 number:u64 data:bytes &answer
+files 3 Map 89 name:text16 number:u64 data:bytes &answer
+files 3 Attrs 90 name:text16 number:u64 data:bytes &answer
+files 3 AttrRead 91 name:text16 number:u64 data:bytes &answer
+files 3 AttrWrite 92 name:text16 number:u64 data:bytes &answer
+files 3 AttrRemove 93 name:text16 number:u64 data:bytes &answer
+files 3 Query 94 name:text16 number:u64 data:bytes &answer
+files 3 Indexes 95 name:text16 number:u64 data:bytes &answer
+files 3 Mkindex 96 name:text16 number:u64 data:bytes &answer
+files 3 Rmindex 97 name:text16 number:u64 data:bytes &answer
+files 3 Live 98 name:text16 number:u64 data:bytes &answer &events
+files 3 Space 99 name:text16 number:u64 data:bytes &answer
+files 3 Scrub 100 name:text16 number:u64 data:bytes &answer
+files 3 Trim 101 name:text16 number:u64 data:bytes &answer
+files 3 QuotaGet 102 name:text16 number:u64 data:bytes &answer
+files 3 QuotaSet 103 name:text16 number:u64 data:bytes &answer
+files 3 Resize 104 name:text16 number:u64 data:bytes &answer
+files 3 Flock 105 name:text16 number:u64 data:bytes &answer
+files 3 Lock 106 name:text16 number:u64 data:bytes &answer
+files 3 WriteWhole 107 name:text16 number:u64 data:bytes &answer
+files 3 ReadIntoAt 108 name:text16 number:u64 data:bytes &answer &memory
+files 3 Snapshot 109 name:text16 number:u64 data:bytes &answer
+files 3 Clone 110 name:text16 number:u64 data:bytes &answer
+files 3 Rollback 111 name:text16 number:u64 data:bytes &answer
+files 3 UserKey 113 name:text16 number:u64 data:bytes &answer
+files 3 ShmOpen 114 name:text16 number:u64 data:bytes &answer
+files 3 ShmSize 115 name:text16 number:u64 data:bytes &answer
+files 3 ShmUnlink 116 name:text16 number:u64 data:bytes &answer
+files 3 Answer reply status:u8 payload:bytes
+files 3 Written reply status:u8 count:u64
+files 3 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32 file:u64
+files 3 Linked reply status:u8 consumed:u16 length:u16 target:bytes

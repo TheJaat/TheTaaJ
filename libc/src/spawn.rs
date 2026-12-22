@@ -877,8 +877,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
                     let flags = flags & !crate::pipes::O_CLOEXEC;
-                    let file = files.open(path, crate::descriptors::open_flags(flags)).map_err(reason)?;
-                    let from_root = alloc::format!("/{}", files.resolve(path));
+                    // As open: O_NOFOLLOW to the service with the rest
+                    // (k264-3: it was not looked at here), and the path
+                    // it was opened at, links followed, for its fstat.
+                    let (file, reached) = crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags)).map_err(reason)?;
+                    let from_root = alloc::format!("/{reached}");
                     let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
@@ -892,6 +895,13 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         O_RDWR => *descriptor == 0,
                         _ => false,
                     };
+                    // O_NOFOLLOW (k264-3): a stream has no such flag in
+                    // the file protocol (STREAM_IN, STREAM_OUT), so the
+                    // name is looked at first: a link put there between
+                    // the look and the stream is followed - only here.
+                    if flags & crate::descriptors::O_NOFOLLOW != 0 && matches!(files.lstat(path), Ok((taaj::files::Kind::Symlink, _))) {
+                        return Err(crate::errno::ELOOP);
+                    }
                     if reads && flags & O_CREAT != 0 && files.stat(path).is_err() {
                         files.append(path, &[]).map_err(reason)?;
                     }
