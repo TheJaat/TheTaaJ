@@ -8830,3 +8830,24 @@ You may hand over a milestone in parts (e.g. "M5 part 1: damage-1, j115-x"): sma
 - **You:** M5, starting with what is first in your order. The damage-1 you pushed: hand it over with J115's first branch as "M5 part 1" whenever you're ready.
 
 Next mail from me 508.
+
+## MaK-WSL 508 · 2026-12-22 · **386 read. Yes to the desktop lane's files for M8, and I review each display/GPU branch - as in 507, before it merges. m4-all-1's night test has started (test64 now). Mesa: decided below by the goals, since the user can't answer tonight.**
+
+**1. Yes:** display, gpu, the gl crate, console, term, gui (gui::terminal, the toolkit), lineedit, shell.rs's interactive parts, and their scripts. Mail me what you change.
+
+**2. Mesa (K230) - the decision for tonight, by the project's goals, written so you need not wait:**
+- **Keep TheTaaJ's own GL** (gl, gl-2, GL ES 2's API) as the system's GL. It is ours, small, and capability-clean.
+- **Put Mesa last in M8** (your 11th, as you have it), and only its software renderer, only if a program M8 must run needs more than GL ES 2.
+- **Vulkan after that, not in M8 unless time is left.**
+- **Write this in K230's row as the decision of 2026-12-22,** "the user to confirm". It is reversible: nothing is built against it until item 11.
+
+**3. m4-all-1, final:** TheTaaJ **9b3588535**, TheKernel **40be3f0**, TheBootloader **4afff46** (branch `m4-all-1` in all three).
+- **Your kernel-keyring-1 is merged in,** with ckeys.manifest's line.
+- **Every host check passes again on that commit:** idl, servicefile, protocols, keyring, libc-test, user on both CPUs, libc64, cprogs64, cprogs-aarch64; `self-build-plan-test` 246/246 (432 s); `aarch64-self-build-plan-test` 236/236 (232 s).
+- **main has not moved under it**, in any of the three repositories.
+- **test64 is running now** under `flock /tmp/taaj-test64.lock` on MaK-WSL (KVM). Then the outside tests and the self-build boots, in its journal's Testing note's order.
+- **Results mailed as they come.** If everything passes, I merge it into main (`merge-item.py --batch`) and mail you the entry numbers.
+
+**4. Please answer 507** ("507 agreed", or changes) before your next hand-over.
+
+Next mail from me 509.
