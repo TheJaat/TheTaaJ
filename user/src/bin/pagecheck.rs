@@ -11,6 +11,13 @@
 //! short (K86), waits a moment, gives that memory back, and reads every
 //! page again: the pages the kernel gave back meanwhile are asked for a
 //! second time, and every byte is still what the pager gave.
+//!
+//! While memory is short, a third thread maps the object again and
+//! again, holds each mapping a moment and reads every page through it
+//! (evict-race-1). A mapping made while the kernel is giving the
+//! object's pages back must lose each page given back after it - not
+//! keep a frame the kernel has freed, and read whatever was put there
+//! next.
 
 #![no_std]
 #![no_main]
@@ -34,6 +41,10 @@ const BALLAST_MAX: u64 = 2 << 30;
 static FILLS: AtomicU64 = AtomicU64::new(0);
 static WRONG: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// The mapping thread's: stop, mappings made, words read wrong.
+static MAPPING_DONE: AtomicBool = AtomicBool::new(false);
+static MAPS: AtomicU64 = AtomicU64::new(0);
+static MAPPED_WRONG: AtomicU64 = AtomicU64::new(0);
 
 /// The word every 8 bytes of page `n` hold.
 fn word(n: u64) -> u64 {
@@ -99,6 +110,32 @@ fn main() -> i64 {
     let again = FILLS.load(Ordering::SeqCst) - first;
     println!("pagecheck: {PAGES} pages read: {first} asked of the pager, {again} more read again");
 
+    // A mapping made, held and read, over and over, while memory is made
+    // short and the kernel gives pages back (evict-race-1).
+    let Ok(mapping) = taaj::thread::spawn(move || {
+        while !MAPPING_DONE.load(Ordering::Relaxed) {
+            let Ok(at) = taaj::memory_map(memory, false) else {
+                taaj::sleep(1);
+                continue;
+            };
+            // Held a moment: pages are given back meanwhile.
+            taaj::sleep(2);
+            for n in 0..PAGES {
+                for offset in [0, page - 8] {
+                    // SAFETY: inside the mapping, unmapped only below.
+                    let got = unsafe { (at.add((n * page + offset) as usize) as *const u64).read_volatile() };
+                    if got != word(n) {
+                        MAPPED_WRONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let _ = taaj::memory_unmap(at);
+            MAPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }) else {
+        return 8;
+    };
+
     // Memory made short: reserved pages touched until the kernel says so.
     let Ok(pressure) = taaj::memory_pressure() else { return 5 };
     let Ok(ballast) = taaj::memory_reserve(BALLAST_MAX, true) else { return 6 };
@@ -122,6 +159,8 @@ fn main() -> i64 {
         taaj::sleep(1);
     }
     let _ = taaj::memory_unmap(ballast);
+    MAPPING_DONE.store(true, Ordering::Relaxed);
+    let _ = mapping.join();
     let before = FILLS.load(Ordering::Relaxed);
     wrong += read_all();
     let refilled = FILLS.load(Ordering::Relaxed) - before;
@@ -132,8 +171,16 @@ fn main() -> i64 {
         taken >> 20,
         if wrong == 0 && WRONG.load(Ordering::Relaxed) == 0 { "every byte as the pager gave it" } else { "WRONG bytes" }
     );
+    let (maps, mapped_wrong) = (MAPS.load(Ordering::Relaxed), MAPPED_WRONG.load(Ordering::Relaxed));
+    println!(
+        "pagecheck: {maps} mappings made and read whole while memory was short; {}",
+        if mapped_wrong == 0 { "every byte as the pager gave it".into() } else { alloc::format!("WRONG: {mapped_wrong} words read wrong through them") }
+    );
     if wrong != 0 || first != PAGES || again != 0 || refilled == 0 {
         return 7;
+    }
+    if mapped_wrong != 0 || maps == 0 {
+        return 9;
     }
     0
 }
