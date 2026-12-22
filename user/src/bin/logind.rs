@@ -22,6 +22,10 @@
 //!     sshd passes on - names this user, `ssh-connection`, `publickey`
 //!     and this key, and is the key's signature (`users::remote`);
 //!   - its session id was not accepted before (a replay);
+//!   - its session id was signed by this machine's host key just now:
+//!     keyd's `Fresh` on keyring.admin (step 7, keyhost-1; T4) - yes once,
+//!     for an exchange hash a key on keyring.host signed in the last 2
+//!     minutes. No, keyd silent, or no keyring.admin: refused;
 //!   - there is room: 4 sessions a user, 16 in all (U6).
 //!
 //! **The session** is the user's, as a console log-in's is
@@ -56,9 +60,20 @@
 //! is given to the file service for the session (`taaj::session`'s
 //! files_key_give, the console's code) and taken back at its end.
 //!
-//! Not yet: keyd's word that a session id is fresh (step 7). The
-//! password is asked in logind's one loop: other requests wait while
-//! someone types (at most PASSWORD_WAIT).
+//! **Fresh** (step 7, keyhost-1): the session id is the connection's
+//! first exchange hash H, which only the machine's host key signs - in
+//! keyd, through keyring.host, never in sshd. keyd remembers each H it
+//! signed for 2 minutes and says yes to it once. So a proof captured
+//! before logind started again, which its own list of used ids has
+//! forgotten, is refused too - unless whoever shows it can have keyd
+//! sign that H again, which only a holder of keyring.host (sshd) can
+//! (the limit, in journal NNN-keyhost-1). The list is kept as well, as a
+//! second line. Until the machine's sshd signs through keyring.host (sshd-4), no
+//! H is ever recorded, and every SSH log-in is refused here: fail closed.
+//!
+//! Not yet: a thread per session asked for a password. It is asked in
+//! logind's one loop, so other requests wait while someone types (at
+//! most PASSWORD_WAIT).
 //!
 //! Users are named in the log by their number, never their name: what
 //! was typed at a log-in is nobody's business but the log-in's
@@ -321,6 +336,10 @@ impl Logind {
         if !self.used.take(&id) {
             return Err(refused(Refusal::Replayed));
         }
+        // Step 7 (T4): signed by this machine's host key just now, in
+        // keyd. Asked after the local list, so a replay logind still
+        // remembers costs keyd nothing; keyd's record is used up here.
+        remote::signed_just_now(self.admin.as_ref().map(|admin| admin.fresh(&id))).map_err(refused)?;
         let session = self.sessions.begin(found.number).map_err(refused)?;
         println!("[logind] user {} from {peer}, key {}: logged in (session {session}){}", found.number, ssh::keys::fingerprint(&key), if found.admin { ", an administrator" } else { "" });
         Ok((found, session))
@@ -629,7 +648,9 @@ fn main() -> i64 {
     let settings = services.lookup("settings").ok();
     let admin = services.lookup("keyring.admin").ok().map(Keyring::on);
     if admin.is_none() {
-        println!("[logind] no keyring.admin: sessions have no key ring, and sealed homes stay unreadable");
+        // Without it keyd cannot be asked whether a session id is fresh
+        // (step 7), so every start is refused: said once here.
+        println!("[logind] no keyring.admin: no session id can be checked with keyd, so nobody logs in over SSH");
     }
     let mut logind = Logind { files, services, init, settings, admin, checks: Checks::new(), used: Used::new(), sessions: Sessions::new(), live: Vec::new() };
     println!("[logind] ready: logging in over SSH by a key in etc/ssh/authorized/NAME (K185)");

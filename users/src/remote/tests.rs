@@ -319,3 +319,16 @@ fn checks_are_limited_per_name_in_a_minute() {
     }
     assert!(checks.recent.len() <= CHECKS_KEPT);
 }
+
+#[test]
+fn only_a_session_id_keyd_signed_just_now_goes_on() {
+    // K185 step 7: keyd's yes, and nothing else.
+    assert_eq!(signed_just_now::<()>(Some(Ok(true))), Ok(()));
+    assert_eq!(signed_just_now::<()>(Some(Ok(false))), Err(Refusal::NotSigned));
+    // keyd silent or refusing, or no keyring.admin: refused all the same.
+    assert_eq!(signed_just_now(Some(Err("keyd did not answer"))), Err(Refusal::Unconfirmed));
+    assert_eq!(signed_just_now::<()>(None), Err(Refusal::Unconfirmed));
+    // Each says why in the log, and none as another's words.
+    assert_ne!(Refusal::NotSigned.describe(), Refusal::Unconfirmed.describe());
+    assert_ne!(Refusal::NotSigned.describe(), Refusal::Replayed.describe());
+}

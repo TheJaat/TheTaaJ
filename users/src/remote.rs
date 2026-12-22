@@ -226,6 +226,20 @@ impl Used {
     }
 }
 
+/// keyd's answer to `Fresh` for a proof's session id (K185 step 7,
+/// TheJat-WSL's T4) turned into logind's decision: `None` if logind has no
+/// keyring.admin to ask with, else keyd's answer - true if the machine's
+/// host key signed exactly that id in the last 2 minutes (now used up).
+/// Only a yes lets the log-in go on: no, keyd's error and no channel at
+/// all each refuse it (fail closed).
+pub fn signed_just_now<E>(answer: Option<Result<bool, E>>) -> Result<(), Refusal> {
+    match answer {
+        Some(Ok(true)) => Ok(()),
+        Some(Ok(false)) => Err(Refusal::NotSigned),
+        Some(Err(_)) | None => Err(Refusal::Unconfirmed),
+    }
+}
+
 /// Sessions at once, per user and in all (U6).
 pub const PER_USER: usize = 4;
 pub const ALL: usize = 16;
@@ -293,6 +307,14 @@ pub enum Refusal {
     Proof(ProofError),
     /// The proof's session id was accepted before: a replay.
     Replayed,
+    /// keyd says this machine's host key did not sign the proof's session
+    /// id in the last 2 minutes (K185 step 7): a proof made for another
+    /// connection, or captured before a restart and shown again.
+    NotSigned,
+    /// keyd could not be asked whether the host key signed it (no
+    /// keyring.admin, or keyd silent or refusing): refused, as a check
+    /// that cannot be made must not let anyone in.
+    Unconfirmed,
     /// The user has PER_USER sessions already.
     UserFull,
     /// There are ALL sessions already.
@@ -313,6 +335,8 @@ impl Refusal {
             Refusal::Proof(ProofError::OtherKey) => "the proof was signed for another key",
             Refusal::Proof(ProofError::BadSignature) => "the proof's signature is not good",
             Refusal::Replayed => "the proof was used before",
+            Refusal::NotSigned => "this machine's host key did not sign its session id just now",
+            Refusal::Unconfirmed => "keyd could not say whether this machine's host key signed its session id",
             Refusal::UserFull => "the user has as many sessions as they may",
             Refusal::Full => "the machine has as many SSH sessions as it may",
         }
