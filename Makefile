@@ -5790,6 +5790,26 @@ else
 	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
 endif
 
+# Ports closed while their channels tell them they are ready
+# (deadlock-1): a port whose last reference was the kernel's own, taken
+# for the telling, was dropped under the channel's lock, and its Drop
+# took that lock again - one CPU stopped with interrupts off, the others
+# behind it (aarch64-keys-test, 2026-12-20). Four CPUs.
+PORTRACE64_LOG   = $(BUILD_DIR)/portrace64.log
+PORTRACE_A64_LOG = $(BUILD_DIR)/aarch64/portrace.log
+portrace64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/portrace-test.sh x86_64 $(ISO64_IMG) $(PORTRACE64_LOG).disk $(PORTRACE64_LOG) $(USER_BIN)/portrace
+	@echo "portrace64-test passed"
+
+aarch64-portrace-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/portrace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PORTRACE_A64_LOG).disk $(PORTRACE_A64_LOG) $(A64_USER_BIN)/portrace
+	@echo "aarch64-portrace-test passed"
+else
+	@echo "NOTE: aarch64-portrace-test skipped - it needs qemu-system-aarch64"
+endif
+
 # The race step of the escape fuzzer (K248, raceescape-1): a program
 # holding nothing it may use rewrites OBJECT_WAIT_FOR's list and its
 # robust list while the kernel reads them, and gives the list page back
@@ -6855,6 +6875,8 @@ TEST64_PARTS = \
 	aarch64-escape-test \
 	race64-test \
 	aarch64-race-test \
+	portrace64-test \
+	aarch64-portrace-test \
 	raceescape64-test \
 	aarch64-raceescape-test \
 	viewescape64-test \
