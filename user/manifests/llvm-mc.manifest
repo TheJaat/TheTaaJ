@@ -1,0 +1,10 @@
+# llvm-mc (LLVM's assembler on TheTaaJ, M4): `llvm-mc -triple=...`
+# `-filetype=obj x.s -o x.o`, by name, from /bin, signed.
+#   files     the assembly it reads (and its .include files), the
+#             object it writes
+#   tmp       input and output kept in /tmp
+#   dev       /dev/null (-o /dev/null)
+# Not packages, init or proc (as llc).
+uses files
+uses tmp
+uses dev

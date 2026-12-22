@@ -7832,13 +7832,15 @@ endif
 # Not part of run-disk: the first LLVM build takes many minutes.
 LLVM_DISK     = $(BUILD_DIR)/llvm-disk.img
 # The C toolchain by name (clang-manifest-1): put-llvm.sh puts the tools
-# in /bin, and these three are signed into /bin/signed with the run
-# disk's programs (run-disk's DISK.tosign), so `clang x.c -o x` gets
-# user/manifests/clang.manifest's names - ld.lld and llvm-ar theirs -
-# and no `with files` is needed. The others (llc, llvm-mc, llvm-tblgen)
-# have no manifest yet: still `with files`.
-LLVM_SIGNED_X86 = clang=$(LLVM_X86_DIR)/bin/clang ld.lld=$(LLVM_X86_DIR)/bin/lld llvm-ar=$(LLVM_X86_DIR)/bin/llvm-ar
-LLVM_SIGNED_A64 = clang=$(LLVM_A64_DIR)/bin/clang ld.lld=$(LLVM_A64_DIR)/bin/lld llvm-ar=$(LLVM_A64_DIR)/bin/llvm-ar
+# in /bin, and they are signed into /bin/signed with the run disk's
+# programs (run-disk's DISK.tosign), so `clang x.c -o x` gets
+# user/manifests/clang.manifest's names - ld.lld, llvm-ar, and since
+# llvm-manifests-1 llc, llvm-mc and llvm-tblgen theirs - and no `with
+# files` is needed.
+LLVM_SIGNED_X86 = clang=$(LLVM_X86_DIR)/bin/clang ld.lld=$(LLVM_X86_DIR)/bin/lld llvm-ar=$(LLVM_X86_DIR)/bin/llvm-ar \
+                  llc=$(LLVM_X86_DIR)/bin/llc llvm-mc=$(LLVM_X86_DIR)/bin/llvm-mc llvm-tblgen=$(LLVM_X86_DIR)/bin/llvm-tblgen
+LLVM_SIGNED_A64 = clang=$(LLVM_A64_DIR)/bin/clang ld.lld=$(LLVM_A64_DIR)/bin/lld llvm-ar=$(LLVM_A64_DIR)/bin/llvm-ar \
+                  llc=$(LLVM_A64_DIR)/bin/llc llvm-mc=$(LLVM_A64_DIR)/bin/llvm-mc llvm-tblgen=$(LLVM_A64_DIR)/bin/llvm-tblgen
 LLVM_A64_DISK = $(BUILD_DIR)/aarch64/llvm-disk.img
 llvm-put: llvm64 cprogs64 zlib64
 	@[ ! -f $(LLVM_DISK) ] || [ $$(stat -c %s $(LLVM_DISK)) -ge $$((65536 * 4096)) ] \
@@ -7859,7 +7861,7 @@ llvm-put-aarch64: llvm-aarch64 cprogs-aarch64 zlib-aarch64
 # host's llvm-tblgen.
 llvm64-test: iso64 llvm64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/llvm-test.sh x86_64 $(ISO64_IMG) $(LLVM64_LOG).disk $(LLVM64_LOG) $(LLVM_X86_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) SIGNING=$(SIGNING_KEY) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/llvm-test.sh x86_64 $(ISO64_IMG) $(LLVM64_LOG).disk $(LLVM64_LOG) $(LLVM_X86_DIR)/bin
 	@echo "llvm64-test passed"
 else
 	@echo "FAIL: LLVM needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -7868,7 +7870,7 @@ endif
 aarch64-llvm-test: kernel-aarch64 llvm-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/llvm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLVM_A64_LOG).disk $(LLVM_A64_LOG) $(LLVM_A64_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) SIGNING=$(SIGNING_KEY) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/llvm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLVM_A64_LOG).disk $(LLVM_A64_LOG) $(LLVM_A64_DIR)/bin
 	@echo "aarch64-llvm-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 LLVM boot is not run"
