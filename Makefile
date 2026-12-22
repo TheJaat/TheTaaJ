@@ -138,9 +138,16 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso
+.PHONY: mkiso esptool
 mkiso:
 	cd tools/mkiso && cargo build --release -q
+
+# TheTaaJ's own EFI partitions (selfbuild-6): mkfs.fat, mmd and mcopy's
+# image, byte for byte, made with TheTaaJ's FAT code - for the host's
+# check (image-build-host-test); TheTaaJ's is built by disktools64.
+ESPTOOL = tools/esptool/target/release/esptool
+esptool:
+	cd tools/esptool && cargo build --release -q
 
 tfstool-rs: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	@echo "Building the Rust tfstool..."
@@ -335,6 +342,16 @@ LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 
                wmemmove wmemset \
                regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb
 LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+# The options each file of libc/c is compiled with, after TAAJ_CFLAGS
+# (or the other CPUs'): LIBC_PART_FLAGS for all (the reasons are below,
+# at LIBM), LIBC_MUSL_FLAGS for musl's (libc/c/musl, as upstream writes
+# them), LIBC_LD128_FLAGS for AArch64's and RISC-V's 128-bit long
+# double (libc/c/libm/ld128). Named here, not only in the recipes, for
+# tools/selfbuild-libc.py, which writes the same compiles out for
+# TheTaaJ's own clang (selfbuild-2).
+LIBC_PART_FLAGS  = -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses
+LIBC_MUSL_FLAGS  = -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int
+LIBC_LD128_FLAGS = -Wno-missing-braces -Wno-unused-variable
 LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
 # and floats.c, TheTaaJ's float versions of them. Each its own file, as
@@ -882,7 +899,9 @@ PACKAGE_VERSION = 0.1.0
 # SOURCE_DATE_EPOCH, the reproducible-builds convention, is TheTaaJ's
 # commit's time. mkiso takes it for the ISO's dates and its disk
 # signature (from the image's bytes, not random); mkfs.fat for the ESP's
-# volume id and dates, mtools for its files' dates; the bootloader's
+# volume id and dates, mtools for its files' dates (run with TZ=UTC0:
+# mtools writes local time, so a builder east or west of Greenwich made
+# other bytes - selfbuild-6; mkfs.fat writes UTC); the bootloader's
 # revision tool for revision.h (no count-up then); clang for __DATE__.
 # Given from outside, it is kept; outside git, there is none.
 ifeq ($(origin SOURCE_DATE_EPOCH),undefined)
@@ -1444,7 +1463,7 @@ ifeq ($(HAVE_CC),yes)
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
 	    for part in $(LIBC_C_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
@@ -1540,9 +1559,25 @@ endif
 # looks for on a disk. hybrid64 OUT EXTRA: EXTRA, more mkiso options (the
 # stick's TaajFS partition). mkiso is TheTaaJ's own (J24, tools/mkiso):
 # xorriso is no longer needed to make an image.
+HYBRID64_OPTIONS = --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(ESP64_IMG)
 define hybrid64
-	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
-		--append 2 0xef $(ESP64_IMG) $(2) -o $(1) $(ISO64_DIR)
+	$(MKISO) $(HYBRID64_OPTIONS) $(2) -o $(1) $(ISO64_DIR)
+endef
+
+# The EFI partitions' contents: the directories (mmd), then the files
+# (mcopy), as FILE=PATH - one list for make's recipes (iso64,
+# aarch64-esp) and for the script TheTaaJ makes them by (selfbuild-6,
+# selfbuild-image-scripts). esp-files IMAGE FILE=PATH...
+ESP_LABEL     = TAAJESP
+ESP_DIRS      = EFI EFI/BOOT kernel
+ESP64_KIB     = 16384
+ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
+A64_ESP_KIB   = 32768
+A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
+define esp-files
+	TZ=UTC0 mmd -i $(1) $(addprefix ::/,$(ESP_DIRS))
+	$(foreach f,$(2),TZ=UTC0 mcopy -i $(1) $(word 1,$(subst =, ,$(f))) ::/$(word 2,$(subst =, ,$(f)))
+	)
 endef
 
 iso64: build-bootloader kernel64 uefi-loader mkiso
@@ -1560,11 +1595,8 @@ ifeq ($(HAVE_CLANG),yes)
 # past 4 MiB when the programs became position-independent, K25), and was
 # 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
 # El Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
-	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(ESP64_IMG) $(KERNEL64_SIG) ::/kernel/kernel.elf.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(ESP64_IMG) $(ESP64_KIB) >/dev/null
+	$(call esp-files,$(ESP64_IMG),$(ESP64_FILES))
 	$(call hybrid64,$(ISO64_IMG),)
 else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
@@ -1613,7 +1645,7 @@ run-iso64: iso64
 	@rm -rf $(RUN64_DIR) && mkdir -p $(RUN64_DIR) && cp -r $(ISO64_DIR) $(RUN64_DIR)/iso
 	$(call use-menu,$(RUN64_DIR)/iso/kernel/menu.cfg)
 ifeq ($(HAVE_CLANG),yes)
-	@mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(RUN64_DIR)/iso/efiboot.img -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
 else
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
@@ -1723,7 +1755,7 @@ endif
 define quick-iso64
 	@rm -rf $(1) && mkdir -p $(1)/iso && cp -r $(ISO64_DIR)/. $(1)/iso/
 	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(1)/menu.cfg
-	@mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(1)/iso/efiboot.img -o $(1)/quick.iso $(1)/iso > /dev/null
 endef
 
@@ -2657,10 +2689,10 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
 	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
-	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
+	TZ=UTC0 mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
 	$(MKISO) -b stage1.bin -e efiboot.img -o $(BIG64_ISO) $(BIG64_DIR)
 else
 	$(MKISO) -b stage1.bin -o $(BIG64_ISO) $(BIG64_DIR)
@@ -3278,7 +3310,7 @@ ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
-	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_A64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \
@@ -3592,7 +3624,7 @@ ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_RV64); do \
-	        clang $(TAAJ_RV64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_RV64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RV64_RUST) $(C_RV64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV64_BIN)/libc.a.new && \
@@ -3686,11 +3718,8 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	@rm -f $(A64_ESP_IMG)
 	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
 	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 32768 >/dev/null
-	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE).sig ::/kernel/Image.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
+	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else
 	@echo "NOTE: no UEFI boot of AArch64 - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
@@ -5352,10 +5381,13 @@ repro-disks:
 # the programs'): RUSTFLAGS replaces every configuration's rustflags, so
 # its place is said here (-L native=...).
 DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
+# DIR/NAME: tools/DIR's crate, its program NAME. mkiso and esptool
+# (selfbuild-6): TheTaaJ makes its own ISO and the EFI partition in it.
+DISK_TOOLS = tfstool-rs/tfstool pkgtool/pkgtool mkiso/mkiso esptool/esptool
 .PHONY: disktools64 disktools-aarch64
 define disk-tools
 	$(call rust-std-libs,$(1),$(2),$(3))
-	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in tfstool-rs/tfstool pkgtool/pkgtool; do \
+	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in $(DISK_TOOLS); do \
 	    name=$${tool#*/}; built=$(abspath $(DISKTOOLS_DIR))/$$stamp/$(1)-unknown-taaj/release/$$name; \
 	    [ $(RUST_STD_DIR)/$$name-$(1) -nt $(2)/libc.a ] || rm -f $$built; \
 	    echo "  CARGO   $$name for $(1)-unknown-taaj"; \
@@ -5365,7 +5397,7 @@ define disk-tools
 	        --target $(abspath ports/rust/$(1)-unknown-taaj.json) --target-dir $(abspath $(DISKTOOLS_DIR))/$$stamp) || exit 1; \
 	    cp $$built $(RUST_STD_DIR)/$$name-$(1) || exit 1; \
 	done
-	@tools/disktools-check.sh $(1) $(RUST_STD_DIR)/tfstool-$(1) $(RUST_STD_DIR)/pkgtool-$(1)
+	@tools/disktools-check.sh $(1) $(foreach t,$(DISK_TOOLS),$(RUST_STD_DIR)/$(notdir $(t))-$(1))
 endef
 
 disktools64: rust-std libc64 cxx64 $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
@@ -5490,6 +5522,245 @@ user-build-sim-test: user64
 	@COMPARE=$(CURDIR)/$(USER_BIN) LINKER=$(HOST_LLVM)/bin/ld.lld tools/user-build-sim.sh $(CURDIR)/$(USER_BUILD_SIM)/copy $(CURDIR)/$(USER_BUILD_SIM)/place $(CURDIR)/$(USER_BUILD_SIM)/out as-taaj
 	@rm -rf $(USER_BUILD_SIM)
 	@echo "user-build-sim-test passed"
+
+# TheTaaJ builds its own C library (selfbuild-2, J97 step 2): libc.a and
+# the C programs by clang, llvm-objcopy, llvm-nm, llvm-ar and ld.lld on
+# TheTaaJ (llvm64's), the Rust half by cargo there - each the host's,
+# byte for byte. TheTaaJ's make is pdpmake, and this Makefile is GNU
+# make's: so the host writes libc64's and cprogs64's commands out as a
+# script for TheTaaJ's sh (tools/selfbuild-libc.py), from the variables
+# below - each word as the recipes' shell sees it - so the script is
+# the Makefile's build and cannot drift from it. One for each CPU:
+#   build/selfbuild/libc-build-x86_64.sh, libc-build-aarch64.sh
+SELFBUILD_DIR = $(BUILD_DIR)/selfbuild
+# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS
+define selfbuild-spec
+	@{ echo '== arch'; echo $(1); echo '== out'; echo $(2); echo '== rust-archive'; echo $(3); \
+	   echo '== cargo-args'; printf '%s\n' $(4); echo '== cflags'; printf '%s\n' $(5); \
+	   echo '== part-flags'; printf '%s\n' $(LIBC_PART_FLAGS); echo '== musl-flags'; printf '%s\n' $(LIBC_MUSL_FLAGS); \
+	   echo '== ld128-flags'; printf '%s\n' $(6); echo '== parts'; printf '%s\n' $(7); \
+	   echo '== objcopy'; printf '%s\n' $(LIBC_RUST_PRIVATE); echo '== ldflags'; printf '%s\n' $(8); \
+	   echo '== programs'; printf '%s\n' $(9); } > $(SELFBUILD_DIR)/libc-$(1).spec
+	@python3 -I tools/selfbuild-libc.py $(SELFBUILD_DIR)/libc-$(1).spec $(SELFBUILD_DIR)/libc-build-$(1).sh \
+	    $(SELFBUILD_DIR)/libc-build-$(1).outputs
+endef
+# x86_64's recipe has no case for libm/ld128 (it has no such parts):
+# its LD128_FLAGS are none.
+.PHONY: selfbuild-libc-scripts
+selfbuild-libc-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS))
+	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS))
+
+# The script run on the host, before any boot (tools/libc-build-host-
+# test.sh): the tree's sources copied to another directory, the script
+# run there by TheTaaJ's own shell language (libc/src/sh.rs, built for
+# the host as tools/taaj-sh-host.rs) with the host's LLVM 23.1.5 and
+# cargo, and every object, libc.a and every program compared with what
+# libc64 and cprogs64 made here; thin-archive.awk's members with
+# thin-archive.py's. Twice: with libc/'s rustc wrapper (rustc-remap.sh,
+# as make builds), and without it at one fixed place, as the boot test
+# builds on both sides. A few minutes; host only.
+LIBC_BUILD_HOST_DIR = /var/tmp/taaj-libc-host-test
+.PHONY: libc-build-host-test aarch64-libc-build-host-test
+libc-build-host-test: cprogs64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh x86_64 \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_BIN) $(LIBC_BUILD_HOST_DIR)
+	@echo "libc-build-host-test passed"
+
+# The same for AArch64's script, against cprogs-aarch64's build.
+aarch64-libc-build-host-test: cprogs-aarch64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh aarch64 \
+	    $(SELFBUILD_DIR)/libc-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_A64_BIN) $(LIBC_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-libc-build-host-test passed"
+
+# The boot (tools/libc-build-test.sh): the tree, the script, cargo and
+# rustc, LLVM's tools on a disk; TheTaaJ runs the script, under `time
+# with programs sh`; the host runs the same script on the same tree at
+# the same place (/var/tmp/taaj-libc-build: cargo hashes path crates
+# outside a workspace by their absolute paths), and every C object, the
+# Rust half, the archive before and after thinning, libc.a, and every
+# program and its object are compared byte for byte - a mismatch says
+# the first member or offset that differs. The C objects are compared
+# with libc64's own too. Both sides build without libc/'s rustc wrapper
+# (rustc-remap.sh, a shell script cargo would have to start: a step of
+# its own on TheTaaJ), as user-build-test does. Needs cargo64, rustc64
+# and llvm64 (with llvm-objcopy and llvm-nm); long, not in test64.
+LIBC_BUILD_LOG = $(BUILD_DIR)/libc-build.log
+.PHONY: libc-build-test
+libc-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64 selfbuild-libc-scripts
+	$(call make-test-disk,$(LIBC_BUILD_LOG).disk,393216)
+	$(call sign-disk-for,$(LIBC_BUILD_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
+	@TFSTOOL=$(TFSTOOL_RS) tools/libc-build-test.sh $(ISO64_IMG) $(LIBC_BUILD_LOG).disk $(LIBC_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(CARGO_DIR)/cargo $(CARGO_RUSTC) \
+	    $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib $(C_BIN)
+	@echo "libc-build-test passed"
+
+# TheTaaJ builds its own loaders (selfbuild-3, J97 step 3): stage 1, the
+# MBR, the disk boot sector and stage 2 by NASM, clang and ld.lld,
+# BOOTX64.EFI and BOOTAA64.EFI by clang and lld-link, revision.h by the
+# revision tool built for TheTaaJ - the commands TheBootloader's
+# Makefiles run, as a script for TheTaaJ's sh, written from their own
+# variables (tools/selfbuild-loader-vars.mk prints them; tools/selfbuild-
+# loaders.py writes the script): build/selfbuild/loaders-build-ARCH.sh,
+# ARCH the CPU that runs it (its revision tool's). TheTaaJ has no .git:
+# the stamps a build asks git for come in build/selfbuild/stamps
+# (selfbuild-stamps), copied into the script.
+.PHONY: selfbuild-stamps selfbuild-loader-scripts loaders-build-host-test loaders-build-test
+selfbuild-stamps:
+	@mkdir -p $(SELFBUILD_DIR)
+	@[ -n "$(SOURCE_DATE_EPOCH)" ] || { echo "selfbuild-stamps: no SOURCE_DATE_EPOCH: the commit's time (git), or given"; exit 1; }
+	@printf '%s\n' '# The stamps of the tree (make selfbuild-stamps): what a build on the' \
+	    '# host asks git for, which TheTaaJ, with no .git, is told: copied into' \
+	    '# the scripts of the self-build.' \
+	    'export SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH)' 'export TAAJ_COMMIT=$(TAAJ_COMMIT)' \
+	    'export TAAJ_KERNEL_COMMIT=$(TAAJ_KERNEL_COMMIT)' 'export TAAJ_BUILD_DATE=$(TAAJ_BUILD_DATE)' > $(SELFBUILD_DIR)/stamps.tmp
+	@mv $(SELFBUILD_DIR)/stamps.tmp $(SELFBUILD_DIR)/stamps
+# loader-spec ARCH CFLAGS LDFLAGS LIBC: TheBootloader's Makefiles'
+# variables (one file per directory first: a sub-make that fails stops
+# here, not in a pipe), then the C programs' flags for ARCH.
+define loader-spec
+	@for d in stage1 stage2 uefi; do \
+	    $(MAKE) -s --no-print-directory -C $(BOOTLOADER_DIR)/src/boot/$$d ROOT_DIR=$(abspath $(BOOTLOADER_DIR)) \
+	        MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) \
+	        -f Makefile -f $(abspath tools/selfbuild-loader-vars.mk) selfbuild-vars > $(SELFBUILD_DIR)/loader-vars-$$d || exit 1; \
+	done
+	@{ for d in stage1 stage2 uefi; do sed "s/^== /== $$d:/" $(SELFBUILD_DIR)/loader-vars-$$d; done; \
+	   echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); \
+	   echo '== libc'; echo $(4); echo '== bootloader'; echo $(abspath $(BOOTLOADER_DIR)); \
+	   echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; } > $(SELFBUILD_DIR)/loaders-$(1).spec
+	@python3 -I tools/selfbuild-loaders.py $(SELFBUILD_DIR)/loaders-$(1).spec $(SELFBUILD_DIR)/loaders-build-$(1).sh \
+	    $(SELFBUILD_DIR)/loaders-build-$(1).outputs
+endef
+selfbuild-loader-scripts: selfbuild-stamps
+	$(call loader-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call loader-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+
+# The script on the host, before any boot (tools/loaders-build-host-
+# test.sh): the tree's sources copied elsewhere, revision.h as
+# committed, the script run there by TheTaaJ's sh language (taaj-sh-host)
+# with the tools TheTaaJ has, built for the host from the same sources -
+# LLVM 23.1.5 and NASM 3.01 (nasm-host) - and every file compared with
+# make's here: revision.h, the boot sectors, stage 2's objects and
+# stage2.bin, both UEFI loaders and their objects. The AArch64 loader
+# is made as aarch64-esp makes it. A minute; host only.
+LOADERS_BUILD_HOST_DIR = /var/tmp/taaj-loaders-host-test
+UEFI_LOADER_A64 = $(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) \
+                  KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
+loaders-build-host-test: build-bootloader uefi-loader cprogs64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/loaders-build-host-test.sh $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision $(LOADERS_BUILD_HOST_DIR)
+	@echo "loaders-build-host-test passed"
+
+# The boot (tools/loaders-build-test.sh): the host test first, then its
+# tree on a disk with TheTaaJ's clang, lld (as ld.lld and lld-link) and
+# nasm; TheTaaJ runs the script under `time with programs sh`, and every
+# file is compared with the host's run and with make's. Needs llvm64
+# (its lld with the COFF linker: selfbuild-3) and nasm64; not in test64.
+LOADERS_BUILD_LOG = $(BUILD_DIR)/loaders-build.log
+loaders-build-test: iso64 user64 cprogs64 tfstool-rs llvm64 nasm64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(LOADERS_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/loaders-build-test.sh $(ISO64_IMG) $(LOADERS_BUILD_LOG).disk $(LOADERS_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision
+	@echo "loaders-build-test passed"
+
+# TheTaaJ signs its own kernels (selfbuild-4, J97 step 4): kernel-sign
+# (tools/kernel-sign.c, Monocypher's Ed25519) built for TheTaaJ by its
+# clang and ld.lld, then run there as make runs it - kernel-key.h for the
+# loaders, the PC's kernel and AArch64's image signed with the key it is
+# given. A script for TheTaaJ's sh written from the Makefile's variables
+# (tools/selfbuild-sign.py): build/selfbuild/sign-build-ARCH.sh, ARCH
+# the CPU that runs it.
+.PHONY: selfbuild-sign-scripts sign-build-host-test sign-build-test
+# sign-spec ARCH CFLAGS LDFLAGS LIBC
+define sign-spec
+	@{ echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); echo '== libc'; echo $(4); \
+	   echo '== monocypher'; echo $(MONOCYPHER_DIR); echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; \
+	   echo '== kernel-sig'; echo $(KERNEL64_SIG); echo '== kernel-aarch64'; echo $(KERNEL_A64_IMAGE); } > $(SELFBUILD_DIR)/sign-$(1).spec
+	@python3 -I tools/selfbuild-sign.py $(SELFBUILD_DIR)/sign-$(1).spec $(SELFBUILD_DIR)/sign-build-$(1).sh $(SELFBUILD_DIR)/sign-build-$(1).outputs
+endef
+selfbuild-sign-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call sign-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call sign-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+
+# The script on the host (tools/sign-build-host-test.sh): in a copy of
+# the tree, by TheTaaJ's sh language, with LLVM 23.1.5 and make's own
+# kernel-sign (a program for TheTaaJ does not run here) given this
+# tree's KERNEL_KEY, which stays where it is: kernel-key.h and both
+# signatures compared with make's. Needs iso64 and aarch64-esp (the
+# kernels make signed); seconds once they are built. Host only.
+SIGN_BUILD_HOST_DIR = /var/tmp/taaj-sign-host-test
+sign-build-host-test: iso64 aarch64-esp cprogs64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/sign-build-host-test.sh $(SELFBUILD_DIR)/sign-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) \
+	    $(KERNEL_KEY) $(SIGN_BUILD_HOST_DIR)
+	@echo "sign-build-host-test passed"
+
+# The boot (tools/sign-build-test.sh): the host test first; then a test
+# key made for the boot, the tree with it on a disk with TheTaaJ's clang
+# and ld.lld; TheTaaJ builds kernel-sign and runs the script; its
+# kernel-sign, kernel-key.h and signatures are the host's run's with
+# that key, byte for byte, and the signatures check. Needs llvm64; not
+# in test64.
+SIGN_BUILD_LOG = $(BUILD_DIR)/sign-build.log
+sign-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs llvm64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(SIGN_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(ISO64_IMG) $(SIGN_BUILD_LOG).disk $(SIGN_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/sign-build-x86_64.sh $(LLVM_X86_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
+	@echo "sign-build-test passed"
+
+# TheTaaJ makes its own images (selfbuild-6, J97 step 6): the EFI
+# partitions by tools/esptool (TheTaaJ's FAT code, mkfs.fat and mtools'
+# bytes) and the PC's ISO by tools/mkiso, both built for TheTaaJ by
+# disktools64, from the loaders and the signed kernels. The script for
+# TheTaaJ's sh (tools/selfbuild-image.py): build/selfbuild/image-build.sh,
+# from the same lists as iso64's and aarch64-esp's recipes.
+.PHONY: selfbuild-image-scripts image-build-host-test image-build-test
+selfbuild-image-scripts: selfbuild-stamps
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELFBUILD_DIR)/image.spec
+	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image.spec $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/image-build.outputs
+
+# The script on the host (tools/image-build-host-test.sh): in a copy of
+# the loaders and kernels make built, by TheTaaJ's sh language, with the
+# host's esptool and mkiso: both EFI partitions and the ISO the same
+# bytes as make's (mkfs.fat, mtools, mkiso). iso64 and aarch64-esp are
+# made again first (with this commit's SOURCE_DATE_EPOCH). Host only,
+# seconds once they are built.
+IMAGE_BUILD_HOST_DIR = /var/tmp/taaj-image-host-test
+image-build-host-test: iso64 aarch64-esp mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/image-build-host-test.sh $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/taaj-sh-host $(ESPTOOL) $(MKISO) \
+	    $(IMAGE_BUILD_HOST_DIR)
+	@echo "image-build-host-test passed"
+
+# The boot (tools/image-build-test.sh): the host test first; then the
+# same tree on a disk with esptool and mkiso for TheTaaJ (disktools64);
+# TheTaaJ runs the script, and its two EFI partitions and ISO are the
+# host's, byte for byte. Not in test64.
+IMAGE_BUILD_LOG = $(BUILD_DIR)/image-build.log
+image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(IMAGE_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/image-build-test.sh $(ISO64_IMG) $(IMAGE_BUILD_LOG).disk $(IMAGE_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/image-build.sh $(RUST_STD_DIR)/esptool-x86_64 $(RUST_STD_DIR)/mkiso-x86_64 \
+	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) $(MKISO)
+	@echo "image-build-test passed"
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
@@ -6802,7 +7073,9 @@ endif
 # built everywhere; and -w, since the warnings are upstream's to mind.
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
-LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llc clang lld
+# lld is ld.lld and, since selfbuild-3, lld-link (lld's COFF linker: the
+# same program under that name), for the UEFI loaders built on TheTaaJ.
+LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llvm-objcopy llvm-nm llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
 # override: the night runner (tools/night-test.py) and the old way of
 # building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's

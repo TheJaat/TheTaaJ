@@ -50,7 +50,8 @@ copy third-party/siphash
 # files common to all), and the .td files of ARM, PowerPC and RISC-V -
 # the TargetParser is written from ARM.td, PPC.td and RISCV.td whatever
 # the targets.
-copy llvm/include llvm/lib llvm/tools/llc llvm/tools/llvm-mc llvm/tools/llvm-ar llvm/utils/TableGen llvm/LICENSE.TXT
+copy llvm/include llvm/lib llvm/tools/llc llvm/tools/llvm-mc llvm/tools/llvm-ar llvm/tools/llvm-objcopy llvm/tools/llvm-nm \
+    llvm/utils/TableGen llvm/LICENSE.TXT
 for target in "$PORT"/llvm/lib/Target/*/; do
     case $(basename "$target") in
     X86 | AArch64) ;;
@@ -76,8 +77,9 @@ for tool in "$PORT"/clang/lib/Tooling/*; do
     esac
 done
 
-# lld: the ELF linker only.
-copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/tools/lld lld/LICENSE.TXT
+# lld: the ELF linker, and the COFF one (lld-link, since selfbuild-3:
+# TheTaaJ links its UEFI loaders, which are PE/COFF files, with it).
+copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/COFF lld/tools/lld lld/LICENSE.TXT
 
 # LLDB (K262): the lldb program - its driver, the libraries under
 # source/, and of the plugins those below, which are what it links (the
