@@ -1,0 +1,107 @@
+# TheTaaJ's one Cargo workspace (repro-1, J25/J97: the same bytes from
+# any checkout). Not for building from here: `make` builds each member
+# in its own directory, as before (cd user && cargo build ...).
+#
+# Why it exists: cargo puts a hash of every crate's place into the
+# crate's `-C metadata`, and so into every symbol's name, the order of
+# the code, the kernel's symbol table. A crate inside the workspace's
+# root is hashed by its path relative to the root; one outside it by its
+# ABSOLUTE path (cargo's SourceId::stable_hash). The kernel, user/ and
+# libc/ were each their own root, and every crate they use (heap, gfx,
+# crypto, kernel/abi, ...) sits beside them, outside: the same commit
+# built in two directories gave two kernels and 196 of 197 other
+# programs (TheJat-WSL's kernel-build-1, bug 2; repro-1's journal).
+# Here the root is the tree's top, so every place is relative to it.
+# --remap-path-prefix (tools/rustc-remap.sh) cannot help: cargo hashes
+# before rustc runs.
+#
+# The members are the three whose output goes into the image. Their
+# release profiles differ (the kernel keeps its symbols; the programs
+# are small, LTO'd and stripped), and a workspace takes profiles from
+# this file only, so each member's profile lives in its own
+# .cargo/config.toml - with `target-dir = "target"`, keeping its build
+# in its own directory as before. One Cargo.lock, here, for all three.
+#
+# Every other directory with a crate is excluded, so `cd heap && cargo
+# test` (or tools/mkiso, a port) is its own workspace as before. A new
+# top-level directory with a crate goes in the list: cargo says "current
+# package believes it's in a workspace when it's not" until it is
+# (make repro64-test checks the list, kernel/kernel64/scripts/repro-test.sh).
+[workspace]
+resolver = "2"
+members = ["kernel/kernel64", "user", "libc"]
+exclude = [
+    "aac",
+    "acpi",
+    "ahci",
+    "aml",
+    "bluetooth",
+    "bochs",
+    "console",
+    "cookies",
+    "crypto",
+    "devices",
+    "e1000",
+    "edid",
+    "ext4",
+    "fat",
+    "fileserver",
+    "flac",
+    "fuzz",
+    "gdbremote",
+    "gfx",
+    "gitwire",
+    "gl",
+    "gui",
+    "hda",
+    "heap",
+    "hid",
+    "html",
+    "http",
+    "image",
+    "imedict",
+    "input",
+    "keyring",
+    "lineedit",
+    "mail",
+    "midi",
+    "mp3",
+    "net",
+    "ntfs",
+    "nvme",
+    "opus",
+    "pattern",
+    "pkg",
+    "protocols",
+    "racecheck",
+    "registry",
+    "ring",
+    "rtl8168",
+    "script",
+    "sdhci",
+    "servicefile",
+    "speech",
+    "ssh",
+    "syslog",
+    "taajfs",
+    "tls",
+    "tools",
+    "tpm2",
+    "ttf",
+    "usb",
+    "users",
+    "virtio",
+    "vorbis",
+    "vsound",
+    "wav",
+    "wifi",
+    # kernel/abi and TheKernel's other crates (kernel/kernel64 is a member).
+    "kernel",
+    # Not crates of TheTaaJ's own, but with crates in them: the ports'
+    # sources, the toolchain, a tree's host-tools (rustc's sources) and
+    # build/ (the tests' scratch crates).
+    "ports",
+    "toolchain",
+    "host-tools",
+    "build",
+]

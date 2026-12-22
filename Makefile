@@ -866,10 +866,27 @@ PACKAGE_VERSION = 0.1.0
 # The day is TheTaaJ's commit's (UTC), not the day of the build: the same
 # source makes the same image whenever it is built (reproducible builds,
 # sysinfo-1b) - and a build day would relink both programs every midnight.
-# Outside git, the day of the build.
+# Outside git: SOURCE_DATE_EPOCH's day if one is given, else "unknown" -
+# never the day of the build (repro-1: a tree copied without .git, as a
+# build on TheTaaJ may be, must give the same bytes on any day).
+#
+# The same rule for every other date a build writes (repro-1, J25: the
+# same commit gives the same image, from any directory, at any time):
+# SOURCE_DATE_EPOCH, the reproducible-builds convention, is TheTaaJ's
+# commit's time. mkiso takes it for the ISO's dates and its disk
+# signature (from the image's bytes, not random); mkfs.fat for the ESP's
+# volume id and dates, mtools for its files' dates; the bootloader's
+# revision tool for revision.h (no count-up then); clang for __DATE__.
+# Given from outside, it is kept; outside git, there is none.
+ifeq ($(origin SOURCE_DATE_EPOCH),undefined)
+SOURCE_DATE_EPOCH := $(shell git log -1 --format=%ct 2>/dev/null)
+endif
+ifneq ($(SOURCE_DATE_EPOCH),)
+export SOURCE_DATE_EPOCH
+endif
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
-export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
+export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(if $(SOURCE_DATE_EPOCH),$(shell date -u -d @$(SOURCE_DATE_EPOCH) +%Y-%m-%d 2>/dev/null)),unknown)
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -5188,6 +5205,20 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
+
+# The same bytes from any checkout (repro-1, J25/J97's host half): the
+# tree copied to two places and built twice there from nothing, every
+# output compared, byte for byte - the PC's ISOs (the tests' and make
+# run64's), the kernels, the loaders, the C programs, AArch64's Image
+# and ESP (kernel/kernel64/scripts/repro-test.sh says how and why).
+# About 10 minutes and 2 GB on the host, no boot; REPRO_TARGETS chooses
+# other make targets to build and compare.
+REPRO64_LOG = $(BUILD_DIR)/repro-64
+REPRO_TARGETS ?= iso64 run-iso64 cprogs64 kernel-aarch64 aarch64-esp
+.PHONY: repro64-test
+repro64-test:
+	@$(KERNEL64_DIR)/scripts/repro-test.sh $(CURDIR) $(REPRO64_LOG) $(REPRO_TARGETS)
+	@echo "repro64-test passed"
 
 # TheTaaJ builds its own kernel with cargo (J22 step 1, kernel-build-1;
 # tools/kernel-build-test.sh): TheKernel's kernel64 for x86_64-unknown-none

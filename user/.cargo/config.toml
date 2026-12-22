@@ -1,4 +1,7 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
 # The machine's paths out of what rustc writes - panic places, debug
 # information (privacy-paths-1): tools/rustc-remap.sh says why.
 rustc-wrapper = "../tools/rustc-remap.sh"
@@ -75,3 +78,24 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 # same layout keeps one user.ld rule for every CPU but the PC).
 [target.riscv64gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../Cargo.toml).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+# Small rather than fast: most of these programs are carried inside the
+# kernel image, which every boot loads and every ISO carries. (The
+# bootloader once took a kernel only if it ended below 3 MiB; since K130
+# the limit is 1 GiB - kernel/kernel64/linker.ld.) Fast would not be
+# faster where it was measured: TaajFS's work on TheTaaJ (fscpu) at 3,
+# for the file crates alone or for every program, was within its noise
+# of "s", with the file service 40% bigger (j115-7). Symbols are
+# stripped to keep it small - to turn a fault address into a function,
+# build once with `strip = false`.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

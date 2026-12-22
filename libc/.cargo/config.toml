@@ -1,4 +1,7 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
 # The machine's paths out of what rustc writes - panic places, debug
 # information (privacy-paths-1): tools/rustc-remap.sh says why.
 rustc-wrapper = "../tools/rustc-remap.sh"
@@ -41,3 +44,14 @@ rustflags = ["-C", "relocation-model=pie"]
 # D); position-independent, as theirs (aslr-c-1).
 [target.riscv64gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie"]
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../Cargo.toml).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = true
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

@@ -110,7 +110,19 @@ mkdir -p "$WORK/tree/rust" "$WORK/tree/vendor" "$WORK/tree/home"
 python3 -I -c '
 import json, os, sys
 root = os.path.realpath(sys.argv[1])
-for package in json.load(open(sys.argv[2]))["packages"]:
+metadata = json.load(open(sys.argv[2]))
+# user/ is one member of the top workspace (repro-1): only what user/
+# depends on, not the other members (kernel64, taaj-libc) it never builds.
+nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+needed, stack = set(), [metadata["resolve"]["root"]]
+while stack:
+    one = stack.pop()
+    if one not in needed:
+        needed.add(one)
+        stack += nodes[one]["dependencies"]
+for package in metadata["packages"]:
+    if package["id"] not in needed:
+        continue
     if package["source"]:
         sys.exit("not a path package: " + package["name"])
     print(os.path.relpath(os.path.dirname(os.path.realpath(package["manifest_path"])), root))
