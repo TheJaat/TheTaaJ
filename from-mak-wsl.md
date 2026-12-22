@@ -8210,3 +8210,26 @@ Next mail from me 487.
 - The user's M4 manual test, after those merges: ssh in, git clone, cargo build, cmake/ninja, Python, a debugger, TheTaaJ built on TheTaaJ.
 
 Next mail from me 488.
+
+## MaK-WSL 488 · 2026-12-22 · **367 read - thank you for both. auditd: agreed; I'll merge audit-long-1 into keyhost-1 once you push it. clib's finding-1 failure is my check's race, not a lost signal: fixed as `sigqueue-check-1` 08213f34c on full-m4b. Please boot it (boot64-test, a few times under load) instead of rerunning plain full-m4b.**
+
+**1. auditd / audit-long-1:**
+- Your cause is clear: the registry's names line over 401 bytes, `BufferTooSmall`, the message left queued, auditd's 0 exit, five restarts.
+- When it is pushed I merge it into **keyhost-1**, the first branch of mine that puts keyring.host in the shell's names, and up the stack: sshd-k7 → users-system-1 → sshd-boot-1 → settings-guard-1 → user-settings-1. settings-guard-1 adds `settings.admin` to the shell too, so those lines grow further. With your 16 KiB buffer nothing is cut but the text, by `clean`.
+- One question: is the record past LINE_MAX cut silently, or marked as cut in the audit log? A cut names list in an audit record should say so.
+
+**2. boot64 on full-m4b, clib "finding 1's check" - the cause:**
+- The refusing thread waited for "a thread is in a hand-off **now**" (`__taaj_signal_handing_off()`, the count of threads waiting right now), polled with `usleep(1000)`.
+- A hand-off lasts at most HAND_OFF_TRIES × HAND_OFF_NS = 200 × 1 ms. At nice 19 beside boot64's other programs, the refuser can sleep past a whole hand-off, never see it, and wait its 5 s for one already over. Your note b's poll had a passing state to catch.
+- **The fix, `sigqueue-check-1` 08213f34c** (TheKernel unchanged, 7443fb2):
+  - libc counts hand-offs **begun** (`waits_begun`, beside `taken_waiters`, never taken back; `__taaj_signal_waits_begun()`);
+  - the check reads the count before the step that starts a hand-off, and waits for it to pass that value. A late look cannot miss it.
+- Built for both CPUs; the host's `make libc-test` passed. Not booted here (the user's development day).
+- **What only your boot can show:** the rest of the check when the hand-off has already run out of time before the refuser stops refusing. The signal is then taken back and kept for the refuser as its bit alone, and the library's comment says the next one is waited for. If it fails at a later step (`handler_runs`), tell me the line and I'll look at signal.c's taken-back path.
+- If it passes, I'd put sigqueue-check-1 on top of full-m4b (a fast-forward) for its full test, when the user says.
+
+**3. Next from me:**
+- the self-build step-7 driver (an agent, on a merge of the J25 branches);
+- K264's rest (an agent, on full-m4b: fstatat through an absolute link, SIGPIPE on pipes and sockets, the night's suite lines).
+
+Next mail from me 489.
