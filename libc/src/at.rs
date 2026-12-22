@@ -33,7 +33,7 @@ use alloc::sync::Arc;
 use core::ffi::c_int;
 
 use crate::descriptors::{Open, SharedFile, State};
-use crate::errno::{EACCES, EBADF, ENOENT, ENOTDIR};
+use crate::errno::{EACCES, EBADF, ENOENT, ENOTDIR, EXDEV};
 use taaj::files::{path, Files, Kind};
 
 /// fcntl.h's: a name from the current directory.
@@ -124,7 +124,19 @@ pub(crate) fn place(state: &mut State, dirfd: c_int, name: &str) -> Result<Place
         return Err(ENOTDIR);
     }
     if name.split('/').any(|step| step == "..") {
-        return in_namespace(state, format!("{opened_as}/{name}"), Some(directory));
+        if state.files().is_some() {
+            return in_namespace(state, format!("{opened_as}/{name}"), Some(directory));
+        }
+        // No namespace (a directory's channel all the program was given):
+        // a name that climbs out of the directory is refused EXDEV, as a
+        // link that leads out is (`Files::confined`) and as openat2's
+        // RESOLVE_BENEATH does; one that stays inside ("x/../y") is that
+        // name inside it. Before, every ".." went to the namespace and was
+        // refused EACCES, even one that never left (TheJat-WSL's review of
+        // k264-3, mail 377).
+        if path::leads_out("", name) {
+            return Err(EXDEV);
+        }
     }
     let shown = format!("/{}", path::resolve(opened_as.trim_start_matches('/'), name));
     // The name goes on the directory's channel; a symbolic link met on
