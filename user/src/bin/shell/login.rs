@@ -766,6 +766,9 @@ impl Shell {
 /// library's headers - which a user's compiler needs (M4), and which
 /// nobody can change through it.
 const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev", "packages"];
+// No name only an administrator's session has (settings-guard-1:
+// settings.admin, which changes ssh.admins): checked as it is built.
+const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));
 
 impl Shell {
     /// A user's home, made if it is not there (`taaj::session::make_home`,

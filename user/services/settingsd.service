@@ -1,9 +1,17 @@
 # The machine's settings (K150): kept in /etc/settings, and told to
 # whoever watches when one changes. "settings" reads and watches;
-# "settings.change" changes them too.
+# "settings.change" changes them too - all but the guarded ones;
+# "settings.admin" changes the guarded ones too (settings-guard-1:
+# ssh.admins, which lets administrators log in over SSH). The terminal
+# and the display hold settings.change and read untrusted input all the
+# time, so a broken one must not reach those: only the shell holds
+# settings.admin, and gives it on only in an administrator's session.
+# Its grant is the 4th (startup handle 3), after the files.
 grant settings.in receive
 grant settings.change.in receive
 grant files.out send
+grant settings.admin.in receive
 serves settings settings.out send
 serves settings.change settings.change.out send
+serves settings.admin settings.admin.out send
 watch settings.out ping 200

@@ -324,6 +324,7 @@ Steps 1 and 3 need nothing of TheJat-WSL's but the announcement. Step 2 needs st
 
 - **U1 - users' SSH keys:** in `/etc/ssh/authorized/NAME`, outside the encrypted home, managed by an administrator (`sshkey`). A locked home is never read for a login.
 - **U2 - administrators over SSH:** off until a setting turns it on. Ordinary users may log in.
+  - **The setting is guarded (settings-guard-1, 2026-12-22):** `ssh.admins` is changed only on settingsd's `settings.admin`, which only an administrator's session (and the machine's shell before the first user) holds: `setting set ssh.admins yes` there. On `settings.change` - held by `term` and `display`, which read untrusted input, and by the `settings` and `volume` programs - it is refused (`servicefile::settings::GUARDED_PREFIXES`, `ssh.`), so a broken terminal or display cannot let administrators in. An administrator over SSH gets `REMOTE_NAMES` (settings to read only) and cannot change it from there.
 - **U3 - a remote session's rights:** a shell only - no windows, sound, USB sticks or battery watch; not written into "who is at the keyboard".
 - **U4 - `exec` while the user's files are locked:** refused.
 - **U5 - a machine with no users made:** the machine's sshd lets nobody in.

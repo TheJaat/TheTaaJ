@@ -2264,6 +2264,11 @@ fn main() -> i64 {
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
     let Ok((settings_change_in, settings_change_out)) = keeper.pair("settings.change.in") else { return 2 };
+    // And "settings.admin"'s (settings-guard-1): settings.change's, and
+    // the guarded settings too (ssh.admins) - the shell's alone, so that
+    // the terminal and the display, which hold settings.change and read
+    // untrusted input, cannot let administrators in over SSH.
+    let Ok((settings_admin_in, settings_admin_out)) = keeper.pair("settings.admin.in") else { return 2 };
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
@@ -2470,7 +2475,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 185] = [
+    let named: [(&str, Handle); 187] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2490,6 +2495,8 @@ fn main() -> i64 {
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
         ("settings.change.out", settings_change_out),
+        ("settings.admin.in", settings_admin_in),
+        ("settings.admin.out", settings_admin_out),
         ("audit.in", audit_in),
         ("audit.out", audit_out),
         ("audit.look.in", audit_look_in),

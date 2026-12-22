@@ -14,6 +14,47 @@ use crate::files::{open, FileError, Files, Status};
 use crate::services::Services;
 use crate::{println, Handle};
 
+/// Names only an administrator's session is given, never a user's -
+/// at the console (login.rs's USER_NAMES) or over SSH (logind's
+/// REMOTE_NAMES): each list is checked against this one when it is
+/// built (`listed`, in a const assertion).
+/// - `settings.admin` (settings-guard-1): changes the guarded settings,
+///   ssh.admins among them - an ordinary user with it could let
+///   administrators log in over SSH.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin"];
+
+/// Whether `name` is one of `names` - a const fn, for the assertions
+/// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.
+pub const fn listed(names: &[&str], name: &str) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        let (a, b) = (names[i].as_bytes(), name.as_bytes());
+        if a.len() == b.len() {
+            let mut j = 0;
+            while j < a.len() && a[j] == b[j] {
+                j += 1;
+            }
+            if j == a.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `names` holds none of ADMIN_ONLY.
+pub const fn none_admin_only(names: &[&str]) -> bool {
+    let mut i = 0;
+    while i < ADMIN_ONLY.len() {
+        if listed(names, ADMIN_ONLY[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// A user as a session needs them: their number (their files' owner,
 /// J76) and their home from the root (`home/NAME`).
 #[derive(Clone, Copy)]

@@ -111,6 +111,10 @@ taaj::program!(main);
 /// 2026-12-22, users-system-1): the signed packages in use, which a
 /// developer's compiler over SSH needs (M4) and nobody can change.
 const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "dev", "settings", "packages"];
+// No name only an administrator's session has (settings-guard-1:
+// settings.admin, which changes ssh.admins - an administrator over SSH
+// too gets REMOTE_NAMES): checked as it is built.
+const _: () = assert!(taaj::session::none_admin_only(REMOTE_NAMES));
 
 /// The setting that lets administrators log in over SSH (U2): `yes`, or
 /// they may not.

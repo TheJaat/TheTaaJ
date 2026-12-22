@@ -53,6 +53,20 @@
 #                                key kept by keyd, said the same at both
 #                                starts (sshd-k7)                 session 7
 #   service status sshd          typed on the machine: running, on at boot
+#   setting set ssh.admins yes   typed on the machine, whose shell has
+#                                every name: `setting` is given
+#                                settings.admin (settings-guard-1), the
+#                                one channel ssh.admins is changed on
+#   ada: 'echo admin $USER; setting set ssh.admins no'
+#                                now let in, as an administrator; and her
+#                                remote session (REMOTE_NAMES: settings
+#                                to read only) cannot turn it off
+#                                                                 session 8
+#   setting get ssh.admins       typed on the machine: still yes
+#
+# That a program holding settings.change alone - as the terminal and the
+# display do - is refused ssh.admins, and may still set an unguarded
+# name, is settingsescape64-test's (its parent's guard check).
 #
 # The keyed half - ann at the PC, her ring locked, her password asked
 # over ssh -tt - is tools/sshkeys-test.sh (sshkeys64-test), on a disk
@@ -152,6 +166,16 @@ login() {
         waited=$((waited + 1))
     done
     login again ann ann 'echo again'
+    # An administrator once ssh.admins is yes (settings-guard-1): set on
+    # the machine through settings.admin, which only an administrator's
+    # session (and the machine's shell) has.
+    waited=0
+    until tr -d '\r' < "$LOG" | grep -aq '^\[settings\] ssh.admins=yes'; do
+        [ $waited -ge 240 ] && break
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    login admin2 ada ada 'echo admin $USER; setting set ssh.admins no; echo set $?'
     touch "$WORK/done"
 ) &
 peer=$!
@@ -165,7 +189,8 @@ $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unloc
 see~~:listening,on,port,22,for \
 see~~:session,1,ended see~~:session,2,ended see~~:session,3,ended see~~:session,4,ended see~~:session,5,ended \
 see~~:(session,6) $(line 'service kill sshd') see~~:session,6,ended see~~:listening,on,port,22,for \
-see~~:session,7,ended $(line 'service status sshd')"
+see~~:session,7,ended $(line 'service status sshd') \
+$(line 'setting set ssh.admins yes') see~~:session,8,ended $(line 'setting get ssh.admins')"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22"
 echo "Booting with the machine's sshd: ann, bob and others log in from this host through logind (log: $LOG)..."
 DISK="$DISK" SMP=2 KEYS="$STEPS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" \
@@ -262,9 +287,21 @@ code again 0 "ann could not log in to the sshd init started again (its host key 
 out again '^again$' "ann's command after sshd's restart did not run"
 said '^\[logind\] user 1001.s session 7 ended, status 0' "logind did not end ann's session 7"
 said '^sshd running.*, on at boot$' "service status sshd did not say it runs and is on at boot"
+# 8: ssh.admins (settings-guard-1): set by the machine's `setting` on
+# settings.admin, then ada is let in; her remote session cannot turn it
+# off again.
+said '^setting: ssh.admins=yes' "the machine's setting could not set ssh.admins (settings.admin)"
+said '^\[settings\] ssh.admins=yes' "settingsd did not take ssh.admins=yes on settings.admin"
+text "$LOG" | grep -aq '^\[settings\] ssh.admins: refused' && fail "settingsd refused ssh.admins asked by the machine's setting: $(text "$LOG" | grep -a 'ssh.admins: refused' | head -1)"
+code admin2 0 "ada, an administrator once ssh.admins is yes, was not let in"
+out admin2 '^admin ada$' "ada's command did not run as ada"
+out admin2 '^set 1$' "ada's remote session changed ssh.admins: a remote session has the settings to read only"
+said '^\[logind\] user 1000 from 10\.0\.2\.2, key SHA256:[^ ]+: logged in \(session 8\), an administrator' "logind did not log ada in as an administrator"
+said '^\[logind\] user 1000.s session 8 ended' "logind did not end ada's session 8"
+text "$LOG" | grep -aq '^\[settings\] ssh.admins=no' && fail "ssh.admins was turned off from ada's remote session"
 # keyd signed every session id (keyhost-1's Fresh): none refused for it.
 text "$LOG" | grep -aq 'did not sign its session id' && fail "logind refused a session id as not signed by the host key just now"
 text "$LOG" | grep -aE 'sshd: .*(panicked|page fault)|"sshd" killed|\[logind\] .*panicked' | head -1 | grep -q . && fail "sshd or logind failed: $(text "$LOG" | grep -aE 'panicked|page fault' | head -1)"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only), kept on at boot by the disk, on port 22 through logind - bob cannot turn it on or off, ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again"
+echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only), kept on at boot by the disk, on port 22 through logind - bob cannot turn it on or off, ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again, an administrator let in once the machine's setting set ssh.admins on settings.admin, and not able to turn it off over SSH"
 exit 0

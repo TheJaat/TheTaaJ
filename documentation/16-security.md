@@ -2113,7 +2113,7 @@ On TheTaaJ (typed by `make boot64-test`): `setting set time.zone utc`, then `aud
 
 ```text
 N TICKS init: stopped dev, when asked
-N TICKS registry: shell gave setting: settings=settings.change
+N TICKS registry: shell gave setting: settings=settings.change settings.admin
 ```
 
 (each starting with the record's number and its time in ticks). The host test is `cargo test` in `servicefile/`.

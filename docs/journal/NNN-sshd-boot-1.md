@@ -129,7 +129,7 @@ The file's format and its edits, kept out of init so they can be tested:
 
 ## Not done
 
-- **`ssh.admins` (U2) is a setting**, so term or display, if broken, could let administrators log in over SSH. It has the same weakness this entry avoided for sshd. Moving it into a file of its own (or behind a narrower channel) is a small follow-up item.
+- **`ssh.admins` (U2) is a setting**, so term or display, if broken, could let administrators log in over SSH. It has the same weakness this entry avoided for sshd. Moving it into a file of its own (or behind a narrower channel) is a small follow-up item. **Done in `settings-guard-1` (journal `NNN-settings-guard-1.md`):** `ssh.` settings are refused on settings.change and changed only on the new `settings.admin`, which only an administrator's session holds.
 - **No `service enable` for other services.** Only `start when-asked` services can be kept on, by design: every other one starts at each boot anyway. Keeping an ordinary service *off* at boot would be a separate feature ("masked").
 - **`docs/using-taaj.md` has no SSH section** to update. The commands are documented in `sshd.service`, `service`'s usage and the K185 design. A user's guide page for SSH (enable, keys with `sshkey`, the host key line) belongs with M4's manual test.
 - **A disk left encrypted and locked** has its kept-on sshd start only after the first log-in opens the disk. This is the same for settingsd and every other reader of /etc.

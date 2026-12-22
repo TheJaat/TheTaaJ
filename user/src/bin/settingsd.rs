@@ -2,9 +2,15 @@
 //! screen, network - whatever is named, kept in /etc/settings and told
 //! to whoever watches when one changes (abi::settings).
 //!
-//! Two channels: "settings", on which anyone given it reads and watches,
-//! and "settings.change", on which settings are also changed. Which
-//! programs get which is their manifests' (K105).
+//! Three channels: "settings", on which anyone given it reads and
+//! watches; "settings.change", on which settings are also changed - all
+//! but the guarded ones; and "settings.admin", on which the guarded ones
+//! are changed too (settings-guard-1: `ssh.admins` and the rest of
+//! servicefile::settings::GUARDED_PREFIXES). settings.change is held by
+//! the terminal and the display, which read untrusted input all the
+//! time; settings.admin only by the shell, which gives it on only in an
+//! administrator's session. Which programs get which is their manifests'
+//! (K105).
 
 #![no_std]
 #![no_main]
@@ -16,7 +22,7 @@ use protocols::settings;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use servicefile::settings::{log_line, split, Settings};
+use servicefile::settings::{log_line, may_set, split, Channel, Settings};
 use taaj::files::Files;
 use taaj::sync::Mutex;
 use taaj::{println, Handle};
@@ -53,8 +59,9 @@ fn save(files: &Files, text: &[u8]) -> Result<(), &'static str> {
 const PENDING_MAX: usize = 64;
 /// The most watchers kept at once, and of them the most asked for on the
 /// channel any program reading the settings is given: the rest are
-/// settings.change's (settingsescape-1, K248: one program asking without
-/// end took every handle settingsd may hold, and then it ended).
+/// settings.change's and settings.admin's (settingsescape-1, K248: one
+/// program asking without end took every handle settingsd may hold, and
+/// then it ended).
 const WATCHERS_MAX: usize = 256;
 const LOOK_WATCHERS_MAX: usize = 192;
 /// Handles settingsd holds besides its watchers: its channels, the files,
@@ -90,6 +97,15 @@ fn main() -> i64 {
         println!("[settings] started without its channels");
         return 1;
     };
+    // settings.admin's (settings-guard-1), the 4th grant: after the
+    // files, so the first three stay where they were. Without it (a
+    // service file from before), nobody changes a guarded setting - it
+    // fails closed, and says so once.
+    let admin = taaj::startup_handle(3);
+    if admin.is_none() {
+        println!("[settings] started without settings.admin: the guarded settings cannot be changed");
+    }
+    let channels = Channels { look, change, admin };
     // The settings are read on a thread of their own, and pings are
     // answered meanwhile: init's watchdog asks from the start, and the
     // file service may still be mounting the disk - under load, longer
@@ -103,8 +119,11 @@ fn main() -> i64 {
             let mut told = false;
             let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
             loop {
-                let waiting: &[Handle] = if pending.len() < PENDING_MAX { &[done, look, change] } else { &[done] };
-                let Ok(index) = taaj::object_wait(waiting) else { return 2 };
+                let mut waiting: Vec<Handle> = alloc::vec![done];
+                if pending.len() < PENDING_MAX {
+                    waiting.extend(channels.all());
+                }
+                let Ok(index) = taaj::object_wait(&waiting) else { return 2 };
                 if index == 0 {
                     break;
                 }
@@ -128,11 +147,11 @@ fn main() -> i64 {
             }
             let _ = taaj::close(done);
             let text = loaded.lock().take().unwrap_or_default();
-            let mut service = Service::new(&text, files, change);
+            let mut service = Service::new(&text, files, channels);
             for (channel, message, handles) in pending {
                 service.serve(channel, &message, &handles);
             }
-            return service.run(look, change);
+            return service.run();
         }
         // No thread: read here, as before.
         None => {
@@ -141,7 +160,34 @@ fn main() -> i64 {
             text
         }
     };
-    Service::new(&text, files, change).run(look, change)
+    Service::new(&text, files, channels).run()
+}
+
+/// settingsd's request channels, and which one a request came on.
+#[derive(Clone, Copy)]
+struct Channels {
+    look: Handle,
+    change: Handle,
+    admin: Option<Handle>,
+}
+
+impl Channels {
+    /// Every one, to wait on: look, change, and admin if there is one.
+    fn all(&self) -> impl Iterator<Item = Handle> {
+        [Some(self.look), Some(self.change), self.admin].into_iter().flatten()
+    }
+
+    /// What may be changed on `channel`: only the channel decides, never
+    /// anything the request says.
+    fn kind(&self, channel: Handle) -> Channel {
+        if self.admin == Some(channel) {
+            Channel::Admin
+        } else if channel == self.change {
+            Channel::Change
+        } else {
+            Channel::Look
+        }
+    }
 }
 
 /// The settings file, read by a thread: what it held (once read), and a
@@ -186,24 +232,31 @@ fn start_delay(text: &[u8]) -> u64 {
     table.get(START_DELAY_SETTING).and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |ms| ms.min(START_DELAY_MAX))
 }
 
+/// How many guarded names refused on settings.change are said in the
+/// log: enough to see who asked, not a log filled by a program asking
+/// without end.
+const GUARDED_TOLD_MAX: u32 = 8;
+
 /// The settings and who watches them.
 struct Service {
     table: Settings,
     /// Each its prefix, its channel, and whether it was asked for on
-    /// settings.change.
+    /// settings.change or settings.admin.
     watchers: Vec<(String, Handle, bool)>,
     files: Files,
-    change: Handle,
+    channels: Channels,
+    /// Guarded names refused on settings.change so far (for the log).
+    guarded_refusals: u32,
 }
 
 impl Service {
-    fn new(text: &[u8], files: Handle, change: Handle) -> Service {
+    fn new(text: &[u8], files: Handle, channels: Channels) -> Service {
         let table = Settings::parse(core::str::from_utf8(text).unwrap_or(""));
         println!("[settings] ready: {} settings from /{FILE}", table.list("").count());
-        Service { table, watchers: Vec::new(), files: Files::new(files), change }
+        Service { table, watchers: Vec::new(), files: Files::new(files), channels, guarded_refusals: 0 }
     }
 
-    fn run(mut self, look: Handle, change: Handle) -> i64 {
+    fn run(mut self) -> i64 {
         let mut told = false;
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         loop {
@@ -213,11 +266,12 @@ impl Service {
             // that watched and ended left a channel here - a display started
             // again did (night-b8: boot64-test's count of channels). As many
             // as one wait takes; the rest go at a change, as before.
-            let mut waiting: Vec<Handle> = alloc::vec![look, change];
-            waiting.extend(self.watchers.iter().map(|&(_, watcher, _)| watcher).take(abi::WAIT_HANDLES_MAX as usize - 2));
+            let mut waiting: Vec<Handle> = self.channels.all().collect();
+            let fixed = waiting.len();
+            waiting.extend(self.watchers.iter().map(|&(_, watcher, _)| watcher).take(abi::WAIT_HANDLES_MAX as usize - fixed));
             let Ok(index) = taaj::object_wait(&waiting) else { return 2 };
-            if index >= 2 {
-                let (_, gone, _) = self.watchers.remove(index - 2);
+            if index >= fixed {
+                let (_, gone, _) = self.watchers.remove(index - fixed);
                 let _ = taaj::close(gone);
                 continue;
             }
@@ -234,7 +288,8 @@ impl Service {
 
     /// One request, on `channel`, with its handles: answered on the first.
     fn serve(&mut self, channel: Handle, message: &[u8], handles: &[u64]) {
-        let (table, watchers, files, change) = (&mut self.table, &mut self.watchers, &self.files, self.change);
+        let (table, watchers, files, refusals) = (&mut self.table, &mut self.watchers, &self.files, &mut self.guarded_refusals);
+        let kind = self.channels.kind(channel);
         let count = handles.len();
         let Some(&answer) = handles.first() else { return };
         let n = message.len();
@@ -279,7 +334,7 @@ impl Service {
                     }
                     !gone
                 });
-                let changes = channel == change;
+                let changes = kind != Channel::Look;
                 let on_look = watchers.iter().filter(|&&(_, _, changes)| !changes).count();
                 let room = watchers.len() < WATCHERS_MAX && (changes || on_look < LOOK_WATCHERS_MAX);
                 if !room {
@@ -294,7 +349,24 @@ impl Service {
                     reply.push(REFUSED);
                 }
             }
-            Some(settings::Request::Set(settings::Set { text })) if channel == change => match split(text).map(|(name, value)| (name, value, table.set(name, value))) {
+            // A guarded name (settings-guard-1) asked on settings.change -
+            // the terminal's and the display's channel, which read
+            // untrusted input: refused with GUARDED_REFUSAL's words (the
+            // `setting` program knows them), nothing changed or told, and
+            // said in the log - a terminal or display asking is worth
+            // knowing about - the first GUARDED_TOLD_MAX times.
+            Some(settings::Request::Set(settings::Set { text })) if kind == Channel::Change && let Some((name, _)) = split(text) && let Err(why) = may_set(kind, name) => {
+                *refusals = refusals.saturating_add(1);
+                if *refusals <= GUARDED_TOLD_MAX {
+                    println!("[settings] {name}: refused on settings.change - guarded, changed on settings.admin only{}", if *refusals == GUARDED_TOLD_MAX { " (more not logged)" } else { "" });
+                }
+                reply.push(REFUSED);
+                reply.extend_from_slice(why.as_bytes());
+            }
+            // Asked again here, whatever the arm above caught: a guarded
+            // name is never set on settings.change, should the arms be
+            // reordered.
+            Some(settings::Request::Set(settings::Set { text })) if kind != Channel::Look => match split(text).filter(|&(name, _)| may_set(kind, name).is_ok()).map(|(name, value)| (name, value, table.set(name, value))) {
                 Some((name, value, Ok(changed))) => {
                     if changed {
                         // /etc may not be there yet; made if not.
