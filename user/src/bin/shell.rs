@@ -2856,8 +2856,21 @@ impl Shell {
         let services = match names {
             _ if grant == Grant::Given => self.given.take(),
             [] => None,
-            names => match self.services.narrow(&label(name), names) {
-                Ok(channel) => Some(channel),
+            // "swap" (swap-default-1) is given only if this shell has it:
+            // one started before swapd was (a terminal's, from `list`),
+            // or on a machine without it, has not - and a program is
+            // never refused for its heap's sake: asked again without it.
+            // With "swap" alone left out, nothing: no channel, as for a
+            // program given no names.
+            names => match self.services.narrow(&label(name), names).map(Some).or_else(|error| {
+                let without: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != servicefile::SWAP_NAME).collect();
+                match without.len() {
+                    0 => Ok(None),
+                    n if n == names.len() => Err(error),
+                    _ => self.services.narrow(&label(name), &without).map(Some),
+                }
+            }) {
+                Ok(channel) => channel,
                 Err(error) => {
                     close_all([image, stdout, stdin].into_iter().flatten());
                     tell!(self, "run: {name}: it cannot be given its services: {}\n", error.describe());
