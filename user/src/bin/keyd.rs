@@ -1273,8 +1273,15 @@ impl Keyd {
             } else if !key.memory_signer {
                 Err((REFUSED, &b"SignMemory is a kernel signing key's: kept in the system ring as kernel.*, had on keyring.admin"[..]))
             } else {
+                // MUTANT (kernel-keyring-1's mutation boot, never pushed):
+                // signs from a mapping of the caller's object, not a copy,
+                // to show keycheck's race check catches the two reads.
                 match new_channel {
-                    Some(memory) => copied(memory, length),
+                    Some(memory) => match copied(memory, length).and_then(|_| taaj::memory_map(memory, false).map_err(|_| (REFUSED, &b"no mapping"[..]))) {
+                        // SAFETY: mutation test only - the mapping is the object's.
+                        Ok(at) => Ok(keyring::sign::<Chosen>(&key.secret, unsafe { core::slice::from_raw_parts(at, length as usize) }).to_vec()),
+                        Err(e) => Err(e),
+                    },
                     None => Err((REFUSED, &b"no memory object to sign"[..])),
                 }
             };
@@ -1282,9 +1289,8 @@ impl Keyd {
                 let _ = taaj::close(memory);
             }
             match answer {
-                Ok(copy) => {
-                    let signature = keyring::sign::<Chosen>(&key.secret, &copy);
-                    println!("[keyd] signed {} bytes with a kernel signing key", copy.len());
+                Ok(signature) => {
+                    println!("[keyd] MUTANT signed from the caller's mapping");
                     reply.push(OK);
                     reply.extend_from_slice(&signature);
                 }
