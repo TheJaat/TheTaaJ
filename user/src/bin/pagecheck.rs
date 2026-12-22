@@ -17,7 +17,8 @@
 //! (evict-race-1). A mapping made while the kernel is giving the
 //! object's pages back must lose each page given back after it - not
 //! keep a frame the kernel has freed, and read whatever was put there
-//! next.
+//! next. The pages it asks for again count with the main thread's: a
+//! page given back is asked for again by whichever thread reads it first.
 
 #![no_std]
 #![no_main]
@@ -110,6 +111,13 @@ fn main() -> i64 {
     let again = FILLS.load(Ordering::SeqCst) - first;
     println!("pagecheck: {PAGES} pages read: {first} asked of the pager, {again} more read again");
 
+    // The pages asked for from here on: given back, then read again -
+    // by the mapping thread below while memory is short, or by the last
+    // read_all. Counted from here, not after the mapping thread: it reads
+    // every page over and over, and where it is slow (AArch64, emulated)
+    // it asked for every page given back before the last read_all came.
+    let before = FILLS.load(Ordering::SeqCst);
+
     // A mapping made, held and read, over and over, while memory is made
     // short and the kernel gives pages back (evict-race-1).
     let Ok(mapping) = taaj::thread::spawn(move || {
@@ -161,9 +169,8 @@ fn main() -> i64 {
     let _ = taaj::memory_unmap(ballast);
     MAPPING_DONE.store(true, Ordering::Relaxed);
     let _ = mapping.join();
-    let before = FILLS.load(Ordering::Relaxed);
     wrong += read_all();
-    let refilled = FILLS.load(Ordering::Relaxed) - before;
+    let refilled = FILLS.load(Ordering::SeqCst) - before;
     DONE.store(true, Ordering::Relaxed);
     let _ = serving.join();
     println!(
