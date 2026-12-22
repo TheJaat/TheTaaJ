@@ -79,10 +79,12 @@ pub struct ServerConfig {
 /// What the server waits for its caller to answer (`Server::answer`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
-    /// May `user` log in with `key`? `signed`: the client signed with
-    /// it, and the signature is good; otherwise it only asks whether
-    /// the key would do, and signs next if told yes.
-    Login { user: String, key: [u8; 32], signed: bool },
+    /// May `user` log in with `key`? `proof`: the client signed with
+    /// it, and the signature is good - what it signed and the signature,
+    /// for a caller that has someone else decide (sshd-4: logind checks
+    /// them again itself); None: it only asks whether the key would do,
+    /// and signs next if told yes.
+    Login { user: String, key: [u8; 32], proof: Option<Proof> },
     /// Run `command` (bytes, as the client sent them) for the user who
     /// logged in?
     Run { command: Vec<u8> },
@@ -95,6 +97,27 @@ pub enum Question {
     /// Start the user's shell (the `shell` request)? No: the channel is
     /// closed, as for a command refused.
     Shell,
+}
+
+/// A client's proof that it holds a key and asked, over this connection,
+/// to log in with it (RFC 4252 7; TheJat-WSL's T8 b in k185-design):
+/// `signed` is exactly the bytes the client signed - string(session id),
+/// then the USERAUTH_REQUEST's payload up to its signature - and
+/// `signature` the Ed25519 signature over them, already checked here.
+/// Passed on whole so that a program that does not trust the one holding
+/// the connection (logind, against sshd) can check every field and the
+/// signature itself: `users::remote::check_proof` takes these bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub signed: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+impl Question {
+    /// Whether this is a Login whose key signed (not only asked about).
+    pub fn signed(&self) -> bool {
+        matches!(self, Question::Login { proof: Some(_), .. })
+    }
 }
 
 /// The longest TERM taken (OpenSSH's own client sends at most 64 or so).
@@ -268,7 +291,7 @@ impl<S: Suite> Server<S> {
         }
         let Some(question) = self.question.take() else { return Ok(()) };
         let result = match question {
-            Question::Login { key, signed, .. } => self.login(key, signed, yes),
+            Question::Login { key, proof, .. } => self.login(key, proof.is_some(), yes),
             Question::Run { .. } | Question::Shell => {
                 self.run(yes);
                 Ok(())
@@ -675,7 +698,7 @@ impl<S: Suite> Server<S> {
                 let blob = r.string()?;
                 let key = if algorithm == keys::ED25519.as_bytes() { keys::from_blob(blob) } else { None };
                 let Some(key) = key else { return self.refuse() };
-                if signed {
+                let proof = if signed {
                     // The reader started after the message's kind.
                     let before = 1 + r.position();
                     let signature = r.string()?;
@@ -686,15 +709,19 @@ impl<S: Suite> Server<S> {
                     wire::string(&mut data, &self.session_id.expect("the exchange made it"));
                     data.extend_from_slice(&payload[..before]);
                     let mut s = Reader::new(signature);
-                    let good = s.string().ok() == Some(keys::ED25519.as_bytes())
-                        && s.fixed::<64>().ok().filter(|_| s.end().is_ok()).is_some_and(|signature| S::ed25519_verify(&key, &data, &signature).is_ok());
-                    if !good {
-                        return self.refuse();
-                    }
+                    let good = (s.string().ok() == Some(keys::ED25519.as_bytes()))
+                        .then(|| s.fixed::<64>().ok())
+                        .flatten()
+                        .filter(|signature| s.end().is_ok() && S::ed25519_verify(&key, &data, signature).is_ok());
+                    let Some(signature) = good else { return self.refuse() };
+                    // Kept whole for the caller (sshd-4 hands it to
+                    // logind): the bytes as signed, not rebuilt later.
+                    Some(Proof { signed: data, signature })
                 } else {
                     r.end()?;
-                }
-                self.question = Some(Question::Login { user: String::from(user), key, signed });
+                    None
+                };
+                self.question = Some(Question::Login { user: String::from(user), key, proof });
                 Ok(())
             }
             _ => self.refuse(),

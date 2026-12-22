@@ -52,7 +52,7 @@ use packet::{Direction, Keys, Random};
 use wire::Reader;
 
 pub use keys::{Known, KeyError};
-pub use server::{Question, Server, ServerConfig};
+pub use server::{Proof, Question, Server, ServerConfig};
 
 // Message numbers (RFC 4250 4.1).
 pub const DISCONNECT: u8 = 1;

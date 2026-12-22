@@ -147,6 +147,18 @@ fn what_is_wrong_is_said_with_its_line() {
     assert_eq!(service("x", &sixteen).map(|s| s.grants.len()).ok(), Some(16), "16 grants fit");
 }
 
+/// `start when-asked` (sshd-4): a service init knows but starts only when
+/// asked; anything else after `start` is refused.
+#[test]
+fn a_service_may_wait_to_be_asked() {
+    let read = service("sshd", "grant names send\nuses net login.remote\nstart when-asked\n").unwrap();
+    assert!(read.when_asked);
+    assert!(!service("net", "grant names send\nuses nic\n").unwrap().when_asked);
+    assert_eq!(service("x", "start").unwrap_err(), Error { line: 1, what: "start when-asked" });
+    assert_eq!(service("x", "start at-boot").unwrap_err(), Error { line: 1, what: "start when-asked" });
+    assert_eq!(service("x", "stop never\nstart when-asked").unwrap_err(), Error { line: 0, what: "stop never and start when-asked" });
+}
+
 #[test]
 fn init_conf_says_the_order_and_its_own_names() {
     let read = init("start a\nstart b if usb\nstart c\nstart b\n# b once\nserves init requests send receive\n").unwrap();
@@ -198,6 +210,19 @@ fn the_files_init_is_built_with_are_right() {
     }
     for (start, _) in &conf.start {
         assert!(names.iter().any(|name| name == start), "init.conf starts {start}, which has no file");
+    }
+    // The machine's sshd (sshd-4) faces the network: its names are the
+    // network and logind's, nothing that starts or reads anything; it
+    // starts only when an administrator asks; and nobody else is given
+    // login.remote.
+    let sshd = names.iter().position(|name| name == "sshd").expect("sshd.service");
+    let sshd = service("sshd", &texts[sshd]).unwrap();
+    assert_eq!(sshd.uses, vec!["net", "login.remote"]);
+    assert!(sshd.when_asked, "the machine's sshd must not listen until asked");
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        assert!(*name == "sshd" || !read.uses.contains(&"login.remote"), "{name} uses login.remote: only sshd may");
+        assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
     }
     for serve in &conf.serves {
         all_names.push(serve.name);

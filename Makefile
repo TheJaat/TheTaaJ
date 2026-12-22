@@ -4334,6 +4334,22 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# The machine's users log in over SSH, each as themselves (K185 step 5,
+# sshd-4; tools/sshusers-test.sh): ada, ann and bob made with useradd, a
+# key each added with sshkey; `service start sshd` starts the machine's
+# sshd (net and login.remote only), and OpenSSH's ssh from this host
+# logs in through logind - ann's command in her home and view, an exit
+# status, ann's key as bob, a stranger and an administrator refused,
+# bob as himself, ssh -tt's shell, ssh -T's sh, and a session ended when
+# sshd is killed. PC only, as every log-in test: AArch64's serial typer
+# has no long wait for a log-in's prompts.
+SSHUSERS64_LOG = $(BUILD_DIR)/sshusers64.log
+.PHONY: sshusers64-test
+sshusers64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHUSERS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	@sh tools/sshusers-test.sh $(ISO64_IMG) $(SSHUSERS64_LOG).disk $(SSHUSERS64_LOG)
+	@echo "sshusers64-test passed"
+
 # The CPU's cryptographic instructions against the portable code on
 # TheTaaJ itself (K181, k181-a64-1): hwcrypto on x86_64's max, and on
 # AArch64's cortex-a72 (no SHA512) and max - the AArch64 routines, and

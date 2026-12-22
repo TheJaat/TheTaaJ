@@ -43,7 +43,8 @@
 //! Not yet (logind-1's journal, Not done): the user's key ring and their
 //! files' key on a disk with per-user keys (step 6: keyd's Join, a
 //! password asked on the terminal, LOCKED), keyd's word that a session
-//! id is fresh (step 7), sshd's half (sshd-4, TheJat-WSL's).
+//! id is fresh (step 7). sshd's half is sshd-4: the `sshd` service
+//! (user/services/sshd.service), started when an administrator asks.
 //!
 //! Users are named in the log by their number, never their name: what
 //! was typed at a log-in is nobody's business but the log-in's
