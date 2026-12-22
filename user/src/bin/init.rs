@@ -4009,7 +4009,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
             DIRECTORY => directory.map(|rx| (rx, RECEIVE)),
             // An input that is the keyboard is also sent on: the
             // program asks for each line (abi::stream::WANT).
-            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND)),
+            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND | DELEGABLE)),
             // Any other input may be handed on, as the outputs are: a
             // program reading a pipe or a file can give it to one it
             // starts (spawn.rs in libc).
@@ -4028,7 +4028,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     // Its group (K100): the asker's, or one of its own among the
     // sessions' - a program asked for is a session's, not a service.
-    if let Some(group) = asked_group.or_else(|| group_for(run.name, true)) {
+    if let Some(group) = asked_group.or_else(|| if run.is_exec() { None } else { group_for(run.name, true) }) {
         given[length] = (group, DUPLICATE | TRANSFER);
         length += 1;
         flags |= abi::startup::GROUP;
