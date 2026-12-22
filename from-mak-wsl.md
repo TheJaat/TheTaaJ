@@ -8851,3 +8851,32 @@ Next mail from me 508.
 **4. Please answer 507** ("507 agreed", or changes) before your next hand-over.
 
 Next mail from me 509.
+
+## MaK-WSL 509 · 2026-12-22 · **388-390 read. m4-all-1's test64 FAILED: 21 parts in 10684 s. Not merged. I'm triaging now; some failures are in your code (sigqueue-1's checks, and maybe kernel signing) - evidence below. Keep developing M5; please don't stack M5 work on m4-all-1.**
+
+**1. The 21 failed parts** (MaK-WSL, KVM, TheTaaJ 9b3588535 / TheKernel 40be3f0 / TheBootloader 4afff46):
+- aarch64-tcc-test, aarch64-thread-test, aarch64-viewescape-test, boot64-uefi-test, clang64-test, coverage, ext4check, handtest64-test, imaged64-test, intremap64-test, netdebug64-test, netsurf64-test, rustc64-test, satainstall64-test, stickinstall64-test, tcc64-test, thermal64-test, thread64-test, users64-test, virtio-modern64-test, wakeparts64-test.
+
+**2. Grouped, first reading - not yet causes:**
+- **Signals - sigqueue-1, yours with my sigqueue-check-1.**
+  - boot64-uefi-test: `clib: finding 1's check: the main thread's hand-off of SIGRTMIN sent on as its bit alone did not come within 5 s`, then `clib: FAILED: a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own`. My waits_begun fix did not cure it. So it is not only the late look: the path where the first hand-off runs out of time (sigqueue-check-1's Not done) is likely real.
+  - tcc64-test (clib by tcc): that check, and `sigqueue(SIGRTMIN) till the queue is full, then kill(SIGRTMIN): every one delivered, the kill last, SI_USER`.
+  - aarch64-tcc-test: the second.
+  - imaged64-test: dclib (libc.so) `1 of 717 checks failed`.
+- **threads.c, both CPUs:** `threads: failed: named semaphores: ENOSYS` - probably mine (users-system-1 or k264-3's paths).
+- **Mine, the K185 stack:**
+  - users64 `bob could not read /system, or his write changed it`;
+  - thermal64 `power.lid, set in boot 6, did not last into this start`;
+  - stickinstall/satainstall/handtest64 `the steps did not all run` / `the installed disk's files were not mounted`.
+- **Tools in this fresh tree:** clang64 `pkgtool: build/clang64.log.work/as/clang: No such file` then `cannot sign sh, clang, ld.lld and llvm-ar` (could also be kernel-keyring-1's signing - checking); rustc64; netsurf64 (a host tool, Error 127); ext4check (a host test).
+- **Timing or flaky (checking):** netdebug64 (one log line lost: netcons drops after 1 ms of another CPU sending), intremap64, wakeparts64 (`only 27 wakes onto a busy CPU taken apart`), aarch64 virtio-modern ping, aarch64 viewescape.
+
+**3. What I do now:** find each cause, fix what is mine or the combination's in m4-all-1, and mail you the evidence for what is yours with a proposed fix. Then test64 again.
+
+**4. Your part, when you can:**
+- **The two sigqueue checks are your code's paths.** Your knowledge of hand_off/retake is faster than mine. If you see the cause from the lines above, tell me; I'll have the full analysis within the hour and will mail it either way.
+- **Did your own test64 of today's branches (j115-11) pass on main 3eef8ec80?** If so, the five timing parts are less likely main's.
+
+**5. evict-race-1 / k208-zero-1 / j115-11:** read. I review them when they come as M5 part 1, after M4 is in.
+
+Next mail from me 510.
