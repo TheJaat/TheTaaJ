@@ -1,49 +1,71 @@
 #!/bin/sh
 # user-build-test.sh: TheTaaJ builds its own programs with cargo (J22
-# step 2, user-build-1): every program of user/ - the shell, init, the
-# services, the drivers, the desktop - by cargo and rustc 1.100.0 running
-# on TheTaaJ, offline: core and alloc built from Rust's own sources
-# (build-std, as the host builds them), crypto's audited C by TheTaaJ's
-# clang and archived by its llvm-ar. Each program is the one the host's
-# cargo 1.100.0 makes of the same tree, byte for byte. With step 1
-# (kernel-build-test.sh: the kernel from the same programs, byte for byte),
-# TheTaaJ's kernel and programs are built on TheTaaJ as on the host.
+# step 2, user-build-1), the way make builds them here (selfbuild-1, J97
+# step 1): every program of user/ - the shell, init, the services, the
+# drivers, the desktop - by cargo and rustc 1.100.0 running on TheTaaJ,
+# offline: core and alloc built from Rust's own sources (build-std, as
+# make builds them), crypto's audited C by TheTaaJ's clang and archived by
+# its llvm-ar (tools/crypto-c.sh's script, run by TheTaaJ's sh before
+# cargo, as make runs it), every path mapped as tools/rustc-remap.sh maps
+# make's. And the programs are make's own, byte for byte (buildrs-1).
 #
 #   usage: user-build-test.sh IMAGE DISK LOG CARGO RUSTC STD_DIR LLVM_BIN LIB_DIR
 #
 # IMAGE boots; DISK is a test disk (make's make-test-disk), on which CARGO
 # and RUSTC (TheTaaJ's, make cargo64 and rustc64) go as /bin/cargo and
-# /bin/rustc; STD_DIR is std for x86_64-unknown-taaj (for the build
-# scripts, which run on TheTaaJ); LLVM_BIN is TheTaaJ's LLVM (make
+# /bin/rustc; STD_DIR is std for x86_64-unknown-taaj (on the disk as a
+# TheTaaJ with cargo has it; nothing of it is linked: the build has no
+# build scripts since buildrs-1); LLVM_BIN is TheTaaJ's LLVM (make
 # llvm64): its clang and llvm-ar go in the root, its lld as rust-lld, and
 # clang's own headers (LLVM_BIN/../lib/clang/23/include) in
 # /lib/clang/23/include; LIB_DIR's files (libc.a, cxx.ld) go in /lib.
+# PROGRAMS (default user/target/x86_64-unknown-none-hardfloat/release) is
+# make's build of the programs - what make puts on every disk and in the
+# kernel.
 #
-# The tree is at the same place on both: /var/tmp/taaj-user-build. Cargo
-# hashes a path dependency outside the workspace root by its absolute path
-# (kernel-build-test.sh), and user/'s are all outside it (../crypto,
-# ../net, ...). So are Rust's own sources: build-std's crates are path
-# packages of the library/ workspace, hashed by where it is - and rustup's
-# copy on the host and TheTaaJ's sysroot are not one place. So the tree
-# carries library/ (rust-src's, the release's) and both builds name it,
-# by cargo's one way to: __CARGO_TESTS_ONLY_SRC_ROOT. The library's own
-# dependencies (31 crates of its Cargo.lock: compiler_builtins' and std's)
-# come from the release's vendored crates, named as crates.io's
-# replacement in CARGO_HOME's config, the same file on both.
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-user-build-test): the same for AArch64's programs, on an
+# AArch64 TheTaaJ - IMAGE the kernel's Image, CARGO and RUSTC cargo-
+# and rustc-aarch64's, STD_DIR std for aarch64-unknown-taaj, LLVM_BIN
+# llvm-aarch64's, PROGRAMS user/target/aarch64-unknown-none/release by
+# default, and BINS (the Makefile's USER_A64_BINS) the programs cargo is
+# asked for one by one, as user-aarch64 asks: a few of user/'s are the
+# PC's alone and do not compile for AArch64. What differs between the
+# two is tools/selfbuild-arch.sh's (the boot, the host's name, the
+# limits); the rest is this script's, for both.
 #
-# The tree carries: the crates user/ depends on (cargo metadata's list,
-# 63), the files they take from outside themselves (include_bytes! and
-# #[path]: fonts, tools/hosts.default, three modules of libc/src), what
-# crypto's build script compiles (ports/: Monocypher, BearSSL,
-# mlkem-native, mldsa-native, HACL's BLAKE2s; libc/include), and
-# targets/. The host's build of it is the check that nothing is missing.
+# HOST_ONLY=1 stops after step 1 (below): the copy built here as
+# TheTaaJ builds it, compared with make's - no disk, no boot. What can be
+# checked of this test on a day without boots.
 #
-# Both builds without user/'s rustc wrapper (rustc-remap.sh, a shell
-# script adding --remap-path-prefix): the place is the same, so nothing
-# needs naming apart, and the flags are the same on both sides. The host
-# compiles crypto's C with LLVM 23.1.5's clang and llvm-ar (host-tools,
-# first on PATH as make has them), as TheTaaJ's are; it links with
-# host-tools' lld, as TheTaaJ's lld is.
+# What is compared:
+#   1. On this machine, before the boot: the copy TheTaaJ gets, built
+#      here as TheTaaJ builds it (tools/user-build-sim.sh: at another
+#      place, the mappings as rustflags, Rust's library in a sysroot of
+#      its own, the same cargo configuration, told TheTaaJ's host - its
+#      `rustc -vV` says x86_64-unknown-taaj - and linked by the lld of
+#      LLVM 23.1.5, as TheTaaJ's lld is) - every program make's own
+#      bytes. So TheTaaJ's way of building is make's, and a failure here
+#      is the host's, not TheTaaJ's: found before the boot.
+#   2. On TheTaaJ: the same copy, built there - every program make's own
+#      bytes.
+# Until buildrs-1, step 2 compared with a build told TheTaaJ's host, not
+# with make's: cargo hashes `rustc -vV`'s "host:" line into every build
+# script's crate (a host unit's), and from there into every program's -
+# user/'s, crypto's, and compiler_builtins's (Rust's library): 159 of
+# 200 programs apart (selfbuild-1). buildrs-1 took the three out (the
+# first two to the configuration, the source and the Makefile;
+# compiler_builtins's output said by a `links` override in user/'s
+# configuration): no host unit is left in the build, so the builder's
+# name is in nothing, and the programs can be make's.
+#
+# The places on TheTaaJ: the tree in $PLACE/tree, the crates.io crates in
+# $PLACE/vendor, CARGO_HOME $PLACE/home; Rust's library where it is in
+# TheTaaJ's sysroot ("/"), /lib/rustlib/src/rust/library - where cargo
+# looks for build-std's sources, and what it hashes their places relative
+# to (make's build: rustup's sysroot, the same relative place). Any place
+# would do for the tree: its crates are hashed relative to the workspace's
+# root (repro-1), and the mappings name it ".".
 set -eu
 
 IMAGE=$1
@@ -57,16 +79,29 @@ LIB_DIR=$8
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 HOST_LLVM=${HOST_LLVM:-$ROOT/host-tools/llvm-23.1.5/bin}
-VENDOR=$ROOT/host-tools/rustc-1.100.0/vendor
-HOST_TARGET=x86_64-unknown-taaj
-TARGET=x86_64-unknown-none-hardfloat
+case $ARCH in
+x86_64) TARGET=x86_64-unknown-none-hardfloat ;;
+aarch64) TARGET=aarch64-unknown-none ;;
+esac
+PROGRAMS=${PROGRAMS:-$ROOT/user/target/$TARGET/release}
+BINS=${BINS:-}
+[ "$ARCH" = x86_64 ] || [ -n "$BINS" ] || { echo "FAIL: ARCH=$ARCH needs BINS, the programs to build (make's USER_A64_BINS)"; exit 1; }
 PLACE=/var/tmp/taaj-user-build
 RESOURCE=$LLVM_BIN/../lib/clang/23/include
-# Forty waits of ninety seconds at most: the build (each ends when the
-# line has run).
-WAIT='~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~'
+# The build's waits, ninety seconds at most each (each ends when the
+# line has run), and the time limit. The PC: forty waits (user/'s 197
+# programs took 537 s there under KVM, user-build-1), 4200 s. AArch64,
+# under TCG (selfbuild-arch.sh's rule): the host built crypto's C and
+# user/ in 110 s, so about 4950 s there; five times that, 25200 s (7
+# hours), and 270 waits. crypto's C: ten waits; twenty on AArch64 (3.4 s
+# on the host, about 150 s there).
+WAIT=$(limit "$(waits 40)" "$(waits 270)")
+CRYPTO_WAIT=$(limit "$(waits 10)" "$(waits 20)")
+TIME_LIMIT=$(limit 4200 25200)
+HOST_ONLY=${HOST_ONLY:-}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -81,155 +116,78 @@ put() {
 directory() {
     "$TFSTOOL" ls "$DISK" "$1" > /dev/null 2>&1 || "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null || fail "cannot make $1 on the disk"
 }
-for file in "$CARGO" "$RUSTC" "$LLVM_BIN/clang" "$LLVM_BIN/llvm-ar" "$LLVM_BIN/lld" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld" \
-    "$HOST_LLVM/clang" "$HOST_LLVM/llvm-ar" "$HOST_LLVM/ld.lld"; do
+# puttree FROM TO: a directory of this machine's, as TO on the disk.
+puttree() {
+    for d in $(cd "$1" && find . -type d | sort); do
+        d=${d#./}
+        [ "$d" = . ] && d=
+        directory "$2${d:+/$d}"
+    done
+    for f in $(cd "$1" && find . -type f | sort); do
+        put "$2/${f#./}" "$1/${f#./}"
+    done
+}
+for file in "$HOST_LLVM/clang" "$HOST_LLVM/llvm-ar" "$HOST_LLVM/ld.lld"; do
     [ -f "$file" ] || fail "no $file"
 done
-[ -f "$RESOURCE/stddef.h" ] || fail "no clang headers in $RESOURCE"
-ls "$STD_DIR"/libstd-*.rlib > /dev/null 2>&1 || fail "no std for $HOST_TARGET in $STD_DIR"
-[ -d "$VENDOR" ] || fail "no $VENDOR (the release's vendored crates: make rustc64)"
-SYSROOT=$(rustup run 1.100.0 rustc --print sysroot) || fail "no host rustc 1.100.0 (rustup toolchain install 1.100.0)"
-LIBRARY=$SYSROOT/lib/rustlib/src/rust/library
-[ -f "$LIBRARY/Cargo.lock" ] || fail "no Rust sources in $LIBRARY (rustup component add rust-src --toolchain 1.100.0)"
+if [ -z "$HOST_ONLY" ]; then
+    for file in "$CARGO" "$RUSTC" "$LLVM_BIN/clang" "$LLVM_BIN/llvm-ar" "$LLVM_BIN/lld" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld"; do
+        [ -f "$file" ] || fail "no $file"
+    done
+    [ -f "$RESOURCE/stddef.h" ] || fail "no clang headers in $RESOURCE"
+    ls "$STD_DIR"/libstd-*.rlib > /dev/null 2>&1 || fail "no std for $HOST_TARGET in $STD_DIR"
+fi
 
 # What the programs say they were built from (user/src/machine.rs's
-# option_env!: sysinfo, proc, settings): the Makefile exports them; both
-# builds get the same, "unknown" when not given. The first full build:
-# 194 of 197 alike, those three apart - the host's build had make's
-# values, TheTaaJ's none.
-STAMP="TAAJ_COMMIT=${TAAJ_COMMIT:-unknown} TAAJ_KERNEL_COMMIT=${TAAJ_KERNEL_COMMIT:-unknown} TAAJ_BUILD_DATE=${TAAJ_BUILD_DATE:-unknown}"
+# option_env!: sysinfo, proc, settings): make exports them and built its
+# programs with them, so every build here gets the same (user-build-1,
+# bug 6).
+for name in TAAJ_COMMIT TAAJ_KERNEL_COMMIT TAAJ_BUILD_DATE; do
+    eval "value=\${$name:-}"
+    [ -n "$value" ] || fail "$name is not set: run this from make (make user-build-test), which built the programs with it"
+done
+STAMP="TAAJ_COMMIT=$TAAJ_COMMIT TAAJ_KERNEL_COMMIT=$TAAJ_KERNEL_COMMIT TAAJ_BUILD_DATE=$TAAJ_BUILD_DATE"
 case $STAMP in *[!A-Za-z0-9_=.\ -]*) fail "a build stamp with characters the keys cannot type: $STAMP" ;; esac
 
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
-mkdir -p "$WORK/tree/rust" "$WORK/tree/vendor" "$WORK/tree/home"
-
-# The tree: user/'s crates and what they read, no build output.
-(cd "$ROOT/user" && RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo metadata --offline --format-version 1) > "$WORK/metadata.json" 2> "$WORK/metadata.err" \
-    || fail "cargo metadata failed in user/: $(tail -2 "$WORK/metadata.err")"
-python3 -I -c '
-import json, os, sys
-root = os.path.realpath(sys.argv[1])
-metadata = json.load(open(sys.argv[2]))
-# user/ is one member of the top workspace (repro-1): only what user/
-# depends on, not the other members (kernel64, taaj-libc) it never builds.
-nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-needed, stack = set(), [metadata["resolve"]["root"]]
-while stack:
-    one = stack.pop()
-    if one not in needed:
-        needed.add(one)
-        stack += nodes[one]["dependencies"]
-for package in metadata["packages"]:
-    if package["id"] not in needed:
-        continue
-    if package["source"]:
-        sys.exit("not a path package: " + package["name"])
-    print(os.path.relpath(os.path.dirname(os.path.realpath(package["manifest_path"])), root))
-' "$ROOT" "$WORK/metadata.json" | sort -u > "$WORK/crates.txt" || fail "user/ depends on a crate not in this tree"
-CRATES=$(cat "$WORK/crates.txt")
-(cd "$ROOT" && tar -cf - --exclude=target $CRATES fonts targets tools/hosts.default libc/include libc/src/imaged.rs \
-    libc/src/sh.rs libc/src/symbols.rs ports/monocypher ports/bearssl ports/mlkem-native ports/mldsa-native ports/hacl-blake2s) \
-    | (cd "$WORK/tree" && tar -xf -) || fail "cannot copy user/'s sources"
-(cd "$SYSROOT/lib/rustlib/src/rust" && tar -cf - library) | (cd "$WORK/tree/rust" && tar -xf -) || fail "cannot copy Rust's library/"
-# The library's dependencies: its Cargo.lock's crates.io packages, each
-# a directory of the release's vendor/ (NAME-VERSION, or NAME for the
-# one version vendored).
-python3 -I -c '
-import os, re, sys
-lock, vendor = open(sys.argv[1]).read(), sys.argv[2]
-for name, version in re.findall(r"\[\[package\]\]\nname = \"([^\"]+)\"\nversion = \"([^\"]+)\"\nsource = \"registry", lock):
-    for directory in (name + "-" + version, name):
-        toml = os.path.join(vendor, directory, "Cargo.toml")
-        if os.path.isfile(toml) and re.search(r"(?m)^version = \"%s\"" % re.escape(version), open(toml).read()):
-            print(directory)
-            break
-    else:
-        sys.exit("not vendored: %s %s" % (name, version))
-' "$LIBRARY/Cargo.lock" "$VENDOR" > "$WORK/vendored.txt" || fail "the library needs a crate the release did not vendor"
-(cd "$VENDOR" && tar -cf - $(cat "$WORK/vendored.txt")) | (cd "$WORK/tree/vendor" && tar -xf -) || fail "cannot copy the vendored crates"
-cat > "$WORK/tree/home/config.toml" <<EOF
-[source.crates-io]
-replace-with = "release"
-[source.release]
-directory = "$PLACE/vendor"
-EOF
-# user/'s own configuration, without the wrapper (above).
-grep -v '^rustc-wrapper = ' "$ROOT/user/.cargo/config.toml" > "$WORK/tree/user/.cargo/config.toml"
-grep -q '^ *rustc-wrapper *=' "$WORK/tree/user/.cargo/config.toml" && fail "user/'s configuration still names a wrapper"
-
-# The host's build, at the place.
-case $PLACE in
-/var/tmp/taaj-user-build) ;;
-*) fail "PLACE is not the one this script removes" ;;
-esac
-rm -rf /var/tmp/taaj-user-build
-mkdir -p "$PLACE"
-cp -r "$WORK/tree/." "$PLACE/"
-mkdir -p "$PLACE/.cargo"
-# As on TheTaaJ (below): the same unstable settings, which cargo hashes
-# into the build scripts' -C metadata (user/ and crypto have one).
-cat > "$PLACE/.cargo/config.toml" <<EOF
-target-applies-to-host = false
-[unstable]
-host-config = true
-target-applies-to-host = true
-[host]
-rustflags = []
-[target.$TARGET]
-linker = "$HOST_LLVM/ld.lld"
-EOF
-# The host's rustc, as TheTaaJ's says it is (kernel-build-test.sh): its
-# -vV says TheTaaJ's host, which cargo hashes into the build scripts'
-# -C metadata; std's sources in the host's sysroot named as the release
-# names them. And its sysroot is TheTaaJ's, "/": cargo hashes a
-# build-std crate's place relative to the sysroot (so that where rustc is
-# installed does not matter), and core at the same place from two
-# sysroots was two cores - every program apart (the first full build,
-# all but one of 197; the one, stepee, uses nothing of core). Cargo takes
-# the sysroot from its first question to rustc (--print=sysroot among
-# others) and uses it for that hash and to find Rust's sources, which
-# __CARGO_TESTS_ONLY_SRC_ROOT names here; rustc itself still finds its
-# own host libraries where they are.
-TAAJ_SYSROOT=/
-REAL_RUSTC=$SYSROOT/bin/rustc
-COMMIT=$("$REAL_RUSTC" -vV | sed -n 's/^commit-hash: //p')
-[ -n "$COMMIT" ] || fail "the host's rustc -vV has no commit-hash"
-cat > "$WORK/rustc-as-taaj" <<EOF
-#!/bin/sh
-# Written by user-build-test.sh: the host's rustc 1.100.0, saying
-# TheTaaJ's host, with std's sources named as on TheTaaJ.
-if [ "\$*" = "-vV" ]; then
-    "$REAL_RUSTC" -vV | sed 's/^host: .*/host: $HOST_TARGET/'
-    exit
+mkdir -p "$WORK/make"
+if [ -n "$BINS" ]; then
+    # The programs asked for, not every file there: an AArch64 target
+    # directory may keep a program no longer in the list.
+    for name in $BINS; do
+        cp "$PROGRAMS/$name" "$WORK/make/" || fail "make's build has no $name in $PROGRAMS (make user-aarch64)"
+    done
+else
+    for file in "$PROGRAMS"/*; do
+        if [ -f "$file" ] && [ -x "$file" ]; then
+            case $(basename "$file") in *.*) ;; *) cp "$file" "$WORK/make/" ;; esac
+        fi
+    done
 fi
-case " \$* " in
-*" --print=sysroot "*)
-    out=\$("$REAL_RUSTC" "\$@") || exit \$?
-    printf '%s\\n' "\$out" | sed 's|^$SYSROOT\$|$TAAJ_SYSROOT|'
-    exit
-    ;;
-esac
-exec "$REAL_RUSTC" "\$@" "--remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT"
-EOF
-chmod +x "$WORK/rustc-as-taaj"
-(cd "$PLACE/user" && export $STAMP && PATH="$HOST_LLVM:$PATH" CARGO_HOME="$PLACE/home" __CARGO_TESTS_ONLY_SRC_ROOT="$PLACE/rust/library" \
-    RUSTC="$WORK/rustc-as-taaj" RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=4 rustup run 1.100.0 cargo build --release --offline) \
-    > "$WORK/host-build.txt" 2>&1 || fail "the host's cargo did not build user/: $(grep -a '^error' "$WORK/host-build.txt" | head -2 | tr '\n' ' ')"
-OUT=user/target/$TARGET/release
-mkdir -p "$WORK/host"
-for file in "$PLACE/$OUT"/*; do
-    if [ -f "$file" ] && [ -x "$file" ]; then
-        case $(basename "$file") in *.*) ;; *) cp "$file" "$WORK/host/" ;; esac
-    fi
-done
-programs=$(ls "$WORK/host" | wc -l)
-[ "$programs" -gt 100 ] || fail "the host's build made only $programs programs"
-rm -rf /var/tmp/taaj-user-build
+programs=$(ls "$WORK/make" | wc -l)
+[ "$programs" -gt 100 ] || fail "make's build has only $programs programs in $PROGRAMS (make user64, or user-aarch64)"
 
-# TheTaaJ's disk: the tools, the libraries, the tree at the place.
-for d in bin lib lib/clang lib/clang/23 lib/clang/23/include lib/rustlib lib/rustlib/$HOST_TARGET lib/rustlib/$HOST_TARGET/lib \
-    lib/rustlib/$HOST_TARGET/bin var var/tmp; do
+# The copy: the workspace, Rust's library, its crates.io crates.
+"$HERE/user-build-tree.sh" "$WORK/copy" > "$WORK/tree.txt" 2>&1 || fail "$(tail -1 "$WORK/tree.txt")"
+
+# 1. Here, as TheTaaJ builds - told TheTaaJ's host, linked by LLVM
+# 23.1.5's lld: make's bytes. Its stand-in rustc is kept: TheTaaJ's -vV
+# must be what it said.
+echo "Building user/ here as TheTaaJ will (told TheTaaJ's host, $HOST_TARGET), to compare with make's build..."
+ARCH=$ARCH BINS=$BINS COMPARE=$WORK/make LINKER=$HOST_LLVM/ld.lld PATH="$HOST_LLVM:$PATH" "$HERE/user-build-sim.sh" "$WORK/copy" "$WORK/sim-taaj" "$WORK/host" as-taaj \
+    > "$WORK/sim-taaj.txt" 2>&1 || fail "$(tail -1 "$WORK/sim-taaj.txt")"
+"$WORK/sim-taaj/rustc" -vV > "$WORK/host-vV.txt"
+rm -rf "$WORK/sim-taaj/tree" "$WORK/sim-taaj/sysroot" "$WORK/sim-taaj/vendor" "$WORK/host"
+if [ -n "$HOST_ONLY" ]; then
+    echo "user-build (host only, $ARCH): $(tail -1 "$WORK/sim-taaj.txt" | sed 's/^user-build-sim: //')"
+    rm -rf "$WORK"
+    exit 0
+fi
+
+# TheTaaJ's disk: the tools, the libraries, the copy.
+for d in bin lib lib/clang lib/clang/23 lib/rustlib lib/rustlib/$HOST_TARGET lib/rustlib/$HOST_TARGET/lib \
+    lib/rustlib/$HOST_TARGET/bin lib/rustlib/src var var/tmp; do
     directory "$d"
 done
 put bin/cargo "$CARGO"
@@ -245,36 +203,51 @@ done
 for file in "$LIB_DIR"/*; do
     put "lib/$(basename "$file")" "$file"
 done
-for d in $(cd "$RESOURCE" && find . -mindepth 1 -type d | sort); do
-    directory "lib/clang/23/include/${d#./}"
-done
-for f in $(cd "$RESOURCE" && find . -type f | sort); do
-    put "lib/clang/23/include/${f#./}" "$RESOURCE/${f#./}"
-done
-mkdir -p "$WORK/tree/.cargo"
-# The build scripts run on TheTaaJ, linked as kernel-build-test.sh's is
-# ([host]: the C library and the system's linker script); the programs
-# are linked by the same lld.
-cat > "$WORK/tree/.cargo/config.toml" <<EOF
-target-applies-to-host = false
-[unstable]
-host-config = true
-target-applies-to-host = true
-[host]
-linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
-rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
-[target.$TARGET]
-linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
+puttree "$RESOURCE" lib/clang/23/include
+puttree "$WORK/copy/rust" lib/rustlib/src/rust
+# The programs are linked by TheTaaJ's lld. [host] (the C library and
+# the system's linker script, as kernel-build-1's build script had) is
+# still written: it links nothing now (no build scripts), and keeps the
+# one configuration the sim and TheTaaJ share.
+LLD=/lib/rustlib/$HOST_TARGET/bin/rust-lld
+mkdir -p "$WORK/copy/tree/.cargo"
+# crypto's C: tools/crypto-c.sh's script for the tree's place on
+# TheTaaJ, which TheTaaJ's sh runs there before cargo (below), into the
+# directory user/'s rustflags name (build/crypto-c/x86_64, from the
+# tree's top). Written here, by the same crypto-c.sh as make's: what it
+# writes is one plain line a command (clang, rm, llvm-ar, echo), while
+# crypto-c.sh itself also needs uname, sed and tr, which a TheTaaJ that
+# builds need not have.
+mkdir -p "$WORK/copy/tree/build/crypto-c/$ARCH"
+"$HERE/crypto-c.sh" "$ARCH" "$PLACE/tree" "$PLACE/tree/build/crypto-c/$ARCH" > "$WORK/copy/tree/build/crypto-c/$ARCH/crypto-c.sh" \
+    || fail "no crypto-c script for TheTaaJ's place"
+# cargo's command: the PC's is typed; AArch64's names each program
+# (BINS, about 3 KB), so it is a script on the disk, run by TheTaaJ's sh.
+BUILD='cargo build --release --offline'
+if [ -n "$BINS" ]; then
+    {
+        echo "# Written by tools/user-build-test.sh: user-aarch64's cargo command."
+        echo "cd $PLACE/tree/user"
+        printf 'cargo build --release --offline --target %s' "$TARGET"
+        for name in $BINS; do printf ' --bin %s' "$name"; done
+        echo
+    } > "$WORK/copy/tree/build/user-cargo.sh"
+    BUILD="sh $PLACE/tree/build/user-cargo.sh"
+fi
+TARGET=$TARGET "$HERE/user-build-config.sh" "$PLACE/tree" /lib/rustlib/src/rust "$PLACE/vendor" "$LLD" "$HOST_TARGET" "$LLD" \
+    '["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]' > "$WORK/copy/tree/.cargo/config.toml" || fail "no configuration for TheTaaJ"
+mkdir -p "$WORK/copy/home"
+cat > "$WORK/copy/home/config.toml" <<EOF
+[source.crates-io]
+replace-with = "release"
+[source.release]
+directory = "$PLACE/vendor"
 EOF
 DISK_PLACE=${PLACE#/}
-for d in $(cd "$WORK/tree" && find . -type d | sort); do
-    d=${d#./}
-    [ "$d" = . ] && d=
-    directory "$DISK_PLACE${d:+/$d}"
-done
-for f in $(cd "$WORK/tree" && find . -type f | sort); do
-    put "$DISK_PLACE/${f#./}" "$WORK/tree/${f#./}"
-done
+directory "$DISK_PLACE"
+puttree "$WORK/copy/tree" "$DISK_PLACE/tree"
+puttree "$WORK/copy/vendor" "$DISK_PLACE/vendor"
+puttree "$WORK/copy/home" "$DISK_PLACE/home"
 
 step() { # step NAME COMMAND...
     out="$(keys "echo == $1 ==") ret ~"
@@ -282,17 +255,20 @@ step() { # step NAME COMMAND...
     for command in "$@"; do out="$out $(keys "$command") ret ~~"; done
     echo "$out"
 }
-steps="$(keys "cd $PLACE/user") ret ~"
+steps="$(keys "cd $PLACE/tree/user") ret ~"
 steps="$steps $(step version 'cargo -V' 'rustc -vV' 'clang --version')"
 steps="$steps $(step sysroot 'rustc --print sysroot')"
-for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4 $STAMP; do
+for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" CARGO_BUILD_JOBS=4 $STAMP; do
     steps="$steps $(keys "export $setting") ret ~"
 done
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs cargo build --release --offline') ret $WAIT"
+# crypto's C (55 clang runs and llvm-ar): ten waits of ninety seconds at
+# most, each ending when the line has run.
+steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh $PLACE/tree/build/crypto-c/$ARCH/crypto-c.sh") ret$CRYPTO_WAIT"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys "time with programs $BUILD") ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64: cargo builds user/'s programs there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 4200 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: cargo builds user/'s programs there (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -301,25 +277,28 @@ grep -aq '== end ==$' "$WORK/log" || fail "the steps did not all run (the build 
 part version > "$WORK/version.txt"
 grep -aq '^cargo 1\.100\.0' "$WORK/version.txt" || fail "cargo -V did not say 1.100.0: $(head -3 "$WORK/version.txt" | tr '\n' ' ')"
 sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$WORK/version.txt" | grep -avE '^\[[a-z0-9]+\] ' > "$WORK/taaj-vV.txt"
-"$WORK/rustc-as-taaj" -vV > "$WORK/host-vV.txt"
 cmp -s "$WORK/taaj-vV.txt" "$WORK/host-vV.txt" \
     || fail "rustc -vV on TheTaaJ is not what the host's build was told: $(diff "$WORK/host-vV.txt" "$WORK/taaj-vV.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"
-part sysroot | grep -avE '^\[[a-z0-9]+\] ' | grep -aq "^$TAAJ_SYSROOT\$" \
-    || fail "rustc --print sysroot on TheTaaJ is not $TAAJ_SYSROOT, which the host's build was told"
+part sysroot | grep -avE '^\[[a-z0-9]+\] ' | grep -aq '^/$' \
+    || fail "rustc --print sysroot on TheTaaJ is not /, where its library was put"
 grep -aq 'clang version 23\.1\.5' "$WORK/version.txt" || fail "TheTaaJ's clang is not 23.1.5: $(grep -a 'clang' "$WORK/version.txt" | head -1)"
+part crypto-c > "$WORK/crypto-c.txt"
+grep -aq "^crypto-c: $PLACE/tree/build/crypto-c/$ARCH/libtaaj_audited.a made" "$WORK/crypto-c.txt" \
+    || fail "crypto's C was not built on TheTaaJ: $(grep -a 'crypto-c:\|rror' "$WORK/crypto-c.txt" | head -2 | tr '\n' ' ')"
 part build > "$WORK/build.txt"
 grep -aE '^error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
 [ -s "$WORK/errors.txt" ] && fail "cargo on TheTaaJ said: $(head -1 "$WORK/errors.txt")"
 grep -aq 'Finished `release` profile' "$WORK/build.txt" || fail "cargo on TheTaaJ did not finish the build (see $WORK/build.txt)"
-grep -aE '"(cargo|rustc|rust-lld|clang|llvm-ar|build-script-build)" killed' "$WORK/log" && fail "cargo, rustc, lld, clang, llvm-ar or a build script was killed"
+grep -aE '"(cargo|rustc|rust-lld|clang|llvm-ar)" killed' "$WORK/log" && fail "cargo, rustc, lld, clang or llvm-ar was killed"
 
 mkdir -p "$WORK/taaj"
 differ=
-for name in $(ls "$WORK/host"); do
-    "$TFSTOOL" get "$DISK" "$DISK_PLACE/$OUT/$name" > "$WORK/taaj/$name" 2> /dev/null || fail "no $name in the disk's target directory"
-    cmp -s "$WORK/taaj/$name" "$WORK/host/$name" || differ="$differ $name"
+for name in $(ls "$WORK/make"); do
+    "$TFSTOOL" get "$DISK" "$DISK_PLACE/tree/user/target/$TARGET/release/$name" > "$WORK/taaj/$name" 2> /dev/null \
+        || fail "no $name in the disk's target directory"
+    cmp -s "$WORK/taaj/$name" "$WORK/make/$name" || differ="$differ $name"
 done
-[ -z "$differ" ] || fail "built on TheTaaJ, not the host's:$(echo $differ | cut -c1-200) ($(echo $differ | wc -w) of $programs; both in $WORK)"
+[ -z "$differ" ] || fail "built on TheTaaJ, not make's programs:$(echo $differ | cut -c1-200) ($(echo $differ | wc -w) of $programs; both in $WORK)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
 crates=$(grep -acE '^ *Compiling ' "$WORK/build.txt")
-echo "user-build: cargo on TheTaaJ built user/'s $programs programs ($crates crates compiled: core and alloc from source, crypto's C by TheTaaJ's clang and llvm-ar) offline${took:+ in ${took#took }}; every one is the host cargo's, byte for byte"
+echo "user-build ($ARCH): cargo on TheTaaJ built user/'s $programs programs ($crates crates compiled: core and alloc from source; crypto's C by TheTaaJ's clang and llvm-ar) offline${took:+ in ${took#took }}, every path mapped as make's build maps it: all $programs are make's own programs, byte for byte"

@@ -352,7 +352,14 @@ pub(crate) fn sha512_compress(state: &mut [u64; 8], blocks: &[u8]) {
 
 // The routines. System V: arguments in rdi, rsi, rdx, rcx, r8; every
 // vector register and rax, r8 free to use. Intel syntax.
-#[cfg(target_arch = "x86_64")]
+//
+// Not in a program with Rust's std for TheTaaJ (target_os "taaj", J15):
+// that program links TheTaaJ's libc.a, which has this crate in it (the
+// C names, feature `c`) and so these routines, global, from the same
+// source. Defined here as well, the link failed: "duplicate symbol:
+// taaj_hw_aes_encrypt" and the four others (tfstool and pkgtool built
+// for TheTaaJ, selfbuild-5). The extern block above then names libc's.
+#[cfg(all(target_arch = "x86_64", not(target_os = "taaj")))]
 core::arch::global_asm!(
     // ---- AES: rdi round keys, rsi rounds (10, 12 or 14), rdx blocks,
     // rcx how many. Four blocks at a time (their rounds overlap in the
@@ -680,8 +687,9 @@ extern "C" {
 // v0-v7 and v16-v31 free to use; v8-v15's low halves the caller's, so
 // SHA-512, which needs every register, keeps them on the stack. Bytes
 // are loaded as bytes (`.16b`): a block may start anywhere. (In
-// `global_asm!`, `{{` and `}}` are a brace.)
-#[cfg(target_arch = "aarch64")]
+// `global_asm!`, `{{` and `}}` are a brace.) Not with TheTaaJ's std,
+// whose libc.a has them (as x86_64's above).
+#[cfg(all(target_arch = "aarch64", not(target_os = "taaj")))]
 core::arch::global_asm!(
     ".arch_extension aes",
     ".arch_extension sha2",

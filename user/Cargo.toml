@@ -101,6 +101,3 @@ users = { path = "../users" }
 # The profiles are in .cargo/config.toml (repro-1): this crate is a
 # member of the workspace at the tree's top (../Cargo.toml says why),
 # and a member's own [profile] would be ignored.
-
-[build-dependencies]
-servicefile = { path = "../servicefile" }

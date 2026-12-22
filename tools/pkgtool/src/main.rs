@@ -38,10 +38,15 @@
 //! trusted as hybrid never takes Ed25519 alone.
 //!
 //! Signed with the audited libraries (K177), as real secrets must be.
+//!
+//! `TAAJ_REPRODUCIBLE=1` (repro-2, tfstool's src/repro.rs): the same
+//! packages, lists and indexes from the same inputs - ML-DSA signs with
+//! FIPS 204's deterministic variant (rnd all zeros) instead of hedged,
+//! and an index's time is SOURCE_DATE_EPOCH, not the host's clock. A new
+//! key (`key`) is random in either mode: a build is given its key.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::process::ExitCode;
 
 use crypto::Audited;
@@ -49,13 +54,30 @@ use pkg::{Entry, Header, Kind, Need, Policy, PublicKey, Signer, Version};
 use taajfs::format::TYPE_DIR;
 use taajfs::volume::{Error as FsError, Volume};
 use tfstool::device::FileDevice;
+use tfstool::repro::Mode;
 use tfstool::sealed::Disk;
 
 /// Where an image keeps what each package put there (pkg::RECORDS).
 const RECORDS: &str = pkg::RECORDS;
 
+/// The reproducible mode or not (repro-2), read once by main.
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+fn repro_mode() -> Mode {
+    MODE.get().copied().unwrap_or(Mode::Ordinary)
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match Mode::from_env() {
+        Ok(mode) => {
+            let _ = MODE.set(mode);
+        }
+        Err(message) => {
+            eprintln!("pkgtool: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -150,9 +172,26 @@ impl Options {
     }
 }
 
-/// `out` filled from the host's random source.
+/// ML-DSA's rnd for one signature: fresh random bytes (hedged signing,
+/// FIPS 204's default), or zeros in the reproducible mode (its
+/// deterministic variant; repro::Mode::signing_rnd says why that is
+/// safe). An Ed25519 key does not use it: its signatures are the same
+/// bytes for one message in either mode.
+fn signing_rnd() -> Result<[u8; 32], String> {
+    match repro_mode().signing_rnd() {
+        Some(rnd) => Ok(rnd),
+        None => {
+            let mut rnd = [0u8; 32];
+            random(&mut rnd)?;
+            Ok(rnd)
+        }
+    }
+}
+
+/// `out` filled from the system's random source (tfstool::random:
+/// /dev/urandom on the host, getrandom on TheTaaJ).
 fn random(out: &mut [u8]) -> Result<(), String> {
-    fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(out)).map_err(|error| format!("no random bytes: {error}"))
+    tfstool::random::fill(out).map_err(|error| format!("no random bytes: {error}"))
 }
 
 /// A private key's file: an Ed25519 seed (32 bytes) or a hybrid key's
@@ -211,9 +250,9 @@ struct Contents {
 impl Contents {
     fn build(&self, key: &Signer) -> Result<Vec<u8>, String> {
         let entries: Vec<Entry> = self.entries.iter().map(|(kind, mode, path, bytes)| Entry { kind: *kind, mode: *mode, path, bytes }).collect();
-        // ML-DSA's rnd: hedged signing (FIPS 204), fresh for each package.
-        let mut rnd = [0u8; 32];
-        random(&mut rnd)?;
+        // ML-DSA's rnd: hedged signing (FIPS 204), fresh for each
+        // package - zeros in the reproducible mode (signing_rnd).
+        let rnd = signing_rnd()?;
         pkg::build::<Audited>(&self.header, &self.manifest, &entries, key, &rnd).map_err(|error| format!("{}: {error}", self.header.name))
     }
 }
@@ -380,7 +419,14 @@ fn repo(arguments: &[String]) -> Result<(), String> {
             Err(error) => return Err(format!("{index_path}: {error}")),
         },
     };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the host's clock is before 1970")?.as_secs();
+    // The index's time: the host's clock, or SOURCE_DATE_EPOCH in the
+    // reproducible mode - its expiry (7 days by default) then counts from
+    // the commit, so an index made long after it may be expired at once:
+    // a published repository is made in the ordinary mode, or with --until.
+    let now = match repro_mode().fixed_time() {
+        Some(nanoseconds) => nanoseconds / 1_000_000_000,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "the host's clock is before 1970")?.as_secs(),
+    };
     let expires = match (options.one("expires")?, options.one("until")?) {
         (Some(_), Some(_)) => return Err(String::from("--expires or --until, not both")),
         (_, Some(text)) => text.parse::<u64>().map_err(|_| format!("--until {text}: seconds since 1970"))?,
@@ -416,8 +462,7 @@ fn repo(arguments: &[String]) -> Result<(), String> {
         packages.push(listed);
     }
     let index = pkg::repo::Index { repository: name.to_string(), sequence, expires, packages };
-    let mut rnd = [0u8; 32];
-    random(&mut rnd)?;
+    let rnd = signing_rnd()?;
     let bytes = pkg::repo::build::<Audited>(&index, &key, &rnd);
     let part = format!("{index_path}.part");
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;
@@ -449,8 +494,7 @@ fn sign_bin(arguments: &[String]) -> Result<(), String> {
     }
     let count = programs.len();
     let list = pkg::programs::Programs::new(programs).ok_or("more programs than a list may name")?;
-    let mut rnd = [0u8; 32];
-    random(&mut rnd)?;
+    let rnd = signing_rnd()?;
     let bytes = pkg::programs::build::<Audited>(&list, &key, &rnd);
     let part = format!("{out}.part");
     fs::write(&part, &bytes).map_err(|error| format!("{part}: {error}"))?;

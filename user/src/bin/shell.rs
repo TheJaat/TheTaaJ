@@ -159,8 +159,8 @@ const RAW_KEYS_MAX: usize = 16;
 
 // What each program on the disk is given when run by name (K105): its
 // manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
-// program's name and its text. A program without one is given nothing.
-include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+// program's name and its text (user/manifests/list.rs). Without one, none.
+include!("../../manifests/list.rs");
 
 /// The names `name`'s manifest gives it: each as (its name for it, the
 /// registry's). None if it has none, or one the shell cannot read.

@@ -1,7 +1,7 @@
 //! The audited libraries beside ours (K177): Monocypher 4.0.3 and the
 //! parts of BearSSL 0.6 the crate uses (ports/monocypher, ports/bearssl;
 //! their UPSTREAM files say what was copied and from where), compiled by
-//! build.rs and reached through c/audited.c's flat interface.
+//! tools/crypto-c.sh and reached through c/audited.c's flat interface.
 //!
 //! | Algorithm | From |
 //! |---|---|
@@ -15,7 +15,7 @@
 //! | ML-KEM-768 | mlkem-native (mlkem-2, ports/mlkem-native): the native AArch64 backends there; on x86_64 its AVX2 backends where the CPU has AVX2 and the kernel saves YMM, else the portable C (pq-avx2-1; `mlkem_backend`) |
 //! | ML-DSA-65 | mldsa-native (mldsa-2, ports/mldsa-native): the same choice of backends (`mldsa_backend`) |
 //!
-//! **Two builds on x86_64** (pq-avx2-1). build.rs compiles mlkem-native
+//! **Two builds on x86_64** (pq-avx2-1). crypto-c.sh compiles mlkem-native
 //! and mldsa-native twice there: portable, and with -mavx2 under the
 //! prefixes `taaj_mlkem_avx2_` and `taaj_mldsa_avx2_`. The second's C is
 //! vectorised by the compiler as well as its assembly, so it must not
@@ -36,7 +36,7 @@ use alloc::vec;
 use crate::argon2::Params;
 use crate::suite::Suite;
 use crate::Error;
-
+#[link(name = "taaj_audited", kind = "static")] // tools/crypto-c.sh's, build/crypto-c/KIND (crypto/Cargo.toml)
 extern "C" {
     fn __taaj_audited_sha256(out: *mut u8, data: *const u8, length: usize);
     fn __taaj_audited_sha512(out: *mut u8, data: *const u8, length: usize);

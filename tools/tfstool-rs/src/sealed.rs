@@ -8,9 +8,6 @@
 //! key made from it, the tag); here the same form, made with the key
 //! file's key. So a volume made here opens on TheTaaJ with the same key.
 
-use std::fs::File;
-use std::io::Read;
-
 use crypto::{Audited, Suite};
 use keyring::Secret;
 use taajfs::device::{BlockDevice, DeviceError};
@@ -115,7 +112,7 @@ impl Crypto for HostCrypto {
     }
 
     fn random(&mut self, out: &mut [u8]) {
-        File::open("/dev/urandom").and_then(|mut f| f.read_exact(out)).expect("the host's random bytes");
+        crate::random::fill(out).expect("the system's random bytes");
     }
 }
 

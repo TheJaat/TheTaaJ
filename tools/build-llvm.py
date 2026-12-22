@@ -8,7 +8,8 @@
     CXXFLAGS  clang's flags for a TheTaaJ C++ program, include paths and
               all (TAAJ_LLVM_CXXFLAGS in the Makefile)
     CFLAGS    the same for C (LLVM has a few C files: BLAKE3)
-    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, llvm-ar, clang, lld, lldb;
+    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, llvm-ar,
+              llvm-objcopy, llvm-nm, clang, lld, lldb;
               or lib:NAME, a library (lib:X86CodeGen, lib:ipo) and those it
               needs, archived as OUT/lib/libLLVMNAME.a too and linked into
               nothing: rustc's LLVM (J21, tools/build-rustc.sh)
@@ -30,7 +31,8 @@ libraries are found in its CMakeLists.txt files as LLVM's are, and
 its TableGen jobs are run with the host's clang-tblgen of the same
 release (CLANG_TBLGEN), from tools/build-host-llvm.sh. A directory of Clang's is named here as LLVM's
 are, from ports/llvm/llvm: "../clang/lib/AST". lld (ports/llvm/lld)
-likewise, with only its ELF linker: "../lld/ELF". And LLDB
+likewise, with its ELF linker ("../lld/ELF") and, since selfbuild-3, its
+COFF one ("../lld/COFF": lld-link, which links the UEFI loaders). And LLDB
 (ports/llvm/lldb, K262): its libraries are add_lldb_library's, its
 TableGen jobs lldb_tablegen's, run with the host's lldb-tblgen
 (LLDB_TBLGEN, tools/build-host-lldb-tblgen.sh); and since which files
@@ -102,15 +104,23 @@ TOOL_DIRECTORIES = {
     # The archiver (user-build-1): a build script making a C library -
     # crypto's - needs one, as make does for C.
     "llvm-ar": "tools/llvm-ar",
+    # The C library's build (selfbuild-2): libc.a is the Rust half with
+    # its soft-float helpers made local (llvm-objcopy) and only the
+    # support members a C program can reach (tools/thin-archive.*,
+    # which reads the symbols with llvm-nm).
+    "llvm-objcopy": "tools/llvm-objcopy",
+    "llvm-nm": "tools/llvm-nm",
     "llc": "tools/llc",
     "clang": "../clang/tools/driver",
     "lld": "../lld/tools/lld",
     "lldb": "../lldb/tools/driver",
 }
 # Libraries a tool's CMakeLists.txt names that are not in ports/llvm:
-# lld's linkers for Windows, Apple and WebAssembly (TheTaaJ's lld.cpp
-# offers only the ELF one).
-LEFT_OUT = {"lldcoff", "lldmingw", "lldmacho", "lldwasm"}
+# lld's MinGW driver and its linkers for Apple and WebAssembly
+# (TheTaaJ's lld.cpp offers the ELF linker, and lld-link, the COFF one:
+# selfbuild-3, J97 - TheTaaJ links its own UEFI loaders, BOOTX64.EFI
+# and BOOTAA64.EFI, as the host's lld-link does).
+LEFT_OUT = {"lldmingw", "lldmacho", "lldwasm"}
 EXTRA_LIBRARIES = {"llvm-tblgen": ["TableGenBasic", "TableGenCommon"]}
 
 # Libraries CMake makes OBJECT libraries: their objects are linked
@@ -121,10 +131,12 @@ EXTRA_LIBRARIES = {"llvm-tblgen": ["TableGenBasic", "TableGenCommon"]}
 OBJECT_LIBRARIES = {"TableGenBasic", "TableGenCommon"}
 
 # The directories whose CMakeLists.txt declare libraries.
-SCAN = ["lib", "utils/TableGen", "../clang/lib", "../lld/Common", "../lld/ELF", "../lldb/source"]
+SCAN = ["lib", "utils/TableGen", "../clang/lib", "../lld/Common", "../lld/ELF", "../lld/COFF", "../lldb/source"]
 # And those whose CMakeLists.txt hold only TableGen jobs (or a tool's:
 # the lldb driver's options).
-SCAN_TABLEGEN = ["include", "../clang/include", "../lldb/tools/driver"]
+# llvm-objcopy's and llvm-nm's options are TableGen jobs of their own
+# directories, as the lldb driver's.
+SCAN_TABLEGEN = ["include", "../clang/include", "../lldb/tools/driver", "tools/llvm-objcopy", "tools/llvm-nm"]
 
 # The targets built, and the parts of each that "AllTargets..." means.
 TARGETS = ["X86", "AArch64"]
@@ -656,6 +668,15 @@ def tool_of(directory, name):
     return found
 
 
+def tool_depends_of(directory, name):
+    """The targets named after DEPENDS in a tool's add_llvm_tool:
+    llvm-objcopy's options (ObjcopyOptsTableGen, ...), intrinsics_gen."""
+    for call, words, _ in expanded(cmake_calls(os.path.join(LLVM, directory, "CMakeLists.txt"))):
+        if call == "add_llvm_tool" and words and words[0] == name:
+            return sections(words[1:]).get("DEPENDS", [])
+    return []
+
+
 def tablegen_jobs(directory):
     """The tablegen(LLVM out.inc flags...) lines of a directory, as
     (td file, output, flags)."""
@@ -921,9 +942,12 @@ def main():
         libraries = components.closure(links + EXTRA_LIBRARIES.get(name, []))
         wanted[name] = (sources, libraries)
         needed += [library for library in libraries if library not in needed]
-        # The TableGen a tool's own sources include (lldb's Options.inc).
-        for target in components.tool_depends.get(name, []):
-            tool_tablegen.append(components.tablegen[target])
+        # The TableGen a tool's own sources include (lldb's Options.inc;
+        # llvm-objcopy's and llvm-nm's, named in add_llvm_tool's DEPENDS).
+        for target in components.tool_depends.get(name, []) + tool_depends_of(TOOL_DIRECTORIES[name], name):
+            if target in components.tablegen and target != "intrinsics_gen" \
+                    and components.tablegen[target] not in tool_tablegen:
+                tool_tablegen.append(components.tablegen[target])
     for name in only_libraries:
         if name.lower() not in components.by_name:
             fail("no such library: " + name)
@@ -990,8 +1014,10 @@ def main():
                         fail(f"clang-tblgen failed on {output}:\n{text}")
 
     # 2c. lld's configured headers: its version, and where it came from
-    # (as Clang's). Its one TableGen job, the ELF linker's options, is
-    # LLVM's kind, run above. What lld generates goes in OUT/lld.
+    # (as Clang's). Its TableGen jobs, each linker's options (ELF's and
+    # COFF's, both an Options.inc, each searched by its own directory's
+    # files only: see 3.), are LLVM's kind, run above. What lld
+    # generates goes in OUT/lld.
     lld_gen = os.path.join(out, "lld")
     if "lld" in tools:
         configure(os.path.join(LLD, "include/lld/Common/Version.inc.in"),
@@ -1059,18 +1085,26 @@ def main():
     # compile, as CMake's include path does for a target's files.
     # LLVM's, that is: Clang's and lld's ("../...") are searched only by
     # their own directory's files, since two of them write an
-    # Options.inc (Clang's driver, lld's ELF linker). Clang names its
+    # Options.inc (Clang's driver, lld's ELF and COFF linkers). Clang names its
     # own by path: "clang/Driver/Options.inc". So are LLVM's that write
     # a file another does too: the ToolDrivers' llvm-lib and
     # llvm-dlltool (llvm-ar's), each an Options.inc.
+    # A tool's own (llvm-objcopy's ObjcopyOpts.inc, llvm-nm's Opts.inc)
+    # is searched only by that tool's files, as CMake's
+    # CMAKE_CURRENT_BINARY_DIR: on the common path it would change every
+    # compile's command, and LLVM, Clang and lld would all be compiled
+    # again (objects_of compiles again on any other option).
+    own = {d for d in tool_tablegen if not d.startswith("../")}
     written = {}
     for directory in directories:
+        if directory in own:
+            continue
         for _, output, _ in tablegen_jobs(directory):
             written.setdefault(output, []).append(directory)
     private = {d for found in written.values() if len(found) > 1 for d in found if not d.startswith("../")}
     includes = ["-I", os.path.join(gen, "include"), "-I", os.path.join(LLVM, "include")]
     for directory in directories:
-        if not directory.startswith("../") and directory not in private:
+        if not directory.startswith("../") and directory not in private and directory not in own:
             includes += ["-I", os.path.join(gen, directory)]
     if "clang" in tools:
         includes += ["-I", os.path.join(clang_gen, "include"), "-I", os.path.join(CLANG, "include")]
@@ -1099,7 +1133,7 @@ def main():
         # even declare a new type, llvm::tm.
         command = ["clang++", *cxxflags, *common, "-include", "cctype", "-include", "ctime", *includes,
                    "-I", os.path.join(LLVM, directory)]
-        if directory in private:
+        if directory in private or directory in own:
             command += ["-I", os.path.join(gen, directory)]
         # A target's files include each other from the target's top
         # ("MCTargetDesc/X86BaseInfo.h"), as CMake lets them.
@@ -1169,10 +1203,11 @@ def main():
                              objects_of(sources, component.directory))
 
     # The tools' own sources. Clang's, lld's and llvm-ar's mains are not
-    # among them: CMake writes it (GENERATE_DRIVER), from LLVM's template
+    # among them, nor llvm-objcopy's and llvm-nm's: CMake writes it
+    # (GENERATE_DRIVER), from LLVM's template
     # (llvm/cmake/modules/llvm-driver-template.cpp.in), as here - the
     # function's name is the tool's with "_" for "-" (llvm_ar_main).
-    for name, made in (("clang", clang_gen), ("lld", lld_gen), ("llvm-ar", gen)):
+    for name, made in (("clang", clang_gen), ("lld", lld_gen), ("llvm-ar", gen), ("llvm-objcopy", gen), ("llvm-nm", gen)):
         if name in tools:
             driver = os.path.join(made, f"tools/{os.path.basename(TOOL_DIRECTORIES[name])}/{name}-driver.cpp")
             write_if_changed(driver, DRIVER_MAIN.replace("@TOOL_NAME@", name.replace("-", "_")))

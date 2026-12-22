@@ -25,8 +25,9 @@ of).
 Of LLVM (llvm/): include/, lib/ with only the two targets TheTaaJ runs
 on (lib/Target/X86 and lib/Target/AArch64, and the files common to all
 targets in lib/Target), utils/TableGen (the source of llvm-tblgen), the
-three tools built so far (tools/llc, tools/llvm-mc and, since
-user-build-1, tools/llvm-ar) and the licence.
+tools built so far (tools/llc, tools/llvm-mc; since user-build-1
+tools/llvm-ar; since selfbuild-2 tools/llvm-objcopy and tools/llvm-nm,
+which the C library's build runs) and the licence.
 Of the other targets only RISC-V's .td files (lib/Target/RISCV, no C++):
 the TargetParser library, which every LLVM program has in it, is
 written by llvm-tblgen from RISCV.td whatever the targets. Not LLVM's
@@ -46,9 +47,11 @@ documentation, the static analyser, the interpreter, CIR, the
 dependency scanner, the install API or the other tools.
 
 Of lld (lld/): include/, Common/, ELF/ (the linker for ELF files, the
-only kind TheTaaJ has), tools/lld (the program), its top CMakeLists.txt
-(the version) and its licence. Not lld's tests, documentation, or its
-linkers for Windows (COFF, MinGW), Apple (MachO) or WebAssembly.
+only kind TheTaaJ runs), COFF/ (lld-link, since selfbuild-3: the UEFI
+loaders are PE/COFF files, and TheTaaJ links its own), tools/lld (the
+program), its top CMakeLists.txt (the version) and its licence. Not
+lld's tests, documentation, its MinGW driver, or its linkers for Apple
+(MachO) or WebAssembly.
 
 Of LLDB (lldb/, since k262-2): include/, the libraries under source/
 the lldb program is made of (API, Breakpoint, Commands, Core,

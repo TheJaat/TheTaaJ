@@ -700,7 +700,7 @@ start power
 
 **Facts** are what init finds at boot: a framebuffer, a serial terminal, a disk, a USB stick as the disk, a network card, PS/2, power, a recovery start, and so on (`servicefile::FACTS`). A service file says `when ps2` or `unless serial-terminal`; init leaves out what does not hold on this machine. A `when` of several facts holds if any of them does: `net.service`'s `when card usb` (net-usb-1). `tmp.service` runs the `fs` program (`program fs`), so the same file-service code serves both the disk and `/tmp`.
 
-The files are **built into init** by `user/build.rs`, which writes them into a table init includes. init reads them at boot with the `servicefile` crate. A file it cannot read, or a handle it does not have, is said in the log and that service is left out; everything else still starts.
+The files are **built into init**: `user/services/list.rs` lists them (`include_str!` of each, and of `init.conf`), and init includes that table. A host test (`make user-files-check`, before every build of user/) checks that the list names every file in the directory and that init can read each one. Until buildrs-1 a build script, `user/build.rs`, wrote the table (why it went: chapter 13, and the buildrs-1 journal entry). init reads them at boot with the `servicefile` crate. A file it cannot read, or a handle it does not have, is said in the log and that service is left out; everything else still starts.
 
 The crate is host-tested at 100% coverage, and its tests read the very files init is built with. Among the checks: every file parses; every file is started and every start names a file; only the shell's screen and the file channels may be delegable; everything the shell uses is served by someone; and the order is right:
 
