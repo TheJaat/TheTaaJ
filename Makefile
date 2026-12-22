@@ -856,8 +856,11 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 # Packages (J98, J100): the tool, the key this tree signs its packages
 # with (build/signing.seed and .pub, made by the first build here,
 # docs/signatures.md), and the version every package of the build has.
+# SIGNING_KEY names another key (NAME.seed and NAME.pub), as KERNEL_KEY
+# does the kernel's: a build that is to give the same disks as another
+# (repro-2) is given that one's key, since a key made here is new bytes.
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
-SIGNING_KEY     = $(BUILD_DIR)/signing
+SIGNING_KEY    ?= $(BUILD_DIR)/signing
 PACKAGE_VERSION = 0.1.0
 # What `sysinfo` and the settings window's About page say they were
 # built from (K227): the commits of TheTaaJ and TheKernel, and the day.
@@ -883,6 +886,23 @@ SOURCE_DATE_EPOCH := $(shell git log -1 --format=%ct 2>/dev/null)
 endif
 ifneq ($(SOURCE_DATE_EPOCH),)
 export SOURCE_DATE_EPOCH
+endif
+# The disks (TaajFS) the same bytes too (repro-2): REPRO_DISKS=yes asks
+# tfstool and pkgtool for their reproducible mode (TAAJ_REPRODUCIBLE=1,
+# tools/tfstool-rs/src/repro.rs) - every time they write
+# SOURCE_DATE_EPOCH's, a new volume's id made from the disk's file name,
+# a GPT disk's GUIDs from its contents, ML-DSA's deterministic signing -
+# and SIGNING_KEY gives the key. Not the default, unlike the image's
+# dates: a kept run disk would get a source put from a changed tree
+# stamped older than the objects built from the last one (make on TheTaaJ
+# would not build it again), and two disks made apart would share a
+# volume id, which TheTaaJ tells disks apart by (volid-1).
+REPRO_DISKS ?= no
+ifeq ($(REPRO_DISKS),yes)
+ifeq ($(SOURCE_DATE_EPOCH),)
+$(error REPRO_DISKS=yes needs SOURCE_DATE_EPOCH: the commit's time (git), or given)
+endif
+export TAAJ_REPRODUCIBLE := 1
 endif
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
@@ -1141,7 +1161,10 @@ define make-test-disk-from
 	@rm -rf $(1).packages
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS) $(5)
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
-	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
+	@# Installed in the order make lists them (byte order, $$(sort)), not
+	@# a glob's: a shell may sort a glob by the locale's collation, and the
+	@# order is where each file lands (repro-2).
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(addprefix $(1).packages/,$(addsuffix .pkg,$(sort $(DISK_PROGRAMS) $(5) $(C_PROGRAMS)))) > /dev/null
 	@rm -rf $(1).packages
 	@# Signed programs (K106): the key the machine trusts - this tree's,
 	@# which signed the packages above - and /bin/signed, every program
@@ -1241,9 +1264,12 @@ endif
 # HTTPS trust.
 ROOTS_PEM = tls/roots/mozilla.pem
 ROOTS_DIR = $(BUILD_DIR)/roots
+# Current at the commit's time (SOURCE_DATE_EPOCH; repro-2), not the
+# day of the build: one commit, one set of roots. A root that expires
+# after the commit stays in the set, and TLS refuses it then by its dates.
 $(ROOTS_DIR)/.made: $(ROOTS_PEM) tls/examples/roots.rs tls/src/x509.rs
 	@rm -rf $(ROOTS_DIR) && mkdir -p $(ROOTS_DIR)
-	@cd tls && cargo run -q --release --example roots -- $(CURDIR)/$(ROOTS_PEM) $(CURDIR)/$(ROOTS_DIR)
+	@cd tls && cargo run -q --release --example roots -- $(CURDIR)/$(ROOTS_PEM) $(CURDIR)/$(ROOTS_DIR) $(SOURCE_DATE_EPOCH)
 	@touch $@
 roots: $(ROOTS_DIR)/.made
 .PHONY: roots
@@ -5205,6 +5231,55 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
+
+# The disks the same bytes (repro-2, J25/J97): TaajFS disks made twice
+# from this tree's programs, in two places (build/repro-disk/one and
+# .../two/a/longer/place), at two times, with REPRO_DISKS=yes and one
+# signing key made for the test, then compared byte for byte
+# (tools/repro-disk-compare.sh: the first offset apart, its block, and
+# the bytes on each side). The disks: a test disk (make-test-disk: the
+# packages, /bin/signed, the time zones), a run disk's own files
+# (put-zoneinfo's whole database, roots, fonts, site, /bin/signed), and a
+# GPT disk around the test disk's volume. Host only, about 80 s,
+# about 150 MB while it runs (removed after a pass). Each place's disks
+# are made by a make of their own, so nothing of the first is reused.
+REPRO_DISK_DIR = $(BUILD_DIR)/repro-disk
+.PHONY: repro-disk-test repro-disks
+repro-disk-test: user64 cprogs64 tfstool-rs roots
+ifeq ($(SOURCE_DATE_EPOCH),)
+	@echo "FAIL: repro-disk-test needs SOURCE_DATE_EPOCH (a git checkout, or given)"; exit 1
+endif
+	@rm -rf $(REPRO_DISK_DIR) && mkdir -p $(REPRO_DISK_DIR)
+	@$(PKGTOOL) key $(REPRO_DISK_DIR)/signing > /dev/null
+	@$(MAKE) --no-print-directory repro-disks REPRO_DISKS=yes SIGNING_KEY=$(REPRO_DISK_DIR)/signing REPRO_DISK_AT=$(REPRO_DISK_DIR)/one
+	@sleep 1.1
+	@$(MAKE) --no-print-directory repro-disks REPRO_DISKS=yes SIGNING_KEY=$(REPRO_DISK_DIR)/signing REPRO_DISK_AT=$(REPRO_DISK_DIR)/two/a/longer/place
+	@for disk in test.disk run.disk gpt.disk; do \
+	    tools/repro-disk-compare.sh $(REPRO_DISK_DIR)/one/$$disk $(REPRO_DISK_DIR)/two/a/longer/place/$$disk || exit 1; \
+	done
+	@rm -rf $(REPRO_DISK_DIR)
+	@echo "repro-disk-test passed"
+
+# The disks of one place (repro-disk-test; REPRO_DISK_AT, a directory).
+repro-disks:
+	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make repro-disks REPRO_DISK_AT=DIR (repro-disk-test runs it)"; exit 2; }
+	@mkdir -p $(REPRO_DISK_AT)
+	$(call make-test-disk,$(REPRO_DISK_AT)/test.disk)
+	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
+	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
+	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
+	@for program in $(DISK_PROGRAMS); do \
+	    $(call put-signed-program,$(REPRO_DISK_AT)/run.disk,$$program,$(USER_BIN)/$$program) || exit 1; \
+	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(REPRO_DISK_AT)/run.disk > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(REPRO_DISK_AT)/run.disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(REPRO_DISK_AT)/run.disk $(ROOTS_DIR) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(REPRO_DISK_AT)/run.disk > /dev/null
+	$(call put-site,$(REPRO_DISK_AT)/run.disk)
+	$(call put-complete,$(REPRO_DISK_AT)/run.disk)
+	$(call sign-run-disk,$(REPRO_DISK_AT)/run.disk)
+	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
+	@$(TFSTOOL_RS) gpt $(REPRO_DISK_AT)/gpt.disk $(REPRO_DISK_AT)/test.disk
 
 # The same bytes from any checkout (repro-1, J25/J97's host half): the
 # tree copied to two places and built twice there from nothing, every

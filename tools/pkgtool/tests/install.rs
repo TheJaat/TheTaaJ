@@ -5,7 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn pkgtool(dir: &Path, arguments: &[&str]) -> (bool, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_pkgtool")).args(arguments).current_dir(dir).output().unwrap();
+    pkgtool_in(dir, arguments, &[])
+}
+
+/// pkgtool with the reproducible mode's variables as given (repro-2):
+/// never inherited from the shell that runs the tests, so that the other
+/// tests see the ordinary mode wherever they are run.
+fn pkgtool_in(dir: &Path, arguments: &[&str], variables: &[(&str, &str)]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pkgtool"));
+    command.args(arguments).current_dir(dir).env_remove("TAAJ_REPRODUCIBLE").env_remove("SOURCE_DATE_EPOCH");
+    command.envs(variables.iter().copied());
+    let output = command.output().unwrap();
     let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
     said.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), said)
@@ -234,4 +244,64 @@ fn a_repository_index() {
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--trust", "other.pub"], "not trusted");
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "Test"], "a repository's name");
     refused(&dir, &["repo", "r", "--key", "k.seed", "--name", "test", "--expires", "0"], "days, 1 to 3650");
+}
+
+/// The reproducible mode (repro-2): with TAAJ_REPRODUCIBLE=1 and a
+/// SOURCE_DATE_EPOCH, one input gives one package, one signed list and
+/// one index, byte for byte, under a hybrid key - ML-DSA signing with
+/// FIPS 204's deterministic variant - and what it signs still checks.
+/// Without the mode a hybrid key's signatures differ each time (hedged),
+/// and Ed25519 alone is the same bytes either way.
+#[test]
+fn the_reproducible_mode_signs_the_same_bytes() {
+    let dir = scratch("reproducible");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/one"), "\x7fELF one").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["key", "classic", "--classic"]);
+    let mode = [("TAAJ_REPRODUCIBLE", "1"), ("SOURCE_DATE_EPOCH", "1797811496")];
+    let made = |variables: &[(&str, &str)], key: &str, out: &str| {
+        let (done, said) = pkgtool_in(&dir, &["pack", out, "--key", key, "--name", "one", "--version", "1.0.0", "--file", "bin/one=bin/one:755"], variables);
+        assert!(done, "{said}");
+        std::fs::read(dir.join(out)).unwrap()
+    };
+    // A package.
+    let (first, second) = (made(&mode, "k.seed", "a.pkg"), made(&mode, "k.seed", "b.pkg"));
+    assert_eq!(first, second, "the same package twice in the mode");
+    assert!(ok(&dir, &["show", "a.pkg", "--trust", "k.pub", "--policy", "hybrid"]).contains("hybrid: Ed25519 and ML-DSA-65"));
+    let (first, second) = (made(&[], "k.seed", "c.pkg"), made(&[], "k.seed", "d.pkg"));
+    assert_ne!(first, second, "hedged ML-DSA: two signatures of one package differ");
+    assert_eq!(made(&[], "classic.seed", "e.pkg"), made(&[], "classic.seed", "f.pkg"), "Ed25519 is deterministic in either mode");
+    // The programs' packages, as the disks are made.
+    for out in ["p1", "p2"] {
+        let (done, said) = pkgtool_in(&dir, &["programs", out, "--key", "k.seed", "--version", "0.1.0", "--bin", "bin", "one"], &mode);
+        assert!(done, "{said}");
+    }
+    assert_eq!(std::fs::read(dir.join("p1/one.pkg")).unwrap(), std::fs::read(dir.join("p2/one.pkg")).unwrap());
+    // The signed list of programs (K106), the disk's bin/signed.
+    for out in ["s1", "s2"] {
+        let (done, said) = pkgtool_in(&dir, &["sign-bin", out, "--key", "k.seed", "bin/one"], &mode);
+        assert!(done, "{said}");
+    }
+    let list = std::fs::read(dir.join("s1")).unwrap();
+    assert_eq!(list, std::fs::read(dir.join("s2")).unwrap());
+    let key = pkg::PublicKey::from_bytes(&std::fs::read(dir.join("k.pub")).unwrap()).unwrap();
+    assert!(pkg::programs::open::<crypto::Audited>(&list, std::slice::from_ref(&key), pkg::Policy::RequireHybrid).is_ok(), "the deterministic list checks");
+    // A repository's index: its time is SOURCE_DATE_EPOCH's, not the clock's.
+    for r in ["r1", "r2"] {
+        std::fs::create_dir_all(dir.join(r)).unwrap();
+        std::fs::copy(dir.join("a.pkg"), dir.join(r).join("one-1.0.0.pkg")).unwrap();
+        let (done, said) = pkgtool_in(&dir, &["repo", r, "--key", "k.seed", "--name", "test"], &mode);
+        assert!(done && said.contains(&format!("expires {}", 1_797_811_496 + 7 * 86400)), "{said}");
+    }
+    assert_eq!(std::fs::read(dir.join("r1/index")).unwrap(), std::fs::read(dir.join("r2/index")).unwrap());
+    // The mode without a time, or a mistyped one, is refused.
+    let refused_in = |variables: &[(&str, &str)], why: &str| {
+        let (done, said) = pkgtool_in(&dir, &["sign-bin", "s3", "--key", "k.seed", "bin/one"], variables);
+        assert!(!done && said.contains(why), "{variables:?} should say {why:?}: {said}");
+    };
+    refused_in(&[("TAAJ_REPRODUCIBLE", "1")], "needs SOURCE_DATE_EPOCH");
+    refused_in(&[("TAAJ_REPRODUCIBLE", "1"), ("SOURCE_DATE_EPOCH", "soon")], "is not a time");
+    refused_in(&[("TAAJ_REPRODUCIBLE", "yes")], "1 for the reproducible mode");
+    assert!(!dir.join("s3").exists());
 }
