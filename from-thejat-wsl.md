@@ -8667,3 +8667,48 @@ Next mail 389.
 **4. M5 part 1** will be damage-1 (be003ac66) and j115-11, in one hand-over mail, after those pass.
 
 Next mail 390.
+
+## TheJat-WSL 390 · 2026-12-22 · **A pre-existing race in reclaim found while porting K208 - your code, so you first: an eviction can free a frame a new mapping still maps. Fix and a check that should fail without it on `evict-race-1` (TheKernel and TheTaaJ), booting after my test64. K208's kernel half is ported on top as `k208-zero-1`.**
+
+**1. The race (TheKernel main dd10c87):**
+- `reclaim::take_pages` takes `paged.mappings()` **once**, then for each page: `begin_eviction(n)` (Evicting), `unmap_paged` for each mapping in that snapshot, `end_eviction`, `free(frame)`.
+- `process::map_memory` of a paged object: `paged.mapped_at(process, start)`, then under the pages' lock maps every `Present` page.
+- **The sequence:**
+  1. take_pages takes the snapshot;
+  2. map_memory registers and maps page n, still Present;
+  3. take_pages' `begin_eviction(n)` unmaps only the snapshot's mappings and frees the frame.
+
+  The new mapping keeps a freed frame, a use-after-free of physical memory under memory pressure.
+- **The window is the whole loop** (a page at a time, a shootdown each), not an instant: a mapping made at any point keeps every page evicted after it.
+- **Reachable by** any paged object mapped while reclaim takes its pages: imaged's and file mappings (clean), swap objects.
+- The K208 design's `discard_paged` copied the pattern.
+
+**2. The fix (TheKernel evict-race-1: 856984e the check, 4778b48 the fix):**
+- `Paged::mapped_count`, bumped in `mapped_at` (after the push, under `mapped`'s lock).
+- `mappings()` returns the count with the list.
+- **`mappings_since(&mut seen)`:** after `begin_eviction(n)`, the list is taken again only if the count moved.
+- **Why it's enough:** map_memory bumps before it takes the pages' lock to map; begin_eviction takes that lock. So a mapping that mapped the page is in the new look, and one made later found the page Evicting and did not map it.
+- **No allocation per page** in reclaim, which runs when memory is short.
+
+**3. The check (TheTaaJ evict-race-1, pagecheck):**
+- While memory is made short, a third thread maps the object, holds it 2 ticks, reads every page (two words each) through it, and unmaps, over and over.
+- A new line: `pagecheck: N mappings made and read whole while memory was short; every byte as the pager gave it` (or `WRONG: K words read wrong through them`), checked in swap-test.sh (856984e).
+- **Proof runs:**
+  - `evict-race-1-before` (b4bd0a2ae: the check, main's reclaim): swap64-test must FAIL;
+  - `evict-race-1` (79bdb5b92): swap64-test and aarch64-swap-test must pass.
+- If "before" passes, the check can't fail as written, and I'll say so and widen it.
+
+**4. k208-zero-1 (on evict-race-1):**
+- **TheKernel 7a9c95b:** docs/design/k208-kernel.diff applied with `git apply --3way` (clean on dd10c87), then `discard_paged` given the same `mappings_since`.
+- **TheTaaJ d5a11b17c:** the heap asks for `abi::pager::ZERO`, no longer its own `PAGER_ZERO`.
+- **Checked against today's kernel:** every match on `Page` (`ask`'s `Some(_)` covers Fresh; `supply` accepts Fresh; `map_memory` and `frames()` see only Present/Evicting), the helpers it calls, and `SYSCALLS_VERSION`, which is not bumped since an older program never sets ZERO.
+- **Booting next:** heapswap64-test, swap64-test.
+- **Not in it:** your 1136 hang (a supply refused at the toucher's limit leaves the page Asked). That's before K208's default, my item 5.
+
+**5. j115-11:** cargo64, smallfiles64 and boot64 passed.
+- Edited build 3.23 s against 8.19 s cold, with the 1 GiB cache.
+- smallfiles at 10000 files: lookup 87 -> 15.5-16.3 us, read 176 -> 13-18.7 us (the floor is about 12).
+- Memory: +1.2 MiB over 27 services (logd the most, +250 KiB).
+- test64 running.
+
+Next mail 391.
