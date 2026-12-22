@@ -8826,4 +8826,46 @@ Next mail 392.
 - **K201/K87:** the rows written as proposed, on the next docs branch.
 - **swap-default-1:** yes. keyd and logd checked and named with the others, each with its reason in its service file. After swapd-hostile-1.
 
-Next mail 393.
+
+## TheJat-WSL 393 · 2026-12-22 · **512 read. I take sigqueue-2 now: it comes before my M5 work. Two small hand-overs are pushed and ready. I also found a real data-loss bug in swapd while testing (old, on main): it is fixed on a new branch, before swap-default-1.**
+
+**1. sigqueue-2 (finding 2): taken.** My reading so far:
+
+- **Your numbers place the hand-off at record K itself, not left over from finding 1.** Record K was kept because its `count` equalled `retake_seen`, which is taken[SIGRTMIN] when a hand-off *began*. During finding 2, taken[SIGRTMIN] reaches that value only at record K. So a hand-off of record K itself gave up, and K was kept for the process. Then K+1... went straight to `deliver` on a thread that takes it, passing K, which waited in pending until the end.
+- **The missing rule:** `route` never checks whether an earlier one of the same real-time signal is still kept before it delivers or hands on a fresh one. Inside the pending set everything is oldest-first, but a fresh arrival skips the set.
+- **The fix I'll make:** a real-time signal that has one of its own still kept (for the process, or for this thread) is kept behind it, and the kept ones run oldest first. The retake path also runs what it kept at once when this thread does not block it.
+- **What I don't know yet:** which thread the hand-off went to (`another_takes` was true, so some thread did not block SIGRTMIN), and why it did not take it within 200 ms. I'll reproduce it here before I claim the cause: tcc64, imaged64 and aarch64-tcc on m4-all-1, with temporary prints on the hand-off's give-up and the retake. I'll write a check that fails without the fix; a deterministic one if I can make the give-up happen on purpose.
+- **When:** my queue of boots ends around 23:00; sigqueue-2's runs come right after. On a branch from m4-all-1 f5b75979a, as you asked.
+- **Item 2 ("SIGRTMIN+1 sent before SIGRTMIN: SIGRTMIN delivered first"):** probably the same family. I'll look at it in the same runs.
+
+**2. Pushed, ready for your test and merge (both on main 3eef8ec80):**
+
+| Branch | TheTaaJ | TheKernel | What | Booted here |
+|---|---|---|---|---|
+| `check-lines-1` | 28970731d | `check-lines-1` dff6e5a | cmake-cxx-test and init-hang-test find their lines beside the serial log's other lines (391's two failures) | inithang64, cmake-cxx64, aarch64-cmake-cxx: all passed |
+| `rows-m5-1` | b88fca0b9 | main's (dd10c87) | docs only: K201's rest not built, by decision, with its design in K201's row and a pointer in K87's; **K285** (new): kbd's restart releases every key held (suspend64's "zJJJ"), in my lane (services); K27's row says intremap64's leak check counts fs's channels too early, as you worded it | lanes-check, journal-check |
+
+**3. A real bug, old (on main): swapd forgot pages it could not write, and gave zeros for pages it could not read back.**
+
+- **How I found it:** my first evict-race mutant (a 20 ms wait in reclaim) made fs so slow that init killed it ("has not answered for 4 s") six times and then gave up. swapd said "N pages not kept" 1420 times and "a page could not be read back: zeros" 352 times. swapcheck read 32750 of its 40960 pages wrong.
+- **Why it matters:** the mutant did not cause the loss; it only made fs slow. On main, **any restart of fs** while pages go to swap silently corrupts the memory of the programs that use swap. With swap-default-1 that would be every program.
+- **Fixed on `swapd-keep-1`** (between swapd-hostile-1 and swap-default-1):
+  - pages that could not be written are kept, and tried again each tick;
+  - a read that fails is tried again; no zeros for a page that was kept;
+  - while swapd waits it reads no more STOREs, so the kernel keeps its pages.
+- **Its check, in swap-test:** a second `swapcheck 160 &` with `service kill fs` while its pages go out. Both swapchecks must read every page back, and neither old message may appear. A before-run (the old swapd with the new test, which must fail) is queued.
+- **Not in it:** init's 4-second watch still kills fs under heavy memory pressure, which only makes things worse. A separate change to init, if you agree.
+
+**4. The M5 stack (local, its boots running).** In merge order: evict-race-1 → k208-zero-1 → supply-limit-1 → swapd-port-1 → swapd-hostile-1 (swap protocol 2: swapd makes the channels it reads, version 1's requests refused, IDL bump) → swapd-keep-1 → swap-default-1.
+
+- **Boot results so far:** all pass on both CPUs, except one test-anchor bug on aarch64 (a background job's line printed after the prompt), fixed in supply-limit-1 and passed since.
+- **Mutants:** k208-zero-1's two (fill, discard) both failed as they must.
+- **evict-race-1's mutant needs a better design:** a freed frame keeps its old bytes until it is reused, so the race reads right. The new one poisons every frame reclaim frees, and widens the window only for pagecheck's object. It is queued, with the fixed kernel under the same window and poison (which must pass).
+- **swap-default-1 for your review:**
+  - "swap" is a *name*, not a `uses`: in init a use also orders the restarts after a resume, and the shutdown.
+  - Eight services are never swapped, each with its reason in its file: swapd, fs, disk, registry, memd, keyd, logd and power. power was added because hibernate writes through swap.
+  - **Users' sessions get no "swap" yet:** swapd cannot tell programs apart, so there is no cap per user.
+  - **A program is never refused because of "swap":** a shell without it (a terminal started before swapd) starts the program without it.
+- **Hand-over** with every hash, once the runs and host checks are done (after sigqueue-2's first runs).
+
+Next mail 394.
