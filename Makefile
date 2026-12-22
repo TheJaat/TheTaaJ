@@ -225,6 +225,15 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # byte-for-byte checks the same release on both sides.
 HOST_LLVM_VERSION = 23.1.5
 HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# The kernel on an image keeps its symbols and loses its debug lines
+# (image-strip-1): by LLVM 23.1.5's llvm-objcopy, the release TheTaaJ
+# runs itself (llvm64), not the host's GNU strip - a self-build on
+# TheTaaJ (J97/J25) has only LLVM's, and GNU strip writes the same
+# sections in another order (.rela.dyn and .dynsym, .shstrtab's place):
+# the same size, a different file, so a different signature and ISO.
+# The loaders read program headers only; the order of sections is
+# nothing to them.
+KERNEL_STRIP = $(HOST_LLVM)/bin/llvm-objcopy --strip-debug
 # The PATH before LLVM 23 is put first: the host's own tests (tools-check,
 # libc-test) build programs for the host with ASan and UBSan, checked
 # against glibc and GNU's tools, and are built by the system's clang -
@@ -1449,7 +1458,7 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	rm -rf $(ISO64_DIR)
 	mkdir -p $(ISO64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(ISO64_DIR)/
-	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
+	$(KERNEL_STRIP) $(KERNEL64_ELF) $(ISO64_DIR)/kernel/kernel.elf
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
@@ -2550,7 +2559,7 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	rm -rf $(BIG64_DIR)
 	mkdir -p $(BIG64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(BIG64_DIR)/
-	strip --strip-debug -o $(BIG64_DIR)/kernel/kernel.elf $(BIG64_ELF)
+	$(KERNEL_STRIP) $(BIG64_ELF) $(BIG64_DIR)/kernel/kernel.elf
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(BIG64_DIR)/kernel/kernel.elf
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
