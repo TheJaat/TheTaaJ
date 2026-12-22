@@ -2372,15 +2372,21 @@ endif
 # machine's debugserver on 127.0.0.1. lldb (lldb64, 86 MB) and the
 # program on a disk of 256 MiB, both signed; lldb's manifest is
 # user/manifests/lldb.manifest. Needs lldb64 built (not in test64: an
-# hour of compiling the first time).
+# hour of compiling the first time). Then (k262-3) lldb at the prompt
+# breaks into debugloop (tools/debugloop.c, built as debugee is) while it
+# runs: `process interrupt`, and Ctrl+C typed at the terminal.
+DEBUGLOOP_C = tools/debugloop.c
 LLDB64_NATIVE_LOG = $(BUILD_DIR)/lldb64-native.log
 lldb64-native-test: iso64 cprogs64 tfstool-rs lldb64
 	$(call make-test-disk,$(LLDB64_NATIVE_LOG).disk,65536)
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugloop.o $(LIBC_A) -o $(C_BIN)/debugloop
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugee,$(C_BIN)/debugee)
+	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugloop,$(C_BIN)/debugloop)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,lldb,$(LLVM_X86_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee lldb=$(LLVM_X86_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop lldb=$(LLVM_X86_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh x86_64 $(ISO64_IMG) $(LLDB64_NATIVE_LOG).disk $(LLDB64_NATIVE_LOG) $(C_BIN)/debugee
 	@echo "lldb64-native-test passed"
 
@@ -6437,7 +6443,8 @@ endif
 endif
 
 # LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
-# lldb64-native-test, with lldb-aarch64's lldb.
+# lldb64-native-test, with lldb-aarch64's lldb - and debugloop broken
+# into there too (k262-3).
 LLDB_A64_NATIVE_LOG = $(BUILD_DIR)/aarch64/lldb-native.log
 aarch64-lldb-native-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs lldb-aarch64
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
@@ -6445,9 +6452,12 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	$(call make-test-disk-from,$(LLDB_A64_NATIVE_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),65536)
 	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_A64_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_A64_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugloop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugloop
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugee,$(C_A64_BIN)/debugee)
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugloop,$(C_A64_BIN)/debugloop)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldb,$(LLVM_A64_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee lldb=$(LLVM_A64_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop lldb=$(LLVM_A64_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_NATIVE_LOG).disk $(LLDB_A64_NATIVE_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-native-test passed"
 else
