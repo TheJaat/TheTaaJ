@@ -5583,6 +5583,53 @@ loaders-build-test: iso64 user64 cprogs64 tfstool-rs llvm64 nasm64 nasm-host sel
 	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision
 	@echo "loaders-build-test passed"
 
+# TheTaaJ signs its own kernels (selfbuild-4, J97 step 4): kernel-sign
+# (tools/kernel-sign.c, Monocypher's Ed25519) built for TheTaaJ by its
+# clang and ld.lld, then run there as make runs it - kernel-key.h for the
+# loaders, the PC's kernel and AArch64's image signed with the key it is
+# given. A script for TheTaaJ's sh written from the Makefile's variables
+# (tools/selfbuild-sign.py): build/selfbuild/sign-build-ARCH.sh, ARCH
+# the CPU that runs it.
+.PHONY: selfbuild-sign-scripts sign-build-host-test sign-build-test
+# sign-spec ARCH CFLAGS LDFLAGS LIBC
+define sign-spec
+	@{ echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); echo '== libc'; echo $(4); \
+	   echo '== monocypher'; echo $(MONOCYPHER_DIR); echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; \
+	   echo '== kernel-sig'; echo $(KERNEL64_SIG); echo '== kernel-aarch64'; echo $(KERNEL_A64_IMAGE); } > $(SELFBUILD_DIR)/sign-$(1).spec
+	@python3 -I tools/selfbuild-sign.py $(SELFBUILD_DIR)/sign-$(1).spec $(SELFBUILD_DIR)/sign-build-$(1).sh $(SELFBUILD_DIR)/sign-build-$(1).outputs
+endef
+selfbuild-sign-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call sign-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call sign-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+
+# The script on the host (tools/sign-build-host-test.sh): in a copy of
+# the tree, by TheTaaJ's sh language, with LLVM 23.1.5 and make's own
+# kernel-sign (a program for TheTaaJ does not run here) given this
+# tree's KERNEL_KEY, which stays where it is: kernel-key.h and both
+# signatures compared with make's. Needs iso64 and aarch64-esp (the
+# kernels make signed); seconds once they are built. Host only.
+SIGN_BUILD_HOST_DIR = /var/tmp/taaj-sign-host-test
+sign-build-host-test: iso64 aarch64-esp cprogs64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/sign-build-host-test.sh $(SELFBUILD_DIR)/sign-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) \
+	    $(KERNEL_KEY) $(SIGN_BUILD_HOST_DIR)
+	@echo "sign-build-host-test passed"
+
+# The boot (tools/sign-build-test.sh): the host test first; then a test
+# key made for the boot, the tree with it on a disk with TheTaaJ's clang
+# and ld.lld; TheTaaJ builds kernel-sign and runs the script; its
+# kernel-sign, kernel-key.h and signatures are the host's run's with
+# that key, byte for byte, and the signatures check. Needs llvm64; not
+# in test64.
+SIGN_BUILD_LOG = $(BUILD_DIR)/sign-build.log
+sign-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs llvm64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(SIGN_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(ISO64_IMG) $(SIGN_BUILD_LOG).disk $(SIGN_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/sign-build-x86_64.sh $(LLVM_X86_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
+	@echo "sign-build-test passed"
+
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
 # is out of reach (no network for cargo, no TLS in its curl), and cargo

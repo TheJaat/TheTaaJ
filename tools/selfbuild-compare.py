@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """selfbuild-compare.py [--kinds K,K] OUTPUTS DIR_A DIR_B - two builds of
 the C library compared, file by file, byte for byte (selfbuild-2), or of
-the loaders (selfbuild-3).
+the loaders (selfbuild-3), the kernels' signatures (selfbuild-4).
 
 OUTPUTS is the list tools/selfbuild-libc.py or selfbuild-loaders.py
 writes beside its script: a line a file, its kind and its path in the
@@ -19,6 +19,7 @@ tree -
   nasm-object     an object by NASM            (bootloader/build/stage2/stage2.o)
   loader-object   a loader's object            (bootloader/build/uefi/main.obj)
   loader          a loader                     (bootloader/build/uefi/BOOTX64.EFI)
+  signature       a kernel's signature         (build/kernel64.elf.sig)
 --kinds compares only those. Each file of DIR_A is compared with the same
 path in DIR_B. For a file that differs: its sizes and the first offset
 that does; for an archive, the first member that differs (or the
@@ -30,7 +31,8 @@ import os
 import sys
 
 KINDS = ("c-object", "rust-half", "whole", "libc", "program-object", "program",
-         "tool", "header", "nasm-bin", "nasm-object", "loader-object", "loader")
+         "tool", "header", "nasm-bin", "nasm-object", "loader-object", "loader",
+         "signature")
 
 
 def first_difference(a, b):
