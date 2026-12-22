@@ -1,11 +1,11 @@
-//! The `keyring` protocol, version 6. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+//! The `keyring` protocol, version 7. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Version 7 (logind-2, K185): Join (36), on keyring.admin, a second session channel to a user's ring while it is unlocked - for a log-in from another machine, which has no password to unlock it with. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 //!
 //! Written by tools/idl from idl/keyring.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "keyring";
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PING: u8 = 1;
@@ -36,6 +36,7 @@ pub const OP_TPM_UNLOCK: u8 = 30;
 pub const OP_VOLUME_KEY: u8 = 33;
 pub const OP_WRAP_VOLUME: u8 = 34;
 pub const OP_UNWRAP_VOLUME: u8 = 35;
+pub const OP_JOIN: u8 = 36;
 pub const OP_WAIT_UNLOCKED: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -940,6 +941,37 @@ impl<'a> UnwrapVolume<'a> {
     }
 }
 
+/// Since version 7 (logind-2, K185 step 6). keyring.admin's - logind's: `ring` made one more session channel to user `user`'s own ring, as Session makes one, but without a password - only while keyd holds that ring unlocked (a session of theirs is open, at the PC or over SSH), else LOCKED; NO_SUCH if they have no ring. The ring stays unlocked while any channel to it is held, so a session joined this way keeps it unlocked after the one that unlocked it ends, as two log-ins would. Answered Answer.
+///
+/// Its handles, in order: answer, ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Join {
+    pub user: u32,
+}
+
+impl Join {
+    pub const OP: u8 = 36;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.user)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let user = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Join { user })
+    }
+}
+
 /// Since version 2 (K184). Answered Answer with OK once the ring is unlocked and, if `name` is not empty, a key is kept by that name - at once if that is so already. keyd keeps `answer` until then: what mnt waits on before it mounts a volume whose key is in the ring. On "keyring" `name` must be empty (REFUSED): which keys are kept is keyring.admin's to know.
 ///
 /// Its handles, in order: answer.
@@ -1030,6 +1062,7 @@ pub enum Request<'a> {
     VolumeKey(VolumeKey<'a>),
     WrapVolume(WrapVolume<'a>),
     UnwrapVolume(UnwrapVolume<'a>),
+    Join(Join),
     WaitUnlocked(WaitUnlocked<'a>),
 }
 
@@ -1066,6 +1099,7 @@ impl<'a> Request<'a> {
             VolumeKey::OP => VolumeKey::decode(message).map(Request::VolumeKey),
             WrapVolume::OP => WrapVolume::decode(message).map(Request::WrapVolume),
             UnwrapVolume::OP => UnwrapVolume::decode(message).map(Request::UnwrapVolume),
+            Join::OP => Join::decode(message).map(Request::Join),
             WaitUnlocked::OP => WaitUnlocked::decode(message).map(Request::WaitUnlocked),
             _ => None,
         }
@@ -1212,6 +1246,11 @@ mod written_tests {
         assert_eq!(UnwrapVolume::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::UnwrapVolume(sent)));
         assert_eq!(UnwrapVolume::decode(&out[..n + 1]), None);
+        let sent = Join { user: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Join::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Join(sent)));
+        assert_eq!(Join::decode(&out[..n + 1]), None);
         let sent = WaitUnlocked { name: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(WaitUnlocked::decode(&out[..n]), Some(sent));

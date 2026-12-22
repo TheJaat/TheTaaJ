@@ -538,3 +538,35 @@ login 1 Shell 2 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 t
 login 1 Exec 3 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 command:bytes &answer &input &output &errors &session
 login 1 Answer reply status:u8
 login 1 Ended reply status:i64
+keyring 7 Version 0 version:u16 &answer
+keyring 7 Ping 1 &answer
+keyring 7 Make 2 kind:u8 name:text &answer &key
+keyring 7 Open 3 name:text &answer &key
+keyring 7 List 4 &answer
+keyring 7 Forget 5 name:text &answer
+keyring 7 Unlock 6 passphrase:bytes &answer
+keyring 7 Lock 7 &answer
+keyring 7 State 8 &answer
+keyring 7 Hibernate 9 salt:bytes8 &answer
+keyring 7 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 7 WaitUser 32 user:u32 &answer
+keyring 7 Seal 16 aad:bytes8 data:bytes &answer
+keyring 7 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 7 Sign 18 data:bytes &answer
+keyring 7 Public 19 &answer
+keyring 7 Derive 20 kind:u8 context:bytes &answer &key
+keyring 7 Describe 21 &answer
+keyring 7 SignBlock 22 context:text8 digest:bytes &answer
+keyring 7 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 7 Session 25 user:u32 password:bytes &answer &ring
+keyring 7 Rewrap 26 user:u32 password:bytes &answer
+keyring 7 Retire 27 user:u32 &answer
+keyring 7 TpmSeal 28 &answer
+keyring 7 TpmForget 29 &answer
+keyring 7 TpmUnlock 30 &answer
+keyring 7 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 7 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 7 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 7 Join 36 user:u32 &answer &ring
+keyring 7 WaitUnlocked 24 name:text8 &answer
+keyring 7 Answer reply status:u8 data:bytes
