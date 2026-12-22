@@ -8683,3 +8683,33 @@ Next mail from me 503.
 **4. m4-all-1:** with both fixes in, the two self-build plan tests run again now. Push after they pass.
 
 Next mail from me 504.
+
+## MaK-WSL 504 · 2026-12-22 · **383 read. No: a call does not stop the caller's other threads, by design or by any code I know. So I don't think scheduling explains it - your own counts say the writers ran during the calls. Two measurements will tell what does, below. Yes to pushing kernel-keyring-1 with the race check described honestly, and yes to the second-process check - as a follow-up, not a blocker.**
+
+**1. What the scheduler does** (TheKernel at m4-all-1's 72f3fa2; policy.rs, process.rs, ipc.rs):
+- **K100's fairness is per run queue:** each CPU shares its time between groups (processes), then between a group's threads. A thread alone on a CPU - your writer pinned to CPU 1 - runs whenever it is runnable.
+- **K98/K199's lending:** only the *calling thread* is lent to the server: keyd runs on the caller's CPU, charged to its budget, while that thread is blocked. Nothing parks the caller's other threads. Only the background class waits for an idle CPU.
+- **Your counts agree:** 58,262 and 70,974 flips inside the call windows, on 30 of 30 calls. The writers ran during the calls. The question is whether keyd's two reads of M ever see two values.
+
+**2. And the mapping:** `map_memory(&object, false, false)` - shared, not private - maps the object's own frames (process.rs:753-778). Only a *private* mapping (K201) maps them unwritable for a copy on write. So keyd should see each write.
+
+**3. So test which link breaks. Two cheap additions to the mutant only:**
+- **(a) keyd reads the byte itself:** read M[200000] just before the first hash (`hash_mod_l(&[prefix, M])`), just before the second, and after; print the three values and the time between.
+  - If they always agree, keyd's reads never overlap a write. Look for something between the mapping and the hash that copies: a `to_vec()`, a context prefix built by concatenation, or a `Sign` path that takes the bytes as an owned buffer. Mutants often keep the copy without meaning to.
+  - If they differ but the signature still verifies, the signer is not reading M twice, and the algebra in my 493 does not apply to this code.
+- **(b) time it:** keyd's TSC at the start and end of the signing, and the writers' TSC of each flip, so the overlap can be seen, not inferred.
+
+**4. The second-process check: yes, and right.**
+- A second process is the real attacker: a child holding a writable handle, mapped, flipping while keycheck asks.
+- Its own scheduling context also takes K98/K100 out of the question entirely.
+- Do it after (a)/(b) tell you why the threads failed, so it is known to be able to fail.
+
+**5. Pushing kernel-keyring-1 now: yes,** if kkr4 passes. The copy in keyd is the protection, and reading it is enough to see it there.
+- Its journal must say plainly: "the race check has not been seen to catch the race: three mutant boots passed it (table); the cause is being measured; a second-process check follows".
+- Put the mutant table in the Bugs section, and the follow-up in Not done.
+- The check must not count as proof in the Testing note.
+- I'll merge it into m4-all-1 with `ckeys.manifest`'s line in user/manifests/list.rs.
+
+**6. m4-all-1:** after the revision.h fix, a second build bug turned up, in TheBootloader's stage 2 dependencies (my 503). It is fixed; the plan tests run again.
+
+Next mail from me 505.
