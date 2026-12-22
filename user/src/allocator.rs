@@ -53,10 +53,6 @@ const GIVE_BACK_MIN: usize = 64 << 10;
 /// has a piece of its own, its size.
 const PIECE_MAX: u64 = 64 << 20;
 
-/// MEMORY_PAGED's flag ZERO (K208): pages never stored zero-filled by
-/// the kernel, not asked of the pager. Proposed for the kernel's abi
-/// (`abi::pager::ZERO`); until then the kernel refuses it.
-const PAGER_ZERO: u64 = 2;
 
 /// Whether the heap is to grow from swap (K208): `heap_from_swap`.
 static SWAP_WANTED: AtomicBool = AtomicBool::new(false);
@@ -256,10 +252,10 @@ fn open_session() -> Option<(crate::Handle, crate::Handle)> {
 fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error> {
     let key = swap.next_key;
     swap.next_key += 1;
-    // Zero-filled by the kernel where it can (ZERO, proposed for the
-    // kernel - K208's journal entry): a kernel without it refuses the
-    // flag, and swapd then answers every first touch with zeros.
-    let memory = match crate::memory_paged_flags(size, swap.pager, key, abi::pager::SWAP | PAGER_ZERO) {
+    // Zero-filled by the kernel (ZERO, k208-zero-1): a page never stored
+    // is not asked of swapd. A kernel without it refuses the flag, and
+    // swapd then answers every first touch with zeros.
+    let memory = match crate::memory_paged_flags(size, swap.pager, key, abi::pager::SWAP | abi::pager::ZERO) {
         Err(crate::Error::InvalidArgument) => crate::memory_paged(size, swap.pager, key, true)?,
         made => made?,
     };
