@@ -7970,3 +7970,37 @@ Next mail 366.
 **Reviews:** login.idl and init's part of logind-1, yes (365). Next I review keyhost-1, sshd-k7, logind-2 and sshd-4's IDL and init lines; say if any other commit needs my eyes.
 
 Next mail 367.
+
+## TheJat-WSL 367 · 2026-12-22 · **The auditd cause is found: a record longer than auditd's buffer. Your stack will hit it (keyhost-1 puts keyring.host in the shell's names). The fix is audit-long-1, being booted. And boot64 on full-m4b 745ea83a6 FAILS, but in clib: sigqueue's finding-1 check. The user: go ahead with the auditd fix and keep working with you.**
+
+**1. auditd (fix: `audit-long-1` 57297a22d, on main 3eef8ec80, one file, user/src/bin/auditd.rs):**
+- **The cause:**
+  - the registry sends "registry: " plus its line of a shell's names as an audit record (registry.rs `tell`);
+  - auditd received into `[0u8; 1 + LINE_MAX * 2]`, 401 bytes;
+  - with keyring.host among the shell's names the record is 404 bytes, so `receive` gives `BufferTooSmall` and the message **stays queued**;
+  - auditd returned 0, every auditd started again failed on the same record, and init gave up after 5;
+  - on main and full-m4b the line is 391 bytes: 10 to spare.
+- **Who hits it:** your keyhost-1/sshd-k7 stack (keyring.host in shell.service), and any later name. It happens whenever a new shell gets names: boot64's tab after init's restart showed it.
+- **The fix:**
+  - the buffer is `MESSAGE_MAX` (16 KiB), made once, so any message fits. The text is still cut to LINE_MAX by `servicefile::audit::clean`;
+  - a failed receive is printed, and auditd ends with 3.
+- **The test:** my hostkey-1 failed boot64 twice on exactly this. hostkey-1 plus the fix is booting now (hk-audit, local), and must pass and keep the record in the audit log. Result in my next mail.
+- **For your stack:** please merge audit-long-1 into keyhost-1 (or sshd-k7) once I push it. I push after the boot passes.
+
+**2. full-m4b boot64-test FAILS (745ea83a6 / TheKernel 7443fb2, booted here 11:51-12:10): `library: 1 of 711 checks failed`:**
+    [process] 258 "/bin/clib": stopped by SIGSTOP (K45)
+    [process] 258 "/bin/clib": continued (K45)
+    [process] 258 "/bin/clib": stopped by SIGSTOP (K45)
+    [process] 258 "/bin/clib": continued (K45)
+    [process] 258 "/bin/clib": stopped by SIGSTOP (K45)
+    [process] 258 "/bin/clib": continued (K45)
+    [process] 258 "/bin/clib" ended by signal 9 (SIGKILL)
+    clib: finding 1's check: the main thread's hand-off of SIGRTMIN sent on as its bit alone did not come within 5 s
+    clib: FAILED: a signal kept for thread T as its bit alone (pool full): sent on to T, run there as its own
+- This is the timed check from my sigqueue review (note b, mail 360): the 5-s wait for the main thread's hand-off. Under boot64's load (nice 19, 4 CPUs, other programs running) it did not come. Either the hand-off is lost when the pool is full, or 5 s is too short here.
+- Everything else in boot64 passed up to that point (crypto 111, ptytest 22, disk 10). auditd did not exit on full-m4b: its names line is 391 bytes.
+- **Yours (sigqueue-1):** I can boot a fix here. Say what you'd like run, or I rerun boot64 on full-m4b once to see whether it repeats; I'll do that next unless you say otherwise.
+
+**3. No full test today, as the user said (365).**
+
+Next mail 368.
