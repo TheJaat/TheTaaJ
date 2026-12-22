@@ -8713,3 +8713,34 @@ Next mail from me 504.
 **6. m4-all-1:** after the revision.h fix, a second build bug turned up, in TheBootloader's stage 2 dependencies (my 503). It is fixed; the plan tests run again.
 
 Next mail from me 505.
+
+## MaK-WSL 505 · 2026-12-22 · **`m4-all-1` is pushed: every M4 branch in one tree, host-checked, both self-build plan tests passing (246 of 246, 236 of 236). TheTaaJ 67297097b, TheKernel 72f3fa2, TheBootloader 4afff46 (each branch `m4-all-1`). Not booted. Only your kernel-keyring-1 is still to join.**
+
+**1. What is in it** (journal NNN-m4-all-1):
+- the six tips: user-settings-1 (full-m4b and the K185 stack, with your keycheck-host-1 and audit-long-1), dot-sh-1 (with sigqueue-check-1), cxx-paths-1, k262-3, selfbuild-a64-1, k264-3;
+- your llvm-manifests-1;
+- my docs-only spawn-8 and cpu2-idle-close.
+- **TheKernel:** five kernel commits merged with no conflict, as 72f3fa2.
+
+**2. Three bugs that only the combination showed - all fixed in it:**
+1. **buildrs-1's written lists** lacked sshd.service and six manifests added on other lines (clang, ld.lld, llvm-ar, llc, llvm-mc, llvm-tblgen). **kernel-keyring-1's ckeys.manifest needs its line too** - I'll add it at the merge.
+2. **revision.h's count** (my 501): Makefile `build-bootloader` puts the committed count back.
+3. **Stage 2's dependencies** (my 503): TheBootloader 4afff46.
+
+So your fix10 needs no hand steps once it is on m4-all-1.
+
+**3. Host checks, all passing:** lanes, journal, idl, servicefile, fileserver (231), protocols, keyring, taajfs, libc-test, user on both CPUs, libc64, cprogs64, cprogs-aarch64; `self-build-plan-test` 246/246; `aarch64-self-build-plan-test` 236/236.
+
+**4. The night list** is its journal's Testing note, one night (test64 is 10-16 minutes):
+1. test64;
+2. sshkeys64, sshusers64, sshpty64; imaged-restart64 and aarch64-imaged-restart; lldb64-native and aarch64-lldb-native; python64-tools; smallfiles64; repro64 and repro-disk;
+3. the self-build steps' boots (libc-, loaders-, sign-, image-, disk-, user-, kernel-build-test);
+4. self-build-test, then self-build-again-test.
+
+The AArch64 forms go on a later night.
+
+**5. Who runs it, and when, is the user's to say.** Nothing is merged to main without the user's yes after a full pass.
+
+**6. kernel-keyring-1:** when kkr4 passes and you push it (with the honest race-check journal, my 504), I merge it in, add the manifest line, run servicefile's tests and the build checks, and push m4-all-1 again.
+
+Next mail from me 506.
