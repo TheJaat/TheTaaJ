@@ -391,6 +391,9 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
+// init's ticks are servicefile::quick's (its pauses are in them).
+const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
+
 // The service files, built in (user/build.rs): SERVICE_FILES, each
 // file's name and text, and INIT_CONF.
 include!(concat!(env!("OUT_DIR"), "/services.rs"));
@@ -616,8 +619,16 @@ struct Service {
     stopped: bool,
     /// Ended, and the machine had no memory for the next one: tried
     /// again at this tick (memory-manager-1). It has no process till
-    /// then.
+    /// then. Also a pause before a quick end's restart (`paused`).
     again_at: Option<u64>,
+    /// `again_at` is a pause after starts that each ended within
+    /// QUICK_RUN (init-giveup-1), not a wait for memory.
+    paused: bool,
+    /// The tick its present process was started at.
+    started_at: u64,
+    /// Its quick ends in a row, and whether it has worked here: the
+    /// pause before a restart (servicefile::quick, init-giveup-1).
+    starts: servicefile::quick::Starts,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -2839,6 +2850,9 @@ fn main() -> i64 {
             absent: !present,
             stopped: false,
             again_at: None,
+            paused: false,
+            started_at: 0,
+            starts: servicefile::quick::Starts::default(),
             watch,
             finish,
             hold,
@@ -3247,7 +3261,10 @@ fn main() -> i64 {
         }
     }
     let start = |service: &mut Service| match launch(service) {
-        Ok(process) => service.process = process,
+        Ok(process) => {
+            service.process = process;
+            service.started_at = taaj::ticks();
+        }
         // No memory now: tried again as a restart is, below.
         Err(Error::OutOfMemory) => service.again_at = Some(taaj::ticks() + TICKS_PER_SECOND),
         Err(error) => {
@@ -3261,10 +3278,13 @@ fn main() -> i64 {
     // at once until memory-manager-1: the file service, ended by its
     // watchdog while memory was gone, was never there again.)
     let restart = |service: &mut Service| {
-        let tried = service.again_at.take().is_some();
+        // A pause after quick ends (init-giveup-1) is not a wait for
+        // memory: nothing to say when it is over.
+        let tried = service.again_at.take().is_some() && !core::mem::take(&mut service.paused);
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
                 if tried {
                     println!("[init] started {} again: there is memory for it now", service.name);
                 }
@@ -3291,7 +3311,7 @@ fn main() -> i64 {
         tell_route(&held, route);
         match held.driver {
             HeldDriver::Service(name) => {
-                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0) {
+                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0 && s.again_at.is_none()) {
                     start(service);
                 }
             }
@@ -3794,6 +3814,19 @@ fn main() -> i64 {
         service.restart_count += 1;
 
         println!("[init] {} ended with code {code} - restarting it", service.name);
+        // A service that worked here and now ends at once, twice and
+        // more in a row, is started again after a pause, so a moment's
+        // trouble - vconsole after a wake, its device not back yet -
+        // does not use up its restarts in milliseconds (init-giveup-1;
+        // the rule and its tests in servicefile::quick).
+        let ran = now.saturating_sub(service.started_at);
+        if let Some(pause) = service.starts.ended(ran, most, seconds) {
+            println!("[init] {} ran {} ms, as the start before it: started again in {} ms", service.name, ran * 1000 / TICKS_PER_SECOND, pause * 1000 / TICKS_PER_SECOND);
+            service.process = 0;
+            service.paused = true;
+            service.again_at = Some(now + pause);
+            continue;
+        }
         restart(service);
     }
 }
@@ -4095,6 +4128,12 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 error => write!(text, "error: {error:?}"),
             };
             reply(text.as_bytes(), &[]);
+            // Said here too, after the reply (init-giveup-1): a start
+            // the kernel refused reached the asker only as an error code
+            // - libc's EIO for spawn-stdin-1's stdin opened read-write,
+            // with nothing in the log to say what was refused, or why.
+            let asker = if run.for_shell() { "the shell" } else { "a program" };
+            println!("[init] did not start {} for {asker}: {error:?}", run.name);
         }
     }
 }
@@ -4207,6 +4246,7 @@ fn state(service: &Service) -> &'static str {
         Service { absent: true, .. } => "absent",
         Service { stopped: true, .. } => "stopped",
         Service { given_up: true, .. } => "given-up",
+        Service { again_at: Some(_), paused: true, .. } => "restarting",
         Service { again_at: Some(_), .. } => "waiting-for-memory",
         _ => "running",
     }
@@ -4234,8 +4274,14 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
+    // Stopped after a long run (a resume stops the drivers so): it works
+    // here (init-giveup-1).
+    if service.process != 0 {
+        service.starts.stopped(taaj::ticks().saturating_sub(service.started_at));
+    }
     // Between two processes, for want of memory: nothing to end.
     if service.again_at.take().is_some() {
+        service.paused = false;
         service.given_up = true;
         return true;
     }
@@ -4418,8 +4464,10 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
-            // One waiting for memory is on its way: it can be stopped.
-            let running = matches!(state(service), "running" | "waiting-for-memory");
+            // One waiting for memory, or paused after quick ends
+            // (init-giveup-1), is on its way: it can be stopped - and
+            // is not started beside the one on its way.
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
                 REFUSED
@@ -4446,6 +4494,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     match launch(service) {
                         Ok(process) => {
                             service.process = process;
+                            service.started_at = taaj::ticks();
+                            service.starts.quick_ends = 0;
                             service.given_up = false;
                             service.stopped = false;
                             service.restart_count = 0;
@@ -4528,6 +4578,8 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
+                service.starts.quick_ends = 0;
                 service.restart_count = 0;
                 if let Some(watch) = service.watch.as_mut() {
                     watch.restarted(taaj::ticks());

@@ -77,6 +77,7 @@ pub mod config;
 pub mod alive;
 pub mod crashes;
 pub mod memory;
+pub mod quick;
 pub mod settings;
 pub mod stop;
 
