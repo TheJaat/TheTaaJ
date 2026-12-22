@@ -702,10 +702,11 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
 /// A child just started: numbered, listed for waitpid, and watched, so
 /// that its end sends this program SIGCHLD (which does nothing unless
 /// caught - signal.c). init started it, so it is not the kernel's idea
-/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY).
+/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY)
+/// - its SIGCHLD's si_pid this number, not the kernel's pid (sigqueue-1).
 pub(crate) fn adopt(process: Handle) -> c_int {
-    let _ = taaj::process_notify(process, abi::signal::SIGCHLD);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
     children(|list| list.push((id, process)));
     id
 }
@@ -907,9 +908,26 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // A file as 0, 1 or 2 must be a stream: written to its end, or
         // read from where the descriptor had got to.
         let mut streams = Vec::new();
-        for (fd, source, _) in &mut table {
+        for (fd, source, dropped) in &mut table {
             if let (0..=2, Source::File { file, offset, flags }) = (*fd, &*source) {
-                let reads = flags & O_ACCMODE == O_RDONLY;
+                // Which way, as for an Open action above: a file opened
+                // to read and write is read as standard input, written
+                // as the others. (spawn-stdin-1: an O_RDWR file - Python's
+                // stdin=DEVNULL, its TemporaryFile - was made an output
+                // stream as 0, which init could not give as an input:
+                // the start failed, EIO.)
+                let reads = match flags & O_ACCMODE {
+                    O_RDONLY => true,
+                    O_RDWR => *fd == 0,
+                    _ => false,
+                };
+                // The wrong way round - a file only written as standard
+                // input, one only read as standard output - is not handed
+                // down (`wrong_way`): no stream opened for it.
+                if wrong_way(*fd, reads) {
+                    *dropped = true;
+                    continue;
+                }
                 // The file's lock let go before `source` is replaced.
                 let stream = {
                     let file = file.lock();
@@ -921,6 +939,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             }
         }
         opened.extend(streams);
+        table.retain(|(_, _, dropped)| !dropped);
         Ok(table)
     });
     let made = result.and_then(|table| {
@@ -977,6 +996,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
             };
             match (*fd, made, source) {
+                // A pipe's write end as standard input, this program's
+                // input as standard output, and the like: not handed
+                // down (`wrong_way`).
+                (fd @ (0 | 1), Some((handle, reads)), _) if wrong_way(fd, reads) => {
+                    let _ = taaj::close(handle);
+                }
                 (0, made, _) => standard.input = made.map(|(handle, _)| handle),
                 (1, made, _) => standard.output = made.map(|(handle, _)| handle),
                 // Standard error: this program's own (the screen), or its
@@ -984,8 +1009,10 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // as descriptor 2 in the descriptors channel, as 3 and up
                 // do: the taaj crate's stderr is the screen only, so a
                 // pipe given there would never be written as a stream
-                // (K261: cargo reads rustc's warnings from a pipe).
-                (2, made, Source::Error | Source::Output | Source::Input) => standard.error = made.map(|(handle, _)| handle),
+                // (K261: cargo reads rustc's warnings from a pipe). So
+                // does this program's input as 2 (2<&0), a handle to read
+                // (spawn-stdin-1: as stderr init could not give it, EIO).
+                (2, made, Source::Error | Source::Output) => standard.error = made.map(|(handle, _)| handle),
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1011,6 +1038,24 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let _ = taaj::close(handle);
     }
     made
+}
+
+/// Whether a stream as the new program's descriptor `fd` goes the wrong
+/// way: standard input one only to write (a pipe's write end, a file
+/// opened O_WRONLY), standard output one only to read. init hands the
+/// standard handles on with the rights their place needs (RECEIVE for
+/// the input, SEND for the output: init.rs's `serve_request`), which a
+/// handle the other way has not - the kernel refuses the start, and
+/// posix_spawn said EIO. Unix starts the child, whose read or write
+/// there fails (EBADF); here the child starts without it - its input at
+/// end of file, its output nowhere. Descriptor 2 and up carry either
+/// (the descriptors channel's Read and Write).
+fn wrong_way(fd: c_int, reads: bool) -> bool {
+    match fd {
+        0 => !reads,
+        1 => reads,
+        _ => false,
+    }
 }
 
 /// A pipe's read end for a new program's standard input when this
@@ -1988,6 +2033,8 @@ pub struct SigInfo {
     si_addr: *mut u8,
     si_uid: u32,
     si_status: c_int,
+    /// sigqueue's value (sigqueue-1): none for a child's news.
+    si_value: usize,
 }
 
 const P_ALL: c_int = 0;
@@ -2030,7 +2077,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     }
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
-    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
+    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0, si_value: 0 };
     let ends = options & WEXITED != 0;
     let no_hang = options & WNOHANG != 0;
     let (child, handle, change) = loop {
@@ -2073,20 +2120,44 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
 
 /// `__taaj_signal_child(id, signal)` (for signal.c's kill): `signal` to
 /// the child numbered `id` - 0 only asks whether there is one. 0, or an
-/// error number: EPERM if this program started no such child (it may
-/// be anyone's; TheTaaJ gives a program no way to reach a process it
-/// was not handed, and so no way to know).
+/// error number: ESRCH if this program has no such child - it never
+/// started one with that number, or it ended and was waited for. The
+/// numbers are this program's own (`adopt`), and TheTaaJ gives it no way
+/// to reach a process it was not handed: such a number is no process it
+/// could signal, which POSIX calls ESRCH. (It was EPERM, as if the
+/// process were there and someone else's; TheJat-WSL's review of
+/// sigqueue-1, finding 6.) The kernel's refusal: `send_errno`.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
     let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
-        return EPERM;
+        return crate::errno::ESRCH;
     };
     if signal == 0 {
         return 0;
     }
     match taaj::signal_send(handle, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::errno::EINVAL,
+        Err(error) => crate::signals::send_errno(error),
+    }
+}
+
+/// `__taaj_signal_queue_child(id, info)` (for signal.c's sigqueue,
+/// sigqueue-1): `info`'s signal to the child numbered `id`, with its
+/// code and value - the kernel says who sent it. 0, or an error number:
+/// ESRCH as `__taaj_signal_child`; EPERM for a code no program may send;
+/// EAGAIN for a real-time signal the child has too many of waiting.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_child(id: c_int, info: *const abi::signal::Info) -> c_int {
+    let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
+        return crate::errno::ESRCH;
+    };
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(handle, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => crate::signals::send_errno(error),
     }
 }
 

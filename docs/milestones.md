@@ -100,7 +100,7 @@ The items are from the work list on `night-b19` (2026-12-12). An item marked par
 | Items |
 |---|
 | J90 and K216 (shared libraries), J59, K211, K253, K265 (big tools start fast), K45 (job control at the keyboard) |
-| Kernel items from the mailbox, numbered when they start: a signal sent to one thread, sigqueue's value with SI_QUEUE and the kernel's si_pid/si_code, queued real-time signals; the CPU's features for AArch64 programs |
+| Kernel items from the mailbox, numbered when they start: a signal sent to one thread, sigqueue's value with SI_QUEUE and the kernel's si_pid/si_code, queued real-time signals; the CPU's features for AArch64 programs. **Status (2026-12-20):** a signal to one thread (`pthread_kill`, libc's `__taaj_signal_thread`) and the CPU's features (`hwcap-1`) were done already; sigqueue with SI_QUEUE, the kernel's si_pid/si_code (CLD_* for SIGCHLD too) and queued real-time signals in `sigqueue-1` (on `named-sem-1`, unmerged; journal NNN-sigqueue-1) |
 | K260 (git), K261 (cargo), K262 (a debugger), K263 (CMake and Ninja), K264 (Python), J22, J25, J110 (rustc on both CPUs), J97, J57, J86, J88, J91, J106, J108, J120-J123, J82, J84 (the shell), J29, J58, K185 (SSH) |
 
 **The user's manual test:**

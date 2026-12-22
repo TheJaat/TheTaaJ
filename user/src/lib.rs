@@ -1411,7 +1411,14 @@ pub fn sched_context_leave() -> Result<(), Error> {
 
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
-    abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
+    process_notify_as(process, signal, 0)
+}
+
+/// `process_notify`, its news (the signal's `abi::signal::Info`) saying
+/// it is of `id` - the caller's own number for the process (libc's for
+/// a child, sigqueue-1) - not of the process's pid.
+pub fn process_notify_as(process: Handle, signal: u64, id: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, id)).map(|_| ())
 }
 
 /// SIGALRM to this process `nanoseconds` from now, in place of any alarm
@@ -1435,6 +1442,30 @@ pub fn alarm_left() -> u64 {
 /// abi::signal::SELF).
 pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
+}
+
+/// Sends `info`'s signal to `process` with `info` (SIGNAL_QUEUE,
+/// sigqueue-1): to another process, its pid and uid are the kernel's to
+/// fill, and only a code `abi::signal::may_send` allows goes.
+/// QueueFull: a real-time signal with abi::signal::QUEUE_MAX waiting.
+pub fn signal_queue(process: Handle, info: &abi::signal::Info) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_QUEUE, process, info as *const abi::signal::Info as u64, 0)).map(|_| ())
+}
+
+/// The real-time signals the kernel keeps pending for this process,
+/// undelivered (SIGNAL_HOLD, sigqueue-1): those every thread blocks.
+pub fn signal_hold(mask: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_HOLD, mask, 0, 0)).map(|_| ())
+}
+
+/// SIGNAL_TAKE (sigqueue-1): the lowest signal of `set` held pending,
+/// taken, its info in `info`; Ok(0) if none. With `wait`, and none
+/// pending, a futex wait on it (while it holds `expected`, until the
+/// monotonic `deadline`, 0 for none) that a held signal of `set` also
+/// ends: Ok(0) or the wait's error, and the caller takes again.
+pub fn signal_take(set: u64, info: &mut abi::signal::Info, wait: Option<(&AtomicU32, u32, u64)>) -> Result<u64, Error> {
+    let (word, expected, deadline) = wait.map_or((0, 0, 0), |(word, expected, deadline)| (word as *const AtomicU32 as u64, u64::from(expected), deadline));
+    abi::decode(syscall5(call::SIGNAL_TAKE, set, info as *mut abi::signal::Info as u64, word, expected, deadline))
 }
 
 /// The memory manager's handle (K86, MEMORY_MANAGER): ready, for

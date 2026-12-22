@@ -100,7 +100,13 @@ static int check_files(void)
     FAILS(read(99, room, 1), EBADF, "reading a descriptor that is not one");
     FAILS(write(-1, room, 1), EBADF, "writing a descriptor that is not one");
     FAILS(close(99), EBADF, "closing a descriptor that is not one");
-    FAILS(open("/", O_RDONLY), EISDIR, "opening a directory");
+    /* A directory opens to read (open-dir-1), as on Linux; reading it
+     * is EISDIR. Opening one to write still is. */
+    int directory = open("/", O_RDONLY);
+    errno = 0;
+    check(directory >= 0 && read(directory, room, 1) == -1 && errno == EISDIR, "opening a directory to read; reading it");
+    if (directory >= 0)
+        close(directory);
     FAILS(open(SCRATCH, 3), EINVAL, "opening for neither reading nor writing");
 
     /* Making a file, and writing it. */
