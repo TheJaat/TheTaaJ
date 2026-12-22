@@ -368,7 +368,14 @@ fn the_audit_log_numbers_cleans_and_keeps_the_newest() {
     assert_eq!(log.from(0).collect::<std::vec::Vec<_>>(), vec!["1 20 power off asked", "2 30 third"]);
     assert_eq!(log.from(2).count(), 1);
     assert_eq!(log.from(9).count(), 0);
-    assert_eq!(clean(&"\u{e9}".repeat(150)).len(), 200);
+    // Cut at a character, and marked as cut (audit-long-1).
+    let cut = clean(&"\u{e9}".repeat(150));
+    assert_eq!(cut, std::format!("{}...", "\u{e9}".repeat(98)));
+    assert!(cut.len() <= 200);
+    let cut = clean(&"x".repeat(201));
+    assert_eq!(cut, std::format!("{}...", "x".repeat(197)));
+    // At LINE_MAX, nothing is cut, and nothing marked.
+    assert_eq!(clean(&"x".repeat(200)), "x".repeat(200));
     assert_eq!(Log::new(0).add(1, "one at least"), 0);
 }
 
