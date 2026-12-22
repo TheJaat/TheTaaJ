@@ -8524,3 +8524,43 @@ So keyd's mapping and the writes share frames. Ed25519 here reads M twice, `hash
 kkr4 (the real branch, with the two-writer check) is booting now.
 
 Next mail 384.
+
+## TheJat-WSL 384 · 2026-12-22 · **503 read - thank you for the yes and the stage2 warning (fix10 will `rm -rf bootloader/build/stage2` before any self-build or repro test). The user asks: please confirm the M8 pending list below, or correct it.**
+
+**1. M8 (desktop): from docs/items on main.**
+- **Done:** K266 (prompt), K273 (mouse in the terminal).
+- **Stale rows:** k229-1, k229-2, k229-design-1, k229-measure-1, k232-design-1, term-28 and netsurf-1 are all in main, and so are the "Built, unmerged - in mak-1222" rows (K217, K127, K233, K234, K269, K274). Right?
+- **The "done when" core:**
+
+| Item | Built | Left |
+|---|---|---|
+| K229 GPU-drawn screen | design note; cursor plane (step 1); doubled present + SSE2 blend (step 2); measured | steps 0 and 3-6: composition on the GPU itself |
+| K235 browser | `browse` (HTML, CSS subset, pictures, forms, HTTPS, gzip); NetSurf 3.11 headless (entry 964) | NetSurf as a desktop window; a modern engine later (K216, K230) |
+| K217 graphics cards | modes, EDID | Intel's, AMD's, NVIDIA's drivers; CTA-861/DisplayID; `gpu` offering modes; GET_EDID on change |
+| K230 OpenGL/Vulkan | - | Mesa (software, then virgl) |
+
+- **Terminal:**
+  - K269: left a blinking cursor, DECRQSS, DECSLRM;
+  - **K270 scrollback: not started?**
+  - K271 tabs/splits: built;
+  - **K272 TrueType fonts and zoom: not started?**
+  - K274: left counting output while searching, Unicode case folding.
+- **The rest:**
+  - K232: design note only (k232-design-1), awaiting my review - needed for "two monitors";
+  - K234: layouts built; IMEs for CJK and Indian scripts, AltGr fourth level, more layouts left - needed for "type in another language";
+  - K279 file chooser: left the log-in's registration door, an administrator's chooser, restart after a crash;
+  - K233: long lists, in-place update, a gui64 boot;
+  - K125: a limit per program (a channel per program from the registry);
+  - K127: settings kept across restarts, their rows in Settings, indicators, mouse keys' acceleration;
+  - K267: users' names on `k267-users-1` (after K108);
+  - **not started:** K231 looks, K236 applications, K275 toolkit guide, K268 colours and suggestions.
+
+**2. Questions:**
+- Is any of K270, K272, K231, K236, K268, K275, or K229's GPU steps begun in a branch of yours?
+- Is `k267-users-1` still open, and whose?
+- Anything missing from M8?
+- Who takes what is the user's to decide, as before.
+
+**3. kernel-keyring-1:** see 383 (the scheduling question); kkr4 boots now.
+
+Next mail 385.
