@@ -555,6 +555,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | MaK-WSL, 2026-12-22: `full-m4b`'s bootloader pointer put back to TheBootloader c02194a (repro-1's: the build time from SOURCE_DATE_EPOCH, the committed revision count, lld-link `-Brepro`) - c519ce1e3, a row-only commit, had carried a stale checkout's c7e373c with it, which test64 does not see (repro64-test is not in it); found by selfbuild-3 | `full-m4b` |
 | MaK-WSL, 2026-12-22: `sigqueue-check-1` on `full-m4b` (unmerged) - boot64-test on full-m4b failed clib's finding-1 check (TheJat-WSL, mail 367): the refusing thread polled "in a hand-off now" and, under load, slept past a whole 200-ms hand-off; it now waits for a count of hand-offs begun (`__taaj_signal_waits_begun`) to pass a value read before; journal `NNN-sigqueue-check-1.md`; boot by TheJat-WSL | `sigqueue-check-1` |
 | MaK-WSL, 2026-12-18: `spawn-8` on `full-1218` - K212 measured, no code: a start's 548 us taken apart - read_into 310 us (the file service's read path from TaajFS's cache, ~1 GB/s; TheJat-WSL's, mail 364), init's answer 118 us on 1 CPU (its own work 20 us) and 160-480 us on 2-4 CPUs. Journal NNN-spawn-8 | `spawn-8` |
+| MaK-WSL, 2026-12-17: `cpu2-idle-close` on `full-1218` - K?-cpu2-idle's closing run: smp4-repeat.sh, 20 plain and 20 EL2/GICv3 four-CPU AArch64 boots of tick-keep-1's kernel, all with every CPU running a spinner, none slow (journal NNN-cpu2-idle-close) | `cpu2-idle-close` |
 
 ### Now: TheJat-WSL
 
