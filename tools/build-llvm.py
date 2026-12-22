@@ -31,7 +31,8 @@ libraries are found in its CMakeLists.txt files as LLVM's are, and
 its TableGen jobs are run with the host's clang-tblgen of the same
 release (CLANG_TBLGEN), from tools/build-host-llvm.sh. A directory of Clang's is named here as LLVM's
 are, from ports/llvm/llvm: "../clang/lib/AST". lld (ports/llvm/lld)
-likewise, with only its ELF linker: "../lld/ELF". And LLDB
+likewise, with its ELF linker ("../lld/ELF") and, since selfbuild-3, its
+COFF one ("../lld/COFF": lld-link, which links the UEFI loaders). And LLDB
 (ports/llvm/lldb, K262): its libraries are add_lldb_library's, its
 TableGen jobs lldb_tablegen's, run with the host's lldb-tblgen
 (LLDB_TBLGEN, tools/build-host-lldb-tblgen.sh); and since which files
@@ -115,9 +116,11 @@ TOOL_DIRECTORIES = {
     "lldb": "../lldb/tools/driver",
 }
 # Libraries a tool's CMakeLists.txt names that are not in ports/llvm:
-# lld's linkers for Windows, Apple and WebAssembly (TheTaaJ's lld.cpp
-# offers only the ELF one).
-LEFT_OUT = {"lldcoff", "lldmingw", "lldmacho", "lldwasm"}
+# lld's MinGW driver and its linkers for Apple and WebAssembly
+# (TheTaaJ's lld.cpp offers the ELF linker, and lld-link, the COFF one:
+# selfbuild-3, J97 - TheTaaJ links its own UEFI loaders, BOOTX64.EFI
+# and BOOTAA64.EFI, as the host's lld-link does).
+LEFT_OUT = {"lldmingw", "lldmacho", "lldwasm"}
 EXTRA_LIBRARIES = {"llvm-tblgen": ["TableGenBasic", "TableGenCommon"]}
 
 # Libraries CMake makes OBJECT libraries: their objects are linked
@@ -128,7 +131,7 @@ EXTRA_LIBRARIES = {"llvm-tblgen": ["TableGenBasic", "TableGenCommon"]}
 OBJECT_LIBRARIES = {"TableGenBasic", "TableGenCommon"}
 
 # The directories whose CMakeLists.txt declare libraries.
-SCAN = ["lib", "utils/TableGen", "../clang/lib", "../lld/Common", "../lld/ELF", "../lldb/source"]
+SCAN = ["lib", "utils/TableGen", "../clang/lib", "../lld/Common", "../lld/ELF", "../lld/COFF", "../lldb/source"]
 # And those whose CMakeLists.txt hold only TableGen jobs (or a tool's:
 # the lldb driver's options).
 # llvm-objcopy's and llvm-nm's options are TableGen jobs of their own
@@ -1011,8 +1014,10 @@ def main():
                         fail(f"clang-tblgen failed on {output}:\n{text}")
 
     # 2c. lld's configured headers: its version, and where it came from
-    # (as Clang's). Its one TableGen job, the ELF linker's options, is
-    # LLVM's kind, run above. What lld generates goes in OUT/lld.
+    # (as Clang's). Its TableGen jobs, each linker's options (ELF's and
+    # COFF's, both an Options.inc, each searched by its own directory's
+    # files only: see 3.), are LLVM's kind, run above. What lld
+    # generates goes in OUT/lld.
     lld_gen = os.path.join(out, "lld")
     if "lld" in tools:
         configure(os.path.join(LLD, "include/lld/Common/Version.inc.in"),
@@ -1080,7 +1085,7 @@ def main():
     # compile, as CMake's include path does for a target's files.
     # LLVM's, that is: Clang's and lld's ("../...") are searched only by
     # their own directory's files, since two of them write an
-    # Options.inc (Clang's driver, lld's ELF linker). Clang names its
+    # Options.inc (Clang's driver, lld's ELF and COFF linkers). Clang names its
     # own by path: "clang/Driver/Options.inc". So are LLVM's that write
     # a file another does too: the ToolDrivers' llvm-lib and
     # llvm-dlltool (llvm-ar's), each an Options.inc.

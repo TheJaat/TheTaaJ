@@ -5510,6 +5510,79 @@ libc-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64 selfbuild-libc-
 	    $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib $(C_BIN)
 	@echo "libc-build-test passed"
 
+# TheTaaJ builds its own loaders (selfbuild-3, J97 step 3): stage 1, the
+# MBR, the disk boot sector and stage 2 by NASM, clang and ld.lld,
+# BOOTX64.EFI and BOOTAA64.EFI by clang and lld-link, revision.h by the
+# revision tool built for TheTaaJ - the commands TheBootloader's
+# Makefiles run, as a script for TheTaaJ's sh, written from their own
+# variables (tools/selfbuild-loader-vars.mk prints them; tools/selfbuild-
+# loaders.py writes the script): build/selfbuild/loaders-build-ARCH.sh,
+# ARCH the CPU that runs it (its revision tool's). TheTaaJ has no .git:
+# the stamps a build asks git for come in build/selfbuild/stamps
+# (selfbuild-stamps), copied into the script.
+.PHONY: selfbuild-stamps selfbuild-loader-scripts loaders-build-host-test loaders-build-test
+selfbuild-stamps:
+	@mkdir -p $(SELFBUILD_DIR)
+	@[ -n "$(SOURCE_DATE_EPOCH)" ] || { echo "selfbuild-stamps: no SOURCE_DATE_EPOCH: the commit's time (git), or given"; exit 1; }
+	@printf '%s\n' '# The stamps of the tree (make selfbuild-stamps): what a build on the' \
+	    '# host asks git for, which TheTaaJ, with no .git, is told: copied into' \
+	    '# the scripts of the self-build.' \
+	    'export SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH)' 'export TAAJ_COMMIT=$(TAAJ_COMMIT)' \
+	    'export TAAJ_KERNEL_COMMIT=$(TAAJ_KERNEL_COMMIT)' 'export TAAJ_BUILD_DATE=$(TAAJ_BUILD_DATE)' > $(SELFBUILD_DIR)/stamps.tmp
+	@mv $(SELFBUILD_DIR)/stamps.tmp $(SELFBUILD_DIR)/stamps
+# loader-spec ARCH CFLAGS LDFLAGS LIBC: TheBootloader's Makefiles'
+# variables (one file per directory first: a sub-make that fails stops
+# here, not in a pipe), then the C programs' flags for ARCH.
+define loader-spec
+	@for d in stage1 stage2 uefi; do \
+	    $(MAKE) -s --no-print-directory -C $(BOOTLOADER_DIR)/src/boot/$$d ROOT_DIR=$(abspath $(BOOTLOADER_DIR)) \
+	        MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) \
+	        -f Makefile -f $(abspath tools/selfbuild-loader-vars.mk) selfbuild-vars > $(SELFBUILD_DIR)/loader-vars-$$d || exit 1; \
+	done
+	@{ for d in stage1 stage2 uefi; do sed "s/^== /== $$d:/" $(SELFBUILD_DIR)/loader-vars-$$d; done; \
+	   echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); \
+	   echo '== libc'; echo $(4); echo '== bootloader'; echo $(abspath $(BOOTLOADER_DIR)); \
+	   echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; } > $(SELFBUILD_DIR)/loaders-$(1).spec
+	@python3 -I tools/selfbuild-loaders.py $(SELFBUILD_DIR)/loaders-$(1).spec $(SELFBUILD_DIR)/loaders-build-$(1).sh \
+	    $(SELFBUILD_DIR)/loaders-build-$(1).outputs
+endef
+selfbuild-loader-scripts: selfbuild-stamps
+	$(call loader-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call loader-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+
+# The script on the host, before any boot (tools/loaders-build-host-
+# test.sh): the tree's sources copied elsewhere, revision.h as
+# committed, the script run there by TheTaaJ's sh language (taaj-sh-host)
+# with the tools TheTaaJ has, built for the host from the same sources -
+# LLVM 23.1.5 and NASM 3.01 (nasm-host) - and every file compared with
+# make's here: revision.h, the boot sectors, stage 2's objects and
+# stage2.bin, both UEFI loaders and their objects. The AArch64 loader
+# is made as aarch64-esp makes it. A minute; host only.
+LOADERS_BUILD_HOST_DIR = /var/tmp/taaj-loaders-host-test
+UEFI_LOADER_A64 = $(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) \
+                  KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
+loaders-build-host-test: build-bootloader uefi-loader cprogs64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/loaders-build-host-test.sh $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision $(LOADERS_BUILD_HOST_DIR)
+	@echo "loaders-build-host-test passed"
+
+# The boot (tools/loaders-build-test.sh): the host test first, then its
+# tree on a disk with TheTaaJ's clang, lld (as ld.lld and lld-link) and
+# nasm; TheTaaJ runs the script under `time with programs sh`, and every
+# file is compared with the host's run and with make's. Needs llvm64
+# (its lld with the COFF linker: selfbuild-3) and nasm64; not in test64.
+LOADERS_BUILD_LOG = $(BUILD_DIR)/loaders-build.log
+loaders-build-test: iso64 user64 cprogs64 tfstool-rs llvm64 nasm64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(LOADERS_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/loaders-build-test.sh $(ISO64_IMG) $(LOADERS_BUILD_LOG).disk $(LOADERS_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision
+	@echo "loaders-build-test passed"
+
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
 # is out of reach (no network for cargo, no TLS in its curl), and cargo
@@ -6821,6 +6894,8 @@ endif
 # built everywhere; and -w, since the warnings are upstream's to mind.
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
+# lld is ld.lld and, since selfbuild-3, lld-link (lld's COFF linker: the
+# same program under that name), for the UEFI loaders built on TheTaaJ.
 LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llvm-objcopy llvm-nm llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
 # override: the night runner (tools/night-test.py) and the old way of

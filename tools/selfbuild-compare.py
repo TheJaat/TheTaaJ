@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """selfbuild-compare.py [--kinds K,K] OUTPUTS DIR_A DIR_B - two builds of
-the C library compared, file by file, byte for byte (selfbuild-2).
+the C library compared, file by file, byte for byte (selfbuild-2), or of
+the loaders (selfbuild-3).
 
-OUTPUTS is the list tools/selfbuild-libc.py writes beside its script: a
-line a file, its kind and its path in the tree -
+OUTPUTS is the list tools/selfbuild-libc.py or selfbuild-loaders.py
+writes beside its script: a line a file, its kind and its path in the
+tree -
   c-object        an object of libc/c          (build/c/lib/format.o)
   rust-half       cargo's libc.a               (libc/target/.../libc.a)
   whole           libc.a before thinning       (build/c/thin/whole.a)
   libc            libc.a                       (build/c/libc.a)
   program-object  a C program's object         (build/c/chello.o)
   program         a C program                  (build/c/chello)
+  tool            a program for TheTaaJ a script builds and runs, and its
+                  object (build/selfbuild/tools/revision): not make's
+  header          a header the build writes    (bootloader/headers/revision.h)
+  nasm-bin        a boot sector by NASM        (bootloader/build/stage1/mbr.bin)
+  nasm-object     an object by NASM            (bootloader/build/stage2/stage2.o)
+  loader-object   a loader's object            (bootloader/build/uefi/main.obj)
+  loader          a loader                     (bootloader/build/uefi/BOOTX64.EFI)
 --kinds compares only those. Each file of DIR_A is compared with the same
 path in DIR_B. For a file that differs: its sizes and the first offset
 that does; for an archive, the first member that differs (or the
@@ -20,7 +29,8 @@ line each; the exit status is 1 if any differs or is missing.
 import os
 import sys
 
-KINDS = ("c-object", "rust-half", "whole", "libc", "program-object", "program")
+KINDS = ("c-object", "rust-half", "whole", "libc", "program-object", "program",
+         "tool", "header", "nasm-bin", "nasm-object", "loader-object", "loader")
 
 
 def first_difference(a, b):

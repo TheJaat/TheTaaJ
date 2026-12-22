@@ -77,8 +77,9 @@ for tool in "$PORT"/clang/lib/Tooling/*; do
     esac
 done
 
-# lld: the ELF linker only.
-copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/tools/lld lld/LICENSE.TXT
+# lld: the ELF linker, and the COFF one (lld-link, since selfbuild-3:
+# TheTaaJ links its UEFI loaders, which are PE/COFF files, with it).
+copy lld/CMakeLists.txt lld/include lld/Common lld/ELF lld/COFF lld/tools/lld lld/LICENSE.TXT
 
 # LLDB (K262): the lldb program - its driver, the libraries under
 # source/, and of the plugins those below, which are what it links (the

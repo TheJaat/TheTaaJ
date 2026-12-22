@@ -47,9 +47,11 @@ documentation, the static analyser, the interpreter, CIR, the
 dependency scanner, the install API or the other tools.
 
 Of lld (lld/): include/, Common/, ELF/ (the linker for ELF files, the
-only kind TheTaaJ has), tools/lld (the program), its top CMakeLists.txt
-(the version) and its licence. Not lld's tests, documentation, or its
-linkers for Windows (COFF, MinGW), Apple (MachO) or WebAssembly.
+only kind TheTaaJ runs), COFF/ (lld-link, since selfbuild-3: the UEFI
+loaders are PE/COFF files, and TheTaaJ links its own), tools/lld (the
+program), its top CMakeLists.txt (the version) and its licence. Not
+lld's tests, documentation, its MinGW driver, or its linkers for Apple
+(MachO) or WebAssembly.
 
 Of LLDB (lldb/, since k262-2): include/, the libraries under source/
 the lldb program is made of (API, Breakpoint, Commands, Core,
