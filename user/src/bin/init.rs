@@ -1531,6 +1531,10 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
 }
 
 fn main() -> i64 {
+    // init's heap is never swapped (swap-default-1): it starts the
+    // registry and swapd, so a lookup of "swap" would wait on what it
+    // has not started yet.
+    taaj::heap_from_swap(false);
     // The services' and the sessions' groups (K100), before anything is
     // started: every program init starts goes in one of them.
     make_groups();

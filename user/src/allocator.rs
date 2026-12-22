@@ -25,9 +25,11 @@
 //! (libc/src/memory.rs), and so are given back then. Everything goes
 //! back when the program exits, with its address space.
 //!
-//! A heap may be swapped (K208): with the switch on (`heap_from_swap`,
-//! or TAAJ_HEAP=swap for a C program) and "swap" among the program's
-//! names, each new region is a piece made of swapd's paged memory - a
+//! A heap may be swapped (K208): with the switch on - by default since
+//! swap-default-1; `heap_from_swap(false)`, or TAAJ_HEAP=reserved for a
+//! C program, turns it off - and "swap" among the program's names (every
+//! program and service is given it, but those swapd works through), each
+//! new region is a piece made of swapd's paged memory - a
 //! swap object (E5) the program makes itself, so its pages count against
 //! it, asking on a pager channel swapd gave its heap's session. When
 //! memory runs short the kernel sends such pages to swapd, which keeps
@@ -54,8 +56,10 @@ const GIVE_BACK_MIN: usize = 64 << 10;
 const PIECE_MAX: u64 = 64 << 20;
 
 
-/// Whether the heap is to grow from swap (K208): `heap_from_swap`.
-static SWAP_WANTED: AtomicBool = AtomicBool::new(false);
+/// Whether the heap is to grow from swap (K208): `heap_from_swap`. On
+/// by default (swap-default-1): a program not given "swap" finds so at
+/// its first growth - one lookup - and the switch is off for good.
+static SWAP_WANTED: AtomicBool = AtomicBool::new(true);
 /// A channel to ask for a session on instead of the registry's "swap"
 /// (0: none): `heap_swap_service`, for tests.
 static SWAP_SERVICE: AtomicU64 = AtomicU64::new(0);

@@ -507,6 +507,8 @@ fn main() -> i64 {
     // be found ready again for ever (k208-1 review, 1).
     let mut request = vec![0u8; abi::MESSAGE_MAX as usize];
     let mut next_global: u64 = 0;
+    // The most heap sessions open at once so far (swap-default-1).
+    let mut most_sessions: usize = 0;
     // Everything swapd waits on is a key of one port (swapd-port-1): the
     // kernel's pager channel, requests, each object's life, each heap
     // session's channel and pager channel. A key is handed out once and
@@ -577,7 +579,7 @@ fn main() -> i64 {
                     watch(port, pager, KEY_PAGER);
                 }
                 KIND_FIXED if key == KEY_REQUESTS => {
-                    take_request(requests, &mut request, port, ask, &mut objects, &mut sessions, &mut space, &mut next_global, page_size);
+                    take_request(requests, &mut request, port, ask, &mut objects, &mut sessions, &mut space, &mut next_global, &mut most_sessions, page_size);
                     watch(port, requests, KEY_REQUESTS);
                 }
                 KIND_LIFE => {
@@ -700,6 +702,7 @@ fn take_request(
     sessions: &mut Vec<Option<Session>>,
     space: &mut Space,
     next_global: &mut u64,
+    most_sessions: &mut usize,
     page_size: u64,
 ) {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -833,7 +836,16 @@ fn take_request(
                             }
                         };
                         if watch(port, channel, key(KIND_SESSION, at)) && watch(port, session_pager, key(KIND_SESSION_PAGER, at)) {
-                            println!("[swapd] a heap's session opened (K208): {} open", open + 1);
+                            // Every program's heap has one (swap-default-1):
+                            // said only at a new most that is a power of
+                            // two, not once a program.
+                            let now = open + 1;
+                            if now > *most_sessions {
+                                *most_sessions = now;
+                                if now.is_power_of_two() {
+                                    println!("[swapd] heaps' sessions (K208): {now} open, the most so far");
+                                }
+                            }
                         } else {
                             // Not watched, it would never be served nor
                             // ended: ended now; its program's heap finds

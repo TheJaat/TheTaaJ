@@ -1,15 +1,20 @@
 /* heapswapc: a C program's heap made of swap (K208).
  *
- *   TAAJ_HEAP=swap heapswapc [MIB]
+ *   heapswapc [MIB]
+ *   TAAJ_HEAP=reserved heapswapc [MIB]
  *
  * MIB MiB (32 if not said) asked of malloc in blocks of 256 KiB, every
- * page given its own number, then every page read back. With
- * TAAJ_HEAP=swap in its environment (and "uses swap" in its manifest)
- * the heap's regions are swapd's paged memory, and swapd says so in the
- * log; without it, reserved memory as always.
+ * page given its own number, then every page read back. Its heap's
+ * regions are swapd's paged memory - by default since swap-default-1,
+ * with "swap" among its names - or, with TAAJ_HEAP=reserved in its
+ * environment, reserved memory. Which it was is said: the regions of
+ * each kind, from libc (__taaj_heap_regions).
  */
 #include <stdio.h>
 #include <stdlib.h>
+
+/* libc's (libc/src/memory.rs): swap pieces, reserved regions, sessions. */
+void __taaj_heap_regions(unsigned long long out[3]);
 
 #define BLOCK (256 * 1024)
 #define PAGE 4096
@@ -44,6 +49,9 @@ int main(int argc, char **argv) {
         printf("heapswapc: %ld MiB of heap from malloc: %zu pages WRONG\n", mib, wrong);
     else
         printf("heapswapc: %ld MiB of heap from malloc: every page as written\n", mib);
+    unsigned long long regions[3] = {0, 0, 0};
+    __taaj_heap_regions(regions);
+    printf("heapswapc: %llu swap pieces, %llu reserved regions, %llu sessions\n", regions[0], regions[1], regions[2]);
     for (size_t i = 0; i < count; i++)
         free(blocks[i]);
     free(blocks);
