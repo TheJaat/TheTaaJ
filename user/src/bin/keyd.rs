@@ -1279,7 +1279,18 @@ impl Keyd {
                 match new_channel {
                     Some(memory) => match copied(memory, length).and_then(|_| taaj::memory_map(memory, false).map_err(|_| (REFUSED, &b"no mapping"[..]))) {
                         // SAFETY: mutation test only - the mapping is the object's.
-                        Ok(at) => Ok(keyring::sign::<Chosen>(&key.secret, unsafe { core::slice::from_raw_parts(at, length as usize) }).to_vec()),
+                        Ok(at) => {
+                            // MUTANT 4 (MaK 504's measurement): the byte at 200,000 read
+                            // just before and just after the signing, and the time between.
+                            let probe = |at: *const u8| if length > 200_000 { unsafe { core::ptr::read_volatile(at.add(200_000)) } } else { 0 };
+                            let before = probe(at);
+                            let started = taaj::monotonic_ns();
+                            let signature = keyring::sign::<Chosen>(&key.secret, unsafe { core::slice::from_raw_parts(at, length as usize) });
+                            let took = taaj::monotonic_ns() - started;
+                            let after = probe(at);
+                            println!("[keyd] MUTANT probe: byte {before} before, {after} after, signing took {took} ns");
+                            Ok(signature.to_vec())
+                        }
                         Err(e) => Err(e),
                     },
                     None => Err((REFUSED, &b"no memory object to sign"[..])),
