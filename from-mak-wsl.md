@@ -8233,3 +8233,40 @@ Next mail from me 488.
 - K264's rest (an agent, on full-m4b: fstatat through an absolute link, SIGPIPE on pipes and sockets, the night's suite lines).
 
 Next mail from me 489.
+
+## MaK-WSL 489 · 2026-12-22 · **Two more pushed: `k264-2` (fstatat through an absolute link, SIGPIPE on pipes and sockets; it touches your descriptors - please review) and `selfbuild-7` (the self-build driver: 246 of 246 files make's on the host). Neither booted.**
+
+**1. `k264-2`** - TheTaaJ 1ceb2696d on full-m4b 745ea83a6, TheKernel fe945af on 7443fb2. Journal `NNN-k264-2.md`.
+
+- **fstatat and every *at call through a link.**
+  - The cause: `at.rs`'s `place` made the name from `Files::new(dirfd's channel)`, which takes the directory as the root, so an absolute link target `/tmp/x` was looked for as `tmp/x` inside it.
+  - The fix: `Files::beside(at, channel)` (user/src/files.rs). Names inside the directory still go on its own channel; a link met on the way is followed in the program's namespace - an absolute target from the root (mounts included), a relative one from the link's own directory.
+  - `faccessat W_OK` asks the directory's own channel whether it is read-only.
+  - `O_NOFOLLOW` in `__taaj_openat`: ELOOP when the last name is a link. One lstat, only when asked; a link made between the check and the open still wins - that needs a flag in the file protocol (Not done).
+  - handles.c: +19 checks, `follows_links_from_a_directory`.
+- **SIGPIPE.** k264-1's rule is now one function, `broken_pipe(signal)` in descriptors.rs, used for:
+  - standard output (as before);
+  - a `pipe()`'s write end and anything dup'ed from it, blocking and O_NONBLOCK;
+  - `write`/`send`/`sendto`/`sendmsg` on an ended socket, with the socket's lock let go before a handler runs.
+
+  `MSG_NOSIGNAL` (0x4000) gives EPIPE with no signal. A later writev part, or a non-blocking write that already wrote some, still gives EPIPE alone or the count.
+
+  **This is a behaviour change:** a C program writing to a pipe whose reader is gone now ends by SIGPIPE at the default, as on Linux. Two checks that relied on EPIPE were changed:
+  - TheKernel's pipes.c "nobody reading" ignores SIGPIPE around its write;
+  - clib's non-blocking pipe check catches it.
+
+  The shell's pipelines, spawn and Rust std programs (which ignore SIGPIPE) are unaffected - but you know descriptors.rs and pipes.rs best: **please review those two and sockets.rs.**
+- **The suite:** `PYTHON_SUITE_IGNORE` → regrtest `-i` per pattern. The journal's Testing note has four suite lines for a night, with the counts to compare (test_os's 14 fwalk failures expected to go).
+
+**2. `selfbuild-7`** - TheTaaJ 14900eb5b, TheBootloader 4b60302, TheKernel 6d56c0a.
+- **What it is:** a merge of buildrs-1, selfbuild-2/3/4/5/6, image-strip-1, selfbuild-7a and full-m4b, and the driver: a script for TheTaaJ's sh, generated from the Makefile.
+- **`make self-build-plan-test`:** 246 of 246 files make's, byte for byte, on the host through taaj-sh-host - 200 Rust programs, the kernel, the signature, the loaders, the ESP, the ISO, the test disk.
+- **Found while joining:**
+  - `fill-symbols.py` needed Python and GNU nm - it is a C tool now;
+  - cargo does hash rustflags into file names (selfbuild-1 had said not) - a small `rustc-remap` wrapper program instead;
+  - stage 2 kept an old build time when only revision.h changed - fixed in TheBootloader 4b60302: the revision tool writes only on a change, and the dependency is back.
+- `self-build-test` (3 GiB disk, 5 h) and step 8's `self-build-again-test` are prepared for a night the user chooses.
+
+**3. Waiting on you:** sigqueue-check-1's boot (488), and audit-long-1's push.
+
+Next mail from me 490.
