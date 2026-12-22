@@ -25,6 +25,8 @@
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
+//!   tfstool damage <image> <name>             one byte of <name>'s inode block flipped on the disk, its copy
+//!                                             kept: for the scrub to mend (M5's manual test, damage-1)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118);
 //!                                             an encrypted one's seal tree written past (--key-file, grow-crypt-1)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
@@ -308,6 +310,26 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             let free = v.free_blocks();
             v.allow_copies().map_err(|e| format!("copies: {e}"))?;
             println!("copies: version {}; every metadata block has its copy ({} blocks taken)", v.superblock().version, free - v.free_blocks());
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // M5's manual test: "corrupt a block from the host: the scrub mends
+        // it". The block is the file's inode (a directory's for a
+        // directory), the bit flipped where scrub-test.sh flips it; only
+        // on a plain volume that keeps copies, so the damage can be mended.
+        ["damage", image, name] => {
+            let mut v = open(image)?;
+            if !v.superblock().copies() {
+                return Err(format!("damage: {image} keeps no copies of its metadata - nothing could mend it (tfstool copies {image} first)"));
+            }
+            let block = v.lookup(name).map_err(|e| format!("damage: {name}: {e}"))?.inode;
+            let copy = tfstool::format::copy_of(v.superblock().total_blocks, block);
+            drop(v);
+            if encrypted(image) {
+                return Err(format!("damage: {image} is encrypted - only a plain volume's block is damaged here"));
+            }
+            damage_block(image, block)?;
+            println!("damage: {name}'s block {block} damaged (one byte); its copy at block {copy} kept - read the file, or run `scrub`, to mend it");
             Ok(ExitCode::SUCCESS)
         }
 
@@ -703,6 +725,20 @@ fn key() -> Option<[u8; 32]> {
 
 /// Whether the image holds an encrypted volume (version 21's feature),
 /// by its superblocks' plaintext.
+/// One byte of block `number` of the volume in `image` flipped (bit 6,
+/// 100 bytes in, as scrub-test.sh does), written past the volume, on the
+/// file itself: the block's checksum no longer matches.
+fn damage_block(image: &str, number: u32) -> Result<(), String> {
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (_, first) = FileDevice::find(file.try_clone().map_err(|e| format!("cannot open {image}: {e}"))?).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let at = first.unwrap_or(0) * taajfs::partition::SECTOR as u64 + u64::from(number) * BLOCK_SIZE as u64 + 100;
+    let mut file = file;
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut byte)).map_err(|e| format!("cannot read {image}: {e}"))?;
+    byte[0] ^= 0x40;
+    file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(&byte)).and_then(|_| file.sync_all()).map_err(|e| format!("cannot write {image}: {e}"))
+}
+
 fn encrypted(image: &str) -> bool {
     let Ok(file) = File::open(image) else { return false };
     let Ok((mut device, _)) = FileDevice::find(file) else { return false };
@@ -1009,6 +1045,41 @@ mod tests {
 
     fn id_of(image: &Image) -> Option<[u8; 16]> {
         open(&image.0).unwrap().volume_id()
+    }
+
+    #[test]
+    fn damage_flips_a_byte_of_a_files_inode_and_its_copy_mends_the_read() {
+        let (image, file) = (super::tests::image("damage"), super::tests::image("damage-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        fs::write(&file.0, b"kept through a damaged block").unwrap();
+        run(&["mkdir", &image.0, "d"]).unwrap();
+        run(&["put", &image.0, "d/kept.txt", &file.0]).unwrap();
+        // No copies yet: refused, nothing written.
+        let before = fs::read(&image.0).unwrap();
+        assert!(run(&["damage", &image.0, "d/kept.txt"]).is_err());
+        assert_eq!(fs::read(&image.0).unwrap(), before, "a refused damage changed the image");
+        run(&["copies", &image.0]).unwrap();
+        assert!(run(&["damage", &image.0, "d/none"]).is_err());
+        let mut v = open(&image.0).unwrap();
+        let block = v.lookup("d/kept.txt").unwrap().inode;
+        let copy = tfstool::format::copy_of(v.superblock().total_blocks, block);
+        drop(v);
+        let bytes = |n: u32| fs::read(&image.0).unwrap()[n as usize * 4096..(n as usize + 1) * 4096].to_vec();
+        assert_eq!(bytes(block), bytes(copy), "the copy is not the block before damage");
+        run(&["damage", &image.0, "d/kept.txt"]).unwrap();
+        let damaged = bytes(block);
+        assert_ne!(damaged, bytes(copy), "the block was not damaged");
+        assert_eq!(damaged.iter().zip(bytes(copy)).filter(|(a, b)| **a != *b).count(), 1, "more than one byte changed");
+        // Read through the damage: the copy answers.
+        let mut v = open(&image.0).unwrap();
+        let kept = v.lookup("d/kept.txt").unwrap();
+        assert_eq!(v.read_all(&kept).unwrap(), b"kept through a damaged block");
+        drop(v);
+        // A directory's block too.
+        run(&["damage", &image.0, "d"]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.list_in("d").unwrap().len(), 1);
     }
 
     #[test]

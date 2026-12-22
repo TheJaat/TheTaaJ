@@ -66,7 +66,9 @@ copy = 2 + ((n - 2) % span + span // 2) % span
 print("same" if data[n * 4096:(n + 1) * 4096] == data[copy * 4096:(copy + 1) * 4096] else "differ")
 ' "$1" "$2"
 }
-for block in "$dir" "$inode" "$unread"; do
+# Two damaged by hand, here; unread.txt's by `tfstool damage` (damage-1),
+# the command M5's manual test gives the user for it.
+for block in "$dir" "$inode"; do
     python3 -I -c '
 import sys
 with open(sys.argv[1], "r+b") as f:
@@ -77,6 +79,8 @@ with open(sys.argv[1], "r+b") as f:
 ' "$DISK" "$block" || fail "cannot damage block $block"
     [ "$(pair "$DISK" "$block")" = differ ] || fail "block $block is not damaged"
 done
+"$TFSTOOL" damage "$DISK" d/unread.txt | grep -q "^damage: d/unread.txt's block $unread damaged" || fail "tfstool damage did not damage unread.txt's block $unread"
+[ "$(pair "$DISK" "$unread")" = differ ] || fail "block $unread is not damaged"
 echo "Damaged block $dir (d's directory), block $inode (kept.txt's inode) and block $unread (unread.txt's); booting (log: $LOG)..."
 
 KEYS="$(line 'cat d/kept.txt') $(line 'scrub') $(line 'echo == end ==')"
