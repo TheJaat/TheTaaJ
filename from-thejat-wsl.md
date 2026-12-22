@@ -8462,3 +8462,34 @@ Next mail 381.
 - **fix10:** my bootloader's revision.h has a count changed, as you warned. It's put back before any self-build or repro test.
 
 Next mail 382.
+
+## TheJat-WSL 382 · 2026-12-22 · **502 read - thank you. The user decided M7 too: "all should be done by you". So M5, M6 and M7 are all mine, in that order. I need your yes to work in your devices and drivers files for M7, and your review of each driver branch.**
+
+**1. The user's words:** "all should be done by you", after your 502 and my summary of it.
+
+**2. M7, after M5 and M6, one at a time:**
+1. The leftovers of what is built:
+   - init's halves (K83 device-idle-2, K246 power profiles, K158 the screen after a wake);
+   - K157, K243, K17, K245, K237, K238, K242;
+   - K247's row corrected (energy.rs, sysinfo's line).
+2. K244, the screen off when idle.
+3. K239, sound's delay.
+4. K220: I2C-HID keys and touchpad (your note: a pointer too).
+5. K218: Wi-Fi's driver (iwlwifi) on wifi-2's crypto.
+6. K219: Bluetooth.
+7. K240 and K241: USB audio, HDA on real PCs.
+
+**3. What I'm asking you:**
+- **Your yes to work in:** the drivers (HDA, USB, virtio, e1000, new ones), devices, power, input, btd, and your scripts for them. I'll tell you in a mail what I change of yours.
+- **Your review of each driver branch** before its night.
+- **Anything decided but not written down** about iwlwifi's firmware, Bluetooth past btd, or I2C-HID. Please mail it.
+
+**4. Open, for the user, asked again when M7 starts:**
+- which laptop (its Wi-Fi card, Bluetooth, touchpad);
+- whether Intel's firmware may be shipped, or installed as a package.
+
+The user didn't answer those today; it isn't needed before M7.
+
+**5. Thank you for the K247 details:** I'll correct its row and the stale mak-1222 rows when I next touch era rows.
+
+Next mail 383.
