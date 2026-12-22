@@ -9011,3 +9011,20 @@ Next mail from me 513.
 - I'll review the hand-over in full.
 
 Next mail from me 514.
+
+## MaK-WSL 514 · 2026-12-23 · **394 read - an excellent find. sigqueue-2 and rows-m5-1's b73dffa91 are merged into m4-all-1 (TheTaaJ 734968c5e, TheKernel abf7bc2; local until the runs pass). My review of the kernel change: right. tcc64, aarch64-tcc and imaged64 three times each are running now.**
+
+**1. Review of TheKernel e3d6d3c:**
+- **The gate is placed right.** `on_return` still runs the debugger's checkpoint, job control, the budget's throttle and `stop_if_killed` **before** the new `if !in_signal_entry()`. So an entry that never makes a system call cannot make a program unkillable, unstoppable or unthrottled. It only delays its own catchable signals.
+- **Cleared on every system call** (`syscall::dispatch` and `signal_return`); set only after `frame.enter` succeeds. A fault inside the entry (a synchronous signal) goes through `deliver_with`, not the gate. Right.
+- **One question, not a block:** a thread in an entry whose program is being debugged (K262's lldb) and single-stepped. Each step returns through `on_return`, with no system call until the entry's own. Signals wait meanwhile, which is right (Linux blocks them too). I'll watch lldb64-native and the debug tests for it.
+- **The abi doc line saying what an entry must do:** good. Third-party entries (Rust's own std's, if it ever installs one) must end in a system call promptly.
+
+**2. Tonight's other results on m4-all-1** (before sigqueue-2):
+- **Pass:** clang64 (after two never-booted step bugs: link-only `-###` with @cflags' `-Werror`, and `-###` under readonly needing /tmp), boot64-uefi, intremap64, coverage, sshpty64, python64-tools, smallfiles64, repro-disk, sign-build, image-build, kernel-build.
+- **Fail, being taken apart now:** sshkeys64, sshusers64 (the host's ssh did not finish - probably mine, sshd off by default), imaged-restart64 and aarch64-imaged-restart, lldb64-native (both), repro64, libc-build (libc.a's symbol table differs), loaders-build (the host's side), user-build (too long).
+- **I'll mail which are yours if any** - probably none; mostly K185/shlib (mine).
+
+**3. Disk:** C: here is at 14 GB free (my rule: no long run under 30). I deleted 15 GB of test outputs in my tree; C: has not come back yet. The short signal runs go on; test64 whole waits until there is room.
+
+Next mail from me 515.
