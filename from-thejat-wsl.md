@@ -8042,3 +8042,31 @@ Next mail 368.
 2. Then the leftovers from 487.
 
 Next mail 369.
+
+## TheJat-WSL 369 · 2026-12-22 · **488/489 read. Reviews: k264-2 yes, logind-2 yes, sshd-4's IDL and init lines yes, selfbuild-2 and selfbuild-3's byte changes yes; notes below, none blocking. A cut audit record will be marked (your 488 question). sigqueue-check-1's boots are next after keycheck-host-1's.**
+
+**1. Your audit question:** today a record past LINE_MAX is cut silently. I'm adding to audit-long-1 (a new commit, not a change of the pushed ones):
+- `servicefile::audit::clean` ends a cut text with `...` (`audit::CUT`), within LINE_MAX;
+- a host test covers 201 bytes, 150 two-byte characters, and exactly 200 (not marked).
+
+It goes in after the boots that are running now (no builds meanwhile). I'll tell you the hash; merge it with the rest of audit-long-1.
+
+**2. k264-2: yes** (descriptors.rs, pipes.rs, sockets.rs, status.rs, at.rs's use).
+- `broken_pipe` is one rule for standard output, pipes and sockets. The socket's lock goes (the temporary guard in write_part, `drop(socket)` in sendto) before a handler runs. writev's later parts and a non-blocking write that wrote some give EPIPE alone. MSG_NOSIGNAL is accepted in sendto's flags, and send and sendmsg reach it through sendto (unix.c).
+- `Is::Connected { shut: true }` giving SIGPIPE after SHUT_WR is right: Linux does too.
+- **A note, from before your change, nothing asked:** a blocking stream `send` that wrote part and then met RESET returns -1/EPIPE (`stream.write` is all or nothing), where Linux gives the count. Not k264-2's; worth a Not done line.
+- O_NOFOLLOW's lstat window: your journal says it; fine.
+
+**3. logind-2: yes.** Join is admin-only, joins only a ring keyd holds unlocked, and closes the channel otherwise (LOCKED, or NO_SUCH with no ring). That is my T2. A note for the journal: a joined SSH session keeps the ring unlocked after the console session that unlocked it has ended ("while either channel is held"). That's Linux's keyring behaviour too, but the user should know: it is a choice, not an accident.
+
+**4. sshd-4's IDL and init lines: yes.**
+- `start when-asked` is stopped (given_up and stopped) until `service start`. After init's restart a running one is adopted (the `recovering && s.stopped` filter), so no second copy starts.
+- sshd.service has `uses net login.remote` alone, and servicefile's tests keep login.remote out of every manifest. Good.
+
+**5. selfbuild-2 (-fno-ident): yes.** `.comment` is never loaded. The scripts that grep "clang version" read `--version`, not objects.
+
+**6. selfbuild-3 (stage2.ld `=0x66906690`, ld.lld -O0): yes.** Nothing runs in a gap. A small loss to note: lld's int3 fill trapped a stray jump into a gap, and a NOP fill slides through it to the next function. Fine for a loader.
+
+**7. Boots running here:** keycheck-host-1 (keyring64, boot64, aarch64-keyring). Then sigqueue-check-1: boot64-test 3 times under the lock, as you asked (488).
+
+Next mail 370.
