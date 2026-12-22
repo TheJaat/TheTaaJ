@@ -18,7 +18,10 @@
 //! Bounded: at most `count` images and `bytes` bytes of them; past
 //! either, the least recently used go first. In memory only: what is
 //! lost when imaged ends is made again on the next start (the journal
-//! says why a disk cache waits).
+//! says why a disk cache waits). And a cache only (K216 step 7): the
+//! images of a library since upgraded are put out when their program
+//! is next started (`stale`), and all of them when memory runs low
+//! (`clear`) - each made again when next asked for.
 //!
 //! No system calls here: what an image is (`T`, a handle in imaged) is
 //! the caller's, and so is closing it when it is put out - `insert`
@@ -54,12 +57,16 @@ pub struct Cache<T> {
     pub hits: u64,
     pub misses: u64,
     pub evicted: u64,
+    /// Put out because a library they hold was upgraded (`stale`), and
+    /// because memory ran low (`clear`): for imaged's log too.
+    pub stale: u64,
+    pub dropped: u64,
 }
 
 impl<T> Cache<T> {
     /// A cache of at most `count` images and `bytes` bytes of them.
     pub fn new(count: usize, bytes: u64) -> Cache<T> {
-        Cache { entries: Vec::new(), count, bytes, held: 0, clock: 0, hits: 0, misses: 0, evicted: 0 }
+        Cache { entries: Vec::new(), count, bytes, held: 0, clock: 0, hits: 0, misses: 0, evicted: 0, stale: 0, dropped: 0 }
     }
 
     /// How many images, and how many bytes of them, are kept.
@@ -89,6 +96,41 @@ impl<T> Cache<T> {
                 None
             }
         }
+    }
+
+    /// The images of `program` that can never be taken again: one of
+    /// their libraries is not, now, what it was linked with - its
+    /// package was upgraded or removed (K216 step 7). Put out of the
+    /// cache and handed back, for the caller to close; asked after a
+    /// `find` found nothing, so before the new image is linked. Without
+    /// it a stale image stayed until the least recently used went, up
+    /// to the cache's whole 32 MiB held by images nobody could take.
+    /// Programs started from them keep their pages: the kernel holds
+    /// those, not this handle. (A package rolled back makes the old one
+    /// right again: it is linked again then, as any image not kept.)
+    pub fn stale(&mut self, program: &Hash, mut library_hash: impl FnMut(&str) -> Option<Hash>) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.entries.len() {
+            let entry = &self.entries[at];
+            if entry.program == *program && !entry.libraries.iter().all(|(name, hash)| library_hash(name) == Some(*hash)) {
+                let old = self.entries.swap_remove(at);
+                self.held -= old.size;
+                self.stale += 1;
+                out.push(old.image);
+            } else {
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// Every image put out and handed back (memory runs low, K216 step
+    /// 7): they are a cache, made again when next asked for.
+    pub fn clear(&mut self) -> Vec<T> {
+        self.held = 0;
+        self.dropped += self.entries.len() as u64;
+        self.entries.drain(..).map(|entry| entry.image).collect()
     }
 
     /// Keeps `image` (`size` bytes) of `program` linked with
@@ -171,6 +213,59 @@ mod tests {
         // The same one again replaces it, and the old is handed back.
         assert_eq!(cache.insert(hash(1), libc(10), 100, "old libc again"), vec!["old libc"]);
         assert_eq!(cache.held(), (2, 200));
+    }
+
+    #[test]
+    fn an_upgraded_library_puts_its_images_out() {
+        let mut cache = Cache::new(8, 1 << 20);
+        cache.insert(hash(1), libc(10), 100, "program 1, old libc");
+        cache.insert(hash(2), libc(10), 100, "program 2, old libc");
+        // libc.so upgraded (11): program 1 is started again, and not found.
+        assert_eq!(cache.find(&hash(1), |_| Some(hash(11))), None);
+        // Its image with the old libc goes; program 2's stays until it
+        // is asked for - each start looks only at its own program's.
+        assert_eq!(cache.stale(&hash(1), |_| Some(hash(11))), vec!["program 1, old libc"]);
+        assert_eq!(cache.held(), (1, 100));
+        assert_eq!(cache.stale, 1);
+        // Made again with the new libc, it is kept and taken.
+        assert!(cache.insert(hash(1), libc(11), 100, "program 1, new libc").is_empty());
+        assert_eq!(cache.find(&hash(1), |_| Some(hash(11))), Some(&"program 1, new libc"));
+        // libc.so removed: program 2's image is stale too.
+        assert_eq!(cache.stale(&hash(2), |_| None), vec!["program 2, old libc"]);
+        assert_eq!(cache.held(), (1, 100));
+    }
+
+    #[test]
+    fn what_is_current_is_not_stale() {
+        let mut cache = Cache::new(8, 1 << 20);
+        let libraries = vec![("libdyn.so".to_string(), hash(20)), ("libc.so".to_string(), hash(10))];
+        cache.insert(hash(1), libraries, 100, "both current");
+        cache.insert(hash(1), libc(9), 100, "an older libc");
+        let now = |name: &str| Some(if name == "libc.so" { hash(10) } else { hash(20) });
+        // Only the image whose every library is current stays.
+        assert_eq!(cache.stale(&hash(1), now), vec!["an older libc"]);
+        assert_eq!(cache.find(&hash(1), now), Some(&"both current"));
+        // Nothing of another program is looked at.
+        assert!(cache.stale(&hash(3), |_| None).is_empty());
+        assert_eq!(cache.held(), (1, 100));
+    }
+
+    #[test]
+    fn clear_hands_back_every_image_and_the_cache_starts_again() {
+        let mut cache = Cache::new(8, 1 << 20);
+        cache.insert(hash(1), libc(10), 100, 1);
+        cache.insert(hash(2), libc(10), 200, 2);
+        let mut out = cache.clear();
+        out.sort_unstable();
+        assert_eq!(out, vec![1, 2]);
+        assert_eq!(cache.held(), (0, 0));
+        assert_eq!(cache.dropped, 2);
+        assert_eq!(cache.find(&hash(1), |_| Some(hash(10))), None);
+        // Rebuilt on demand: kept again as before, the bounds whole.
+        assert!(cache.insert(hash(1), libc(10), 100, 3).is_empty());
+        assert_eq!(cache.find(&hash(1), |_| Some(hash(10))), Some(&3));
+        assert!(cache.clear().len() == 1 && cache.clear().is_empty());
+        assert_eq!(cache.dropped, 3);
     }
 
     #[test]

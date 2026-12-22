@@ -2813,9 +2813,16 @@ impl Shell {
         // the same name.)
         // Only for a program that is signed (K106): one whose image is
         // not as the signed list says runs with no names but its own.
+        // Looked at only when the manifest decides (Grant::Usual): a
+        // program started `with files`, `with programs` or `with
+        // readonly` gets that grant's names whatever its manifest says,
+        // and checking its signature then hashed the whole file for
+        // nothing - 89 MB for clang in /bin at every `with files clang`
+        // (clang-manifest-1) - and said "started with no names" of a
+        // program started with names.
         let from_manifest = match image {
-            Some(image) => self.signed_manifest(name, image),
-            None => Vec::new(),
+            Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
+            _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
@@ -2836,10 +2843,14 @@ impl Shell {
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
-            // nothing, and nothing in /proc can be written.
-            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged")],
-            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            // nothing, and nothing in /proc can be written. And /system
+            // (J99, libc-dev-1), the packages in use, which nobody can
+            // change: a compiler given the files finds the C library's
+            // headers, libc.a and libc.so there (the libc and libc-dev
+            // packages), as clang's driver looks for them.
+            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages")],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), ("init", "init"), ("imaged", "imaged")],
+            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages")],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
         };

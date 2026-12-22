@@ -200,6 +200,41 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 - **Every shared object is built with the same targets and the same libc.a** as the programs and as imaged. So imaged's own build says what this system's libraries are.
 - **imaged refuses**, with the reason, a program to be linked with libraries if it is of the other kind or has no note. In shlib-2 it checks each library in the same way. A trivial image links nothing and is not asked.
 
+### 5b. The base libc package, and building a dynamic program on TheTaaJ (shlib-12, 2026-12-22)
+
+- **The `libc` package** (`make libc-package64`, `make libc-package-aarch64`; signed by the build's key) puts three files in `/system/lib`: `libc.so` (what imaged links), `libc_nonshared.a` (a dynamic program's own start and the compiler's helpers) and `library_note.o` (the note of 5a, for a library). It owns them: no other package may carry them, and one that links against them says `--needs libc`.
+- **Which disks:** the run disk has it (`RUN_LIBC_PACKAGE`, yes by default); the tests' disks only with `TEST_LIBC_PACKAGE=yes`; the imaged and clang tests put it on their own. A disk without it refuses dynamic programs ("libc.so is not in /system/lib").
+- **clang on TheTaaJ** links statically unless asked: `-pie` makes a dynamic program, `-shared` a library, both `-z now` and against `/system/lib`; `-static` wins over both. For example, with the headers and `user.ld` on the disk as `clang-test` puts them:
+
+  ```
+  with programs clang @cflags -pie -Wl,--gc-sections -s -T user.ld hello.c -o bin/hello
+  with programs clang @cflags -shared -fPIC -s lib.c -o libmine.so
+  ```
+
+  A library of one's own is used only from `/system/lib`, so it must be in a signed package (section 6).
+
+### 5c. The libc-dev package, and clang with no flags (libc-dev-1, 2026-12-22)
+
+- **The `libc-dev` package** (`make libc-dev-package64`, `make libc-dev-package-aarch64`; signed by the build's key, `needs libc`) holds what builds a program: the C library's headers at `/system/include`, `libc.a` and `user.ld` at `/system/lib`. No file is in both it and `libc`. The run disk has both (`RUN_LIBC_PACKAGE`); a test disk has them with `TEST_LIBC_DEV_PACKAGE=yes`.
+- **clang on TheTaaJ, on its own triple** (`x86_64-unknown-taaj` or `aarch64-unknown-taaj`, the default there) compiles as TheTaaJ's build does: `-fPIE`, `-fstack-protector-strong`, stack-clash protection, the headers from `/system/include` (then a disk's loose `/include`). Each can be turned off as anywhere (`-fno-pie`, `-fno-stack-protector`, `-fno-stack-clash-protection`, `-nostdlibinc`).
+- **Its links:**
+
+  | given | the program |
+  |---|---|
+  | nothing (or `-static-pie`) | a static PIE, placed at random by the kernel's loader, with `libc.a` |
+  | `-static` or `-no-pie` | static, at `user.ld`'s fixed address |
+  | `-pie` | dynamic, linked with `libc.so` by imaged (5b) |
+  | `-shared` | a library (5b) |
+
+  A program gets `-T /system/lib/user.ld` unless it names a script, and on AArch64 the page flags of K205. So, on a disk with both packages:
+
+  ```
+  with programs clang hello.c -o bin/hello
+  ```
+
+- `--target=*-none-elf` is the bare-metal toolchain's and keeps its own defaults: TheTaaJ's build and tests name it, and compare what TheTaaJ's clang writes with the host's byte for byte.
+- A program started `with files`, `with readonly` or `with programs` sees `/system` (it is read-only for everyone), so a compiler started so finds the packages' files.
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.
@@ -213,6 +248,13 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 - **`imaged` is a service:** if it fails, starts fall back to today's path (slower, never broken), and init restarts it.
 - **Upgrading a library** installs a new sealed object. New starts get images with it; running programs keep the old pages until they end.
 - **Prepared images are a cache:** dropped under memory pressure, rebuilt on demand.
+
+**State (shlib-13, 2026-12-22): built, host-tested; its boot test waits for a night.**
+
+- **Restart.** init restarts imaged as any service (5 ends in 30 s, `imaged.service` has the default). Its channel is init's (`imaged.in`, kept with keeper), so a request sent while imaged is down waits there for the next one. A request imaged held when it ended is lost with it: libc's `posix_spawn` sees its answer channel closed with nothing on it (`Answer::Gone`) and asks once more - only once, since a request that ends imaged would end the next one too. A static program never asks (since night-b18), so it never depends on imaged. With no imaged at all, or no answer in 10 s, a dynamic program is handed to init as its file and refused (`ENOEXEC`): slower, never hung. There is no other "today's path" for a dynamic program - the kernel links nothing.
+- **Upgrade.** Since shlib-2 an image is kept under each library's signed hash (packagefs's `taaj:sha256`), so an image of an older library is never taken. Since shlib-13 the images of a program whose library changed are put out when that program is next started (`Cache::stale`), not left to fill the cache. A program already running keeps its image's pages - the kernel holds them through the composed object - until it ends (`dynwait` in `imaged-restart-test`).
+- **Memory pressure.** imaged waits on the kernel's pressure signal (K86) while it keeps anything; when memory runs low it lets every kept image, every kept library and its zero pages go (`[imaged] memory runs low: ...`), and keeps nothing new while it stays low - an image is still made, composed of the library's pages, but is the asker's alone. Each is made again on demand: on this host, linking dchello with libc.so takes 0.6-0.9 ms (`link_these`, median of 21), and reading and hashing libc.so 3.2 ms (shlib-2).
+- **Boot test:** `make imaged-restart64-test`, `make aarch64-imaged-restart-test` (`kernel64/scripts/imaged-restart-test.sh`; not in `test64` until it has passed a night).
 
 ## Expected win, to be measured (each step its own branch and journal, before/after)
 

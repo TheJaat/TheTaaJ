@@ -1,0 +1,19 @@
+# clang (LLVM's C compiler on TheTaaJ, M4): so that `clang x.c -o x`
+# runs by name, from /bin, signed. Only what it uses:
+#   files     the sources and the headers beside them, and what it writes
+#             (objects, programs, -MD's dependencies)
+#   tmp       the object it compiles before it links ($TMPDIR or /tmp)
+#   dev       /dev/null (-o /dev/null, -E into nothing)
+#   packages  /system: the C library's headers (/system/include) and
+#             libc.a, libc.so, user.ld (/system/lib) - the libc and
+#             libc-dev packages, as its driver looks for them
+#   init      starting ld.lld for a link (posix_spawn); ld.lld gets these
+#             same names. The shell adds imaged with init, for a linker
+#             that is a dynamic program
+# Not proc: LLVM looks once for /proc/self/fd, and finds a file's real
+# name with realpath without it.
+uses files
+uses tmp
+uses dev
+uses packages
+uses init

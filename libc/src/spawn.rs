@@ -1396,12 +1396,16 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
             let mut message = [0u8; 4 + REASON_MAX];
             let mut handles = [0 as Handle; 1];
             let got = match taaj::object_wait_until(&[ours], deadline) {
-                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
-                _ => None,
+                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                _ => Err(taaj::Error::TimedOut),
             };
             close(&[ours]);
-            let Some((n, count)) = got else {
-                return Answer::None;
+            let (n, count) = match got {
+                Ok(got) => got,
+                // imaged ended holding the request: its end of the
+                // answer's channel went with it (K216 step 7).
+                Err(taaj::Error::PeerClosed) => return Answer::Gone,
+                Err(_) => return Answer::None,
             };
             let image = (count > 0).then_some(handles[0]);
             match crate::imaged::prepared(&message[..n]) {
