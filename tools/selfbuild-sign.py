@@ -66,13 +66,20 @@ def main():
     for name in SECTIONS:
         if name not in spec:
             fail(f"no section {name}")
-    # kernel-aarch64 may be empty: the self-build's PC script
-    # (selfbuild-7, make self-build-scripts) builds and signs the PC's
-    # kernel only - AArch64's is not built on TheTaaJ yet.
-    if not spec["kernel-aarch64"]:
-        spec["kernel-aarch64"] = [None]
+    # One CPU's kernel may be left out: the self-build's drivers
+    # (selfbuild-7, make self-build-scripts) each build and sign one -
+    # the PC's script the PC's kernel (kernel-aarch64 empty), AArch64's
+    # the Image (kernel and kernel-sig empty; selfbuild-a64-1). The steps'
+    # own script (make selfbuild-sign-scripts) signs both.
+    for name in ("kernel", "kernel-sig", "kernel-aarch64"):
+        if not spec[name]:
+            spec[name] = [None]
+    if (spec["kernel"] == [None]) != (spec["kernel-sig"] == [None]):
+        fail("kernel and kernel-sig are given together, or neither")
+    if spec["kernel"] == [None] and spec["kernel-aarch64"] == [None]:
+        fail("no kernel to sign: kernel, kernel-aarch64 or both")
     for name in SECTIONS[2:]:
-        if name == "kernel-aarch64" and spec[name] == [None]:
+        if spec[name] == [None]:
             continue
         if len(spec[name]) != 1 or os.path.isabs(spec[name][0]) or ".." in spec[name][0].split("/"):
             fail(f"{name} must be one path in the tree, relative: {spec[name]}")
@@ -111,14 +118,15 @@ def main():
     say("$KERNEL_SIGN header $KEY build/keys/kernel-key.h")
     say("")
     say("echo '== sign-build: the kernels =='")
-    say(f"$KERNEL_SIGN sign $KEY {kernel}")
-    say(f"mv {kernel}.sig {kernel_sig}")
+    if kernel:
+        say(f"$KERNEL_SIGN sign $KEY {kernel}")
+        say(f"mv {kernel}.sig {kernel_sig}")
     if a64:
         say(f"$KERNEL_SIGN sign $KEY {a64}")
     say("")
-    say(f"echo '== sign-build: done: kernel-sign, kernel-key.h, {'two signatures' if a64 else 'the signature'} =='")
-    outputs = [("tool", obj), ("tool", tool), ("header", "build/keys/kernel-key.h"),
-               ("signature", kernel_sig)] + ([("signature", a64 + ".sig")] if a64 else [])
+    say(f"echo '== sign-build: done: kernel-sign, kernel-key.h, {'two signatures' if kernel and a64 else 'the signature'} =='")
+    outputs = [("tool", obj), ("tool", tool), ("header", "build/keys/kernel-key.h")]
+    outputs += ([("signature", kernel_sig)] if kernel else []) + ([("signature", a64 + ".sig")] if a64 else [])
     with open(sys.argv[2] + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(sys.argv[2] + ".tmp", sys.argv[2])

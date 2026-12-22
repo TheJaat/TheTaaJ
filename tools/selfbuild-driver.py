@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """selfbuild-driver.py SPEC SCRIPT OUTPUTS - writes self-build step 7's
 driver (J97/J25): one script for TheTaaJ's sh that builds everything make
-builds for the PC's image - and a test disk - from a copy of the tree, by
-running the steps' own generated scripts in make's order, then gathers
-every product under out/ with make's names.
+builds for one CPU's image - and a test disk - from a copy of the tree,
+by running the steps' own generated scripts in make's order, then gathers
+every product under out/ with make's names. One script a CPU (SPEC's
+"arch"): self-build-x86_64.sh for the PC's image (selfbuild-7),
+self-build-aarch64.sh for AArch64's (selfbuild-a64-1) - each run by a
+TheTaaJ of that CPU, as make's build of that image is on the host.
 
 Why generated (docs/design/self-build.md): TheTaaJ's make is pdpmake and
 the Makefile is GNU make's. The steps' scripts are written from the
@@ -39,6 +42,16 @@ kernel-key for the same reason. So:
      primes);
   9. every product copied to out/PATH, PATH its name in make's tree.
 
+AArch64's (make's kernel-aarch64, aarch64-esp and aarch64-test-disk) is
+the same list with that CPU's variables, and three differences, each
+the Makefile's: the image's kernel is `llvm-objcopy -O binary` of the
+ELF (build/aarch64/Image: QEMU's and the UEFI loader's format), not a
+stripped ELF; the loaders' script builds BOOTAA64.EFI alone (no BIOS,
+no revision.h: SPEC's loaders-script is that one); and there is no ISO
+- its image is the EFI partition (iso-dir and iso-files empty), made
+by the image script for AArch64 alone. user/ is built with the
+Makefile's --bin list (USER_A64_BINS: a few programs are the PC's).
+
 What TheTaaJ's sh has shaped it: no `.` (the stamps are export lines,
 copied in), no `mkdir -p` (each directory made in turn, `md`), no
 $(...), pipelines or wildcards (the host runs it with tools/taaj-sh-host
@@ -64,11 +77,14 @@ import re
 import shlex
 import sys
 
-SECTIONS = ("stamps", "place", "cargo-home", "remap-file", "user-cargo", "user-bin", "user-programs", "kernel-dir", "kernel-cargo",
+SECTIONS = ("arch", "kernel-objcopy", "stamps", "place", "cargo-home", "remap-file", "user-cargo", "user-bin", "user-programs", "kernel-dir", "kernel-cargo",
             "kernel-elf", "taaj-cflags", "taaj-ldflags", "libc", "crypto-script", "crypto-archive", "libc-script",
             "libc-outputs", "sign-script", "sign-outputs", "loaders-script", "loaders-outputs", "image-script",
             "image-outputs", "iso-dir", "iso-files", "kernel-image", "disk-dir", "disk-programs", "disk-c-programs",
             "c-bin")
+# Sections that may be empty: AArch64 has no ISO.
+MAY_BE_EMPTY = ("iso-dir", "iso-files")
+ARCHES = ("x86_64", "aarch64")
 OUT = "out"
 TOOLS = "build/selfbuild/tools"
 
@@ -100,6 +116,9 @@ def read_spec(path):
     missing = [s for s in SECTIONS if s not in spec]
     if missing:
         fail(f"{path}: missing {' '.join(missing)}")
+    empty = [s for s in SECTIONS if not spec[s] and s not in MAY_BE_EMPTY]
+    if empty:
+        fail(f"{path}: nothing in {' '.join(empty)}")
     return spec
 
 
@@ -124,6 +143,12 @@ def main():
     if len(sys.argv) != 4:
         fail("usage: selfbuild-driver.py SPEC SCRIPT OUTPUTS")
     spec = read_spec(sys.argv[1])
+    arch = one(spec, "arch")
+    if arch not in ARCHES:
+        fail(f"not a CPU the driver is written for: {arch}")
+    script_name = f"self-build-{arch}.sh"
+    if os.path.basename(sys.argv[2]) != script_name:
+        fail(f"the {arch} driver is {script_name}, not {os.path.basename(sys.argv[2])}: the copy runs it by that name")
     stamps = [line for line in spec["stamps"] if not line.startswith("#")]
     for line in stamps:
         if not re.fullmatch(r"export [A-Z_]+=[A-Za-z0-9._-]+", line):
@@ -138,15 +163,22 @@ def main():
             fail(f"not an absolute path the script can hold: {p}")
     user_bin, kernel_dir, kernel_elf = (in_tree(one(spec, n)) for n in ("user-bin", "kernel-dir", "kernel-elf"))
     libc, crypto_script, crypto_archive = (in_tree(one(spec, n)) for n in ("libc", "crypto-script", "crypto-archive"))
-    iso_dir, kernel_image, disk_dir, c_bin = (in_tree(one(spec, n)) for n in ("iso-dir", "kernel-image", "disk-dir",
-                                                                             "c-bin"))
+    kernel_image, disk_dir, c_bin = (in_tree(one(spec, n)) for n in ("kernel-image", "disk-dir", "c-bin"))
+    # The ISO's directory: the PC's alone (the stage 1 and 2 copied in,
+    # the kernel image in it); AArch64's kernel image is a file of its own.
+    iso_dir = in_tree(one(spec, "iso-dir")) if spec["iso-dir"] else None
+    if bool(iso_dir) != bool(spec["iso-files"]):
+        fail("iso-dir and iso-files are given together (the PC's ISO) or neither (AArch64)")
+    for flag in spec["kernel-objcopy"]:
+        if not re.fullmatch(r"-[-A-Za-z0-9=]+|binary", flag):
+            fail(f"not an llvm-objcopy flag the driver expects: {flag!r}")
     scripts = {n: in_tree(one(spec, f"{n}-script")) for n in ("libc", "sign", "loaders", "image")}
     for program in spec["user-programs"] + spec["disk-programs"] + spec["disk-c-programs"]:
         if not re.fullmatch(r"[A-Za-z0-9_+-]+", program):
             fail(f"not a program's name: {program!r}")
     if not kernel_elf.startswith(kernel_dir + "/"):
         fail(f"the kernel {kernel_elf} is not in {kernel_dir}")
-    if not kernel_image.startswith(iso_dir + "/"):
+    if iso_dir and not kernel_image.startswith(iso_dir + "/"):
         fail(f"the image's kernel {kernel_image} is not in {iso_dir}")
     if "-fno-ident" not in spec["taaj-cflags"]:
         fail("TAAJ_CFLAGS has no -fno-ident: TheTaaJ's clang would name itself in fill-symbols' object")
@@ -168,11 +200,13 @@ def main():
                 made.append(d)
                 say(f"md {shlex.quote(d)}")
 
+    image = {"x86_64": "PC image", "aarch64": "AArch64 image (Image, EFI partition)"}[arch]
     say("#!/bin/sh")
-    say("# self-build-x86_64.sh - TheTaaJ builds its PC image and a test disk, as")
-    say("# make does (selfbuild-7, J97/J25). Written by tools/selfbuild-driver.py")
-    say("# from the Makefile (make self-build-scripts): not to be edited. Run from")
-    say(f"# the top of the tree, which is at {place}: sh build/selfbuild/self-build/self-build-x86_64.sh")
+    say(f"# {script_name} - TheTaaJ builds its {image} and a test disk,")
+    say("# as make does (selfbuild-7, selfbuild-a64-1; J97/J25). Written by")
+    say("# tools/selfbuild-driver.py from the Makefile (make self-build-scripts):")
+    say(f"# not to be edited. Run from the top of the tree, which is at {place}:")
+    say(f"# sh build/selfbuild/self-build/{script_name}")
     say("# Every product ends in out/, under make's names.")
     say("set -e")
     say("OBJCOPY=${OBJCOPY:-llvm-objcopy}")
@@ -234,7 +268,9 @@ def main():
     say("")
     say("echo '== self-build: 5 the image kernel, signed =='")
     directory(os.path.dirname(kernel_image))
-    say(f"$OBJCOPY --strip-debug {kernel_elf} {kernel_image}")
+    # make's: --strip-debug for the PC's ISO (image-strip-1), -O binary
+    # for AArch64's Image (kernel-aarch64).
+    say(f"$OBJCOPY {q(spec['kernel-objcopy'])} {kernel_elf} {kernel_image}")
     say(f"sh {scripts['sign']}")
 
     say("")
@@ -242,7 +278,7 @@ def main():
     say(f"sh {scripts['loaders']}")
 
     say("")
-    say("echo '== self-build: 7 the ISO =='")
+    say(f"echo '== self-build: 7 {'the ISO' if iso_dir else 'the EFI partition'} =='")
     for item in spec["iso-files"]:
         say(f"cp {in_tree(item)} {iso_dir}/")
     say(f"sh {scripts['image']}")

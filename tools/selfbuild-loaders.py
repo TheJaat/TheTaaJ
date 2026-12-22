@@ -28,6 +28,12 @@ tools can run:
      clang for Windows' targets, linked by lld-link (-Brepro). The
      kernel's public key is build/keys/kernel-key.h, in the tree.
 
+With a section "loaders" in SPEC (selfbuild-a64-1), only the loaders it
+names are built: "BOOTAA64.EFI" alone is what AArch64's image needs
+(aarch64-esp), and the self-build's AArch64 driver builds only that -
+no revision tool and no revision.h (aarch64.c does not include it), no
+BIOS loader, no BOOTX64.EFI. Without the section, everything above.
+
 SPEC is written by make selfbuild-loader-scripts: TheBootloader's three
 Makefiles' variables (tools/selfbuild-loader-vars.mk prints them, a
 section "DIR:NAME" each), TAAJ_CFLAGS, TAAJ_LDFLAGS and the C library
@@ -177,6 +183,14 @@ def main():
     if var("uefi", "SOURCES") != ["main.c"]:
         fail(f"the PC's UEFI loader is {var('uefi', 'SOURCES')}, not main.c: say so here")
 
+    # Which loaders (the optional section "loaders"): all by default.
+    ALL = ("bios", "BOOTX64.EFI", "BOOTAA64.EFI")
+    wanted = spec.get("loaders") or list(ALL)
+    for w in wanted:
+        if w not in ALL:
+            fail(f"not a loader the script can build: {w} (one of {' '.join(ALL)})")
+    bios = "bios" in wanted
+
     lines = []
     say = lines.append
     outputs = []
@@ -197,6 +211,8 @@ def main():
     say("# (clang, lld-link). Written by tools/selfbuild-loaders.py from")
     say("# TheBootloader's Makefiles (make selfbuild-loader-scripts): not to be")
     say("# edited. Run from the top of the tree: sh loaders-build.sh")
+    if list(wanted) != list(ALL):
+        say(f"# This one builds only {' and '.join(wanted)} (its spec's \"loaders\").")
     say("set -e")
     for name, default in (("CLANG", "clang"), ("LLD", "ld.lld"), ("LLD_LINK", "lld-link"), ("NASM", "nasm"),
                           ("REVISION", f"../{OUT}/tools/revision")):
@@ -212,72 +228,75 @@ def main():
     for line in stamps:
         say(line)
 
-    say("")
-    say("echo '== loaders-build: the revision tool =='")
-    directory(f"{OUT}/tools")
-    tool_obj, tool = f"{OUT}/tools/revision.o", f"{OUT}/tools/revision"
-    # No .comment naming the compiler in the object: TAAJ_CFLAGS has
-    # -fno-ident since selfbuild-2 (this script said it itself until the
-    # two met in selfbuild-7: twice on one line).
-    if "-fno-ident" not in spec["taaj-cflags"]:
-        fail("TAAJ_CFLAGS has no -fno-ident: TheTaaJ's clang would name itself in the object (selfbuild-2)")
-    say(f"$CLANG {q(spec['taaj-cflags'])} -c bootloader/tools/revision/revision.c -o {tool_obj}")
-    say(f"$LLD {q(spec['taaj-ldflags'])} {tool_obj} {shlex.quote(libc)} -o {tool}")
-    outputs += [("tool", tool_obj), ("tool", tool)]
+    # The revision tool and revision.h are the BIOS loader's (stage 2
+    # prints the build): the UEFI loaders include neither.
+    if bios:
+        say("")
+        say("echo '== loaders-build: the revision tool =='")
+        directory(f"{OUT}/tools")
+        tool_obj, tool = f"{OUT}/tools/revision.o", f"{OUT}/tools/revision"
+        # No .comment naming the compiler in the object: TAAJ_CFLAGS has
+        # -fno-ident since selfbuild-2 (this script said it itself until the
+        # two met in selfbuild-7: twice on one line).
+        if "-fno-ident" not in spec["taaj-cflags"]:
+            fail("TAAJ_CFLAGS has no -fno-ident: TheTaaJ's clang would name itself in the object (selfbuild-2)")
+        say(f"$CLANG {q(spec['taaj-cflags'])} -c bootloader/tools/revision/revision.c -o {tool_obj}")
+        say(f"$LLD {q(spec['taaj-ldflags'])} {tool_obj} {shlex.quote(libc)} -o {tool}")
+        outputs += [("tool", tool_obj), ("tool", tool)]
 
-    say("")
-    say("echo '== loaders-build: revision.h =='")
-    say("cd bootloader")
-    say("$REVISION build gcc")
-    say("cd ..")
-    outputs.append(("header", "bootloader/headers/revision.h"))
+        say("")
+        say("echo '== loaders-build: revision.h =='")
+        say("cd bootloader")
+        say("$REVISION build gcc")
+        say("cd ..")
+        outputs.append(("header", "bootloader/headers/revision.h"))
 
-    say("")
-    say("echo '== loaders-build: stage 1, the MBR, the disk boot sector =='")
-    d = DIR_PATHS["stage1"]
-    to_top, bl = back(d), to_bootloader(d)
-    build = f"{bl}/build/stage1"
-    directory("bootloader/build/stage1")
-    say(f"cd {d}")
-    inc1 = f"{bl}/{one('stage1', 'BOOT_STAGE1_INCLUDE')}"
-    inc0 = f"{bl}/{one('stage1', 'BOOT_COMMON_INCLUDE')}"
-    for source in stage1_sources:
-        name = os.path.basename(source)[:-len(".asm")]
-        # The listing as make writes it (-Lm -Ls -l): its time is
-        # NASM's __?TIME?__, in the listing only, not compared.
-        say(f"echo '  NASM    {name}.asm'")
-        say(f"$NASM {q(var('stage1', 'STAGE1_ASFLAGS'))} -I {inc1} -Lm -Ls -l {build}/{name}.lst "
-            f"-dARCH={one('stage1', 'ARCH')} -I {inc0} {source} -o {build}/{name}.bin")
-        outputs.append(("nasm-bin", f"bootloader/build/stage1/{name}.bin"))
-    say(f"cd {to_top}")
+        say("")
+        say("echo '== loaders-build: stage 1, the MBR, the disk boot sector =='")
+        d = DIR_PATHS["stage1"]
+        to_top, bl = back(d), to_bootloader(d)
+        build = f"{bl}/build/stage1"
+        directory("bootloader/build/stage1")
+        say(f"cd {d}")
+        inc1 = f"{bl}/{one('stage1', 'BOOT_STAGE1_INCLUDE')}"
+        inc0 = f"{bl}/{one('stage1', 'BOOT_COMMON_INCLUDE')}"
+        for source in stage1_sources:
+            name = os.path.basename(source)[:-len(".asm")]
+            # The listing as make writes it (-Lm -Ls -l): its time is
+            # NASM's __?TIME?__, in the listing only, not compared.
+            say(f"echo '  NASM    {name}.asm'")
+            say(f"$NASM {q(var('stage1', 'STAGE1_ASFLAGS'))} -I {inc1} -Lm -Ls -l {build}/{name}.lst "
+                f"-dARCH={one('stage1', 'ARCH')} -I {inc0} {source} -o {build}/{name}.bin")
+            outputs.append(("nasm-bin", f"bootloader/build/stage1/{name}.bin"))
+        say(f"cd {to_top}")
 
-    say("")
-    say("echo '== loaders-build: stage 2 =='")
-    d = DIR_PATHS["stage2"]
-    to_top, bl = back(d), to_bootloader(d)
-    build = f"{bl}/build/stage2"
-    directory("bootloader/build/stage2")
-    say(f"cd {d}")
-    objects = []
-    for source in stage2_asm:
-        name = os.path.basename(source)[:-len(".asm")]
-        say(f"echo '  NASM    {name}.asm'")
-        say(f"$NASM {q(var('stage2', 'STAGE2_ASFLAGS'))} -I {bl}/{one('stage2', 'BOOT_COMMON_INCLUDE')} "
-            f"-I {bl}/{one('stage2', 'BOOT_STAGE2_ASM_INCLUDE')} {source} -o {build}/{name}.o")
-        objects.append(f"{build}/{name}.o")
-        outputs.append(("nasm-object", f"bootloader/build/stage2/{name}.o"))
-    includes = [f"-I {bl}/{one('stage2', n)}"
-                for n in ("BOOT_STAGE2_C_INCLUDE", "BOOT_STAGE2_C_STD_INCLUDE", "HEADERS")]
-    for source in stage2_c:
-        name = os.path.basename(source)[:-len(".c")]
-        say(f"echo '  CC      {name}.c'")
-        say(f"$CLANG {q(var('stage2', 'GCC_FLAGS'))} {' '.join(includes)} -c {source} -o {build}/{name}.elf")
-        objects.append(f"{build}/{name}.elf")
-        outputs.append(("loader-object", f"bootloader/build/stage2/{name}.elf"))
-    say("echo '  LD      stage2.bin'")
-    say(f"$LLD -O0 -m elf_i386 -T stage2.ld --oformat binary -o {build}/stage2.bin {' '.join(objects)}")
-    outputs.append(("loader", "bootloader/build/stage2/stage2.bin"))
-    say(f"cd {to_top}")
+        say("")
+        say("echo '== loaders-build: stage 2 =='")
+        d = DIR_PATHS["stage2"]
+        to_top, bl = back(d), to_bootloader(d)
+        build = f"{bl}/build/stage2"
+        directory("bootloader/build/stage2")
+        say(f"cd {d}")
+        objects = []
+        for source in stage2_asm:
+            name = os.path.basename(source)[:-len(".asm")]
+            say(f"echo '  NASM    {name}.asm'")
+            say(f"$NASM {q(var('stage2', 'STAGE2_ASFLAGS'))} -I {bl}/{one('stage2', 'BOOT_COMMON_INCLUDE')} "
+                f"-I {bl}/{one('stage2', 'BOOT_STAGE2_ASM_INCLUDE')} {source} -o {build}/{name}.o")
+            objects.append(f"{build}/{name}.o")
+            outputs.append(("nasm-object", f"bootloader/build/stage2/{name}.o"))
+        includes = [f"-I {bl}/{one('stage2', n)}"
+                    for n in ("BOOT_STAGE2_C_INCLUDE", "BOOT_STAGE2_C_STD_INCLUDE", "HEADERS")]
+        for source in stage2_c:
+            name = os.path.basename(source)[:-len(".c")]
+            say(f"echo '  CC      {name}.c'")
+            say(f"$CLANG {q(var('stage2', 'GCC_FLAGS'))} {' '.join(includes)} -c {source} -o {build}/{name}.elf")
+            objects.append(f"{build}/{name}.elf")
+            outputs.append(("loader-object", f"bootloader/build/stage2/{name}.elf"))
+        say("echo '  LD      stage2.bin'")
+        say(f"$LLD -O0 -m elf_i386 -T stage2.ld --oformat binary -o {build}/stage2.bin {' '.join(objects)}")
+        outputs.append(("loader", "bootloader/build/stage2/stage2.bin"))
+        say(f"cd {to_top}")
 
     d = DIR_PATHS["uefi"]
     to_top, bl = back(d), to_bootloader(d)
@@ -291,6 +310,8 @@ def main():
             ("BOOTX64.EFI", cflags, "", "main.c", [f"-I{mono}", f"-I{mono}/optional", f"-I{keys}"], "the PC"),
             ("BOOTAA64.EFI", a64, "aarch64-", "aarch64.c",
              [f"-I{bl}/headers/boot", f"-I{mono}", f"-I{mono}/optional", f"-I{keys}"], "AArch64")):
+        if name not in wanted:
+            continue
         say("")
         say(f"echo '== loaders-build: {name} ({target}) =='")
         directory("bootloader/build/uefi")
@@ -313,8 +334,9 @@ def main():
         outputs.append(("loader", f"bootloader/build/uefi/{name}"))
 
     say("")
-    say(f"echo '== loaders-build: done: the revision tool, revision.h, {len(stage1_sources)} boot sectors, "
-        f"stage2.bin, BOOTX64.EFI, BOOTAA64.EFI =='")
+    built = ([f"the revision tool, revision.h, {len(stage1_sources)} boot sectors, stage2.bin"] if bios else []) + \
+        [w for w in ALL[1:] if w in wanted]
+    say(f"echo '== loaders-build: done: {', '.join(built)} =='")
 
     text = "\n".join(lines) + "\n"
     if bootloader in text:

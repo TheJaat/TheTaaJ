@@ -250,7 +250,10 @@ HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
 # the same size, a different file, so a different signature and ISO.
 # The loaders read program headers only; the order of sections is
 # nothing to them.
-KERNEL_STRIP = $(HOST_LLVM)/bin/llvm-objcopy --strip-debug
+# Its flags by themselves: the self-build's PC driver runs the same
+# (selfbuild-7; make self-build-scripts writes them into it).
+KERNEL_STRIP_FLAGS = --strip-debug
+KERNEL_STRIP = $(HOST_LLVM)/bin/llvm-objcopy $(KERNEL_STRIP_FLAGS)
 # The PATH before LLVM 23 is put first: the host's own tests (tools-check,
 # libc-test) build programs for the host with ASan and UBSan, checked
 # against glibc and GNU's tools, and are built by the system's clang -
@@ -3289,6 +3292,9 @@ KERNEL_A64_TARGET = aarch64-unknown-none-softfloat
 USER_A64_TARGET   = aarch64-unknown-none
 KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image
+# How the Image is made from the ELF (kernel-aarch64), said once: the
+# self-build's AArch64 driver runs the same (selfbuild-a64-1).
+KERNEL_A64_IMAGE_FLAGS = -O binary
 # llvm-objcopy, or the newest llvm-objcopy-NN: some systems install it
 # only under a name with its version.
 LLVM_OBJCOPY := $(shell command -v llvm-objcopy || ls /usr/bin/llvm-objcopy-* 2>/dev/null | sort -V | tail -1)
@@ -3363,7 +3369,7 @@ kernel-aarch64: user-aarch64 cprogs-aarch64
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(LLVM_OBJCOPY) -O binary $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
+	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
 
 # The disk the AArch64 boot test attaches: as the PC's, with the
 # programs compiled for the other CPU.
@@ -5371,9 +5377,18 @@ define repro-test-disk
 	$(call make-test-disk,$(REPRO_DISK_AT)/test.disk)
 	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
 endef
-.PHONY: repro-test-disk
+.PHONY: repro-test-disk repro-a64-test-disk
 repro-test-disk:
 	$(repro-test-disk)
+# AArch64's test disk (aarch64-test-disk's recipe: its programs, its
+# size) in the same mode, as test.disk (a volume's id is made from its
+# file's name): the reference of the self-build's AArch64 driver
+# (selfbuild-a64-1, tools/self-build-reference.sh).
+repro-a64-test-disk:
+	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make $@ REPRO_DISK_AT=DIR REPRO_DISKS=yes (aarch64-self-build-plan-test runs it)"; exit 2; }
+	@mkdir -p $(REPRO_DISK_AT)
+	$(call make-test-disk-from,$(REPRO_DISK_AT)/test.disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
 repro-disks:
 	$(repro-test-disk)
 	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
@@ -5797,76 +5812,111 @@ image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso
 # (tools/selfbuild-driver.py, from this Makefile's variables), so a flag
 # changed here changes it. make self-build-scripts writes, in
 # SELF_BUILD_SCRIPTS (what goes into the copy as build/selfbuild/
-# self-build): the driver self-build-x86_64.sh and its .outputs, the
-# steps' scripts (libc, loaders; sign and image for the PC alone;
-# crypto's C for the place), the test disk's plan (disk/: make-disk.sh
-# and its inputs but the programs, which the driver copies from its own
-# build), the stamps, CARGO_HOME's config.toml (cargo-config.toml) and the
-# path mappings tools/rustc-remap reads there (remap-flags).
+# self-build): the drivers self-build-x86_64.sh (the PC's image) and
+# self-build-aarch64.sh (AArch64's: selfbuild-a64-1) and their .outputs,
+# the steps' scripts for each (libc, loaders, sign, image, crypto's C for
+# the place: NAME-ARCH.sh), each CPU's test disk's plan (disk/ and
+# disk-aarch64/: make-disk.sh and its inputs but the programs, which the
+# driver copies from its own build), the stamps, CARGO_HOME's
+# config.toml (cargo-config.toml) and the path mappings tools/rustc-remap
+# reads there (remap-flags).
 # For a copy at SELF_BUILD_PLACE (TheTaaJ's: /var/tmp/taaj-self-build;
 # its tree at PLACE/tree), Rust's sources at SELF_BUILD_RUST_SRC and
-# linked by SELF_BUILD_LINKER (TheTaaJ's own: its sysroot is "/"). The
-# test disk is signed with SIGNING_KEY and the kernel with the tree's
-# build/keys/kernel.key: the tests give keys made for them.
+# linked by SELF_BUILD_LINKER on the PC, SELF_BUILD_A64_LINKER on
+# AArch64 (TheTaaJ's own: its sysroot is "/"). The test disks are signed
+# with SIGNING_KEY and the kernels with the tree's build/keys/kernel.key:
+# the tests give keys made for them.
 SELF_BUILD_PLACE    ?= /var/tmp/taaj-self-build
 SELF_BUILD_SCRIPTS  ?= $(SELFBUILD_DIR)/self-build
 SELF_BUILD_RUST_SRC ?= /lib/rustlib/src/rust
 SELF_BUILD_LINKER   ?= /lib/rustlib/x86_64-unknown-taaj/bin/rust-lld
+SELF_BUILD_A64_LINKER ?= /lib/rustlib/aarch64-unknown-taaj/bin/rust-lld
 # Where the scripts are in the copy (the driver names them so).
 SELF_BUILD_IN_TREE   = $(SELFBUILD_DIR)/self-build
-.PHONY: self-build-scripts self-build-plan-test self-build-test self-build-again-test
-self-build-scripts: user64 cprogs64 selfbuild-libc-scripts selfbuild-loader-scripts selfbuild-stamps
+# self-build-driver-spec ARCH KERNEL_OBJCOPY USER_CARGO USER_BIN USER_PROGRAMS KERNEL_CARGO KERNEL_ELF CFLAGS LDFLAGS
+#                        C_BIN KERNEL_IMAGE ISO_DIR ISO_FILES DISK_DIR C_PROGRAMS
+# The driver's spec for one CPU (tools/selfbuild-driver.py reads it): the
+# Makefile's variables for that CPU's image, a word a line, and the
+# scripts written for it (NAME-ARCH). ISO_DIR and ISO_FILES empty: no
+# ISO (AArch64).
+define self-build-driver-spec
+	@{ echo '== arch'; echo $(1); echo '== kernel-objcopy'; printf '%s\n' $(2); \
+	   echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== place'; echo $(SELF_BUILD_PLACE)/tree; \
+	   echo '== cargo-home'; echo $(SELF_BUILD_PLACE)/home; echo '== remap-file'; echo $(SELF_BUILD_PLACE)/home/remap-flags; \
+	   echo '== user-cargo'; printf '%s\n' $(3); \
+	   echo '== user-bin'; echo $(4); echo '== user-programs'; printf '%s\n' $(5); \
+	   echo '== kernel-dir'; echo $(KERNEL64_DIR); echo '== kernel-cargo'; printf '%s\n' $(6); \
+	   echo '== kernel-elf'; echo $(7); \
+	   echo '== taaj-cflags'; printf '%s\n' $(8); echo '== taaj-ldflags'; printf '%s\n' $(9); \
+	   echo '== libc'; echo $(10)/libc.a; echo '== c-bin'; echo $(10); \
+	   echo '== crypto-script'; echo $(SELF_BUILD_IN_TREE)/crypto-c-$(1).sh; \
+	   echo '== crypto-archive'; echo $(CRYPTO_C_DIR)/$(1)/libtaaj_audited.a; \
+	   for s in libc:libc-build-$(1) sign:sign-$(1) loaders:loaders-$(1) image:image-$(1); do \
+	       echo "== $${s%%:*}-script"; echo $(SELF_BUILD_IN_TREE)/$${s#*:}.sh; \
+	       echo "== $${s%%:*}-outputs"; echo $(SELF_BUILD_SCRIPTS)/$${s#*:}.outputs; done; \
+	   echo '== iso-dir'; $(if $(12),echo $(12);) echo '== iso-files'; $(if $(13),printf '%s\n' $(13);) \
+	   echo '== kernel-image'; echo $(11); \
+	   echo '== disk-dir'; echo $(SELF_BUILD_IN_TREE)/$(14); \
+	   echo '== disk-programs'; printf '%s\n' $(DISK_PROGRAMS); echo '== disk-c-programs'; printf '%s\n' $(15); \
+	 } > $(SELF_BUILD_SCRIPTS)/driver-$(1).spec
+	@python3 -I tools/selfbuild-driver.py $(SELF_BUILD_SCRIPTS)/driver-$(1).spec $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh \
+	    $(SELF_BUILD_SCRIPTS)/self-build-$(1).outputs
+	@echo "self-build-scripts: $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh ($$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh) lines, $$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-$(1).outputs) products) for a copy at $(SELF_BUILD_PLACE)"
+endef
+.PHONY: self-build-scripts self-build-plan-test self-build-test self-build-again-test aarch64-self-build-plan-test
+self-build-scripts: user64 cprogs64 user-aarch64 cprogs-aarch64 selfbuild-libc-scripts selfbuild-loader-scripts selfbuild-stamps
 	@rm -rf $(SELF_BUILD_SCRIPTS) && mkdir -p $(SELF_BUILD_SCRIPTS)
 	@cp $(SELFBUILD_DIR)/stamps $(SELF_BUILD_SCRIPTS)/stamps
-	@for f in libc-build-x86_64 loaders-build-x86_64; do \
-	    cp $(SELFBUILD_DIR)/$$f.sh $(SELFBUILD_DIR)/$$f.outputs $(SELF_BUILD_SCRIPTS)/ || exit 1; done
-	@# kernel-sign's and the images' scripts for the PC alone: AArch64's
-	@# kernel is not built on TheTaaJ yet.
+	@for a in x86_64 aarch64; do \
+	    cp $(SELFBUILD_DIR)/libc-build-$$a.sh $(SELFBUILD_DIR)/libc-build-$$a.outputs $(SELF_BUILD_SCRIPTS)/ || exit 1; done
+	@# The loaders: the PC's script builds every loader, as make's iso64
+	@# and the AArch64 UEFI loader (selfbuild-3); AArch64's image needs
+	@# BOOTAA64.EFI alone (aarch64-esp), so its script builds only that.
+	@cp $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(SELF_BUILD_SCRIPTS)/loaders-x86_64.sh
+	@cp $(SELFBUILD_DIR)/loaders-build-x86_64.outputs $(SELF_BUILD_SCRIPTS)/loaders-x86_64.outputs
+	@{ cat $(SELFBUILD_DIR)/loaders-aarch64.spec; echo '== loaders'; echo BOOTAA64.EFI; } > $(SELF_BUILD_SCRIPTS)/loaders-aarch64.spec
+	@python3 -I tools/selfbuild-loaders.py $(SELF_BUILD_SCRIPTS)/loaders-aarch64.spec $(SELF_BUILD_SCRIPTS)/loaders-aarch64.sh \
+	    $(SELF_BUILD_SCRIPTS)/loaders-aarch64.outputs
+	@# kernel-sign's and the images' scripts, one CPU's kernel and image
+	@# each: TheTaaJ on a CPU builds that CPU's image.
 	@{ echo '== taaj-cflags'; printf '%s\n' $(TAAJ_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_LDFLAGS); \
 	   echo '== libc'; echo $(LIBC_A); echo '== monocypher'; echo $(MONOCYPHER_DIR); \
 	   echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; echo '== kernel-sig'; echo $(KERNEL64_SIG); \
 	   echo '== kernel-aarch64'; } > $(SELF_BUILD_SCRIPTS)/sign-x86_64.spec
-	@python3 -I tools/selfbuild-sign.py $(SELF_BUILD_SCRIPTS)/sign-x86_64.spec $(SELF_BUILD_SCRIPTS)/sign-x86_64.sh \
-	    $(SELF_BUILD_SCRIPTS)/sign-x86_64.outputs
+	@{ echo '== taaj-cflags'; printf '%s\n' $(TAAJ_A64_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_A64_LDFLAGS); \
+	   echo '== libc'; echo $(C_A64_BIN)/libc.a; echo '== monocypher'; echo $(MONOCYPHER_DIR); \
+	   echo '== kernel'; echo '== kernel-sig'; echo '== kernel-aarch64'; echo $(KERNEL_A64_IMAGE); } > $(SELF_BUILD_SCRIPTS)/sign-aarch64.spec
 	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
 	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
 	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELF_BUILD_SCRIPTS)/image-x86_64.spec
-	@python3 -I tools/selfbuild-image.py $(SELF_BUILD_SCRIPTS)/image-x86_64.spec $(SELF_BUILD_SCRIPTS)/image-x86_64.sh \
-	    $(SELF_BUILD_SCRIPTS)/image-x86_64.outputs
-	@tools/crypto-c.sh x86_64 $(SELF_BUILD_PLACE)/tree $(SELF_BUILD_PLACE)/tree/$(CRYPTO_C_DIR)/x86_64 \
-	    > $(SELF_BUILD_SCRIPTS)/crypto-c-x86_64.sh
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; } > $(SELF_BUILD_SCRIPTS)/image-aarch64.spec
+	@for a in x86_64 aarch64; do \
+	    python3 -I tools/selfbuild-sign.py $(SELF_BUILD_SCRIPTS)/sign-$$a.spec $(SELF_BUILD_SCRIPTS)/sign-$$a.sh \
+	        $(SELF_BUILD_SCRIPTS)/sign-$$a.outputs || exit 1; \
+	    python3 -I tools/selfbuild-image.py $(SELF_BUILD_SCRIPTS)/image-$$a.spec $(SELF_BUILD_SCRIPTS)/image-$$a.sh \
+	        $(SELF_BUILD_SCRIPTS)/image-$$a.outputs || exit 1; \
+	    tools/crypto-c.sh $$a $(SELF_BUILD_PLACE)/tree $(SELF_BUILD_PLACE)/tree/$(CRYPTO_C_DIR)/$$a \
+	        > $(SELF_BUILD_SCRIPTS)/crypto-c-$$a.sh || exit 1; \
+	done
 	@tools/self-build-config.sh $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_LINKER) $(SELF_BUILD_SCRIPTS)/remap-flags \
-	    > $(SELF_BUILD_SCRIPTS)/cargo-config.toml
-	@# The test disk's plan, its programs (and `broken`, made of primes)
+	    $(SELF_BUILD_A64_LINKER) > $(SELF_BUILD_SCRIPTS)/cargo-config.toml
+	@# The test disks' plans (make-test-disk's for the PC, aarch64-test-
+	@# disk's for AArch64), their programs (and `broken`, made of primes)
 	@# left for the driver to make from its own build.
 	@sh tools/diskbuild-plan.sh $(SELF_BUILD_SCRIPTS)/disk $(USER_BIN) $(C_BIN) $(SIGNING_KEY) $(TEST_DISK_BLOCKS) $(PACKAGE_VERSION) \
 	    "$(DISK_PROGRAMS)" "$(C_PROGRAMS)" "$(TZ_TEST_ZONES)" > /dev/null
-	@rm -rf $(SELF_BUILD_SCRIPTS)/disk/user $(SELF_BUILD_SCRIPTS)/disk/c $(SELF_BUILD_SCRIPTS)/disk/broken
-	@# The driver: user/'s programs are make's list (every program cargo
-	@# built in USER_BIN), the rest the Makefile's variables.
-	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== place'; echo $(SELF_BUILD_PLACE)/tree; \
-	   echo '== cargo-home'; echo $(SELF_BUILD_PLACE)/home; echo '== remap-file'; echo $(SELF_BUILD_PLACE)/home/remap-flags; \
-	   echo '== user-cargo'; echo build; echo --release; \
-	   echo '== user-bin'; echo $(USER_BIN); echo '== user-programs'; \
-	   for f in $(USER_BIN)/*; do case $${f##*/} in *.*) ;; *) [ -f "$$f" ] && [ -x "$$f" ] && echo $${f##*/};; esac; done; \
-	   echo '== kernel-dir'; echo $(KERNEL64_DIR); echo '== kernel-cargo'; \
-	   printf '%s\n' build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)); \
-	   echo '== kernel-elf'; echo $(KERNEL64_ELF); \
-	   echo '== taaj-cflags'; printf '%s\n' $(TAAJ_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_LDFLAGS); \
-	   echo '== libc'; echo $(LIBC_A); echo '== c-bin'; echo $(C_BIN); \
-	   echo '== crypto-script'; echo $(SELF_BUILD_IN_TREE)/crypto-c-x86_64.sh; \
-	   echo '== crypto-archive'; echo $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a; \
-	   for s in libc:libc-build-x86_64 sign:sign-x86_64 loaders:loaders-build-x86_64 image:image-x86_64; do \
-	       echo "== $${s%%:*}-script"; echo $(SELF_BUILD_IN_TREE)/$${s#*:}.sh; \
-	       echo "== $${s%%:*}-outputs"; echo $(SELF_BUILD_SCRIPTS)/$${s#*:}.outputs; done; \
-	   echo '== iso-dir'; echo $(ISO64_DIR); echo '== iso-files'; echo $(STAGE1_BIN); echo $(STAGE2_BIN); \
-	   echo '== kernel-image'; echo $(ISO64_DIR)/kernel/kernel.elf; \
-	   echo '== disk-dir'; echo $(SELF_BUILD_IN_TREE)/disk; \
-	   echo '== disk-programs'; printf '%s\n' $(DISK_PROGRAMS); echo '== disk-c-programs'; printf '%s\n' $(C_PROGRAMS); \
-	 } > $(SELF_BUILD_SCRIPTS)/driver-x86_64.spec
-	@python3 -I tools/selfbuild-driver.py $(SELF_BUILD_SCRIPTS)/driver-x86_64.spec $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh \
-	    $(SELF_BUILD_SCRIPTS)/self-build-x86_64.outputs
-	@echo "self-build-scripts: $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh ($$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh) lines, $$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-x86_64.outputs) products) for a copy at $(SELF_BUILD_PLACE)"
+	@sh tools/diskbuild-plan.sh $(SELF_BUILD_SCRIPTS)/disk-aarch64 $(A64_USER_BIN) $(C_A64_BIN) $(SIGNING_KEY) $(BOOT_TEST_DISK_BLOCKS) \
+	    $(PACKAGE_VERSION) "$(DISK_PROGRAMS)" "$(C_A64_PROGRAMS)" "$(TZ_TEST_ZONES)" > /dev/null
+	@for d in disk disk-aarch64; do rm -rf $(SELF_BUILD_SCRIPTS)/$$d/user $(SELF_BUILD_SCRIPTS)/$$d/c $(SELF_BUILD_SCRIPTS)/$$d/broken; done
+	@# The drivers. The PC's user/ programs are make's list (every
+	@# program cargo built in USER_BIN: user64 builds them all);
+	@# AArch64's, user-aarch64's --bin list (USER_A64_BINS).
+	@for f in $(USER_BIN)/*; do case $${f##*/} in *.*) ;; *) if [ -f "$$f" ] && [ -x "$$f" ]; then echo $${f##*/}; fi;; esac; done \
+	    > $(SELF_BUILD_SCRIPTS)/user-programs-x86_64
+	$(call self-build-driver-spec,x86_64,$(KERNEL_STRIP_FLAGS),build --release,$(USER_BIN),$$(cat $(SELF_BUILD_SCRIPTS)/user-programs-x86_64),build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)),$(KERNEL64_ELF),$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(C_BIN),$(ISO64_DIR)/kernel/kernel.elf,$(ISO64_DIR),$(STAGE1_BIN) $(STAGE2_BIN),disk,$(C_PROGRAMS))
+	$(call self-build-driver-spec,aarch64,$(KERNEL_A64_IMAGE_FLAGS),build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS)),$(A64_USER_BIN),$(USER_A64_BINS),build --release --target $(KERNEL_A64_TARGET),$(KERNEL_A64_ELF),$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN),$(KERNEL_A64_IMAGE),,,disk-aarch64,$(C_A64_PROGRAMS))
 
 # The driver run on the host first (tools/self-build-plan-test.sh): keys
 # made for the run; make's build with them (self-build-reference: iso64,
@@ -5877,9 +5927,11 @@ self-build-scripts: user64 cprogs64 selfbuild-libc-scripts selfbuild-loader-scri
 # for the host - and every product in its out/ compared with make's. The
 # tree must be committed (the copy is HEAD's). Host only; long (cargo
 # builds user/, libc and the kernel again: about 15 minutes here).
-.PHONY: self-build-reference
+.PHONY: self-build-reference self-build-reference-aarch64
 self-build-reference: iso64 cprogs64
 	@$(UEFI_LOADER_A64)
+# AArch64's (selfbuild-a64-1): its Image, signed, and its EFI partition.
+self-build-reference-aarch64: kernel-aarch64 aarch64-esp cprogs-aarch64
 self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootloader $(KERNEL_SIGN)
 	@mkdir -p $(SELFBUILD_DIR)
 	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
@@ -5889,6 +5941,24 @@ self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootl
 	    PKGTOOL=$(PKGTOOL) ESPTOOL=$(ESPTOOL) MKISO=$(MKISO) RUSTC_REMAP=$(RUSTC_REMAP) HOST_LLVM=$(HOST_LLVM)/bin HOST_CC=$(HOST_CC) \
 	    tools/self-build-plan-test.sh
 	@echo "self-build-plan-test passed"
+
+# The same for AArch64's image (selfbuild-a64-1): self-build-aarch64.sh
+# on the host - the user/ programs for AArch64, its libc and C programs,
+# its kernel and Image, signed, BOOTAA64.EFI, its EFI partition and its
+# test disk - against make's kernel-aarch64, aarch64-esp, cprogs-aarch64
+# and aarch64-test-disk's recipe (repro-a64-test-disk), with the same
+# stamps and keys. The tools are the host's, as for the PC's: only what
+# the build is for differs. Host only; about as long as make's AArch64
+# build from nothing.
+aarch64-self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootloader $(KERNEL_SIGN)
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@ARCH=aarch64 MAKE=$(MAKE) SH_HOST=$(SELFBUILD_DIR)/taaj-sh-host AWK=$(SELFBUILD_DIR)/taaj-awk NASM=$(NASM_HOST_DIR)/nasm \
+	    REVISION=$(BOOTLOADER_BUILD_DIR)/tools/revision/revision KERNEL_SIGN=$(KERNEL_SIGN) TFSTOOL=$(TFSTOOL_RS) \
+	    PKGTOOL=$(PKGTOOL) ESPTOOL=$(ESPTOOL) MKISO=$(MKISO) RUSTC_REMAP=$(RUSTC_REMAP) HOST_LLVM=$(HOST_LLVM)/bin HOST_CC=$(HOST_CC) \
+	    tools/self-build-plan-test.sh
+	@echo "aarch64-self-build-plan-test passed"
 
 # The boot (tools/self-build-test.sh): TheTaaJ runs the driver. make's
 # side first (tools/self-build-reference.sh: keys made for the test,

@@ -25,7 +25,7 @@ SPEC, written by the Makefile (make selfbuild-image-scripts):
   == esp      a line an EFI partition: IMAGE KIB LABEL ITEM..., ITEM
               DIR/ for an `mmd`, FILE=PATH for an `mcopy` (esptool's own
               arguments)
-  == iso      mkiso's arguments, in a line
+  == iso      mkiso's arguments, in a line (none: no ISO, as AArch64's)
 Every path in the tree, relative to its top. OUTPUTS: as
 tools/selfbuild-loaders.py's, every file of kind image.
 
@@ -68,8 +68,14 @@ def main():
                     fail("a line before the first section")
                 spec[section].append(line)
     for name in SECTIONS:
-        if not spec.get(name):
-            fail(f"no section {name}, or nothing in it")
+        if name not in spec:
+            fail(f"no section {name}")
+    # The iso section may be empty: AArch64 has no ISO (its image is the
+    # EFI partition alone: aarch64-esp), and the self-build's AArch64
+    # script makes only that (selfbuild-a64-1).
+    for name in ("stamps", "esp"):
+        if not spec[name]:
+            fail(f"nothing in section {name}")
     stamps = [line for line in spec["stamps"] if not line.startswith("#")]
     for line in stamps:
         if not re.fullmatch(r"export [A-Z_]+=[A-Za-z0-9._-]+", line):
@@ -113,17 +119,18 @@ def main():
         say(f"$ESPTOOL {q(words)}")
         outputs.append(("image", image))
 
-    iso = shlex.split(spec["iso"][0])
-    if len(spec["iso"]) != 1 or "-o" not in iso or iso.index("-o") + 1 >= len(iso):
-        fail("the iso section is one line of mkiso's arguments, with -o OUT")
-    out = in_tree(iso[iso.index("-o") + 1])
-    in_tree(iso[-1])
+    if spec["iso"]:
+        iso = shlex.split(spec["iso"][0])
+        if len(spec["iso"]) != 1 or "-o" not in iso or iso.index("-o") + 1 >= len(iso):
+            fail("the iso section is one line of mkiso's arguments, with -o OUT")
+        out = in_tree(iso[iso.index("-o") + 1])
+        in_tree(iso[-1])
+        say("")
+        say(f"echo '== image-build: {out} =='")
+        say(f"$MKISO {q(iso)}")
+        outputs.append(("image", out))
     say("")
-    say(f"echo '== image-build: {out} =='")
-    say(f"$MKISO {q(iso)}")
-    outputs.append(("image", out))
-    say("")
-    say(f"echo '== image-build: done: {len(outputs)} images =='")
+    say(f"echo '== image-build: done: {len(outputs)} image{'' if len(outputs) == 1 else 's'} =='")
 
     with open(sys.argv[2] + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")

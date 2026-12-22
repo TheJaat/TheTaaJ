@@ -8,6 +8,13 @@
 #
 #   usage: self-build-plan-test.sh      (make self-build-plan-test runs it)
 #
+# ARCH in the environment: the CPU whose image is built - x86_64 (the
+# default: the PC's, self-build-x86_64.sh) or aarch64 (make
+# aarch64-self-build-plan-test: self-build-aarch64.sh, the Image, its
+# EFI partition and AArch64's test disk; selfbuild-a64-1). Either runs
+# here, on the host: the driver's tools are the host's, and only the
+# rustc stand-in's host name and the kernel's rlibs follow ARCH.
+#
 # From make, in the environment: MAKE; SH_HOST (tools/taaj-sh-host.rs
 # built), AWK (TheTaaJ's awk for the host), NASM (nasm-host), REVISION
 # (the bootloader's revision tool, built for the host), KERNEL_SIGN,
@@ -23,10 +30,11 @@
 #   the release of TheTaaJ's (llvm64). nasm: NASM 3.01, nasm64's.
 # - cargo and rustc: rustup's 1.100.0, as TheTaaJ's are (cargo64,
 #   rustc64). rustc stands in a sysroot of its own (WORK/place/sysroot:
-#   Rust's library at lib/rustlib/src/rust, the x86_64-unknown-none
-#   rlibs the kernel links), as TheTaaJ's sysroot "/" has them, and says
-#   TheTaaJ's host in -vV (as user-build-sim does: nothing of the
-#   builder's name may reach a crate's hash, and this shows none does).
+#   Rust's library at lib/rustlib/src/rust, the rlibs the kernel links -
+#   x86_64-unknown-none, or AArch64's aarch64-unknown-none-softfloat), as
+#   TheTaaJ's sysroot "/" has them, and says TheTaaJ's host in -vV
+#   (ARCH-unknown-taaj; as user-build-sim does: nothing of the builder's
+#   name may reach a crate's hash, and this shows none does).
 #   Linked by ld.lld 23.1.5, as TheTaaJ's rust-lld is.
 # - The programs the build makes for TheTaaJ and runs (kernel-sign, the
 #   revision tool, fill-symbols): built by the script as on TheTaaJ, and
@@ -46,6 +54,12 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+ARCH=${ARCH:-x86_64}
+case $ARCH in
+x86_64) KERNEL_TARGET=x86_64-unknown-none IMAGE="the PC's image" ;;
+aarch64) KERNEL_TARGET=aarch64-unknown-none-softfloat IMAGE="AArch64's image (the Image, signed, and its EFI partition)" ;;
+*) echo "FAIL: self-build-plan-test: ARCH is x86_64 or aarch64, not $ARCH"; exit 1 ;;
+esac
 for name in MAKE SH_HOST AWK NASM REVISION KERNEL_SIGN TFSTOOL PKGTOOL ESPTOOL MKISO RUSTC_REMAP HOST_LLVM HOST_CC; do
     eval "value=\${$name:-}"
     [ -n "$value" ] || { echo "FAIL: self-build-plan-test: $name is not set (make self-build-plan-test sets it)"; exit 1; }
@@ -65,7 +79,7 @@ for tool in clang ld.lld lld-link llvm-ar llvm-objcopy llvm-nm; do
     [ -x "$HOST_LLVM/$tool" ] || fail "no $HOST_LLVM/$tool"
 done
 SYSROOT=$(rustup run 1.100.0 rustc --print sysroot) || fail "no host rustc 1.100.0"
-[ -d "$SYSROOT/lib/rustlib/x86_64-unknown-none/lib" ] || fail "rustc 1.100.0 has no x86_64-unknown-none (rustup target add)"
+[ -d "$SYSROOT/lib/rustlib/$KERNEL_TARGET/lib" ] || fail "rustc 1.100.0 has no $KERNEL_TARGET (rustup target add)"
 RUSTUP=$(command -v rustup)
 # The copy is HEAD's (self-build-tree.sh): say so now, not after make's build.
 [ -z "$(cd "$ROOT" && git status --porcelain --untracked-files=no --ignore-submodules=all)" ] \
@@ -77,11 +91,15 @@ started=$(date +%s)
 # 1. make's side (tools/self-build-reference.sh): keys made for this run,
 # make's build with them, the scripts for this place, make's products
 # under the driver's names (WORK/make).
-echo "  make's build (iso64, cprogs64, the AArch64 UEFI loader, a test disk) with this run's keys"
-MAKE=$MAKE KERNEL_SIGN=$KERNEL_SIGN PKGTOOL=$PKGTOOL "$HERE/self-build-reference.sh" "$WORK" "$PLACE" \
+if [ "$ARCH" = x86_64 ]; then
+    echo "  make's build (iso64, cprogs64, the AArch64 UEFI loader, a test disk) with this run's keys"
+else
+    echo "  make's build (kernel-aarch64, aarch64-esp, cprogs-aarch64, AArch64's test disk) with this run's keys"
+fi
+ARCH=$ARCH MAKE=$MAKE KERNEL_SIGN=$KERNEL_SIGN PKGTOOL=$PKGTOOL "$HERE/self-build-reference.sh" "$WORK" "$PLACE" \
     "$PLACE/sysroot/lib/rustlib/src/rust" "$HOST_LLVM/ld.lld" > "$WORK/reference.txt" 2>&1 \
     || fail "$(tail -2 "$WORK/reference.txt" | tr '\n' ' ')"
-OUTPUTS=$SCRIPTS/self-build-x86_64.outputs
+OUTPUTS=$SCRIPTS/self-build-$ARCH.outputs
 
 # 2. The copy, as TheTaaJ's disk carries it.
 "$HERE/self-build-tree.sh" "$PLACE" "$SCRIPTS" "$WORK/keys/kernel.key" > "$WORK/tree.txt" 2>&1 \
@@ -89,7 +107,7 @@ OUTPUTS=$SCRIPTS/self-build-x86_64.outputs
 mkdir -p "$PLACE/sysroot/lib/rustlib/src/rust"
 mv "$PLACE/rust/library" "$PLACE/sysroot/lib/rustlib/src/rust/library"
 rmdir "$PLACE/rust"
-cp -r "$SYSROOT/lib/rustlib/x86_64-unknown-none" "$PLACE/sysroot/lib/rustlib/"
+cp -r "$SYSROOT/lib/rustlib/$KERNEL_TARGET" "$PLACE/sysroot/lib/rustlib/"
 
 # 3. The tools TheTaaJ has, by the names the scripts run.
 BIN=$WORK/bin
@@ -114,7 +132,7 @@ cat > "$BIN/rustc" <<EOF
 # TheTaaJ's.
 # (-vV first: cargo asks it through rustc-remap, which adds the mappings.)
 if [ "\$1" = "-vV" ]; then
-    "$REAL_RUSTC" -vV | sed 's/^host: .*/host: x86_64-unknown-taaj/'
+    "$REAL_RUSTC" -vV | sed 's/^host: .*/host: $ARCH-unknown-taaj/'
     exit
 fi
 case " \$* " in
@@ -134,7 +152,7 @@ chmod +x "$BIN/rustc" "$BIN/cargo"
 echo "  the driver in $PLACE/tree, by TheTaaJ's sh language (taaj-sh-host)"
 (cd "$PLACE/tree" && env -i HOME="$HOME" PATH="$BIN:/usr/bin:/bin" RUSTC="$BIN/rustc" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
     KERNEL_SIGN="$KERNEL_SIGN" REVISION="$REVISION" FILL_SYMBOLS="$WORK/fill-symbols" \
-    "$SH_HOST" build/selfbuild/self-build/self-build-x86_64.sh) > "$WORK/build.txt" 2>&1 \
+    "$SH_HOST" build/selfbuild/self-build/self-build-$ARCH.sh) > "$WORK/build.txt" 2>&1 \
     || fail "the driver stopped: $(grep -av '^ *\(CC\|Compiling\) ' "$WORK/build.txt" | tail -3 | tr '\n' ' ') (all of it: $WORK/build.txt)"
 grep -aq '^== self-build: done' "$WORK/build.txt" || fail "the driver did not say it was done ($WORK/build.txt)"
 took=$(( $(date +%s) - started ))
@@ -143,7 +161,7 @@ took=$(( $(date +%s) - started ))
 python3 -I "$HERE/selfbuild-compare.py" "$OUTPUTS" "$WORK/make" "$PLACE/tree/out" > "$WORK/compare.txt" \
     || fail "TheTaaJ's build of itself is not make's: $(head -3 "$WORK/compare.txt" | tr '\n' ' ') (all: $WORK/compare.txt)"
 size=$(du -sk "$PLACE/tree/out" | cut -f1)
-echo "self-build-plan: the driver built the PC's image and a test disk from a copy of the tree at another place, by TheTaaJ's sh language and the tools TheTaaJ runs (in ${took} s, make's build included): $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as make's ($size KiB in out/)"
+echo "self-build-plan ($ARCH): the driver built $IMAGE and a test disk from a copy of the tree at another place, by TheTaaJ's sh language and the tools TheTaaJ runs (in ${took} s, make's build included): $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as make's ($size KiB in out/)"
 if [ -n "${KEEP:-}" ]; then
     echo "  kept: $WORK"
 else
