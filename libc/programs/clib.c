@@ -3530,6 +3530,8 @@ static void signal_queues_again(void)
 void __taaj_signal_refuse(int refuse);
 int __taaj_signal_handing_off(void);
 unsigned __taaj_signal_waits_begun(void);
+void __taaj_signal_trace_reset(void);
+int __taaj_signal_trace_get(int i, char *what, int *value, unsigned *count, unsigned *taken_now, int *flags);
 
 static volatile int refuser_step;
 static volatile int64_t refuser_target;
@@ -3731,6 +3733,7 @@ static void signal_queues_third(void)
      * last record then cleared: the kill was lost. */
     sigprocmask(SIG_BLOCK, &rtmin, NULL);
     infos_seen = 0;
+    __taaj_signal_trace_reset();
     int filled = 0;
     errno = 0;
     while (filled < 1000 && sigqueue(getpid(), SIGRTMIN, int_value(filled)) == 0)
@@ -3760,6 +3763,11 @@ static void signal_queues_third(void)
             printf("; the first out of order: %d (signal %d, value %d, code %d)", first_wrong, info_signals[first_wrong],
                    (int)info_values[first_wrong], info_codes[first_wrong]);
         printf("\n");
+        char what;
+        int value, flags;
+        unsigned count, taken_now;
+        for (int i = 0; __taaj_signal_trace_get(i, &what, &value, &count, &taken_now, &flags); i++)
+            printf("clib: trace %d %c value %d count %u taken %u flags %03d\n", i, what, value, count, taken_now, flags);
     }
     check(full && filled >= 32 && filled < INFOS_KEPT && killed && during == 0 && delivered == filled + 1 &&
               infos_seen == filled + 1 && in_order && info_codes[filled] == SI_USER && info_pids[filled] == getpid(),

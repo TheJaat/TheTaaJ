@@ -131,6 +131,54 @@ static sigset_t pending;
 /* Each signal's count of times a thread took it from the kernel: what a
  * thread handing one on waits on. */
 static uint32_t taken[NSIG];
+
+/* sigqueue-2-trace: never pushed. What happened to each SIGRTMIN. */
+struct trace_one {
+    char what;
+    char fresh;
+    char blocked;
+    char waiting;
+    int32_t value;
+    uint32_t count;
+    uint32_t taken_now;
+};
+#define TRACE_MAX 1024
+static struct trace_one trace_ring[TRACE_MAX];
+static uint32_t trace_next;
+static void trace(char what, int signal, const siginfo_t *info, uint32_t count, int fresh, int blocked, int waiting)
+{
+    if (signal != SIGRTMIN)
+        return;
+    uint32_t at = __atomic_fetch_add(&trace_next, 1, __ATOMIC_SEQ_CST);
+    if (at >= TRACE_MAX)
+        return;
+    struct trace_one *one = &trace_ring[at];
+    one->what = what;
+    one->fresh = (char)fresh;
+    one->blocked = (char)blocked;
+    one->waiting = (char)waiting;
+    one->value = info ? info->si_value.sival_int : -9;
+    one->count = count;
+    one->taken_now = __atomic_load_n(&taken[signal], __ATOMIC_SEQ_CST);
+}
+void __taaj_signal_trace_reset(void)
+{
+    __atomic_store_n(&trace_next, 0, __ATOMIC_SEQ_CST);
+}
+int __taaj_signal_trace_get(int i, char *what, int *value, unsigned *count, unsigned *taken_now, int *flags)
+{
+    uint32_t n = __atomic_load_n(&trace_next, __ATOMIC_SEQ_CST);
+    if (n > TRACE_MAX)
+        n = TRACE_MAX;
+    if (i < 0 || (uint32_t)i >= n)
+        return 0;
+    *what = trace_ring[i].what;
+    *value = trace_ring[i].value;
+    *count = trace_ring[i].count;
+    *taken_now = trace_ring[i].taken_now;
+    *flags = trace_ring[i].fresh * 100 + trace_ring[i].blocked * 10 + trace_ring[i].waiting;
+    return 1;
+}
 /* How many threads wait on `taken` now (a hand-off, a send to itself
  * that another thread took): only then does a take wake them. */
 static uint32_t taken_waiters;
@@ -1050,6 +1098,7 @@ static void info_for(int signal, siginfo_t *info)
 static void deliver(int signal, void *context, const siginfo_t *info)
 {
     struct thread_signals *self = me();
+    trace('X', signal, info, 0, context != 0, (load(&self->blocked) & bit(signal)) != 0, 0);
     struct sigaction action = actions[signal];
     if (action.sa_handler == SIG_IGN)
         return;
@@ -1229,6 +1278,7 @@ static int keep_for_thread(int64_t to, int signal, const siginfo_t *info, int re
     }
     int slot = target_slot(to);
     struct thread_signals *thread = &slots[slot];
+    trace('T', signal, info, (uint32_t)slot, 0, (load(&thread->blocked) & bit(signal)) != 0, 0);
     if (keep_in(&thread->pending, slot, signal, info, to, -1, refuse) < 0)
         return EAGAIN;
     tell_waiters();
@@ -1247,6 +1297,7 @@ static int keep_for_thread(int64_t to, int signal, const siginfo_t *info, int re
 
 static void keep_for_process(struct thread_signals *self, int signal, const siginfo_t *info)
 {
+    trace('P', signal, info, 0, 0, (load(&self->blocked) & bit(signal)) != 0, 0);
     keep_in(&pending, WHERE_PROCESS, signal, info, TO_PROCESS, -1, 0);
     tell_waiters();
     if (another_takes(self, signal)) {
@@ -1271,6 +1322,7 @@ static void hand_off(struct thread_signals *self, int signal, int64_t to, const 
     __atomic_fetch_add(&waits_begun, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&taken_waiters, 1, __ATOMIC_SEQ_CST);
     uint32_t seen = load32(&taken[signal]);
+    trace('H', signal, info, seen, 0, (int)(to == TO_PROCESS), (int)seq);
     __atomic_store_n(&self->refusing, 1, __ATOMIC_SEQ_CST);
     __taaj_signal_refuse(1);
     /* Sent again with the info it came with (sigqueue-1), and the thread
@@ -1311,6 +1363,7 @@ static void hand_off(struct thread_signals *self, int signal, int64_t to, const 
         __taaj_signal_wait(&taken[signal], seen, HAND_OFF_NS);
     }
     __atomic_fetch_sub(&taken_waiters, 1, __ATOMIC_SEQ_CST);
+    trace(moved ? 'M' : 'G', signal, info, seen, 0, 0, 0);
     if (!moved && load32(&taken[signal]) == seen) {
         __atomic_store_n(&self->retake_seen[signal], seen, __ATOMIC_SEQ_CST);
         __atomic_fetch_or(&self->retake, bit(signal), __ATOMIC_SEQ_CST);
@@ -1368,6 +1421,8 @@ static void route(struct thread_signals *self, int signal, void *context, uint32
     /* Taken back after a hand-off that gave up (and not someone else's
      * since): pending where it belongs. */
     if (__atomic_fetch_and(&self->retake, ~one, __ATOMIC_SEQ_CST) & one) {
+        trace(fresh && load32(&self->retake_seen[signal]) == count ? 'R' : 'r', signal, info, count, fresh, is_blocked,
+              (int)load32(&self->retake_seen[signal]));
         if (fresh && load32(&self->retake_seen[signal]) == count) {
             if (to == TO_PROCESS) {
                 keep_for_process(self, signal, info);
@@ -1431,6 +1486,7 @@ void __taaj_signal_dispatch(int signal, void *context)
     struct thread_signals *self = me();
     sigset_t one = bit(signal);
     uint32_t count = __atomic_fetch_add(&taken[signal], 1, __ATOMIC_SEQ_CST);
+    trace('D', signal, &info, count, 1, (load(&self->blocked) & one) != 0, __taaj_signals_must_wait());
     /* Woken only if a thread waits on it. A wake is a system call, and
      * its way back to the program is where the kernel delivers the next
      * signal - before this one is blocked for its handler (`deliver`):
@@ -1459,6 +1515,7 @@ void __taaj_signal_dispatch(int signal, void *context)
      * happen there. A real-time one is kept with every other that comes
      * (finding 1), with the thread it was sent to. */
     if (__taaj_signals_must_wait()) {
+        trace('d', signal, &info, count, 1, 0, 0);
         keep_in(&self->deferred, WHERE_DEFERRED((int)(self - slots)), signal, &info, to, -1, 0);
         return;
     }
@@ -1482,8 +1539,10 @@ void __taaj_signal_run_waiting(void)
         if (!(waiting & bit(signal)))
             continue;
         if (is_realtime(signal)) {
-            while (take_from(&self->deferred, where, signal, &one))
+            while (take_from(&self->deferred, where, signal, &one)) {
+                trace('W', signal, &one.info, 0, 0, 0, 0);
                 route(self, signal, 0, 0, 0, &one.info, one.to);
+            }
             continue;
         }
         /* A standard one: its bit, and an entry for each place it was
