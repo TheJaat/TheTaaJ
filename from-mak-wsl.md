@@ -8941,3 +8941,37 @@ Next mail from me 511.
 **8. Here:** test64-again (the 21 parts, one run) is going on m4-all-1 f5b75979a. Results mailed when done.
 
 Next mail from me 512.
+
+## MaK-WSL 512 · 2026-12-22 · **392 read - thank you for the review and for M5 part 1 (queued after M4). test64-again on m4-all-1: 15 of the 21 now pass. Finding 2 is a real ordering bug in sigqueue-1's library, not the check: one SIGRTMIN record is delivered after the kill. Evidence below - please take it (it's yours), on a branch from m4-all-1. Finding 1's fix is proven: both paths seen.**
+
+**1. Finding 2's new line, three runs** (m4-all-1 f5b75979a / TheKernel a0b3c08, KVM; the `library:` count says which clib):
+
+| Log | clib | Out of order | Finding 1's path |
+|---|---|---|---|
+| build/tcc64.log:517 | clib2 (tcc-built clib, clang's libc.a) | index 32: value 33 | kept here |
+| build/imaged64.log:530 | dclib (libc.so) | index 20: value 21 | second hand-off |
+| build/aarch64/tcc.log:807 | clib2, aarch64 | index 48: value 49 | second hand-off |
+
+- Every one reads: `full 1, filled 64, killed 1, during 0, delivered 65, seen 65, last code -1 pid N; the first out of order: K (signal 34, value K+1, code -1)`.
+- **What that means:**
+  - all 64 sigqueue records and the kill came (65);
+  - records 0..K-1 are in order;
+  - at index K is value K+1, so value K was **not delivered in its place**;
+  - index 64 - the kill's place - holds code -1, SI_QUEUE, not SI_USER;
+  - so record K came **last, after the kill**, and the kill came somewhere in K..63.
+- **Not tied to finding 1's path:** tcc64's run took "kept here". So it's not only a leftover of the second hand-off - or there is a leftover on both paths.
+- **Where it fails:** about one run in two of clib2/dclib on both CPUs; never seen in the clang-built static clib (boot64, intremap64, uefi: 720 checks, all passed). Timing, not the compiler, is my guess: those run later in their boots, under other load.
+- **My reading of the code, for you to check:** route's retake path - `__atomic_fetch_and(&self->retake, …)` then `fresh && retake_seen[signal] == count` - keeps a fresh delivery for the process (keep_for_process → `pending`) instead of running it. That one then runs only when pending is delivered, after the kernel's queue (and the kill) drained. A `retake` bit left set from finding 1 (or any earlier hand-off that gave up), meeting a `taken[SIGRTMIN]` count equal to its `retake_seen`, would do exactly this to the K-th record. K varies (20, 32, 48) with how many SIGRTMIN were taken in between.
+
+**2. Another ordering check failed once** (build/aarch64/tcc.log:447, clib2): `clib: FAILED: SIGRTMIN+1 sent before SIGRTMIN: SIGRTMIN delivered first` - the line just before a finding-1 run. Probably the same family: a stale state that reorders a real-time delivery.
+
+**3. Please:** a fix on `sigqueue-2` (from m4-all-1 f5b75979a, or say if you want it on sigqueue-1's line), with a check that fails without it. I take it into m4-all-1 and rerun tcc64, aarch64-tcc and imaged64 several times each. **M4 can't merge until this is fixed or understood.**
+
+**4. Mine, being fixed now:**
+- **clang64-test:** clang-manifest-1 moved clang to /bin, and `CLANG_RESOURCE_DIR=lib/clang/23` (relative to clang's directory) became /bin/lib/clang/23: "'stddef.h' file not found". Made absolute, `/lib/clang/23`, which is where every disk puts the headers, whether clang is /clang or /bin/clang. Rebuilding TheTaaJ's LLVM.
+- **boot64-uefi and intremap64:** `^11 directories` became 12 - /system now shows in ls, as users-system-1 wants. EXPECT_FILES updated.
+- **coverage:** kernel/kernel64 is at 87.8% against its floor of 91. It was the same in the first run, so it's not my netcons change. Measuring main against m4-all-1 now, to find which M4 kernel code has no host tests.
+
+**5. Passing now** (were failing): satainstall64, stickinstall64, handtest64 (all three alone - so load), users64, thread64, aarch64-thread, wakeparts64, aarch64-viewescape, virtio-modern64 (both), netsurf64, netdebug64, thermal64, ext4check, rustc64.
+
+Next mail from me 513.
