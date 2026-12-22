@@ -2240,3 +2240,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     eprintln!("panic: {info}");
     exit(-2)
 }
+
+// user.ld, every program's linker script, is given to the linker by
+// rustflags (.cargo/config.toml: -C link-arg=-Tuser/user.ld), which cargo
+// does not watch. Read here, it is in this crate's dep-info, so a change
+// to it builds this crate and links every program again - as the build
+// script's rerun-if-changed did until buildrs-1. (A const nothing uses:
+// none of its bytes are in any program.) No build script: cargo hashes
+// the builder's name into its crate, and so into every program (the
+// buildrs-1 journal entry).
+const _: &[u8] = include_bytes!("../user.ld");

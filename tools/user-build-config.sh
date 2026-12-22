@@ -14,6 +14,10 @@
 # target's own, rust-lld, as make's build). HOST_TRIPLE,
 # HOST_LINKER and HOST_RUSTFLAGS (a TOML array) are for the build scripts,
 # which run where the build does; HOST_LINKER may be empty (the default).
+# Since buildrs-1 the build has none: user/'s and crypto's went, and
+# compiler_builtins's (Rust's library, build-std) is overridden by its
+# `links` key in user/'s configuration. [host] is kept for a build script
+# that comes back (and the check below of what cargo would hash then).
 #
 # - The programs' rustflags: rustc-remap-flags.sh's mappings. make's own
 #   build has none here: the wrapper adds them, unseen by cargo. Cargo
@@ -28,7 +32,7 @@
 #   And `target-applies-to-host = true`, the default without them, said
 #   at the top: with it false (the default with -Zhost-config) cargo
 #   hashes whether the host's flags differ into every build script's
-#   `-C metadata` - and so into user/'s and crypto's, every program's
+#   `-C metadata` - and so into its crate's, every program's
 #   (kernel-build-1 and user-build-1 had it false on both sides, so it
 #   matched there; make's build has it true). [host]'s flags themselves
 #   are not hashed. The build scripts' linker, with it true, is

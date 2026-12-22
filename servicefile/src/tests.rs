@@ -310,8 +310,8 @@ fn the_manifests_the_shell_is_built_with_are_right() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/manifests");
     let mut count = 0;
     for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("manifest"), "{path:?}: only manifests here");
+        let path = entry.unwrap().path(); if path.file_name().is_some_and(|n| n == "list.rs") { continue } // the list (buildrs-1)
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("manifest"), "{path:?}: only manifests here, and list.rs");
         let text = fs::read_to_string(&path).unwrap();
         let uses = manifest(&text).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         assert!(!uses.is_empty(), "{path:?} gives nothing: then it needs no manifest");

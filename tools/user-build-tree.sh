@@ -12,7 +12,7 @@
 #            every package of it, without build output), the files they
 #            take from outside themselves (include_bytes! and #[path]:
 #            fonts, tools/hosts.default, libc's own modules - libc is a
-#            member, so all of it), what crypto's build script compiles
+#            member, so all of it), what crypto's C is compiled from (tools/crypto-c.sh)
 #            (ports/: Monocypher, BearSSL, mlkem-native, mldsa-native,
 #            HACL's BLAKE2s; libc/include) and targets/. user/'s cargo
 #            configuration without its rustc wrapper (rustc-remap.sh): a

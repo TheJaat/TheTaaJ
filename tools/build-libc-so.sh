@@ -97,8 +97,10 @@ echo "Building libc.so ($ARCH)..."
 # RUSTFLAGS replaces the config's flags, so the rustc wrapper's version
 # (privacy-paths-1, libc/.cargo/config.toml) is named here too: without
 # it a pic build made before the wrapper was never built again, and kept
-# the machine's paths.
-(cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic --cfg=taaj_remap_v1 --check-cfg=cfg(taaj_remap_v1)" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)
+# the machine's paths. And so is where crypto's audited C is
+# (build/crypto-c/ARCH, made by the Makefile's libc64 and cprogs-aarch64
+# before this; buildrs-1), relative to the tree's top, where cargo runs rustc.
+(cd libc && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relocation-model=pic --cfg=taaj_remap_v1 --check-cfg=cfg(taaj_remap_v1) -L native=build/crypto-c/$ARCH" CARGO_TARGET_DIR=target/pic cargo build --release --target "$TARGET_SPEC" -q)
 RUST_A=libc/target/pic/$RUST_TARGET/release/libc.a
 
 # Only when something it is made of changed, as libc.a (libc-stale).

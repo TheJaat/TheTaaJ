@@ -19,6 +19,10 @@ all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
 
 # Build directory
 BUILD_DIR = build
+# crypto's audited C, for each kind of code (the rule, below user64):
+# here, before any target names it as a prerequisite.
+CRYPTO_C_DIR    = $(BUILD_DIR)/crypto-c
+CRYPTO_C_INPUTS := tools/crypto-c.sh $(shell find ports/monocypher ports/bearssl ports/mlkem-native ports/mldsa-native ports/hacl-blake2s crypto/c libc/include -type f 2>/dev/null)
 
 # ISO-related variables
 ISO_DIR = iso
@@ -138,7 +142,7 @@ disk:
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
-tfstool-rs:
+tfstool-rs: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	@echo "Building the Rust tfstool..."
 	cd tools/tfstool-rs && cargo build --release
 	@# pkgtool (J98, J100): every test disk is made of packages, signed
@@ -1371,8 +1375,49 @@ MKFS_FAT     = /usr/sbin/mkfs.fat
 # QEMU's UEFI firmware, from the ovmf package.
 OVMF         = /usr/share/ovmf/OVMF.fd
 
+# crypto's audited C (K177), as libtaaj_audited.a for each kind of code:
+# x86_64, aarch64 and riscv64 (TheTaaJ's programs, libc, std programs)
+# and host (the host's tests and tools) - tools/crypto-c.sh's commands,
+# in build/crypto-c/KIND, made before cargo runs. crypto names the archive
+# (src/audited.rs) and the builds' rustflags say where it is (-L
+# native=build/crypto-c/KIND: user/ and libc/.cargo/config.toml, the
+# host's in .cargo/config.toml, the std programs' RUSTFLAGS). Until
+# buildrs-1 crypto/build.rs compiled it; no build script any more
+# because cargo hashes the builder's name into a build script's crate
+# and from there into every program (TheTaaJ, building its own, made 159
+# of 200 other than make's: the buildrs-1 journal entry). Cargo does not
+# see a library it only links change, as it saw the build script's
+# rerun-if-changed: when the archive's bytes change, src/audited.rs is
+# touched, so that every crate built with it is built again. Not when
+# it is first made: each kind's first archive would build every other
+# kind's crates again (and a crypto built before it was built with the
+# same C, the archive's inputs being in the tree). RISC-V's is
+# compiled under user-riscv64's PATH (the system's clang: below).
+# (CRYPTO_C_DIR and CRYPTO_C_INPUTS are set at the top: tfstool-rs,
+# before here, names the archive as a prerequisite.)
+$(CRYPTO_C_DIR)/%/libtaaj_audited.a: $(CRYPTO_C_INPUTS)
+	@mkdir -p $(@D)
+	@echo "  CC AR   crypto's audited C ($*): $@"
+	@sh tools/crypto-c.sh $* $(CURDIR) $(abspath $(@D)) > $(@D)/crypto-c.sh
+	@old=$$(cksum < $@ 2>/dev/null || true); \
+	AR=$$(command -v llvm-ar || echo ar) sh $(@D)/crypto-c.sh > $(@D)/crypto-c.log 2>&1 || { cat $(@D)/crypto-c.log; exit 1; }; \
+	[ -z "$$old" ] || [ "$$old" = "$$(cksum < $@)" ] || touch crypto/src/audited.rs
+.PHONY: crypto-c-host
+crypto-c-host: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
+
+# The service files and manifests built into init and the shell
+# (user/services/list.rs, user/manifests/list.rs), read as init and the
+# shell will (servicefile/tests/user_files.rs) and their lists checked
+# against their directories, before every build of user/: a file they
+# would refuse stops the build, not the boot (user/build.rs did this
+# until buildrs-1).
+.PHONY: user-files-check
+user-files-check:
+	@cd servicefile && cargo test --release -q --test user_files > /dev/null 2> $(CURDIR)/$(BUILD_DIR)/user-files-check.log \
+	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cd servicefile && cargo test --release -q --test user_files; exit 1; }
+
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
-user64:
+user64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a user-files-check
 	@echo "Building the user programs..."
 	cd user && $(USER_CARGO) build --release
 
@@ -1391,7 +1436,7 @@ replace-if-changed = if cmp -s $(1).new $(1); then rm -f $(1).new; else mv -f $(
 # compiled and linked with libc.a. To build one of your own:
 #   make cprogs64 C_PROGRAMS=name      (with libc/programs/name.c)
 # and copy build/c/name to the disk with tfstool put.
-libc64:
+libc64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
 	@echo "Building the C library..."
 	cd $(LIBC_DIR) && $(USER_CARGO) build --release
 ifeq ($(HAVE_CC),yes)
@@ -2586,7 +2631,7 @@ ifeq ($(HAVE_CLANG),yes)
 endif
 	@echo "la57-64-test passed"
 
-# A kernel made too big on purpose: 3 MiB of ballast (kernel64/build.rs)
+# A kernel made too big on purpose: 3 MiB of ballast (kernel64's main.rs)
 # put its end near 7 MiB - well above 2 MiB, where the BIOS loader used
 # to refuse it, and below 8 MiB, where OVMF keeps memory the UEFI loader
 # cannot place it in. Booted both
@@ -2770,7 +2815,7 @@ $(BIGENDIAN_PARTS):
 	@true
 endif
 
-kernel64-test:
+kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
 	cd input && cargo test
@@ -2863,7 +2908,7 @@ crypto-ct-test:
 # The timing half, dudect's method: statistical and slow, so not part of
 # test64. CT_SECONDS for each function (default 2).
 CT_SECONDS ?= 2
-crypto-timing:
+crypto-timing: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd crypto && cargo run --release --quiet --features audited --example constant_time -- $(CT_SECONDS)
 
 # The C library's string functions, compiled for this machine and
@@ -3203,7 +3248,7 @@ HAVE_A64     := $(shell command -v qemu-system-aarch64 >/dev/null && [ -n "$(LLV
 # only (they use I/O ports) and would not compile.
 USER_A64_BINS := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
 
-user-aarch64:
+user-aarch64: $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a user-files-check
 	cd user && $(USER_CARGO) build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
 
 # The C library and four C programs, for AArch64: the same sources and
@@ -3227,7 +3272,7 @@ TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra 
 # them (K205).
 TAAJ_A64_SEGMENTS = --defsym=TAAJ_SEGMENT_SPACING=0x10000
 TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
-cprogs-aarch64:
+cprogs-aarch64: $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
@@ -3387,7 +3432,7 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # check of the C library's thread-locals.
 # RISC-V and LoongArch C is compiled by the system's clang (LLVM 18 here),
 # not host-tools' LLVM 23: tools/build-host-llvm.sh builds 23 for X86 and
-# AArch64 only, and with it first on PATH crypto's build script stopped:
+# AArch64 only, and with it first on PATH crypto's C (then its build script, now tools/crypto-c.sh) stopped:
 # 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
 # (night-b2's night test, 2026-12-12 - a tree without host-tools built them
 # with the system's clang, so the branches' own runs passed).
@@ -3512,9 +3557,10 @@ USER_RV64_BINS  := $(USER_A64_BINS)
 # libc/): before crypto/build.rs knew RISC-V (user-riscv64-1), a build
 # for it compiled crypto's C for the host, and cargo - which does not
 # see a build script's output go wrong - would take that again. Nothing
-# made before the arm is in these directories.
+# made before the arm is in these directories. (The build script went in
+# buildrs-1: crypto's C is build/crypto-c/riscv64 now.)
 RV64_CARGO     = CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
-user-riscv64:
+user-riscv64: $(CRYPTO_C_DIR)/riscv64/libtaaj_audited.a user-files-check
 	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
 
 C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
@@ -3540,7 +3586,7 @@ cprogs-riscv64:
 	@mkdir -p $(C_RV64_BIN)
 	@flock $(C_RV64_BIN)/.lock $(MAKE) --no-print-directory cprogs-riscv64-locked C_RV64_PROGRAMS="$(C_RV64_PROGRAMS)"
 
-cprogs-riscv64-locked:
+cprogs-riscv64-locked: $(CRYPTO_C_DIR)/riscv64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
@@ -5302,6 +5348,9 @@ repro-disks:
 # rusthello's. Each is then RUST_STD_DIR/NAME-ARCH, checked by
 # tools/disktools-check.sh: a static TheTaaJ program, with TheTaaJ's libc,
 # none of this machine's paths in it.
+# crypto's audited C is build/crypto-c/ARCH (buildrs-1; the same code as
+# the programs'): RUSTFLAGS replaces every configuration's rustflags, so
+# its place is said here (-L native=...).
 DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
 .PHONY: disktools64 disktools-aarch64
 define disk-tools
@@ -5311,7 +5360,7 @@ define disk-tools
 	    [ $(RUST_STD_DIR)/$$name-$(1) -nt $(2)/libc.a ] || rm -f $$built; \
 	    echo "  CARGO   $$name for $(1)-unknown-taaj"; \
 	    (cd tools/$${tool%/*} && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc RUSTC_WRAPPER=$(abspath tools/rustc-remap.sh) \
-	        RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
+	        RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind -L native=$(abspath $(CRYPTO_C_DIR))/$(1)" \
 	        $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
 	        --target $(abspath ports/rust/$(1)-unknown-taaj.json) --target-dir $(abspath $(DISKTOOLS_DIR))/$$stamp) || exit 1; \
 	    cp $$built $(RUST_STD_DIR)/$$name-$(1) || exit 1; \
@@ -5319,10 +5368,10 @@ define disk-tools
 	@tools/disktools-check.sh $(1) $(RUST_STD_DIR)/tfstool-$(1) $(RUST_STD_DIR)/pkgtool-$(1)
 endef
 
-disktools64: rust-std libc64 cxx64
+disktools64: rust-std libc64 cxx64 $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
 	$(call disk-tools,x86_64,$(C_BIN),$(CXX_X86_DIR))
 
-disktools-aarch64: rust-std cprogs-aarch64 cxx-aarch64
+disktools-aarch64: rust-std cprogs-aarch64 cxx-aarch64 $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a
 	$(call disk-tools,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
 
 # TheTaaJ makes a disk the host made, byte for byte (selfbuild-5): the
@@ -5410,9 +5459,10 @@ kernel-build-test: iso64 user64 cprogs64 tfstool-rs cargo64
 # tools/user-build-test.sh): every program of user/ by cargo and rustc on
 # TheTaaJ, offline, core and alloc from Rust's sources, crypto's C by
 # TheTaaJ's clang and llvm-ar, every path mapped as make's build maps it
-# (selfbuild-1). Built here the way TheTaaJ builds them, the programs are
-# make's own bytes (step 1 of the test, user-build-sim-test's check);
-# TheTaaJ's are the host cargo's told TheTaaJ's host, byte for byte. Needs
+# (selfbuild-1). Built here the way TheTaaJ builds them, told TheTaaJ's
+# host, the programs are make's own bytes (step 1 of the test, before the
+# boot); TheTaaJ's must be make's own bytes too, all of them (buildrs-1:
+# no build scripts, so the builder's name is in no crate's hashes). Needs
 # cargo64, rustc64 and llvm64; not in the night test, as cargo64-test is not.
 USER_BUILD_LOG = $(BUILD_DIR)/user-build.log
 .PHONY: user-build-test
@@ -5428,14 +5478,16 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 # make user64): the copy of the tree TheTaaJ gets (tools/user-build-tree.sh)
 # built at another place the way TheTaaJ builds it (tools/user-build-sim.sh:
 # the path mappings as rustflags, tools/rustc-remap-flags.sh; Rust's
-# library in a sysroot of its own) - every program make's own bytes. Needs
-# rustc64's vendored crates (host-tools/rustc-1.100.0/vendor).
+# library in a sysroot of its own; told TheTaaJ's host and linked by LLVM
+# 23.1.5's ld.lld, as on TheTaaJ, since buildrs-1 made that possible) -
+# every program make's own bytes. Needs rustc64's vendored crates
+# (host-tools/rustc-1.100.0/vendor).
 USER_BUILD_SIM = $(BUILD_DIR)/user-build-sim
 .PHONY: user-build-sim-test
 user-build-sim-test: user64
 	@rm -rf $(USER_BUILD_SIM) && mkdir -p $(USER_BUILD_SIM)
 	@tools/user-build-tree.sh $(CURDIR)/$(USER_BUILD_SIM)/copy
-	@COMPARE=$(CURDIR)/$(USER_BIN) tools/user-build-sim.sh $(CURDIR)/$(USER_BUILD_SIM)/copy $(CURDIR)/$(USER_BUILD_SIM)/place $(CURDIR)/$(USER_BUILD_SIM)/out
+	@COMPARE=$(CURDIR)/$(USER_BIN) LINKER=$(HOST_LLVM)/bin/ld.lld tools/user-build-sim.sh $(CURDIR)/$(USER_BUILD_SIM)/copy $(CURDIR)/$(USER_BUILD_SIM)/place $(CURDIR)/$(USER_BUILD_SIM)/out as-taaj
 	@rm -rf $(USER_BUILD_SIM)
 	@echo "user-build-sim-test passed"
 

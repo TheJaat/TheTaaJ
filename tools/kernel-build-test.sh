@@ -9,8 +9,9 @@
 #
 # IMAGE boots; DISK is a test disk (make's make-test-disk), on which CARGO
 # and RUSTC (TheTaaJ's, make cargo64 and rustc64) go as /bin/cargo and
-# /bin/rustc; STD_DIR is std for x86_64-unknown-taaj (for the kernel's
-# build script, which runs on TheTaaJ); LLD is lld for TheTaaJ (make
+# /bin/rustc; STD_DIR is std for x86_64-unknown-taaj (on the disk as a
+# TheTaaJ with cargo has it; nothing of it is linked: the kernel has had
+# no build script since buildrs-1); LLD is lld for TheTaaJ (make
 # llvm64), as rust-lld; LIB_DIR's files (libc.a, cxx.ld) go in /lib.
 # The release's libraries for x86_64-unknown-none (rustup's, the same
 # rlibs rustc64-test compiles against) go in /lib/rustlib.
@@ -108,48 +109,40 @@ rm -rf /var/tmp/taaj-kernel-build
 mkdir -p "$PLACE"
 cp -r "$WORK/tree/." "$PLACE/"
 mkdir -p "$PLACE/.cargo"
-# As on TheTaaJ (below): the same unstable settings - they are part of
-# what cargo hashes into a build script's -C metadata, and so into the
-# kernel's (kernel64 has a build script). [host]'s flags themselves are
-# not hashed: none are needed here.
+# As on TheTaaJ (below): the kernel linked by LLVM 23.1.5's lld. No
+# [host]: the kernel has no host unit (no build script, no proc macro;
+# checked below), so nothing is built for the host and nothing of the
+# host's - its `rustc -vV` "host:" line included - is in the kernel's
+# crate hashes (buildrs-1; kernel-build-1 needed the line to say
+# TheTaaJ's host, for kernel64's build script).
 cat > "$PLACE/.cargo/config.toml" <<EOF
-target-applies-to-host = false
-[unstable]
-host-config = true
-target-applies-to-host = true
-[host]
-rustflags = []
 [target.$TARGET]
 linker = "$HOST_LLD"
 EOF
-# The host's rustc, as TheTaaJ's says it is. Two things differ, and
-# neither is the compiler's work:
-# - `rustc -vV`'s "host:" line. Cargo hashes it into every host unit's
-#   -C metadata - the build script's - and the kernel's comes from its
-#   build script's: two kernels, their symbols' crate hashes apart (the
-#   first boot). So -vV says TheTaaJ's host; nothing else asks it.
-# - std's sources. With rust-src installed (user/'s toolchain has it)
-#   rustc writes their real place on the host into the debug lines, and
-#   LLVM's names for local symbols (".llvm.N") are hashed from them;
-#   TheTaaJ's rustc, with none, writes /rustc/COMMIT as the release did.
-#   So they are named back (as rustc-test.sh does). A wrapper's flags
-#   are not seen by cargo, so they change no hash.
+# The host's rustc, with std's sources named as on TheTaaJ: with
+# rust-src installed (user/'s toolchain has it) rustc writes their real
+# place on the host into the debug lines, and LLVM's names for local
+# symbols (".llvm.N") are hashed from them; TheTaaJ's rustc, with none,
+# writes /rustc/COMMIT as the release did. So they are named back (as
+# rustc-test.sh does). A wrapper's flags are not seen by cargo, so they
+# change no hash. Its -vV is the host's own (until buildrs-1 it said
+# TheTaaJ's host: the line was in the build script's hashes).
 REAL_RUSTC=$SYSROOT/bin/rustc
 COMMIT=$("$REAL_RUSTC" -vV | sed -n 's/^commit-hash: //p')
 [ -n "$COMMIT" ] || fail "the host's rustc -vV has no commit-hash"
 cat > "$WORK/rustc-as-taaj" <<EOF
 #!/bin/sh
-# Written by kernel-build-test.sh: the host's rustc 1.100.0, saying
-# TheTaaJ's host, with std's sources named as on TheTaaJ.
-if [ "\$*" = "-vV" ]; then
-    "$REAL_RUSTC" -vV | sed 's/^host: .*/host: $HOST_TARGET/'
-    exit
-fi
+# Written by kernel-build-test.sh: the host's rustc 1.100.0, with
+# std's sources named as on TheTaaJ.
 exec "$REAL_RUSTC" "\$@" "--remap-path-prefix=$SYSROOT/lib/rustlib/src/rust=/rustc/$COMMIT"
 EOF
 chmod +x "$WORK/rustc-as-taaj"
 (cd "$PLACE/kernel/kernel64" && RUSTC="$WORK/rustc-as-taaj" RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo build --release --offline -v) > "$WORK/host-build.txt" 2>&1 \
     || fail "the host's cargo did not build the kernel: $(tail -3 "$WORK/host-build.txt")"
+# No host unit: were there one, the builder's name would be in the
+# kernel's hashes, and TheTaaJ's kernel not the host's.
+grep -aE 'build[-_]script[-_]build|--crate-type proc-macro' "$WORK/host-build.txt" > /dev/null \
+    && fail "the kernel's build has a build script or a proc macro again: the builder's host would be in its hashes (the buildrs-1 journal entry)"
 cp "$PLACE/kernel/kernel64/target/$TARGET/release/kernel64" "$WORK/host-kernel64"
 rm -rf /var/tmp/taaj-kernel-build
 
@@ -172,22 +165,9 @@ for file in "$LIB_DIR"/*; do
 done
 mkdir -p "$WORK/tree/.cargo"
 cat > "$WORK/tree/.cargo/config.toml" <<EOF
-# The kernel's build script runs on TheTaaJ: linked as any Rust program
-# there is (cargo-test.sh), with its C library and the system's linker
-# script. A build script is a host unit, and with a --target (the
-# kernel's build.target) cargo gives host units no target's rustflags,
-# only its linker: the first boot's build script found no -lc. Its own
-# flags come from [host], unstable in cargo 1.100.0 - RUSTC_BOOTSTRAP=1,
-# exported before the build: [unstable] turns the two features on, and
-# the top-level key (before any table) says the target's settings are not
-# the host's. The kernel is linked by the same lld.
-target-applies-to-host = false
-[unstable]
-host-config = true
-target-applies-to-host = true
-[host]
-linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
-rustflags = ["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]
+# The kernel is linked by TheTaaJ's lld. Nothing is built for TheTaaJ
+# itself: the kernel has had no build script since buildrs-1 (until then
+# [host] linked it with TheTaaJ's C library - kernel-build-1).
 [target.$TARGET]
 linker = "/lib/rustlib/$HOST_TARGET/bin/rust-lld"
 EOF
@@ -222,22 +202,24 @@ part() { # part NAME: the lines after "== NAME ==", up to the next mark
 grep -aq '== end ==$' "$WORK/log" || fail "the steps did not all run (the build took too long, or the machine stopped)"
 part version > "$WORK/version.txt"
 grep -aq '^cargo 1\.100\.0' "$WORK/version.txt" || fail "cargo -V did not say 1.100.0: $(head -3 "$WORK/version.txt" | tr '\n' ' ')"
-# rustc -vV there is what the host's build was told it is: the lines from
-# rustc's first to LLVM's, without a service's line between them.
+# rustc -vV there is the host's rustc but for the host's name, which no
+# crate of the kernel's hashes (no host unit): the lines from rustc's
+# first to LLVM's, without a service's line between them.
 sed -n '/^rustc 1\.100\.0 /,/^LLVM version: /p' "$WORK/version.txt" | grep -avE '^\[[a-z0-9]+\] ' > "$WORK/taaj-vV.txt"
-"$WORK/rustc-as-taaj" -vV > "$WORK/host-vV.txt"
-cmp -s "$WORK/taaj-vV.txt" "$WORK/host-vV.txt" \
-    || fail "rustc -vV on TheTaaJ is not what the host's build was told: $(diff "$WORK/host-vV.txt" "$WORK/taaj-vV.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"
+grep -aqx "host: $HOST_TARGET" "$WORK/taaj-vV.txt" || fail "rustc -vV on TheTaaJ does not say host: $HOST_TARGET"
+"$WORK/rustc-as-taaj" -vV | grep -v '^host: ' > "$WORK/host-vV.txt"
+grep -av '^host: ' "$WORK/taaj-vV.txt" | cmp -s - "$WORK/host-vV.txt" \
+    || fail "rustc -vV on TheTaaJ is not the host's rustc: $(grep -av '^host: ' "$WORK/taaj-vV.txt" | diff "$WORK/host-vV.txt" - | grep '^[<>]' | head -2 | tr '\n' ' ')"
 part build > "$WORK/build.txt"
 grep -aE '^error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
 [ -s "$WORK/errors.txt" ] && fail "cargo on TheTaaJ said: $(head -1 "$WORK/errors.txt")"
 grep -aq 'Finished `release` profile' "$WORK/build.txt" || fail "cargo on TheTaaJ did not finish the build (see $WORK/build.txt)"
-grep -aE '"(cargo|rustc|rust-lld|build-script-build)" killed' "$WORK/log" && fail "cargo, rustc, lld or the build script was killed"
+grep -aE '"(cargo|rustc|rust-lld)" killed' "$WORK/log" && fail "cargo, rustc or lld was killed"
 
 "$TFSTOOL" get "$DISK" "$DISK_PLACE/kernel/kernel64/target/$TARGET/release/kernel64" > "$WORK/kernel64" \
     || fail "no kernel64 in the disk's target directory"
 cmp -s "$WORK/kernel64" "$WORK/host-kernel64" \
     || fail "the kernel built on TheTaaJ is not the host's ($(wc -c < "$WORK/kernel64") and $(wc -c < "$WORK/host-kernel64") bytes; both in $WORK)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
-crates=$(grep -aoE 'rustc --crate-name [a-z0-9_]+' "$WORK/build.txt" | sort -u | grep -vc 'build_script_build')
+crates=$(grep -aoE 'rustc --crate-name [a-z0-9_]+' "$WORK/build.txt" | sort -u | wc -l)
 echo "kernel-build: cargo on TheTaaJ built TheKernel's kernel64 ($(find "$ROOT/kernel/kernel64/src" -name '*.rs' | xargs cat | wc -l) lines; $crates crates compiled) for $TARGET offline${took:+ in ${took#took }}; the ELF is the host cargo's, byte for byte ($(wc -c < "$WORK/kernel64") bytes)"

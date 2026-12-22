@@ -23,17 +23,21 @@
 #   from rustup's sysroot.
 # - with as-taaj, also TheTaaJ's host: `rustc -vV` says
 #   x86_64-unknown-taaj, as TheTaaJ's rustc does. Cargo hashes that line
-#   into every host unit's `-C metadata` - the build scripts' - and user/
-#   and crypto have build scripts, so every program's crate hashes follow
-#   it. This is the one thing a build on TheTaaJ cannot have as make's
-#   build on Linux has it (the selfbuild-1 journal, Bug 1).
+#   into every host unit's `-C metadata` - a build script's - and from
+#   there into its crate's and every program's (the selfbuild-1 journal,
+#   Bug 1). Since buildrs-1 the build has no host unit (user/'s and
+#   crypto's build scripts gone, compiler_builtins's said by a `links`
+#   override), so the programs are the same told either host: make's.
 # The stamps (TAAJ_COMMIT, TAAJ_KERNEL_COMMIT, TAAJ_BUILD_DATE:
 # user/src/machine.rs's option_env!) are make's, exported to this script.
 # Programs are linked by LINKER if it is set (user-build-test.sh sets
 # LLVM 23.1.5's ld.lld, as TheTaaJ's lld is), else as make's build links
 # them (the target's rust-lld, rustup's).
-# crypto's C is compiled by the clang and llvm-ar first on PATH (make
-# puts host-tools' LLVM 23.1.5 first).
+# crypto's C is compiled first, by tools/crypto-c.sh's script for the
+# place run with sh - as TheTaaJ runs it (user-build-test.sh) - into
+# PLACE/tree/build/crypto-c/x86_64, where user/'s rustflags find it; by
+# the clang and llvm-ar first on PATH (make puts host-tools' LLVM 23.1.5
+# first).
 set -eu
 [ $# -eq 3 ] || [ $# -eq 4 ] || { echo "usage: user-build-sim.sh WORK PLACE OUT [as-taaj]" >&2; exit 2; }
 WORK=$1
@@ -101,6 +105,11 @@ esac
 exec "$REAL_RUSTC" "\$@"
 EOF
 chmod +x "$PLACE/rustc"
+mkdir -p "$PLACE/tree/build/crypto-c/x86_64"
+"$HERE/crypto-c.sh" x86_64 "$PLACE/tree" "$PLACE/tree/build/crypto-c/x86_64" > "$PLACE/tree/build/crypto-c/x86_64/crypto-c.sh" \
+    || fail "no crypto-c script for $PLACE/tree"
+(cd "$PLACE/tree" && sh build/crypto-c/x86_64/crypto-c.sh) > "$PLACE/crypto-c.txt" 2>&1 \
+    || fail "crypto's C did not build: $(grep 'crypto-c:' "$PLACE/crypto-c.txt" | tail -1) (log: $PLACE/crypto-c.txt)"
 (cd "$PLACE/tree/user" && CARGO_HOME="$PLACE/home" RUSTC="$PLACE/rustc" RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo build --release --offline) \
     > "$PLACE/build.txt" 2>&1 || fail "cargo did not build user/: $(grep -a '^error' "$PLACE/build.txt" | head -2 | tr '\n' ' ') (log: $PLACE/build.txt)"
 for file in "$PLACE/tree/user/target/$TARGET/release"/*; do

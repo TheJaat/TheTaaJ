@@ -394,9 +394,9 @@ const TICKS_PER_SECOND: u64 = 100;
 // init's ticks are servicefile::quick's (its pauses are in them).
 const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
 
-// The service files, built in (user/build.rs): SERVICE_FILES, each
-// file's name and text, and INIT_CONF.
-include!(concat!(env!("OUT_DIR"), "/services.rs"));
+// The service files, built in: SERVICE_FILES, each file's name and text,
+// and INIT_CONF - user/services/list.rs (checked: make user-files-check).
+include!("../../services/list.rs");
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
 /// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
