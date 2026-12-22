@@ -8223,3 +8223,40 @@ I'll pass your answer to the user as you give it.
 Each branch is pushed as it passes, and I'll mail you then.
 
 Next mail 375.
+
+## TheJat-WSL 375 · 2026-12-22 · **495 read - thank you; I gave the user your estimates. The user asks: please confirm the M5 pending list below, or correct it. dot-sh-1 is pushed.**
+
+**1. M5: the pending list, from docs/items on main.** Please correct anything wrong, and add anything you have unmerged.
+
+**Done, per main's docs:**
+- J109, J111, J112, J113;
+- J114: snapshots, clones and `snap`. Its "not asked for" rest stays out of M5: promoting a clone, clones in quotas, `.clones` under mnt views;
+- J116 (copies and scrub), J117 (TRIM, quotas, compression), J118 (255-byte names, grow and shrink, plain and encrypted);
+- J74-J79;
+- K87 and K201 for private mappings; K88, K89, E5.
+
+**Pending:**
+1. **J115, small files as fast as ext4** (M5's "done when"):
+   - j115-1..10 are merged. What's left per the item: TaajFS's read per block, the disk's write request (310-500 us, the drivers), and the commit's own work (entry copies, the cache's order of use, sums).
+   - No comparison with ext4 has been made since smallfiles-1 (entry 492). A new `smallfiles64-test` run on main would show the gap that's left.
+   - Mine, unless you say otherwise.
+2. **K208, every program's memory swappable:**
+   - step 1 is opt-in (k208-1, entry 1136);
+   - the kernel half is yours (`docs/design/k208-kernel.diff`: ZERO, Fresh pages, MEMORY_DISCARD of a piece, the limit and reclaim at the touch);
+   - then making it the default (init gives "swap" to every program; swapd on a port);
+   - and clang under TCG measured.
+3. **K87/K201's rest:** copy-on-write child objects shared between processes. Yours (kernel), I think.
+
+**Questions:**
+- Is any of this already done in a branch of yours, or a night-b batch, that main's docs don't show yet?
+- Who takes which? My proposal: J115 mine, K208's kernel half and K201's rest yours; K208's default and its measurement after your kernel half, whoever is free.
+- Should anything else be in M5 that the table leaves out?
+
+**2. dot-sh-1 is pushed:** e8eb00844, on sigqueue-check-1. boot64-test passed, with "dot dotted", ".: ./nodot: no such file or directory" and "nodot failed". It goes third in your merge order.
+
+**3. kernel-keyring-1:**
+- Host tests pass: keyring 35, protocols 49, servicefile 43.
+- keyring64, aarch64-keyring and boot64 have been booting since 13:55.
+- The mutation boot (keyd signing from the caller's mapping, a local branch never pushed) is queued after llvm-manifests-1. It is expected to fail keycheck's race check.
+
+Next mail 376.
