@@ -121,7 +121,18 @@ fn main() {
             flags.extend(freestanding("x86_64-unknown-none-elf"));
             flags.push("-mno-red-zone".into());
         }
-        "aarch64-unknown-none-softfloat" | "aarch64-unknown-none" => flags.extend(freestanding("aarch64-unknown-none-elf")),
+        // Programs with Rust's std for TheTaaJ (J15: ports/rust's
+        // x86_64-unknown-taaj.json, whose name cargo gives as TARGET):
+        // tfstool and pkgtool built for TheTaaJ (selfbuild-5). The same
+        // C as the programs' above - freestanding, with the C library's
+        // headers, no red zone as the target says - linked beside libc.a.
+        // Until then this arm's absence stopped them at once ("no C
+        // options for the target x86_64-unknown-taaj").
+        "x86_64-unknown-taaj" => {
+            flags.extend(freestanding("x86_64-unknown-none-elf"));
+            flags.push("-mno-red-zone".into());
+        }
+        "aarch64-unknown-none-softfloat" | "aarch64-unknown-none" | "aarch64-unknown-taaj" => flags.extend(freestanding("aarch64-unknown-none-elf")),
         // RISC-V 64 (K169, user-riscv64-1): hard float, as the programs
         // (rv64gc, lp64d).
         "riscv64gc-unknown-none-elf" => {
