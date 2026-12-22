@@ -119,6 +119,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | K285 | 3 | kbd's restart says a release for every key held (MaK-WSL 511: in TheJat-WSL's lane; a driver, kept here as a service's restart contract) |
+| K286 | 3 | The registry past 32 namespaces (a kernel port, or threads): K208's swap for every service and program waits on it |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
