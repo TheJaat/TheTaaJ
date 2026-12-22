@@ -118,7 +118,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| - | - | Nothing open: E3, its last item, done (entry 826, rows-true-3) |
+| K285 | 3 | kbd's restart says a release for every key held (MaK-WSL 511: in TheJat-WSL's lane; a driver, kept here as a service's restart contract) |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
