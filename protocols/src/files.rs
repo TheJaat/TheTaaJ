@@ -1,11 +1,11 @@
-//! The `files` protocol, version 2. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+//! The `files` protocol, version 3. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
 //!
 //! Written by tools/idl from idl/files.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "files";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_LIST: u8 = 65;
@@ -91,7 +91,7 @@ impl Version {
     }
 }
 
-/// The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end.
+/// The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. With `data` the one byte 1 (LIST_IDS, version 3) each entry is followed by its file (u64, as Described's) and the payload starts with a 0 byte - no name is empty, so an older service's answer, which ignores `data`, is told apart.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,7 +646,7 @@ impl<'a> WriteFrom<'a> {
     }
 }
 
-/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it.
+/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are.
 ///
 /// Its handles, in order: answer, node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1978,7 +1978,7 @@ impl<'a> ShmUnlink<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says.
+/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -2032,7 +2032,7 @@ impl Written {
     }
 }
 
-/// What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count. An older service sends the first 26 bytes.
+/// What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Described {
     pub status: u8,
@@ -2046,6 +2046,7 @@ pub struct Described {
     pub changed: u64,
     pub accessed: u64,
     pub links: u32,
+    pub file: u64,
 }
 
 impl Described {
@@ -2065,6 +2066,7 @@ impl Described {
         put_u64(out, &mut at, self.changed)?;
         put_u64(out, &mut at, self.accessed)?;
         put_u32(out, &mut at, self.links)?;
+        put_u64(out, &mut at, self.file)?;
         Some(at)
     }
 
@@ -2082,7 +2084,8 @@ impl Described {
         let changed = get_u64(message, &mut at)?;
         let accessed = get_u64(message, &mut at)?;
         let links = get_u32(message, &mut at)?;
-        (at == message.len()).then_some(Described { status, size, kind, stamp, modified, owner, group, mode, changed, accessed, links })
+        let file = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(Described { status, size, kind, stamp, modified, owner, group, mode, changed, accessed, links, file })
     }
 }
 
@@ -2460,7 +2463,7 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Written::decode(&out[..n]), Some(sent));
         assert_eq!(Written::decode(&out[..n + 1]), None);
-        let sent = Described { status: 7, size: 0x1234_5678_9abc_def0, kind: 7, stamp: 0x1234_5678_9abc_def0, modified: 0x1234_5678_9abc_def0, owner: 0x1234_5678, group: 0x1234_5678, mode: 0x1234_5678, changed: 0x1234_5678_9abc_def0, accessed: 0x1234_5678_9abc_def0, links: 0x1234_5678 };
+        let sent = Described { status: 7, size: 0x1234_5678_9abc_def0, kind: 7, stamp: 0x1234_5678_9abc_def0, modified: 0x1234_5678_9abc_def0, owner: 0x1234_5678, group: 0x1234_5678, mode: 0x1234_5678, changed: 0x1234_5678_9abc_def0, accessed: 0x1234_5678_9abc_def0, links: 0x1234_5678, file: 0x1234_5678_9abc_def0 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described::decode(&out[..n]), Some(sent));
         assert_eq!(Described::decode(&out[..n + 1]), None);

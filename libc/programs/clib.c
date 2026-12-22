@@ -2400,12 +2400,15 @@ static int job_child(const char *what)
      * ran and then the write said EPIPE. "pipe-default": ended by it. */
     /* "pipe-writev" (k264-1's review): SIGPIPE caught; a writev of 4 KiB
      * and 1 MiB, whose reader takes the 4 KiB and goes - the writev says
-     * 4096, with no SIGPIPE (Linux's partial write); the next write meets
-     * the closed reader: the handler once, and EPIPE. Exit 0 if so. */
+     * the 4096 and what of the second buffer the stream took (k264-3),
+     * with no SIGPIPE (Linux's partial write); the next write meets the
+     * closed reader: the handler once, and EPIPE. Exit 0 if so. */
     /* "pipe-late-ignore" (k264-1's review): SIGPIPE at its default while
      * a write of 1 MiB waits for room; another thread ignores it 100 ms
-     * in; the reader goes at 500 ms. What SIGPIPE does is read when the
-     * reader is found gone: EPIPE, and the program goes on. Exit 0. */
+     * in; the reader goes at 500 ms. The write says what went before
+     * the reader did (k264-3: it said EPIPE, as if nothing had); the
+     * next write meets the gone reader, and what SIGPIPE does is read
+     * then: EPIPE, and the program goes on. Exit 0. */
     if (strcmp(what, "pipe-late-ignore") == 0) {
         static char big[1 << 20];
         pthread_t later;
@@ -2415,7 +2418,48 @@ static int job_child(const char *what)
         errno = 0;
         ssize_t went = write(1, big, sizeof big);
         pthread_join(later, NULL);
-        return went == -1 && errno == EPIPE ? 0 : 7;
+        if (went <= 0 || went >= (ssize_t)sizeof big)
+            return 7;
+        errno = 0;
+        return write(1, big, 1) == -1 && errno == EPIPE ? 0 : 10;
+    }
+    /* "pipe-part" (k264-3): SIGPIPE caught; one write of 1 MiB whose
+     * reader takes 4 KiB and goes. It says how many bytes went - at
+     * least the 4 KiB, not all - with no SIGPIPE, as a writev's later
+     * buffer (Linux's partial write; it said -1, EPIPE); the next write
+     * meets the closed reader: the handler once, and EPIPE. Exit 0. */
+    if (strcmp(what, "pipe-part") == 0) {
+        static char big[1 << 20];
+        memset(big, 'p', sizeof big);
+        signal(SIGPIPE, count_pipe);
+        write(1, "r", 1);
+        ssize_t went = write(1, big, sizeof big);
+        if (went < 4096 || went >= (ssize_t)sizeof big || pipes_caught != 0)
+            return 11;
+        errno = 0;
+        return write(1, "x", 1) == -1 && errno == EPIPE && pipes_caught == 1 ? 0 : 12;
+    }
+    /* "socket-own" (k264-3): a connection on 127.0.0.1 of its own, shut
+     * for writing, sent on with SIGPIPE at its default: it must end by
+     * SIGPIPE, as a pipe's writer does (exit 13 if the send came back;
+     * 14 if it may make no sockets - the parent then says so). */
+    if (strcmp(what, "socket-own") == 0) {
+        struct sockaddr_in here;
+        memset(&here, 0, sizeof here);
+        here.sin_family = AF_INET;
+        here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof here;
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        int a = -1;
+        if (l >= 0 && c >= 0 && bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0
+            && getsockname(l, (struct sockaddr *)&here, &length) == 0 && connect(c, (struct sockaddr *)&here, sizeof here) == 0)
+            a = accept(l, NULL, NULL);
+        write(1, "r", 1);
+        if (a < 0 || shutdown(c, SHUT_WR) != 0)
+            return 14;
+        send(c, "x", 1, 0);
+        return 13;
     }
     /* "pipe-own" (k264-2): a pipe() of its own, its read end
      * closed, written to with SIGPIPE at its default: it must end by
@@ -2436,7 +2480,10 @@ static int job_child(const char *what)
         write(1, "r", 1);
         struct iovec two[2] = {{small, sizeof small}, {big, sizeof big}};
         ssize_t went = writev(1, two, 2);
-        if (went != (ssize_t)sizeof small || pipes_caught != 0)
+        /* At least the first buffer; and of the second what the stream
+         * took before the reader went (k264-3: it was all of the second
+         * or none of it, so exactly 4096 here), never all. */
+        if (went < (ssize_t)sizeof small || went >= (ssize_t)(sizeof small + sizeof big) || pipes_caught != 0)
             return 4;
         errno = 0;
         if (write(1, "x", 1) != -1 || errno != EPIPE || pipes_caught != 1)
@@ -2546,8 +2593,8 @@ static pid_t poll_change(pid_t child, int *status, int news)
  * ignores SIGPIPE, could not say BrokenPipeError.) */
 static void broken_pipes(void)
 {
-    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch", "pipe-writev", "pipe-late-ignore"};
-    for (int i = 0; i < 5; i++) {
+    const char *modes[] = {"pipe-default", "pipe-ignore", "pipe-catch", "pipe-writev", "pipe-late-ignore", "pipe-part"};
+    for (int i = 0; i < 6; i++) {
         /* Started here, not by start_job_child: every descriptor from 3
          * up closed in the child, or it would hold the pipe's read end
          * itself (it inherits what is not close-on-exec), and its write
@@ -2578,8 +2625,9 @@ static void broken_pipes(void)
             close(in[1]);
             continue;
         }
-        if (i == 3) {
-            /* The writev's first buffer, all of it; then gone. */
+        if (i == 3 || i == 5) {
+            /* The writev's first buffer, all of it - or the first 4 KiB
+             * of the one write; then gone. */
             static char taken[4096];
             size_t have = 0;
             while (have < sizeof taken) {
@@ -2606,10 +2654,13 @@ static void broken_pipes(void)
                   "a write nobody reads, SIGPIPE caught: the handler, then EPIPE");
         else if (i == 4)
             check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-                  "SIGPIPE ignored while a write waits for room: EPIPE when the reader goes, not the end");
+                  "SIGPIPE ignored while a write waits for room: the count when the reader goes, then EPIPE, not the end");
+        else if (i == 5)
+            check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "one write whose reader goes after 4 KiB: what went, no SIGPIPE; the next write SIGPIPE and EPIPE");
         else
             check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-                  "a writev whose reader goes after its first buffer: that buffer's count, no SIGPIPE; the next write SIGPIPE and EPIPE");
+                  "a writev whose reader goes after its first buffer: what went, no SIGPIPE; the next write SIGPIPE and EPIPE");
     }
 }
 
@@ -2626,6 +2677,18 @@ static void broken_pipe_ends(void)
     if (child > 0) {
         check(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
               "a write to a pipe() of its own nobody reads, SIGPIPE at its default: ended by SIGPIPE");
+        close(output);
+    }
+    /* k264-3: the same for a socket, at SIGPIPE's default - the one case
+     * the checks below cannot make in this program, which it would end. */
+    child = start_job_child("socket-own", &output, NULL);
+    if (child > 0) {
+        pid_t got = waitpid(child, &status, 0);
+        if (got == child && WIFEXITED(status) && WEXITSTATUS(status) == 14)
+            printf("clib: a socket's SIGPIPE at its default not checked: the child may make no sockets\n");
+        else
+            check(got == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+                  "a send on a shut connection of its own, SIGPIPE at its default: ended by SIGPIPE");
         close(output);
     }
     int ends[2];

@@ -65,6 +65,10 @@ pub(crate) struct Place {
     /// The directory's channel, if the name goes on one; None for the
     /// namespace. Two places with the same are one place to ask.
     pub(crate) on: Option<taaj::Handle>,
+    /// A directory's path when `files` is that directory alone (no
+    /// namespace: `Files::confined`), whose paths are then from the
+    /// directory, not the root; None when they are from the root.
+    within: Option<String>,
     /// The directory descriptor's file, held while its channel is used
     /// - a close on another thread can't take the channel away in the
     /// middle.
@@ -102,7 +106,7 @@ pub(crate) fn place(state: &mut State, dirfd: c_int, name: &str) -> Result<Place
             Some(Err(code)) => return Err(code),
             None => (name, shown),
         };
-        Ok(Place { files, name, shown, on: None, _directory: directory })
+        Ok(Place { files, name, shown, on: None, within: None, _directory: directory })
     };
     if dirfd == AT_FDCWD || name.starts_with('/') {
         return in_namespace(state, String::from(name), None);
@@ -132,10 +136,25 @@ pub(crate) fn place(state: &mut State, dirfd: c_int, name: &str) -> Result<Place
     // link to "/tmp/x" looked for tmp/x inside the directory, and
     // os.fwalk saw every such link as a file (test_os, open-dir-1). A
     // program with no namespace (a directory's channel all it was
-    // given) has no root to go to: the directory's own, as before.
-    let files = match state.files() {
-        Some(namespace) => namespace.beside(&opened_as, channel),
-        None => Files::new(channel),
+    // given) has no root to go to: a link that leads out of the
+    // directory is refused there, EXDEV (`Files::confined`, k264-3); it
+    // was followed inside the directory, as if it were the root.
+    let (files, within) = match state.files() {
+        Some(namespace) => (namespace.beside(&opened_as, channel), None),
+        None => (Files::confined(channel), Some(opened_as)),
     };
-    Ok(Place { files: Arc::new(files), name: String::from(name), shown, on: Some(channel), _directory: Some(directory) })
+    Ok(Place { files: Arc::new(files), name: String::from(name), shown, on: Some(channel), within, _directory: Some(directory) })
+}
+
+impl Place {
+    /// `reached` - a path `files` answered at (`Files::metadata_reached`,
+    /// `open_reached`) - as a path from the namespace's root, as `shown`
+    /// is: what stat numbers a file by (status.rs's `numbered`), and what
+    /// a descriptor remembers (k264-3).
+    pub(crate) fn whole(&self, reached: &str) -> String {
+        match &self.within {
+            None => format!("/{reached}"),
+            Some(directory) => format!("/{}", path::resolve(directory.trim_start_matches('/'), reached)),
+        }
+    }
 }

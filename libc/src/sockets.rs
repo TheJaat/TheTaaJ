@@ -190,11 +190,17 @@ impl Socket {
                 Err(NetError::Refused(abi::net::RESET)) => Err(EPIPE),
                 Err(error) => Err(reason(error)),
             },
-            Is::Connected { stream, .. } => match stream.write(bytes) {
+            Is::Connected { stream, .. } => match stream.write_counted(bytes) {
                 Ok(()) => Ok(bytes.len()),
+                // Part of it went, then the connection failed: the count,
+                // as Linux's send says (k264-3; TheJat-WSL's review, mail
+                // 369) - it was -1, as if nothing had gone. The stream
+                // keeps the failure: the next send says it (EPIPE, and
+                // SIGPIPE as broken_pipe decides).
+                Err((went, _)) if went > 0 => Ok(went),
                 // Cut off, or ended: on Unix that is EPIPE too.
-                Err(NetError::Refused(abi::net::RESET)) => Err(EPIPE),
-                Err(error) => Err(reason(error)),
+                Err((_, NetError::Refused(abi::net::RESET))) => Err(EPIPE),
+                Err((_, error)) => Err(reason(error)),
             },
             Is::Datagram { socket, peer } => {
                 let Some((ip, port)) = to.or(*peer) else { return Err(EDESTADDRREQ) };

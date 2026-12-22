@@ -402,14 +402,16 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
             // A Described, as STAT's: a file of `size` bytes, its mode;
             // as its stamp the object's id, which SHM_SIZE must bring
             // back (the name may be another object's by then); no times
-            // (it is in memory, and never changes size).
+            // (it is in memory, and never changes size); no `file` -
+            // libc numbers it by the id (version 3, k264-3).
             reply[0] = Status::Ok as u8;
             reply[1..9].copy_from_slice(&opened.size.to_le_bytes());
             reply[9] = protocol::Kind::File as u8;
             reply[10..18].copy_from_slice(&opened.id.to_le_bytes());
             reply[18..26].fill(0);
             let meta = protocol::FileMeta { mode: opened.mode, ..protocol::FileMeta::default_for(protocol::Kind::File) };
-            meta.write(&mut reply[26..]);
+            meta.write(&mut reply[26..1 + protocol::STAT_SIZE_META]);
+            reply[1 + protocol::STAT_SIZE_META..1 + protocol::STAT_SIZE].fill(0);
             (1 + protocol::STAT_SIZE, handle)
         }
         protocol::SHM_SIZE => {

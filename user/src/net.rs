@@ -1235,9 +1235,21 @@ impl TcpStream {
     /// their way - not that they arrived: a failure of the connection
     /// shows at a later write, or at a read.
     pub fn write(&mut self, data: &[u8]) -> Result<(), NetError> {
+        self.write_counted(data).map_err(|(_, error)| error)
+    }
+
+    /// `write`, saying how many bytes were handed to the service before a
+    /// failure, if it ended early: the pieces taken whole before it
+    /// (k264-3). C's blocking send that met a reset part way returns
+    /// that count, as Linux's does; the next one says the reset (the
+    /// failure is kept). It said EPIPE, as if nothing had gone. As for
+    /// `write`, handed over is not arrived.
+    pub fn write_counted(&mut self, data: &[u8]) -> Result<(), (usize, NetError)> {
         let piece_max = if self.rings.is_some() { net::STREAM_RECORD_MAX } else { net::STREAM_DATA_MAX };
+        let mut went = 0;
         for piece in data.chunks(piece_max) {
-            self.send(net::STREAM_RECORD_DATA, piece, true)?;
+            self.send(net::STREAM_RECORD_DATA, piece, true).map_err(|error| (went, error))?;
+            went += piece.len();
         }
         Ok(())
     }

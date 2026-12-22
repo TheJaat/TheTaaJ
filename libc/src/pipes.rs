@@ -220,15 +220,32 @@ pub(crate) type WriteEnd = Arc<Writer>;
 /// Writes `bytes` on a write end, as stream DATA messages: waiting for
 /// room, or with O_NONBLOCK `write_now`. The reader gone: `broken_pipe`
 /// - SIGPIPE, unless `after_some` (a later buffer of a writev after
-/// bytes went: EPIPE alone, and writev says the count).
+/// bytes went: EPIPE alone, and writev says the count). The reader gone
+/// part way through: `went`.
 pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     if end.nonblocking.load(Ordering::Relaxed) {
         return write_now(end, bytes, after_some);
     }
-    match taaj::write_to_stream(end.channel.0, bytes) {
+    match taaj::write_to_stream_counted(end.channel.0, bytes) {
         Ok(()) => bytes.len() as isize,
-        Err(Error::PeerClosed) => broken_pipe(!after_some),
-        Err(_) => fail(EIO),
+        Err((went, error)) => went_or(went, error, after_some),
+    }
+}
+
+/// A blocking write to a stream that ended early, after `went` bytes:
+/// those bytes' count, if any went - as Linux's write of a pipe whose
+/// reader goes part way says (k264-3; it said EPIPE, as if nothing had
+/// gone) - and the next write meets the closed reader whole, SIGPIPE and
+/// all, as a later buffer of a writev and a non-blocking write already
+/// did (k264-1's review, `write_now`). (Linux raises SIGPIPE with the
+/// count too; here it comes with the next write, which a program that
+/// writes on after a short count makes at once.) None went: the reader
+/// gone, `broken_pipe`.
+pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
+    match error {
+        _ if went > 0 => went as isize,
+        Error::PeerClosed => broken_pipe(!after_some),
+        _ => fail(EIO),
     }
 }
 

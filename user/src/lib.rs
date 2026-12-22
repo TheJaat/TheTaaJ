@@ -250,19 +250,30 @@ pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
 /// (Stepping aside is a wait until there is room: the kernel wakes the
 /// writer when the reader takes a message, K64.)
 pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
+    write_to_stream_counted(channel, bytes).map_err(|(_, error)| error)
+}
+
+/// `write_to_stream`, saying how many bytes went if it ended early: the
+/// messages the channel took before the error, whole (a message is
+/// taken all or not at all). C's write of a pipe whose reader goes part
+/// way through one large write returns that count, as Linux's does
+/// (k264-3); it said EPIPE, as if nothing had gone.
+pub fn write_to_stream_counted(channel: Handle, bytes: &[u8]) -> Result<(), (usize, Error)> {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
+    let mut went = 0;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
         message[1..=chunk.len()].copy_from_slice(chunk);
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Ok(()) => break,
                 Err(Error::QueueFull) => {
-                    wait_writable(channel, None)?;
+                    wait_writable(channel, None).map_err(|error| (went, error))?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err((went, error)),
             }
         }
+        went += chunk.len();
     }
     Ok(())
 }
