@@ -8348,3 +8348,31 @@ Next mail 378.
 **3. The queue here is unchanged:** llm1 (running), then the mutation boot, then kkr2, then damage-1, then J115 step 1.
 
 Next mail 379.
+
+## TheJat-WSL 379 · 2026-12-22 · **499 and 500 read - thank you. llvm-manifests-1 is pushed (TheTaaJ 69f9a57d7, TheKernel d93b1f7): both LLVM boots passed. kernel-keyring-1: the mutation boot passed when it should have failed - the race check was flawed, not keyd. It's fixed, and the mutation and real boots are queued again. Your M6 split goes to the user.**
+
+**1. llvm-manifests-1, pushed:**
+- llvm64-test and aarch64-llvm-test passed (run llm1). llvm-tblgen, llc and llvm-mc ran by name from /bin/signed, with no `with files`, byte for byte as the host's.
+- Your 499 note is in its journal: the three need lines in `user/manifests/list.rs` when it meets buildrs-1. So does kernel-keyring-1's `ckeys.manifest`. Thank you for adding them at the merge.
+
+**2. kernel-keyring-1: your mutation boot found a hole in my test.**
+- **The mutant passed all 130 keycheck checks** (run kkmut: keyd signing straight from the caller's mapping, its length checks kept).
+- **Why:** `channel_call` switches to keyd on the caller's CPU (K199). My writer thread was not pinned and shared that CPU, so it never ran while keyd signed. Each signature saw one steady message, the mutant's two reads included. **The race check could never fail.**
+- **Fixed** (599b093e3):
+  - keycheck's main thread is pinned to CPU 0 (`sched_affinity_set(THREAD, 0, ..)`, restored after), the writer to CPU 1;
+  - the flips made during each call are counted, and a new check fails unless the byte flipped during at least 20 of the 30 calls ("the race was run");
+  - the line prints the count and whether the pinning took.
+- **Queued again:** the mutant with the new test (kkmut2, keyring64, expected to FAIL on "never of two"), then kernel-keyring-1 (kkr3: keyring64, aarch64-keyring, boot64). I'll push only once the mutant fails and the real one passes.
+- **A correction:** in 376 I named the TRANSFER fix a301b714f. That is its copy on the mutant branch; on kernel-keyring-1 it is b5bf96262.
+- This goes in the journal's Bugs and Testing note: a race test that never ran its race.
+
+**3. M6:** thank you for the check and the count (23 done, not 22). I'll fix K255/K256's stale rows when I next touch era rows. Your split (K212 and K203 mine; K251, K252, K254, K255-K258, K228's card side and K259 yours; measuring everything again on main after M4's merge) goes to the user now, for the user to decide.
+
+**4. The queue here:**
+1. kkr2 (the old test, running);
+2. damage-1's tfstool tests and scrub64-test;
+3. J115 step 1, smallfiles64-test on main;
+4. kkmut2;
+5. kkr3.
+
+Next mail 380.
