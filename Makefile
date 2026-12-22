@@ -5545,6 +5545,34 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 	    $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib
 	@echo "user-build-test passed"
 
+# The same on AArch64 (selfbuild-a64-1; tools/user-build-test.sh with
+# ARCH=aarch64, tools/selfbuild-arch.sh): user-aarch64's programs
+# (USER_A64_BINS, by name: a few are the PC's alone) by cargo-aarch64
+# and rustc-aarch64 on an AArch64 TheTaaJ, under TCG - every one make's.
+# The disk as the PC's: 1.5 GiB (the host's AArch64 build of user/
+# measured 264 MB of target/, the PC's 273 MB). The limit: 25200 s (7
+# hours) - the host built crypto's C and user/ for AArch64 in 110 s, and
+# AArch64 TheTaaJ under TCG takes about 45 times the host's time, five
+# times that (tools/selfbuild-arch.sh). Not in test64.
+# aarch64-user-build-host-test is its first step alone, no boot: the
+# copy built here as TheTaaJ builds it, told aarch64-unknown-taaj, every
+# program make's (about as long as make user-aarch64 from nothing).
+USER_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/user-build.log
+.PHONY: aarch64-user-build-test aarch64-user-build-host-test
+aarch64-user-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64 llvm-aarch64
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(USER_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),393216)
+	$(call sign-disk-for,$(USER_BUILD_A64_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@ARCH=aarch64 BINS="$(USER_A64_BINS)" TFSTOOL=$(TFSTOOL_RS) tools/user-build-test.sh $(KERNEL_A64_IMAGE) \
+	    $(USER_BUILD_A64_LOG).disk $(USER_BUILD_A64_LOG) $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) \
+	    $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib $(LLVM_A64_DIR)/bin $(CARGO_A64_DIR)/lib
+	@echo "aarch64-user-build-test passed"
+aarch64-user-build-host-test: user-aarch64
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@HOST_ONLY=1 ARCH=aarch64 BINS="$(USER_A64_BINS)" tools/user-build-test.sh none none $(BUILD_DIR)/aarch64/user-build-host.log \
+	    none none none none none
+	@echo "aarch64-user-build-host-test passed"
+
 # The same, on this machine only (selfbuild-1; no boot, about as long as
 # make user64): the copy of the tree TheTaaJ gets (tools/user-build-tree.sh)
 # built at another place the way TheTaaJ builds it (tools/user-build-sim.sh:
@@ -5641,6 +5669,24 @@ libc-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64 selfbuild-libc-
 	    $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib $(C_BIN)
 	@echo "libc-build-test passed"
 
+# The same on AArch64 (selfbuild-a64-1; ARCH=aarch64, tools/selfbuild-
+# arch.sh): libc-build-aarch64.sh by cargo-aarch64, rustc-aarch64 and
+# llvm-aarch64 on an AArch64 TheTaaJ, under TCG, against the host's run
+# and cprogs-aarch64's C objects. The disk as the PC's (libc/'s target
+# 229 MB in the host's AArch64 run); the limit 9600 s (the host's 42 s
+# times 45, times five: selfbuild-arch.sh). Not in test64. Its host half alone, no boot:
+# aarch64-libc-build-host-test (above).
+LIBC_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/libc-build.log
+.PHONY: aarch64-libc-build-test
+aarch64-libc-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64 llvm-aarch64 selfbuild-libc-scripts
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LIBC_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),393216)
+	$(call sign-disk-for,$(LIBC_BUILD_A64_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/libc-build-test.sh $(KERNEL_A64_IMAGE) $(LIBC_BUILD_A64_LOG).disk $(LIBC_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/libc-build-aarch64.sh $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) \
+	    $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib $(LLVM_A64_DIR)/bin $(CARGO_A64_DIR)/lib $(C_A64_BIN)
+	@echo "aarch64-libc-build-test passed"
+
 # TheTaaJ builds its own loaders (selfbuild-3, J97 step 3): stage 1, the
 # MBR, the disk boot sector and stage 2 by NASM, clang and ld.lld,
 # BOOTX64.EFI and BOOTAA64.EFI by clang and lld-link, revision.h by the
@@ -5680,6 +5726,11 @@ endef
 selfbuild-loader-scripts: selfbuild-stamps
 	$(call loader-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
 	$(call loader-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+	@# AArch64's image's loader alone (selfbuild-a64-1): BOOTAA64.EFI, as
+	@# aarch64-esp builds it - no BIOS loader, no revision tool.
+	@{ cat $(SELFBUILD_DIR)/loaders-aarch64.spec; echo '== loaders'; echo BOOTAA64.EFI; } > $(SELFBUILD_DIR)/loaders-bootaa64.spec
+	@python3 -I tools/selfbuild-loaders.py $(SELFBUILD_DIR)/loaders-bootaa64.spec $(SELFBUILD_DIR)/loaders-build-bootaa64.sh \
+	    $(SELFBUILD_DIR)/loaders-build-bootaa64.outputs
 
 # The script on the host, before any boot (tools/loaders-build-host-
 # test.sh): the tree's sources copied elsewhere, revision.h as
@@ -5713,6 +5764,29 @@ loaders-build-test: iso64 user64 cprogs64 tfstool-rs llvm64 nasm64 nasm-host sel
 	    $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(SELFBUILD_DIR)/taaj-sh-host \
 	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision
 	@echo "loaders-build-test passed"
+
+# AArch64's image's loader (selfbuild-a64-1): loaders-build-bootaa64.sh,
+# BOOTAA64.EFI alone (no BIOS loader, no revision tool, no NASM). The
+# host's run against aarch64-esp's loader (seconds), then the boot: on
+# an AArch64 TheTaaJ by llvm-aarch64's clang and lld-link, under TCG.
+# The disk as the PC's (512 MiB: clang and lld, clang's headers and a
+# few MB of sources); the limit an hour, AArch64's least (1.1 s on the
+# host: selfbuild-arch.sh). Not in test64.
+LOADERS_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/loaders-build.log
+.PHONY: aarch64-loaders-build-host-test aarch64-loaders-build-test
+aarch64-loaders-build-host-test: aarch64-esp selfbuild-loader-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/loaders-build-host-test.sh $(SELFBUILD_DIR)/loaders-build-bootaa64.sh $(SELFBUILD_DIR)/taaj-sh-host none none \
+	    $(LOADERS_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-loaders-build-host-test passed"
+aarch64-loaders-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs llvm-aarch64 aarch64-esp selfbuild-loader-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOADERS_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/loaders-build-test.sh $(KERNEL_A64_IMAGE) $(LOADERS_BUILD_A64_LOG).disk \
+	    $(LOADERS_BUILD_A64_LOG) $(SELFBUILD_DIR)/loaders-build-bootaa64.sh $(LLVM_A64_DIR)/bin none \
+	    $(SELFBUILD_DIR)/taaj-sh-host none none
+	@echo "aarch64-loaders-build-test passed"
 
 # TheTaaJ signs its own kernels (selfbuild-4, J97 step 4): kernel-sign
 # (tools/kernel-sign.c, Monocypher's Ed25519) built for TheTaaJ by its
@@ -5761,6 +5835,26 @@ sign-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs llvm64 $(KERNEL_SI
 	    $(SELFBUILD_DIR)/sign-build-x86_64.sh $(LLVM_X86_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
 	@echo "sign-build-test passed"
 
+# The same on AArch64 (selfbuild-a64-1): sign-build-aarch64.sh -
+# kernel-sign built for AArch64 by llvm-aarch64's clang and ld.lld, then
+# both kernels signed with a test key - its host run against make's
+# (seconds), then the boot, under TCG. The disk as the PC's; the limit
+# an hour, AArch64's least (selfbuild-arch.sh). Not in test64.
+SIGN_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/sign-build.log
+.PHONY: aarch64-sign-build-host-test aarch64-sign-build-test
+aarch64-sign-build-host-test: iso64 aarch64-esp cprogs-aarch64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/sign-build-host-test.sh $(SELFBUILD_DIR)/sign-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) \
+	    $(KERNEL_KEY) $(SIGN_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-sign-build-host-test passed"
+aarch64-sign-build-test: iso64 kernel-aarch64 aarch64-esp user-aarch64 cprogs-aarch64 tfstool-rs llvm-aarch64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SIGN_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(KERNEL_A64_IMAGE) $(SIGN_BUILD_A64_LOG).disk $(SIGN_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/sign-build-aarch64.sh $(LLVM_A64_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
+	@echo "aarch64-sign-build-test passed"
+
 # TheTaaJ makes its own images (selfbuild-6, J97 step 6): the EFI
 # partitions by tools/esptool (TheTaaJ's FAT code, mkfs.fat and mtools'
 # bytes) and the PC's ISO by tools/mkiso, both built for TheTaaJ by
@@ -5774,6 +5868,12 @@ selfbuild-image-scripts: selfbuild-stamps
 	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
 	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELFBUILD_DIR)/image.spec
 	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image.spec $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/image-build.outputs
+	@# AArch64's image alone (selfbuild-a64-1): its EFI partition, no ISO.
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; } > $(SELFBUILD_DIR)/image-aarch64.spec
+	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image-aarch64.spec $(SELFBUILD_DIR)/image-build-aarch64.sh \
+	    $(SELFBUILD_DIR)/image-build-aarch64.outputs
 
 # The script on the host (tools/image-build-host-test.sh): in a copy of
 # the loaders and kernels make built, by TheTaaJ's sh language, with the
@@ -5800,6 +5900,27 @@ image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso
 	    $(SELFBUILD_DIR)/image-build.sh $(RUST_STD_DIR)/esptool-x86_64 $(RUST_STD_DIR)/mkiso-x86_64 \
 	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) $(MKISO)
 	@echo "image-build-test passed"
+
+# AArch64's image (selfbuild-a64-1): image-build-aarch64.sh - its EFI
+# partition alone, by esptool for AArch64 (disktools-aarch64): the host's
+# run against aarch64-esp's (seconds), then the boot, under TCG. The disk
+# as the PC's; the limit an hour, AArch64's least (selfbuild-arch.sh).
+# Not in test64.
+IMAGE_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/image-build.log
+.PHONY: aarch64-image-build-host-test aarch64-image-build-test
+aarch64-image-build-host-test: aarch64-esp esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/image-build-host-test.sh $(SELFBUILD_DIR)/image-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(ESPTOOL) none \
+	    $(IMAGE_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-image-build-host-test passed"
+aarch64-image-build-test: kernel-aarch64 aarch64-esp user-aarch64 cprogs-aarch64 tfstool-rs disktools-aarch64 esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IMAGE_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/image-build-test.sh $(KERNEL_A64_IMAGE) $(IMAGE_BUILD_A64_LOG).disk $(IMAGE_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/image-build-aarch64.sh $(RUST_STD_DIR)/esptool-aarch64 none \
+	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) none
+	@echo "aarch64-image-build-test passed"
 
 # TheTaaJ builds itself (selfbuild-7, J97/J25 step 7; docs/design/
 # self-build.md): one script for TheTaaJ's sh, the driver, that builds
@@ -6031,6 +6152,65 @@ self-build-again-disk:
 	@printf '%s\n' $(addprefix $(SELF_BUILD_FIRST)/$(USER_BIN)/,$(DISK_PROGRAMS)) $(addprefix $(SELF_BUILD_FIRST)/$(C_BIN)/,$(C_PROGRAMS)) \
 	    > $(SELF_BUILD_DISK).tosign
 	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_SIGNED))
+
+# The same two for AArch64 (selfbuild-a64-1; tools/self-build-test.sh with
+# ARCH=aarch64): an AArch64 TheTaaJ, under TCG, runs self-build-aarch64.sh
+# - user/'s programs for AArch64, its libc and C programs, its kernel and
+# Image, signed, BOOTAA64.EFI, its EFI partition and its test disk - with
+# llvm-, cargo- and rustc-aarch64 and the disk tools for AArch64
+# (disktools-aarch64), every product compared with make's (make's side:
+# tools/self-build-reference.sh with ARCH=aarch64, keys made for the
+# test). Booted by QEMU's UEFI firmware from make's EFI partition (with
+# the test key's loader and Image); step 8 from the one the first run
+# made - TheTaaJ's own loader and Image. The disk: 3 GiB, as the PC's
+# (the host's AArch64 run measured the tree 1.2 GB after the build -
+# user/'s target 264 MB, libc/'s 229 MB, the kernel's 56 MB, build/
+# 127 MB, out/ 130 MB - Rust's library with the kernel's rlibs 167 MB,
+# the vendored crates 21 MB; with the tools about 1.9 GB). The limit:
+# 36300 s, ten hours - the host ran the driver from nothing in 160 s,
+# about two hours on AArch64 under TCG, five times that (tools/self-
+# build-test.sh, selfbuild-arch.sh). Long: a night's test alone, not in
+# test64.
+SELF_BUILD_A64_LOG    = $(BUILD_DIR)/aarch64/self-build.log
+SELF_BUILD_A64_WORK   = $(SELF_BUILD_A64_LOG).work
+SELF_BUILD_A64_TOOLS  = tfstool-rs cargo-aarch64 llvm-aarch64 disktools-aarch64 $(KERNEL_SIGN)
+SELF_BUILD_A64_SIGNED = cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64) \
+    $(foreach t,$(DISK_TOOLS),$(notdir $(t))=$(RUST_STD_DIR)/$(notdir $(t))-aarch64)
+SELF_BUILD_A64_AGAIN_LOG = $(BUILD_DIR)/aarch64/self-build-again.log
+SELF_BUILD_A64_FIRST     = $(SELF_BUILD_A64_LOG).run/out
+.PHONY: aarch64-self-build-test aarch64-self-build-again-test aarch64-self-build-disk aarch64-self-build-again-disk
+aarch64-self-build-test: $(SELF_BUILD_A64_TOOLS)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@rm -rf $(SELF_BUILD_A64_WORK)
+	@ARCH=aarch64 MAKE=$(MAKE) KERNEL_SIGN=$(KERNEL_SIGN) PKGTOOL=$(PKGTOOL) tools/self-build-reference.sh $(SELF_BUILD_A64_WORK) \
+	    $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_A64_LINKER)
+	@$(MAKE) --no-print-directory aarch64-self-build-disk SIGNING_KEY=$(SELF_BUILD_A64_WORK)/keys/signing \
+	    SELF_BUILD_DISK=$(SELF_BUILD_A64_LOG).disk
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(A64_ESP_IMG) $(SELF_BUILD_A64_LOG).disk $(SELF_BUILD_A64_LOG) \
+	    $(SELF_BUILD_A64_WORK) $(SELF_BUILD_A64_WORK)/make $(LLVM_A64_DIR)/bin none $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(RUST_STD_DIR)
+	@echo "aarch64-self-build-test passed"
+aarch64-self-build-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make aarch64-self-build-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY (aarch64-self-build-test runs it)"; exit 2; }
+	$(call make-test-disk-from,$(SELF_BUILD_DISK),$(A64_USER_BIN),$(C_A64_BIN),$(SELF_BUILD_BLOCKS))
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_A64_SIGNED))
+aarch64-self-build-again-test: $(SELF_BUILD_A64_TOOLS)
+	@[ -f $(SELF_BUILD_A64_FIRST)/$(A64_ESP_IMG) ] && [ -f $(SELF_BUILD_A64_FIRST)/$(SELF_BUILD_IN_TREE)/disk-aarch64/test.disk ] \
+	    || { echo "FAIL: aarch64-self-build-again-test needs aarch64-self-build-test's run ($(SELF_BUILD_A64_FIRST)): make aarch64-self-build-test first"; exit 1; }
+	@$(MAKE) --no-print-directory aarch64-self-build-again-disk SIGNING_KEY=$(SELF_BUILD_A64_WORK)/keys/signing \
+	    SELF_BUILD_DISK=$(SELF_BUILD_A64_AGAIN_LOG).disk
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(SELF_BUILD_A64_FIRST)/$(A64_ESP_IMG) $(SELF_BUILD_A64_AGAIN_LOG).disk \
+	    $(SELF_BUILD_A64_AGAIN_LOG) $(SELF_BUILD_A64_WORK) $(SELF_BUILD_A64_FIRST) $(LLVM_A64_DIR)/bin none $(CARGO_A64_DIR)/cargo \
+	    $(RUSTC_TAAJ_A64) $(RUST_STD_DIR)
+	@echo "aarch64-self-build-again-test passed"
+aarch64-self-build-again-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make aarch64-self-build-again-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY"; exit 2; }
+	@rm -f $(SELF_BUILD_DISK) && cp $(SELF_BUILD_A64_FIRST)/$(SELF_BUILD_IN_TREE)/disk-aarch64/test.disk $(SELF_BUILD_DISK)
+	@$(TFSTOOL_RS) grow $(SELF_BUILD_DISK) $(SELF_BUILD_BLOCKS) > /dev/null && truncate -s $$(( $(SELF_BUILD_BLOCKS) * 4096 )) $(SELF_BUILD_DISK)
+	@# Its /bin/signed again, with cargo and rustc: the first build's
+	@# programs, by the names make-test-disk lists them.
+	@printf '%s\n' $(addprefix $(SELF_BUILD_A64_FIRST)/$(A64_USER_BIN)/,$(DISK_PROGRAMS)) \
+	    $(addprefix $(SELF_BUILD_A64_FIRST)/$(C_A64_BIN)/,$(C_A64_PROGRAMS)) > $(SELF_BUILD_DISK).tosign
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_A64_SIGNED))
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io

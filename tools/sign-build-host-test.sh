@@ -9,7 +9,9 @@
 #
 #   usage: sign-build-host-test.sh SCRIPT TAAJ_SH KERNEL_SIGN KEY WORK
 #
-# SCRIPT       build/selfbuild/sign-build-x86_64.sh (its .outputs beside it)
+# SCRIPT       build/selfbuild/sign-build-x86_64.sh (its .outputs beside it),
+#              or sign-build-aarch64.sh: the same signing on an AArch64
+#              TheTaaJ, kernel-sign built for it (selfbuild-a64-1)
 # TAAJ_SH      tools/taaj-sh-host.rs, built
 # KERNEL_SIGN  make's kernel-sign for the host: the script builds TheTaaJ's
 #              own, which only TheTaaJ runs
@@ -36,7 +38,13 @@ fail() {
     exit 1
 }
 OUTPUTS=${SCRIPT%.sh}.outputs
-for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$KERNEL_SIGN" "$KEY" "$ROOT/build/c/libc.a" "$ROOT/build/iso64/kernel/kernel.elf" \
+# The C library kernel-sign is linked with, and what `file` calls the
+# CPU it is built for: the script's CPU's (sign-build-ARCH.sh).
+case $SCRIPT in
+*-aarch64.sh) LIBC=build/c-aarch64/libc.a MACHINE='ARM aarch64' ;;
+*) LIBC=build/c/libc.a MACHINE=x86-64 ;;
+esac
+for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$KERNEL_SIGN" "$KEY" "$ROOT/$LIBC" "$ROOT/build/iso64/kernel/kernel.elf" \
     "$ROOT/build/aarch64/Image"; do
     [ -f "$file" ] || fail "no $file"
 done
@@ -55,7 +63,7 @@ KERNEL_SIGN=$(abs "$KERNEL_SIGN")
 KEY=$(abs "$KEY")
 rm -rf "$WORK"
 mkdir -p "$WORK/tree"
-(cd "$ROOT" && tar -cf - tools/kernel-sign.c ports/monocypher/src libc/include user/user.ld build/c/libc.a \
+(cd "$ROOT" && tar -cf - tools/kernel-sign.c ports/monocypher/src libc/include user/user.ld $LIBC \
     build/iso64/kernel/kernel.elf build/aarch64/Image) | (cd "$WORK/tree" && tar -xf -) || fail "cannot copy the tree"
 cp "$SCRIPT" "$WORK/tree/sign-build.sh"
 cp -r "$WORK/tree" "$WORK/clean"
@@ -67,8 +75,8 @@ grep -aq '^== sign-build: done' "$WORK/build.txt" || fail "the script did not fi
 while read -r kind path; do
     [ -f "$WORK/tree/$path" ] || fail "the script made no $path"
 done < "$OUTPUTS"
-file -b "$WORK/tree/build/selfbuild/tools/kernel-sign" | grep -q 'ELF 64-bit LSB pie executable, x86-64.*static' \
-    || fail "kernel-sign is not a static x86_64 executable for TheTaaJ: $(file -b "$WORK/tree/build/selfbuild/tools/kernel-sign")"
+file -b "$WORK/tree/build/selfbuild/tools/kernel-sign" | grep -q "ELF 64-bit LSB pie executable, $MACHINE.*static" \
+    || fail "kernel-sign is not a static $MACHINE executable for TheTaaJ: $(file -b "$WORK/tree/build/selfbuild/tools/kernel-sign")"
 grep -aq "$ROOT\|$WORK\|$HOME" "$WORK/tree/build/selfbuild/tools/kernel-sign" && fail "kernel-sign for TheTaaJ names a path of this machine's"
 if [ "${COMPARE_MAKE:-1}" = 1 ]; then
     python3 -I "$HERE/selfbuild-compare.py" --kinds header,signature "$OUTPUTS" "$ROOT" "$WORK/tree" > "$WORK/compare.txt" \

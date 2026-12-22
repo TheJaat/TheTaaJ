@@ -12,6 +12,13 @@
 # are TheTaaJ's (RUST_STD_DIR/esptool-x86_64, mkiso-x86_64); TAAJ_SH,
 # HOST_ESPTOOL and HOST_MKISO the host's.
 #
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-image-build-test): AArch64's image on an AArch64 TheTaaJ -
+# SCRIPT build/selfbuild/image-build-aarch64.sh (its EFI partition alone:
+# AArch64 has no ISO), ESPTOOL RUST_STD_DIR/esptool-aarch64, MKISO and
+# HOST_MKISO "none", IMAGE the kernel's Image. tools/selfbuild-arch.sh
+# says what differs.
+#
 # Not run on a development day; written and checked with sh -n and
 # make -n (selfbuild-6). Short: two FAT images of 16 and 32 MiB and an
 # ISO of some 30 MB, written by TheTaaJ's file service; not in test64.
@@ -28,11 +35,16 @@ HOST_MKISO=$9
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 OUTPUTS=${SCRIPT%.sh}.outputs
 PLACE=/var/tmp/taaj-image-build
-# Four waits of ninety seconds at most (each ends when the line has run).
-WAIT='~~ ~~ ~~ ~~'
+# Four waits of ninety seconds at most (each ends when the line has run);
+# on AArch64 (TCG, selfbuild-arch.sh's rule) one EFI partition of 32 MiB,
+# 0.03 s on the host: the hour every AArch64 limit has at least, forty
+# waits.
+WAIT=$(limit "$(waits 4)" "$(waits 40)")
+TIME_LIMIT=$(limit 600 3600)
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -47,8 +59,10 @@ put() {
 directory() {
     "$TFSTOOL" ls "$DISK" "$1" > /dev/null 2>&1 || "$TFSTOOL" mkdir "$DISK" "$1" > /dev/null || fail "cannot make $1 on the disk"
 }
-for tool in "$ESPTOOL" "$MKISO"; do
-    [ -f "$tool" ] || fail "no $tool (make disktools64)"
+# MKISO "none": the script makes no ISO (AArch64's).
+[ "$MKISO" = none ] && MKISO=
+for tool in "$ESPTOOL" ${MKISO:+"$MKISO"}; do
+    [ -f "$tool" ] || fail "no $tool (make disktools64, or disktools-aarch64)"
 done
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 case $WORK in
@@ -67,7 +81,7 @@ rm -rf /var/tmp/taaj-image-host-test-boot
 
 # 2. TheTaaJ's tools in bin (as diskbuild-test puts tfstool), the tree in PLACE.
 put bin/esptool "$ESPTOOL"
-put bin/mkiso "$MKISO"
+[ -z "$MKISO" ] || put bin/mkiso "$MKISO"
 directory var
 directory var/tmp
 DISK_PLACE=${PLACE#/}
@@ -81,10 +95,10 @@ for f in $(cd "$WORK/tree" && find . -type f | sort); do
 done
 
 steps="$(keys "cd $PLACE") ret ~"
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh image-build.sh') ret $WAIT"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh image-build.sh') ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
-echo "Booting x86_64: TheTaaJ makes the EFI partitions and the ISO (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=1G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: TheTaaJ makes its images (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=2 MEMORY=1G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 grep -aq '== end ==$' "$WORK/log" || fail "the steps did not all run (the machine stopped, or a step took too long)"
 awk '$0 == "== build ==" || /> == build ==$/ { on = 1; next } /(^|> )== end ==$/ { on = 0 } on' "$WORK/log" > "$WORK/build.txt"
@@ -99,4 +113,4 @@ done < "$OUTPUTS"
 python3 -I "$HERE/selfbuild-compare.py" --kinds image "$OUTPUTS" "$WORK/host" "$WORK/taaj" > "$WORK/compare.txt" \
     || fail "made on TheTaaJ, not the host's: $(head -3 "$WORK/compare.txt" | tr '\n' ' ') (all: $WORK/compare.txt)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
-echo "image-build: TheTaaJ made both EFI partitions and the ISO${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run, which are make's"
+echo "image-build ($ARCH): TheTaaJ made its images${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run, which are make's"

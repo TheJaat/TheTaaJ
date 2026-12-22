@@ -7,6 +7,10 @@
 #
 #   usage: user-build-config.sh TREE RUST_SRC VENDOR TARGET_LINKER HOST_TRIPLE HOST_LINKER HOST_RUSTFLAGS
 #
+# TARGET in the environment: the programs' target, whose section the
+# linker and mappings go in (x86_64-unknown-none-hardfloat if not given;
+# aarch64-unknown-none for AArch64's: selfbuild-a64-1).
+#
 # Prints it; it goes in TREE/.cargo/config.toml, above user/'s own (cargo
 # reads both, and joins their rustflags). TREE, RUST_SRC, VENDOR: where
 # the copy's tree, Rust sources and crates.io crates are
@@ -53,7 +57,7 @@ EOF
 if [ -n "$6" ]; then
     printf '[target.%s]\nlinker = "%s"\n' "$5" "$6"
 fi
-echo "[target.x86_64-unknown-none-hardfloat]"
+echo "[target.${TARGET:-x86_64-unknown-none-hardfloat}]"
 if [ -n "$4" ]; then
     printf 'linker = "%s"\n' "$4"
 fi

@@ -23,6 +23,21 @@
 # make's build of the programs - what make puts on every disk and in the
 # kernel.
 #
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-user-build-test): the same for AArch64's programs, on an
+# AArch64 TheTaaJ - IMAGE the kernel's Image, CARGO and RUSTC cargo-
+# and rustc-aarch64's, STD_DIR std for aarch64-unknown-taaj, LLVM_BIN
+# llvm-aarch64's, PROGRAMS user/target/aarch64-unknown-none/release by
+# default, and BINS (the Makefile's USER_A64_BINS) the programs cargo is
+# asked for one by one, as user-aarch64 asks: a few of user/'s are the
+# PC's alone and do not compile for AArch64. What differs between the
+# two is tools/selfbuild-arch.sh's (the boot, the host's name, the
+# limits); the rest is this script's, for both.
+#
+# HOST_ONLY=1 stops after step 1 (below): the copy built here as
+# TheTaaJ builds it, compared with make's - no disk, no boot. What can be
+# checked of this test on a day without boots.
+#
 # What is compared:
 #   1. On this machine, before the boot: the copy TheTaaJ gets, built
 #      here as TheTaaJ builds it (tools/user-build-sim.sh: at another
@@ -64,16 +79,29 @@ LIB_DIR=$8
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 HOST_LLVM=${HOST_LLVM:-$ROOT/host-tools/llvm-23.1.5/bin}
-HOST_TARGET=x86_64-unknown-taaj
-TARGET=x86_64-unknown-none-hardfloat
+case $ARCH in
+x86_64) TARGET=x86_64-unknown-none-hardfloat ;;
+aarch64) TARGET=aarch64-unknown-none ;;
+esac
 PROGRAMS=${PROGRAMS:-$ROOT/user/target/$TARGET/release}
+BINS=${BINS:-}
+[ "$ARCH" = x86_64 ] || [ -n "$BINS" ] || { echo "FAIL: ARCH=$ARCH needs BINS, the programs to build (make's USER_A64_BINS)"; exit 1; }
 PLACE=/var/tmp/taaj-user-build
 RESOURCE=$LLVM_BIN/../lib/clang/23/include
-# Forty waits of ninety seconds at most: the build (each ends when the
-# line has run).
-WAIT='~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~'
+# The build's waits, ninety seconds at most each (each ends when the
+# line has run), and the time limit. The PC: forty waits (user/'s 197
+# programs took 537 s there under KVM, user-build-1), 4200 s. AArch64,
+# under TCG (selfbuild-arch.sh's rule): the host built crypto's C and
+# user/ in 110 s, so about 4950 s there; five times that, 25200 s (7
+# hours), and 270 waits. crypto's C: ten waits; twenty on AArch64 (3.4 s
+# on the host, about 150 s there).
+WAIT=$(limit "$(waits 40)" "$(waits 270)")
+CRYPTO_WAIT=$(limit "$(waits 10)" "$(waits 20)")
+TIME_LIMIT=$(limit 4200 25200)
+HOST_ONLY=${HOST_ONLY:-}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -99,12 +127,16 @@ puttree() {
         put "$2/${f#./}" "$1/${f#./}"
     done
 }
-for file in "$CARGO" "$RUSTC" "$LLVM_BIN/clang" "$LLVM_BIN/llvm-ar" "$LLVM_BIN/lld" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld" \
-    "$HOST_LLVM/clang" "$HOST_LLVM/llvm-ar" "$HOST_LLVM/ld.lld"; do
+for file in "$HOST_LLVM/clang" "$HOST_LLVM/llvm-ar" "$HOST_LLVM/ld.lld"; do
     [ -f "$file" ] || fail "no $file"
 done
-[ -f "$RESOURCE/stddef.h" ] || fail "no clang headers in $RESOURCE"
-ls "$STD_DIR"/libstd-*.rlib > /dev/null 2>&1 || fail "no std for $HOST_TARGET in $STD_DIR"
+if [ -z "$HOST_ONLY" ]; then
+    for file in "$CARGO" "$RUSTC" "$LLVM_BIN/clang" "$LLVM_BIN/llvm-ar" "$LLVM_BIN/lld" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld"; do
+        [ -f "$file" ] || fail "no $file"
+    done
+    [ -f "$RESOURCE/stddef.h" ] || fail "no clang headers in $RESOURCE"
+    ls "$STD_DIR"/libstd-*.rlib > /dev/null 2>&1 || fail "no std for $HOST_TARGET in $STD_DIR"
+fi
 
 # What the programs say they were built from (user/src/machine.rs's
 # option_env!: sysinfo, proc, settings): make exports them and built its
@@ -120,13 +152,21 @@ case $STAMP in *[!A-Za-z0-9_=.\ -]*) fail "a build stamp with characters the key
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
 mkdir -p "$WORK/make"
-for file in "$PROGRAMS"/*; do
-    if [ -f "$file" ] && [ -x "$file" ]; then
-        case $(basename "$file") in *.*) ;; *) cp "$file" "$WORK/make/" ;; esac
-    fi
-done
+if [ -n "$BINS" ]; then
+    # The programs asked for, not every file there: an AArch64 target
+    # directory may keep a program no longer in the list.
+    for name in $BINS; do
+        cp "$PROGRAMS/$name" "$WORK/make/" || fail "make's build has no $name in $PROGRAMS (make user-aarch64)"
+    done
+else
+    for file in "$PROGRAMS"/*; do
+        if [ -f "$file" ] && [ -x "$file" ]; then
+            case $(basename "$file") in *.*) ;; *) cp "$file" "$WORK/make/" ;; esac
+        fi
+    done
+fi
 programs=$(ls "$WORK/make" | wc -l)
-[ "$programs" -gt 100 ] || fail "make's build has only $programs programs in $PROGRAMS (make user64)"
+[ "$programs" -gt 100 ] || fail "make's build has only $programs programs in $PROGRAMS (make user64, or user-aarch64)"
 
 # The copy: the workspace, Rust's library, its crates.io crates.
 "$HERE/user-build-tree.sh" "$WORK/copy" > "$WORK/tree.txt" 2>&1 || fail "$(tail -1 "$WORK/tree.txt")"
@@ -134,11 +174,16 @@ programs=$(ls "$WORK/make" | wc -l)
 # 1. Here, as TheTaaJ builds - told TheTaaJ's host, linked by LLVM
 # 23.1.5's lld: make's bytes. Its stand-in rustc is kept: TheTaaJ's -vV
 # must be what it said.
-echo "Building user/ here as TheTaaJ will (told TheTaaJ's host), to compare with make's build..."
-COMPARE=$WORK/make LINKER=$HOST_LLVM/ld.lld PATH="$HOST_LLVM:$PATH" "$HERE/user-build-sim.sh" "$WORK/copy" "$WORK/sim-taaj" "$WORK/host" as-taaj \
+echo "Building user/ here as TheTaaJ will (told TheTaaJ's host, $HOST_TARGET), to compare with make's build..."
+ARCH=$ARCH BINS=$BINS COMPARE=$WORK/make LINKER=$HOST_LLVM/ld.lld PATH="$HOST_LLVM:$PATH" "$HERE/user-build-sim.sh" "$WORK/copy" "$WORK/sim-taaj" "$WORK/host" as-taaj \
     > "$WORK/sim-taaj.txt" 2>&1 || fail "$(tail -1 "$WORK/sim-taaj.txt")"
 "$WORK/sim-taaj/rustc" -vV > "$WORK/host-vV.txt"
 rm -rf "$WORK/sim-taaj/tree" "$WORK/sim-taaj/sysroot" "$WORK/sim-taaj/vendor" "$WORK/host"
+if [ -n "$HOST_ONLY" ]; then
+    echo "user-build (host only, $ARCH): $(tail -1 "$WORK/sim-taaj.txt" | sed 's/^user-build-sim: //')"
+    rm -rf "$WORK"
+    exit 0
+fi
 
 # TheTaaJ's disk: the tools, the libraries, the copy.
 for d in bin lib lib/clang lib/clang/23 lib/rustlib lib/rustlib/$HOST_TARGET lib/rustlib/$HOST_TARGET/lib \
@@ -173,10 +218,23 @@ mkdir -p "$WORK/copy/tree/.cargo"
 # writes is one plain line a command (clang, rm, llvm-ar, echo), while
 # crypto-c.sh itself also needs uname, sed and tr, which a TheTaaJ that
 # builds need not have.
-mkdir -p "$WORK/copy/tree/build/crypto-c/x86_64"
-"$HERE/crypto-c.sh" x86_64 "$PLACE/tree" "$PLACE/tree/build/crypto-c/x86_64" > "$WORK/copy/tree/build/crypto-c/x86_64/crypto-c.sh" \
+mkdir -p "$WORK/copy/tree/build/crypto-c/$ARCH"
+"$HERE/crypto-c.sh" "$ARCH" "$PLACE/tree" "$PLACE/tree/build/crypto-c/$ARCH" > "$WORK/copy/tree/build/crypto-c/$ARCH/crypto-c.sh" \
     || fail "no crypto-c script for TheTaaJ's place"
-"$HERE/user-build-config.sh" "$PLACE/tree" /lib/rustlib/src/rust "$PLACE/vendor" "$LLD" "$HOST_TARGET" "$LLD" \
+# cargo's command: the PC's is typed; AArch64's names each program
+# (BINS, about 3 KB), so it is a script on the disk, run by TheTaaJ's sh.
+BUILD='cargo build --release --offline'
+if [ -n "$BINS" ]; then
+    {
+        echo "# Written by tools/user-build-test.sh: user-aarch64's cargo command."
+        echo "cd $PLACE/tree/user"
+        printf 'cargo build --release --offline --target %s' "$TARGET"
+        for name in $BINS; do printf ' --bin %s' "$name"; done
+        echo
+    } > "$WORK/copy/tree/build/user-cargo.sh"
+    BUILD="sh $PLACE/tree/build/user-cargo.sh"
+fi
+TARGET=$TARGET "$HERE/user-build-config.sh" "$PLACE/tree" /lib/rustlib/src/rust "$PLACE/vendor" "$LLD" "$HOST_TARGET" "$LLD" \
     '["-Clink-arg=-L/lib", "-Clink-arg=-T/lib/cxx.ld"]' > "$WORK/copy/tree/.cargo/config.toml" || fail "no configuration for TheTaaJ"
 mkdir -p "$WORK/copy/home"
 cat > "$WORK/copy/home/config.toml" <<EOF
@@ -205,12 +263,12 @@ for setting in RUSTC_BOOTSTRAP=1 "CARGO_HOME=$PLACE/home" CARGO_BUILD_JOBS=4 $ST
 done
 # crypto's C (55 clang runs and llvm-ar): ten waits of ninety seconds at
 # most, each ending when the line has run.
-steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh $PLACE/tree/build/crypto-c/x86_64/crypto-c.sh") ret ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~"
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs cargo build --release --offline') ret $WAIT"
+steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh $PLACE/tree/build/crypto-c/$ARCH/crypto-c.sh") ret$CRYPTO_WAIT"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys "time with programs $BUILD") ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64: cargo builds user/'s programs there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 4200 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: cargo builds user/'s programs there (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -225,7 +283,7 @@ part sysroot | grep -avE '^\[[a-z0-9]+\] ' | grep -aq '^/$' \
     || fail "rustc --print sysroot on TheTaaJ is not /, where its library was put"
 grep -aq 'clang version 23\.1\.5' "$WORK/version.txt" || fail "TheTaaJ's clang is not 23.1.5: $(grep -a 'clang' "$WORK/version.txt" | head -1)"
 part crypto-c > "$WORK/crypto-c.txt"
-grep -aq "^crypto-c: $PLACE/tree/build/crypto-c/x86_64/libtaaj_audited.a made" "$WORK/crypto-c.txt" \
+grep -aq "^crypto-c: $PLACE/tree/build/crypto-c/$ARCH/libtaaj_audited.a made" "$WORK/crypto-c.txt" \
     || fail "crypto's C was not built on TheTaaJ: $(grep -a 'crypto-c:\|rror' "$WORK/crypto-c.txt" | head -2 | tr '\n' ' ')"
 part build > "$WORK/build.txt"
 grep -aE '^error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
@@ -243,4 +301,4 @@ done
 [ -z "$differ" ] || fail "built on TheTaaJ, not make's programs:$(echo $differ | cut -c1-200) ($(echo $differ | wc -w) of $programs; both in $WORK)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
 crates=$(grep -acE '^ *Compiling ' "$WORK/build.txt")
-echo "user-build: cargo on TheTaaJ built user/'s $programs programs ($crates crates compiled: core and alloc from source; crypto's C by TheTaaJ's clang and llvm-ar) offline${took:+ in ${took#took }}, every path mapped as make's build maps it: all $programs are make's own programs, byte for byte"
+echo "user-build ($ARCH): cargo on TheTaaJ built user/'s $programs programs ($crates crates compiled: core and alloc from source; crypto's C by TheTaaJ's clang and llvm-ar) offline${took:+ in ${took#took }}, every path mapped as make's build maps it: all $programs are make's own programs, byte for byte"

@@ -19,6 +19,12 @@
 # boot is given a key made for it (kernel-sign keygen), in the tree at
 # build/keys/kernel.key, the script's default.
 #
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-sign-build-test): the same on an AArch64 TheTaaJ - SCRIPT
+# build/selfbuild/sign-build-aarch64.sh (kernel-sign built for AArch64,
+# both kernels signed), IMAGE the kernel's Image, LLVM_BIN
+# llvm-aarch64's. tools/selfbuild-arch.sh says what differs.
+#
 # Not run on a development day; written and checked with sh -n and
 # make -n (selfbuild-4). Short: one compile and link, three signings of
 # files up to some 10 MB; not in test64.
@@ -34,12 +40,21 @@ MAKE_KEY=$8
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 OUTPUTS=${SCRIPT%.sh}.outputs
 PLACE=/var/tmp/taaj-sign-build
 RESOURCE=$LLVM_BIN/../lib/clang/23/include
-# Six waits of ninety seconds at most (each ends when the line has run).
-WAIT='~~ ~~ ~~ ~~ ~~ ~~'
+# Six waits of ninety seconds at most (each ends when the line has run);
+# on AArch64 (TCG, selfbuild-arch.sh's rule) one compile and link and
+# two signings, under a second on the host: the hour every AArch64 limit
+# has at least, forty waits.
+WAIT=$(limit "$(waits 6)" "$(waits 40)")
+TIME_LIMIT=$(limit 900 3600)
+case $SCRIPT in
+*-$ARCH.sh) ;;
+*) echo "FAIL: $SCRIPT is not the script for $ARCH (sign-build-$ARCH.sh)"; exit 1 ;;
+esac
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -101,10 +116,10 @@ for f in $(cd "$WORK/tree" && find . -type f | sort); do
 done
 
 steps="$(keys "cd $PLACE") ret ~"
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh sign-build.sh') ret $WAIT"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh sign-build.sh') ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
-echo "Booting x86_64: TheTaaJ builds kernel-sign and signs its kernels (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=1G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 900 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: TheTaaJ builds kernel-sign and signs its kernels (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=2 MEMORY=1G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 grep -aq '== end ==$' "$WORK/log" || fail "the steps did not all run (the machine stopped, or a step took too long)"
 awk '$0 == "== build ==" || /> == build ==$/ { on = 1; next } /(^|> )== end ==$/ { on = 0 } on' "$WORK/log" > "$WORK/build.txt"
@@ -126,4 +141,4 @@ cp "$WORK/tree/build/iso64/kernel/kernel.elf" "$WORK/kernel.elf"
 cp "$WORK/taaj/build/kernel64.elf.sig" "$WORK/kernel.elf.sig"
 "$KERNEL_SIGN" check "$WORK/test.key.pub" "$WORK/kernel.elf" || fail "TheTaaJ's signature of the PC's kernel does not check"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
-echo "sign-build: TheTaaJ built kernel-sign and signed both kernels with a test key${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run; both signatures check"
+echo "sign-build ($ARCH): TheTaaJ built kernel-sign and signed both kernels with a test key${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run; both signatures check"

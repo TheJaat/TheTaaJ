@@ -26,7 +26,12 @@ fail() {
     exit 1
 }
 OUTPUTS=${SCRIPT%.sh}.outputs
-for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$ESPTOOL" "$MKISO"; do
+# A script with no ISO in it (image-build-aarch64.sh: AArch64's EFI
+# partition alone, selfbuild-a64-1) needs no mkiso, nor the PC's files:
+# MKISO may then be "none".
+ISO=
+grep -q '^\$MKISO ' "$SCRIPT" 2>/dev/null && ISO=yes
+for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$ESPTOOL" ${ISO:+"$MKISO"}; do
     [ -f "$file" ] || fail "no $file"
 done
 case $WORK in
@@ -38,12 +43,13 @@ SCRIPT=$(abs "$SCRIPT")
 OUTPUTS=${SCRIPT%.sh}.outputs
 TAAJ_SH=$(abs "$TAAJ_SH")
 ESPTOOL=$(abs "$ESPTOOL")
-MKISO=$(abs "$MKISO")
+[ -z "$ISO" ] || MKISO=$(abs "$MKISO")
 # What the script reads: the ISO's tree as iso64 leaves it but its EFI
 # partition (stage 1 and 2, the stripped kernel), the MBR, both loaders,
-# AArch64's kernel and both signatures.
-INPUTS="bootloader/build/stage1/mbr.bin bootloader/build/uefi/BOOTX64.EFI bootloader/build/uefi/BOOTAA64.EFI
-build/kernel64.elf.sig build/aarch64/Image build/aarch64/Image.sig"
+# AArch64's kernel and both signatures - or, with no ISO, AArch64's
+# loader, kernel and signature alone.
+INPUTS="bootloader/build/uefi/BOOTAA64.EFI build/aarch64/Image build/aarch64/Image.sig"
+[ -z "$ISO" ] || INPUTS="bootloader/build/stage1/mbr.bin bootloader/build/uefi/BOOTX64.EFI build/kernel64.elf.sig $INPUTS"
 for file in $INPUTS; do
     [ -f "$ROOT/$file" ] || fail "no $file (make iso64 aarch64-esp)"
 done
@@ -52,7 +58,7 @@ while read -r kind path; do
 done < "$OUTPUTS"
 rm -rf "$WORK"
 mkdir -p "$WORK/tree"
-(cd "$ROOT" && tar -cf - --exclude=build/iso64/efiboot.img $INPUTS build/iso64) | (cd "$WORK/tree" && tar -xf -) \
+(cd "$ROOT" && tar -cf - --exclude=build/iso64/efiboot.img $INPUTS ${ISO:+build/iso64}) | (cd "$WORK/tree" && tar -xf -) \
     || fail "cannot copy the tree"
 cp "$SCRIPT" "$WORK/tree/image-build.sh"
 cp -r "$WORK/tree" "$WORK/clean"

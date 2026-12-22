@@ -20,6 +20,13 @@
 # build) goes to /var/tmp/taaj-loaders-build. TAAJ_SH, HOST_NASM and
 # HOST_REVISION are the host test's.
 #
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-loaders-build-test): AArch64's image's loader on an AArch64
+# TheTaaJ - SCRIPT build/selfbuild/loaders-build-bootaa64.sh (BOOTAA64.EFI
+# alone: no BIOS loader, no revision tool, so no NASM - give NASM as
+# "none"), IMAGE the kernel's Image, LLVM_BIN llvm-aarch64's.
+# tools/selfbuild-arch.sh says what differs (the boot, the limits).
+#
 # Not run on a development day; written and checked with sh -n and
 # make -n (selfbuild-3). Long: some 20 compiles and links, then the
 # comparison; not in test64.
@@ -37,13 +44,20 @@ HOST_REVISION=$9
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 OUTPUTS=${SCRIPT%.sh}.outputs
 PLACE=/var/tmp/taaj-loaders-build
 RESOURCE=$LLVM_BIN/../lib/clang/23/include
 # Ten waits of ninety seconds at most (each ends when the line has run):
-# monocypher.c is the longest compile, three times.
-WAIT='~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~'
+# monocypher.c is the longest compile, three times. On AArch64 (TCG,
+# selfbuild-arch.sh's rule) BOOTAA64.EFI alone, 1.1 s on the host, about
+# 50 s there: the hour every AArch64 limit has at least, forty waits.
+WAIT=$(limit "$(waits 10)" "$(waits 40)")
+TIME_LIMIT=$(limit 1500 3600)
+# NASM "none": the script builds no BIOS loader (BOOTAA64.EFI alone).
+BIOS=yes
+[ "$NASM" = none ] && BIOS=
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -63,7 +77,7 @@ for tool in clang lld; do
 done
 # lld-link: lld for TheTaaJ has the COFF linker only since selfbuild-3.
 grep -aq 'lld-link' "$LLVM_BIN/lld" || fail "$LLVM_BIN/lld has no COFF linker (lld-link): built before selfbuild-3? make llvm64"
-[ -f "$NASM" ] || fail "no $NASM (make nasm64)"
+[ -z "$BIOS" ] || [ -f "$NASM" ] || fail "no $NASM (make nasm64)"
 [ -f "$RESOURCE/stddef.h" ] || fail "no clang headers in $RESOURCE"
 
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
@@ -90,7 +104,7 @@ done
 put clang "$LLVM_BIN/clang"
 put ld.lld "$LLVM_BIN/lld"
 put lld-link "$LLVM_BIN/lld"
-put nasm "$NASM"
+[ -z "$BIOS" ] || put nasm "$NASM"
 for d in $(cd "$RESOURCE" && find . -mindepth 1 -type d | sort); do
     directory "lib/clang/23/include/${d#./}"
 done
@@ -114,12 +128,12 @@ step() { # step NAME COMMAND...
     echo "$out"
 }
 steps="$(keys "cd $PLACE") ret ~"
-steps="$steps $(step version 'clang --version' 'ld.lld --version' 'lld-link --version' 'nasm -v')"
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh loaders-build.sh') ret $WAIT"
+steps="$steps $(step version 'clang --version' 'ld.lld --version' 'lld-link --version' ${BIOS:+'nasm -v'})"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh loaders-build.sh') ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64: TheTaaJ builds its loaders (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 1500 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: TheTaaJ builds its loaders (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -129,7 +143,7 @@ part version > "$WORK/version.txt"
 grep -aq 'clang version 23\.1\.5' "$WORK/version.txt" || fail "TheTaaJ's clang is not 23.1.5: $(grep -a 'clang' "$WORK/version.txt" | head -1)"
 [ "$(grep -ac 'LLD 23\.1\.5' "$WORK/version.txt")" -ge 2 ] \
     || fail "ld.lld and lld-link on TheTaaJ did not both say LLD 23.1.5: $(grep -a 'LLD' "$WORK/version.txt" | tr '\n' ' ')"
-grep -aq 'NASM version 3\.01' "$WORK/version.txt" || fail "TheTaaJ's nasm is not 3.01"
+[ -z "$BIOS" ] || grep -aq 'NASM version 3\.01' "$WORK/version.txt" || fail "TheTaaJ's nasm is not 3.01"
 part build > "$WORK/build.txt"
 grep -aE '^(error|FAIL|loaders-build:)|: error:|lld-link: error|ld.lld: error' "$WORK/build.txt" | head -3 > "$WORK/errors.txt" || true
 [ -s "$WORK/errors.txt" ] && fail "the build on TheTaaJ said: $(head -1 "$WORK/errors.txt")"
@@ -147,4 +161,4 @@ python3 -I "$HERE/selfbuild-compare.py" --kinds header,nasm-bin,nasm-object,load
 python3 -I "$HERE/selfbuild-compare.py" --kinds header,nasm-bin,nasm-object,loader-object,loader "$OUTPUTS" "$ROOT" "$WORK/taaj" \
     > "$WORK/compare-make.txt" || fail "TheTaaJ's loaders are not make's: $(head -3 "$WORK/compare-make.txt" | tr '\n' ' ')"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
-echo "loaders-build: TheTaaJ built its loaders (its sh, clang, ld.lld, lld-link, nasm, and the revision tool it built)${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run; $(tail -1 "$WORK/compare-make.txt" | sed 's/^selfbuild-compare: //') with make's"
+echo "loaders-build ($ARCH): TheTaaJ built its loaders (its sh, clang, ld.lld, lld-link, nasm, and the revision tool it built)${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //') as the host's run; $(tail -1 "$WORK/compare-make.txt" | sed 's/^selfbuild-compare: //') with make's"

@@ -38,6 +38,10 @@
 # PLACE/tree/build/crypto-c/x86_64, where user/'s rustflags find it; by
 # the clang and llvm-ar first on PATH (make puts host-tools' LLVM 23.1.5
 # first).
+# ARCH=aarch64 in the environment (selfbuild-a64-1): AArch64's programs
+# (aarch64-unknown-none, crypto's C for aarch64), told aarch64-unknown-taaj
+# with as-taaj, and BINS the programs cargo is asked for, as make's
+# user-aarch64 asks (USER_A64_BINS: a few of user/'s are the PC's alone).
 set -eu
 [ $# -eq 3 ] || [ $# -eq 4 ] || { echo "usage: user-build-sim.sh WORK PLACE OUT [as-taaj]" >&2; exit 2; }
 WORK=$1
@@ -45,11 +49,22 @@ PLACE=$2
 OUT=$3
 AS_TAAJ=${4:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
-TARGET=x86_64-unknown-none-hardfloat
+ARCH=${ARCH:-x86_64}
+BINS=${BINS:-}
 fail() {
     echo "user-build-sim: $1" >&2
     exit 1
 }
+case $ARCH in
+x86_64) TARGET=x86_64-unknown-none-hardfloat CARGO_ARGS= ;;
+aarch64)
+    TARGET=aarch64-unknown-none
+    [ -n "$BINS" ] || fail "ARCH=aarch64 needs BINS (make's USER_A64_BINS)"
+    CARGO_ARGS="--target $TARGET"
+    for name in $BINS; do CARGO_ARGS="$CARGO_ARGS --bin $name"; done
+    ;;
+*) fail "ARCH is x86_64 or aarch64, not $ARCH" ;;
+esac
 case $AS_TAAJ in
 ''|as-taaj) ;;
 *) fail "the fourth word is as-taaj or nothing: $AS_TAAJ" ;;
@@ -81,11 +96,11 @@ directory = "$PLACE/vendor"
 EOF
 HOST=$("$REAL_RUSTC" -vV | sed -n 's/^host: //p')
 [ -n "$HOST" ] || fail "the host's rustc -vV has no host line"
-[ "$AS_TAAJ" = as-taaj ] && HOST=x86_64-unknown-taaj
+[ "$AS_TAAJ" = as-taaj ] && HOST=$ARCH-unknown-taaj
 # Build scripts run here, linked as this machine links them: [host] has
 # no flags, and no linker is named.
 mkdir -p "$PLACE/tree/.cargo"
-"$HERE/user-build-config.sh" "$PLACE/tree" "$PLACE/sysroot/lib/rustlib/src/rust" "$PLACE/vendor" "$LINKER" "$HOST" "" "[]" \
+TARGET=$TARGET "$HERE/user-build-config.sh" "$PLACE/tree" "$PLACE/sysroot/lib/rustlib/src/rust" "$PLACE/vendor" "$LINKER" "$HOST" "" "[]" \
     > "$PLACE/tree/.cargo/config.toml" || fail "no configuration"
 cat > "$PLACE/rustc" <<EOF
 #!/bin/sh
@@ -105,12 +120,12 @@ esac
 exec "$REAL_RUSTC" "\$@"
 EOF
 chmod +x "$PLACE/rustc"
-mkdir -p "$PLACE/tree/build/crypto-c/x86_64"
-"$HERE/crypto-c.sh" x86_64 "$PLACE/tree" "$PLACE/tree/build/crypto-c/x86_64" > "$PLACE/tree/build/crypto-c/x86_64/crypto-c.sh" \
+mkdir -p "$PLACE/tree/build/crypto-c/$ARCH"
+"$HERE/crypto-c.sh" "$ARCH" "$PLACE/tree" "$PLACE/tree/build/crypto-c/$ARCH" > "$PLACE/tree/build/crypto-c/$ARCH/crypto-c.sh" \
     || fail "no crypto-c script for $PLACE/tree"
-(cd "$PLACE/tree" && sh build/crypto-c/x86_64/crypto-c.sh) > "$PLACE/crypto-c.txt" 2>&1 \
+(cd "$PLACE/tree" && sh "build/crypto-c/$ARCH/crypto-c.sh") > "$PLACE/crypto-c.txt" 2>&1 \
     || fail "crypto's C did not build: $(grep 'crypto-c:' "$PLACE/crypto-c.txt" | tail -1) (log: $PLACE/crypto-c.txt)"
-(cd "$PLACE/tree/user" && CARGO_HOME="$PLACE/home" RUSTC="$PLACE/rustc" RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo build --release --offline) \
+(cd "$PLACE/tree/user" && CARGO_HOME="$PLACE/home" RUSTC="$PLACE/rustc" RUSTC_BOOTSTRAP=1 rustup run 1.100.0 cargo build --release --offline $CARGO_ARGS) \
     > "$PLACE/build.txt" 2>&1 || fail "cargo did not build user/: $(grep -a '^error' "$PLACE/build.txt" | head -2 | tr '\n' ' ') (log: $PLACE/build.txt)"
 for file in "$PLACE/tree/user/target/$TARGET/release"/*; do
     if [ -f "$file" ] && [ -x "$file" ]; then

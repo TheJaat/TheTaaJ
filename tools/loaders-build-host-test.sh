@@ -10,7 +10,10 @@
 #
 #   usage: loaders-build-host-test.sh SCRIPT TAAJ_SH NASM REVISION WORK
 #
-# SCRIPT     build/selfbuild/loaders-build-x86_64.sh (its .outputs beside it)
+# SCRIPT     build/selfbuild/loaders-build-x86_64.sh (its .outputs beside it),
+#            or another of selfbuild-loaders.py's: loaders-build-bootaa64.sh
+#            builds AArch64's image's loader alone (selfbuild-a64-1: no
+#            revision tool, no NASM - NASM and REVISION are then unused)
 # TAAJ_SH    tools/taaj-sh-host.rs, built
 # NASM       ports/nasm built for the host (make nasm-host)
 # REVISION   the revision tool built for the host (make build-bootloader's):
@@ -38,15 +41,18 @@ fail() {
     echo "FAIL: loaders-build-host-test: $1"
     exit 1
 }
-for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$NASM" "$REVISION" "$ROOT/build/keys/kernel-key.h" \
-    "$ROOT/build/c/libc.a"; do
+# The revision tool (and NASM) only where the script builds the BIOS
+# loader: AArch64's image needs BOOTAA64.EFI alone (selfbuild-a64-1).
+BIOS=
+grep -q '^tool build/selfbuild/tools/revision$' "$OUTPUTS" 2>/dev/null && BIOS=yes
+for file in "$SCRIPT" "$OUTPUTS" "$TAAJ_SH" "$ROOT/build/keys/kernel-key.h" ${BIOS:+"$NASM" "$REVISION"}; do
     [ -f "$file" ] || fail "no $file"
 done
 for tool in clang ld.lld lld-link; do
     [ -x "$HOST_LLVM/$tool" ] || fail "no $HOST_LLVM/$tool (make host-llvm)"
 done
 "$HOST_LLVM/clang" --version | grep -q 'clang version 23\.1\.5' || fail "the host's clang is not 23.1.5, TheTaaJ's release"
-"$NASM" -v | grep -q 'NASM version 3\.01' || fail "$NASM is not NASM 3.01, TheTaaJ's port"
+[ -z "$BIOS" ] || "$NASM" -v | grep -q 'NASM version 3\.01' || fail "$NASM is not NASM 3.01, TheTaaJ's port"
 case $WORK in
 /var/tmp/taaj-loaders-host-test*) ;;
 *) fail "WORK is not a directory this test removes: $WORK" ;;
@@ -54,8 +60,10 @@ esac
 SCRIPT=$(cd "$(dirname "$SCRIPT")" && pwd)/$(basename "$SCRIPT")
 OUTPUTS=${SCRIPT%.sh}.outputs
 TAAJ_SH=$(cd "$(dirname "$TAAJ_SH")" && pwd)/$(basename "$TAAJ_SH")
-NASM=$(cd "$(dirname "$NASM")" && pwd)/$(basename "$NASM")
-REVISION=$(cd "$(dirname "$REVISION")" && pwd)/$(basename "$REVISION")
+if [ -n "$BIOS" ]; then
+    NASM=$(cd "$(dirname "$NASM")" && pwd)/$(basename "$NASM")
+    REVISION=$(cd "$(dirname "$REVISION")" && pwd)/$(basename "$REVISION")
+fi
 rm -rf "$WORK"
 mkdir -p "$WORK/tree"
 
@@ -64,7 +72,18 @@ mkdir -p "$WORK/tree"
 (cd "$ROOT/bootloader" && git ls-files -z | xargs -0 tar -cf - --no-recursion) | (mkdir -p "$WORK/tree/bootloader" && cd "$WORK/tree/bootloader" && tar -xf -) \
     || fail "cannot copy TheBootloader's sources"
 git -C "$ROOT/bootloader" show HEAD:headers/revision.h > "$WORK/tree/bootloader/headers/revision.h" || fail "no committed revision.h"
-(cd "$ROOT" && tar -cf - ports/monocypher/src libc/include user/user.ld build/keys/kernel-key.h build/c/libc.a) \
+# The C library of the CPU whose revision tool the script builds: the
+# PC's, AArch64's (loaders-build-aarch64.sh), each where make has built
+# it; the PC's must be there for loaders-build-x86_64.sh.
+LIBCS=
+for libc in build/c/libc.a build/c-aarch64/libc.a; do
+    [ ! -f "$ROOT/$libc" ] || LIBCS="$LIBCS $libc"
+done
+case $SCRIPT in
+*-x86_64.sh) [ -f "$ROOT/build/c/libc.a" ] || fail "no build/c/libc.a (make cprogs64)" ;;
+*-aarch64.sh) [ -f "$ROOT/build/c-aarch64/libc.a" ] || fail "no build/c-aarch64/libc.a (make cprogs-aarch64)" ;;
+esac
+(cd "$ROOT" && tar -cf - ports/monocypher/src libc/include user/user.ld build/keys/kernel-key.h $LIBCS) \
     | (cd "$WORK/tree" && tar -xf -) || fail "cannot copy the rest of the tree"
 cp "$SCRIPT" "$WORK/tree/loaders-build.sh"
 # The tree as it is before the build, for the boot test (KEEP=1), which
@@ -84,10 +103,16 @@ python3 -I "$HERE/selfbuild-compare.py" --kinds header,nasm-bin,nasm-object,load
     > "$WORK/compare.txt" || fail "not make's: $(head -3 "$WORK/compare.txt" | tr '\n' ' ') (all: $WORK/compare.txt)"
 # The revision tool for TheTaaJ: an executable for TheTaaJ, static, with
 # no path of this machine's in it.
-file -b "$WORK/tree/build/selfbuild/tools/revision" | grep -q 'ELF 64-bit LSB pie executable, x86-64.*static' \
-    || fail "the revision tool is not a static x86_64 executable: $(file -b "$WORK/tree/build/selfbuild/tools/revision")"
-grep -aq "$ROOT\|$WORK\|$HOME" "$WORK/tree/build/selfbuild/tools/revision" && fail "the revision tool names a path of this machine's"
-echo "loaders-build-host-test: the script made the loaders as make does - $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //'); the revision tool built for TheTaaJ"
+if [ -n "$BIOS" ]; then
+    case $SCRIPT in
+    *-aarch64.sh) machine='ARM aarch64' ;;
+    *) machine='x86-64' ;;
+    esac
+    file -b "$WORK/tree/build/selfbuild/tools/revision" | grep -q "ELF 64-bit LSB pie executable, $machine.*static" \
+        || fail "the revision tool is not a static $machine executable: $(file -b "$WORK/tree/build/selfbuild/tools/revision")"
+    grep -aq "$ROOT\|$WORK\|$HOME" "$WORK/tree/build/selfbuild/tools/revision" && fail "the revision tool names a path of this machine's"
+fi
+echo "loaders-build-host-test: the script ($(basename "$SCRIPT")) made the loaders as make does - $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //')${BIOS:+; the revision tool built for TheTaaJ}"
 # KEEP=1 (the boot test): the host's build in WORK/tree, the tree before
 # it in WORK/clean, kept.
 [ "${KEEP:-}" = 1 ] || rm -rf "$WORK"

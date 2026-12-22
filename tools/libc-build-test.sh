@@ -39,6 +39,14 @@
 # TheTaaJ's LLVM is) and rustup's cargo 1.100.0; TheTaaJ runs it under
 # `time with programs sh`, offline (CARGO_FLAGS=--offline).
 #
+# ARCH=aarch64 in the environment (selfbuild-a64-1; make
+# aarch64-libc-build-test): the same on an AArch64 TheTaaJ, with
+# build/selfbuild/libc-build-aarch64.sh (AArch64's libc and C programs,
+# against cprogs-aarch64's), IMAGE the kernel's Image, CARGO, RUSTC,
+# STD_DIR and LLVM_BIN cargo-, rustc- and llvm-aarch64's, C_BIN
+# build/c-aarch64. tools/selfbuild-arch.sh says what differs (the boot,
+# the host's name, the limits).
+#
 # HOST_ONLY=1 stops after the host's side: the tree, the host's build at
 # the place, its C objects compared with make's - no disk, no boot. What
 # can be checked of this test on a day without boots.
@@ -57,19 +65,28 @@ C_BIN=${10}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
+. "$HERE/selfbuild-arch.sh"
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 HOST_LLVM=${HOST_LLVM:-$ROOT/host-tools/llvm-23.1.5/bin}
 VENDOR=$ROOT/host-tools/rustc-1.100.0/vendor
 OUTPUTS=${SCRIPT%.sh}.outputs
-HOST_TARGET=x86_64-unknown-taaj
+case $SCRIPT in
+*-$ARCH.sh) ;;
+*) echo "FAIL: $SCRIPT is not the script for $ARCH (libc-build-$ARCH.sh)"; exit 1 ;;
+esac
 PLACE=/var/tmp/taaj-libc-build
 RESOURCE=$LLVM_BIN/../lib/clang/23/include
 # Sixty waits of ninety seconds at most: the build (each ends when the
 # line has run). cargo's part alone was 537 s for user/'s 65 crates in
 # user-build-test; here core, alloc, compiler_builtins and libc's 25
 # crates, libc's link-time optimisation, then 306 compiles and 29
-# programs one at a time.
-WAIT='~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~'
+# programs one at a time. On AArch64, under TCG (selfbuild-arch.sh's
+# rule): the host ran crypto's C and the script in 42 s, so about 1900 s
+# there; five times that, 9600 s, and a hundred waits (twenty for
+# crypto's C).
+WAIT=$(limit "$(waits 60)" "$(waits 100)")
+CRYPTO_WAIT=$(limit "$(waits 10)" "$(waits 20)")
+TIME_LIMIT=$(limit 6000 9600)
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -139,11 +156,11 @@ done
 cp "$SCRIPT" "$WORK/tree/libc-build.sh"
 # crypto's audited C (buildrs-1: no longer crypto/build.rs's), which
 # libc's Rust half links: tools/crypto-c.sh's script for the place, run
-# by sh before the script on both sides, into build/crypto-c/x86_64,
+# by sh before the script on both sides, into build/crypto-c/ARCH,
 # where libc/.cargo/config.toml's rustflags find it (self-build-7: the
 # merge of selfbuild-2 with buildrs-1 left this test without it).
-mkdir -p "$WORK/tree/build/crypto-c/x86_64"
-"$HERE/crypto-c.sh" x86_64 "$PLACE" "$PLACE/build/crypto-c/x86_64" > "$WORK/tree/build/crypto-c/x86_64/crypto-c.sh" \
+mkdir -p "$WORK/tree/build/crypto-c/$ARCH"
+"$HERE/crypto-c.sh" "$ARCH" "$PLACE" "$PLACE/build/crypto-c/$ARCH" > "$WORK/tree/build/crypto-c/$ARCH/crypto-c.sh" \
     || fail "no crypto-c script for $PLACE"
 (cd "$SYSROOT/lib/rustlib/src/rust" && tar -cf - library) | (cd "$WORK/tree/rust" && tar -xf -) || fail "cannot copy Rust's library/"
 python3 -I -c '
@@ -216,7 +233,7 @@ echo "  the host's build at $PLACE (the script, LLVM 23.1.5, cargo 1.100.0)"
 (cd "$PLACE" && PATH="$HOST_LLVM:$PATH" CARGO_HOME="$PLACE/home" __CARGO_TESTS_ONLY_SRC_ROOT="$PLACE/rust/library" \
     RUSTC="$WORK/rustc-as-taaj" CARGO_BUILD_JOBS=4 CARGO="rustup run 1.100.0 cargo" CARGO_FLAGS=--offline \
     CLANG="$HOST_LLVM/clang" LLD="$HOST_LLVM/ld.lld" AR="$HOST_LLVM/llvm-ar" OBJCOPY="$HOST_LLVM/llvm-objcopy" \
-    NM="$HOST_LLVM/llvm-nm" AWK=awk CC="$HOST_LLVM/clang" sh -c 'sh build/crypto-c/x86_64/crypto-c.sh && sh libc-build.sh') \
+    NM="$HOST_LLVM/llvm-nm" AWK=awk CC="$HOST_LLVM/clang" sh -c "sh build/crypto-c/$ARCH/crypto-c.sh && sh libc-build.sh") \
     > "$WORK/host-build.txt" 2>&1 \
     || fail "the host's run of the script stopped: $(grep -av '^ *\(CC\|Compiling\) ' "$WORK/host-build.txt" | tail -2 | tr '\n' ' ')"
 grep -aq '^== libc-build: done' "$WORK/host-build.txt" || fail "the host's run of the script did not finish"
@@ -293,12 +310,12 @@ steps="$steps $(step sysroot 'rustc --print sysroot')"
 for setting in "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4 CARGO_FLAGS=--offline; do
     steps="$steps $(keys "export $setting") ret ~"
 done
-steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh build/crypto-c/x86_64/crypto-c.sh") ret ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~"
-steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh libc-build.sh') ret $WAIT"
+steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh build/crypto-c/$ARCH/crypto-c.sh") ret$CRYPTO_WAIT"
+steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh libc-build.sh') ret$WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
-echo "Booting x86_64: TheTaaJ builds its C library and C programs (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 6000 > /dev/null 2> "$LOG.err" || true
+echo "Booting $MACHINE_NAME: TheTaaJ builds its C library and C programs (log: $LOG; at most $TIME_LIMIT s)..."
+DISK=$DISK KEYS="$steps" SMP=4 MEMORY=6G "$BOOT" "$IMAGE" "$LOG" "$TIME_LIMIT" > /dev/null 2> "$LOG.err" || true
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -335,4 +352,4 @@ python3 -I "$HERE/selfbuild-compare.py" --kinds c-object,program-object "$OUTPUT
     || fail "TheTaaJ's C objects are not make's: $(head -3 "$WORK/compare-make.txt" | tr '\n' ' ') (all: $WORK/compare-make.txt)"
 took=$(grep -aEo '^took [0-9.]+ s' "$WORK/build.txt" | head -1)
 crates=$(grep -acE '^ *Compiling ' "$WORK/build.txt")
-echo "libc-build: TheTaaJ built libc.a and the C programs with the Makefile's commands (its sh, clang, llvm-objcopy, llvm-nm, llvm-ar, ld.lld; cargo for the Rust half, $crates crates)${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //'), as the host built them; the C objects are make's own"
+echo "libc-build ($ARCH): TheTaaJ built libc.a and the C programs with the Makefile's commands (its sh, clang, llvm-objcopy, llvm-nm, llvm-ar, ld.lld; cargo for the Rust half, $crates crates)${took:+ in ${took#took }}: $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //'), as the host built them; the C objects are make's own"
