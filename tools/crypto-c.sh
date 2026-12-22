@@ -51,7 +51,14 @@ for path in "$ROOT" "$OUT"; do
     # character the shell would read.
     case $path in *[!A-Za-z0-9_./+-]*) fail "a path the script cannot hold: $path" ;; esac
 done
-[ -f "$ROOT/crypto/c/audited.c" ] || fail "$ROOT is not the tree's top (no crypto/c/audited.c)"
+# ROOT may be a place not on this machine: the script for a copy of the
+# tree TheTaaJ builds at its own place (selfbuild-7's driver). Then the
+# tree this script is in stands for it.
+if [ -e "$ROOT" ]; then
+    [ -f "$ROOT/crypto/c/audited.c" ] || fail "$ROOT is not the tree's top (no crypto/c/audited.c)"
+else
+    [ -f "$(dirname "$0")/../crypto/c/audited.c" ] || fail "$ROOT is not here, and nor is a tree beside this script"
+fi
 
 # The flags: build.rs's. Freestanding for TheTaaJ (the C library's
 # headers; position-independent, as TheTaaJ's programs are static PIEs

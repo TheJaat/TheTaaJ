@@ -25,10 +25,19 @@
 #
 # Why flags, and not the wrapper itself: TheTaaJ does not run shell
 # scripts as programs (no "#!"), and cargo runs a rustc-wrapper as one.
-# Rustflags are seen by cargo, the wrapper's flags are not - but cargo
-# leaves rustflags that remap paths out of every hash (its
-# has_remap_path_prefix), and never puts rustflags in `-C metadata`, so
-# the two ways give the same crates and the same bytes.
+# Rustflags are seen by cargo, the wrapper's flags are not - cargo
+# never puts rustflags in `-C metadata`, so the two ways give the same
+# programs (user/'s are executables, named without a hash). But it does
+# hash them, remapping ones too, into each crate's file name (`-C
+# extra-filename`): a static library's members are named by it, and
+# libc.a built with these flags was not make's (selfbuild-7, found by
+# self-build-plan-test; the selfbuild-1 journal had said "left out of
+# every hash"). So TheTaaJ's build of itself gives them to a wrapper
+# program instead (tools/rustc-remap, RUSTC_WRAPPER), as lines:
+#
+#   FORMAT=lines rustc-remap-flags.sh TREE RUST_SRC [VENDOR]
+#
+# prints each mapping FROM=TO on a line of its own, no flag, no quotes.
 #
 # Order: rustc applies the last mapping that matches, so the most
 # specific comes last. RUST_SRC and VENDOR may be inside TREE (they come
@@ -73,5 +82,13 @@ flags="\"--remap-path-prefix=$TREE=.\""
 flags="$flags, \"--remap-path-prefix=$RUST_SRC=$(mapped "$SYSROOT/lib/rustlib/src/rust")\""
 if [ -n "$VENDOR" ]; then
     flags="$flags, \"--remap-path-prefix=$VENDOR=$(mapped "${CARGO_HOME:-$HOME/.cargo}/registry/src/index.crates.io-1949cf8c6b5b557f")\""
+fi
+if [ "${FORMAT:-}" = lines ]; then
+    printf '%s=.\n' "$TREE"
+    printf '%s=%s\n' "$RUST_SRC" "$(mapped "$SYSROOT/lib/rustlib/src/rust")"
+    if [ -n "$VENDOR" ]; then
+        printf '%s=%s\n' "$VENDOR" "$(mapped "${CARGO_HOME:-$HOME/.cargo}/registry/src/index.crates.io-1949cf8c6b5b557f")"
+    fi
+    exit 0
 fi
 printf '[%s]\n' "$flags"

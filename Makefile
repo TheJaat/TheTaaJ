@@ -138,7 +138,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool
+.PHONY: mkiso esptool rustc-remap
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -148,6 +148,12 @@ mkiso:
 ESPTOOL = tools/esptool/target/release/esptool
 esptool:
 	cd tools/esptool && cargo build --release -q
+
+# The rustc wrapper of TheTaaJ's build of itself (selfbuild-7), for the
+# host's run of it (self-build-plan-test); TheTaaJ's by disktools64.
+RUSTC_REMAP = tools/rustc-remap/target/release/rustc-remap
+rustc-remap:
+	cd tools/rustc-remap && cargo build --release -q
 
 tfstool-rs: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	@echo "Building the Rust tfstool..."
@@ -5399,7 +5405,9 @@ repro-disks:
 DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
 # DIR/NAME: tools/DIR's crate, its program NAME. mkiso and esptool
 # (selfbuild-6): TheTaaJ makes its own ISO and the EFI partition in it.
-DISK_TOOLS = tfstool-rs/tfstool pkgtool/pkgtool mkiso/mkiso esptool/esptool
+# rustc-remap (selfbuild-7): the rustc wrapper of TheTaaJ's build of
+# itself, tools/rustc-remap.sh's mappings as a program.
+DISK_TOOLS = tfstool-rs/tfstool pkgtool/pkgtool mkiso/mkiso esptool/esptool rustc-remap/rustc-remap
 .PHONY: disktools64 disktools-aarch64
 define disk-tools
 	$(call rust-std-libs,$(1),$(2),$(3))
@@ -5777,6 +5785,182 @@ image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso
 	    $(SELFBUILD_DIR)/image-build.sh $(RUST_STD_DIR)/esptool-x86_64 $(RUST_STD_DIR)/mkiso-x86_64 \
 	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) $(MKISO)
 	@echo "image-build-test passed"
+
+# TheTaaJ builds itself (selfbuild-7, J97/J25 step 7; docs/design/
+# self-build.md): one script for TheTaaJ's sh, the driver, that builds
+# from a copy of the tree everything make builds for the PC's image and
+# a test disk - crypto's C, user/'s programs, libc.a and the C programs,
+# the kernel, its stripped and signed copy, the loaders, the EFI
+# partition and the ISO, a test disk - by running the steps' own
+# generated scripts in make's order, and gathers every product under
+# out/ with make's names. Generated, not written by hand
+# (tools/selfbuild-driver.py, from this Makefile's variables), so a flag
+# changed here changes it. make self-build-scripts writes, in
+# SELF_BUILD_SCRIPTS (what goes into the copy as build/selfbuild/
+# self-build): the driver self-build-x86_64.sh and its .outputs, the
+# steps' scripts (libc, loaders; sign and image for the PC alone;
+# crypto's C for the place), the test disk's plan (disk/: make-disk.sh
+# and its inputs but the programs, which the driver copies from its own
+# build), the stamps, CARGO_HOME's config.toml (cargo-config.toml) and the
+# path mappings tools/rustc-remap reads there (remap-flags).
+# For a copy at SELF_BUILD_PLACE (TheTaaJ's: /var/tmp/taaj-self-build;
+# its tree at PLACE/tree), Rust's sources at SELF_BUILD_RUST_SRC and
+# linked by SELF_BUILD_LINKER (TheTaaJ's own: its sysroot is "/"). The
+# test disk is signed with SIGNING_KEY and the kernel with the tree's
+# build/keys/kernel.key: the tests give keys made for them.
+SELF_BUILD_PLACE    ?= /var/tmp/taaj-self-build
+SELF_BUILD_SCRIPTS  ?= $(SELFBUILD_DIR)/self-build
+SELF_BUILD_RUST_SRC ?= /lib/rustlib/src/rust
+SELF_BUILD_LINKER   ?= /lib/rustlib/x86_64-unknown-taaj/bin/rust-lld
+# Where the scripts are in the copy (the driver names them so).
+SELF_BUILD_IN_TREE   = $(SELFBUILD_DIR)/self-build
+.PHONY: self-build-scripts self-build-plan-test self-build-test self-build-again-test
+self-build-scripts: user64 cprogs64 selfbuild-libc-scripts selfbuild-loader-scripts selfbuild-stamps
+	@rm -rf $(SELF_BUILD_SCRIPTS) && mkdir -p $(SELF_BUILD_SCRIPTS)
+	@cp $(SELFBUILD_DIR)/stamps $(SELF_BUILD_SCRIPTS)/stamps
+	@for f in libc-build-x86_64 loaders-build-x86_64; do \
+	    cp $(SELFBUILD_DIR)/$$f.sh $(SELFBUILD_DIR)/$$f.outputs $(SELF_BUILD_SCRIPTS)/ || exit 1; done
+	@# kernel-sign's and the images' scripts for the PC alone: AArch64's
+	@# kernel is not built on TheTaaJ yet.
+	@{ echo '== taaj-cflags'; printf '%s\n' $(TAAJ_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_LDFLAGS); \
+	   echo '== libc'; echo $(LIBC_A); echo '== monocypher'; echo $(MONOCYPHER_DIR); \
+	   echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; echo '== kernel-sig'; echo $(KERNEL64_SIG); \
+	   echo '== kernel-aarch64'; } > $(SELF_BUILD_SCRIPTS)/sign-x86_64.spec
+	@python3 -I tools/selfbuild-sign.py $(SELF_BUILD_SCRIPTS)/sign-x86_64.spec $(SELF_BUILD_SCRIPTS)/sign-x86_64.sh \
+	    $(SELF_BUILD_SCRIPTS)/sign-x86_64.outputs
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
+	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELF_BUILD_SCRIPTS)/image-x86_64.spec
+	@python3 -I tools/selfbuild-image.py $(SELF_BUILD_SCRIPTS)/image-x86_64.spec $(SELF_BUILD_SCRIPTS)/image-x86_64.sh \
+	    $(SELF_BUILD_SCRIPTS)/image-x86_64.outputs
+	@tools/crypto-c.sh x86_64 $(SELF_BUILD_PLACE)/tree $(SELF_BUILD_PLACE)/tree/$(CRYPTO_C_DIR)/x86_64 \
+	    > $(SELF_BUILD_SCRIPTS)/crypto-c-x86_64.sh
+	@tools/self-build-config.sh $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_LINKER) $(SELF_BUILD_SCRIPTS)/remap-flags \
+	    > $(SELF_BUILD_SCRIPTS)/cargo-config.toml
+	@# The test disk's plan, its programs (and `broken`, made of primes)
+	@# left for the driver to make from its own build.
+	@sh tools/diskbuild-plan.sh $(SELF_BUILD_SCRIPTS)/disk $(USER_BIN) $(C_BIN) $(SIGNING_KEY) $(TEST_DISK_BLOCKS) $(PACKAGE_VERSION) \
+	    "$(DISK_PROGRAMS)" "$(C_PROGRAMS)" "$(TZ_TEST_ZONES)" > /dev/null
+	@rm -rf $(SELF_BUILD_SCRIPTS)/disk/user $(SELF_BUILD_SCRIPTS)/disk/c $(SELF_BUILD_SCRIPTS)/disk/broken
+	@# The driver: user/'s programs are make's list (every program cargo
+	@# built in USER_BIN), the rest the Makefile's variables.
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== place'; echo $(SELF_BUILD_PLACE)/tree; \
+	   echo '== cargo-home'; echo $(SELF_BUILD_PLACE)/home; echo '== remap-file'; echo $(SELF_BUILD_PLACE)/home/remap-flags; \
+	   echo '== user-cargo'; echo build; echo --release; \
+	   echo '== user-bin'; echo $(USER_BIN); echo '== user-programs'; \
+	   for f in $(USER_BIN)/*; do case $${f##*/} in *.*) ;; *) [ -f "$$f" ] && [ -x "$$f" ] && echo $${f##*/};; esac; done; \
+	   echo '== kernel-dir'; echo $(KERNEL64_DIR); echo '== kernel-cargo'; \
+	   printf '%s\n' build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)); \
+	   echo '== kernel-elf'; echo $(KERNEL64_ELF); \
+	   echo '== taaj-cflags'; printf '%s\n' $(TAAJ_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_LDFLAGS); \
+	   echo '== libc'; echo $(LIBC_A); echo '== c-bin'; echo $(C_BIN); \
+	   echo '== crypto-script'; echo $(SELF_BUILD_IN_TREE)/crypto-c-x86_64.sh; \
+	   echo '== crypto-archive'; echo $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a; \
+	   for s in libc:libc-build-x86_64 sign:sign-x86_64 loaders:loaders-build-x86_64 image:image-x86_64; do \
+	       echo "== $${s%%:*}-script"; echo $(SELF_BUILD_IN_TREE)/$${s#*:}.sh; \
+	       echo "== $${s%%:*}-outputs"; echo $(SELF_BUILD_SCRIPTS)/$${s#*:}.outputs; done; \
+	   echo '== iso-dir'; echo $(ISO64_DIR); echo '== iso-files'; echo $(STAGE1_BIN); echo $(STAGE2_BIN); \
+	   echo '== kernel-image'; echo $(ISO64_DIR)/kernel/kernel.elf; \
+	   echo '== disk-dir'; echo $(SELF_BUILD_IN_TREE)/disk; \
+	   echo '== disk-programs'; printf '%s\n' $(DISK_PROGRAMS); echo '== disk-c-programs'; printf '%s\n' $(C_PROGRAMS); \
+	 } > $(SELF_BUILD_SCRIPTS)/driver-x86_64.spec
+	@python3 -I tools/selfbuild-driver.py $(SELF_BUILD_SCRIPTS)/driver-x86_64.spec $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh \
+	    $(SELF_BUILD_SCRIPTS)/self-build-x86_64.outputs
+	@echo "self-build-scripts: $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh ($$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-x86_64.sh) lines, $$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-x86_64.outputs) products) for a copy at $(SELF_BUILD_PLACE)"
+
+# The driver run on the host first (tools/self-build-plan-test.sh): keys
+# made for the run; make's build with them (self-build-reference: iso64,
+# cprogs64, the AArch64 UEFI loader; repro-test-disk in the reproducible
+# mode); the scripts for a copy at a place of the run's own under
+# /var/tmp; the copy (tools/self-build-tree.sh); the driver run there by
+# TheTaaJ's sh language (taaj-sh-host) with the tools TheTaaJ runs, built
+# for the host - and every product in its out/ compared with make's. The
+# tree must be committed (the copy is HEAD's). Host only; long (cargo
+# builds user/, libc and the kernel again: about 15 minutes here).
+.PHONY: self-build-reference
+self-build-reference: iso64 cprogs64
+	@$(UEFI_LOADER_A64)
+self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootloader $(KERNEL_SIGN)
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@MAKE=$(MAKE) SH_HOST=$(SELFBUILD_DIR)/taaj-sh-host AWK=$(SELFBUILD_DIR)/taaj-awk NASM=$(NASM_HOST_DIR)/nasm \
+	    REVISION=$(BOOTLOADER_BUILD_DIR)/tools/revision/revision KERNEL_SIGN=$(KERNEL_SIGN) TFSTOOL=$(TFSTOOL_RS) \
+	    PKGTOOL=$(PKGTOOL) ESPTOOL=$(ESPTOOL) MKISO=$(MKISO) RUSTC_REMAP=$(RUSTC_REMAP) HOST_LLVM=$(HOST_LLVM)/bin HOST_CC=$(HOST_CC) \
+	    tools/self-build-plan-test.sh
+	@echo "self-build-plan-test passed"
+
+# The boot (tools/self-build-test.sh): TheTaaJ runs the driver. make's
+# side first (tools/self-build-reference.sh: keys made for the test,
+# make's build with them - so the ISO booted is make's, its loaders with
+# the test key - and the scripts for TheTaaJ's place); a test disk of
+# SELF_BUILD_BLOCKS with cargo, rustc and the disk tools signed in; on it the copy
+# (self-build-tree.sh), Rust's library and the kernel's rlibs, TheTaaJ's
+# LLVM (llvm64), nasm64, cargo64 and rustc64, and the disk tools
+# (disktools64). The host takes out/ back with tfstool and compares every
+# product with make's. Long - its limit is 5 hours (self-build-test.sh
+# says why) - so not in test64: a night's test alone. Its run is kept in
+# SELF_BUILD_LOG.run (out/ for self-build-again-test) and the keys and
+# scripts in SELF_BUILD_LOG.work.
+# The disk: 3 GiB. The host's run of the driver (self-build-plan-test,
+# 2026-12-22, du) measured at the place: the tree 335 MB before the build
+# and 1.3 GB after it (cargo's targets: user/ 273 MB, libc/ 232 MB, the
+# kernel's 64 MB; build/ 162 MB; out/ 173 MB), Rust's library with the
+# kernel's rlibs 169 MB, the vendored crates 21 MB. The tools add about
+# 0.5 GB (clang 89 MB, lld 53 MB, llvm-ar, -objcopy and -nm, cargo,
+# rustc, nasm, the disk tools, clang's headers). About 2 GB in all:
+# 786432 blocks (3 GiB) leaves a third for cargo's temporary files, the
+# file system's copy-on-write and a compiler that writes more on
+# TheTaaJ; the file is sparse, so the host pays only what is written.
+SELF_BUILD_LOG    = $(BUILD_DIR)/self-build.log
+SELF_BUILD_WORK   = $(SELF_BUILD_LOG).work
+SELF_BUILD_BLOCKS = 786432
+SELF_BUILD_TOOLS  = tfstool-rs cargo64 llvm64 nasm64 disktools64 $(KERNEL_SIGN)
+# The programs the test puts in /bin, signed into /bin/signed with the
+# disk's own (k106-rest-1: a program the list does not name starts with
+# no names from its manifest, and the log says so each time).
+SELF_BUILD_SIGNED = cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC) \
+    $(foreach t,$(DISK_TOOLS),$(notdir $(t))=$(RUST_STD_DIR)/$(notdir $(t))-x86_64)
+.PHONY: self-build-disk self-build-again-disk
+self-build-test: $(SELF_BUILD_TOOLS)
+	@rm -rf $(SELF_BUILD_WORK)
+	@MAKE=$(MAKE) KERNEL_SIGN=$(KERNEL_SIGN) PKGTOOL=$(PKGTOOL) tools/self-build-reference.sh $(SELF_BUILD_WORK) \
+	    $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_LINKER)
+	@$(MAKE) --no-print-directory self-build-disk SIGNING_KEY=$(SELF_BUILD_WORK)/keys/signing SELF_BUILD_DISK=$(SELF_BUILD_LOG).disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(ISO64_IMG) $(SELF_BUILD_LOG).disk $(SELF_BUILD_LOG) $(SELF_BUILD_WORK) \
+	    $(SELF_BUILD_WORK)/make $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(RUST_STD_DIR)
+	@echo "self-build-test passed"
+self-build-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make self-build-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY (self-build-test runs it)"; exit 2; }
+	$(call make-test-disk,$(SELF_BUILD_DISK),$(SELF_BUILD_BLOCKS))
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_SIGNED))
+
+# Step 8 (J25; tools/self-build-test.sh again): what TheTaaJ built builds
+# itself. The ISO self-build-test's run made is booted with the test disk
+# it made - grown to SELF_BUILD_BLOCKS, its programs (the first build's),
+# cargo, rustc and the disk tools signed into its /bin/signed with the test's signing
+# key - and the same driver, the same copy of the same commit, runs there;
+# its out/ must be the first build's, byte for byte. A compiler that
+# changed what it compiles, by being built by TheTaaJ, would show here.
+# Needs self-build-test's run (SELF_BUILD_LOG.run/out) and the same HEAD.
+SELF_BUILD_AGAIN_LOG = $(BUILD_DIR)/self-build-again.log
+SELF_BUILD_FIRST     = $(SELF_BUILD_LOG).run/out
+self-build-again-test: $(SELF_BUILD_TOOLS)
+	@[ -f $(SELF_BUILD_FIRST)/$(ISO64_IMG) ] && [ -f $(SELF_BUILD_FIRST)/$(SELF_BUILD_IN_TREE)/disk/test.disk ] \
+	    || { echo "FAIL: self-build-again-test needs self-build-test's run ($(SELF_BUILD_FIRST)): make self-build-test first"; exit 1; }
+	@$(MAKE) --no-print-directory self-build-again-disk SIGNING_KEY=$(SELF_BUILD_WORK)/keys/signing SELF_BUILD_DISK=$(SELF_BUILD_AGAIN_LOG).disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(SELF_BUILD_FIRST)/$(ISO64_IMG) $(SELF_BUILD_AGAIN_LOG).disk $(SELF_BUILD_AGAIN_LOG) \
+	    $(SELF_BUILD_WORK) $(SELF_BUILD_FIRST) $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(RUST_STD_DIR)
+	@echo "self-build-again-test passed"
+self-build-again-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make self-build-again-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY"; exit 2; }
+	@rm -f $(SELF_BUILD_DISK) && cp $(SELF_BUILD_FIRST)/$(SELF_BUILD_IN_TREE)/disk/test.disk $(SELF_BUILD_DISK)
+	@$(TFSTOOL_RS) grow $(SELF_BUILD_DISK) $(SELF_BUILD_BLOCKS) > /dev/null && truncate -s $$(( $(SELF_BUILD_BLOCKS) * 4096 )) $(SELF_BUILD_DISK)
+	@# Its /bin/signed again, with cargo and rustc: the first build's
+	@# programs, by the names make-test-disk lists them.
+	@printf '%s\n' $(addprefix $(SELF_BUILD_FIRST)/$(USER_BIN)/,$(DISK_PROGRAMS)) $(addprefix $(SELF_BUILD_FIRST)/$(C_BIN)/,$(C_PROGRAMS)) \
+	    > $(SELF_BUILD_DISK).tosign
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_SIGNED))
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io

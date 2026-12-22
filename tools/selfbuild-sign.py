@@ -66,7 +66,14 @@ def main():
     for name in SECTIONS:
         if name not in spec:
             fail(f"no section {name}")
+    # kernel-aarch64 may be empty: the self-build's PC script
+    # (selfbuild-7, make self-build-scripts) builds and signs the PC's
+    # kernel only - AArch64's is not built on TheTaaJ yet.
+    if not spec["kernel-aarch64"]:
+        spec["kernel-aarch64"] = [None]
     for name in SECTIONS[2:]:
+        if name == "kernel-aarch64" and spec[name] == [None]:
+            continue
         if len(spec[name]) != 1 or os.path.isabs(spec[name][0]) or ".." in spec[name][0].split("/"):
             fail(f"{name} must be one path in the tree, relative: {spec[name]}")
     libc, mono = spec["libc"][0], spec["monocypher"][0]
@@ -106,11 +113,12 @@ def main():
     say("echo '== sign-build: the kernels =='")
     say(f"$KERNEL_SIGN sign $KEY {kernel}")
     say(f"mv {kernel}.sig {kernel_sig}")
-    say(f"$KERNEL_SIGN sign $KEY {a64}")
+    if a64:
+        say(f"$KERNEL_SIGN sign $KEY {a64}")
     say("")
-    say("echo '== sign-build: done: kernel-sign, kernel-key.h, two signatures =='")
+    say(f"echo '== sign-build: done: kernel-sign, kernel-key.h, {'two signatures' if a64 else 'the signature'} =='")
     outputs = [("tool", obj), ("tool", tool), ("header", "build/keys/kernel-key.h"),
-               ("signature", kernel_sig), ("signature", a64 + ".sig")]
+               ("signature", kernel_sig)] + ([("signature", a64 + ".sig")] if a64 else [])
     with open(sys.argv[2] + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(sys.argv[2] + ".tmp", sys.argv[2])

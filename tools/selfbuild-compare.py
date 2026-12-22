@@ -22,6 +22,11 @@ tree -
   loader          a loader                     (bootloader/build/uefi/BOOTX64.EFI)
   signature       a kernel's signature         (build/kernel64.elf.sig)
   image           an EFI partition or an ISO   (build/iso64/efiboot.img)
+  crypto-c        crypto's audited C           (build/crypto-c/x86_64/libtaaj_audited.a)
+  rust-program    a program of user/           (user/target/.../release/sh)
+  kernel          the kernel, symbols filled   (kernel/kernel64/target/.../kernel64)
+  kernel-image    the image's stripped kernel  (build/iso64/kernel/kernel.elf)
+  disk            a TaajFS disk                (a test disk)
 --kinds compares only those. Each file of DIR_A is compared with the same
 path in DIR_B. For a file that differs: its sizes and the first offset
 that does; for an archive, the first member that differs (or the
@@ -34,7 +39,9 @@ import sys
 
 KINDS = ("c-object", "rust-half", "whole", "libc", "program-object", "program",
          "tool", "header", "nasm-bin", "nasm-object", "loader-object", "loader",
-         "signature", "image")
+         "signature", "image",
+         # self-build-7's driver (tools/selfbuild-driver.py) adds:
+         "crypto-c", "rust-program", "kernel", "kernel-image", "disk")
 
 
 def first_difference(a, b):
