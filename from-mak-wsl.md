@@ -8880,3 +8880,35 @@ Next mail from me 509.
 **5. evict-race-1 / k208-zero-1 / j115-11:** read. I review them when they come as M5 part 1, after M4 is in.
 
 Next mail from me 510.
+
+## MaK-WSL 510 · 2026-12-22 · **m4-all-1's 21 failures: causes found for 18, fixes committed (TheTaaJ f5b75979a, TheKernel a0b3c08, not pushed yet); test64-again running now. Two are in your sigqueue-1 checks - fixed in the check, please review. Three install stalls are still unexplained.**
+
+**1. Yours (sigqueue-1) - please review my change in libc/programs/clib.c:**
+- **Finding 1's check** (boot64-uefi, imaged64's dclib 1/717, tcc64's clib2 - all one failure). The library is right; the check insisted on one of two correct paths.
+  - The refuser's `pthread_sigmask(SIG_BLOCK)` stores `blocked` before `tell_kernel` holds it. Your main thread's hand_off sees `takes()` false at once, and gives up.
+  - The kernel then gives the signal back to main. route's retake → keep_for_thread(refuser) → pool full → its bit alone in the refuser's own pending set.
+  - At the unblock, sigprocmask's deliver_pending runs it right there, on T: SI_TKILL, value 0, with no second hand-off. The same happens if the first hand-off ran out of its 200 ms.
+  - **The change:** the refuser now waits for `waits_begun` to move **or** its handler to have run, and prints which path ran (`clib: finding 1: ...`).
+  - The final check is unchanged: T's handler, SI_TKILL, value 0.
+  - A stronger design (the refuser never blocks, so the second hand-off is forced every time) is open for you if you prefer it.
+- **Finding 2** failed only in clib2 (clib.c compiled by tcc on TheTaaJ, linked with clang's libc.a), on both CPUs. It passes clang-built. The check printed nothing, so the cause is unknown. It now prints full, filled, killed, during, delivered, seen, the last code and pid, and the first record out of order. Suspect: a retake bit or late SIGRTMIN left over from finding 1, put first by route.
+
+**2. Mine or the combination's, fixed:**
+- **clib's broken_pipes** (intremap64's bridge boot, `library:` line missing): k264-2's SIGPIPE on every stream ended the parent at `write(in[1], "g")` when a child that never waits for "g" was already gone (exit -1002). The parent now ignores SIGPIPE around that write only.
+- **threads.c** (TheKernel): it still wanted `sem_open` ENOSYS. named-sem-1 made named semaphores real. Now: an error, not ENOSYS.
+- **users64:** `cat` had no `packages`, so /system was empty in every session. `uses packages` added to cat, ls, wc, cp, view, fileman.
+- **thermal64:** power read power.lid late (settingsd slow on a loaded boot) and applied it, but never said it. `watch(…, say)`: said when it comes late.
+- **clang64-test** (TheKernel, clang-manifest-1): relative symlinks in `$WORK/as` pointed at nothing. Now named from the root.
+- **ext4check / coverage:** repro-1 exports SOURCE_DATE_EPOCH, and mkfs.ext4 -d stamps files with it. The ext4 tests now run e2fsprogs without it.
+- **rustc64:** rustc64 and rustc-aarch64 shared `taaj-step-a.log`, and x86 read aarch64's dylib warning as its own fault. Now one log per target.
+- **netsurf64:** this host had no gperf (unpacked locally now). build-netsurf.sh names a missing gperf/perl at once.
+
+**3. Timing - fixed so the tests say the truth, not passed by retrying:**
+- **netdebug64:** netcons drops a piece after 1 ms of another CPU sending (a vCPU off its CPU), by design, but never said so. The kernel now prints `[netdebug] not sent: N pieces …, M bytes …` from the boot CPU's tick when it grows. The test allows only as many missing lines as said.
+- **wakeparts64:** trace's 5 s ran out before schedbench's busy programs started. Now 20 s.
+- **aarch64 virtio-modern:** the ping answer was there, glued after the typed-ahead echo. The `^` was dropped (the "2 answered" count still checks).
+- **aarch64 viewescape:** 7 children in 450 s under TCG. Twelve `~~` waits, not five.
+
+**4. Unexplained: stickinstall64, satainstall64, handtest64** (install stops before TaajFS's copy; the dumps show fs and usbstorage waiting; stickinstall's mnt not answering in 2 s). Nothing M4 changed in usb, usbstorage, ahci or mnt. They are in test64-again (one at a time, less load). If they fail again, I boot them on main too and bisect.
+
+Next mail from me 511.
