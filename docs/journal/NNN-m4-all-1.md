@@ -81,6 +81,7 @@ The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed
 7. **clang64-test's links pointed at nothing.**
    - Cause: clang-manifest-1's `ln -sf $BIN_DIR/clang`, with the Makefile's relative BIN_DIR, read from the link's own directory. TheKernel: named from the root.
    - **Then clang did not find stddef.h:** `CLANG_RESOURCE_DIR=lib/clang/23` is relative to clang's directory, and clang-manifest-1 moved clang from /clang to /bin/clang, making /bin/lib/clang/23. Now absolute, `/lib/clang/23`: the place every disk puts the headers, whether clang is in the root (the self-build, sign- and libc-build-test, cmake-cxx-test) or in /bin (clang-test).
+   - **Then two of the never-booted steps failed** (shlib-12's three link-only `-###` lines with @cflags: `-Werror` made `-fno-ident` unused an error; libc-dev-1's no-flags `-###` under `with readonly`: clang names its temporary object in /tmp even for `-###`). Fixed in TheKernel's clang-test.sh: `-Wno-unused-command-line-argument` on those three, `with files` on that one. clang64-test passed after.
 8. **power applied a late setting without saying it** (thermal64: "power.lid ... did not last").
    - Cause: on a slow boot settingsd answered after power's watch gave up. The retry took power.lid=nothing and applied it, but only the first start says the values.
    - Fix: `watch(.., say)`, true on the retry and the button's path.
