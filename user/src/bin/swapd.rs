@@ -157,6 +157,19 @@ impl Object {
 /// these bytes are the only copy - forgotten, the program would read
 /// zeros (swapd-keep-1: a file service restarted, or slow to answer
 /// while memory was short, lost every page swapd was given meanwhile).
+// swapd-keep-1-inject (never pushed): writes 50 to 69 and reads 50 to
+// 59 fail as if the file service had stopped.
+static INJECT_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static INJECT_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn injected(count: &core::sync::atomic::AtomicU32, to: u32) -> bool {
+    let n = count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let fail = (50..to).contains(&n);
+    if fail {
+        println!("[swapd] INJECTED failure {n}");
+    }
+    fail
+}
+
 fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, page_size: u64) -> Result<(), FileError> {
     pending.sort_by_key(|page| page.at);
     let mut run: Vec<u8> = Vec::new();
@@ -173,7 +186,7 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
         for page in &pending[first..=last] {
             run.extend_from_slice(&data[page.from..page.from + page_size as usize]);
         }
-        if let Err(error) = files.write_from(FILE, pending[first].at, &run) {
+        if let Err(error) = (if injected(&INJECT_WRITES, 70) { Err(taaj::files::FileError::Unreachable(taaj::Error::PeerClosed)) } else { files.write_from(FILE, pending[first].at, &run) }) {
             for page in &pending[first..=last] {
                 left.push(Pending { from: left_data.len(), ..*page });
                 left_data.extend_from_slice(&data[page.from..page.from + page_size as usize]);
@@ -199,11 +212,15 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
         let mut said = false;
         while at < page.len() {
             let mut got = 0;
-            let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
-                let room = (page.len() - at).min(piece.len());
-                page[at..at + room].copy_from_slice(&piece[..room]);
-                got = room;
-            });
+            let read = if injected(&INJECT_READS, 60) {
+                Err(taaj::files::FileError::Unreachable(taaj::Error::PeerClosed))
+            } else {
+                files.read_from(FILE, object.at + offset + at as u64, |piece| {
+                    let room = (page.len() - at).min(piece.len());
+                    page[at..at + room].copy_from_slice(&piece[..room]);
+                    got = room;
+                })
+            };
             match read {
                 Ok(_) if got > 0 => at += got,
                 // Not there (the file shorter): no read again will find
