@@ -206,8 +206,29 @@ fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
     }
 }
 
-/// A heap's session asked of swapd on "swap": (the session, the pager
-/// channel's sending end).
+/// A Kept answer on `answer` (swap 2): OK and its two handles,
+/// Err(OutOfMemory) for FULL, or the error. Not for ever, as `given`.
+fn kept(answer: crate::Handle) -> Result<(crate::Handle, crate::Handle), crate::Error> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 2];
+    let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);
+    let _ = crate::close(answer);
+    let (n, count) = received?;
+    match (protocols::swap::Kept::decode(&reply[..n]), count) {
+        (Some(protocols::swap::Kept { status: 0 }), 2) => Ok((handles[0], handles[1])),
+        (status, _) => {
+            for &handle in &handles[..count.min(2)] {
+                let _ = crate::close(handle);
+            }
+            Err(if status == Some(protocols::swap::Kept { status: 1 }) { crate::Error::OutOfMemory } else { crate::Error::InvalidArgument })
+        }
+    }
+}
+
+/// A heap's session asked of swapd on "swap": (the session's sending
+/// end, the pager channel's sending end). HeapSession (swap 2): swapd
+/// makes both channels and keeps their receiving ends - this program
+/// holds no end swapd reads (swapd-hostile-1).
 fn open_session() -> Option<(crate::Handle, crate::Handle)> {
     // A small buffer for the name: this runs inside `alloc`, on whatever
     // stack the allocating thread has (k208-1 review).
@@ -217,34 +238,21 @@ fn open_session() -> Option<(crate::Handle, crate::Handle)> {
     };
     let mut message = [0u8; 8];
     let sent = crate::channel_create().and_then(|(answer, answer_theirs)| {
-        let (session, session_theirs) = match crate::channel_create() {
-            Ok(ends) => ends,
+        let length = protocols::swap::HeapSession.encode(&mut message).ok_or(crate::Error::InvalidArgument)?;
+        match crate::send(service, &message[..length], &[answer_theirs]) {
+            Ok(()) => Ok(answer),
             Err(error) => {
                 let _ = crate::close(answer);
                 let _ = crate::close(answer_theirs);
-                return Err(error);
-            }
-        };
-        let length = protocols::swap::Heap.encode(&mut message).ok_or(crate::Error::InvalidArgument)?;
-        match crate::send(service, &message[..length], &[answer_theirs, session_theirs]) {
-            Ok(()) => Ok((answer, session)),
-            Err(error) => {
-                for handle in [answer, answer_theirs, session, session_theirs] {
-                    let _ = crate::close(handle);
-                }
                 Err(error)
             }
         }
     });
     let _ = crate::close(service);
-    let (answer, session) = sent.ok()?;
-    match given(answer) {
-        Ok(Some(pager)) => Some((session, pager)),
-        Ok(None) | Err(_) => {
-            let _ = crate::close(session);
-            None
-        }
-    }
+    let answer = sent.ok()?;
+    // Kept's handles: `memory` the pager channel's end, `channel` the
+    // session's.
+    kept(answer).ok().map(|(pager, session)| (session, pager))
 }
 
 /// A piece made, registered on the session and mapped. PeerClosed if

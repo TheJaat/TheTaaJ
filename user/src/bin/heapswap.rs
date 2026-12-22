@@ -235,6 +235,18 @@ fn answered(answer: taaj::Handle) -> Option<(u8, Option<taaj::Handle>)> {
     Some((given.status, (count == 1).then_some(handles[0])))
 }
 
+/// The status of a `Kept` on `answer` (swap 2) within three seconds,
+/// and its two handles; None if none came (or it closed).
+fn answered_kept(answer: taaj::Handle) -> Option<(u8, Option<(taaj::Handle, taaj::Handle)>)> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 2];
+    let got = taaj::receive_until(answer, &mut reply, &mut handles, taaj::ticks() + 300);
+    let _ = taaj::close(answer);
+    let (n, count) = got.ok()?;
+    let kept = protocols::swap::Kept::decode(&reply[..n])?;
+    Some((kept.status, (count == 2).then_some((handles[0], handles[1]))))
+}
+
 /// Sends `message` with an answer channel first and `more` after it on
 /// `to`: the answer's end, or None if it could not be sent.
 fn ask(to: taaj::Handle, message: &[u8], more: &[taaj::Handle]) -> Option<taaj::Handle> {
@@ -255,18 +267,40 @@ fn alive(service: taaj::Handle) -> bool {
     ask(service, &out[..length], &[]).and_then(answered).is_some_and(|(status, _)| status == 0)
 }
 
-/// A session: (its end, the pager channel's sending end).
+/// A session (HeapSession, swap 2): (its sending end, the pager
+/// channel's sending end) - both made by swapd.
 fn session(service: taaj::Handle) -> Option<(taaj::Handle, taaj::Handle)> {
-    let (ours, theirs) = taaj::channel_create().ok()?;
     let mut out = [0u8; 4];
-    let length = protocols::swap::Heap.encode(&mut out)?;
-    match ask(service, &out[..length], &[theirs]).and_then(answered) {
-        Some((0, Some(pager))) => Some((ours, pager)),
-        _ => {
-            let _ = taaj::close(ours);
-            None
-        }
+    let length = protocols::swap::HeapSession.encode(&mut out)?;
+    match ask(service, &out[..length], &[]).and_then(answered_kept) {
+        Some((0, Some((pager, channel)))) => Some((channel, pager)),
+        _ => None,
     }
+}
+
+/// Swap memory (LiveMemory, swap 2): (the memory, its life's sending
+/// end), or the status refused with.
+fn live_memory(service: taaj::Handle, size: u64) -> Result<(taaj::Handle, taaj::Handle), u8> {
+    let mut out = [0u8; 16];
+    let length = protocols::swap::LiveMemory { size }.encode(&mut out).unwrap_or(0);
+    match ask(service, &out[..length], &[]).and_then(answered_kept) {
+        Some((0, Some(two))) => Ok(two),
+        Some((status, _)) => Err(status),
+        None => Err(u8::MAX),
+    }
+}
+
+/// Whether the session's channel was closed by swapd within three
+/// seconds: a send on its end then says PeerClosed. (This program holds
+/// only a sending end, so it cannot wait for the close.)
+fn closed_by_swapd(channel: taaj::Handle) -> bool {
+    for _ in 0..300 {
+        if taaj::send(channel, &[], &[]) == Err(taaj::Error::PeerClosed) {
+            return true;
+        }
+        taaj::sleep(1);
+    }
+    false
 }
 
 /// A piece of `size` registered on `session` with `key`: its status, and
@@ -308,20 +342,16 @@ fn hostile() -> i64 {
     let served = later.and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0);
     check(served, "a session after one with a message too big");
     // The bad one was ended: its channel closed by swapd.
-    let ended = bad.is_some_and(|(channel, _)| {
-        let mut byte = [0u8; 1];
-        matches!(taaj::receive_until(channel, &mut byte, &mut [], taaj::ticks() + 300), Err(taaj::Error::PeerClosed))
-    });
+    let ended = bad.is_some_and(|(channel, _)| closed_by_swapd(channel));
     check(ended, "the session with a message too big ended");
 
     // 2. A Memory object's life channel sent two bytes: the object is
     // given back, and the sessions are still served.
-    let mut out = [0u8; 16];
-    let length = protocols::swap::Memory { size: mib }.encode(&mut out).unwrap_or(0);
-    let (life, life_theirs) = taaj::channel_create().unwrap_or((0, 0));
-    let memory = ask(service, &out[..length], &[life_theirs]).and_then(answered);
-    check(matches!(memory, Some((0, Some(_)))), "swap memory asked for");
-    let _ = taaj::send(life, &[1, 2], &[]);
+    let memory = live_memory(service, mib);
+    check(memory.is_ok(), "swap memory asked for");
+    if let Ok((_, life)) = memory {
+        let _ = taaj::send(life, &[1, 2], &[]);
+    }
     check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after a life channel's message");
 
     // 3. Pieces of a page, then as many 1 MiB pieces as a session takes:
@@ -356,17 +386,16 @@ fn hostile() -> i64 {
     // 5. Answers nobody waits for: 1100 sessions asked for with the
     // answer's end closed first. None may stay in swapd's table.
     for _ in 0..1100 {
-        let (Ok((answer, answer_theirs)), Ok((ours, theirs))) = (taaj::channel_create(), taaj::channel_create()) else { break };
+        let Ok((answer, answer_theirs)) = taaj::channel_create() else { break };
         let _ = taaj::close(answer);
-        let _ = taaj::close(ours);
         let mut out = [0u8; 4];
-        let length = protocols::swap::Heap.encode(&mut out).unwrap_or(0);
+        let length = protocols::swap::HeapSession.encode(&mut out).unwrap_or(0);
         // Sent for certain: a full channel is tried again a tick later
         // (swapd reads as fast as it can). Not sent, the ends are still
         // heapswap's, and closed.
         let mut sent = false;
         for _ in 0..500 {
-            match taaj::send(service, &out[..length], &[answer_theirs, theirs]) {
+            match taaj::send(service, &out[..length], &[answer_theirs]) {
                 Ok(()) => {
                     sent = true;
                     break;
@@ -377,7 +406,6 @@ fn hostile() -> i64 {
         }
         if !sent {
             let _ = taaj::close(answer_theirs);
-            let _ = taaj::close(theirs);
         }
     }
     check(session(service).is_some(), "a session after 1100 answers nobody waited for");
@@ -406,22 +434,38 @@ fn hostile() -> i64 {
     }
     let mut objects = 0;
     for _ in 0..200 {
-        let (life, theirs) = taaj::channel_create().unwrap_or((0, 0));
-        match ask(service, &out[..length], &[theirs]).and_then(answered) {
-            Some((0, Some(memory))) => {
+        match live_memory(service, mib) {
+            Ok((memory, _life)) => {
                 objects += 1;
                 let _ = taaj::close(memory);
-                let _ = life; // kept open, not closed: the object lives
+                // _life kept open, not closed: the object lives
             }
-            _ => {
-                let _ = taaj::close(life);
-                break;
-            }
+            Err(_) => break,
         }
     }
     let opened = sessions.len();
     check((128..=256).contains(&opened) && objects <= 64, "sessions and swap memory refused at their limits");
     check(alive(service), "swapd at its limits");
+
+    // 8. swapd-hostile-1: version 1's Memory and Heap, which handed
+    // swapd an end the asker could keep a copy of and read from under
+    // swapd, are refused; and the ends swapd gives cannot be read.
+    let mut out = [0u8; 16];
+    let length = protocols::swap::Heap.encode(&mut out).unwrap_or(0);
+    let (old_ours, old_theirs) = taaj::channel_create().unwrap_or((0, 0));
+    let old_heap = ask(service, &out[..length], &[old_theirs]).and_then(answered);
+    let _ = taaj::close(old_ours);
+    let length = protocols::swap::Memory { size: mib }.encode(&mut out).unwrap_or(0);
+    let (old_life, old_life_theirs) = taaj::channel_create().unwrap_or((0, 0));
+    let old_memory = ask(service, &out[..length], &[old_life_theirs]).and_then(answered);
+    let _ = taaj::close(old_life);
+    check(matches!(old_heap, Some((2, None))) && matches!(old_memory, Some((2, None))), "version 1's Heap and Memory refused");
+    let unreadable = |end: taaj::Handle| {
+        let mut byte = [0u8; 1];
+        matches!(taaj::receive_until(end, &mut byte, &mut [], taaj::ticks()), Err(taaj::Error::AccessDenied))
+    };
+    let readable_session = sessions.first().is_some_and(|&(channel, pager)| !unreadable(channel) || !unreadable(pager));
+    check(!sessions.is_empty() && !readable_session, "a session's ends, as given, cannot be read");
     for (channel, pager) in sessions {
         let _ = taaj::close(channel);
         let _ = taaj::close(pager);

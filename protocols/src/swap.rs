@@ -1,17 +1,19 @@
-//! The `swap` protocol, version 1. Swap (E5): memory a program may have more of than the machine has free, kept by swapd. Its pages go to a file on the disk when memory runs short, and come back when touched. Asked for on "swap".
+//! The `swap` protocol, version 2. Swap (E5): memory a program may have more of than the machine has free, kept by swapd. Its pages go to a file on the disk when memory runs short, and come back when touched. Asked for on "swap".
 //!
 //! Written by tools/idl from idl/swap.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "swap";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_MEMORY: u8 = 1;
 pub const OP_PING: u8 = 2;
 pub const OP_HEAP: u8 = 3;
 pub const OP_PIECE: u8 = 4;
+pub const OP_LIVE_MEMORY: u8 = 5;
+pub const OP_HEAP_SESSION: u8 = 6;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -44,7 +46,7 @@ impl Version {
     }
 }
 
-/// Memory of `size` bytes (rounded up to whole pages), zeroed: answered Given with OK and the memory, which the asker maps writable. It lasts while the `life` channel's other end is open: closing it, or ending, gives it back.
+/// Version 1's, refused since version 2 (answered Given REFUSED): `life` was a channel end the asker handed swapd, and an asker that kept a second handle to it could take its own message from under swapd's receive, which then waited for ever - every program's swap with it (swapd-hostile-1). Use LiveMemory. Was: memory of `size` bytes (rounded up to whole pages), zeroed: answered Given with OK and the memory, which the asker maps writable. It lasts while the `life` channel's other end is open: closing it, or ending, gives it back.
 ///
 /// Its handles, in order: answer, life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +130,7 @@ impl Given {
     }
 }
 
-/// A heap's session (K208): the asker's heap made of swap objects of its own. Answered Given with OK and `memory` the sending end of a pager channel of the asker's own (SEND only): it makes each piece of its heap itself - memory_paged with the SWAP flag, asking on that end - so the pages are counted against it, and registers each on `session` (Piece). The session lasts while `session`'s other end is open: closing it, or ending, gives every piece back.
+/// Version 1's, refused since version 2 (answered Given REFUSED), for the reason Memory is: `session` was the asker's channel end. Use HeapSession. Was: a heap's session (K208): the asker's heap made of swap objects of its own. Answered Given with OK and `memory` the sending end of a pager channel of the asker's own (SEND only): it makes each piece of its heap itself - memory_paged with the SWAP flag, asking on that end - so the pages are counted against it, and registers each on `session` (Piece). The session lasts while `session`'s other end is open: closing it, or ending, gives every piece back.
 ///
 /// Its handles, in order: answer, session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +191,90 @@ impl Piece {
     }
 }
 
+/// Memory of `size` bytes (rounded up to whole pages), zeroed: answered Kept with OK, `memory` the memory (which the asker maps writable) and `channel` the sending end of its life: it lasts while that end is open; closing it, or ending, gives it back. Nothing is to be sent on it (a message is read and passed over).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveMemory {
+    pub size: u64,
+}
+
+impl LiveMemory {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.size)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let size = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(LiveMemory { size })
+    }
+}
+
+/// A heap's session (K208): the asker's heap made of swap objects of its own. Answered Kept with OK, `memory` the sending end of a pager channel of the asker's own (SEND only) - it makes each piece of its heap itself, memory_paged with the SWAP flag asking on that end, so the pages are counted against it - and `channel` the sending end of its session, on which it registers each piece (Piece). The session lasts while `channel` is open: closing it, or ending, gives every piece back.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapSession;
+
+impl HeapSession {
+    pub const OP: u8 = 6;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(HeapSession)
+    }
+}
+
+/// What LiveMemory and HeapSession are answered: 0 OK, 1 FULL, 2 REFUSED (as Given); with OK, the two handles each says.
+///
+/// Its handles, in order: memory, channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    pub status: u8,
+}
+
+impl Kept {
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Kept { status })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -197,6 +283,8 @@ pub enum Request {
     Ping(Ping),
     Heap(Heap),
     Piece(Piece),
+    LiveMemory(LiveMemory),
+    HeapSession(HeapSession),
 }
 
 impl Request {
@@ -208,6 +296,8 @@ impl Request {
             Ping::OP => Ping::decode(message).map(Request::Ping),
             Heap::OP => Heap::decode(message).map(Request::Heap),
             Piece::OP => Piece::decode(message).map(Request::Piece),
+            LiveMemory::OP => LiveMemory::decode(message).map(Request::LiveMemory),
+            HeapSession::OP => HeapSession::decode(message).map(Request::HeapSession),
             _ => None,
         }
     }
@@ -249,5 +339,19 @@ mod written_tests {
         assert_eq!(Piece::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Piece(sent)));
         assert_eq!(Piece::decode(&out[..n + 1]), None);
+        let sent = LiveMemory { size: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(LiveMemory::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::LiveMemory(sent)));
+        assert_eq!(LiveMemory::decode(&out[..n + 1]), None);
+        let sent = HeapSession;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(HeapSession::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::HeapSession(sent)));
+        assert_eq!(HeapSession::decode(&out[..n + 1]), None);
+        let sent = Kept { status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Kept::decode(&out[..n]), Some(sent));
+        assert_eq!(Kept::decode(&out[..n + 1]), None);
     }
 }
