@@ -1,0 +1,3 @@
+# ckeys (kernel-keyring-1): taaj/keys.h checked - the kernel signing
+# key kept by keyd, reached through keyring.admin alone.
+uses keyring.admin

@@ -318,6 +318,10 @@ struct Key {
     /// HOST_SIGNED_MAX bytes, each recorded for Fresh, and gives its
     /// public key; nothing else.
     host_only: bool,
+    /// A kernel signing key (kernel-keyring-1): kept in the system ring by
+    /// a `kernel.` name (keyring::signs_memory), opened or made on
+    /// keyring.admin. Only such a key takes SignMemory.
+    memory_signer: bool,
 }
 
 /// Why the TPM's copy did not do what was asked (k182-3).
@@ -420,7 +424,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, memory_signer: false });
         Ok(())
     }
 
@@ -699,6 +703,9 @@ impl Keyd {
                     (Some(kind), Some((ring, disk))) => ring.make_kept::<Chosen>(name, kind, disk, &mut TaajRandom).map(|secret| (kind, secret, origin)),
                 };
                 used_key = self.handed_as(made, key_channel, reply, scope);
+                if scope == Scope::Admin && reply.first() == Some(&OK) && keyring::signs_memory(name) {
+                    self.mark_memory_signer(key_channel);
+                }
                 if used_key && !name.is_empty() {
                     println!("[keyd] made {}, a {} key{}", name, Kind::from_u8(kind).map_or("?", Kind::name), Self::whose(scope));
                     woken = true;
@@ -769,6 +776,9 @@ impl Keyd {
                     }
                 });
                 used_key = self.handed_as(opened, key_channel, reply, scope);
+                if scope == Scope::Admin && reply.first() == Some(&OK) && keyring::signs_memory(name) {
+                    self.mark_memory_signer(key_channel);
+                }
             }
             Some(protocol::Request::List(_)) if keeps => match self.parts(scope).map(|(ring, disk)| ring.names(disk)) {
                 Some(Ok(names)) => {
@@ -1171,6 +1181,16 @@ impl Keyd {
         self.handed_as(made, channel, reply, Scope::Plain)
     }
 
+    /// The key just handed out on `channel` (kernel-keyring-1) takes
+    /// SignMemory: one of the system ring's kernel signing keys, had on
+    /// keyring.admin.
+    fn mark_memory_signer(&mut self, channel: Option<Handle>) {
+        let Some(channel) = channel else { return };
+        if let Some(key) = self.keys.iter_mut().flatten().find(|key| key.channel == channel && key.origin == Origin::System) {
+            key.memory_signer = true;
+        }
+    }
+
     /// As `handed`, the key marked by the narrow channel it was had on:
     /// a volume's alone on keyring.volumes, a host key's alone on
     /// keyring.host (keyhost-1).
@@ -1243,6 +1263,37 @@ impl Keyd {
                 }
                 return;
             }
+        }
+        // SignMemory (kernel-keyring-1): a kernel signing key's signature of
+        // a memory object's first `length` bytes. `new_channel` is the
+        // object here, closed whatever the answer.
+        if let Some(protocol::Request::SignMemory(protocol::SignMemory { length })) = protocol::Request::decode(message) {
+            let answer = if kind != Kind::Sign {
+                Err((status(Error::WrongKind), &b""[..]))
+            } else if !key.memory_signer {
+                Err((REFUSED, &b"SignMemory is a kernel signing key's: kept in the system ring as kernel.*, had on keyring.admin"[..]))
+            } else {
+                match new_channel {
+                    Some(memory) => copied(memory, length),
+                    None => Err((REFUSED, &b"no memory object to sign"[..])),
+                }
+            };
+            if let Some(memory) = new_channel {
+                let _ = taaj::close(memory);
+            }
+            match answer {
+                Ok(copy) => {
+                    let signature = keyring::sign::<Chosen>(&key.secret, &copy);
+                    println!("[keyd] signed {} bytes with a kernel signing key", copy.len());
+                    reply.push(OK);
+                    reply.extend_from_slice(&signature);
+                }
+                Err((code, why)) => {
+                    reply.push(code);
+                    reply.extend_from_slice(why);
+                }
+            }
+            return;
         }
         let result: Result<Vec<u8>, Error> = match protocol::Request::decode(message) {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
@@ -1319,6 +1370,39 @@ fn is_volume_aad(aad: &[u8]) -> bool {
 fn gone(answer: Handle) -> bool {
     let mut nothing = [0u8; 1];
     matches!(taaj::poll(&[answer]), Ok(Some(_))) && taaj::receive(answer, &mut nothing, &mut []).is_err()
+}
+
+/// SignMemory's message (kernel-keyring-1): the first `length` bytes of
+/// `memory`, copied into keyd's own memory - and only the copy is
+/// signed. Never sign from the client's object itself: Ed25519 reads
+/// its message twice (the nonce r = H(prefix || M), then k = H(R || A ||
+/// M)), and a client that still holds the object writable could change
+/// M between those reads. Two signatures with the same r and different
+/// k give the secret away: a = (S1 - S2) / (k1 - k2). A read-only
+/// mapping here would not stop it - the client's own mapping is still
+/// writable. A copy is one message, whatever the client does after.
+/// LENGTH for 0 bytes, more than SIGN_MEMORY_MAX, or past the object's
+/// end; REFUSED for a handle keyd cannot read as memory, or no room.
+fn copied(memory: Handle, length: u64) -> Result<Vec<u8>, (u8, &'static [u8])> {
+    if length == 0 || length > keyring::SIGN_MEMORY_MAX {
+        return Err((status(Error::Length), b"SignMemory signs 1 byte to 64 MiB"));
+    }
+    match taaj::memory_size(memory) {
+        Ok(size) if size >= length => {}
+        Ok(_) => return Err((status(Error::Length), b"past the memory object's end")),
+        Err(_) => return Err((REFUSED, b"not a memory object keyd may read")),
+    }
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(length as usize).is_err() {
+        return Err((REFUSED, b"no room in keyd for a copy that long"));
+    }
+    copy.resize(length as usize, 0);
+    for (n, piece) in copy.chunks_mut(abi::MEMORY_COPY_MAX as usize).enumerate() {
+        if taaj::memory_read_or_map(memory, n as u64 * abi::MEMORY_COPY_MAX, piece).is_err() {
+            return Err((REFUSED, b"not a memory object keyd may read"));
+        }
+    }
+    Ok(copy)
 }
 
 fn main() -> i64 {

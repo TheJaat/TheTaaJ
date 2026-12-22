@@ -1036,6 +1036,19 @@ fn host_keys_are_sign_keys_named_host() {
 }
 
 #[test]
+fn kernel_signing_keys_are_named_kernel() {
+    // kernel-keyring-1: the names whose kept keys sign memory objects.
+    assert!(signs_memory("kernel.sign"));
+    assert!(signs_memory("kernel.test-2"));
+    assert!(!signs_memory("kernel."));
+    assert!(!signs_memory("kernel"));
+    assert!(!signs_memory("kernelsign"));
+    assert!(!signs_memory("host.kernel"));
+    assert!(!signs_memory("kernel.Bad"));
+    assert_eq!(SIGN_MEMORY_MAX, 64 << 20);
+}
+
+#[test]
 fn a_host_signature_is_fresh_once_within_its_time() {
     let mut signed = HostSigned::new(100);
     let h = [7u8; 32];

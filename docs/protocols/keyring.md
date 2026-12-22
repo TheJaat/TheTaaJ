@@ -1,6 +1,6 @@
 # The `keyring` protocol
 
-*Version 8. Written by `tools/idl` from `idl/keyring.idl`.*
+*Version 9. Written by `tools/idl` from `idl/keyring.idl`.*
 
 The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring; since version 2 it also takes a key in from outside (Import, K184, tfs-crypt-4), and answers when the ring is unlocked (WaitUnlocked). A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive, Describe and SignBlock. Kinds: 1 seal, 2 sign (Ed25519), 3 derive, and since version 2 (keyring-pq-1) 4 sign-hybrid (Ed25519 and ML-DSA-65, which signs only blocks). Version 2 is one version for keyring-pq-1's SignBlock (22) and tfs-crypt-4's Import (23) and WaitUnlocked (24), neither released alone. Version 3 (users-4, K108) gives each user a ring of their own: Session (25), Rewrap (26) and Retire (27), on keyring.admin. Version 4 (k182-3, K182) keeps the system ring's master key a second time, sealed to the TPM's PCRs, where there is a TPM and keyring.admin asks: TpmSeal (28), TpmForget (29) and TpmUnlock (30), on keyring.admin; users' rings are never sealed to it. Version 4 is one version for k182-3 and k245-keyd-1 (K245's resume after log-in, MaK-WSL's design): HibernateUser (31) and WaitUser (32), on keyring.hibernate only, for the hibernated session's user's own ring. Version 5 (k184-2, K184): VolumeKey (33), on keyring.admin, the key a user's files on a TaajFS volume are sealed with. Version 7 (logind-2, K185): Join (36), on keyring.admin, a second session channel to a user's ring while it is unlocked - for a log-in from another machine, which has no password to unlock it with. Version 8 (keyhost-1, K185 step 7): keyring.host, a third narrow channel beside keyring.volumes, for the machine's sshd - on it Open and Make reach only the system ring's Ed25519 keys named `host.*`, a key so had answers only Sign (of at most 64 bytes, each recorded for 2 minutes) and Public, and WaitUnlocked and State are answered as on keyring.admin; and Fresh (37), on keyring.admin, which says once whether such a key signed given bytes in those 2 minutes - logind's check that an SSH session id was signed by the machine's host key just now. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 
@@ -350,6 +350,17 @@ Since version 8 (keyhost-1, K185 step 7). keyring.admin's - logind's: answered O
 | 1 | h | bytes |
 
 Handles, in order: answer.
+
+## SignMemory (request 38)
+
+Since version 9 (kernel-keyring-1, M4: the kernel signed through the keyring). On a sign key's channel - a key kept in the system ring under a name starting `kernel.`, opened or made on keyring.admin: an Ed25519 signature (RFC 8032, plain, as kernel-sign writes) of the first `length` bytes of `memory`, a memory object the client gives with READ - for what is longer than Sign carries (a kernel). keyd copies those bytes into memory of its own before it signs, and signs the copy: Ed25519 reads the message twice, and a message the client changed in between would give two signatures with one nonce, which give the key away. `memory` is closed whatever the answer. Answered Answer with the 64 bytes; LENGTH if `length` is 0, over 64 MiB (keyring::SIGN_MEMORY_MAX), or past the object's end; REFUSED for any other key, or a handle that is not readable memory; WRONG_KIND for a key that does not sign.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 38 |
+| 1 | length | u64 |
+
+Handles, in order: answer, memory.
 
 ## WaitUnlocked (request 24)
 

@@ -998,6 +998,21 @@ impl Ring {
 /// whose names start with this - the host keys - and nothing else.
 pub const HOST_PREFIX: &str = "host.";
 
+/// The names of the kept keys that sign memory objects (kernel-keyring-1,
+/// M4): the kernel's signing keys, kept in the system ring. Only a key
+/// opened or made on keyring.admin by such a name takes SignMemory.
+pub const KERNEL_PREFIX: &str = "kernel.";
+
+/// The most a SignMemory signs (kernel-keyring-1): keyd copies it into
+/// its own memory first, so it is bounded. A kernel is about 12 MB.
+pub const SIGN_MEMORY_MAX: u64 = 64 << 20;
+
+/// Whether a kept key named `name`, opened or made on keyring.admin, may
+/// sign memory objects (kernel-keyring-1): a valid name after `kernel.`.
+pub fn signs_memory(name: &str) -> bool {
+    name.len() > KERNEL_PREFIX.len() && name.starts_with(KERNEL_PREFIX) && valid_name(name)
+}
+
 /// Whether keyring.host may open or make the kept key `name` of `kind`: a
 /// valid name after `host.`, and an Ed25519 signing key. A hybrid key is
 /// not one: SSH's host key signs the exchange hash itself, and a hybrid

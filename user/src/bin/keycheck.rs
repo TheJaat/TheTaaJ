@@ -18,7 +18,7 @@ extern crate alloc;
 use alloc::vec;
 use crypto::{Chosen, Suite};
 use pkg::signature::{BLOCK, BLOCK_HYBRID, PUBLIC_HYBRID};
-use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, HOST_SIGNED_MAX, LENGTH, LOCKED, NO_SUCH, REFUSED, WRONG_KIND};
+use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, HOST_SIGNED_MAX, LENGTH, LOCKED, NO_SUCH, REFUSED, SIGN_MEMORY_MAX, WRONG_KIND};
 use taaj::println;
 
 taaj::program!(main);
@@ -199,6 +199,7 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     volume_checks(checks, &kept, &kept_seal);
     let slot = keyd_volume_checks(checks, admin);
     host_checks(checks, ring, admin);
+    kernel_key_checks(checks, ring, admin);
     admin.forget("keycheck-hybrid").expect("forgotten");
     drop((kept_hybrid, hybrid_again));
 
@@ -267,6 +268,81 @@ const VOLUME_MASTER: &[u8; 32] = b"keyd-volume's master key, 32 b.!";
 /// keyd-volume slots (k184-rest-2): WrapVolume on keyring.admin, and
 /// UnwrapVolume there and on keyring.volumes - the same master key back,
 /// for this volume alone. The slot made, for the checks after `lock`.
+/// SignMemory (kernel-keyring-1, M4): a kernel signing key - kept in the
+/// system ring as `kernel.*`, had on keyring.admin - signs a memory
+/// object's bytes, plain Ed25519, the same as Sign of the same bytes; no
+/// other key does; and keyd signs a copy, so a client that changes the
+/// object while it asks never gets a signature of two messages at once.
+fn kernel_key_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
+    const SIZE: usize = 256 * 1024;
+    let key = admin.make_kept(Kind::Sign, "kernel.keycheck").expect("a kernel signing key made");
+    let public = key.public().expect("its public key");
+    let data: alloc::vec::Vec<u8> = (0..SIZE).map(|i| (i * 7 % 251) as u8).collect();
+    let memory = taaj::memory_create(SIZE as u64).expect("a memory object");
+    taaj::memory_write_or_map(memory, 0, &data[..SIZE / 2]).expect("its first half written");
+    taaj::memory_write_or_map(memory, (SIZE / 2) as u64, &data[SIZE / 2..]).expect("and its second");
+    let signature = key.sign_memory(memory, SIZE as u64).expect("256 KiB signed");
+    checks.check(Chosen::ed25519_verify(&public, &data, &signature).is_ok(), "SignMemory: a kernel key signs 256 KiB, and it verifies");
+    checks.check(key.sign_memory(memory, 1000).ok() == key.sign(&data[..1000]).ok(), "the first 1000 bytes the same as Sign signs them: plain Ed25519");
+    checks.check(refused(key.sign_memory(memory, 0), LENGTH), "0 bytes: LENGTH");
+    checks.check(refused(key.sign_memory(memory, SIGN_MEMORY_MAX + 1), LENGTH), "over 64 MiB: LENGTH");
+    let end = taaj::memory_size(memory).unwrap_or(SIZE as u64);
+    checks.check(refused(key.sign_memory(memory, end + 1), LENGTH), "past the object's end: LENGTH");
+    let plain = admin.make_kept(Kind::Sign, "keycheck-not-kernel").expect("a kept signing key not named kernel.");
+    checks.check(refused(plain.sign_memory(memory, 1000), REFUSED), "a kept key not named kernel. signs no memory");
+    let moment = ring.make(Kind::Sign).expect("a signing key for the moment");
+    checks.check(refused(moment.sign_memory(memory, 1000), REFUSED), "nor a key for the moment");
+    let seal = admin.make_kept(Kind::Seal, "kernel.keycheck-seal").expect("a sealing key named kernel.");
+    checks.check(refused(seal.sign_memory(memory, 1000), WRONG_KIND), "a kernel. key that does not sign: WRONG_KIND");
+    let again = admin.open("kernel.keycheck").expect("the kernel key opened again");
+    checks.check(again.sign_memory(memory, SIZE as u64).ok() == Some(signature), "opened again on keyring.admin, it signs the same");
+
+    // The object changed while keyd is asked: one byte flipped between
+    // two values, again and again, by another thread. A signature must
+    // verify for one of the two messages - never for neither, which a
+    // keyd signing from the object itself (Ed25519 reads it twice) could
+    // give, and two of those give the key away.
+    const AT: usize = 200_000;
+    let (one, two) = (data[AT], data[AT] ^ 0xff);
+    let mut second = data.clone();
+    second[AT] = two;
+    let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let flips = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+    let writer = {
+        let (stop, flips) = (stop.clone(), flips.clone());
+        taaj::thread::spawn(move || {
+            while !stop.load(core::sync::atomic::Ordering::Relaxed) {
+                for byte in [two, one] {
+                    let _ = taaj::memory_write_or_map(memory, AT as u64, &[byte]);
+                }
+                flips.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .expect("a writer thread")
+    };
+    let (mut first_seen, mut second_seen, mut neither) = (0, 0, 0);
+    for _ in 0..30 {
+        match key.sign_memory(memory, SIZE as u64) {
+            Ok(signature) if Chosen::ed25519_verify(&public, &data, &signature).is_ok() => first_seen += 1,
+            Ok(signature) if Chosen::ed25519_verify(&public, &second, &signature).is_ok() => second_seen += 1,
+            _ => neither += 1,
+        }
+    }
+    stop.store(true, core::sync::atomic::Ordering::Relaxed);
+    writer.join();
+    println!(
+        "keycheck: SignMemory while another thread flipped a byte {} times: {first_seen} signatures of the one message, {second_seen} of the other, {neither} of neither",
+        flips.load(core::sync::atomic::Ordering::Relaxed)
+    );
+    checks.check(neither == 0, "signed while changed: each signature is of one whole message, never of two");
+    let _ = taaj::close(memory);
+    drop((key, again, plain, moment, seal));
+    for name in ["kernel.keycheck", "kernel.keycheck-seal", "keycheck-not-kernel"] {
+        admin.forget(name).expect("the kernel checks' keys forgotten");
+    }
+}
+
+
 /// keyring.host (keyhost-1, K185 step 7), on the machine: what the
 /// machine's sshd may do with it, what it may not, and keyring.admin's
 /// Fresh, which logind asks. keyd's own tests check the record
