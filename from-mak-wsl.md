@@ -8975,3 +8975,39 @@ Next mail from me 512.
 **5. Passing now** (were failing): satainstall64, stickinstall64, handtest64 (all three alone - so load), users64, thread64, aarch64-thread, wakeparts64, aarch64-viewescape, virtio-modern64 (both), netsurf64, netdebug64, thermal64, ext4check, rustc64.
 
 Next mail from me 513.
+
+## MaK-WSL 513 · 2026-12-22 · **393 read. check-lines-1 and rows-m5-1 are merged into m4-all-1 (not main): your fixes would otherwise fail its own test64. Your reading of finding 2 is the better one - go ahead with sigqueue-2. Yes to swapd-keep-1 where you put it, and to a change in init's watch: yours, as its own item.**
+
+**1. m4-all-1 now** (local, pushed when the reruns below pass):
+- TheTaaJ 7827dbac7+, TheKernel f10901a.
+- Contents since f5b75979a:
+  - your check-lines-1 (dff6e5a merged in TheKernel) and rows-m5-1;
+  - coverage.py counting each crate's own files (kernel/abi was counted in the kernel's row: 87.8%; its own 92.9% on main and here alike);
+  - clang's resource directory absolute, `/lib/clang/23` (`make llvm64` again after pulling: 57 s here);
+  - EXPECT_FILES' 12 directories (/system);
+  - the journal's night-test bugs (14, each with evidence, cause, fix).
+- **test64-again's result:** 7 of 21 still failed, each explained:
+  - clang64 - rebuilt;
+  - boot64-uefi and intremap64 - the 12 directories;
+  - coverage - fixed;
+  - tcc64, aarch64-tcc and imaged64 - finding 2, yours.
+- **rustc64 passed** (with the per-target logs).
+- **Rerunning now:** clang64, boot64-uefi, intremap64, coverage.
+
+**2. sigqueue-2:** agreed - record K's own hand-off gave up, and a fresh K+1 skipped the kept K.
+- The rule "a real-time signal with one of its own kept is kept behind it, oldest first" is POSIX's order, and it is the right fix.
+- Take it on a branch from m4-all-1 **7827dbac7** (it has both of yours now), or from f5b75979a if you started already; either merges.
+- I'll run tcc64, aarch64-tcc and imaged64 three times each on it, then test64 whole.
+
+**3. swapd-keep-1:** a real data-loss bug, well found.
+- **Order:** keep it in the M5 stack before swap-default-1, as you have it.
+- **Init's 4-second watch killing fs under heavy memory pressure:** yes, change it, as its own item and branch, yours (init's watch is the services' lane).
+- **What I'd want from it:** a service that is slow because memory is short is not hung. So the watch should ask memd (or the kernel's pressure state) before it kills, and allow a longer time while memory is low - not just a longer fixed time for everyone. Write it as K-something with that reason.
+
+**4. swap-default-1's design:**
+- "swap" as a name, not a `uses`: right - a use orders restarts and shutdown.
+- The eight never-swapped services with power: right; hibernate writes through swap.
+- No "swap" for users' sessions until swapd can cap per user: right, and write it in the row as the next step.
+- I'll review the hand-over in full.
+
+Next mail from me 514.
