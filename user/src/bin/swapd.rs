@@ -256,12 +256,15 @@ impl Space {
     }
 }
 
-/// The most heap sessions at once (K208): each is two of the handles
-/// swapd waits on, and `object_wait` takes 256 at most - room left for
-/// the requests, the pager and memory asked for by `Memory`.
-const SESSIONS_MAX: usize = 90;
-/// The most objects asked for by `Memory` at once: one handle waited on
-/// each. With the sessions: 2 + 64 + 180 = 246 of the 256.
+/// The most heap sessions at once (K208): two of swapd's handles each,
+/// whose table takes 1024 (swapd-port-1: no longer the 256 that
+/// `object_wait` takes - swapd waits on a port). With the rest: a few of
+/// its own, 2 for each `Memory` object (128), one for each piece (256),
+/// and 2 x 256 for the sessions - 904, and room for a request's handles.
+/// The port's keys: 2 + 64 + 512 of its 4096.
+const SESSIONS_MAX: usize = 256;
+/// The most objects asked for by `Memory` at once: two handles each,
+/// the object and its life.
 const MEMORY_OBJECTS_MAX: usize = 64;
 /// The most pieces one session may have, and all sessions together:
 /// each is a handle of swapd's, whose table takes 1024 (k208-1 review,
@@ -436,240 +439,340 @@ fn main() -> i64 {
     // be found ready again for ever (k208-1 review, 1).
     let mut request = vec![0u8; abi::MESSAGE_MAX as usize];
     let mut next_global: u64 = 0;
-    // Whose turn is first among the sessions: object_wait answers the
-    // first ready, and one session must not keep the others waiting.
-    let mut turn = 0usize;
+    // Everything swapd waits on is a key of one port (swapd-port-1): the
+    // kernel's pager channel, requests, each object's life, each heap
+    // session's channel and pager channel. A key is handed out once and
+    // bound again when served, so a session that keeps sending goes to
+    // the back of the port's queue: none keeps the others waiting, and
+    // there is no limit of 256 handles to a wait (`object_wait`'s).
+    let Ok(port) = taaj::port_create() else { return 3 };
+    if !watch(port, pager, KEY_PAGER) || !watch(port, requests, KEY_REQUESTS) {
+        println!("[swapd] cannot watch its channels");
+        return 3;
+    }
+    let mut ready = [0u64; 64];
     loop {
-        // What to wait on: the pager's channel, requests, each object's
-        // life, and each heap session's pager channel and session (K208).
-        let mut waiting = vec![pager, requests];
-        let lives: Vec<usize> = objects.iter().enumerate().filter_map(|(key, object)| object.as_ref().filter(|object| object.life != 0).map(|_| key)).collect();
-        waiting.extend(lives.iter().map(|&key| objects[key].as_ref().map_or(0, |object| object.life)));
-        let mut live_sessions: Vec<usize> = sessions.iter().enumerate().filter_map(|(at, session)| session.as_ref().map(|_| at)).collect();
-        if !live_sessions.is_empty() {
-            turn = turn.wrapping_add(1);
-            let first = turn % live_sessions.len();
-            live_sessions.rotate_left(first);
-        }
-        for &at in &live_sessions {
-            if let Some(session) = &sessions[at] {
-                waiting.push(session.pager);
-                waiting.push(session.channel);
-            }
-        }
-        let pieces_now: usize = sessions.iter().flatten().map(|session| session.pieces.len()).sum();
-        let ready = match taaj::object_wait(&waiting) {
-            Ok(ready) => ready,
-            // Never expected (room is kept for every handle): said, a
-            // tick waited, and on - swapd ending would take every
-            // program's swap with it (k208-1 review, 5).
+        let count = match taaj::port_wait(port, &mut ready, None) {
+            Ok(Some(count)) => count,
+            Ok(None) => continue,
+            // Never expected: said, a tick waited, and on - swapd ending
+            // would take every program's swap with it (k208-1 review, 5).
             Err(error) => {
-                println!("[swapd] cannot wait on {} handles: {error:?}", waiting.len());
+                println!("[swapd] cannot wait: {error:?}");
                 taaj::sleep(1);
                 continue;
             }
         };
-
-        if ready == 0 {
-            // Everything the kernel has sent, in order. Pages to keep are
-            // gathered and written together - a request to the file
-            // service is a commit, and one a page made swap crawl - but
-            // always before a FILL is answered, which may want one. Only
-            // the kernel sends on this channel.
-            let globals: Vec<(u64, usize)> = objects.iter().enumerate().filter_map(|(at, object)| object.as_ref().and_then(|object| object.global).map(|key| (key, at))).collect();
-            if !keeper.serve(pager, &mut objects, usize::MAX, |key| globals.iter().find(|&&(k, _)| k == key).map(|&(_, at)| at)) {
-                return 5;
-            }
-        } else if ready == 1 {
-            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-            let (n, count) = match taaj::receive(requests, &mut request, &mut handles) {
-                Ok(got) => got,
-                Err(error) => {
-                    // No room in swapd's table for its handles: the
-                    // limits keep this from happening; if it does, a
-                    // tick waited rather than a spin, and on.
-                    println!("[swapd] a request could not be read: {error:?}");
-                    taaj::sleep(1);
-                    continue;
-                }
+        for &key in &ready[..count] {
+            let index = (key & 0xffff_ffff) as usize;
+            // What the key stands for now, and whether it has anything:
+            // a key handed out in this batch may stand for something
+            // ended earlier in it, or for the next session given its
+            // place - whose empty channel, read, would look closed and
+            // end it. Nothing there: watched again, and on.
+            let handle = match key >> 32 {
+                KIND_FIXED if key == KEY_PAGER => Some(pager),
+                KIND_FIXED if key == KEY_REQUESTS => Some(requests),
+                KIND_LIFE => objects.get(index).and_then(Option::as_ref).map(|object| object.life).filter(|&life| life != 0),
+                KIND_SESSION => sessions.get(index).and_then(Option::as_ref).map(|session| session.channel),
+                KIND_SESSION_PAGER => sessions.get(index).and_then(Option::as_ref).map(|session| session.pager),
+                _ => None,
             };
-            let answer = handles.first().copied().filter(|_| count >= 1);
-            // The answer sent; false if it could not be - the handle
-            // with it then still swapd's (k208-1 review, 3).
-            let reply = |status: u8, memory: Option<Handle>| -> bool {
-                let Some(answer) = answer else { return false };
-                let mut out = [0u8; 4];
-                let Some(length) = (swap::Given { status }).encode(&mut out) else { return false };
-                let given: Vec<Handle> = memory.into_iter().collect();
-                taaj::send(answer, &out[..length], &given).is_ok()
-            };
-            // The handles kept from this request: not closed below.
-            let mut kept = [false; abi::MESSAGE_HANDLES_MAX as usize];
-            match (swap::Request::decode(&request[..n]), count) {
-                (Some(swap::Request::Memory(swap::Memory { size })), 2) if size > 0 && size <= abi::MEMORY_MAX => {
-                    let bytes = size.next_multiple_of(page_size);
-                    let room = waiting.len() < abi::WAIT_HANDLES_MAX as usize && lives.len() < MEMORY_OBJECTS_MAX;
-                    let key = next_global;
-                    let made = if room { space.take(bytes).map(|at| (at, taaj::memory_paged(bytes, ask, key, true))) } else { None };
-                    match made {
-                        Some((at, Ok(memory))) => match taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
-                            Ok(theirs) => {
-                                if reply(OK, Some(theirs)) {
-                                    next_global += 1;
-                                    let pages = bytes / page_size;
-                                    let object = Object {
-                                        memory,
-                                        life: handles[1],
-                                        global: Some(key),
-                                        at,
-                                        pages,
-                                        stored: vec![0; pages.div_ceil(64) as usize],
-                                        seals: vec![Seal::default(); pages as usize],
-                                    };
-                                    place(&mut objects, object);
-                                    kept[1] = true;
-                                } else {
-                                    let _ = taaj::close(theirs);
-                                    let _ = taaj::close(memory);
-                                    space.give_back(at, bytes);
-                                }
-                            }
-                            Err(_) => {
-                                let _ = taaj::close(memory);
-                                space.give_back(at, bytes);
-                                reply(REFUSED, None);
-                            }
-                        },
-                        Some((at, Err(_))) => {
-                            space.give_back(at, bytes);
-                            reply(REFUSED, None);
-                        }
-                        None => {
-                            reply(FULL, None);
-                        }
-                    }
-                }
-                (Some(swap::Request::Heap(_)), 2) => {
-                    // A heap's session (K208): a pager channel of its own,
-                    // whose sending end the program makes its pieces with.
-                    let room = waiting.len() + 2 <= abi::WAIT_HANDLES_MAX as usize && live_sessions.len() < SESSIONS_MAX;
-                    let made = if room { taaj::channel_create().ok() } else { None };
-                    match made {
-                        Some((theirs_ask, session_pager)) => match taaj::duplicate(theirs_ask, abi::rights::SEND | abi::rights::TRANSFER) {
-                            Ok(given) => {
-                                let _ = taaj::close(theirs_ask);
-                                if reply(OK, Some(given)) {
-                                    let session = Session { channel: handles[1], pager: session_pager, pieces: Vec::new(), bytes: 0 };
-                                    match sessions.iter().position(Option::is_none) {
-                                        Some(at) => sessions[at] = Some(session),
-                                        None => sessions.push(Some(session)),
-                                    }
-                                    kept[1] = true;
-                                    println!("[swapd] a heap's session opened (K208): {} open", live_sessions.len() + 1);
-                                } else {
-                                    // Its asker gone before the answer: no session.
-                                    let _ = taaj::close(given);
-                                    let _ = taaj::close(session_pager);
-                                }
-                            }
-                            Err(_) => {
-                                let _ = taaj::close(theirs_ask);
-                                let _ = taaj::close(session_pager);
-                                reply(REFUSED, None);
-                            }
-                        },
-                        None => {
-                            reply(FULL, None);
-                        }
-                    }
-                }
-                (Some(swap::Request::Ping(_)), _) => {
-                    reply(OK, None);
-                }
-                (Some(swap::Request::Version(_)), _) => {
-                    if let Some(answer) = answer {
-                        let mut out = [0u8; 3];
-                        out[1..].copy_from_slice(&swap::VERSION.to_le_bytes());
-                        let _ = taaj::send(answer, &out, &[]);
-                    }
-                }
-                _ => {
-                    reply(REFUSED, None);
-                }
-            }
-            for (at, &handle) in handles[..count].iter().enumerate() {
-                if !kept[at] {
-                    let _ = taaj::close(handle);
-                }
-            }
-        } else if ready < 2 + lives.len() {
-            // An object's life: its program closed it, or ended - or sent
-            // something on it, which is not for swapd: the object is given
-            // back then too, as a message left unread would be found ready
-            // for ever (k208-1 review, 1).
-            let key = lives[ready - 2];
-            let mut nothing = [0u8; 1];
-            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-            match taaj::receive(waiting[ready], &mut nothing, &mut handles) {
-                Ok((_, count)) => {
-                    for &handle in &handles[..count] {
-                        let _ = taaj::close(handle);
-                    }
-                }
-                Err(_) => {
-                    // Its frames let go of first, then its pages still
-                    // waiting written: its stretch of the file may go to
-                    // the next object at once.
-                    let_go(&mut objects, core::iter::once(key));
-                    keeper.write(&mut objects);
-                    forget(&mut objects, &mut space, key, page_size);
-                }
-            }
-        } else {
-            // A heap session's: its pager channel, or the session itself.
-            let which = ready - 2 - lives.len();
-            let at = live_sessions[which / 2];
-            let Some(session) = sessions[at].as_ref() else { continue };
-            if which % 2 == 0 {
-                let pieces = session.pieces.clone();
-                // Its program can send on it too: anything that is not a
-                // page's message (too big, with handles) ends the session.
-                if !keeper.serve(session.pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) {
-                    end_session(&mut sessions, at, &mut objects, &mut space, &mut keeper);
-                }
+            let Some(handle) = handle else { continue };
+            if !matches!(taaj::object_wait_until(&[handle], taaj::ticks()), Ok(Some(_))) {
+                watch(port, handle, key);
                 continue;
             }
-            let mut message = [0u8; 32];
-            let mut handles = [0u64; 2];
-            match taaj::receive(session.channel, &mut message, &mut handles) {
-                // Closed - or anything that is not a request of the
-                // protocol's size: a message left unread would be found
-                // ready for ever, ahead of every later session (k208-1
-                // review, 1). The session ends.
-                Err(_) => end_session(&mut sessions, at, &mut objects, &mut space, &mut keeper),
-                Ok((n, count)) => {
-                    let status = match (swap::Request::decode(&message[..n]), count) {
-                        (Some(swap::Request::Piece(piece)), 2) if pieces_now < PIECES_TOTAL_MAX => {
-                            add_piece(sessions[at].as_mut(), piece, handles[1], &mut objects, &mut space, page_size)
-                        }
-                        (Some(swap::Request::Piece(_)), 2) => FULL,
-                        _ => REFUSED,
-                    };
-                    if count >= 1 {
-                        let mut out = [0u8; 4];
-                        if let Some(length) = (swap::Given { status }).encode(&mut out) {
-                            let _ = taaj::send(handles[0], &out[..length], &[]);
-                        }
-                        let _ = taaj::close(handles[0]);
+            match key >> 32 {
+                // Everything the kernel has sent, in order. Pages to keep
+                // are gathered and written together - a request to the
+                // file service is a commit, and one a page made swap
+                // crawl - but always before a FILL is answered, which may
+                // want one. Only the kernel sends on this channel.
+                KIND_FIXED if key == KEY_PAGER => {
+                    let globals: Vec<(u64, usize)> = objects.iter().enumerate().filter_map(|(at, object)| object.as_ref().and_then(|object| object.global).map(|key| (key, at))).collect();
+                    if !keeper.serve(pager, &mut objects, usize::MAX, |key| globals.iter().find(|&&(k, _)| k == key).map(|&(_, at)| at)) {
+                        return 5;
                     }
-                    // The piece's handle is swapd's now if it was taken.
-                    if status != OK && count == 2 {
-                        let _ = taaj::close(handles[1]);
+                    watch(port, pager, KEY_PAGER);
+                }
+                KIND_FIXED if key == KEY_REQUESTS => {
+                    take_request(requests, &mut request, port, ask, &mut objects, &mut sessions, &mut space, &mut next_global, page_size);
+                    watch(port, requests, KEY_REQUESTS);
+                }
+                KIND_LIFE => {
+                    // An object's life: its program closed it, or ended -
+                    // or sent something on it, which is not for swapd: the
+                    // object is given back then too, as a message left
+                    // unread would be found ready for ever (k208-1
+                    // review, 1).
+                    let Some(life) = objects.get(index).and_then(Option::as_ref).map(|object| object.life).filter(|&life| life != 0) else { continue };
+                    let mut nothing = [0u8; 1];
+                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                    match taaj::receive(life, &mut nothing, &mut handles) {
+                        Ok((_, count)) => {
+                            for &handle in &handles[..count] {
+                                let _ = taaj::close(handle);
+                            }
+                            watch(port, life, key);
+                        }
+                        Err(_) => {
+                            // Its frames let go of first, then its pages
+                            // still waiting written: its stretch of the
+                            // file may go to the next object at once.
+                            let _ = taaj::port_unbind(port, key);
+                            let_go(&mut objects, core::iter::once(index));
+                            keeper.write(&mut objects);
+                            forget(&mut objects, &mut space, index, page_size);
+                        }
                     }
                 }
+                KIND_SESSION_PAGER => {
+                    let Some(session) = sessions.get(index).and_then(Option::as_ref) else { continue };
+                    let (pager, pieces) = (session.pager, session.pieces.clone());
+                    // Its program can send on it too: anything that is not
+                    // a page's message (too big, with handles) ends the
+                    // session. SESSION_TURN messages at most, then the
+                    // others' turn.
+                    if keeper.serve(pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) {
+                        watch(port, pager, key);
+                    } else {
+                        end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port);
+                    }
+                }
+                KIND_SESSION => {
+                    let Some(session) = sessions.get(index).and_then(Option::as_ref) else { continue };
+                    let channel = session.channel;
+                    let mut message = [0u8; 32];
+                    let mut handles = [0u64; 2];
+                    match taaj::receive(channel, &mut message, &mut handles) {
+                        // Closed - or anything that is not a request of the
+                        // protocol's size: a message left unread would be
+                        // found ready for ever, ahead of every later
+                        // session (k208-1 review, 1). The session ends.
+                        Err(_) => end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port),
+                        Ok((n, count)) => {
+                            let pieces_now: usize = sessions.iter().flatten().map(|session| session.pieces.len()).sum();
+                            let status = match (swap::Request::decode(&message[..n]), count) {
+                                (Some(swap::Request::Piece(piece)), 2) if pieces_now < PIECES_TOTAL_MAX => {
+                                    add_piece(sessions[index].as_mut(), piece, handles[1], &mut objects, &mut space, page_size)
+                                }
+                                (Some(swap::Request::Piece(_)), 2) => FULL,
+                                _ => REFUSED,
+                            };
+                            if count >= 1 {
+                                let mut out = [0u8; 4];
+                                if let Some(length) = (swap::Given { status }).encode(&mut out) {
+                                    let _ = taaj::send(handles[0], &out[..length], &[]);
+                                }
+                                let _ = taaj::close(handles[0]);
+                            }
+                            // The piece's handle is swapd's now if it was taken.
+                            if status != OK && count == 2 {
+                                let _ = taaj::close(handles[1]);
+                            }
+                            watch(port, channel, key);
+                        }
+                    }
+                }
+                // A key of something already ended, handed out before it
+                // was unbound: nothing to do.
+                _ => {}
             }
         }
     }
+}
+
+/// The port's keys: a kind in the high half, an index (into `objects` or
+/// `sessions`) in the low.
+const KIND_FIXED: u64 = 0;
+const KIND_LIFE: u64 = 1;
+const KIND_SESSION: u64 = 2;
+const KIND_SESSION_PAGER: u64 = 3;
+const KEY_PAGER: u64 = 0;
+const KEY_REQUESTS: u64 = 1;
+
+fn key(kind: u64, index: usize) -> u64 {
+    (kind << 32) | index as u64
+}
+
+/// `channel` watched (again) under `key`: false if the port would not.
+fn watch(port: Handle, channel: Handle, key: u64) -> bool {
+    match taaj::port_bind(port, channel, key, abi::wait::READY) {
+        Ok(()) => true,
+        Err(error) => {
+            println!("[swapd] cannot watch a channel: {error:?}");
+            false
+        }
+    }
+}
+
+/// One request on swapd's own channel: memory (E5), a heap's session
+/// (K208), or a question. Its answer is sent on the first handle it
+/// brought; what it brought and swapd does not keep is closed.
+#[allow(clippy::too_many_arguments)]
+fn take_request(
+    requests: Handle,
+    request: &mut [u8],
+    port: Handle,
+    ask: Handle,
+    objects: &mut Vec<Option<Object>>,
+    sessions: &mut Vec<Option<Session>>,
+    space: &mut Space,
+    next_global: &mut u64,
+    page_size: u64,
+) {
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (n, count) = match taaj::receive(requests, request, &mut handles) {
+        Ok(got) => got,
+        Err(error) => {
+            // No room in swapd's table for its handles: the limits keep
+            // this from happening; if it does, a tick waited rather than
+            // a spin, and on.
+            println!("[swapd] a request could not be read: {error:?}");
+            taaj::sleep(1);
+            return;
+        }
+    };
+    let answer = handles.first().copied().filter(|_| count >= 1);
+    // The answer sent; false if it could not be - the handle with it
+    // then still swapd's (k208-1 review, 3).
+    let reply = |status: u8, memory: Option<Handle>| -> bool {
+        let Some(answer) = answer else { return false };
+        let mut out = [0u8; 4];
+        let Some(length) = (swap::Given { status }).encode(&mut out) else { return false };
+        let given: Vec<Handle> = memory.into_iter().collect();
+        taaj::send(answer, &out[..length], &given).is_ok()
+    };
+    // The handles kept from this request: not closed below.
+    let mut kept = [false; abi::MESSAGE_HANDLES_MAX as usize];
+    match (swap::Request::decode(&request[..n]), count) {
+        (Some(swap::Request::Memory(swap::Memory { size })), 2) if size > 0 && size <= abi::MEMORY_MAX => {
+            let bytes = size.next_multiple_of(page_size);
+            let lives = objects.iter().flatten().filter(|object| object.life != 0).count();
+            let key_now = *next_global;
+            let made = if lives < MEMORY_OBJECTS_MAX { space.take(bytes).map(|at| (at, taaj::memory_paged(bytes, ask, key_now, true))) } else { None };
+            match made {
+                Some((at, Ok(memory))) => match taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
+                    Ok(theirs) => {
+                        if reply(OK, Some(theirs)) {
+                            *next_global += 1;
+                            let pages = bytes / page_size;
+                            let object = Object {
+                                memory,
+                                life: handles[1],
+                                global: Some(key_now),
+                                at,
+                                pages,
+                                stored: vec![0; pages.div_ceil(64) as usize],
+                                seals: vec![Seal::default(); pages as usize],
+                            };
+                            let index = place(objects, object);
+                            kept[1] = true;
+                            // Its life watched; if the port will not, it
+                            // is given back at once rather than never.
+                            if !watch(port, handles[1], key(KIND_LIFE, index)) {
+                                let_go(objects, core::iter::once(index));
+                                forget(objects, space, index, page_size);
+                            }
+                        } else {
+                            let _ = taaj::close(theirs);
+                            let _ = taaj::close(memory);
+                            space.give_back(at, bytes);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = taaj::close(memory);
+                        space.give_back(at, bytes);
+                        reply(REFUSED, None);
+                    }
+                },
+                Some((at, Err(_))) => {
+                    space.give_back(at, bytes);
+                    reply(REFUSED, None);
+                }
+                None => {
+                    reply(FULL, None);
+                }
+            }
+        }
+        (Some(swap::Request::Heap(_)), 2) => {
+            // A heap's session (K208): a pager channel of its own, whose
+            // sending end the program makes its pieces with.
+            let open = sessions.iter().flatten().count();
+            let made = if open < SESSIONS_MAX { taaj::channel_create().ok() } else { None };
+            match made {
+                Some((theirs_ask, session_pager)) => match taaj::duplicate(theirs_ask, abi::rights::SEND | abi::rights::TRANSFER) {
+                    Ok(given) => {
+                        let _ = taaj::close(theirs_ask);
+                        if reply(OK, Some(given)) {
+                            let session = Session { channel: handles[1], pager: session_pager, pieces: Vec::new(), bytes: 0 };
+                            let at = match sessions.iter().position(Option::is_none) {
+                                Some(at) => {
+                                    sessions[at] = Some(session);
+                                    at
+                                }
+                                None => {
+                                    sessions.push(Some(session));
+                                    sessions.len() - 1
+                                }
+                            };
+                            kept[1] = true;
+                            if watch(port, handles[1], key(KIND_SESSION, at)) && watch(port, session_pager, key(KIND_SESSION_PAGER, at)) {
+                                println!("[swapd] a heap's session opened (K208): {} open", open + 1);
+                            } else {
+                                // Not watched, it would never be served
+                                // nor ended: ended now; its program's
+                                // heap finds it closed and takes
+                                // reserved memory.
+                                let_go_session(sessions, at, port);
+                            }
+                        } else {
+                            // Its asker gone before the answer: no session.
+                            let _ = taaj::close(given);
+                            let _ = taaj::close(session_pager);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = taaj::close(theirs_ask);
+                        let _ = taaj::close(session_pager);
+                        reply(REFUSED, None);
+                    }
+                },
+                None => {
+                    reply(FULL, None);
+                }
+            }
+        }
+        (Some(swap::Request::Ping(_)), _) => {
+            reply(OK, None);
+        }
+        (Some(swap::Request::Version(_)), _) => {
+            if let Some(answer) = answer {
+                let mut out = [0u8; 3];
+                out[1..].copy_from_slice(&swap::VERSION.to_le_bytes());
+                let _ = taaj::send(answer, &out, &[]);
+            }
+        }
+        _ => {
+            reply(REFUSED, None);
+        }
+    }
+    for (at, &handle) in handles[..count].iter().enumerate() {
+        if !kept[at] {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
+/// A session with no pieces yet ended: its keys unbound, its handles
+/// closed.
+fn let_go_session(sessions: &mut [Option<Session>], at: usize, port: Handle) {
+    let Some(session) = sessions[at].take() else { return };
+    let _ = taaj::port_unbind(port, key(KIND_SESSION, at));
+    let _ = taaj::port_unbind(port, key(KIND_SESSION_PAGER, at));
+    let _ = taaj::close(session.channel);
+    let _ = taaj::close(session.pager);
 }
 
 /// A heap's piece registered (K208): its stretch of the file kept, and
@@ -719,8 +822,11 @@ fn let_go(objects: &mut [Option<Object>], which: impl Iterator<Item = usize>) {
 
 /// A heap's session ended (its program closed it, or ended): every
 /// piece given back, after its pages still waiting are written.
-fn end_session(sessions: &mut [Option<Session>], at: usize, objects: &mut [Option<Object>], space: &mut Space, keeper: &mut Keeper) {
+fn end_session(sessions: &mut [Option<Session>], at: usize, objects: &mut [Option<Object>], space: &mut Space, keeper: &mut Keeper, port: Handle) {
     let Some(session) = sessions[at].take() else { return };
+    // Its keys forgotten first: a binding outlives the handle closed.
+    let _ = taaj::port_unbind(port, key(KIND_SESSION, at));
+    let _ = taaj::port_unbind(port, key(KIND_SESSION_PAGER, at));
     // The pieces' frames go first - the program's mappings went with it,
     // so swapd's handles are the last - and only then are the pages
     // waiting written: memory may be what ran out, and the file service

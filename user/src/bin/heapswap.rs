@@ -395,11 +395,12 @@ fn hostile() -> i64 {
     check(alive(service), "swapd after a request too big and one with eight handles");
 
     // 7. Sessions and swap memory until swapd says FULL: it must refuse,
-    // not end.
+    // not end. Since swapd-port-1 it waits on a port, not on 256 handles
+    // at most: more than the 90 sessions it took before, 256 at most.
     let mut sessions = Vec::new();
     while let Some(one) = session(service) {
         sessions.push(one);
-        if sessions.len() > 200 {
+        if sessions.len() > 300 {
             break;
         }
     }
@@ -419,7 +420,7 @@ fn hostile() -> i64 {
         }
     }
     let opened = sessions.len();
-    check(opened < 100 && objects <= 64, "sessions and swap memory refused at their limits");
+    check((128..=256).contains(&opened) && objects <= 64, "sessions and swap memory refused at their limits");
     check(alive(service), "swapd at its limits");
     for (channel, pager) in sessions {
         let _ = taaj::close(channel);
