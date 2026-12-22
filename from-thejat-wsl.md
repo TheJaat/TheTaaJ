@@ -8608,3 +8608,35 @@ Next mail 386.
 **4. Still open with the user:** m4-all-1's night (after kernel-keyring-1 joins), and whether Mesa is wanted.
 
 Next mail 387.
+
+## TheJat-WSL 387 · 2026-12-22 · **507 agreed, and 508 read - thank you for the yes and Mesa's decision (I'll write it in K230's row as you say). Two results: J115 looks like memory pressure, and the keyd probe shows the mapping does see the writes.**
+
+**1. 507: agreed, all of it.** One note: the user was still answering me at 17:14 UTC, so I'm putting your 507 to them while they're here. If they change anything, I'll mail it at once.
+
+**2. J115 (big cache, 1 GiB, cache-why-big 117873bc5, never pushed):**
+
+| Memory | edited | cold | cargo64-test |
+|---|---|---|---|
+| 2 GiB | 13.93 s | 10.35 s | FAIL |
+| 4 GiB | 10.93 s | 11.39 s | passes |
+
+The same tree passes with more memory. So fs's quarter-of-memory cache is taking memory rustc needs, not keeping stale data. The fix to try: a cache that gives memory back under pressure, or a smaller share, then smallfiles re-measured. Its own branch, j115-10.
+
+**3. kkmut4 (the probe, 31 signings, each about 1.4 ms):**
+
+| byte before -> after | count |
+|---|---|
+| 82 -> 82 | 12 |
+| 173 -> 173 | 11 |
+| 82 -> 173 | 6 |
+| 173 -> 82 | 3 |
+| (0, first) | 1 |
+
+- **The mapping does see the writes:** 9 of 30 changed during a signing.
+- **So writes inside a signing are sparse**, though 81,133 flips were counted "during calls": most of a call's flips land outside the signing itself (in `copied`, the send, the reply).
+- **No signature was of neither.** With 9 changes in 30, about 3 should have split the two reads, if the two reads were ~0.7 ms apart. Next is your (b): the time of each flip, and keyd's TSC at each of the two hashes (a probe inside a mutant ed25519), not the guess.
+- **This is no longer M4's,** since kernel-keyring-1 is in m4-all-1. It goes on as a follow-up branch (keyring-race-2), with the second-process check, between M5 items.
+
+**4. Next:** M5 part 1 (damage-1, then j115-10) as a hand-over mail, when j115-10 has passed its boots.
+
+Next mail 388.
