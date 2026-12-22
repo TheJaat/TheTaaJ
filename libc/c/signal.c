@@ -1486,7 +1486,8 @@ void __taaj_signal_dispatch(int signal, void *context)
     struct thread_signals *self = me();
     sigset_t one = bit(signal);
     uint32_t count = __atomic_fetch_add(&taken[signal], 1, __ATOMIC_SEQ_CST);
-    trace('D', signal, &info, count, 1, (load(&self->blocked) & one) != 0, __taaj_signals_must_wait());
+    trace('D', signal, &info, count, 1, ((load(&self->blocked) & one) != 0) | ((load(&self->retake) & one) != 0) * 2,
+          __taaj_signals_must_wait());
     /* Woken only if a thread waits on it. A wake is a system call, and
      * its way back to the program is where the kernel delivers the next
      * signal - before this one is blocked for its handler (`deliver`):

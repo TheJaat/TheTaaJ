@@ -82,6 +82,9 @@ extern uintptr_t __stack_chk_guard;
 #include <sys/param.h>
 #include <sys/times.h>
 #include <pwd.h>
+/* sigqueue-2-trace (never pushed). */
+void __taaj_signal_trace_reset(void);
+int __taaj_signal_trace_get(int i, char *what, int *value, unsigned *count, unsigned *taken_now, int *flags);
 
 static int checks;
 static int failures;
@@ -3045,6 +3048,7 @@ static void signal_infos(void)
     sigaddset(&usr1, SIGUSR1);
     sigprocmask(SIG_BLOCK, &rt, &old);
     infos_seen = 0;
+    __taaj_signal_trace_reset();
     int sent = 0;
     for (int i = 0; i < 5; i++)
         sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
@@ -3054,6 +3058,17 @@ static void signal_infos(void)
     int delivered = infos_after(5), in_order = 1;
     for (int i = 0; i < 5; i++)
         in_order &= info_signals[i] == SIGRTMIN && info_values[i] == i && info_codes[i] == SI_QUEUE;
+    if (!(delivered == 5 && in_order)) {
+        printf("clib: the 5: delivered %d, seen %d:", delivered, (int)infos_seen);
+        for (int i = 0; i < (int)infos_seen && i < 8; i++)
+            printf(" (%d %d %d)", info_signals[i], (int)info_values[i], info_codes[i]);
+        printf("\n");
+        char what;
+        int value, flags;
+        unsigned count, taken_now;
+        for (int i = 0; __taaj_signal_trace_get(i, &what, &value, &count, &taken_now, &flags); i++)
+            printf("clib: trace5 %d %c value %d count %u taken %u flags %03d\n", i, what, value, count, taken_now, flags);
+    }
     check(delivered == 5 && in_order, "unblocked: 5 SIGRTMIN delivered, each with its value, in order");
     usleep(50000);
     check(infos_seen == 5, "and no more than 5");
@@ -3530,8 +3545,6 @@ static void signal_queues_again(void)
 void __taaj_signal_refuse(int refuse);
 int __taaj_signal_handing_off(void);
 unsigned __taaj_signal_waits_begun(void);
-void __taaj_signal_trace_reset(void);
-int __taaj_signal_trace_get(int i, char *what, int *value, unsigned *count, unsigned *taken_now, int *flags);
 
 static volatile int refuser_step;
 static volatile int64_t refuser_target;
