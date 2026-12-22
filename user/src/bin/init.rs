@@ -2758,9 +2758,13 @@ fn main() -> i64 {
             program => program,
         };
         let present = file.runs(holds);
-        // Its channel to the registry, if it asks for names - "swap",
-        // for its heap, counts (swap-default-1).
-        let names = if file.uses.is_empty() && !file.swap { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Its channel to the registry, if it asks for names. Not for
+        // "swap" alone (swap-default-1): the registry waits on every
+        // namespace's channel at once, and the kernel waits on 32
+        // things at most - a namespace for each of the 40 services
+        // left it too many (NAMESPACES_MAX), registrations dropped
+        // and the registry stopped as unanswering, again and again.
+        let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         let mut hold = None;
@@ -2870,6 +2874,7 @@ fn main() -> i64 {
             // "swap" for its heap (swap-default-1) unless its file says
             // `swap no`: a name, not a use - a use also orders restarts
             // after a resume, and swapd's would restart every service.
+            // Only in a namespace it has for its other names (above).
             if service.file.swap && !names.contains(&"swap") {
                 names.push("swap");
             }

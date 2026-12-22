@@ -165,9 +165,9 @@ include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
 /// The names `name`'s manifest gives it: each as (its name for it, the
 /// registry's). None if it has none, or one the shell cannot read. With
 /// them "swap", for its heap (swap-default-1), unless the manifest says
-/// `swap no` - a program with no manifest too.
+/// `swap no`.
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
-    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return alloc::vec![servicefile::SWAP_NAME] };
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
     let Ok(mut names) = servicefile::manifest(text) else { return Vec::new() };
     if servicefile::swaps(text) {
         with_swap(&mut names);
@@ -175,9 +175,14 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
     names
 }
 
-/// "swap" added to `names`, if not there (swap-default-1).
+/// "swap" added to `names`, if they are not empty and it is not there
+/// (swap-default-1). Never to none: each program given names has a
+/// namespace of its own in the registry while it runs, and the registry
+/// holds at most NAMESPACES_MAX (30: it waits on all their channels at
+/// once, and the kernel on 32 things at most) - one for every program
+/// run would fill it. A program given no names keeps its heap reserved.
 fn with_swap(names: &mut Vec<(&'static str, &'static str)>) {
-    if !names.iter().any(|&(name, _)| name == servicefile::SWAP_NAME.0) {
+    if !names.is_empty() && !names.iter().any(|&(name, _)| name == servicefile::SWAP_NAME.0) {
         names.push(servicefile::SWAP_NAME);
     }
 }
