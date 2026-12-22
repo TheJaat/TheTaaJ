@@ -158,8 +158,9 @@ fn hold_suspends() -> Option<Handle> {
 /// loop holds it down and gives the pages back (`discard_pages`).
 fn cache_blocks() -> usize {
     const LEAST: usize = (1 << 20) / BLOCK_SIZE;
-    const MOST: usize = (16 << 20) / BLOCK_SIZE;
-    let share = taaj::memory_limit(0) / 32 / BLOCK_SIZE as u64;
+    // EXPERIMENT (cache-why-1): j115-9's size, a quarter up to 1 GiB.
+    const MOST: usize = (1 << 30) / BLOCK_SIZE;
+    let share = taaj::memory_limit(0) / 4 / BLOCK_SIZE as u64;
     usize::try_from(share).unwrap_or(MOST).clamp(LEAST, MOST)
 }
 
