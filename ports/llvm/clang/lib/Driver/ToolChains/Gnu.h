@@ -136,6 +136,19 @@ public:
                            llvm::opt::ArgStringList &CmdArgs) const override;
 };
 } // end namespace gcc
+
+#if defined(__TAAJ__)
+/// TheTaaJ: the link job of a program or library for TheTaaJ (Gnu.cpp,
+/// TaajLinker's comment says what it links): TaajLinker's for every link
+/// on x86_64, and the bare-metal linker's on AArch64 for a dynamic one
+/// (-pie or -shared), whose static links stay the bare-metal ones.
+namespace taaj {
+bool isDynamicLink(const llvm::opt::ArgList &Args);
+void constructLinkJob(const Tool &Linker, Compilation &C, const JobAction &JA,
+                      const InputInfo &Output, const InputInfoList &Inputs,
+                      const llvm::opt::ArgList &Args);
+} // end namespace taaj
+#endif
 } // end namespace tools
 
 namespace toolchains {

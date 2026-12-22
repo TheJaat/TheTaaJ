@@ -3072,15 +3072,80 @@ Tool *Generic_GCC::buildAssembler() const {
 }
 
 #if defined(__TAAJ__)
+bool tools::taaj::isDynamicLink(const llvm::opt::ArgList &Args) {
+  return (Args.hasArg(options::OPT_shared) ||
+          Args.hasFlag(options::OPT_pie, options::OPT_no_pie, false)) &&
+         !Args.hasArg(options::OPT_static);
+}
+
+void tools::taaj::constructLinkJob(const Tool &Linker, Compilation &C,
+                                   const JobAction &JA,
+                                   const InputInfo &Output,
+                                   const InputInfoList &Inputs,
+                                   const llvm::opt::ArgList &Args) {
+  // What it links, and why: TaajLinker's comment, below.
+  const ToolChain &TC = Linker.getToolChain();
+  ArgStringList CmdArgs;
+  const bool Static = Args.hasArg(options::OPT_static);
+  const bool Shared = Args.hasArg(options::OPT_shared);
+  const bool Dynamic = isDynamicLink(Args);
+  if (Dynamic) {
+    CmdArgs.push_back(Shared ? "-shared" : "-pie");
+    CmdArgs.push_back("-z");
+    CmdArgs.push_back("now");
+  }
+  if (Args.hasArg(options::OPT_rdynamic) && !Shared)
+    CmdArgs.push_back("--export-dynamic");
+  tools::AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+  if (Static)
+    CmdArgs.push_back("-Bstatic");
+  Args.addAllArgs(CmdArgs, {options::OPT_L, options::OPT_T_Group,
+                            options::OPT_s, options::OPT_t, options::OPT_r});
+  if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
+    if (Dynamic) {
+      const std::string Lib = TC.getDriver().SysRoot + "/system/lib";
+      CmdArgs.push_back(Args.MakeArgString(
+          Lib + (Shared ? "/library_note.o" : "/libc_nonshared.a")));
+      CmdArgs.push_back(Args.MakeArgString("-L" + Lib));
+    } else {
+      CmdArgs.push_back(
+          Args.MakeArgString("-L" + TC.getDriver().SysRoot + "/lib"));
+      CmdArgs.push_back("-Bstatic");
+    }
+    CmdArgs.push_back("-lc");
+  }
+  CmdArgs.push_back("-o");
+  CmdArgs.push_back(Output.getFilename());
+  C.addCommand(std::make_unique<Command>(
+      JA, Linker, ResponseFileSupport::AtFileCurCP(),
+      Args.MakeArgString(TC.GetLinkerPath()), CmdArgs, Inputs, Output));
+}
+
 namespace {
 // TheTaaJ: a program for a machine with no operating system in its
 // triple (x86_64-unknown-none-elf, TheTaaJ's own x86_64-unknown-taaj) is
 // linked by running the linker itself - ld.lld - not gcc, which TheTaaJ
 // does not have. The same as the bare-metal toolchain's linker
-// (BareMetal.cpp), which the AArch64 triple gets: the inputs, -static,
+// (BareMetal.cpp), which the AArch64 triple gets for a static link (a
+// dynamic one comes here, tools::taaj::constructLinkJob): the inputs, -static,
 // -L, -T, -s; and, unless -nostdlib or -nodefaultlibs, the C library
 // from <sysroot>/lib. This toolchain still compiles as it does on the
 // host, so the objects are the host's.
+//
+// Dynamic programs and shared libraries (K216 step 6, shlib-12): static
+// stays the default - a link is dynamic only when -shared or -pie asks
+// (and -static does not), unlike GCC, whose default is dynamic. Then the
+// C library is libc.so from <sysroot>/system/lib, where the base libc
+// package puts it, never <sysroot>/lib's libc.a:
+//   -pie     a program: -pie -z now, then libc_nonshared.a (its own
+//            start and the compiler's helpers) and libc.so - as
+//            tools/build-libc-so.sh links one;
+//   -shared  a library: -shared -z now, library_note.o (the float-ABI
+//            note, without which imaged refuses it) and libc.so.
+// -z now: imaged links every program with its libraries before it
+// starts, so nothing is bound later. -rdynamic exports a program's
+// symbols (for a library loaded later, dlopen). A static link takes
+// -lc with -Bstatic, so that a libc.so beside libc.a is never chosen.
 class TaajLinker final : public Tool {
 public:
   TaajLinker(const ToolChain &TC) : Tool("taaj::Linker", "ld.lld", TC) {}
@@ -3090,23 +3155,7 @@ public:
                     const InputInfo &Output, const InputInfoList &Inputs,
                     const llvm::opt::ArgList &Args,
                     const char *LinkingOutput) const override {
-    const ToolChain &TC = getToolChain();
-    ArgStringList CmdArgs;
-    tools::AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
-    if (Args.hasArg(options::OPT_static))
-      CmdArgs.push_back("-Bstatic");
-    Args.addAllArgs(CmdArgs, {options::OPT_L, options::OPT_T_Group,
-                              options::OPT_s, options::OPT_t, options::OPT_r});
-    if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
-      CmdArgs.push_back(
-          Args.MakeArgString("-L" + TC.getDriver().SysRoot + "/lib"));
-      CmdArgs.push_back("-lc");
-    }
-    CmdArgs.push_back("-o");
-    CmdArgs.push_back(Output.getFilename());
-    C.addCommand(std::make_unique<Command>(
-        JA, *this, ResponseFileSupport::AtFileCurCP(),
-        Args.MakeArgString(TC.GetLinkerPath()), CmdArgs, Inputs, Output));
+    tools::taaj::constructLinkJob(*this, C, JA, Output, Inputs, Args);
   }
 };
 } // namespace

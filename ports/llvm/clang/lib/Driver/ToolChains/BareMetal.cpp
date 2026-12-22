@@ -519,6 +519,16 @@ void baremetal::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                      const InputInfoList &Inputs,
                                      const ArgList &Args,
                                      const char *LinkingOutput) const {
+#if defined(__TAAJ__)
+  // TheTaaJ (K216 step 6, shlib-12): a dynamic program or library
+  // (-pie, -shared) is linked as on x86_64, with libc.so from
+  // <sysroot>/system/lib (Gnu.cpp, TaajLinker). A static link stays this
+  // one, so that what it makes is still the host's, byte for byte.
+  if (tools::taaj::isDynamicLink(Args)) {
+    tools::taaj::constructLinkJob(*this, C, JA, Output, Inputs, Args);
+    return;
+  }
+#endif
   ArgStringList CmdArgs;
 
   auto &TC = static_cast<const toolchains::BareMetal &>(getToolChain());

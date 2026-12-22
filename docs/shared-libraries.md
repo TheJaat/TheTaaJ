@@ -200,6 +200,19 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 - **Every shared object is built with the same targets and the same libc.a** as the programs and as imaged. So imaged's own build says what this system's libraries are.
 - **imaged refuses**, with the reason, a program to be linked with libraries if it is of the other kind or has no note. In shlib-2 it checks each library in the same way. A trivial image links nothing and is not asked.
 
+### 5b. The base libc package, and building a dynamic program on TheTaaJ (shlib-12, 2026-12-22)
+
+- **The `libc` package** (`make libc-package64`, `make libc-package-aarch64`; signed by the build's key) puts three files in `/system/lib`: `libc.so` (what imaged links), `libc_nonshared.a` (a dynamic program's own start and the compiler's helpers) and `library_note.o` (the note of 5a, for a library). It owns them: no other package may carry them, and one that links against them says `--needs libc`.
+- **Which disks:** the run disk has it (`RUN_LIBC_PACKAGE`, yes by default); the tests' disks only with `TEST_LIBC_PACKAGE=yes`; the imaged and clang tests put it on their own. A disk without it refuses dynamic programs ("libc.so is not in /system/lib").
+- **clang on TheTaaJ** links statically unless asked: `-pie` makes a dynamic program, `-shared` a library, both `-z now` and against `/system/lib`; `-static` wins over both. For example, with the headers and `user.ld` on the disk as `clang-test` puts them:
+
+  ```
+  with programs clang @cflags -pie -Wl,--gc-sections -s -T user.ld hello.c -o bin/hello
+  with programs clang @cflags -shared -fPIC -s lib.c -o libmine.so
+  ```
+
+  A library of one's own is used only from `/system/lib`, so it must be in a signed package (section 6).
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.
