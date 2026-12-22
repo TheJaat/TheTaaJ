@@ -105,3 +105,67 @@ pub fn names(files: &Files, services: &Services, who: Who, extra: Vec<(&str, Han
     // Give takes the handles whatever it answers.
     services.give(label, &handed, &names).map_err(|_| "the registry did not make its names")
 }
+
+/// Whether the disk's files are sealed per user (K184): its volume id
+/// (keyd's VolumeKey is asked for it), or None on a disk made without
+/// per-user keys, or if the file service could not say (logged).
+pub fn keyed_volume(files: &Files, number: u32, log: &str) -> Option<[u8; 16]> {
+    match files.user_key_volume("/") {
+        Ok(volume) => Some(volume),
+        Err(FileError::Refused(Status::NotSupported)) => None,
+        Err(error) => {
+            println!("[{log}] user {number}'s files' key: the disk's id: {}", error.describe());
+            None
+        }
+    }
+}
+
+/// Per-user keys (K184): the key user `number`'s files are sealed with,
+/// from their ring - which a session of theirs holds unlocked - by
+/// keyd's VolumeKey for the disk's `volume`, given to the file service
+/// with a hold, and wiped here. The hold's end and the file service's
+/// session number come back, for `files_key_take` at the session's
+/// end; if this process is killed first, the hold closes with it and the
+/// file service counts the session out as a log-out would (k184-rest-1).
+/// None, logged, if anything refused: the session goes on, its home
+/// unreadable. (Moved from the shell's login.rs for logind, logind-2.)
+pub fn files_key_give(files: &Files, admin: &crate::keyring::Keyring, number: u32, volume: &[u8; 16], log: &str) -> Option<(Handle, u32)> {
+    let Ok(short) = u16::try_from(number) else { return None };
+    let mut key = match admin.volume_key(number, volume) {
+        Ok(key) => key,
+        Err(error) => {
+            println!("[{log}] user {number}'s files' key: keyd: {}", error.describe());
+            return None;
+        }
+    };
+    let given = match crate::channel_create() {
+        Ok((hold, held)) => files.user_key_add_held("/", short, &key, held).map(|session| (hold, session)).inspect_err(|_| {
+            let _ = crate::close(hold);
+        }),
+        Err(error) => Err(FileError::Unreachable(error)),
+    };
+    crypto::ct::wipe(&mut key);
+    match given {
+        Ok(held) => {
+            println!("[{log}] user {number}'s files' key given to the file service");
+            Some(held)
+        }
+        Err(error) => {
+            println!("[{log}] user {number}'s files' key: the file service: {}", error.describe());
+            None
+        }
+    }
+}
+
+/// Their files' key taken back at the session's end: the session
+/// counted out by its number, then its hold closed (if the first failed,
+/// the second still counts it out). Locked again at their last session.
+pub fn files_key_take(files: &Files, number: u32, (hold, session): (Handle, u32), log: &str) {
+    if let Ok(short) = u16::try_from(number) {
+        match files.user_key_remove_session("/", short, session) {
+            Ok(()) => println!("[{log}] user {number}'s files locked again"),
+            Err(error) => println!("[{log}] user {number}'s files' key: not taken back: {}", error.describe()),
+        }
+    }
+    let _ = crate::close(hold);
+}

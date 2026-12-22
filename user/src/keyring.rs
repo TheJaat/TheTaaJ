@@ -288,6 +288,24 @@ impl Keyring {
         result
     }
 
+    /// keyring.admin's (logind-2, K185 step 6): one more channel to user
+    /// `user`'s ring, without a password - only while it is unlocked
+    /// (KeyError for LOCKED otherwise, NO_SUCH if they have none). For a
+    /// log-in from another machine: it holds the ring open as Session's
+    /// channel does.
+    pub fn join(&self, user: u32) -> Result<Keyring, KeyError> {
+        let mut message = [0u8; 16];
+        let length = protocol::Join { user }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (ours, theirs) = crate::channel_create().map_err(KeyError::Unreachable)?;
+        match ask(self.channel, &message[..length], Some(theirs)) {
+            Ok(_) => Ok(Keyring { channel: ours }),
+            Err(error) => {
+                let _ = crate::close(ours);
+                Err(error)
+            }
+        }
+    }
+
     /// keyring.admin's (users-4): user `user`'s ring wrapped under their
     /// new `password`. Refused LOCKED unless a session of theirs holds it
     /// unlocked, NO_SUCH if they have none.

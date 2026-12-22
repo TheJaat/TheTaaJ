@@ -13,6 +13,10 @@ uses files tmp init imaged net dev settings
 # A user's session's names are made by the registry's GIVE (users-2), as
 # the console's log-in makes them.
 uses registry.give
+# Their key ring and files' key (step 6, logind-2): keyd's Join while the
+# ring is unlocked, its Session with a password typed on the session's
+# terminal, and VolumeKey for the file service - as the console's log-in.
+uses keyring.admin
 # "login.remote": in the registry, but only a program whose names list it
 # can reach it - the machine's sshd (its manifest, sshd-4).
 serves login.remote login.remote.out send

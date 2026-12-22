@@ -765,6 +765,15 @@ impl Keyd {
                     None => reply.push(REFUSED),
                 }
             }
+            // logind-2 (K185 step 6): a log-in from another machine joins
+            // an unlocked ring; it has no password to unlock one.
+            Some(protocol::Request::Join(protocol::Join { user })) if admin => match key_channel {
+                Some(channel) => {
+                    used_key = true;
+                    self.join(user, channel, reply);
+                }
+                None => reply.push(REFUSED),
+            },
             Some(protocol::Request::TpmSeal(_)) if admin => match self.tpm_seal() {
                 Ok(()) => {
                     println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 7, 9)");
@@ -937,6 +946,36 @@ impl Keyd {
                 }
                 reply.push(status(error));
                 false
+            }
+        }
+    }
+
+    /// Join (logind-2, K185 step 6): `channel` made one more session
+    /// channel to user `number`'s ring, only while it is unlocked - else
+    /// closed, and LOCKED (or NO_SUCH if they have no ring). No password
+    /// is asked, so nothing here unlocks: a ring is joined only while
+    /// someone who did type it still holds it, and it stays unlocked
+    /// while either channel is held (drop_session counts them).
+    fn join(&mut self, number: u32, channel: Handle, reply: &mut Vec<u8>) {
+        let unlocked = self.users.iter().any(|user| user.number == number && user.ring.is_unlocked());
+        if !unlocked {
+            let _ = taaj::close(channel);
+            match Ring::of_user(number).exists(&mut self.disk) {
+                Ok(true) => reply.push(LOCKED),
+                Ok(false) => reply.push(NO_SUCH),
+                Err(error) => reply.push(status(error)),
+            }
+            return;
+        }
+        match self.add_session(channel, number) {
+            Ok(()) => {
+                println!("[keyd] user {number}'s session: joined their unlocked ring");
+                reply.push(OK);
+            }
+            // add_session closed it.
+            Err(why) => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why.as_bytes());
             }
         }
     }

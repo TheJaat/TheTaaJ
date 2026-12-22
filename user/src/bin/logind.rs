@@ -40,10 +40,25 @@
 //! ended at once; a shell, hung up by sshd's pty already, is given
 //! HANG_UP_WAIT to end by itself, then ended.
 //!
-//! Not yet (logind-1's journal, Not done): the user's key ring and their
-//! files' key on a disk with per-user keys (step 6: keyd's Join, a
-//! password asked on the terminal, LOCKED), keyd's word that a session
-//! id is fresh (step 7), sshd's half (sshd-4, TheJat-WSL's).
+//! **Their key ring and files' key** (step 6, logind-2; design 4.5):
+//!   - their ring unlocked already (a session of theirs at the PC, or
+//!     another over SSH): joined (keyd's Join on keyring.admin, no
+//!     password) and given to the session as `keyring`;
+//!   - locked, on a disk with per-user keys (K184), for a shell: their
+//!     password asked on the session's own terminal, before the shell
+//!     starts, no echo, PASSWORD_TRIES tries in PASSWORD_WAIT - their
+//!     ring unlocked by it (keyd's Session) as the console's log-in does;
+//!   - locked, for a command (no terminal): refused LOCKED (U4);
+//!   - on a disk without per-user keys, a locked ring is not asked for:
+//!     the session has no `keyring`, its files are readable as they are.
+//!
+//! With the ring, on a keyed disk, the key their files are sealed with
+//! is given to the file service for the session (`taaj::session`'s
+//! files_key_give, the console's code) and taken back at its end.
+//!
+//! Not yet: keyd's word that a session id is fresh (step 7). The
+//! password is asked in logind's one loop: other requests wait while
+//! someone types (at most PASSWORD_WAIT).
 //!
 //! Users are named in the log by their number, never their name: what
 //! was typed at a log-in is nobody's business but the log-in's
@@ -60,6 +75,7 @@ use alloc::vec::Vec;
 
 use protocols::login::{self as wire, Answer, Ended, Request};
 use taaj::files::{FileError, Files, Status};
+use taaj::keyring::Keyring;
 use taaj::services::Services;
 use taaj::start::{ForSession, Given};
 use taaj::{println, Handle};
@@ -79,6 +95,12 @@ const REMOTE_NAMES: &[&str] = &["init", "imaged", "net", "dev", "settings"];
 /// The setting that lets administrators log in over SSH (U2): `yes`, or
 /// they may not.
 const ADMINS_SETTING: &str = "ssh.admins";
+/// A password asked on a session's terminal (step 6): this many tries,
+/// all within this long - then the log-in is refused.
+const PASSWORD_TRIES: u32 = 3;
+const PASSWORD_WAIT: u64 = 60 * abi::TICKS_PER_SECOND;
+/// The longest password read (the console's log-in takes as long).
+const PASSWORD_MAX: usize = 256;
 /// How long settingsd is given to answer it at a start.
 const SETTING_PATIENCE: u64 = abi::TICKS_PER_SECOND;
 
@@ -89,12 +111,18 @@ const HANG_UP_WAIT: u64 = 2 * abi::TICKS_PER_SECOND;
 /// The statuses of an Answer (idl/login.idl).
 const OK: u8 = 0;
 const REFUSED: u8 = 1;
+const LOCKED: u8 = 2;
 const BAD: u8 = 3;
 const FAILED: u8 = 4;
 
 /// The longest command taken (the rest of a 16 KiB message, less init's
 /// own words around it).
 const COMMAND_MAX: usize = 8 * 1024;
+
+/// What a session is given of its user's keys (step 6): their ring's
+/// channel, for its `keyring`, and their files' key's hold and the file
+/// service's number for it, for `files_key_take`.
+type RingAndKey = (Option<Handle>, Option<(Handle, u32)>);
 
 /// A session logind started and waits for.
 struct Live {
@@ -110,6 +138,9 @@ struct Live {
     /// When sshd closed the session's channel (ticks), for a shell's
     /// HANG_UP_WAIT; ended already for a command.
     gone: Option<u64>,
+    /// Their files' key given for this session (step 6): the hold and
+    /// the file service's number, taken back at its end.
+    files_key: Option<(Handle, u32)>,
 }
 
 struct Logind {
@@ -117,6 +148,9 @@ struct Logind {
     services: Services,
     init: Handle,
     settings: Option<Handle>,
+    /// keyd's keyring.admin (step 6): users' rings joined or unlocked,
+    /// their files' keys. None: sessions go on without a ring.
+    admin: Option<Keyring>,
     checks: Checks,
     used: Used,
     sessions: Sessions,
@@ -146,6 +180,52 @@ fn said(start: &Start, name: &str) -> String {
         Start::Login { users, .. } => users.iter().find(|user| user.name == name).map_or(String::from("an unknown name"), |user| format!("user {}", user.number)),
         _ => String::from("an unknown name"),
     }
+}
+
+/// A line typed on a session's terminal (step 6's password): the pieces
+/// on its keys channel until one ends with Enter, before `deadline`.
+/// None for Ctrl+C or Ctrl+D, a line over PASSWORD_MAX, the terminal
+/// gone, or no line in time. Marks (a piece starting with a zero byte,
+/// RESIZED) are not typing and are passed over; handles are closed. What
+/// was read is wiped, but for the line given back.
+fn read_line(keys: Handle, deadline: u64) -> Option<Vec<u8>> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut piece = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
+    let result = loop {
+        let Ok((n, count)) = taaj::receive_until(keys, &mut piece, &mut handles, deadline) else { break None };
+        close_all(handles[..count].iter().copied());
+        // A raw mode's Ctrl+C or Ctrl+D comes marked (LITERAL): the
+        // mark off; any other mark (RESIZED) is not typing.
+        let typed = abi::stream::as_typed(&piece[..n]);
+        if typed.first().is_none_or(|&byte| byte == 0) {
+            continue;
+        }
+        let mut ended = false;
+        for &byte in typed {
+            match byte {
+                b'\r' | b'\n' => {
+                    ended = true;
+                    break;
+                }
+                3 | 4 => {
+                    crypto::ct::wipe(&mut line);
+                    crypto::ct::wipe(&mut piece);
+                    return None;
+                }
+                byte => line.push(byte),
+            }
+        }
+        if line.len() > PASSWORD_MAX {
+            break None;
+        }
+        if ended {
+            break Some(core::mem::take(&mut line));
+        }
+    };
+    crypto::ct::wipe(&mut piece);
+    crypto::ct::wipe(&mut line);
+    result
 }
 
 impl Logind {
@@ -249,7 +329,9 @@ impl Logind {
     /// The session's names and its program started: the process, or why
     /// not (and the session counted out). `given`'s handles are handed
     /// over whatever happens.
-    fn start(&mut self, user: &User, session: u64, shell: bool, command: Option<&str>, term: &str, given: Given) -> Result<Handle, &'static str> {
+    /// `command` None starts their shell; `term` is a shell's TERM; `extra`
+    /// are names the session gets besides REMOTE_NAMES (its key ring).
+    fn start(&mut self, user: &User, session: u64, command: Option<&str>, term: &str, given: Given, extra: Vec<(&'static str, Handle)>) -> Result<Handle, &'static str> {
         let fail = |this: &mut Self, why: &'static str| {
             this.sessions.end(session);
             println!("[logind] user {}'s session {session}: not started - {why}", user.number);
@@ -258,7 +340,7 @@ impl Logind {
         let home = user.home();
         let who = taaj::session::Who { number: user.number, home: &home };
         let label = format!("ssh-{}-{session}", user.number);
-        let names = match taaj::session::names(&self.files, &self.services, who, Vec::new(), REMOTE_NAMES, &label, "logind") {
+        let names = match taaj::session::names(&self.files, &self.services, who, extra, REMOTE_NAMES, &label, "logind") {
             Ok(names) => names,
             Err(why) => {
                 close_all([given.input, given.output, given.error].into_iter().flatten());
@@ -268,7 +350,7 @@ impl Logind {
         let directory = format!("/{home}");
         // What a log-in sets (OpenSSH's sshd too): who and where.
         let mut environment = alloc::vec![format!("HOME={directory}"), format!("USER={}", user.name), format!("LOGNAME={}", user.name)];
-        if shell && !term.is_empty() {
+        if command.is_none() && !term.is_empty() {
             environment.push(format!("TERM={term}"));
         }
         let words: Vec<&str> = environment.iter().map(String::as_str).collect();
@@ -286,6 +368,106 @@ impl Logind {
         }
     }
 
+    /// The user's key ring and files' key for a session (step 6; design
+    /// 4.5): their ring's channel for the session's `keyring` (send only)
+    /// and the files' key's hold, or LOCKED for a command whose files
+    /// cannot be opened, REFUSED for a password not given. `terminal` is
+    /// a shell's (keys, screen): where a password may be asked.
+    fn ring(&mut self, user: &User, terminal: Option<(Handle, Handle)>) -> Result<RingAndKey, u8> {
+        let Some(admin) = self.admin.as_ref() else { return Ok((None, None)) };
+        let keyed = taaj::session::keyed_volume(&self.files, user.number, "logind");
+        let ring = match admin.join(user.number) {
+            Ok(ring) => {
+                println!("[logind] user {}'s key ring: joined (it was unlocked)", user.number);
+                Some(ring)
+            }
+            Err(error) if error.status() == Some(taaj::keyring::LOCKED) => match (keyed, terminal) {
+                // Their files are sealed and need it: asked for.
+                (Some(_), Some((keys, screen))) => match self.ask_password(user, keys, screen) {
+                    Some(ring) => Some(ring),
+                    None => return Err(REFUSED),
+                },
+                (Some(_), None) => {
+                    println!("[logind] user {}'s files are locked, and a command has no terminal to ask on: refused (U4)", user.number);
+                    return Err(LOCKED);
+                }
+                // A plain disk: their files are readable without it.
+                (None, _) => {
+                    println!("[logind] user {}'s key ring is locked: the session goes on without it", user.number);
+                    None
+                }
+            },
+            // No ring yet (they never logged in at the PC): nothing sealed
+            // with one either.
+            Err(error) if error.status() == Some(taaj::keyring::NO_SUCH) => None,
+            Err(error) => {
+                println!("[logind] user {}'s key ring: keyd: {}", user.number, error.describe());
+                None
+            }
+        };
+        let Some(ring) = ring else { return Ok((None, None)) };
+        let files_key = keyed.and_then(|volume| taaj::session::files_key_give(&self.files, admin, user.number, &volume, "logind"));
+        // The session may only send on it (as the console's log-in gives it).
+        let channel = ring.into_channel();
+        let given = taaj::duplicate(channel, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok();
+        let _ = taaj::close(channel);
+        if given.is_none() {
+            println!("[logind] user {}'s key ring: its channel could not be copied", user.number);
+        }
+        Ok((given, files_key))
+    }
+
+    /// Their password asked on the session's own terminal (step 6), its
+    /// ring unlocked by it with keyd's Session: the ring, or None (wrong
+    /// PASSWORD_TRIES times, not typed in PASSWORD_WAIT, Ctrl+C or
+    /// Ctrl+D, or keyd refused). The terminal is put back as a terminal
+    /// starts before the shell gets it. The password is wiped.
+    fn ask_password(&self, user: &User, keys: Handle, screen: Handle) -> Option<Keyring> {
+        let admin = self.admin.as_ref()?;
+        let deadline = taaj::ticks() + PASSWORD_WAIT;
+        let say = |text: &str| taaj::write_to_display(screen, text.as_bytes());
+        let mut ring = None;
+        for _ in 0..PASSWORD_TRIES {
+            say(&format!("Password for {}'s files: ", user.name));
+            // A line, not shown, Ctrl+C still a signal (as the console's).
+            let _ = taaj::send(screen, &[abi::display::MODE, abi::display::MODE_CANONICAL | abi::display::MODE_SIGNALS], &[]);
+            let _ = taaj::send(screen, &[abi::display::READ], &[]);
+            let typed = read_line(keys, deadline);
+            let _ = taaj::send(screen, &[abi::display::MODE, abi::display::MODE_DEFAULT], &[]);
+            say("\n");
+            let Some(mut password) = typed else {
+                println!("[logind] user {}'s password: not typed", user.number);
+                break;
+            };
+            let unlocked = admin.session(user.number, &password);
+            crypto::ct::wipe(&mut password);
+            match unlocked {
+                Ok((got, made)) => {
+                    println!("[logind] user {}'s key ring {} by the password typed", user.number, if made { "made" } else { "unlocked" });
+                    ring = Some(got);
+                    break;
+                }
+                Err(error) if error.status() == Some(taaj::keyring::FORGED) => {
+                    println!("[logind] user {}'s password: wrong", user.number);
+                    say("Wrong password.\n");
+                }
+                // keyd's wait after a wrong password ("too soon after a
+                // wrong password": 1 s, doubled for each one after) - a
+                // try spent, not the log-in ended.
+                Err(error) if error.status() == Some(taaj::keyring::REFUSED) => {
+                    println!("[logind] user {}'s key ring: keyd: {}", user.number, error.describe());
+                    say(&format!("Not now: {}. Try again.\n", error.describe()));
+                }
+                Err(error) => {
+                    println!("[logind] user {}'s key ring: keyd: {}", user.number, error.describe());
+                    say(&format!("Your files cannot be unlocked now: {}.\n", error.describe()));
+                    break;
+                }
+            }
+        }
+        ring
+    }
+
     /// A Shell request: its status. Every handle but the answer is taken
     /// here, whatever the status: the shell's two ends handed to init
     /// (started or not), the session's channel kept with the session -
@@ -301,13 +483,25 @@ impl Logind {
         // TERM: a word of the client's - printable, no '=', at most 64
         // bytes; anything else is not passed on.
         let term = if request.term.len() <= 64 && request.term.bytes().all(|b| b.is_ascii_graphic() && b != b'=') { request.term } else { "" };
+        let (ring, files_key) = match self.ring(&user, Some((keys, screen))) {
+            Ok(got) => got,
+            Err(status) => {
+                self.sessions.end(session);
+                close_all([keys, screen, channel]);
+                return status;
+            }
+        };
         let given = Given { input: Some(keys), output: Some(screen), no_log: true, ..Default::default() };
-        match self.start(&user, session, true, None, term, given) {
+        let extra = ring.map(|ring| ("keyring", ring)).into_iter().collect();
+        match self.start(&user, session, None, term, given, extra) {
             Ok(process) => {
-                self.live.push(Live { id: session, user: user.number, process, channel, shell: true, gone: None });
+                self.live.push(Live { id: session, user: user.number, process, channel, shell: true, gone: None, files_key });
                 OK
             }
             Err(_) => {
+                if let Some(held) = files_key {
+                    taaj::session::files_key_take(&self.files, user.number, held, "logind");
+                }
                 let _ = taaj::close(channel);
                 FAILED
             }
@@ -329,13 +523,24 @@ impl Logind {
             Ok(admitted) => admitted,
             Err(status) => return refuse(status),
         };
+        let (ring, files_key) = match self.ring(&user, None) {
+            Ok(got) => got,
+            Err(status) => {
+                self.sessions.end(session);
+                return refuse(status);
+            }
+        };
         let given = Given { input: Some(input), output: Some(output), error: Some(errors), no_log: true, ..Default::default() };
-        match self.start(&user, session, false, Some(command), "", given) {
+        let extra = ring.map(|ring| ("keyring", ring)).into_iter().collect();
+        match self.start(&user, session, Some(command), "", given, extra) {
             Ok(process) => {
-                self.live.push(Live { id: session, user: user.number, process, channel, shell: false, gone: None });
+                self.live.push(Live { id: session, user: user.number, process, channel, shell: false, gone: None, files_key });
                 OK
             }
             Err(_) => {
+                if let Some(held) = files_key {
+                    taaj::session::files_key_take(&self.files, user.number, held, "logind");
+                }
                 let _ = taaj::close(channel);
                 FAILED
             }
@@ -377,6 +582,9 @@ impl Logind {
         }
         self.sessions.end(live.id);
         println!("[logind] user {}'s session {} ended, status {status}", live.user, live.id);
+        if let Some(held) = live.files_key {
+            taaj::session::files_key_take(&self.files, live.user, held, "logind");
+        }
         close_all([live.process, live.channel]);
     }
 
@@ -419,7 +627,11 @@ fn main() -> i64 {
         return 1;
     };
     let settings = services.lookup("settings").ok();
-    let mut logind = Logind { files, services, init, settings, checks: Checks::new(), used: Used::new(), sessions: Sessions::new(), live: Vec::new() };
+    let admin = services.lookup("keyring.admin").ok().map(Keyring::on);
+    if admin.is_none() {
+        println!("[logind] no keyring.admin: sessions have no key ring, and sealed homes stay unreadable");
+    }
+    let mut logind = Logind { files, services, init, settings, admin, checks: Checks::new(), used: Used::new(), sessions: Sessions::new(), live: Vec::new() };
     println!("[logind] ready: logging in over SSH by a key in etc/ssh/authorized/NAME (K185)");
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     loop {

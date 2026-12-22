@@ -779,62 +779,21 @@ impl Shell {
     /// `user_key_take`; on a disk made without per-user keys, None and
     /// nothing said.
     fn user_key_give(&self, user: &User) -> Option<(Handle, u32)> {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else { return None };
-        let volume = match files.user_key_volume("/") {
-            Ok(volume) => volume,
-            Err(FileError::Refused(Status::NotSupported)) => return None,
-            Err(error) => {
-                println!("[login] user {}'s files' key: the disk's id: {}", user.number, error.describe());
-                return None;
-            }
-        };
+        let files = self.files.as_ref()?;
+        let volume = taaj::session::keyed_volume(files, user.number, "login")?;
         let admin = self.keyring_admin()?;
-        let mut key = match admin.volume_key(user.number, &volume) {
-            Ok(key) => key,
-            Err(error) => {
-                println!("[login] user {}'s files' key: keyd: {}", user.number, error.describe());
-                return None;
-            }
-        };
-        // The session's hold (k184-rest-1, K184): its other end goes with
-        // the key, and this end is kept here until the session's end. If
-        // this log-in is killed first, the hold closes with it, and the
-        // file service counts the session out as a log-out would - the
-        // key let go at the user's last session - where it was kept
-        // until the file service restarted.
-        let given = match taaj::channel_create() {
-            Ok((hold, held)) => files.user_key_add_held("/", number, &key, held).map(|session| (hold, session)).map_err(|error| {
-                let _ = taaj::close(hold);
-                error
-            }),
-            Err(error) => Err(FileError::Unreachable(error)),
-        };
-        crypto::ct::wipe(&mut key);
-        match given {
-            Ok(held) => {
-                println!("[login] user {}'s files' key given to the file service", user.number);
-                Some(held)
-            }
-            Err(error) => {
-                println!("[login] user {}'s files' key: the file service: {}", user.number, error.describe());
-                None
-            }
-        }
+        taaj::session::files_key_give(files, &admin, user.number, &volume, "login")
     }
 
-    /// Their files' key taken back at the session's end: locked again.
-    /// The session counted out by its number, then its hold closed (if
-    /// the first failed, the second still counts it out).
-    fn user_key_take(&self, user: &User, (hold, session): (Handle, u32)) {
-        let (Some(files), Ok(number)) = (self.files.as_ref(), u16::try_from(user.number)) else {
-            let _ = taaj::close(hold);
-            return;
-        };
-        match files.user_key_remove_session("/", number, session) {
-            Ok(()) => println!("[login] user {}'s files locked again", user.number),
-            Err(error) => println!("[login] user {}'s files' key: not taken back: {}", user.number, error.describe()),
+    /// Their files' key taken back at the session's end: locked again
+    /// (`taaj::session::files_key_take`).
+    fn user_key_take(&self, user: &User, held: (Handle, u32)) {
+        match self.files.as_ref() {
+            Some(files) => taaj::session::files_key_take(files, user.number, held, "login"),
+            None => {
+                let _ = taaj::close(held.0);
+            }
         }
-        let _ = taaj::close(hold);
     }
 
     /// A user's session's names (K108): `taaj::session::names` - their
