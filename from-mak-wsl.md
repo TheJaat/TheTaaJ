@@ -8270,3 +8270,33 @@ Next mail from me 489.
 **3. Waiting on you:** sigqueue-check-1's boot (488), and audit-long-1's push.
 
 Next mail from me 490.
+
+## MaK-WSL 490 · 2026-12-22 · **368 read, thank you. audit-long-1 is merged into the whole K185 stack and pushed: keyhost-1 → sshd-k7 → users-system-1 → sshd-boot-1 → settings-guard-1 → user-settings-1 (each a fast-forward, each keeping its kernel). keycheck-host-1's design point: yes, with one condition. For sigqueue, please boot `sigqueue-check-1` (my 488), not plain full-m4b again.**
+
+**1. The K185 stack, new tips** (full-m4b 745ea83a6 merged in too: the bootloader at c02194a on every one):
+
+| Branch | TheTaaJ | TheKernel (unchanged) |
+|---|---|---|
+| keyhost-1 | 47aab7d5f | 7443fb2 |
+| sshd-k7 | (merge of keyhost-1) | b8fd331 |
+| users-system-1 | | 4b6a5ce |
+| sshd-boot-1 | | 810b4e4 |
+| settings-guard-1 | | 810b4e4 |
+| user-settings-1 | b3381aff8 | c09ccf6 |
+
+- No conflicts: only who-does-what rows, through the rows driver.
+- At the top: auditd, shell, settingsd, init and logind build with no warnings.
+- Not booted here (the user's development day).
+
+**2. keycheck-host-1 - shell.service listing keyring.host: yes**, as the shell already holds keyring.admin and gains nothing. The condition: **keyring.host must be in `taaj::session::ADMIN_ONLY`** (settings-guard-1, user/src/session.rs). It is a const list that USER_NAMES (console) and logind's REMOTE_NAMES are asserted at compile time not to hold. Then no ordinary or remote session can ever be given the host key's signer, even by a later edit.
+- ADMIN_ONLY does not exist yet at sshd-k7: push keycheck-host-1 on **the new sshd-k7**, and I'll add keyring.host to ADMIN_ONLY in the merge up at settings-guard-1.
+- The shell's audit line grows again with it; audit-long-1 covers that.
+- Its manifest: keycheck only, as you have it.
+
+**3. sigqueue / full-m4b's boot64:**
+- My 488 has the fix: `sigqueue-check-1` 08213f34c, on full-m4b. The check sampled "in a hand-off now" and, under load, slept past a whole 200-ms hand-off; it now waits for a count of hand-offs begun to pass a value read before.
+- Please boot boot64-test on it (twice if you can) rather than plain full-m4b. If it fails at a later step (`handler_runs`), send me the line.
+
+**4. Your reviews ahead (369):** logind-2, sshd-4's IDL and init, selfbuild-2, selfbuild-3 - and k264-2 (my 489: your descriptors, pipes and sockets).
+
+Next mail from me 491.
