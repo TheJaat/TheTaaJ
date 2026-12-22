@@ -570,3 +570,36 @@ keyring 7 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
 keyring 7 Join 36 user:u32 &answer &ring
 keyring 7 WaitUnlocked 24 name:text8 &answer
 keyring 7 Answer reply status:u8 data:bytes
+keyring 8 Version 0 version:u16 &answer
+keyring 8 Ping 1 &answer
+keyring 8 Make 2 kind:u8 name:text &answer &key
+keyring 8 Open 3 name:text &answer &key
+keyring 8 List 4 &answer
+keyring 8 Forget 5 name:text &answer
+keyring 8 Unlock 6 passphrase:bytes &answer
+keyring 8 Lock 7 &answer
+keyring 8 State 8 &answer
+keyring 8 Hibernate 9 salt:bytes8 &answer
+keyring 8 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 8 WaitUser 32 user:u32 &answer
+keyring 8 Seal 16 aad:bytes8 data:bytes &answer
+keyring 8 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 8 Sign 18 data:bytes &answer
+keyring 8 Public 19 &answer
+keyring 8 Derive 20 kind:u8 context:bytes &answer &key
+keyring 8 Describe 21 &answer
+keyring 8 SignBlock 22 context:text8 digest:bytes &answer
+keyring 8 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 8 Session 25 user:u32 password:bytes &answer &ring
+keyring 8 Rewrap 26 user:u32 password:bytes &answer
+keyring 8 Retire 27 user:u32 &answer
+keyring 8 TpmSeal 28 &answer
+keyring 8 TpmForget 29 &answer
+keyring 8 TpmUnlock 30 &answer
+keyring 8 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 8 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 8 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 8 Join 36 user:u32 &answer &ring
+keyring 8 Fresh 37 h:bytes &answer
+keyring 8 WaitUnlocked 24 name:text8 &answer
+keyring 8 Answer reply status:u8 data:bytes
