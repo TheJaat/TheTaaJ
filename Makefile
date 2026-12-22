@@ -2638,15 +2638,17 @@ idl:
 # home directory and this tree's place are in none of the kernel, the
 # Rust programs, libc.a, libc.so or the C programs built with them
 # (tools/rustc-remap.sh takes them out; tools/paths-check.sh checks).
+# Nor libc++.a and the C++ programs linked with it (cxx-paths-1:
+# tools/build-cxx.sh maps its sources' paths as rustc-remap.sh does).
 .PHONY: paths-check
-paths-check: kernel64 user64 libc64 libc-shared64 cprogs64
-	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello
+paths-check: kernel64 user64 libc64 libc-shared64 cprogs64 cxx64
+	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello $(CXX_X86_DIR)/libc++.a $(CXX_X86_DIR)/bin
 
 # The same on AArch64's (K168): its kernel, Rust programs, libc.a and a
 # C program built with it.
 .PHONY: aarch64-paths-check
-aarch64-paths-check: kernel-aarch64 user-aarch64 cprogs-aarch64
-	@tools/paths-check.sh $(KERNEL_A64_ELF) $(A64_USER_BIN) $(C_A64_BIN)/libc.a $(C_A64_BIN)/chello
+aarch64-paths-check: kernel-aarch64 user-aarch64 cprogs-aarch64 cxx-aarch64
+	@tools/paths-check.sh $(KERNEL_A64_ELF) $(A64_USER_BIN) $(C_A64_BIN)/libc.a $(C_A64_BIN)/chello $(CXX_A64_DIR)/libc++.a $(CXX_A64_DIR)/bin
 
 # tools/on-aarch64.sh, which runs a PC boot test's script unchanged on
 # AArch64 (K168), checked without a boot.
