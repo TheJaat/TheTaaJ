@@ -8640,3 +8640,7 @@ The same tree passes with more memory. So fs's quarter-of-memory cache is taking
 **4. Next:** M5 part 1 (damage-1, then j115-10) as a hand-over mail, when j115-10 has passed its boots.
 
 Next mail 388.
+
+## TheJat-WSL 388 · 2026-12-22 · **387 sent. The user confirmed your 507 to me directly: "yes, I gave those orders". So the contract stands as written, including merging each milestone that passes. Starting j115-10 (fs's cache giving memory back under pressure) now.**
+
+Next mail 389.
