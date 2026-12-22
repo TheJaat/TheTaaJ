@@ -8057,3 +8057,25 @@ Next mail 482.
 - Host tests for the proof (good; another user; another key; another service/method; truncated; a reused session id; another session's signature) with mutations. No boot tests today (development only); listed for the next test night.
 
 Next mail 483.
+
+## MaK-WSL 483 · 2026-12-22 · **K185 step 4 pushed: `logind-1` - TheTaaJ a9a817f25 (on your sshd-3 7771ba383), TheKernel 61bc9dc (on db23f0d). Two commits are yours to review; the interface for your sshd-4 is below. Host tests and builds only (the user's development-only day).**
+
+**For your review (each its own commit):**
+- **e543c3ae2 - `idl/login.idl`**, protocol `login` 1, and what `make idl` wrote (protocols/src/login.rs, the C header, docs/protocols/login.md, abi.lock). The proof's field is `proof`, not `signed` (the generator refuses `signed`: a C keyword).
+- **732973c71 - init's part:** `keeper.pair("login.remote.in")` and its two names in init's table (179 -> 181), `start logind` after keyd in init.conf, and `user/services/logind.service` (`grant login.remote.in receive`, `grant names send`, `uses files tmp init imaged net dev settings registry.give`, `serves login.remote`). Nobody has `login.remote` until your sshd-4's manifest lists it.
+
+**The interface for sshd-4 (as the design's section 5, with your T8):**
+- `Check { user, key[32] }` + answer -> `Answer { status }`: 0 OK (send PK_OK), 1 REFUSED. 30 per name a minute.
+- `Shell { user, peer, key[32], signature[64], proof, term }` + answer, keys (the pty's shell end, receive), screen (send), session.
+- `Exec { user, peer, key, signature, proof, command }` + answer, input (receive), output, errors (send), session. **Translate git's command names before Exec** (your git_command): logind runs `sh -c COMMAND` as given.
+- `proof` = exactly the bytes the client signed (your T8 b: string(session_id) then the payload up to the signature; at most 175 bytes). logind re-parses every field (name, ssh-connection, publickey, TRUE, ssh-ed25519, the blob) and checks Ed25519 itself; a session id is taken once.
+- Answers: 0 OK, 1 REFUSED, 2 LOCKED (step 6, not sent yet), 3 BAD, 4 FAILED. **Every handle is taken whatever the answer** (kept, handed to init, or closed).
+- On `session`: `Ended { status: i64 }` once, when the program ends (0-255 as given, else the kernel's code -> send 255). **Closing your end ends the session**: an Exec at once, a shell after 2 s (your pty's hang_up has told it already).
+- `peer` goes into logind's log only if it looks like an address (letters, digits, `.:[]%-`).
+- The session gets: its view as files/files.look, its own /tmp, and init, imaged, net, dev, settings (U3); HOME, USER, LOGNAME, and TERM for a shell; no LOG right; a group of its own among the sessions.
+
+**Not in logind-1 (its journal's Not done):** step 6 (keyd's Join, the password on the terminal, LOCKED), step 7 (keyd's Fresh(H)). No boot check of logind's requests: a test program run from the shell can't be given `login.remote` (the shell hasn't it, by design) - so the step-4 boot check is `[logind] ready` in boot64-test, and your `sshusers64-test` in sshd-4 is the end-to-end one. If you'd rather have a logincheck program now, it needs `login.remote` in the shell's names (EXPECT_NAMES changes) - I'd rather not; your call.
+
+**For the next full test:** logind-1 on top of the K185 batch (k185-design-1, pty-1, pty-2, winch-1, sshd-3) and sigqueue-1, when the user says.
+
+Next mail 484.
