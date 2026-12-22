@@ -85,6 +85,35 @@ pub fn exact_short(name: &str) -> Option<[u8; 11]> {
     Some(short)
 }
 
+/// A short name with Windows NT's case flags (byte 12 of the entry:
+/// 0x08 the base in small letters, 0x10 the extension), if `name` is one
+/// that way and so needs no long name: "kernel.elf" is `KERNEL  ELF`
+/// with 0x18, "EFI" `EFI` with 0. Each part all small letters or all
+/// capitals (and ASCII): "Kernel" is neither, and needs a long name.
+/// What mtools and Windows write (selfbuild-6: the EFI partition made
+/// on TheTaaJ is the host's mkfs.fat and mcopy, byte for byte); the
+/// file service asks for it with `Volume::set_case_flags`.
+pub fn cased_short(name: &str) -> Option<([u8; 11], u8)> {
+    if !name.is_ascii() {
+        return None;
+    }
+    let short = exact_short(&name.to_ascii_uppercase())?;
+    let (base, ext) = match name.rfind('.') {
+        Some(dot) => (&name[..dot], &name[dot + 1..]),
+        None => (name, ""),
+    };
+    let case = |part: &str, flag: u8| -> Option<u8> {
+        let small = part.bytes().any(|c| c.is_ascii_lowercase());
+        let capital = part.bytes().any(|c| c.is_ascii_uppercase());
+        match (small, capital) {
+            (true, true) => None,
+            (true, false) => Some(flag),
+            _ => Some(0),
+        }
+    };
+    Some((short, case(base, 0x08)? | case(ext, 0x10)?))
+}
+
 /// A short name made of a long one, before its "~N": the base's first
 /// characters and the extension's, in capitals, each character that
 /// cannot be in a short name an underscore. Blanks and dots but the
@@ -302,6 +331,22 @@ mod tests {
         assert_eq!(&exact_short("KERNEL").unwrap(), b"KERNEL     ");
         for name in ["readme.txt", "README.TEXT", "TOOLONGNAME", "A B", ".X", "X.", "A.B.C", "Ä"] {
             assert!(exact_short(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn case_flags_as_mtools_writes_them() {
+        assert_eq!(cased_short("kernel.elf"), Some((*b"KERNEL  ELF", 0x18)));
+        assert_eq!(cased_short("kernel"), Some((*b"KERNEL     ", 0x08)));
+        assert_eq!(cased_short("BOOTX64.EFI"), Some((*b"BOOTX64 EFI", 0)));
+        assert_eq!(cased_short("README.txt"), Some((*b"README  TXT", 0x10)));
+        assert_eq!(cased_short("menu.CFG"), Some((*b"MENU    CFG", 0x08)));
+        assert_eq!(cased_short("123.c"), Some((*b"123     C  ", 0x10)));
+        for name in ["Kernel", "kernel.Elf", "kernel.elf.sig", "a b", "äpfel", "toolongname"] {
+            assert!(cased_short(name).is_none(), "{name}");
+        }
+        for (name, flags) in [("kernel.elf", 0x18), ("kernel", 0x08), ("README.txt", 0x10)] {
+            assert_eq!(short_text(&cased_short(name).unwrap().0, flags), name);
         }
     }
 

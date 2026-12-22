@@ -405,6 +405,129 @@ pub fn format<D: Sectors>(device: &mut D, kind: Option<Kind>, serial: u32, label
     Ok(kind)
 }
 
+/// The smallest and biggest volumes `format_as_mkfs_fat` makes: 16 and
+/// 128 MiB, in sectors - FAT16 with clusters of 4 sectors, where
+/// dosfstools' choices were measured (selfbuild-6) and are the few
+/// below. The EFI partitions of TheTaaJ's images are 16 MiB (the PC's)
+/// and 32 MiB (AArch64's).
+pub const MKFS_FAT_SECTORS: (u64, u64) = (32 * 1024, 256 * 1024);
+
+/// Makes a new FAT16 volume on all of `device` as dosfstools' mkfs.fat
+/// (4.2) makes one in an image file - `mkfs.fat -C -n LABEL IMAGE KIB` -
+/// byte for byte, for TheTaaJ to make the EFI partitions of its own
+/// images (tools/esptool, selfbuild-6). `serial` is the volume id
+/// (mkfs.fat takes SOURCE_DATE_EPOCH's seconds), `stamp` the label
+/// entry's FAT date and time (the same moment, UTC). Only sizes in
+/// MKFS_FAT_SECTORS; `format` makes any size, in TheTaaJ's own layout.
+///
+/// What mkfs.fat chooses, for these sizes: 4 sectors a cluster, two
+/// FATs, 512 root entries; the FAT as long as its count of clusters
+/// needs, rounded up to whole clusters, and the reserved sectors (1)
+/// rounded up to a cluster too, so the data starts on a cluster; the
+/// volume's size whole tracks (any sectors past the last left out); for an
+/// image file (no disk to ask) 32 sectors a track and 2 heads up to 16
+/// MiB, 4 to 32, 8 to 128; its OEM name, and its boot code and message.
+pub fn format_as_mkfs_fat<D: Sectors>(device: &mut D, serial: u32, label: &str, stamp: (u16, u16)) -> Result<Kind, DeviceError> {
+    let total = device.sectors();
+    if total < MKFS_FAT_SECTORS.0 || total > MKFS_FAT_SECTORS.1 {
+        return Err(DeviceError::new("mkfs.fat's layout is known here for 16 to 128 MiB only"));
+    }
+    // The heads of its made-up geometry by the image's size; then whole
+    // tracks of 32 sectors: what is past the last is left out, as
+    // mkfs.fat leaves it.
+    let heads: u16 = match total {
+        t if t <= 32 * 1024 => 2,
+        t if t <= 64 * 1024 => 4,
+        _ => 8,
+    };
+    let total = total / 32 * 32;
+    let sector = SECTOR as u64;
+    let (cluster, fats, root_entries) = (4u64, 2u64, 512u64);
+    let align = |sectors: u64| sectors.div_ceil(cluster) * cluster;
+    let reserved = align(1);
+    let root_sectors = align(root_entries * 32 / sector);
+    // dosfstools' setup_tables for FAT16: clusters as the space allows,
+    // the FAT's length for them, aligned; then the clusters it leaves.
+    let data = total - reserved - root_sectors;
+    let first_guess = (data * sector + fats * 4) / (cluster * sector + fats * 2);
+    let fat_sectors = align(((first_guess + 2) * 2).div_ceil(sector));
+    let clusters = (data - fats * fat_sectors) / cluster;
+    if !(4085..=65524).contains(&clusters) {
+        return Err(DeviceError::new("not a FAT16 size"));
+    }
+    // The label as given, as mkfs.fat keeps it (small letters too).
+    if label.is_empty() || label.len() > 11 || !label.bytes().all(|c| c.is_ascii_graphic() || c == b' ') {
+        return Err(DeviceError::new("a label is 1 to 11 ASCII characters"));
+    }
+    let mut name = [b' '; 11];
+    name[..label.len()].copy_from_slice(label.as_bytes());
+
+    let mut boot = [0u8; SECTOR];
+    boot[..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    boot[3..11].copy_from_slice(b"mkfs.fat");
+    boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    boot[13] = cluster as u8;
+    boot[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+    boot[16] = fats as u8;
+    boot[17..19].copy_from_slice(&(root_entries as u16).to_le_bytes());
+    if total < 0x10000 {
+        boot[19..21].copy_from_slice(&(total as u16).to_le_bytes());
+    } else {
+        boot[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+    }
+    boot[21] = 0xF8;
+    boot[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes());
+    boot[24..26].copy_from_slice(&32u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&heads.to_le_bytes());
+    boot[36] = 0x80;
+    boot[38] = 0x29;
+    boot[39..43].copy_from_slice(&serial.to_le_bytes());
+    boot[43..54].copy_from_slice(&name);
+    boot[54..62].copy_from_slice(b"FAT16   ");
+    // mkfs.fat's code: prints the message by int 0x10, waits for a key
+    // (int 0x16), reboots (int 0x19); its bytes as it writes them.
+    let code: [u8; 29] = [
+        0x0E, 0x1F, 0xBE, 0x5B, 0x7C, 0xAC, 0x22, 0xC0, 0x74, 0x0B, 0x56, 0xB4, 0x0E, 0xBB, 0x07, 0x00, 0xCD, 0x10, 0x5E, 0xEB, 0xF0,
+        0x32, 0xE4, 0xCD, 0x16, 0xCD, 0x19, 0xEB, 0xFE,
+    ];
+    let message = b"This is not a bootable disk.  Please insert a bootable floppy and\r\npress any key to try again ... \r\n";
+    boot[62..62 + code.len()].copy_from_slice(&code);
+    boot[62 + code.len()..62 + code.len() + message.len()].copy_from_slice(message);
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+
+    let clear_to = reserved + fats * fat_sectors + root_sectors;
+    let zeros = vec![0u8; 64 * SECTOR];
+    let mut at = 0;
+    while at < clear_to {
+        let n = (clear_to - at).min(64);
+        device.write(at, &zeros[..n as usize * SECTOR])?;
+        at += n;
+    }
+    device.write(0, &boot)?;
+    let mut first = [0u8; SECTOR];
+    first[..4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0xFF]);
+    for n in 0..fats {
+        device.write(reserved + n * fat_sectors, &first)?;
+    }
+    // The label, first in the root directory, dated: created, accessed
+    // and written at `stamp`.
+    {
+        let (date, time) = stamp;
+        let mut entry = [0u8; SECTOR];
+        entry[..11].copy_from_slice(&name);
+        entry[11] = 0x08;
+        entry[14..16].copy_from_slice(&time.to_le_bytes());
+        entry[16..18].copy_from_slice(&date.to_le_bytes());
+        entry[18..20].copy_from_slice(&date.to_le_bytes());
+        entry[22..24].copy_from_slice(&time.to_le_bytes());
+        entry[24..26].copy_from_slice(&date.to_le_bytes());
+        device.write(reserved + fats * fat_sectors, &entry)?;
+    }
+    device.flush()?;
+    Ok(Kind::Fat16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +560,36 @@ mod tests {
         assert_eq!(layout.fsinfo, Some(1));
         let mut disk = MemDisk::new(2048);
         assert!(format(&mut disk, Some(Kind::Fat32), 1, "").is_err(), "too few clusters for FAT32");
+    }
+
+    #[test]
+    fn format_as_mkfs_fat_writes_what_mkfs_fat_wrote() {
+        // `SOURCE_DATE_EPOCH=1797929671 mkfs.fat -C -n TAAJESP x 16384`
+        // (dosfstools 4.2): its boot sector's fields and the label's
+        // entry, as it wrote them (selfbuild-6; the whole image compared
+        // with mkfs.fat's for 251 sizes from 16 to 128 MiB then).
+        let epoch = 1_797_929_671u64;
+        let mut disk = MemDisk::new(32 * 1024);
+        assert_eq!(format_as_mkfs_fat(&mut disk, epoch as u32, "TAAJESP", crate::volume::unix_to_fat(epoch)), Ok(Kind::Fat16));
+        let fields: [u8; 62] = [
+            0xEB, 0x3C, 0x90, 0x6D, 0x6B, 0x66, 0x73, 0x2E, 0x66, 0x61, 0x74, 0x00, 0x02, 0x04, 0x04, 0x00, 0x02, 0x00, 0x02, 0x00, 0x80,
+            0xF8, 0x20, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x29, 0xC7, 0x3A, 0x2A,
+            0x6B, 0x54, 0x41, 0x41, 0x4A, 0x45, 0x53, 0x50, 0x20, 0x20, 0x20, 0x20, 0x46, 0x41, 0x54, 0x31, 0x36, 0x20, 0x20, 0x20,
+        ];
+        assert_eq!(disk.bytes[..62], fields);
+        assert_eq!(&disk.bytes[510..512], &[0x55, 0xAA]);
+        let label: [u8; 32] = [
+            0x54, 0x41, 0x41, 0x4A, 0x45, 0x53, 0x50, 0x20, 0x20, 0x20, 0x20, 0x08, 0x00, 0x00, 0xCF, 0x46, 0x96, 0x5D, 0x96, 0x5D, 0x00,
+            0x00, 0xCF, 0x46, 0x96, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(disk.bytes[68 * SECTOR..68 * SECTOR + 32], label);
+        let layout = layout(&sector0(&mut disk), 32 * 1024).unwrap();
+        assert_eq!((layout.kind, layout.clusters, layout.data_start), (Kind::Fat16, 8167, 100));
+        // Outside the sizes it knows, and with no label, it refuses.
+        for sectors in [MKFS_FAT_SECTORS.0 - 1, MKFS_FAT_SECTORS.1 + 1] {
+            assert!(format_as_mkfs_fat(&mut MemDisk::new(sectors), 1, "TAAJESP", (0, 0)).is_err(), "{sectors}");
+        }
+        assert!(format_as_mkfs_fat(&mut MemDisk::new(32 * 1024), 1, "", (0, 0)).is_err());
     }
 
     #[test]

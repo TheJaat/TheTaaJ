@@ -134,9 +134,16 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso
+.PHONY: mkiso esptool
 mkiso:
 	cd tools/mkiso && cargo build --release -q
+
+# TheTaaJ's own EFI partitions (selfbuild-6): mkfs.fat, mmd and mcopy's
+# image, byte for byte, made with TheTaaJ's FAT code - for the host's
+# check (image-build-host-test); TheTaaJ's is built by disktools64.
+ESPTOOL = tools/esptool/target/release/esptool
+esptool:
+	cd tools/esptool && cargo build --release -q
 
 tfstool-rs:
 	@echo "Building the Rust tfstool..."
@@ -888,7 +895,9 @@ PACKAGE_VERSION = 0.1.0
 # SOURCE_DATE_EPOCH, the reproducible-builds convention, is TheTaaJ's
 # commit's time. mkiso takes it for the ISO's dates and its disk
 # signature (from the image's bytes, not random); mkfs.fat for the ESP's
-# volume id and dates, mtools for its files' dates; the bootloader's
+# volume id and dates, mtools for its files' dates (run with TZ=UTC0:
+# mtools writes local time, so a builder east or west of Greenwich made
+# other bytes - selfbuild-6; mkfs.fat writes UTC); the bootloader's
 # revision tool for revision.h (no count-up then); clang for __DATE__.
 # Given from outside, it is kept; outside git, there is none.
 ifeq ($(origin SOURCE_DATE_EPOCH),undefined)
@@ -1505,9 +1514,25 @@ endif
 # looks for on a disk. hybrid64 OUT EXTRA: EXTRA, more mkiso options (the
 # stick's TaajFS partition). mkiso is TheTaaJ's own (J24, tools/mkiso):
 # xorriso is no longer needed to make an image.
+HYBRID64_OPTIONS = --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(ESP64_IMG)
 define hybrid64
-	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
-		--append 2 0xef $(ESP64_IMG) $(2) -o $(1) $(ISO64_DIR)
+	$(MKISO) $(HYBRID64_OPTIONS) $(2) -o $(1) $(ISO64_DIR)
+endef
+
+# The EFI partitions' contents: the directories (mmd), then the files
+# (mcopy), as FILE=PATH - one list for make's recipes (iso64,
+# aarch64-esp) and for the script TheTaaJ makes them by (selfbuild-6,
+# selfbuild-image-scripts). esp-files IMAGE FILE=PATH...
+ESP_LABEL     = TAAJESP
+ESP_DIRS      = EFI EFI/BOOT kernel
+ESP64_KIB     = 16384
+ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
+A64_ESP_KIB   = 32768
+A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
+define esp-files
+	TZ=UTC0 mmd -i $(1) $(addprefix ::/,$(ESP_DIRS))
+	$(foreach f,$(2),TZ=UTC0 mcopy -i $(1) $(word 1,$(subst =, ,$(f))) ::/$(word 2,$(subst =, ,$(f)))
+	)
 endef
 
 iso64: build-bootloader kernel64 uefi-loader mkiso
@@ -1525,11 +1550,8 @@ ifeq ($(HAVE_CLANG),yes)
 # past 4 MiB when the programs became position-independent, K25), and was
 # 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
 # El Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
-	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(ESP64_IMG) $(KERNEL64_SIG) ::/kernel/kernel.elf.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(ESP64_IMG) $(ESP64_KIB) >/dev/null
+	$(call esp-files,$(ESP64_IMG),$(ESP64_FILES))
 	$(call hybrid64,$(ISO64_IMG),)
 else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
@@ -1578,7 +1600,7 @@ run-iso64: iso64
 	@rm -rf $(RUN64_DIR) && mkdir -p $(RUN64_DIR) && cp -r $(ISO64_DIR) $(RUN64_DIR)/iso
 	$(call use-menu,$(RUN64_DIR)/iso/kernel/menu.cfg)
 ifeq ($(HAVE_CLANG),yes)
-	@mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(RUN64_DIR)/iso/efiboot.img -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
 else
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
@@ -1688,7 +1710,7 @@ endif
 define quick-iso64
 	@rm -rf $(1) && mkdir -p $(1)/iso && cp -r $(ISO64_DIR)/. $(1)/iso/
 	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(1)/menu.cfg
-	@mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(1)/iso/efiboot.img -o $(1)/quick.iso $(1)/iso > /dev/null
 endef
 
@@ -2622,10 +2644,10 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
 	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
-	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
+	TZ=UTC0 mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
 	$(MKISO) -b stage1.bin -e efiboot.img -o $(BIG64_ISO) $(BIG64_DIR)
 else
 	$(MKISO) -b stage1.bin -o $(BIG64_ISO) $(BIG64_DIR)
@@ -3650,11 +3672,8 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	@rm -f $(A64_ESP_IMG)
 	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
 	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 32768 >/dev/null
-	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE).sig ::/kernel/Image.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
+	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else
 	@echo "NOTE: no UEFI boot of AArch64 - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
@@ -5313,10 +5332,13 @@ repro-disks:
 # tools/disktools-check.sh: a static TheTaaJ program, with TheTaaJ's libc,
 # none of this machine's paths in it.
 DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
+# DIR/NAME: tools/DIR's crate, its program NAME. mkiso and esptool
+# (selfbuild-6): TheTaaJ makes its own ISO and the EFI partition in it.
+DISK_TOOLS = tfstool-rs/tfstool pkgtool/pkgtool mkiso/mkiso esptool/esptool
 .PHONY: disktools64 disktools-aarch64
 define disk-tools
 	$(call rust-std-libs,$(1),$(2),$(3))
-	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in tfstool-rs/tfstool pkgtool/pkgtool; do \
+	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in $(DISK_TOOLS); do \
 	    name=$${tool#*/}; built=$(abspath $(DISKTOOLS_DIR))/$$stamp/$(1)-unknown-taaj/release/$$name; \
 	    [ $(RUST_STD_DIR)/$$name-$(1) -nt $(2)/libc.a ] || rm -f $$built; \
 	    echo "  CARGO   $$name for $(1)-unknown-taaj"; \
@@ -5326,7 +5348,7 @@ define disk-tools
 	        --target $(abspath ports/rust/$(1)-unknown-taaj.json) --target-dir $(abspath $(DISKTOOLS_DIR))/$$stamp) || exit 1; \
 	    cp $$built $(RUST_STD_DIR)/$$name-$(1) || exit 1; \
 	done
-	@tools/disktools-check.sh $(1) $(RUST_STD_DIR)/tfstool-$(1) $(RUST_STD_DIR)/pkgtool-$(1)
+	@tools/disktools-check.sh $(1) $(foreach t,$(DISK_TOOLS),$(RUST_STD_DIR)/$(notdir $(t))-$(1))
 endef
 
 disktools64: rust-std libc64 cxx64
@@ -5629,6 +5651,46 @@ sign-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs llvm64 $(KERNEL_SI
 	@TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(ISO64_IMG) $(SIGN_BUILD_LOG).disk $(SIGN_BUILD_LOG) \
 	    $(SELFBUILD_DIR)/sign-build-x86_64.sh $(LLVM_X86_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
 	@echo "sign-build-test passed"
+
+# TheTaaJ makes its own images (selfbuild-6, J97 step 6): the EFI
+# partitions by tools/esptool (TheTaaJ's FAT code, mkfs.fat and mtools'
+# bytes) and the PC's ISO by tools/mkiso, both built for TheTaaJ by
+# disktools64, from the loaders and the signed kernels. The script for
+# TheTaaJ's sh (tools/selfbuild-image.py): build/selfbuild/image-build.sh,
+# from the same lists as iso64's and aarch64-esp's recipes.
+.PHONY: selfbuild-image-scripts image-build-host-test image-build-test
+selfbuild-image-scripts: selfbuild-stamps
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELFBUILD_DIR)/image.spec
+	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image.spec $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/image-build.outputs
+
+# The script on the host (tools/image-build-host-test.sh): in a copy of
+# the loaders and kernels make built, by TheTaaJ's sh language, with the
+# host's esptool and mkiso: both EFI partitions and the ISO the same
+# bytes as make's (mkfs.fat, mtools, mkiso). iso64 and aarch64-esp are
+# made again first (with this commit's SOURCE_DATE_EPOCH). Host only,
+# seconds once they are built.
+IMAGE_BUILD_HOST_DIR = /var/tmp/taaj-image-host-test
+image-build-host-test: iso64 aarch64-esp mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/image-build-host-test.sh $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/taaj-sh-host $(ESPTOOL) $(MKISO) \
+	    $(IMAGE_BUILD_HOST_DIR)
+	@echo "image-build-host-test passed"
+
+# The boot (tools/image-build-test.sh): the host test first; then the
+# same tree on a disk with esptool and mkiso for TheTaaJ (disktools64);
+# TheTaaJ runs the script, and its two EFI partitions and ISO are the
+# host's, byte for byte. Not in test64.
+IMAGE_BUILD_LOG = $(BUILD_DIR)/image-build.log
+image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(IMAGE_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/image-build-test.sh $(ISO64_IMG) $(IMAGE_BUILD_LOG).disk $(IMAGE_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/image-build.sh $(RUST_STD_DIR)/esptool-x86_64 $(RUST_STD_DIR)/mkiso-x86_64 \
+	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) $(MKISO)
+	@echo "image-build-test passed"
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
