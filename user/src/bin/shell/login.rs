@@ -765,7 +765,14 @@ impl Shell {
 /// users-system-1): the signed packages in use - libc.so, the C
 /// library's headers - which a user's compiler needs (M4), and which
 /// nobody can change through it.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev", "packages"];
+/// `settings.change`: a user at the console changes the ordinary
+/// settings - what the lid, the power button and a low battery do, the
+/// volume, the time zone - as Windows' and Linux desktops' users do (the
+/// user's decision of 2026-12-22, user-settings-1). Not the guarded ones
+/// (`ssh.`): settingsd refuses them on this channel, and `settings.admin`
+/// is ADMIN_ONLY. Not over SSH (logind's REMOTE_NAMES): someone away
+/// from the PC does not change how it behaves for whoever is at it (U3).
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));
