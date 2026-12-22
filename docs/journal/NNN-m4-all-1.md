@@ -63,6 +63,57 @@ Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2
 - The first host-check run wrote both plan tests' output to one log name, so the PC's was lost; the later runs name each log.
 - The plan tests' first failure was this tree's, not the code's: host-tools/ had no `rustc-1.100.0` (the vendored crates) and no `rust-taaj`. Linked as the selfbuild tree has them.
 
+## The night test's bugs (2026-12-22, MaK-WSL under KVM)
+
+The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed 21 parts. Each was taken apart before any rerun; none was passed by running it again. Then `make test64-again` (5496 s) left 7, each with its cause below.
+
+**Real bugs, in M4's own changes:**
+
+4. **clib's broken-pipes parent was ended by SIGPIPE** (intremap64's bridge boot: no `library:` line, clib exited -1002, `abi::NO_READER`).
+   - Cause: k264-2 sends SIGPIPE on every stream. The parent's `write(in[1], "g")` found no reader when a child that never waits for "g" (writev, late-ignore, part) had already gone.
+   - Fix: SIGPIPE ignored around that one write (libc/programs/clib.c). The children's own SIGPIPE checks are unchanged: an ignored signal is inherited only by what is spawned while it is ignored.
+5. **/system was empty to `cat`** (users64: "bob could not read /system").
+   - Cause: users-system-1 gave the session `packages`, but `cat` runs with only its manifest's names, and none had it.
+   - Fix: `uses packages` for cat, ls, wc, cp, view and fileman. The root's listing gains `system/`: EXPECT_FILES says 12 directories.
+6. **threads.c still wanted named semaphores' ENOSYS** (thread64, aarch64-thread).
+   - Cause: named-sem-1 made them real.
+   - Fix (TheKernel): an error, not ENOSYS. threads has no /shm; clib checks them whole.
+7. **clang64-test's links pointed at nothing.**
+   - Cause: clang-manifest-1's `ln -sf $BIN_DIR/clang`, with the Makefile's relative BIN_DIR, read from the link's own directory. TheKernel: named from the root.
+   - **Then clang did not find stddef.h:** `CLANG_RESOURCE_DIR=lib/clang/23` is relative to clang's directory, and clang-manifest-1 moved clang from /clang to /bin/clang, making /bin/lib/clang/23. Now absolute, `/lib/clang/23`: the place every disk puts the headers, whether clang is in the root (the self-build, sign- and libc-build-test, cmake-cxx-test) or in /bin (clang-test).
+8. **power applied a late setting without saying it** (thermal64: "power.lid ... did not last").
+   - Cause: on a slow boot settingsd answered after power's watch gave up. The retry took power.lid=nothing and applied it, but only the first start says the values.
+   - Fix: `watch(.., say)`, true on the retry and the button's path.
+9. **The finding-1 check of sigqueue-1 waited for one of two correct paths** (boot64-uefi, imaged64's dclib, tcc64's clib2: "the main thread's hand-off ... did not come within 5 s").
+   - The refuser's `SIG_BLOCK` stores `blocked` before the kernel holds it, so the main thread's hand-off can give up first. The signal is then kept for the refuser as its bit alone, and run on it at its unblock with no second hand-off. sigqueue-check-1's Not done named this path.
+   - Fix: either path is waited for, and `clib: finding 1:` says which. Both have now been seen. TheJat-WSL reviewed it (mail 392).
+
+**Test or build bugs that M4 showed up:**
+
+10. **ext4's tests read files stamped with SOURCE_DATE_EPOCH** (ext4check, coverage: "tiny: time"). repro-1 exports it, and mkfs.ext4 -d uses it. Fix: e2fsprogs run without it (ext4/tests/volumes.rs).
+11. **rustc64 and rustc-aarch64 wrote one log**, and x86 read aarch64's dylib warning as a fault (main's test64 on TheJat-WSL hit the same in step d). Fix: one log per target, for every step.
+12. **coverage counted kernel/abi's lines in the kernel's row**: 87.8% against 91.
+    - Cause: rustc's remapped names (privacy-paths-1) became relative to the tree once repro-1 made the kernel a member of the workspace. llvm-cov's absolute src/ filter then matched nothing.
+    - The kernel's own files are at 92.9% on main and on this branch alike.
+    - Fix: tools/coverage.py filters on the resolved names, and ignores /rustup/.
+
+**Timing: the tests now say what happened instead of guessing.**
+
+13. **netdebug64:** one line of 242 not the host's. netcons gives a piece up after 1 ms of another CPU sending (a vCPU off its CPU), by design, and never said so.
+    - The kernel now says `[netdebug] not sent: N pieces ..., M bytes ...` from the boot CPU's tick when it grows.
+    - The test allows only as many missing lines as said.
+14. **wakeparts64:** trace's 5 s ended before schedbench's busy programs began. Now 20 s.
+15. **aarch64 virtio-modern:** the second ping's answer was glued after the typed-ahead line. The `^` was dropped; "2 answered" still counts them.
+16. **aarch64 viewescape:** seven children in 450 s under TCG on a loaded host. Twelve 90-s waits, not five.
+17. **netsurf64:** this host had no gperf. Unpacked outside the tree; tools/build-netsurf.sh now names a missing gperf or perl at once.
+
+**Passed alone, so load:** satainstall64, stickinstall64 and handtest64 (stalls in the USB stick's chain on the 21-part night).
+
+**Not M4's to fix, but blocking its merge - finding 2 of sigqueue-1** (tcc64, aarch64-tcc, imaged64; TheJat-WSL's, mail 512):
+- About one run in two of clib2/dclib, one SIGRTMIN record is delivered after the kill: `filled 64, delivered 65, ... the first out of order: K (value K+1)`, with K 20, 32 or 48.
+- Suspect: route's retake path keeping a fresh delivery for the process.
+- TheJat-WSL fixes it on its own branch, with a check that fails without it.
+
 ## Tests (host only - a development day)
 
 | Check | Result |
@@ -90,6 +141,8 @@ M4 ("TheTaaJ builds itself, and is used over SSH") reaches main in one tested st
 ## Testing note
 
 All on one machine under the test lock, `flock /tmp/taaj-test64.lock`, in this order, one night (test64 is 10 to 16 minutes under KVM):
+
+The host needs `gperf` (and perl) for netsurf64-test's libraries: build-netsurf.sh now says so at once. After pulling this, TheTaaJ's LLVM is rebuilt (`make llvm64`, under a minute here): clang's resource directory changed to `/lib/clang/23`.
 
 1. `make test64` - every part; k264-3 changes the files protocol every boot uses.
 2. Outside test64, each named by a branch's journal:
