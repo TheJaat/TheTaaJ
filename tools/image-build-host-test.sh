@@ -69,5 +69,8 @@ cp -r "$WORK/tree" "$WORK/clean"
 grep -aq '^== image-build: done' "$WORK/build.txt" || fail "the script did not finish: $(tail -2 "$WORK/build.txt" | tr '\n' ' ')"
 python3 -I "$HERE/selfbuild-compare.py" --kinds image "$OUTPUTS" "$ROOT" "$WORK/tree" > "$WORK/compare.txt" \
     || fail "not make's: $(head -3 "$WORK/compare.txt" | tr '\n' ' ') (all: $WORK/compare.txt)"
-echo "image-build-host-test: TheTaaJ's esptool and mkiso, run by the script, made make's images - $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //')"
+# The tools the script ran: AArch64's has no ISO, so no mkiso.
+TOOLS="esptool and mkiso"
+[ -n "$ISO" ] || TOOLS=esptool
+echo "image-build-host-test: TheTaaJ's $TOOLS, run by the script, made make's images - $(tail -1 "$WORK/compare.txt" | sed 's/^selfbuild-compare: //')"
 [ "${KEEP:-}" = 1 ] || rm -rf "$WORK"

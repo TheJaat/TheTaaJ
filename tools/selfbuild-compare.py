@@ -144,7 +144,7 @@ def main():
     if bad:
         print(f"selfbuild-compare: {bad} of {len(files)} files differ ({said})")
         sys.exit(1)
-    print(f"selfbuild-compare: {len(files)} files the same, byte for byte ({said})")
+    print(f"selfbuild-compare: {len(files)} file{'' if len(files) == 1 else 's'} the same, byte for byte ({said})")
 
 
 if __name__ == "__main__":

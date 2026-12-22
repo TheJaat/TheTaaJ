@@ -22,6 +22,7 @@ From the same commit, TheTaaJ running on TheTaaJ makes every file make makes on 
 | - | the kernel stripped by llvm-objcopy, not GNU strip | `image-strip-1` | the same file as a hand-run llvm-objcopy | `boot64-test` |
 | 7 | the driver: all of the above, in make's order, and the kernel's symbol table by a C program | `selfbuild-7` | `self-build-plan-test`: **246 of 246 files make's** (2026-12-22) | `self-build-test` (written, not booted yet) |
 | 8 | the self-built image builds itself again | `selfbuild-7` | - | `self-build-again-test` (written, not booted yet) |
+| 7-8 on AArch64 | the same driver for AArch64's image: user/'s programs for AArch64, its libc and C programs, kernel and Image (`llvm-objcopy -O binary`), signed, BOOTAA64.EFI, its EFI partition (no ISO), its test disk | `selfbuild-a64-1` | `aarch64-self-build-plan-test`: **236 of 236 files make's** (2026-12-22); the steps' `aarch64-*-build-host-test` | `aarch64-user-`, `-libc-`, `-loaders-`, `-sign-`, `-image-build-test`, `aarch64-self-build-test`, `aarch64-self-build-again-test` (written, not booted yet; TCG, limits from the host's run) |
 
 ## Step 7: the driver
 
@@ -79,5 +80,5 @@ Each needs a merge yes and a full test (rule: nothing merged into main without b
 
 ## Not in this plan yet
 
-- **AArch64:** steps 1-6 have host checks for AArch64 where they apply; the driver is the PC's only (its sign and image scripts are written for x86_64 alone); its boot tests are slow under emulation (cargo especially). The plan is x86_64 first, AArch64 when x86_64 passes.
+- **AArch64** (`selfbuild-a64-1`): the driver is now one generator for both CPUs (`self-build-x86_64.sh`, `self-build-aarch64.sh`; the spec's `arch` and `kernel-objcopy` sections), and every boot test takes `ARCH=aarch64` (`tools/selfbuild-arch.sh`: the boot by `aarch64-as-qemu-boot.sh`, the host's name, the limits). AArch64 runs under TCG everywhere; its limits come from the host's own run of each step, times 45 (the PC under KVM against the host, 5.0; AArch64 under TCG against the PC, 9.0, entries 783/784), times five, at least an hour: the whole self-build about two hours there, its limit ten. Not booted yet; x86_64's boots first.
 - **The run disk** (`run-disk`, with the ports: tcc, git, LLVM, ...): the test disk first; the run disk's ports each need their own build on TheTaaJ.
