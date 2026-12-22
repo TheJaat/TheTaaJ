@@ -331,6 +331,16 @@ LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 
                wmemmove wmemset \
                regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb
 LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+# The options each file of libc/c is compiled with, after TAAJ_CFLAGS
+# (or the other CPUs'): LIBC_PART_FLAGS for all (the reasons are below,
+# at LIBM), LIBC_MUSL_FLAGS for musl's (libc/c/musl, as upstream writes
+# them), LIBC_LD128_FLAGS for AArch64's and RISC-V's 128-bit long
+# double (libc/c/libm/ld128). Named here, not only in the recipes, for
+# tools/selfbuild-libc.py, which writes the same compiles out for
+# TheTaaJ's own clang (selfbuild-2).
+LIBC_PART_FLAGS  = -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses
+LIBC_MUSL_FLAGS  = -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int
+LIBC_LD128_FLAGS = -Wno-missing-braces -Wno-unused-variable
 LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
 # and floats.c, TheTaaJ's float versions of them. Each its own file, as
@@ -1399,7 +1409,7 @@ ifeq ($(HAVE_CC),yes)
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
 	    for part in $(LIBC_C_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
@@ -3233,7 +3243,7 @@ ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
-	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_A64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \
@@ -3546,7 +3556,7 @@ ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_RV64); do \
-	        clang $(TAAJ_RV64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_RV64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RV64_RUST) $(C_RV64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV64_BIN)/libc.a.new && \
@@ -5421,6 +5431,85 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 	    $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib
 	@echo "user-build-test passed"
 
+# TheTaaJ builds its own C library (selfbuild-2, J97 step 2): libc.a and
+# the C programs by clang, llvm-objcopy, llvm-nm, llvm-ar and ld.lld on
+# TheTaaJ (llvm64's), the Rust half by cargo there - each the host's,
+# byte for byte. TheTaaJ's make is pdpmake, and this Makefile is GNU
+# make's: so the host writes libc64's and cprogs64's commands out as a
+# script for TheTaaJ's sh (tools/selfbuild-libc.py), from the variables
+# below - each word as the recipes' shell sees it - so the script is
+# the Makefile's build and cannot drift from it. One for each CPU:
+#   build/selfbuild/libc-build-x86_64.sh, libc-build-aarch64.sh
+SELFBUILD_DIR = $(BUILD_DIR)/selfbuild
+# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS
+define selfbuild-spec
+	@{ echo '== arch'; echo $(1); echo '== out'; echo $(2); echo '== rust-archive'; echo $(3); \
+	   echo '== cargo-args'; printf '%s\n' $(4); echo '== cflags'; printf '%s\n' $(5); \
+	   echo '== part-flags'; printf '%s\n' $(LIBC_PART_FLAGS); echo '== musl-flags'; printf '%s\n' $(LIBC_MUSL_FLAGS); \
+	   echo '== ld128-flags'; printf '%s\n' $(6); echo '== parts'; printf '%s\n' $(7); \
+	   echo '== objcopy'; printf '%s\n' $(LIBC_RUST_PRIVATE); echo '== ldflags'; printf '%s\n' $(8); \
+	   echo '== programs'; printf '%s\n' $(9); } > $(SELFBUILD_DIR)/libc-$(1).spec
+	@python3 -I tools/selfbuild-libc.py $(SELFBUILD_DIR)/libc-$(1).spec $(SELFBUILD_DIR)/libc-build-$(1).sh \
+	    $(SELFBUILD_DIR)/libc-build-$(1).outputs
+endef
+# x86_64's recipe has no case for libm/ld128 (it has no such parts):
+# its LD128_FLAGS are none.
+.PHONY: selfbuild-libc-scripts
+selfbuild-libc-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS))
+	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS))
+
+# The script run on the host, before any boot (tools/libc-build-host-
+# test.sh): the tree's sources copied to another directory, the script
+# run there by TheTaaJ's own shell language (libc/src/sh.rs, built for
+# the host as tools/taaj-sh-host.rs) with the host's LLVM 23.1.5 and
+# cargo, and every object, libc.a and every program compared with what
+# libc64 and cprogs64 made here; thin-archive.awk's members with
+# thin-archive.py's. Twice: with libc/'s rustc wrapper (rustc-remap.sh,
+# as make builds), and without it at one fixed place, as the boot test
+# builds on both sides. A few minutes; host only.
+LIBC_BUILD_HOST_DIR = /var/tmp/taaj-libc-host-test
+.PHONY: libc-build-host-test aarch64-libc-build-host-test
+libc-build-host-test: cprogs64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh x86_64 \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_BIN) $(LIBC_BUILD_HOST_DIR)
+	@echo "libc-build-host-test passed"
+
+# The same for AArch64's script, against cprogs-aarch64's build.
+aarch64-libc-build-host-test: cprogs-aarch64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh aarch64 \
+	    $(SELFBUILD_DIR)/libc-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_A64_BIN) $(LIBC_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-libc-build-host-test passed"
+
+# The boot (tools/libc-build-test.sh): the tree, the script, cargo and
+# rustc, LLVM's tools on a disk; TheTaaJ runs the script, under `time
+# with programs sh`; the host runs the same script on the same tree at
+# the same place (/var/tmp/taaj-libc-build: cargo hashes path crates
+# outside a workspace by their absolute paths), and every C object, the
+# Rust half, the archive before and after thinning, libc.a, and every
+# program and its object are compared byte for byte - a mismatch says
+# the first member or offset that differs. The C objects are compared
+# with libc64's own too. Both sides build without libc/'s rustc wrapper
+# (rustc-remap.sh, a shell script cargo would have to start: a step of
+# its own on TheTaaJ), as user-build-test does. Needs cargo64, rustc64
+# and llvm64 (with llvm-objcopy and llvm-nm); long, not in test64.
+LIBC_BUILD_LOG = $(BUILD_DIR)/libc-build.log
+.PHONY: libc-build-test
+libc-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64 selfbuild-libc-scripts
+	$(call make-test-disk,$(LIBC_BUILD_LOG).disk,393216)
+	$(call sign-disk-for,$(LIBC_BUILD_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
+	@TFSTOOL=$(TFSTOOL_RS) tools/libc-build-test.sh $(ISO64_IMG) $(LIBC_BUILD_LOG).disk $(LIBC_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(CARGO_DIR)/cargo $(CARGO_RUSTC) \
+	    $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib $(C_BIN)
+	@echo "libc-build-test passed"
+
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
 # is out of reach (no network for cargo, no TLS in its curl), and cargo
@@ -6732,7 +6821,7 @@ endif
 # built everywhere; and -w, since the warnings are upstream's to mind.
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
-LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llc clang lld
+LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llvm-objcopy llvm-nm llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
 # override: the night runner (tools/night-test.py) and the old way of
 # building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's
