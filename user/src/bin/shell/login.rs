@@ -764,39 +764,12 @@ impl Shell {
 const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "mnt.look", "windows", "screen.text", "dev"];
 
 impl Shell {
-    /// A user's session's names (K108): their view of the disk as `files`
-    /// and `files.look` (users-1), their own directory in the tmp
-    /// service as `tmp` and `tmp.look`, and USER_NAMES - those this shell
-    /// has - made by the registry's Give (users-2). The channel, or why
-    /// not.
-    /// A user's home, made if it is not there: owned by their number,
-    /// mode 700 - one rule for every user, administrators too. One that
-    /// is there is left as it is (an administrator may have changed it).
+    /// A user's home, made if it is not there (`taaj::session::make_home`,
+    /// the one rule logind's sessions follow too).
     fn make_home(&self, user: &User) -> Result<(), &'static str> {
         let files = self.files.as_ref().ok_or("no file service")?;
-        let home = alloc::format!("/{}", user.home());
-        // A disk with no /home yet: the first home makes it.
-        let _ = files.make_directory("/home");
-        match files.make_directory(&home) {
-            Ok(()) => {
-                self.home_keyed(&home, user.number);
-                files.set_owner(&home, user.number, user.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
-            }
-            Err(FileError::Refused(Status::Exists)) => Ok(()),
-            Err(_) => Err("the home could not be made"),
-        }
-    }
-
-    /// Per-user keys (K184): a new, empty home given its user's key - an
-    /// administrator's too (k184-rest-3) - on a disk made with them: what
-    /// is made in it is sealed with it. Elsewhere nothing changes.
-    fn home_keyed(&self, home: &str, number: u32) {
-        let (Some(files), Ok(user)) = (self.files.as_ref(), u16::try_from(number)) else { return };
-        match files.user_key_set(home, user) {
-            Ok(()) => println!("[login] user {number}'s home is sealed with their own key"),
-            Err(FileError::Refused(Status::NotSupported)) => {}
-            Err(error) => println!("[login] user {number}'s home: their key not set: {}", error.describe()),
-        }
+        let home = user.home();
+        taaj::session::make_home(files, taaj::session::Who { number: user.number, home: &home }, "login")
     }
 
     /// Per-user keys (K184): the key user's files are sealed with, from
@@ -864,8 +837,13 @@ impl Shell {
         let _ = taaj::close(hold);
     }
 
+    /// A user's session's names (K108): `taaj::session::names` - their
+    /// view of the disk as `files` and `files.look` (users-1), their own
+    /// directory in the tmp service as `tmp` and `tmp.look`, and those of
+    /// USER_NAMES this shell has (users-2's Give) - with their key ring
+    /// (users-4) as `keyring` and their session's own door as `windows`.
+    /// The channel, or why not.
     fn user_names(&self, user: &User, ring: Option<Handle>, door: Option<Handle>) -> Result<Handle, &'static str> {
-        use taaj::files::open;
         // Their key ring (users-4) is the session's "keyring"; closed if
         // the session is not made.
         let close_ring = || {
@@ -877,67 +855,31 @@ impl Shell {
             close_ring();
             return Err("no file service");
         };
-        let home = alloc::format!("/{}", user.home());
-        // Made if an administrator took it away: the view needs it.
-        if let Err(why) = self.make_home(user) {
-            close_ring();
-            return Err(why);
-        }
-        let view = |flags| files.open(&home, open::VIEW | open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
-        let Ok(tmp) = self.services.lookup("tmp").map(Files::new) else {
-            close_ring();
-            return Err("no tmp service");
-        };
-        let _ = tmp.make_directory("/home");
-        match tmp.make_directory(&home) {
-            Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
-            Err(_) => {
-                close_ring();
-                return Err("no directory in /tmp");
-            }
-        }
-        let own = |flags| tmp.open(&home, open::DIRECTORY | open::READ | flags).and_then(|file| file.share());
-        let mut handed: Vec<(&str, Handle)> = Vec::new();
-        let close = |handed: &[(&str, Handle)]| close_all(handed.iter().map(|&(_, handle)| handle));
-        for (name, made) in [("files", view(open::WRITE)), ("files.look", view(0)), ("tmp", own(open::WRITE)), ("tmp.look", own(0))] {
-            match made {
-                Ok(handle) => handed.push((name, handle)),
-                Err(_) => {
-                    close(&handed);
-                    close_ring();
-                    return Err("the view of the disk could not be opened");
-                }
-            }
-        }
+        let mut extra: Vec<(&str, Handle)> = Vec::new();
         if let Some(ring) = ring {
-            handed.push(("keyring", ring));
+            extra.push(("keyring", ring));
         }
         // The session's own door as its `windows` (chooser-session-2), in
         // place of the machine's: every program the session starts - its
         // shell's, and init's for it - opens its windows there, and its
         // choices go to the session's own chooser. A copy: the door stays
         // the log-in's until the session's end.
-        let door_copy = door.map(|door| taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER));
-        match door_copy {
-            Some(Ok(copy)) => handed.push(("windows", copy)),
+        match door.map(|door| taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER)) {
+            Some(Ok(copy)) => extra.push(("windows", copy)),
             Some(Err(_)) => {
-                close(&handed);
+                close_ring();
                 return Err("the session's door could not be copied");
             }
             None => {}
         }
-        let have = self.services.list().unwrap_or_default();
-        let names: Vec<(&str, &str)> = USER_NAMES
-            .iter()
-            .filter(|name| have.iter().any(|known| known == *name))
-            // Never the machine's door for a user's session.
-            .filter(|&&name| name != "windows")
-            .map(|&name| (name, name))
-            .collect();
-        // Give takes the handles whatever it answers. The label is a
-        // registry name (lower case, digits, '.', '-'): "session of user
-        // 1001" was refused before it was sent (users64-test's third run).
-        self.services.give(&alloc::format!("session-{}", user.number), &handed, &names).map_err(|_| "the registry did not make its names")
+        // Never the machine's door for a user's session.
+        let wanted: Vec<&str> = USER_NAMES.iter().copied().filter(|&name| name != "windows").collect();
+        // The label is a registry name (lower case, digits, '.', '-'):
+        // "session of user 1001" was refused before it was sent
+        // (users64-test's third run).
+        let home = user.home();
+        let who = taaj::session::Who { number: user.number, home: &home };
+        taaj::session::names(files, &self.services, who, extra, &wanted, &alloc::format!("session-{}", user.number), "login")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:
@@ -1008,7 +950,7 @@ impl Shell {
                 let made = match files.make_directory(&home) {
                     // A new home: given their key (K184), while empty.
                     Ok(()) => {
-                        self.home_keyed(&home, number);
+                        taaj::session::home_keyed(files, &home, number, "login");
                         files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700))
                     }
                     Err(FileError::Refused(Status::Exists)) => files.set_owner(&home, number, number).and_then(|()| files.set_mode(&home, 0o700)),
@@ -1039,6 +981,16 @@ impl Shell {
                     if self.write_users(files, &users).is_ok() {
                         println!("[login] user {} taken out", user.number);
                         say!(self, "userdel: {name} taken out; /{} is kept\n", user.home());
+                        // Their SSH keys (K185, logind-1): nobody logs in
+                        // as a name no user has, and a new user made with
+                        // it later must not find the old one's keys.
+                        if let Some(path) = users::remote::authorized_path(name) {
+                            match files.remove(&alloc::format!("/{path}")) {
+                                Ok(()) => say!(self, "userdel: {name}'s SSH keys taken out\n"),
+                                Err(FileError::Refused(Status::NotFound)) => {}
+                                Err(error) => say!(self, "userdel: {name}'s SSH keys (/{path}) could not be taken out: {}\n", error.describe()),
+                            }
+                        }
                         // Their key ring set aside (users-4), as their home is kept.
                         if let Some(admin) = self.keyring_admin() {
                             if admin.retire(user.number).is_ok() {
@@ -1070,8 +1022,98 @@ impl Shell {
                     }
                 }
             }
-            _ => self.write(b"usage: users; useradd [--admin] NAME; userdel NAME; passwd NAME\n"),
+            ("sshkey", ["list", name]) => self.ssh_keys_list(&users, name),
+            ("sshkey", ["add", name, line @ ..]) if !line.is_empty() => self.ssh_key_add(files, &users, name, &line.join(" ")),
+            ("sshkey", ["remove", name, n]) => self.ssh_key_remove(files, &users, name, n),
+            ("sshkey", _) => self.write(b"usage: sshkey list NAME; sshkey add NAME 'ssh-ed25519 AAAA... [comment]'; sshkey remove NAME N\n"),
+            _ => self.write(b"usage: users; useradd [--admin] NAME; userdel NAME; passwd NAME; sshkey list|add|remove NAME ...\n"),
         }
+    }
+
+    /// `sshkey list NAME` (K185, logind-1): the keys `name` may log in
+    /// with over SSH - number, fingerprint, comment - from
+    /// /etc/ssh/authorized/NAME (U1: outside the home, an administrator's).
+    fn ssh_keys_list(&self, users: &[User], name: &str) {
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let text = match self.read_users_file(&path) {
+            Read::Text(text) => text,
+            Read::Missing => return say!(self, "sshkey: {name} has no SSH keys: they cannot log in over SSH\n"),
+            Read::Unreadable => return say!(self, "sshkey: {path} cannot be read\n"),
+        };
+        let keys = users::remote::describe(&text);
+        if keys.is_empty() {
+            return say!(self, "sshkey: {name} has no SSH keys: they cannot log in over SSH\n");
+        }
+        for (n, fingerprint, comment) in keys {
+            say!(self, "{n:>3}  {fingerprint}  {comment}\n");
+        }
+    }
+
+    /// `sshkey add NAME LINE`: an Ed25519 public key line, as
+    /// `ssh-keygen` writes it into id_ed25519.pub, added to their list.
+    fn ssh_key_add(&self, files: &Files, users: &[User], name: &str, line: &str) {
+        use users::remote::AddKeyError;
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let text = match self.read_users_file(&path) {
+            Read::Text(text) => text,
+            Read::Missing => String::new(),
+            Read::Unreadable => return say!(self, "sshkey: {path} cannot be read: nothing changed\n"),
+        };
+        let added = match users::remote::add_key(&text, line) {
+            Ok(added) => added,
+            Err(AddKeyError::NotAKey) => return self.write(b"sshkey: not an Ed25519 public key line ('ssh-ed25519 AAAA... [comment]', with no options before it)\n"),
+            Err(AddKeyError::TooLong) => return self.write(b"sshkey: one line, of at most 1024 bytes\n"),
+            Err(AddKeyError::Again) => return say!(self, "sshkey: {name} has that key already\n"),
+            Err(AddKeyError::Full) => return say!(self, "sshkey: {name} has as many keys as a list holds ({})\n", users::remote::KEYS_MAX),
+        };
+        if self.write_ssh_keys(files, &path, &added).is_ok() {
+            let fingerprint = users::remote::key_line(line).map(|(key, _)| ssh::keys::fingerprint(&key)).unwrap_or_default();
+            println!("[login] sshkey: a key added for a user");
+            say!(self, "sshkey: {fingerprint} added for {name}\n");
+        }
+    }
+
+    /// `sshkey remove NAME N`: their Nth key (as `sshkey list` numbers
+    /// them) taken out.
+    fn ssh_key_remove(&self, files: &Files, users: &[User], name: &str, n: &str) {
+        let Some(path) = self.ssh_keys_path(users, name) else { return };
+        let Ok(n) = n.parse::<usize>() else { return self.write(b"sshkey: remove NAME N: N as sshkey list numbers them\n") };
+        let Read::Text(text) = self.read_users_file(&path) else { return say!(self, "sshkey: {name} has no SSH keys\n") };
+        let Some(left) = users::remote::remove_key(&text, n) else { return say!(self, "sshkey: {name} has no key {n}\n") };
+        if self.write_ssh_keys(files, &path, &left).is_ok() {
+            println!("[login] sshkey: a key taken out for a user");
+            say!(self, "sshkey: {name}'s key {n} taken out\n");
+        }
+    }
+
+    /// /etc/ssh/authorized/NAME for a user in the list; None, and said,
+    /// for anyone else.
+    fn ssh_keys_path(&self, users: &[User], name: &str) -> Option<String> {
+        match users::remote::authorized_path(name) {
+            Some(path) if users.iter().any(|user| user.name == name) => Some(alloc::format!("/{path}")),
+            _ => {
+                say!(self, "sshkey: no such user\n");
+                None
+            }
+        }
+    }
+
+    /// A key list written: /etc/private first (it hides the lists from
+    /// users' views, as the user list), the directories made, then the
+    /// file - root's, read and written by root only.
+    fn write_ssh_keys(&self, files: &Files, path: &str, text: &str) -> Result<(), ()> {
+        if let Err(why) = self.private_listed(files) {
+            say!(self, "sshkey: /etc/private: {why}: nothing changed\n");
+            return Err(());
+        }
+        let _ = files.make_directory("/etc/ssh");
+        let _ = files.make_directory(&alloc::format!("/{}", users::remote::AUTHORIZED));
+        if let Err(error) = files.write(path, text.as_bytes()) {
+            say!(self, "sshkey: {path}: {}\n", error.describe());
+            return Err(());
+        }
+        let _ = files.set_mode(path, 0o600);
+        Ok(())
     }
 
     /// keyring.admin, through this shell's own registry channel (the

@@ -1405,7 +1405,7 @@ impl Shell {
             "battery" => self.battery(),
             "terminal" => self.open_terminal(),
             // K108's users (users-3): only where the whole disk is held.
-            "useradd" | "userdel" | "passwd" | "users" => self.user_command(command, arguments),
+            "useradd" | "userdel" | "passwd" | "users" | "sshkey" => self.user_command(command, arguments),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {

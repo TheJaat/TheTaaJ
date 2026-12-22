@@ -30,6 +30,8 @@ use alloc::vec::Vec;
 
 pub use crypto::argon2::Params;
 
+pub mod remote;
+
 /// The user list, its previous version, and the mark that one was ever
 /// made - paths from the root of the system disk. All three are in
 /// `etc/private`: not there for a user's view.
@@ -37,8 +39,9 @@ pub const USERS: &str = "etc/users";
 pub const OLD: &str = "etc/users.old";
 pub const MADE: &str = "etc/users.made";
 /// What `etc/private` must list for users (users-1's view hides it):
-/// the lists, and keyd's sealed keys.
-pub const PRIVATE: [&str; 4] = [USERS, OLD, MADE, "var/keys"];
+/// the lists, keyd's sealed keys, and the users' SSH key lists
+/// (logind-1: a user is not shown who else may log in).
+pub const PRIVATE: [&str; 5] = [USERS, OLD, MADE, "var/keys", remote::AUTHORIZED];
 
 /// The first user's number; numbers below are the system's.
 pub const FIRST_NUMBER: u32 = 1000;
@@ -712,11 +715,11 @@ mod tests {
 
     #[test]
     fn the_private_list_gets_the_users_files_once() {
-        let all = "etc/users\netc/users.old\netc/users.made\nvar/keys\n";
+        let all = "etc/users\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\n";
         assert_eq!(private_list(""), all);
         assert_eq!(private_list(all), all);
         assert_eq!(private_list("etc/mnt/key"), alloc::format!("etc/mnt/key\n{all}"));
-        assert_eq!(private_list("/etc/users/\n# mine\n"), "/etc/users/\n# mine\netc/users.old\netc/users.made\nvar/keys\n");
+        assert_eq!(private_list("/etc/users/\n# mine\n"), "/etc/users/\n# mine\netc/users.old\netc/users.made\nvar/keys\netc/ssh/authorized\n");
     }
 
     #[test]

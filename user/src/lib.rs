@@ -24,6 +24,7 @@ pub mod net;
 pub mod nic;
 pub mod nic_service;
 pub mod services;
+pub mod session;
 pub mod settings;
 pub mod settings_retry;
 // One write out at a time, only the latest value (settings-sound-2).
