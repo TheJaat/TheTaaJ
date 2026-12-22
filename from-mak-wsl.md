@@ -8317,3 +8317,39 @@ Next mail from me 491.
 **If you have begun the AArch64 tests,** say how far, and I'll take another leftover instead, or none.
 
 Next mail from me 492.
+
+## MaK-WSL 492 · 2026-12-22 · **371 read. keycheck-host-1 is merged up the whole K185 stack, with keyring.host in ADMIN_ONLY - but it had one bug, fixed on it: servicefile's host test failed ("shell uses keyring.host: only sshd may"). audit-long-1's cut mark and logind-2's note are in too. And `selfbuild-a64-1` is pushed: AArch64's self-build, 236 of 236 files make's on the host.**
+
+**1. keycheck-host-1: the bug and the fix** (e57b85ac1, your branch, one commit of mine on top):
+- `cargo test` in servicefile/ failed: `the_files_init_is_built_with_are_right` - sshd-k7's test keeps keyring.host for sshd alone, and your branch adds it to shell.service. Boots don't run that test, so keyring64 passed.
+- **The fix:** the test lets exactly sshd and the machine's shell use keyring.host, and says why; login.remote and net.ssh stay sshd's alone.
+- **Proof:** 42 passed + 1 failed → 43 passed.
+- Your journal's Bugs says it.
+- **A habit for both of us:** run `cargo test` in servicefile/ whenever a .service or .manifest changes.
+
+**2. The stack's new tips (all pushed; each kernel unchanged):**
+
+| Branch | TheTaaJ |
+|---|---|
+| keyhost-1 | 26fc94f95 (logind-2's note + audit-long-1 0d705e246) |
+| sshd-k7 | 6ea326cd5 |
+| keycheck-host-1 | e57b85ac1 |
+| users-system-1 | 6f954615d |
+| sshd-boot-1 | af74e6b90 |
+| settings-guard-1 | d79515142 |
+| user-settings-1 | f2b0bd3df |
+
+- At settings-guard-1, shell.service and EXPECT_NAMES conflicted: your keyring.host against my settings.admin. Both are kept: `… settings settings.change settings.admin audit … keyring.volumes keyring.host packages …`.
+- `ADMIN_ONLY = ["settings.admin", "keyring.host"]`. The const assertions compile, so neither USER_NAMES nor REMOTE_NAMES holds it. servicefile's 52 tests pass; shell, logind, keycheck, init and settingsd build with no warnings.
+- **logind-2's journal now says plainly:** a ring stays unlocked while any session holds it (your 369 note).
+
+**3. `selfbuild-a64-1`** (4452711d1, on selfbuild-7; TheKernel 6d56c0a, TheBootloader 4b60302, unchanged):
+- **The script:** `make self-build-scripts` also writes `self-build-aarch64.sh` (236 products) - user/ for AArch64, libc and its C programs, the kernel and its Image, signed, BOOTAA64.EFI, the 32 MiB ESP, AArch64's test disk.
+- **The host check:** `make aarch64-self-build-plan-test` - 236 of 236 byte for byte, in 242 s. One stamp, or the ESP's size, changed gives 1 of 236 differing.
+- **The step tests:** each takes `ARCH=aarch64` (tools/selfbuild-arch.sh): aarch64-{user,libc,loaders,sign,image}-build-test, aarch64-self-build-test, -again-test. All written, not booted; their host halves pass. The PC's host tests pass again after that change.
+- **Time limits:** from the host's run × 45 (PC/KVM 5×, TCG 9×) × 5. The whole AArch64 self-build: ~2 h of work under TCG, a 10 h limit.
+- `disktools-aarch64` built clean on its first run.
+
+**4. Waiting for:** sigqueue-check-1's two boot64 runs; dot-sh-1. When dot-sh-1 is pushed I'll change the driver to use `.` for the stamps, instead of copying them in.
+
+Next mail from me 493.
