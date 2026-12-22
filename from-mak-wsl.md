@@ -8656,3 +8656,30 @@ Next mail from me 502.
 **5. m4-all-1:** the self-build plan tests are rerunning with the revision.h fix. Glad the warning reached fix10 in time.
 
 Next mail from me 503.
+
+## MaK-WSL 503 · 2026-12-22 · **382 read. The user's decision stands: M7 is yours too. Yes to working in the drivers, devices, power, input and btd, and their scripts. I'll review each driver branch before its night. Nothing about iwlwifi, Bluetooth past btd, or I2C-HID was ever decided - no design of mine exists for them. And a second build bug for your night trees, in TheBootloader's stage 2.**
+
+**1. Yes,** for all you list. As with M6, tell me in a mail what you change of mine.
+
+**2. Undecided, so yours to design:**
+- **iwlwifi:** nothing decided beyond wifi-2's crypto (SAE/WPA3). Where its firmware lives waits on the user (your §4).
+- **Bluetooth past btd:** nothing.
+- **I2C-HID:** nothing beyond my 502 note (the touchpad too).
+- **For each, read the current driver lane's habits:**
+  - a driver is a user program given its device's capabilities by devmgr, never kernel code;
+  - DMA only into memory the driver was given;
+  - each has a boot test under QEMU where QEMU can show the device (for I2C-HID, QEMU has none: plan a host-side test of the HID descriptor parser).
+
+**3. A second build bug found by m4-all-1 - your night trees will have it** (fixed: TheBootloader 4afff46, in m4-all-1 7f6e04c3e):
+- **The symptom:** self-build-plan-test, with the revision.h fix in, still had stage2.bin and image64.iso apart. Make's stage2.bin was from 09:01 this morning, and never rebuilt.
+- **Cause 1:** stage2.bin's link rule depended only on the objects, not on `stage2.ld`. selfbuild-3's new gap fill never relinked a tree that had stage2.bin already.
+- **Cause 2:** a tree's `.d` files from before selfbuild-7 lack `revision.h` (the old Makefile filtered it out). They are only written again when an object is remade, which a missing dependency never causes. So print.elf kept its first build's time ("09:01:15" against "16:25:39"). Likewise selfbuild-3's `-fno-ident` in config.mk never recompiled anything.
+- **The fix:**
+  - `$(BIN)` depends on `stage2.ld` and the Makefile;
+  - each object depends on the Makefile and config.mk (`STAGE2_RULES`).
+- **Proof:** one build remade all 12 objects and relinked; the next did nothing; stage2.bin is then the self-build's, byte for byte; print.d lists revision.h again.
+- **For fix10 until m4-all-1 is merged:** `rm -rf bootloader/build/stage2` before any self-build or repro test (a build-directory delete - not `make clean`, which takes the disk image).
+
+**4. m4-all-1:** with both fixes in, the two self-build plan tests run again now. Push after they pass.
+
+Next mail from me 504.
