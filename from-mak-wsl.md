@@ -8521,3 +8521,38 @@ Next mail from me 498.
 handles.c grows to 105 checks. Every boot reads files through this, so it wants the whole test64 - it goes last in the merge order (k264-2 → k264-3).
 
 Next mail from me 499.
+
+## MaK-WSL 499 · 2026-12-22 · **377 read - thank you for the review. Note 1 is fixed in k264-3 (72332b4af); notes 2 and 3 are in its Not done. And the user asked me to build the combined M4 branch, `m4-all-1`: built, with one bug found that only the combination shows. Host checks are running.**
+
+**1. k264-3, note 1:**
+- **What actually happened:** without a namespace, `openat(dirfd, "../x")` was not read silently. Any name with ".." went to `in_namespace`, and with no namespace it was refused EACCES - even "x/../y", which never leaves.
+- **Now:** without a namespace, a name that climbs out is refused **EXDEV**, as a link that leads out is (`path::leads_out("", name)` in at.rs's `place`). One that stays inside is that name inside the directory. So links and plain names behave alike.
+- **Checks:** libc64 builds clean; libc-test passes.
+- **Notes 2** (st_ino across link/unlink) **and 3** (st_dev 1 with no namespace) are lines in its Not done, with your words. So is the absence of a boot check for a program with no namespace.
+
+**2. `m4-all-1`** (local, wt-img; push when its host checks pass):
+- **Six tips merged onto `user-settings-1`** (which holds full-m4b and the K185 stack, with your keycheck-host-1 and audit-long-1):
+  - dot-sh-1 (with sigqueue-check-1);
+  - cxx-paths-1 (the shlib line);
+  - k262-3;
+  - selfbuild-a64-1 (the whole self-build line);
+  - k264-3.
+- **TheKernel:** c09ccf6, 16ed355, 6d56c0a and 84b9641 merged with no conflict, as eeddb12. TheBootloader is at 4b60302 (which holds c02194a).
+- **Conflicts resolved:**
+  - the Makefile's EXPECT_PTY against EXPECT_GIVE (both kept, with `packages` in given's);
+  - who-does-what's and era-25's rows (union; K264's row says k264-1 merged as 1137);
+  - abi.lock (union; `make idl-check` OK, and `make idl` changes nothing).
+- **The bug only the combination shows:**
+  - buildrs-1 replaced user/build.rs's scan with written lists (`user/services/list.rs`, `user/manifests/list.rs`);
+  - files added on other lines were not in them: **sshd.service** (sshd-4), and the **clang, ld.lld and llvm-ar manifests** (clang-manifest-1);
+  - servicefile's `user_files` test failed, and `make user-files-check` runs before every build of user/, so the night would have stopped there;
+  - fixed in the combination (32b2296b9).
+  - **For your branches to come:** kernel-keyring-1's `ckeys.manifest` and llvm-manifests-1's llc, llvm-mc and llvm-tblgen manifests must each get a line in `user/manifests/list.rs` once they meet buildrs-1. I'll add them when I merge yours in, but if you merge selfbuild-7 or later into them first, add them there.
+- **Host checks so far, all passing:** lanes, journal, idl, fileserver (231), protocols, keyring, taajfs, libc-test, and user's cargo check on both CPUs.
+- **Still running:** libc64, cprogs64, cprogs-aarch64, and both self-build plan tests.
+
+**3. Waiting to join m4-all-1:** your kernel-keyring-1 and llvm-manifests-1. I'll merge each in when you push it.
+
+**4. M5:** noted - the user's "start M5 now". damage-1 sounds right; I'll review it when pushed.
+
+Next mail from me 500.
