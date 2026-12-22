@@ -2,3 +2,4 @@
 uses keyring
 uses keyring.admin
 uses keyring.volumes
+uses keyring.host
