@@ -1263,6 +1263,14 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs r
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_DISK)
+	@# The developer's disk has the machine's sshd on at boot (sshd-boot-1,
+	@# the user's decision of 2026-12-22): /etc/init/enabled, put once - a
+	@# `service disable sshd` on it is kept. Not on a stick (RUN_DISK_BOOT=yes):
+	@# it is booted on other machines and installed from, and an installed
+	@# machine starts with sshd off (install leaves the file out as well).
+ifneq ($(RUN_DISK_BOOT),yes)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_DISK) sshd
+endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
@@ -3286,6 +3294,8 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_A64_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_A64_DISK)
+	@# The machine's sshd on at boot, as on the PC's run disk (sshd-boot-1).
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_A64_DISK) sshd
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-site,$(RUN_A64_DISK))
 	$(call put-complete,$(RUN_A64_DISK))
@@ -4356,8 +4366,11 @@ endif
 # The machine's users log in over SSH, each as themselves (K185 steps 5
 # and 7, sshd-4 and sshd-k7; tools/sshusers-test.sh): ada, ann and bob
 # made with useradd, a key each added with sshkey, the system key ring
-# made; `service start sshd` starts the machine's sshd (net.ssh,
-# login.remote and keyring.host only) on port 22, and OpenSSH's ssh from
+# made; the machine's sshd (net.ssh, login.remote and keyring.host
+# only) - kept on at boot by the disk's /etc/init/enabled, put here on
+# the host (sshd-boot-1) - waits for the ring, then listens on port 22.
+# bob over SSH cannot turn it on or off (no init.services, no /etc).
+# OpenSSH's ssh from
 # this host logs in through logind - ann's command in her home and view,
 # an exit status, ann's key as bob, a stranger and an administrator
 # refused, bob as himself, ssh -tt's shell, ssh -T's sh, a session ended
@@ -4369,12 +4382,17 @@ SSHUSERS64_LOG = $(BUILD_DIR)/sshusers64.log
 sshusers64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SSHUSERS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	$(call put-probe-package,$(SSHUSERS64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(SSHUSERS64_LOG).disk sshd
 	@sh tools/sshusers-test.sh $(ISO64_IMG) $(SSHUSERS64_LOG).disk $(SSHUSERS64_LOG)
 	@echo "sshusers64-test passed"
 
 # A user's sealed home over SSH (K185 steps 6 and 7, logind-2 and
 # sshd-k7; the design's row 6; tools/sshkeys-test.sh): a disk with
-# per-user keys made as ann's, as user-keys64-test's. sshd started while
+# per-user keys made as ann's, as user-keys64-test's - and without
+# /etc/init/enabled, as a fresh machine (sshd-boot-1): the first boot
+# has no sshd; `service enable sshd` there, and the second boot starts
+# it with no `service start`; `service disable sshd` in the second, and
+# the third has none again. sshd started while
 # the system ring is locked waits, then listens on port 22; ann at the
 # PC, then `ssh ann@ cat x` reads her sealed file; ann logged out, the
 # same command is refused LOCKED (status 1); `ssh -tt ann@` asks her

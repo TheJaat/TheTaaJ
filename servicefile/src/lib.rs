@@ -55,6 +55,9 @@
 //!   someone with `init.services` asks (`service start NAME`), then
 //!   supervised as any other (sshd-4: the machine's sshd, which lets
 //!   people in from the network, runs only once an administrator says).
+//!   An administrator may keep one on at boot (`service enable NAME`,
+//!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
+//!   starts it at each boot until `service disable NAME`.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -80,6 +83,7 @@ pub mod audit;
 pub mod config;
 pub mod alive;
 pub mod crashes;
+pub mod enabled;
 pub mod memory;
 pub mod quick;
 pub mod settings;

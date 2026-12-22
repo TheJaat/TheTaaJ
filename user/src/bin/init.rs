@@ -424,9 +424,10 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
-/// driver makes (K217), usbstorage's names (K78), power.watch (K159) and
-/// pkgboot's channel while it runs (J102).
-const WATCHED_OWN: usize = 9;
+/// driver makes (K217), usbstorage's names (K78), power.watch (K159),
+/// pkgboot's channel while it runs (J102), and /etc/init/enabled's
+/// reader while it reads (sshd-boot-1).
+const WATCHED_OWN: usize = 10;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -617,6 +618,11 @@ struct Service {
     absent: bool,
     /// Stopped when asked (K144): not restarted until asked again.
     stopped: bool,
+    /// For a `start when-asked` service (sshd-boot-1): whether
+    /// /etc/init/enabled lists it - kept on at boot by an administrator.
+    /// None until init has read the file (or been asked since); always
+    /// None for any other service.
+    kept_on: Option<bool>,
     /// Ended, and the machine had no memory for the next one: tried
     /// again at this tick (memory-manager-1). It has no process till
     /// then. Also a pause before a quick end's restart (`paused`).
@@ -2860,11 +2866,15 @@ fn main() -> i64 {
             renewing: false,
             restart_count: 0,
             // `start when-asked` (sshd-4): known, and "stopped" until
-            // `service start NAME` - never started at boot, nor again
-            // after an end until then.
+            // `service start NAME` - never started with the rest at
+            // boot, nor again after an end until then. One an
+            // administrator kept on (`service enable NAME`,
+            // sshd-boot-1) is started once /etc/init/enabled is read,
+            // after all of these (`start_kept_on`).
             given_up: !present || wrong.is_some() || when_asked,
             absent: !present,
             stopped: when_asked && present && wrong.is_none(),
+            kept_on: None,
             again_at: None,
             paused: false,
             started_at: 0,
@@ -3415,6 +3425,19 @@ fn main() -> i64 {
         pkg_boot_up();
     }
 
+    // The `start when-asked` services an administrator kept on at boot
+    // (sshd-boot-1): /etc/init/enabled, read on a thread of its own so
+    // that this loop goes on supervising while the file service mounts
+    // the disk - or answers Locked until a log-in opens an encrypted
+    // one. The answer comes to the loop below, so a service kept on is
+    // started after every service in init.conf has been: never before
+    // its place there (sshd after keyd, logind and net, whose names it
+    // uses), and never holding up the boot. An init started again reads
+    // it too, and starts one kept on that it did not adopt.
+    let when_asked = services.iter().any(|s| s.file.when_asked && !s.absent);
+    let file_service = services.iter().any(|s| s.name == "fs" && !s.absent);
+    let mut kept_read = if when_asked && file_service { read_enabled(files_out) } else { None };
+
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
@@ -3528,6 +3551,15 @@ fn main() -> i64 {
             count
         } else {
             usize::MAX
+        };
+        // And /etc/init/enabled's reader while it reads (sshd-boot-1).
+        let kept_index = match &kept_read {
+            Some((told, _)) => {
+                count += 1;
+                watched[count] = *told;
+                count
+            }
+            None => usize::MAX,
         };
         // And each service's hold (K146).
         let holds_from = count + 1;
@@ -3691,9 +3723,21 @@ fn main() -> i64 {
             }
             continue;
         }
+        if index == kept_index {
+            if let Some((told, thread)) = kept_read.take() {
+                let mut said = alloc::vec![0u8; servicefile::enabled::SIZE_MAX + 128];
+                let got = taaj::receive(told, &mut said, &mut []);
+                let _ = taaj::close(told);
+                // It has sent its one message: it ends now, if it has
+                // not already.
+                thread.join();
+                start_kept_on(&mut services, got.map_or(&[][..], |(n, _)| &said[..n]), &launch);
+            }
+            continue;
+        }
         if index == services_index {
             alive_at = 0;
-            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process));
+            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process), files_out);
             continue;
         }
         if index == gpu_index {
@@ -4292,7 +4336,206 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
     if service.watch.is_some() && !service.given_up {
         out.push_str(", watched");
     }
+    // Only a `start when-asked` service is kept on or off at boot
+    // (sshd-boot-1); every other starts at each boot anyway.
+    if service.file.when_asked {
+        out.push_str(match service.kept_on {
+            Some(true) => ", on at boot",
+            Some(false) => ", off at boot",
+            None => ", at boot: not known yet (/etc/init/enabled not read)",
+        });
+    }
     out.push('\n');
+}
+
+/// How long each of the file service's answers is waited for while
+/// /etc/init/enabled is changed (sshd-boot-1). init's loop stands still
+/// meanwhile - as it does for a service's stop - so a file service that
+/// does not answer costs a few seconds and a refusal, never a hang.
+const KEEP_PATIENCE: u64 = 2 * TICKS_PER_SECOND;
+
+/// /etc/init/enabled with `name` turned on or off (sshd-boot-1): read,
+/// changed (servicefile::enabled::with keeps every other line), written
+/// to a new file and renamed over the old - whole or not at all, as
+/// settingsd's settings. Why it could not be, if it could not.
+fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string::String> {
+    use servicefile::enabled::{with, DIRECTORY, FILE, NEW_FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, KEEP_PATIENCE);
+    let mut text = Vec::new();
+    let mut long = false;
+    let read = files.read(FILE, |piece| {
+        if text.len() + piece.len() > SIZE_MAX {
+            long = true;
+        } else {
+            text.extend_from_slice(piece);
+        }
+    });
+    match read {
+        Ok(_) if long => return Err(alloc::format!("/{FILE} is longer than {SIZE_MAX} bytes: not changed")),
+        Ok(_) | Err(FileError::Refused(Status::NotFound)) => {}
+        Err(error) => return Err(alloc::format!("/{FILE} could not be read: {}", error.describe())),
+    }
+    let text = core::str::from_utf8(&text).map_err(|_| alloc::format!("/{FILE} is not text: not changed"))?;
+    let new = with(text, name, on).ok_or_else(|| alloc::format!("{name} is not a name /{FILE} can hold"))?;
+    // /etc is there on any disk made by the tools; etc/init perhaps not.
+    let _ = files.make_directory("etc");
+    let _ = files.make_directory(DIRECTORY);
+    match files.write(NEW_FILE, new.as_bytes()) {
+        Ok(written) if written == new.len() as u64 => {}
+        Ok(_) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} was not written whole"));
+        }
+        Err(error) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} could not be written: {}", error.describe()));
+        }
+    }
+    files.rename(NEW_FILE, FILE).map_err(|error| {
+        let _ = files.remove(NEW_FILE);
+        alloc::format!("/{FILE} could not be replaced: {}", error.describe())
+    })
+}
+
+/// What /etc/init/enabled's reader says, first byte (sshd-boot-1).
+const ENABLED_READ: u8 = 0;
+const ENABLED_NONE: u8 = 1;
+const ENABLED_NOT_READ: u8 = 2;
+/// How many times in a row the reader tries again after the file
+/// service ended under its request (started again by init), a second
+/// apart, before it gives up.
+const ENABLED_TRIES: u32 = 60;
+// The reader's one message holds the whole file.
+const _: () = assert!(1 + servicefile::enabled::SIZE_MAX <= abi::MESSAGE_MAX as usize);
+
+/// Starts /etc/init/enabled's reader (sshd-boot-1): a thread that asks
+/// the file service, waits as long as it takes for the answer, and
+/// sends what it found on the channel returned - one message, then it
+/// ends. None if no thread could be started: then no service is kept
+/// on at this boot, and that is said.
+fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
+    let Ok((tell, told)) = taaj::channel_create() else {
+        println!("[init] /etc/init/enabled not read: no channel - no when-asked service started at boot");
+        return None;
+    };
+    match taaj::thread::spawn_with(64 * 1024, move || {
+        let said = enabled_text(files);
+        let _ = taaj::send(tell, &said, &[]);
+        let _ = taaj::close(tell);
+    }) {
+        Ok(thread) => Some((told, thread)),
+        Err(error) => {
+            let _ = taaj::close(tell);
+            let _ = taaj::close(told);
+            println!("[init] /etc/init/enabled not read: no thread ({error:?}) - no when-asked service started at boot");
+            None
+        }
+    }
+}
+
+/// The reader's work (sshd-boot-1): ENABLED_READ and the file's text,
+/// ENABLED_NONE if there is no file, or ENABLED_NOT_READ and why.
+///
+/// One request at a time, waited for without end: the file service
+/// answers once it has mounted the disk, and a request given up on
+/// would stay in its queue. While the disk is locked (an encrypted
+/// system disk, K109: every request answered Locked until a log-in
+/// opens it) it asks again each second for two minutes, then every
+/// five - a machine may wait for its first log-in for hours.
+fn enabled_text(files: Handle) -> Vec<u8> {
+    use servicefile::enabled::{FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, u64::MAX);
+    let (mut locked, mut lost) = (0u32, 0u32);
+    loop {
+        let mut text = alloc::vec![ENABLED_READ];
+        let mut long = false;
+        let read = files.read(FILE, |piece| {
+            if text.len() + piece.len() > 1 + SIZE_MAX {
+                long = true;
+            } else {
+                text.extend_from_slice(piece);
+            }
+        });
+        let why = match read {
+            Ok(_) if long => alloc::format!("longer than {SIZE_MAX} bytes"),
+            Ok(_) => return text,
+            Err(FileError::Refused(Status::NotFound)) => return alloc::vec![ENABLED_NONE],
+            Err(FileError::Refused(Status::Locked)) => {
+                locked += 1;
+                taaj::sleep(if locked <= 120 { TICKS_PER_SECOND } else { 5 * TICKS_PER_SECOND });
+                continue;
+            }
+            Err(FileError::Unreachable(_)) if lost < ENABLED_TRIES => {
+                lost += 1;
+                taaj::sleep(TICKS_PER_SECOND);
+                continue;
+            }
+            Err(error) => alloc::string::String::from(error.describe()),
+        };
+        let mut said = alloc::vec![ENABLED_NOT_READ];
+        said.extend_from_slice(why.as_bytes());
+        return said;
+    }
+}
+
+/// /etc/init/enabled's answer, acted on (sshd-boot-1): each `start
+/// when-asked` service learns whether it is kept on, and one kept on is
+/// started - unless it runs already (adopted by an init started again,
+/// or started when asked), or an administrator started or stopped it
+/// before the file was read: what they asked then stands. Every other
+/// name the file may list changes nothing (it is read untrusted).
+fn start_kept_on(services: &mut [Service], said: &[u8], launch: &dyn Fn(&Service) -> Result<Handle, Error>) {
+    use servicefile::enabled::{lists, summary};
+    let text = match said.split_first() {
+        Some((&ENABLED_READ, text)) => core::str::from_utf8(text).ok(),
+        Some((&ENABLED_NONE, _)) => Some(""),
+        Some((&ENABLED_NOT_READ, why)) => {
+            println!("[init] /etc/init/enabled not read: {} - no when-asked service started at boot", core::str::from_utf8(why).unwrap_or("?"));
+            return;
+        }
+        _ => {
+            println!("[init] /etc/init/enabled not read: its reader said nothing - no when-asked service started at boot");
+            return;
+        }
+    };
+    let Some(text) = text else {
+        println!("[init] /etc/init/enabled is not text - no when-asked service started at boot");
+        return;
+    };
+    println!("[init] kept on at boot (/etc/init/enabled): {}", summary(text));
+    for service in services.iter_mut().filter(|s| s.file.when_asked && s.kept_on.is_none()) {
+        let on = lists(text, service.file.name);
+        service.kept_on = Some(on);
+        // Never started in this init's life (started_at 0), and not
+        // running: neither adopted, nor started and stopped when asked.
+        if on && !service.absent && service.stopped && service.process == 0 && service.started_at == 0 {
+            if let Err(error) = start_asked(service, launch, "kept on at boot") {
+                println!("[init] could not start {}: {error:?}", service.name);
+            }
+        }
+    }
+}
+
+/// Starts a service init was asked to start - `service start`, `service
+/// enable`, or kept on at boot (sshd-boot-1) - with its restarts and
+/// quick ends forgotten, watched from now. `why` goes in the log and the
+/// audit record: "when asked", "kept on at boot".
+fn start_asked(service: &mut Service, launch: &dyn Fn(&Service) -> Result<Handle, Error>, why: &str) -> Result<(), Error> {
+    let process = launch(service)?;
+    service.process = process;
+    service.started_at = taaj::ticks();
+    service.starts.quick_ends = 0;
+    service.given_up = false;
+    service.stopped = false;
+    service.restart_count = 0;
+    if let Some(watch) = service.watch.as_mut() {
+        watch.restarted(taaj::ticks());
+    }
+    println!("[init] started {}, {why}", service.name);
+    audit(&alloc::format!("init: started {}, {why}", service.name));
+    Ok(())
 }
 
 /// Stops a running service: ended, its handle closed. Whether it ended
@@ -4376,9 +4619,13 @@ fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Han
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>) {
+///
+/// enable and disable (sshd-boot-1) change /etc/init/enabled through
+/// `files`, the root's: a `start when-asked` service kept on at boot or
+/// not.
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>, files: Handle) {
     let kept = keeper.channel.is_some();
-    use abi::init::services::{KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
+    use abi::init::services::{DISABLE, ENABLE, KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -4420,7 +4667,9 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         return;
     }
-    if matches!(message.first(), Some(&(STOP | RESTART))) {
+    // enable and disable too: a write of /etc/init/enabled, and perhaps
+    // a stop, stand init still for seconds at worst.
+    if matches!(message.first(), Some(&(STOP | RESTART | ENABLE | DISABLE))) {
         keeper.alive(ALIVE_LONG);
     }
     // The GPU's driver (desktop-8): not a service, but watched - "restart"
@@ -4515,19 +4764,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     let _ = write!(text, "{} stopped", service.name);
                     OK
                 } else {
-                    match launch(service) {
-                        Ok(process) => {
-                            service.process = process;
-                            service.started_at = taaj::ticks();
-                            service.starts.quick_ends = 0;
-                            service.given_up = false;
-                            service.stopped = false;
-                            service.restart_count = 0;
-                            if let Some(watch) = service.watch.as_mut() {
-                                watch.restarted(taaj::ticks());
-                            }
-                            println!("[init] started {}, when asked", service.name);
-                            audit(&alloc::format!("init: started {}, when asked", service.name));
+                    match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
                             let _ = write!(text, "{} started", service.name);
                             OK
                         }
@@ -4535,6 +4773,73 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                             let _ = write!(text, "{} could not be started: {error:?}", service.name);
                             REFUSED
                         }
+                    }
+                }
+            }
+        }
+        (Some(ENABLE | DISABLE), None) => {
+            let _ = write!(text, "no service is called {name}");
+            NO_SUCH
+        }
+        // Kept on or off at boot (sshd-boot-1): only a `start
+        // when-asked` service - every other starts at each boot, and a
+        // service that must not run is `service stop`ped. Kept first;
+        // started or stopped now only once it is, so what runs and what
+        // the next boot does never disagree.
+        //
+        // Who can ask: whoever holds "init.services" - the programs
+        // whose manifest names it (`service`, and `hibernate`), given it
+        // by the shell in an administrator's session (or before the
+        // first user is made). No ordinary user's session
+        // has it: it is in neither the console's USER_NAMES
+        // (shell/login.rs) nor SSH's REMOTE_NAMES (logind.rs), and such
+        // a session has no /etc to write the file in either.
+        (Some(op @ (ENABLE | DISABLE)), Some(at)) => {
+            let service = &mut services[at];
+            let on = op == ENABLE;
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
+            if !service.file.when_asked {
+                let _ = write!(text, "{} starts at every boot already: enable and disable are for services whose file says `start when-asked`", service.name);
+                REFUSED
+            } else if on && service.absent {
+                let _ = write!(text, "{} is not on this machine", service.name);
+                REFUSED
+            } else if let Err(why) = keep_enabled(files, service.file.name, on) {
+                println!("[init] {} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                let _ = write!(text, "{} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                REFUSED
+            } else {
+                service.kept_on = Some(on);
+                println!("[init] {} {} at boot, when asked", service.name, if on { "on" } else { "off" });
+                audit(&alloc::format!("init: {} kept {} at boot, when asked", service.name, if on { "on" } else { "off" }));
+                let _ = write!(text, "{} {} at every boot; ", service.name, if on { "on" } else { "off" });
+                match (on, running) {
+                    (true, true) => {
+                        text.push_str("already running");
+                        OK
+                    }
+                    (true, false) => match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
+                            text.push_str("started now");
+                            OK
+                        }
+                        // Kept on, all the same: the next boot tries.
+                        Err(error) => {
+                            let _ = write!(text, "it could not be started now: {error:?}");
+                            REFUSED
+                        }
+                    },
+                    (false, true) => {
+                        let ended = stop_service(service);
+                        service.stopped = true;
+                        println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+                        audit(&alloc::format!("init: stopped {}, when asked", service.name));
+                        text.push_str("stopped now");
+                        OK
+                    }
+                    (false, false) => {
+                        text.push_str("it was not running");
+                        OK
                     }
                 }
             }

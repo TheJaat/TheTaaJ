@@ -603,3 +603,5 @@ keyring 8 Join 36 user:u32 &answer &ring
 keyring 8 Fresh 37 h:bytes &answer
 keyring 8 WaitUnlocked 24 name:text8 &answer
 keyring 8 Answer reply status:u8 data:bytes
+init_services 1 Enable 8 name:text &answer
+init_services 1 Disable 9 name:text &answer

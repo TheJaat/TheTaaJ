@@ -19,9 +19,20 @@
 #   and keyd remembers what it signed for logind's Fresh. Not
 #   keyring.admin, and no key file.
 #
-# Started only when an administrator asks (`service start sshd`): a
-# service that lets people in from the network does not listen on every
-# machine at every boot.
+# Off on a fresh machine (the user's decision of 2026-12-22): a service
+# that lets people in from the network does not listen on every machine
+# at every boot. An administrator turns it on:
+#
+#   service enable sshd    started now, and at every boot from now on
+#   service disable sshd   stopped now, and not started at boot again
+#   service start sshd     started now, until the next boot only
+#
+# Kept on means listed in /etc/init/enabled, which only init writes
+# (sshd-boot-1; servicefile::enabled says why there and not in the
+# settings). "init.services" is in no ordinary user's session, so only
+# an administrator can turn it on. The run disk (`make run64`) and
+# sshusers64-test's disk are made with it on (tools/put-enabled.sh); an
+# installed system copies no /etc/init/enabled, so it starts off.
 grant names send
 uses net.ssh login.remote keyring.host
 start when-asked

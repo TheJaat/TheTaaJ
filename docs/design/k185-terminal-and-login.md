@@ -238,7 +238,7 @@ Public-key login gives the server no secret. So:
 
 | | Personal sshd (sshd-2, today) | The machine's sshd (this part) |
 |---|---|---|
-| Started by | A user, at their shell (`sshd ... &`) | init, as a service |
+| Started by | A user, at their shell (`sshd ... &`) | init, as a service: off on a fresh machine; `service start sshd` until the next boot, or `service enable sshd` - kept on at every boot in `/etc/init/enabled`, which only init writes, until `service disable sshd` (sshd-boot-1, the user's decision of 2026-12-22) |
 | Port | 2222 (or any above 1023) | 22: the network's narrow `net.ssh` - "net" and a listener on port 22, never net.admin (sshd-k7; first planned as a socket handed over by init) |
 | Logs in | The user who started it, with sshd's names | Any user, through `login.remote` |
 | Keys | `$HOME/.ssh/authorized_keys` | `/etc/ssh/authorized/NAME`, read by logind |
@@ -328,6 +328,7 @@ Steps 1 and 3 need nothing of TheJat-WSL's but the announcement. Step 2 needs st
 - **U4 - `exec` while the user's files are locked:** refused.
 - **U5 - a machine with no users made:** the machine's sshd lets nobody in.
 - **U6 - limits:** at most 4 sessions per user and 16 in all.
+- **U7 (2026-12-22) - the machine's sshd at boot:** "keep sshd off by default with an admin setting". Off on a fresh machine and on an installed one; an administrator keeps it on with `service enable sshd` (and off with `service disable sshd`), and init starts it at every boot until then. The developer's run disk and the SSH test disks are made with it on. Built in sshd-boot-1: kept in `/etc/init/enabled`, written by init on `init.services` - not a setting in settingsd, which the terminal and the display can change too (the journal says why).
 
 ## TheJat-WSL's answers (mail 355, 2026-12-21)
 

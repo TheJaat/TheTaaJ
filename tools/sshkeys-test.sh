@@ -10,13 +10,18 @@
 # --user-keys` as ann's (TFSTOOL_USER, TFSTOOL_PASSWORD_FILE: her slot
 # the first), as user-keys64-test's. TFSTOOL is the host's tfstool.
 #
-#   first   ann's password unlocks the disk; useradd ada (the first: an
-#           administrator), useradd ann (her home given her own key);
-#           sshkey add ann; the system key ring made (keyring unlock <
-#           FILE: sshd's host key is kept there); poweroff.
-#   second  ada logs in at the PC and starts sshd while the system ring
-#           is locked: sshd says it waits; she unlocks the ring and sshd
-#           listens on port 22 with the host key keyd kept. ada logs out;
+#   first   a fresh machine: the disk has no /etc/init/enabled, so no
+#           sshd (sshd-boot-1). ann's password unlocks the disk; useradd
+#           ada (the first: an administrator), useradd ann (her home
+#           given her own key); sshkey add ann; the system key ring made
+#           (keyring unlock < FILE: sshd's host key is kept there);
+#           `service status sshd` says it is stopped and off at boot;
+#           `service enable sshd` keeps it on (and starts it); poweroff.
+#   second  nobody types `service start`: once ada's log-in has opened
+#           the disk, init reads /etc/init/enabled and starts sshd while
+#           the system ring is locked: sshd says it waits; she unlocks
+#           the ring and sshd listens on port 22 with the host key keyd
+#           kept. ada logs out;
 #           ann logs in at the PC and writes WORDS in her home. From
 #           here:
 #             ssh ann@ cat x       her ring unlocked at the PC: joined by
@@ -28,7 +33,11 @@
 #             ssh -tt ann@         "Password for ann's files:" - a wrong
 #                                  one, then hers; her shell; cat x reads
 #                                  WORDS (tools/sshusers-drive.py) session 3
-#           ada logs in and powers off.
+#           ada logs in, `service disable sshd` (stopped now, off at
+#           boot), and powers off.
+#   third   ada's log-in opens the disk; init reads /etc/init/enabled:
+#           no sshd is started, nothing listens; `service status sshd`
+#           says it is stopped and off at boot; poweroff.
 #   host    the disk's own key (ann's slot) does not open ann's file.
 #
 # PC only, as every log-in test. Passed over, and said so, without ssh
@@ -44,7 +53,7 @@ WORK=$LOG.d
 : "${TFSTOOL:?TFSTOOL names tfstool on the host}"
 
 fail() {
-    echo "FAIL: $1 (log: $LOG.first, $LOG.second)"
+    echo "FAIL: $1 (log: $LOG.first, $LOG.second, $LOG.third)"
     exit 1
 }
 
@@ -81,7 +90,7 @@ WRONG=sesame-not-hers-1
 RING=ring-words-5
 WORDS=anns-sealed-words-29
 
-rm -f "$LOG.first" "$LOG.second"
+rm -f "$LOG.first" "$LOG.second" "$LOG.third"
 rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
 ssh-keygen -q -t ed25519 -N '' -C "ann@host" -f "$WORK/ann" || fail "ssh-keygen could not make ann's key"
 pub() { cut -d' ' -f1,2,3 "$WORK/$1.pub"; }
@@ -90,6 +99,7 @@ echo "Booting twice on a disk with per-user keys: ann's sealed home over SSH (lo
 DISK="$DISK" SMP=2 KEYS="$(unlock ann $ANN) next~~:ready,-,type,a,command $(useradd ada $ADA) $(useradd ann $ANN) \
 $(line "sshkey add ann $(pub ann)") \
 $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
+see~~:kept,on,at,boot $(line 'service status sshd') $(line 'service enable sshd') see~~:on,at,every,boot \
 $(keys 'poweroff') ret" "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.first" 240 > /dev/null 2> "$LOG.first.err"
 
 text() { tr -d '\r' < "$1"; }
@@ -100,6 +110,15 @@ has "$LOG.first" '^useradd: ada is user 1000, an administrator' "ada was not mad
 has "$LOG.first" '^useradd: ann is user 1001,' "ann was not made"
 has "$LOG.first" "^\[login\] user 1001's home is sealed with their own key$" "ann's home was not given her own key"
 has "$LOG.first" '^keyring: unlocked \(a new ring, made with this passphrase\)' "the system key ring was not made"
+# A fresh machine (sshd-boot-1): nothing kept on, no sshd until enabled.
+has "$LOG.first" '^\[init\] kept on at boot \(/etc/init/enabled\): none$' "init did not find nothing kept on at boot on a fresh disk"
+has "$LOG.first" '^sshd stopped, off at boot$' "service status sshd did not say it is stopped and off at boot on a fresh disk"
+ENABLED=$(text "$LOG.first" | grep -an '^\[init\] sshd on at boot, when asked' | head -1 | cut -d: -f1)
+[ -n "$ENABLED" ] || fail "service enable sshd did not keep sshd on at boot"
+has "$LOG.first" '^sshd on at every boot; started now' "service enable sshd did not say it keeps sshd on and started it"
+# Before the enable: no sshd started, nothing listened.
+text "$LOG.first" | head -n "$ENABLED" | grep -aEq '^\[init\] started sshd|^sshd: listening on port 22' \
+    && fail "sshd ran on a fresh disk before an administrator enabled it"
 
 port=$(free_port)
 OPTIONS="-F /dev/null -p $port -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts -o LogLevel=ERROR"
@@ -141,12 +160,13 @@ peer=$!
 
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22"
 DISK="$DISK" SMP=2 QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" KEYS="$(unlock ada $ADA) $SESSION \
-$(line 'service start sshd') see~~:ring,is,locked:,waiting \
+see~~:ring,is,locked:,waiting \
 $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
 see~~:listening,on,port,22,for $(keys 'exit') ret \
 $(logs_in ann $ANN) $SESSION $(line "echo $WORDS > /home/ann/x") $(line 'echo ann-at-the-pc') \
 see~~:session,1,ended $(keys 'exit') ret \
-see~~:session,3,ended $(logs_in ada $ADA) $SESSION $(keys 'poweroff') ret" \
+see~~:session,3,ended $(logs_in ada $ADA) $SESSION $(line 'service disable sshd') see~~:off,at,every,boot \
+$(keys 'poweroff') ret" \
     "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.second" 400 > /dev/null 2> "$LOG.second.err"
 waited=0
 until [ -f "$WORK/done" ] || [ $waited -ge 60 ]; do
@@ -160,6 +180,12 @@ code() {
     [ "$(cat "$WORK/$1.code" 2>/dev/null)" = "$2" ] || fail "$3 (status $(cat "$WORK/$1.code" 2>/dev/null), $(head -c 300 "$WORK/$1.err" 2>/dev/null))"
 }
 [ -f "$WORK/done" ] || fail "this host's ssh did not finish its connections"
+# Kept on (sshd-boot-1): started by init at boot, not when asked.
+has "$LOG.second" '^\[init\] kept on at boot \(/etc/init/enabled\): sshd$' "init did not read sshd kept on at boot"
+has "$LOG.second" '^\[init\] started sshd, kept on at boot' "init did not start sshd kept on at boot"
+text "$LOG.second" | grep -aq '^\[init\] started sshd, when asked' && fail "sshd was started when asked in the second boot, not kept on"
+has "$LOG.second" '^\[init\] sshd off at boot, when asked' "service disable sshd did not keep sshd off at boot"
+has "$LOG.second" '^sshd off at every boot; stopped now' "service disable sshd did not say it stopped sshd"
 # sshd waited for the locked system ring, then listened with keyd's key.
 has "$LOG.second" '^sshd: the system key ring is locked: waiting for it, to have the host key' "sshd did not wait for the locked system ring"
 WAITED=$(text "$LOG.second" | grep -an '^sshd: the system key ring is locked' | head -1 | cut -d: -f1)
@@ -183,7 +209,16 @@ fi
 has "$LOG.second" "^\[logind\] user 1001's password: wrong" "logind did not log the wrong password"
 has "$LOG.second" "^\[logind\] user 1001's key ring unlocked by the password typed" "ann's ring was not unlocked by her password over SSH"
 has "$LOG.second" "^\[logind\] user 1001's session 3 ended" "logind did not end ann's shell"
-for log in "$LOG.first" "$LOG.second" "$WORK/pty.out"; do
+
+# The third boot (sshd-boot-1): kept off - no sshd started, nothing on
+# port 22. ada's log-in opens the disk; init's read comes after it.
+DISK="$DISK" SMP=2 KEYS="$(unlock ada $ADA) $SESSION see~~:kept,on,at,boot $(line 'service status sshd') \
+$(keys 'poweroff') ret" "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.third" 240 > /dev/null 2> "$LOG.third.err"
+has "$LOG.third" '^\[init\] kept on at boot \(/etc/init/enabled\): none$' "init did not find sshd kept off after service disable"
+has "$LOG.third" '^sshd stopped, off at boot$' "service status sshd did not say it is stopped and off at boot after service disable"
+text "$LOG.third" | grep -aEq '^\[init\] started sshd|^sshd: listening on port 22' && fail "sshd ran after an administrator disabled it"
+
+for log in "$LOG.first" "$LOG.second" "$LOG.third" "$WORK/pty.out"; do
     text "$log" | grep -aq 'sesame' && fail "a password is in $log"
 done
 text "$LOG.second" | grep -aE 'sshd: .*(panicked|page fault)|\[logind\] .*panicked|KERNEL PANIC|CPU EXCEPTION' | head -1 | grep -q . && fail "something failed: $(text "$LOG.second" | grep -aE 'panicked|page fault|KERNEL PANIC|CPU EXCEPTION' | head -1)"
@@ -194,5 +229,5 @@ if "$TFSTOOL" get "$DISK" home/ann/x > "$WORK/host" 2>&1; then
     fail "the disk's own key opened ann's file"
 fi
 grep -aqF "$WORDS" "$WORK/host" && fail "ann's words came out with the disk's own key"
-echo "sshkeys: ann's sealed home over SSH - read with her ring unlocked at the PC, LOCKED for a command once she logged out, her password asked over ssh -tt (a wrong one refused), then read; sshd waited for the system ring, then listened on port 22 with keyd's host key"
+echo "sshkeys: sshd off on a fresh disk, kept on by service enable (started at the next boot with no service start), kept off by service disable; ann's sealed home over SSH - read with her ring unlocked at the PC, LOCKED for a command once she logged out, her password asked over ssh -tt (a wrong one refused), then read; sshd waited for the system ring, then listened on port 22 with keyd's host key"
 exit 0

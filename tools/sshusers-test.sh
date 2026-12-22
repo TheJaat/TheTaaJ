@@ -9,15 +9,21 @@
 # session id was signed by the host key just now) and starts each
 # session as its user.
 #
+# The disk is made with the machine's sshd kept on at boot (sshd-boot-1:
+# /etc/init/enabled, put on the host by tools/put-enabled.sh): init
+# starts it once it has read the file, after every service in init.conf,
+# and nobody types `service start`. It waits for the system key ring,
+# which does not exist yet.
+#
 # On the machine (no users yet: the shell as always, with the whole disk):
 #
 #   useradd ada, ann, bob       ada is the first: an administrator
 #   sshkey add ann|bob|ada ...  a key each, made here by ssh-keygen
 #   echo hers > /home/ann/hers
 #   keyring unlock < ring       the system key ring made (sshd-k7: the
-#                               host key is kept there)
-#   service start sshd          the machine's sshd on port 22, its host
-#                               key made in keyd now
+#                               host key is kept there): sshd, waiting
+#                               for it, makes its host key in keyd and
+#                               listens on port 22
 #
 # and from here, once it says it listens (the machine's host key's line,
 # from the log, is the only one known_hosts has):
@@ -29,8 +35,12 @@
 #   ann's key as bob             refused: Permission denied
 #   a stranger's key as ann      refused
 #   ada (an administrator)       refused: ssh.admins is not yes (U2)
-#   bob: 'echo user $USER; cat /home/ann/hers'
-#                                bob, and not ann's file          session 3
+#   bob: 'echo user $USER; cat /home/ann/hers; service enable sshd;
+#         service disable sshd; echo sshd > /etc/init/enabled'
+#                                bob, and not ann's file; an ordinary
+#                                user can neither turn sshd on nor off
+#                                at boot (no init.services, no /etc:
+#                                sshd-boot-1)                     session 3
 #   ann: ssh -tt                 her shell on a terminal: pwd, echo $USER,
 #                                exit (tools/sshusers-drive.py)   session 4
 #   ann: ssh -T < a script       sh reading it: its output, status 5
@@ -42,6 +52,7 @@
 #                                known_hosts still takes it - the host
 #                                key kept by keyd, said the same at both
 #                                starts (sshd-k7)                 session 7
+#   service status sshd          typed on the machine: running, on at boot
 #
 # The keyed half - ann at the PC, her ring locked, her password asked
 # over ssh -tt - is tools/sshkeys-test.sh (sshkeys64-test), on a disk
@@ -120,7 +131,10 @@ login() {
     login annasbob ann bob 'echo no'
     login stranger stranger ann 'echo no'
     login admin ada ada 'echo no'
-    login bob bob bob 'echo user $USER; cat /home/ann/hers'
+    # bob, an ordinary user, cannot keep sshd on or off at boot
+    # (sshd-boot-1): his session has no init.services, so `service` may
+    # not ask, and no /etc to write the file in.
+    login bob bob bob 'echo user $USER; cat /home/ann/hers; service enable sshd; echo enable $?; service disable sshd; echo disable $?; echo sshd > /etc/init/enabled; echo write $?'
     # shellcheck disable=SC2086
     python3 -I "$HERE/sshusers-drive.py" "$WORK/pty.out" ann ssh -tt $OPTIONS -i "$WORK/ann" ann@127.0.0.1
     echo $? > "$WORK/pty.code"
@@ -148,7 +162,7 @@ STEPS="see~~:ready,-,type,a,command $(useradd ada sesame-ada-3) $(useradd ann se
 $(line "sshkey add ann $(pub ann)") $(line "sshkey add bob $(pub bob)") $(line "sshkey add ada $(pub ada)") \
 $(line 'echo hers > /home/ann/hers') $(line 'sshkey list ann') \
 $(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
-$(line 'service start sshd') see~~:listening,on,port,22,for \
+see~~:listening,on,port,22,for \
 see~~:session,1,ended see~~:session,2,ended see~~:session,3,ended see~~:session,4,ended see~~:session,5,ended \
 see~~:(session,6) $(line 'service kill sshd') see~~:session,6,ended see~~:listening,on,port,22,for \
 see~~:session,7,ended $(line 'service status sshd')"
@@ -183,7 +197,14 @@ refused() {
 said '^useradd: ada is user 1000, an administrator' "ada was not made the first user"
 said '^useradd: ann is user 1001,' "ann was not made"
 said '^useradd: bob is user 1002,' "bob was not made"
-said '^\[init\] started sshd, when asked' "init did not start the machine's sshd when asked"
+# Kept on at boot by the disk (sshd-boot-1): started by init with no
+# `service start`, after every service in init.conf had been.
+said '^\[init\] kept on at boot \(/etc/init/enabled\): sshd$' "init did not read sshd kept on in /etc/init/enabled"
+said '^\[init\] started sshd, kept on at boot' "init did not start the machine's sshd kept on at boot"
+text "$LOG" | grep -aq '^\[init\] started sshd, when asked' && fail "sshd was started when asked, not kept on at boot"
+ALL=$(text "$LOG" | grep -an '^\[init\] started: ' | head -1 | cut -d: -f1)
+KEPT=$(text "$LOG" | grep -an '^\[init\] started sshd, kept on at boot' | head -1 | cut -d: -f1)
+[ -n "$ALL" ] && [ "$KEPT" -gt "$ALL" ] || fail "sshd kept on at boot was started before init had started the services in init.conf"
 said '^keyring: unlocked \(a new ring, made with this passphrase\)' "the system key ring was not made"
 said '^sshd: listening on port 22 for the machine.s users, through logind; host key SHA256:' "the machine's sshd did not start on port 22"
 said "^sshd: the machine's host key: ssh-ed25519 AAAA" "the machine's sshd did not say its host key"
@@ -211,6 +232,12 @@ out bob '^user bob$' "bob's command did not run as bob"
 grep -aEq '^hers$' "$WORK/bob.out" && fail "bob read ann's file"
 said '^\[logind\] user 1001 from 10\.0\.2\.2, key SHA256:[^ ]+: logged in \(session 1\)' "logind did not log ann's session in"
 said '^\[logind\] user 1002 from 10\.0\.2\.2, key SHA256:[^ ]+: logged in \(session 3\)' "logind did not log bob's session in"
+# bob cannot turn sshd on or off at boot (sshd-boot-1).
+out bob '^enable 1$' "bob's service enable sshd did not fail"
+out bob '^disable 1$' "bob's service disable sshd did not fail"
+grep -aq 'may not ask init about its services' "$WORK/bob.err" || fail "bob's service was not refused init.services: $(head -c 300 "$WORK/bob.err")"
+grep -aEq '^write 0$' "$WORK/bob.out" && fail "bob wrote /etc/init/enabled"
+text "$LOG" | grep -aEq '^\[init\] sshd (on|off) at boot, when asked' && fail "init changed sshd's start at boot while bob asked"
 said '^\[logind\] user 1001.s session 2 ended, status 3' "logind did not say ann's exit 3"
 # 4: ssh -tt: her shell on a terminal.
 pty=$(cat "$WORK/pty.code" 2>/dev/null)
@@ -234,9 +261,10 @@ said '^\[logind\] user 1001.s session 6 ended' "logind did not end ann's command
 code again 0 "ann could not log in to the sshd init started again (its host key not the one known)"
 out again '^again$' "ann's command after sshd's restart did not run"
 said '^\[logind\] user 1001.s session 7 ended, status 0' "logind did not end ann's session 7"
+said '^sshd running.*, on at boot$' "service status sshd did not say it runs and is on at boot"
 # keyd signed every session id (keyhost-1's Fresh): none refused for it.
 text "$LOG" | grep -aq 'did not sign its session id' && fail "logind refused a session id as not signed by the host key just now"
 text "$LOG" | grep -aE 'sshd: .*(panicked|page fault)|"sshd" killed|\[logind\] .*panicked' | head -1 | grep -q . && fail "sshd or logind failed: $(text "$LOG" | grep -aE 'panicked|page fault' | head -1)"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only) on port 22 through logind - ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again"
+echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only), kept on at boot by the disk, on port 22 through logind - bob cannot turn it on or off, ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again"
 exit 0

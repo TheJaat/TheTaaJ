@@ -12,7 +12,9 @@
 //!          \kernel\kernel.elf      the kernel, which the loader reads
 //!          \kernel\menu.cfg        the boot menu, if /boot has one
 //!          \kernel\boot.state      which kernel boots: A, good (K132)
-//!     2  TaajFS, the rest: every file of the running system
+//!     2  TaajFS, the rest: every file of the running system, but
+//!          /etc/init/enabled (sshd-boot-1: an installed machine
+//!          starts with its sshd off)
 //!   and, in the gap the GPT leaves before partition 1, the BIOS
 //!   loader: mbr.bin's code in the protective MBR, the disk's stage1
 //!   and stage2 (K134's BIOS half) - if /boot has them - so that a PC
@@ -197,6 +199,15 @@ fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)],
     volume.set_clock(taaj::realtime_ns);
     let mut tree = Vec::new();
     walk(files, "", &mut tree)?;
+    // An installed machine is a fresh one: the `start when-asked`
+    // services kept on here (sshd-boot-1: the machine's sshd, on a
+    // developer's run disk) are not kept on there. Its administrator
+    // turns them on, with `service enable`, if they want them.
+    let kept_on = servicefile::enabled::FILE;
+    if tree.iter().any(|(path, _)| path == kept_on) {
+        tree.retain(|(path, _)| path != kept_on);
+        println!("install: /{kept_on} left out: the new system starts with sshd off, until an administrator says `service enable sshd`");
+    }
     let (mut copied, mut directories, mut bytes) = (0usize, 0usize, 0usize);
     for (path, kind) in &tree {
         if *kind == Kind::Directory {
