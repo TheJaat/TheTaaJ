@@ -4334,21 +4334,41 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
-# The machine's users log in over SSH, each as themselves (K185 step 5,
-# sshd-4; tools/sshusers-test.sh): ada, ann and bob made with useradd, a
-# key each added with sshkey; `service start sshd` starts the machine's
-# sshd (net and login.remote only), and OpenSSH's ssh from this host
-# logs in through logind - ann's command in her home and view, an exit
-# status, ann's key as bob, a stranger and an administrator refused,
-# bob as himself, ssh -tt's shell, ssh -T's sh, and a session ended when
-# sshd is killed. PC only, as every log-in test: AArch64's serial typer
-# has no long wait for a log-in's prompts.
+# The machine's users log in over SSH, each as themselves (K185 steps 5
+# and 7, sshd-4 and sshd-k7; tools/sshusers-test.sh): ada, ann and bob
+# made with useradd, a key each added with sshkey, the system key ring
+# made; `service start sshd` starts the machine's sshd (net.ssh,
+# login.remote and keyring.host only) on port 22, and OpenSSH's ssh from
+# this host logs in through logind - ann's command in her home and view,
+# an exit status, ann's key as bob, a stranger and an administrator
+# refused, bob as himself, ssh -tt's shell, ssh -T's sh, a session ended
+# when sshd is killed, and the same host key (keyd's) once init started
+# it again. PC only, as every log-in test: AArch64's serial typer has no
+# long wait for a log-in's prompts.
 SSHUSERS64_LOG = $(BUILD_DIR)/sshusers64.log
 .PHONY: sshusers64-test
 sshusers64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SSHUSERS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	@sh tools/sshusers-test.sh $(ISO64_IMG) $(SSHUSERS64_LOG).disk $(SSHUSERS64_LOG)
 	@echo "sshusers64-test passed"
+
+# A user's sealed home over SSH (K185 steps 6 and 7, logind-2 and
+# sshd-k7; the design's row 6; tools/sshkeys-test.sh): a disk with
+# per-user keys made as ann's, as user-keys64-test's. sshd started while
+# the system ring is locked waits, then listens on port 22; ann at the
+# PC, then `ssh ann@ cat x` reads her sealed file; ann logged out, the
+# same command is refused LOCKED (status 1); `ssh -tt ann@` asks her
+# password - a wrong one, then hers - and her file is read.
+SSHKEYS64_LOG = $(BUILD_DIR)/sshkeys64.log
+.PHONY: sshkeys64-test
+sshkeys64-test: export TFSTOOL_USER = ann
+sshkeys64-test: export TFSTOOL_PASSWORD_FILE = $(SSHKEYS64_LOG).pw
+sshkeys64-test: iso64 cprogs64 tfstool-rs
+	@printf 'sesame-ann-7\n' > $(SSHKEYS64_LOG).pw
+	$(call make-test-disk,$(SSHKEYS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),,--encrypt=users --user-keys)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) sh tools/sshkeys-test.sh $(ISO64_IMG) $(SSHKEYS64_LOG).disk $(SSHKEYS64_LOG)
+	@rm -f $(SSHKEYS64_LOG).pw
+	@echo "sshkeys64-test passed"
 
 # The CPU's cryptographic instructions against the portable code on
 # TheTaaJ itself (K181, k181-a64-1): hwcrypto on x86_64's max, and on

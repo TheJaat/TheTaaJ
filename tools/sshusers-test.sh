@@ -1,21 +1,26 @@
 #!/bin/sh
 # sshusers-test.sh IMAGE DISK LOG - the machine's users log in over SSH,
-# each as themselves (K185 step 5, sshd-4;
+# each as themselves (K185 steps 5 and 7, sshd-4 and sshd-k7;
 # docs/design/k185-terminal-and-login.md, section 6): OpenSSH's ssh on
 # this host, through QEMU's user network (hostfwd: a free port here to
-# the machine's 2222), to the machine's sshd - the service init starts
-# when asked, with only `net` and `login.remote` - and logind, which
-# checks each key and proof and starts each session as its user.
+# the machine's port 22), to the machine's sshd - the service init starts
+# when asked, with only `net.ssh`, `login.remote` and `keyring.host` -
+# and logind, which checks each key and proof (and with keyd that the
+# session id was signed by the host key just now) and starts each
+# session as its user.
 #
 # On the machine (no users yet: the shell as always, with the whole disk):
 #
 #   useradd ada, ann, bob       ada is the first: an administrator
 #   sshkey add ann|bob|ada ...  a key each, made here by ssh-keygen
 #   echo hers > /home/ann/hers
-#   service start sshd          the machine's sshd, its host key made now
+#   keyring unlock < ring       the system key ring made (sshd-k7: the
+#                               host key is kept there)
+#   service start sshd          the machine's sshd on port 22, its host
+#                               key made in keyd now
 #
-# and from here, once it says it listens (its host key's line, from the
-# log, is the only one known_hosts has):
+# and from here, once it says it listens (the machine's host key's line,
+# from the log, is the only one known_hosts has):
 #
 #   ann: 'pwd; cat hers; ls /home; cat /etc/users; echo user $USER'
 #                                her home, her file, her view of /home
@@ -33,6 +38,14 @@
 #   ann: 'forever sleep'         then, typed on the machine, `service kill
 #                                sshd`: the connection drops, and logind
 #                                ends her command at once        session 6
+#   ann: 'echo again'            once init started sshd again: the same
+#                                known_hosts still takes it - the host
+#                                key kept by keyd, said the same at both
+#                                starts (sshd-k7)                 session 7
+#
+# The keyed half - ann at the PC, her ring locked, her password asked
+# over ssh -tt - is tools/sshkeys-test.sh (sshkeys64-test), on a disk
+# with per-user keys.
 #
 # PC only, as every log-in test (users64, user-keys64, crypt-root64):
 # AArch64's serial typer has no long wait for a log-in's prompts.
@@ -78,6 +91,9 @@ pub() { cut -d' ' -f1,2,3 "$WORK/$1.pub"; }
 
 port=$(free_port)
 printf 'echo one from sh\nexit 5\n' > "$WORK/script"
+# The system key ring's passphrase: typed into a file on the machine,
+# which `keyring unlock` reads (it takes none typed at the keyboard).
+RING=sesame-ring-5
 
 OPTIONS="-F /dev/null -p $port -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts -o LogLevel=ERROR"
 # login NAME KEY USER COMMAND: its output, errors and status in $WORK.
@@ -90,13 +106,13 @@ login() {
 }
 (
     waited=0
-    until grep -aq 'sshd: listening on port 2222 for the machine' "$LOG" 2>/dev/null; do
+    until grep -aq 'sshd: listening on port 22 for the machine' "$LOG" 2>/dev/null; do
         [ $waited -ge 600 ] && exit 1
         sleep 0.5
         waited=$((waited + 1))
     done
-    # This start's host key, as sshd said it: the only one trusted.
-    hostkey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: this start's host key: " | head -1 | sed "s/^sshd: this start's host key: //" | cut -d' ' -f1,2)
+    # The machine's host key, as sshd said it: the only one trusted.
+    hostkey=$(tr -d '\r' < "$LOG" | grep -a "^sshd: the machine's host key: " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
     [ -n "$hostkey" ] || exit 1
     printf '[127.0.0.1]:%s %s\n' "$port" "$hostkey" > "$WORK/known_hosts"
     login home ann ann 'pwd; cat hers; ls /home; cat /etc/users; echo user $USER'
@@ -113,6 +129,15 @@ login() {
     echo $? > "$WORK/script.code"
     # Ended by sshd's end (the machine kills it once this runs).
     login forever ann ann 'forever sleep'
+    # The sshd init started again: the same host key (known_hosts as it
+    # was, StrictHostKeyChecking yes) - keyd's, not one made per start.
+    waited=0
+    until [ "$(grep -ac 'sshd: listening on port 22 for the machine' "$LOG" 2>/dev/null)" -ge 2 ]; do
+        [ $waited -ge 120 ] && break
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    login again ann ann 'echo again'
     touch "$WORK/done"
 ) &
 peer=$!
@@ -122,11 +147,12 @@ peer=$!
 STEPS="see~~:ready,-,type,a,command $(useradd ada sesame-ada-3) $(useradd ann sesame-ann-7) $(useradd bob sesame-bob-4) \
 $(line "sshkey add ann $(pub ann)") $(line "sshkey add bob $(pub bob)") $(line "sshkey add ada $(pub ada)") \
 $(line 'echo hers > /home/ann/hers') $(line 'sshkey list ann') \
-$(line 'service start sshd') see~~:listening,on,port,2222,for \
+$(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
+$(line 'service start sshd') see~~:listening,on,port,22,for \
 see~~:session,1,ended see~~:session,2,ended see~~:session,3,ended see~~:session,4,ended see~~:session,5,ended \
-see~~:(session,6) $(line 'service kill sshd') see~~:session,6,ended see~~:listening,on,port,2222,for \
-$(line 'service status sshd')"
-NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:2222"
+see~~:(session,6) $(line 'service kill sshd') see~~:session,6,ended see~~:listening,on,port,22,for \
+see~~:session,7,ended $(line 'service status sshd')"
+NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22"
 echo "Booting with the machine's sshd: ann, bob and others log in from this host through logind (log: $LOG)..."
 DISK="$DISK" SMP=2 KEYS="$STEPS" QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" \
     "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 300
@@ -158,8 +184,9 @@ said '^useradd: ada is user 1000, an administrator' "ada was not made the first 
 said '^useradd: ann is user 1001,' "ann was not made"
 said '^useradd: bob is user 1002,' "bob was not made"
 said '^\[init\] started sshd, when asked' "init did not start the machine's sshd when asked"
-said '^sshd: listening on port 2222 for the machine.s users, through logind; host key SHA256:' "the machine's sshd did not start"
-said "^sshd: this start's host key: ssh-ed25519 AAAA" "the machine's sshd did not say its host key"
+said '^keyring: unlocked \(a new ring, made with this passphrase\)' "the system key ring was not made"
+said '^sshd: listening on port 22 for the machine.s users, through logind; host key SHA256:' "the machine's sshd did not start on port 22"
+said "^sshd: the machine's host key: ssh-ed25519 AAAA" "the machine's sshd did not say its host key"
 # 1: ann, as herself, in her view.
 code home 0 "ann's command did not run"
 out home '^/home/ann$' "ann's command did not start in her home"
@@ -196,8 +223,17 @@ said '^\[logind\] user 1001.s session 4 ended' "logind did not end ann's shell"
 code forever 255 "a connection whose sshd was killed did not end as a lost one"
 said '^\[init\] killing sshd, when asked' "sshd was not killed"
 said '^\[logind\] user 1001.s session 6 ended' "logind did not end ann's command when sshd went"
-[ "$(text "$LOG" | grep -ac '^sshd: listening on port 2222 for the machine')" -ge 2 ] || fail "init did not start sshd again after it was killed"
+[ "$(text "$LOG" | grep -ac '^sshd: listening on port 22 for the machine')" -ge 2 ] || fail "init did not start sshd again after it was killed"
+# 7: the same host key at both starts (keyd's, sshd-k7), and the client
+# that trusted the first took the second.
+[ "$(text "$LOG" | grep -a "^sshd: the machine's host key: " | sort -u | wc -l)" -eq 1 ] \
+    || fail "the host key changed when sshd started again: $(text "$LOG" | grep -a "^sshd: the machine's host key: " | tr '\n' ' ')"
+code again 0 "ann could not log in to the sshd init started again (its host key not the one known)"
+out again '^again$' "ann's command after sshd's restart did not run"
+said '^\[logind\] user 1001.s session 7 ended, status 0' "logind did not end ann's session 7"
+# keyd signed every session id (keyhost-1's Fresh): none refused for it.
+text "$LOG" | grep -aq 'did not sign its session id' && fail "logind refused a session id as not signed by the host key just now"
 text "$LOG" | grep -aE 'sshd: .*(panicked|page fault)|"sshd" killed|\[logind\] .*panicked' | head -1 | grep -q . && fail "sshd or logind failed: $(text "$LOG" | grep -aE 'panicked|page fault' | head -1)"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-echo "sshusers: the machine's sshd (net and login.remote only) through logind - ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed"
+echo "sshusers: the machine's sshd (net.ssh, login.remote and keyring.host only) on port 22 through logind - ann and bob each as themselves in their own views, exit 3's status, ann's key as bob, a stranger and an administrator refused, ssh -tt's shell, ssh -T's sh, a session ended when sshd was killed, the same host key from keyd after init started it again"
 exit 0

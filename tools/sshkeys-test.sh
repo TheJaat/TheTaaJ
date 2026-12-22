@@ -1,0 +1,198 @@
+#!/bin/sh
+# sshkeys-test.sh IMAGE DISK LOG - a user's sealed files over SSH (K185
+# steps 6 and 7, logind-2 and sshd-k7; docs/design/k185-terminal-and-
+# login.md, table row 6): OpenSSH's ssh on this host, through QEMU's
+# user network (a free port here to the machine's port 22), to the
+# machine's sshd, on a disk with per-user keys (K184) - ann's home sealed
+# with her own key, which only her key ring gives.
+#
+# The disk is a test disk made on the host with `mkfs --encrypt=users
+# --user-keys` as ann's (TFSTOOL_USER, TFSTOOL_PASSWORD_FILE: her slot
+# the first), as user-keys64-test's. TFSTOOL is the host's tfstool.
+#
+#   first   ann's password unlocks the disk; useradd ada (the first: an
+#           administrator), useradd ann (her home given her own key);
+#           sshkey add ann; the system key ring made (keyring unlock <
+#           FILE: sshd's host key is kept there); poweroff.
+#   second  ada logs in at the PC and starts sshd while the system ring
+#           is locked: sshd says it waits; she unlocks the ring and sshd
+#           listens on port 22 with the host key keyd kept. ada logs out;
+#           ann logs in at the PC and writes WORDS in her home. From
+#           here:
+#             ssh ann@ cat x       her ring unlocked at the PC: joined by
+#                                  logind, her sealed file read  session 1
+#           ann logs out at the PC (her ring locked again), then:
+#             ssh ann@ cat x       refused: "ann's files are locked: log
+#                                  in with ssh -t once, or at the PC",
+#                                  status 1                      session 2
+#             ssh -tt ann@         "Password for ann's files:" - a wrong
+#                                  one, then hers; her shell; cat x reads
+#                                  WORDS (tools/sshusers-drive.py) session 3
+#           ada logs in and powers off.
+#   host    the disk's own key (ann's slot) does not open ann's file.
+#
+# PC only, as every log-in test. Passed over, and said so, without ssh
+# or ssh-keygen here.
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+SCRIPTS=$ROOT/kernel/kernel64/scripts
+WORK=$LOG.d
+: "${TFSTOOL:?TFSTOOL names tfstool on the host}"
+
+fail() {
+    echo "FAIL: $1 (log: $LOG.first, $LOG.second)"
+    exit 1
+}
+
+for tool in ssh ssh-keygen; do
+    command -v "$tool" > /dev/null 2>&1 || { echo "sshkeys-test: no $tool on this host: skipped"; exit 0; }
+done
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+
+keys() {
+    python3 -I "$SCRIPTS/key-names.py" "$1" || fail "no keys for: $1"
+}
+line() { echo "$(keys "$1") ret ~"; }
+# A password asked for: typed when the log says it is asked.
+pw() { echo "next~~:$1 $(keys "$2") ret"; }
+useradd() {
+    echo "$(keys "useradd $1") ret $(pw [login],asking,for,a,new,password "$2") $(pw [login],asking,for,it,again "$2") ~~"
+}
+# The disk locked until someone logs in: NAME and their password.
+unlock() { echo "next~~:[login],the,disk,is,locked $(keys "$1") ret $(pw [login],asking,for,the,password "$2")"; }
+# A log-in at the PC once the disk is open.
+logs_in() { echo "next~~:[login],ready $(keys "$1") ret $(pw [login],asking,for,the,password "$2")"; }
+SESSION='next~~:ready,in,another,terminal'
+
+free_port() {
+    python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+ADA=sesame-ada-3
+ANN=sesame-ann-7
+WRONG=sesame-not-hers-1
+# The system ring's passphrase, typed into a file (keyring unlock takes
+# none at the keyboard): it shows in the log, so not "sesame" - which
+# no log may have.
+RING=ring-words-5
+WORDS=anns-sealed-words-29
+
+rm -f "$LOG.first" "$LOG.second"
+rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
+ssh-keygen -q -t ed25519 -N '' -C "ann@host" -f "$WORK/ann" || fail "ssh-keygen could not make ann's key"
+pub() { cut -d' ' -f1,2,3 "$WORK/$1.pub"; }
+
+echo "Booting twice on a disk with per-user keys: ann's sealed home over SSH (logs: $LOG.first, .second)..."
+DISK="$DISK" SMP=2 KEYS="$(unlock ann $ANN) next~~:ready,-,type,a,command $(useradd ada $ADA) $(useradd ann $ANN) \
+$(line "sshkey add ann $(pub ann)") \
+$(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
+$(keys 'poweroff') ret" "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.first" 240 > /dev/null 2> "$LOG.first.err"
+
+text() { tr -d '\r' < "$1"; }
+has() { # has LOG PATTERN WHY
+    text "$1" | grep -aEq -- "$2" || fail "$3"
+}
+has "$LOG.first" '^useradd: ada is user 1000, an administrator' "ada was not made the first user"
+has "$LOG.first" '^useradd: ann is user 1001,' "ann was not made"
+has "$LOG.first" "^\[login\] user 1001's home is sealed with their own key$" "ann's home was not given her own key"
+has "$LOG.first" '^keyring: unlocked \(a new ring, made with this passphrase\)' "the system key ring was not made"
+
+port=$(free_port)
+OPTIONS="-F /dev/null -p $port -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$WORK/known_hosts -o LogLevel=ERROR"
+login() {
+    name=$1
+    shift
+    # shellcheck disable=SC2086
+    ssh $OPTIONS -i "$WORK/ann" ann@127.0.0.1 "$@" < /dev/null > "$WORK/$name.out" 2> "$WORK/$name.err"
+    echo $? > "$WORK/$name.code"
+}
+# until_said PATTERN TENTHS: waits for PATTERN in the second boot's log.
+until_said() {
+    waited=0
+    until tr -d '\r' < "$LOG.second" 2>/dev/null | grep -aEq -- "$1"; do
+        [ "$waited" -ge "$2" ] && return 1
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+}
+(
+    until_said 'sshd: listening on port 22 for the machine' 900 || exit 1
+    hostkey=$(tr -d '\r' < "$LOG.second" | grep -a "^sshd: the machine's host key: " | head -1 | sed "s/^sshd: the machine's host key: //" | cut -d' ' -f1,2)
+    [ -n "$hostkey" ] || exit 1
+    printf '[127.0.0.1]:%s %s\n' "$port" "$hostkey" > "$WORK/known_hosts"
+    # 1: ann at the PC, her ring unlocked: her sealed file read.
+    until_said '^ann-at-the-pc$' 600 || exit 1
+    login sealed 'cat x'
+    # 2: ann logged out at the PC, her ring locked: a command refused.
+    until_said "^\[login\] user 1001's files locked again" 600 || exit 1
+    login locked 'cat x'
+    # 3: a shell on a terminal: her password asked, a wrong one first.
+    # shellcheck disable=SC2086
+    python3 -I "$HERE/sshusers-drive.py" "$WORK/pty.out" ann --password "$WRONG" "$ANN" --read x "$WORDS" \
+        ssh -tt $OPTIONS -i "$WORK/ann" ann@127.0.0.1
+    echo $? > "$WORK/pty.code"
+    touch "$WORK/done"
+) &
+peer=$!
+
+NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22"
+DISK="$DISK" SMP=2 QEMU_ARGS="-netdev $NETDEV -device ${NIC:-virtio-net-pci},netdev=n0" KEYS="$(unlock ada $ADA) $SESSION \
+$(line 'service start sshd') see~~:ring,is,locked:,waiting \
+$(line "echo $RING > ring") $(line 'keyring unlock < ring') see~~:keyring:,unlocked $(line 'rm ring') \
+see~~:listening,on,port,22,for $(keys 'exit') ret \
+$(logs_in ann $ANN) $SESSION $(line "echo $WORDS > /home/ann/x") $(line 'echo ann-at-the-pc') \
+see~~:session,1,ended $(keys 'exit') ret \
+see~~:session,3,ended $(logs_in ada $ADA) $SESSION $(keys 'poweroff') ret" \
+    "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG.second" 400 > /dev/null 2> "$LOG.second.err"
+waited=0
+until [ -f "$WORK/done" ] || [ $waited -ge 60 ]; do
+    sleep 0.5
+    waited=$((waited + 1))
+done
+kill $peer 2>/dev/null
+wait $peer 2>/dev/null
+
+code() {
+    [ "$(cat "$WORK/$1.code" 2>/dev/null)" = "$2" ] || fail "$3 (status $(cat "$WORK/$1.code" 2>/dev/null), $(head -c 300 "$WORK/$1.err" 2>/dev/null))"
+}
+[ -f "$WORK/done" ] || fail "this host's ssh did not finish its connections"
+# sshd waited for the locked system ring, then listened with keyd's key.
+has "$LOG.second" '^sshd: the system key ring is locked: waiting for it, to have the host key' "sshd did not wait for the locked system ring"
+WAITED=$(text "$LOG.second" | grep -an '^sshd: the system key ring is locked' | head -1 | cut -d: -f1)
+LISTENED=$(text "$LOG.second" | grep -an '^sshd: listening on port 22 for the machine' | head -1 | cut -d: -f1)
+[ -n "$LISTENED" ] && [ "$LISTENED" -gt "$WAITED" ] || fail "sshd listened before the system ring was unlocked"
+# 1: her ring joined, her sealed file read.
+code sealed 0 "ann's command with her ring unlocked at the PC did not run"
+grep -aEq "^$WORDS\$" "$WORK/sealed.out" || fail "ann's sealed file was not read over SSH: $(head -c 300 "$WORK/sealed.out")"
+has "$LOG.second" "^\[logind\] user 1001's key ring: joined \(it was unlocked\)" "logind did not join ann's unlocked ring"
+# 2: LOCKED, said to the client.
+code locked 1 "ann's command with her files locked did not end with status 1"
+grep -aq "ann's files are locked: log in with ssh -t once, or at the PC" "$WORK/locked.err" || fail "the client was not told ann's files are locked: $(head -c 300 "$WORK/locked.err")"
+grep -aEq "^$WORDS\$" "$WORK/locked.out" && fail "ann's sealed file was read while her ring was locked"
+has "$LOG.second" "^\[logind\] user 1001's files are locked, and a command has no terminal to ask on: refused \(U4\)" "logind did not refuse the command LOCKED"
+# 3: the password on the terminal - a wrong one, then hers.
+pty=$(cat "$WORK/pty.code" 2>/dev/null)
+if [ "$pty" != 0 ]; then
+    why=$(grep -a '^\[sshusers-drive\] step' "$WORK/pty.out" | head -1)
+    fail "ssh -tt ann@ with her password: status $pty: ${why:-see $WORK/pty.out}"
+fi
+has "$LOG.second" "^\[logind\] user 1001's password: wrong" "logind did not log the wrong password"
+has "$LOG.second" "^\[logind\] user 1001's key ring unlocked by the password typed" "ann's ring was not unlocked by her password over SSH"
+has "$LOG.second" "^\[logind\] user 1001's session 3 ended" "logind did not end ann's shell"
+for log in "$LOG.first" "$LOG.second" "$WORK/pty.out"; do
+    text "$log" | grep -aq 'sesame' && fail "a password is in $log"
+done
+text "$LOG.second" | grep -aE 'sshd: .*(panicked|page fault)|\[logind\] .*panicked|KERNEL PANIC|CPU EXCEPTION' | head -1 | grep -q . && fail "something failed: $(text "$LOG.second" | grep -aE 'panicked|page fault|KERNEL PANIC|CPU EXCEPTION' | head -1)"
+text "$LOG.second" | grep -aq 'did not sign its session id' && fail "logind refused a session id as not signed by the host key just now"
+# On the host, with the disk's own key (ann's slot): her file is sealed
+# with her own key, which the slots do not hold.
+if "$TFSTOOL" get "$DISK" home/ann/x > "$WORK/host" 2>&1; then
+    fail "the disk's own key opened ann's file"
+fi
+grep -aqF "$WORDS" "$WORK/host" && fail "ann's words came out with the disk's own key"
+echo "sshkeys: ann's sealed home over SSH - read with her ring unlocked at the PC, LOCKED for a command once she logged out, her password asked over ssh -tt (a wrong one refused), then read; sshd waited for the system ring, then listened on port 22 with keyd's host key"
+exit 0
