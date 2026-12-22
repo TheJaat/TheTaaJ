@@ -308,28 +308,49 @@ fn kernel_key_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     second[AT] = two;
     let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
     let flips = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
-    // On two CPUs, or the check proves nothing: a call runs keyd on the
-    // caller's CPU (K199), and a writer sharing that CPU waits while keyd
-    // signs - every signature then sees one steady message, and a keyd
-    // signing from the caller's mapping passed too (kernel-keyring-1's
-    // mutation boot, the first time). So this thread on CPU 0, the
-    // writer on CPU 1, and the flips made during each call counted.
+    // A writer on each CPU, or the check proves nothing. keyd signs on
+    // whichever CPU it is given, and is not preempted for the few
+    // milliseconds a signature takes; a writer sharing that CPU waits
+    // until it is done, and every signature then sees one steady message.
+    // So kernel-keyring-1's mutation boot (keyd signing from the caller's
+    // mapping) passed twice: unpinned, then with one writer pinned to the
+    // CPU keyd was not on. With one writer pinned to each CPU, whichever
+    // keyd signs on, the other flips the byte while it reads.
+    // The CPUs this thread may run on (its affinity: every CPU there),
+    // at most 8, one writer each.
     let mut cpus = [0u8; 32];
-    let kept_cpus = taaj::sched_affinity_get(abi::sched::THREAD, 0, &mut cpus).ok();
-    let pinned = taaj::sched_affinity_set(abi::sched::THREAD, 0, &[1]).is_ok();
-    let writer = {
-        let (stop, flips) = (stop.clone(), flips.clone());
-        taaj::thread::spawn(move || {
-            let _ = taaj::sched_affinity_set(abi::sched::THREAD, 0, &[2]);
-            while !stop.load(core::sync::atomic::Ordering::Relaxed) {
-                for byte in [two, one] {
-                    let _ = taaj::memory_write_or_map(memory, AT as u64, &[byte]);
-                }
-                flips.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-        })
-        .expect("a writer thread")
+    let cpus_here = match taaj::sched_affinity_get(abi::sched::THREAD, 0, &mut cpus) {
+        Ok(n) => cpus[..n].iter().map(|byte| byte.count_ones()).sum::<u32>().min(8),
+        Err(_) => 0,
     };
+    let mut writers = alloc::vec::Vec::new();
+    let mut pinned = true;
+    for cpu in 0..cpus_here {
+        let (stop, flips) = (stop.clone(), flips.clone());
+        let pin = [1u8 << cpu];
+        let told = alloc::sync::Arc::new(core::sync::atomic::AtomicU8::new(0));
+        let told_here = told.clone();
+        writers.push((
+            taaj::thread::spawn(move || {
+                let ok = taaj::sched_affinity_set(abi::sched::THREAD, 0, &pin).is_ok();
+                told_here.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Release);
+                while !stop.load(core::sync::atomic::Ordering::Relaxed) {
+                    for byte in [two, one] {
+                        let _ = taaj::memory_write_or_map(memory, AT as u64, &[byte]);
+                    }
+                    flips.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .expect("a writer thread"),
+            told,
+        ));
+    }
+    for (_, told) in &writers {
+        while told.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            taaj::yield_now();
+        }
+        pinned &= told.load(core::sync::atomic::Ordering::Acquire) == 1;
+    }
     let (mut first_seen, mut second_seen, mut neither, mut raced) = (0, 0, 0, 0);
     for _ in 0..30 {
         let before = flips.load(core::sync::atomic::Ordering::Relaxed);
@@ -344,15 +365,14 @@ fn kernel_key_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
         }
     }
     stop.store(true, core::sync::atomic::Ordering::Relaxed);
-    writer.join();
-    if let Some(n) = kept_cpus {
-        let _ = taaj::sched_affinity_set(abi::sched::THREAD, 0, &cpus[..n]);
+    for (writer, _) in writers {
+        writer.join();
     }
     println!(
-        "keycheck: SignMemory while another thread flipped a byte {} times ({raced} of 30 calls with flips during them; pinned {pinned}): {first_seen} signatures of the one message, {second_seen} of the other, {neither} of neither",
+        "keycheck: SignMemory while another thread flipped a byte {} times ({raced} of 30 calls with flips during them; a writer pinned to each of {cpus_here} CPUs: {pinned}): {first_seen} signatures of the one message, {second_seen} of the other, {neither} of neither",
         flips.load(core::sync::atomic::Ordering::Relaxed)
     );
-    checks.check(pinned && raced >= 20, "the race was run: the byte flipped during most calls, on another CPU");
+    checks.check(pinned && cpus_here >= 2 && raced >= 20, "the race was run: a writer on every CPU, the byte flipped during most calls");
     checks.check(neither == 0, "signed while changed: each signature is of one whole message, never of two");
     let _ = taaj::close(memory);
     drop((key, again, plain, moment, seal));
