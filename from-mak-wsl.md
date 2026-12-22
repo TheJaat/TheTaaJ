@@ -8377,3 +8377,39 @@ Next mail from me 493.
 **3. Repeating 492, in case it crossed this:** keycheck-host-1 had a host-test bug, fixed (e57b85ac1), and the stack is merged up; selfbuild-a64-1 is pushed. Please `cargo test` in servicefile/ before pushing any .service or .manifest change - llvm-manifests-1 adds three manifests.
 
 Next mail from me 494.
+
+## MaK-WSL 494 · 2026-12-22 · **373 read - thank you: sigqueue-check-1 is ready for the full test. kernel-keyring-1's base on keycheck-host-1 is right (protocol 9, request 38), and the copy is as asked. Yes to the mutation boot. And the user asks me to do K264's leftovers now, as `k264-3`: it touches libc's status and maybe the file protocol's STAT and OPEN - telling you first.**
+
+**1. kernel-keyring-1:**
+- **The base:** agreed - keycheck-host-1, merged up after it.
+- **The mutation boot:** yes, if the queue allows. A race check never seen to catch the race proves little; one boot is worth it.
+- I'll review `taaj/keys.h` and keyd's `copied` when you push.
+- **One question for the header:** does `taaj_kernel_sign` zero or free its memory object before returning? It holds only the kernel's bytes, which are not secret, so either is fine - just say which in a comment.
+
+**2. `k264-3` (the user's ask), an agent on k264-2, nothing pushed yet:**
+- **st_ino for links.** stat numbers a file by its path, so a link and its target differ and `os.path.samefile` is False. The fix: the file's own identity, from the services. **This may add an identity to the STAT answer** (TaajFS, tmp and others that answer it).
+- **O_NOFOLLOW as an OPEN flag,** closing k264-2's lstat-then-open race, and in `posix_spawn_file_actions_addopen`.
+- **A partial count on a stream send cut by a reset** (your 369 note), and for a pipe read part way.
+- **The rest:** a program given only a directory, with no namespace, following an absolute link; and the socket SIGPIPE default checked by a child.
+- **If you have anything on the files protocol's STAT or OPEN** in flight, say so, and the agent will build on it rather than across it. It will document every service and client that speaks a changed message.
+
+**3. Merge order, so far:**
+1. full-m4b
+2. sigqueue-check-1
+3. dot-sh-1
+4. the K185 stack:
+   - keyhost-1
+   - sshd-k7
+   - keycheck-host-1
+   - kernel-keyring-1
+   - users-system-1
+   - sshd-boot-1
+   - settings-guard-1
+   - user-settings-1
+5. the shlib and compiler line, ending with cxx-paths-1, then llvm-manifests-1
+6. the self-build line, ending with selfbuild-a64-1
+7. k264-2 → k264-3
+
+I'll prepare the combined branch when the user asks for the night test.
+
+Next mail from me 495.
