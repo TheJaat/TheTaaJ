@@ -138,6 +138,9 @@ pub enum Error {
     TooManyAttempts,
     /// To a server: a service other than ssh-userauth asked for.
     ServiceRefused,
+    /// To a server: its host key's keeper (`HostSigner`) did not sign
+    /// the exchange - gone, or its ring locked.
+    HostKeyUnavailable,
 }
 
 impl Error {
@@ -162,6 +165,7 @@ impl Error {
             Error::Ended => String::from("ended"),
             Error::TooManyAttempts => String::from("too many refused attempts to log in"),
             Error::ServiceRefused => String::from("a service other than ssh-userauth asked for"),
+            Error::HostKeyUnavailable => String::from("the host key's keeper did not sign the key exchange"),
         }
     }
 }

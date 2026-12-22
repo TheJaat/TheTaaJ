@@ -69,9 +69,44 @@ pub const AHEAD: usize = 64 * 1024;
 /// MaxAuthTries. A key only asked about and refused counts as one.
 pub const AUTH_TRIES_MAX: u32 = 6;
 
+/// Something that signs with a host key the server never holds: keyd's
+/// `keyring.host` channel (K185 step 7), so that the key stays in the
+/// keyring. Ed25519 only.
+pub trait HostSigner {
+    /// The key's public half (32 bytes).
+    fn public(&self) -> [u8; 32];
+    /// An Ed25519 signature of `data` (an exchange hash), or None if the
+    /// signer could not give one: the key exchange then fails
+    /// (`Error::HostKeyUnavailable`).
+    fn sign(&self, data: &[u8]) -> Option<[u8; 64]>;
+}
+
+/// The server's host key: its seed, held here (a file given to sshd,
+/// sshd-2's personal mode), or a signer that holds it elsewhere.
+pub enum HostKey {
+    Seed(Identity),
+    Signer(alloc::boxed::Box<dyn HostSigner + Send>),
+}
+
+impl HostKey {
+    /// The public half.
+    pub fn public(&self) -> [u8; 32] {
+        match self {
+            HostKey::Seed(identity) => identity.public,
+            HostKey::Signer(signer) => signer.public(),
+        }
+    }
+}
+
+impl From<Identity> for HostKey {
+    fn from(identity: Identity) -> HostKey {
+        HostKey::Seed(identity)
+    }
+}
+
 pub struct ServerConfig {
     /// The host key, which signs each key exchange.
-    pub host: Identity,
+    pub host: HostKey,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
 }
@@ -602,12 +637,16 @@ impl<S: Suite> Server<S> {
         ct::wipe(&mut x25519);
         ct::wipe(&mut mlkem);
         let (server_share, mut k) = shared?;
-        let host_blob = keys::blob(&self.config.host.public);
+        let host_blob = keys::blob(&self.config.host.public());
         let h = kex::exchange_hash::<S>(self.client_version.as_bytes(), VERSION.as_bytes(), &self.client_init, &self.server_init, &host_blob, client_share, &server_share, &k);
         let session_id = *self.session_id.get_or_insert(h);
         let mut signature = Vec::new();
         wire::string(&mut signature, keys::ED25519.as_bytes());
-        wire::string(&mut signature, &S::ed25519_sign(&self.config.host.seed, &h));
+        let signed = match &self.config.host {
+            HostKey::Seed(identity) => S::ed25519_sign(&identity.seed, &h),
+            HostKey::Signer(signer) => signer.sign(&h).ok_or(Error::HostKeyUnavailable)?,
+        };
+        wire::string(&mut signature, &signed);
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);

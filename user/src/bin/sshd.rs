@@ -251,7 +251,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         eprintln!("sshd: {from}: no random numbers");
         return;
     }
-    let mut server = Server::<Chosen>::new(ServerConfig { host: shared.host(), random: seed });
+    let mut server = Server::<Chosen>::new(ServerConfig { host: shared.host().into(), random: seed });
     ct::wipe(&mut seed);
     let allowed = match read(&shared.files, &shared.authorized_path, AUTHORIZED_MAX) {
         Ok(Some(text)) => authorized(&String::from_utf8_lossy(&text)),

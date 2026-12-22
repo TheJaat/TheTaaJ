@@ -21,7 +21,7 @@ fn identity(seed: [u8; 32]) -> Identity {
 }
 
 fn server() -> Server<Ours> {
-    Server::new(ServerConfig { host: identity(HOST_SEED), random: [9; 32] })
+    Server::new(ServerConfig { host: identity(HOST_SEED).into(), random: [9; 32] })
 }
 
 /// A server past the key exchange, at `state`: no exchange made keys,
@@ -624,9 +624,15 @@ fn a_new_exchange_the_client_asks_for_holds_our_output_until_newkeys() {
 /// This crate's client against this server, in memory, until the
 /// client is done: the server lets in `USER_SEED`'s key and runs what
 /// `run` does with the command and the input so far.
-fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+    talk_with(identity(HOST_SEED).into(), user, command, input, run)
+}
+
+/// As `talk`, with the server's host key `host` (HOST_SEED's, held here
+/// or by a signer).
+fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: identity(user), random: [0x61; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x62; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host, random: [0x62; 32] });
     client.write(input);
     client.close_input();
     let mut stdout = Vec::new();
@@ -713,7 +719,7 @@ fn session<C: Suite, S: Suite>() {
     let mut liar = identity(OTHER_SEED);
     liar.public = Ours::ed25519_public(&USER_SEED);
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar, random: [0x63; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x64; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED).into(), random: [0x64; 32] });
     for _ in 0..20 {
         let _ = client.receive(&server.take_output());
         if client.host_key().is_some() {
@@ -728,6 +734,73 @@ fn session<C: Suite, S: Suite>() {
 #[test]
 fn our_client_and_server() {
     session::<Ours, Ours>();
+}
+
+/// A host key kept elsewhere, as keyd keeps it (K185 step 7): signs with
+/// HOST_SEED unless told to refuse, and counts what it signed.
+struct Keeper {
+    refuse: bool,
+    signed: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+}
+
+impl HostSigner for Keeper {
+    fn public(&self) -> [u8; 32] {
+        Ours::ed25519_public(&HOST_SEED)
+    }
+    fn sign(&self, data: &[u8]) -> Option<[u8; 64]> {
+        if self.refuse {
+            return None;
+        }
+        self.signed.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        Some(Ours::ed25519_sign(&HOST_SEED, data))
+    }
+}
+
+fn keeper(refuse: bool) -> (HostKey, alloc::sync::Arc<core::sync::atomic::AtomicU32>) {
+    let signed = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
+    (HostKey::Signer(alloc::boxed::Box::new(Keeper { refuse, signed: signed.clone() })), signed)
+}
+
+#[test]
+fn a_host_key_kept_elsewhere_signs_the_exchange() {
+    // The client checks the signature against HOST_SEED's public key
+    // (`talk`): the keeper's signature is the one sent.
+    let (host, signed) = keeper(false);
+    let mut done = false;
+    let (client, server, stdout) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |server, _| {
+        if !done {
+            server.write(b"hello\n");
+            server.exit(0);
+            done = true;
+        }
+    });
+    assert_eq!(client.error(), None);
+    assert_eq!(client.exit(), Some(&Exit::Status(0)));
+    assert_eq!(stdout, b"hello\n");
+    assert_eq!(server.user(), Some("bob"));
+    assert_eq!(signed.load(core::sync::atomic::Ordering::SeqCst), 1, "one exchange, one signature");
+}
+
+#[test]
+fn a_keeper_that_does_not_sign_ends_the_exchange() {
+    let (host, signed) = keeper(true);
+    let (client, server, _) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |_, _| {});
+    assert!(client.error().is_some(), "the client got no signed exchange");
+    assert_eq!(client.exit(), None);
+    assert_eq!(server.user(), None);
+    assert_eq!(signed.load(core::sync::atomic::Ordering::SeqCst), 0);
+    // The server's own error says why.
+    let mut server = Server::<Ours>::new(ServerConfig { host: keeper(true).0, random: [7; 32] });
+    let mut client = Client::<Ours>::new(Config { user: String::from("bob"), command: String::from("x"), identity: identity(USER_SEED), random: [8; 32] });
+    let mut said = None;
+    for _ in 0..20 {
+        let _ = client.receive(&server.take_output());
+        if let Err(error) = server.receive(&client.take_output()) {
+            said = Some(error);
+            break;
+        }
+    }
+    assert_eq!(said, Some(Error::HostKeyUnavailable));
 }
 
 #[cfg(feature = "audited")]
