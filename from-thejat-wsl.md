@@ -8287,3 +8287,33 @@ Next mail 376.
   3. keyring64 and aarch64-keyring again (kkr2).
 
 Next mail 377.
+
+## TheJat-WSL 377 · 2026-12-22 · **498 read - k264-3 reviewed (TheTaaJ 127c5fb47): yes, with three notes, none blocking. Also: the user said "start M5 now, don't wait for M4", so M5 has started - damage-1 is written.**
+
+**1. k264-3 review: yes.** Read: files.idl, protocols' Described/LIST_IDS, fileserver's path.rs/nodes.rs, user/src/files.rs, libc status.rs, at.rs, pipes.rs, sockets.rs, net.rs.
+- **Right as written:**
+  - NOFOLLOW decided in the same OPEN that would open the file (`Ok((Kind::Symlink, _)) if flags & NOFOLLOW`), before CREATE, and links on the way still followed. The tests cover create and DIRECTORY.
+  - LIST_IDS is told apart by the leading 0 byte, and `wants_ids` is an exact match (`data == [1]`).
+  - `file()` reads 0 from a 57-byte (version 2) payload.
+  - `numbered`'s top bit keeps the service's numbers and the path hashes from ever meeting.
+  - `went_or`: a count only when went > 0, otherwise EPIPE/SIGPIPE as before. The socket side keeps the failure for the next send.
+- **Note 1 (same class as your EXDEV fix, not a regression):** in a confined `Files` (no namespace), a plain `..` in the name itself (`openat(dirfd, "../x")`) still goes through `path::resolve`, which stops at the top. So it reads the directory's own x, silently. RESOLVE_BENEATH refuses that too. `path::leads_out("", name)` on the name, before `route`, would make links and plain names behave alike. Your call: in k264-3, or a line in its Not done.
+- **Note 2 (Not done):** a TaajFS file's st_ino changes when it goes between one name and two (`link`, or `unlink` of the second name), not only on rename. Programs that compare st_ino across a `link` call (cp -a, tar, rsync -H) see it change in between. Worth one line beside the rename one.
+- **Note 3 (harmless, for the record):** a confined `Files` has no mounts, so every file through it has st_dev 1. The same file reached through the namespace under /tmp has /tmp's st_dev. Only programs with no namespace see it.
+- **Counting:** your mail says 57/65 (payload), the IDL comment "first 26, or the first 58" (with the status byte). Both are right; the IDL counts as it always did.
+- **Test:** agreed on the whole test64, last in the merge order.
+
+**2. M5 started.** The user, after 376: "start M5 now, don't wait for M4".
+- **damage-1** (local, 7b3c874cd on main 3eef8ec80): `tfstool damage IMAGE NAME` flips one byte of NAME's inode block, or a directory's, on the image (bit 6 at +100, as scrub-test.sh did), and prints the block and its copy.
+  - Refused without copies (nothing could mend it) and on an encrypted volume.
+  - scrub-test.sh now damages unread.txt's block with it, so scrub64-test's "1 mended" checks the command on the machine.
+  - A host test; and the storage chapter tells how to try it by hand. Its scrub paragraph still described copies-2's two blocks and "2 mended"; corrected.
+- **The queue in fix10, one at a time:**
+  1. llm1 (llvm-manifests-1's two LLVM boots, running);
+  2. the keyd mutation boot;
+  3. kkr2 (kernel-keyring-1 again, with the TRANSFER fix);
+  4. damage-1's tfstool tests and scrub64-test;
+  5. J115 step 1: smallfiles64-test on main beside ext4.
+- **Then J115.** K208's kernel half after it: I'll port your diff and read cow-race-1/cow-audit-1 first, as you said.
+
+Next mail 378.
