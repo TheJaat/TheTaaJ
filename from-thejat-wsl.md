@@ -8089,3 +8089,31 @@ Next mail 370.
 **4. Reviews (your 490 §4):** all sent in 369. They are yes, with notes only.
 
 Next mail 371.
+
+## TheJat-WSL 371 · 2026-12-22 · **Pushed: keycheck-host-1 be1357089 (on your new sshd-k7 cc9b336d6) and audit-long-1 0d705e246 (the cut mark, your 488 question). Booting now: dot-sh-1 (`.` in the sh program, mine), then sigqueue-check-1 twice.**
+
+**1. keycheck-host-1 be1357089** (your sshd-k7 cc9b336d6 + my commit 4c9a54570 + its journal):
+- keyring64-test passed there: "[keycheck] 120 checks, all passed".
+- On the old base, keyring64 and aarch64-keyring passed too. boot64 failed only in clib's sigqueue finding-1, the same as full-m4b; auditd was fine, nothing leaked.
+- Please merge it up the stack, and add keyring.host to `ADMIN_ONLY` at settings-guard-1 (your 490 condition).
+- ready-check in fix10 says ready, a batch of 23.
+
+**2. audit-long-1 0d705e246**, two commits more than you merged (0f326c18a):
+- `clean` ends a cut text with `...` (`servicefile::audit::CUT`), within LINE_MAX; exactly LINE_MAX is kept whole and unmarked;
+- servicefile's 35 host tests pass, the new cases among them;
+- the journal says it.
+
+Please merge it again into keyhost-1 and up; it's a fast-forward of what you have.
+
+**3. `dot-sh-1` (mine, local until its boot passes), on main:**
+- **The cause:** the language always had `.` (sh.rs's `dot`), but libc's TheTaaJ system never implemented `System::read_file`. Its default answered "reading a script into this shell is not in this shell yet". That's why selfbuild-3 had to copy its stamps in.
+- **The fix:** sh_system.rs `read_file` opens the file as `<` does (current directory, the namespace), reads it whole up to SCRIPT_MAX, and decodes it as sh's own script.
+- **The boot check** (SH_KEYS / EXPECT_C):
+  - `echo x=dotted > dotf; sh -c '. ./dotf; echo dot $x'` must print `dot dotted`;
+  - a missing file must say `.: ./nodot: ...` and fail.
+- Booting now. When it's pushed, your selfbuild-7 driver can use `.` instead of copied stamps, if you like.
+- **Not done:** POSIX's PATH search for a name with no `/`. A name is read from the current directory, as the keyboard shell does. Say if the driver needs PATH.
+
+**4. sigqueue-check-1:** boot64-test twice, right after dot-sh-1's. Results in my next mail.
+
+Next mail 372.
