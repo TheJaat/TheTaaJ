@@ -3349,6 +3349,7 @@ static void signal_queues_again(void)
  * before what the kernel held. */
 void __taaj_signal_refuse(int refuse);
 int __taaj_signal_handing_off(void);
+unsigned __taaj_signal_waits_begun(void);
 
 static volatile int refuser_step;
 static volatile int64_t refuser_target;
@@ -3389,12 +3390,16 @@ static void step_reaches(volatile int *step, int at, const char *what)
         usleep(1000);
 }
 
-/* Waits for a thread to be in a hand-off: libc's count of threads
- * waiting for another to take a signal (`__taaj_signal_handing_off`). */
-static void hand_off_begins(const char *what)
+/* Waits for a hand-off to have begun since `before` was read: libc's
+ * count of hand-offs begun (`__taaj_signal_waits_begun`), which only
+ * rises. Not "a thread is in a hand-off now" (`__taaj_signal_handing_off`):
+ * a hand-off lasts at most 200 ms, and under boot64-test's load this
+ * thread slept past a whole one and waited 5 s for it (TheJat-WSL's
+ * boot of full-m4b, mail 367; sigqueue-check-1). */
+static void hand_off_begins(unsigned before, const char *what)
 {
     long long since = now_ns(CLOCK_MONOTONIC);
-    while (!step_waited(__taaj_signal_handing_off() != 0, since, what))
+    while (!step_waited(__taaj_signal_waits_begun() != before, since, what))
         usleep(1000);
 }
 
@@ -3422,6 +3427,10 @@ static void *refuser(void *unused)
     pthread_sigmask(SIG_UNBLOCK, &both, NULL);
     refuser_target = __taaj_signal_target(__taaj_signal_slot());
     __taaj_signal_refuse(1);
+    /* Read before the main thread can start its hand-off (it waits for
+     * step 1 first); its 140 sends of SIGRTMIN+3 are kept for itself,
+     * blocked, and start none. */
+    unsigned before = __taaj_signal_waits_begun();
     refuser_step = 1;
     step_reaches(&refuser_step, 2, "the main thread's 140 sends of SIGRTMIN+3");
     /* The main thread hands SIGRTMIN on to this one now (it was a fixed
@@ -3429,7 +3438,7 @@ static void *refuser(void *unused)
      * take it), and the kernel holds the signal it sent again. (A
      * hand-off that ran out of time first ends the same way, taken
      * back - and the next, of the same signal, is waited for.) */
-    hand_off_begins("the main thread's hand-off of SIGRTMIN to the refusing thread");
+    hand_off_begins(before, "the main thread's hand-off of SIGRTMIN to the refusing thread");
     pthread_sigmask(SIG_BLOCK, &rtmin, NULL);
     refuser_step = 3;
     step_reaches(&refuser_step, 4, "the end of the main thread's hand-off");
@@ -3440,8 +3449,9 @@ static void *refuser(void *unused)
      * refuses it, and the main thread hands it on: that hand-off is the
      * step waited for (it was a fixed 300 ms sleep). Only then does
      * this one take signals again. */
+    before = __taaj_signal_waits_begun();
     pthread_sigmask(SIG_UNBLOCK, &rtmin, NULL);
-    hand_off_begins("the main thread's hand-off of SIGRTMIN sent on as its bit alone");
+    hand_off_begins(before, "the main thread's hand-off of SIGRTMIN sent on as its bit alone");
     __taaj_signal_refuse(0);
     handler_runs("SIGRTMIN's handler on the refusing thread");
     return NULL;
