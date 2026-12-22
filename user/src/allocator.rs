@@ -157,6 +157,16 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
             return None;
         }
         if swap.session == 0 {
+            // No names known yet - libc's start allocates before it has
+            // its startup handles (`__taaj_c_start`: threads::init, then
+            // set_startup) - or none given: reserved memory this time,
+            // and the switch left on. Turned off for good here, a C
+            // program given "swap" never had a swapped heap (heapswapc,
+            // swap-default-1's second boot: 0 sessions). Nothing asked:
+            // `services` only reads the startup handles' count.
+            if SWAP_SERVICE.load(Ordering::Relaxed) == 0 && crate::services().is_none() {
+                return None;
+            }
             match open_session() {
                 Some((session, pager)) => {
                     SESSIONS.fetch_add(1, Ordering::Relaxed);
