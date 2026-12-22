@@ -49,8 +49,23 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 # Build the bootloader
+# revision.h's count (m4-all-1): with SOURCE_DATE_EPOCH (always set, the
+# commit's time) the revision tool keeps the count it finds in the
+# working tree's revision.h. A tree that built the loaders before repro-1
+# counted it up there (429 where the commit says 427), so its stage2.bin
+# differed from a fresh checkout's and from TheTaaJ's own build of the
+# same commit (self-build-plan-test: revision.h, stage2.bin and the ISO
+# apart). The committed count is put back first - the count line alone,
+# so an unchanged file stays unchanged for make. Not in a tree without
+# git (TheTaaJ's self-build), whose revision.h is the commit's.
 build-bootloader: $(BUILD_DIR)
 	@echo "Building bootloader..."
+	@want=$$(git -C $(BOOTLOADER_DIR) show HEAD:headers/revision.h 2>/dev/null | sed -n 's/^#define REVISION_BUILD //p'); \
+	file=$(BOOTLOADER_DIR)/headers/revision.h; \
+	if [ -n "$$want" ] && [ -n "$(SOURCE_DATE_EPOCH)" ] && [ -f $$file ] && ! grep -qx "#define REVISION_BUILD $$want" $$file; then \
+	    sed -i "s/^#define REVISION_BUILD .*/#define REVISION_BUILD $$want/" $$file; \
+	    echo "build-bootloader: revision.h's count put back to the committed $$want (counted up by a build from before repro-1)"; \
+	fi
 	$(MAKE) -C $(BOOTLOADER_DIR)
 
 # Build the kernel
