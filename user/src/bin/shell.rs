@@ -2800,10 +2800,14 @@ impl Shell {
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
-            // nothing, and nothing in /proc can be written.
-            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged")],
-            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            // nothing, and nothing in /proc can be written. And /system
+            // (J99, libc-dev-1), the packages in use, which nobody can
+            // change: a compiler given the files finds the C library's
+            // headers, libc.a and libc.so there (the libc and libc-dev
+            // packages), as clang's driver looks for them.
+            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages")],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), ("init", "init"), ("imaged", "imaged")],
+            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages")],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
         };

@@ -213,6 +213,28 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 
   A library of one's own is used only from `/system/lib`, so it must be in a signed package (section 6).
 
+### 5c. The libc-dev package, and clang with no flags (libc-dev-1, 2026-12-22)
+
+- **The `libc-dev` package** (`make libc-dev-package64`, `make libc-dev-package-aarch64`; signed by the build's key, `needs libc`) holds what builds a program: the C library's headers at `/system/include`, `libc.a` and `user.ld` at `/system/lib`. No file is in both it and `libc`. The run disk has both (`RUN_LIBC_PACKAGE`); a test disk has them with `TEST_LIBC_DEV_PACKAGE=yes`.
+- **clang on TheTaaJ, on its own triple** (`x86_64-unknown-taaj` or `aarch64-unknown-taaj`, the default there) compiles as TheTaaJ's build does: `-fPIE`, `-fstack-protector-strong`, stack-clash protection, the headers from `/system/include` (then a disk's loose `/include`). Each can be turned off as anywhere (`-fno-pie`, `-fno-stack-protector`, `-fno-stack-clash-protection`, `-nostdlibinc`).
+- **Its links:**
+
+  | given | the program |
+  |---|---|
+  | nothing (or `-static-pie`) | a static PIE, placed at random by the kernel's loader, with `libc.a` |
+  | `-static` or `-no-pie` | static, at `user.ld`'s fixed address |
+  | `-pie` | dynamic, linked with `libc.so` by imaged (5b) |
+  | `-shared` | a library (5b) |
+
+  A program gets `-T /system/lib/user.ld` unless it names a script, and on AArch64 the page flags of K205. So, on a disk with both packages:
+
+  ```
+  with programs clang hello.c -o bin/hello
+  ```
+
+- `--target=*-none-elf` is the bare-metal toolchain's and keeps its own defaults: TheTaaJ's build and tests name it, and compare what TheTaaJ's clang writes with the host's byte for byte.
+- A program started `with files`, `with readonly` or `with programs` sees `/system` (it is read-only for everyone), so a compiler started so finds the packages' files.
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.

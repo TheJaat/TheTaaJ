@@ -140,9 +140,13 @@ public:
 #if defined(__TAAJ__)
 /// TheTaaJ: the link job of a program or library for TheTaaJ (Gnu.cpp,
 /// TaajLinker's comment says what it links): TaajLinker's for every link
-/// on x86_64, and the bare-metal linker's on AArch64 for a dynamic one
-/// (-pie or -shared), whose static links stay the bare-metal ones.
+/// on TheTaaJ's own triple ({x86_64,aarch64}-unknown-taaj), and the
+/// bare-metal linker's for a dynamic one (-pie or -shared) on *-none-elf,
+/// whose static links stay the bare-metal ones.
 namespace taaj {
+/// Whether Triple gets TheTaaJ's defaults (libc-dev-1): TheTaaJ's own
+/// triple, Generic_ELF's - not *-none-elf, the bare-metal toolchain's.
+bool hasDefaults(const llvm::Triple &Triple);
 bool isDynamicLink(const llvm::opt::ArgList &Args);
 void constructLinkJob(const Tool &Linker, Compilation &C, const JobAction &JA,
                       const InputInfo &Output, const InputInfoList &Inputs,
@@ -384,6 +388,15 @@ public:
   bool isPICDefault() const override;
   bool isPIEDefault(const llvm::opt::ArgList &Args) const override;
   bool isPICDefaultForced() const override;
+#if defined(__TAAJ__)
+  // TheTaaJ's own triple: the C library's headers, and the stack
+  // protector, by default (Gnu.cpp; tools::taaj::hasDefaults).
+  void
+  AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
+                            llvm::opt::ArgStringList &CC1Args) const override;
+  LangOptions::StackProtectorMode
+  GetDefaultStackProtectorLevel(bool KernelOrKext) const override;
+#endif
   bool IsIntegratedAssemblerDefault() const override;
   llvm::opt::DerivedArgList *
   TranslateArgs(const llvm::opt::DerivedArgList &Args, BoundArch BA,

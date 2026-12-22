@@ -724,7 +724,10 @@ EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.z
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
+# The names a program is given (J62): ls and write by their manifests;
+# given with files and with readonly - /system's packages too, for a
+# compiler there (libc-dev-1).
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc packages\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages\s*$$;^given: it may ask for: files tmp dev proc packages\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -1129,7 +1132,8 @@ define make-test-disk-from
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(1)
-	$(if $(filter yes,$(TEST_LIBC_PACKAGE)),$(call put-libc-package,$(1),$(3)/libc-$(PACKAGE_VERSION).pkg))
+	$(if $(filter yes,$(TEST_LIBC_PACKAGE) $(TEST_LIBC_DEV_PACKAGE)),$(call put-libc-package,$(1),$(3)/libc-$(PACKAGE_VERSION).pkg))
+	$(if $(filter yes,$(TEST_LIBC_DEV_PACKAGE)),$(call put-libc-dev-package,$(1),$(3)/libc-dev-$(PACKAGE_VERSION).pkg))
 	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
 # put-boot DISK (K12, K134): the UEFI loader and the kernel in /boot on
@@ -1229,8 +1233,15 @@ RUN_DISK_BOOT ?= no
 # the imaged tests put it on their own.
 RUN_LIBC_PACKAGE  ?= yes
 TEST_LIBC_PACKAGE ?= no
+# The libc-dev package (libc-dev-1; LIBC_DEV_PKG_X86 below), what clang
+# with no flags compiles and links with: on the run disk with libc (a
+# developer works on the machine one uses: M4); on the tests' disks
+# only when asked, a switch of its own - 4 MB more (libc.a, 3.5 MB, and
+# the headers), which only a test that compiles on TheTaaJ needs. It
+# brings libc with it, which it needs.
+TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1299,6 +1310,7 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),pages,$(C_BIN)/pages)
 ifeq ($(RUN_LIBC_PACKAGE),yes)
 	$(call put-libc-package,$(RUN_DISK),$(LIBC_PKG_X86))
+	$(call put-libc-dev-package,$(RUN_DISK),$(LIBC_DEV_PKG_X86))
 endif
 endif
 	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
@@ -5398,21 +5410,54 @@ libc-package-aarch64: libc-shared-aarch64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	$(call libc-package,$(C_A64_BIN))
 endif
-# put-libc-package DISK PKG: PKG in DISK's package store, in use. The
-# disk's packages/active keeps every other line (the run disk is the
-# user's, rebuilt in place): only a libc line is replaced, and the file
-# of the version it named goes. The build's key, which signed it, is
-# trusted there already (sign-run-disk).
-define put-libc-package
-	@[ -f $(2) ] || { echo "FAIL: no $(2) for $(1) (make libc-package64 or libc-package-aarch64)" >&2; exit 1; }
+# The libc-dev package (K216, libc-dev-1): what compiles and links a
+# static program on TheTaaJ with clang and no flags at all - the C
+# library's headers at /system/include, libc.a and the linker script
+# user.ld at /system/lib, where clang's driver looks for them on
+# TheTaaJ's own triple (ports/llvm, Gnu.cpp: TaajLinker,
+# Generic_GCC::AddClangSystemIncludeArgs). It needs libc (the files
+# beside them a dynamic program links with); no file is in both
+# (pkgtool's one-owner rule: libc has lib/libc.so, libc_nonshared.a and
+# library_note.o, libc-dev lib/libc.a, lib/user.ld and include/).
+LIBC_DEV_PKG_X86 = $(C_BIN)/libc-dev-$(PACKAGE_VERSION).pkg
+LIBC_DEV_PKG_A64 = $(C_A64_BIN)/libc-dev-$(PACKAGE_VERSION).pkg
+# libc-dev-package DIR: the package from DIR's libc.a, libc/include
+# (every file under it, as it is in the tree) and user/user.ld.
+define libc-dev-package
+	@[ -f $(1)/libc.a ] || { echo "FAIL: no $(1)/libc.a (make libc64 or cprogs-aarch64)" >&2; exit 1; }
+	@$(PKGTOOL) pack $(1)/libc-dev-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name libc-dev --version $(PACKAGE_VERSION) \
+	    --summary "the C library for building programs: its headers, libc.a and user.ld" --needs libc --dir include --dir lib \
+	    $$(cd $(LIBC_DIR)/include && find . -type f | LC_ALL=C sort | sed 's|^\./\(.*\)|--file include/\1=$(LIBC_DIR)/include/\1|') \
+	    --file lib/libc.a=$(1)/libc.a --file lib/user.ld=user/user.ld > /dev/null
+endef
+libc-dev-package64: libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-dev-package,$(C_BIN))
+endif
+libc-dev-package-aarch64: cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-dev-package,$(C_A64_BIN))
+endif
+# put-store-package DISK PKG NAME: PKG, the package NAME, in DISK's
+# package store, in use. The disk's packages/active keeps every other
+# line (the run disk is the user's, rebuilt in place): only NAME's line
+# is replaced, and the file of the version it named goes. The build's
+# key, which signed it, is trusted there already (sign-run-disk).
+define put-store-package
+	@[ -f $(2) ] || { echo "FAIL: no $(2) for $(1) (make $(3)-package64 or $(3)-package-aarch64)" >&2; exit 1; }
 	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; true
 	@rm -f $(1).active && { $(TFSTOOL_RS) get $(1) packages/active > $(1).active 2> /dev/null || : > $(1).active; } \
-	    && for old in $$(awk '$$1 == "libc" { print $$2 }' $(1).active); do $(TFSTOOL_RS) rm $(1) packages/libc-$$old.pkg > /dev/null 2>&1; true; done \
-	    && { awk '$$1 != "libc"' $(1).active; echo "libc $(PACKAGE_VERSION)"; } > $(1).active.new
-	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/libc-$(PACKAGE_VERSION).pkg > /dev/null 2>&1; true
-	@$(TFSTOOL_RS) put $(1) packages/libc-$(PACKAGE_VERSION).pkg $(2) > /dev/null && $(TFSTOOL_RS) put $(1) packages/active $(1).active.new > /dev/null \
+	    && for old in $$(awk '$$1 == "$(3)" { print $$2 }' $(1).active); do $(TFSTOOL_RS) rm $(1) packages/$(3)-$$old.pkg > /dev/null 2>&1; true; done \
+	    && { awk '$$1 != "$(3)"' $(1).active; echo "$(3) $(PACKAGE_VERSION)"; } > $(1).active.new
+	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/$(3)-$(PACKAGE_VERSION).pkg > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/$(3)-$(PACKAGE_VERSION).pkg $(2) > /dev/null && $(TFSTOOL_RS) put $(1) packages/active $(1).active.new > /dev/null \
 	    && rm -f $(1).active $(1).active.new
 endef
+# put-libc-package DISK PKG: the base libc package (shlib-12).
+put-libc-package = $(call put-store-package,$(1),$(2),libc)
+# put-libc-dev-package DISK PKG: the libc-dev package; the disk must
+# have libc too, or the package service does not use it (needs libc).
+put-libc-dev-package = $(call put-store-package,$(1),$(2),libc-dev)
 imaged64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 	@ld.lld $(TAAJ_FIXED_LDFLAGS) $(C_BIN)/chello.o $(LIBC_A) -o $(C_BIN)/chello-fixed
 	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed
@@ -6646,21 +6691,24 @@ endif
 # programs, with the options the build gives them, and writes the same
 # objects, assembly and preprocessed C as the host's clang 18.1.3. And
 # lld (entry 076) links them there into the very programs the build
-# links here (C_BIN), one of which then runs.
+# links here (C_BIN), one of which then runs. With the libc and
+# libc-dev packages in use (shlib-12, libc-dev-1), clang links a dynamic
+# program (-pie), and with no flags at all a static PIE from
+# /system/include's headers and /system/lib's libc.a and user.ld.
 CLANG64_LOG   = $(BUILD_DIR)/clang64.log
 CLANG_A64_LOG = $(BUILD_DIR)/aarch64/clang.log
-clang64-test: iso64 llvm64 cprogs64 libc-package64 tfstool-rs
+clang64-test: iso64 llvm64 cprogs64 libc-package64 libc-dev-package64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_X86) SIGNING=$(SIGNING_KEY) SH=$(C_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh x86_64 $(ISO64_IMG) $(CLANG64_LOG).disk $(CLANG64_LOG) $(LLVM_X86_DIR)/bin $(C_BIN)
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_X86) LIBC_DEV_PKG=$(LIBC_DEV_PKG_X86) SIGNING=$(SIGNING_KEY) SH=$(C_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh x86_64 $(ISO64_IMG) $(CLANG64_LOG).disk $(CLANG64_LOG) $(LLVM_X86_DIR)/bin $(C_BIN)
 	@echo "clang64-test passed"
 else
 	@echo "FAIL: clang needs clang and lld on the host (sudo apt install clang lld)"; exit 1
 endif
 
-aarch64-clang-test: kernel-aarch64 llvm-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
+aarch64-clang-test: kernel-aarch64 llvm-aarch64 cprogs-aarch64 libc-package-aarch64 libc-dev-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_A64) SIGNING=$(SIGNING_KEY) SH=$(C_A64_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CLANG_A64_LOG).disk $(CLANG_A64_LOG) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_A64) LIBC_DEV_PKG=$(LIBC_DEV_PKG_A64) SIGNING=$(SIGNING_KEY) SH=$(C_A64_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CLANG_A64_LOG).disk $(CLANG_A64_LOG) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
 	@echo "aarch64-clang-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 clang boot is not run"
