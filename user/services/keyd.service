@@ -16,9 +16,17 @@ grant tpm.requests.out send
 # key unwrapped alone, and the wait for the ring - for mnt, which held
 # keyring.admin before.
 grant keyring.volumes.in receive
+# The machine's host keys (keyhost-1, K185 step 7): handle 6. A kept
+# Ed25519 key named host.* opened or made, its use signing (each
+# signature remembered 2 minutes for logind's Fresh) and its public key
+# alone, and the wait for the ring - for the machine's sshd, which then
+# holds no other key. No program uses it yet: sshd's manifest asks for it
+# in its own step (sshd-4).
+grant keyring.host.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
+serves keyring.host keyring.host.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

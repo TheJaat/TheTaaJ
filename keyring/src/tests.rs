@@ -1020,3 +1020,72 @@ fn a_users_volume_key_is_the_same_at_every_unlock_and_another_for_each_volume_an
     ring.lock();
     assert_eq!(ring.volume_key::<Ours>(&id).map(|_| ()), Err(Error::Locked));
 }
+
+#[test]
+fn host_keys_are_sign_keys_named_host() {
+    assert!(host_key_allowed("host.ssh-ed25519", Kind::Sign));
+    // Not a host key's name, or not one a key may have.
+    assert!(!host_key_allowed("host.", Kind::Sign));
+    assert!(!host_key_allowed("ssh-host", Kind::Sign));
+    assert!(!host_key_allowed("hostkey", Kind::Sign));
+    assert!(!host_key_allowed("host.Bad", Kind::Sign));
+    // Not Ed25519 alone.
+    assert!(!host_key_allowed("host.ssh-ed25519", Kind::Seal));
+    assert!(!host_key_allowed("host.ssh-ed25519", Kind::Derive));
+    assert!(!host_key_allowed("host.ssh-ed25519", Kind::SignHybrid));
+}
+
+#[test]
+fn a_host_signature_is_fresh_once_within_its_time() {
+    let mut signed = HostSigned::new(100);
+    let h = [7u8; 32];
+    assert!(signed.record(&h, 1000));
+    // Other bytes, a part of them, more of them: no.
+    assert!(!signed.fresh(&[8u8; 32], 1001));
+    assert!(!signed.fresh(&h[..31], 1001));
+    assert!(!signed.fresh(&[7u8; 33], 1001));
+    // Once, then used up.
+    assert!(signed.fresh(&h, 1099));
+    assert!(!signed.fresh(&h, 1099));
+    // Too old: no, and cleared.
+    assert!(signed.record(&h, 2000));
+    assert!(!signed.fresh(&h, 2100));
+    assert!(!signed.fresh(&h, 2050));
+    // Signed twice: fresh once.
+    assert!(signed.record(&h, 3000));
+    assert!(signed.record(&h, 3001));
+    assert!(signed.fresh(&h, 3002));
+    assert!(!signed.fresh(&h, 3002));
+    // A SHA-512 exchange's 64 bytes are kept; 65, and nothing, are not.
+    assert!(signed.record(&[1u8; 64], 4000));
+    assert!(signed.fresh(&[1u8; 64], 4000));
+    assert!(!signed.record(&[1u8; 65], 4000));
+    assert!(!signed.fresh(&[1u8; 65], 4000));
+    assert!(!signed.record(&[], 4000));
+    assert!(!signed.fresh(&[], 4000));
+}
+
+#[test]
+fn a_full_host_record_drops_the_oldest_and_fails_closed() {
+    let mut signed = HostSigned::new(1000);
+    let message = |n: usize| (n as u32).to_le_bytes();
+    for n in 0..HOST_RECORDS {
+        assert!(signed.record(&message(n), 10 + n as u64));
+    }
+    assert_eq!(signed.dropped, 0);
+    // One more: the oldest (0) goes, and is no longer fresh.
+    assert!(signed.record(&message(HOST_RECORDS), 500));
+    assert_eq!(signed.dropped, 1);
+    assert!(!signed.fresh(&message(0), 501));
+    assert!(signed.fresh(&message(1), 501));
+    assert!(signed.fresh(&message(HOST_RECORDS), 501));
+    // A used-up record's room is taken before a live one is dropped.
+    assert!(signed.record(&message(9999), 502));
+    assert_eq!(signed.dropped, 1);
+    assert!(signed.fresh(&message(2), 503));
+    // Expired rooms are taken too: none dropped.
+    for n in 0..HOST_RECORDS {
+        assert!(signed.record(&message(n + 20_000), 5000));
+    }
+    assert_eq!(signed.dropped, 1);
+}

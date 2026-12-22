@@ -8,7 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
+pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, DIGEST, HOST_SIGNED_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
 use protocols::keyring as protocol;
 
 use crate::{Error, Handle};
@@ -140,6 +140,15 @@ impl Keyring {
         Keyring::named("keyring.volumes")
     }
 
+    /// "keyring.host" (keyhost-1, K185 step 7), if this program was given
+    /// it - the machine's sshd: a host key opened or made (`host_key`),
+    /// which signs at most HOST_SIGNED_MAX bytes and gives its public key
+    /// alone, and the wait for the ring (`wait_unlocked("")`). Each
+    /// signature is remembered 2 minutes for logind's `fresh`.
+    pub fn host() -> Option<Keyring> {
+        Keyring::named("keyring.host")
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })
@@ -186,6 +195,39 @@ impl Keyring {
         let mut message = [0u8; 1 + NAME_MAX + 8];
         let length = protocol::Open { name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
         self.key_request(&message[..length])
+    }
+
+    /// keyring.host's (keyhost-1): the machine's host key `name` (a name
+    /// starting `host.`, as `host.ssh-ed25519`), made - an Ed25519 key,
+    /// kept in the system ring - if there is none yet. The ring must be
+    /// unlocked: LOCKED otherwise, and `wait_unlocked("")` says when it
+    /// is. Two programs making it at once: the second's EXISTS is taken as
+    /// "open it".
+    pub fn host_key(&self, name: &str) -> Result<Key, KeyError> {
+        match self.open(name) {
+            Err(KeyError::Refused(NO_SUCH, _)) => match self.make_kept(Kind::Sign, name) {
+                Err(KeyError::Refused(EXISTS, _)) => self.open(name),
+                made => made,
+            },
+            opened => opened,
+        }
+    }
+
+    /// keyring.admin's (keyhost-1, K185 step 7) - logind's: whether a key
+    /// had on keyring.host signed exactly `h` (an SSH session id, 1 to 64
+    /// bytes) in the last 2 minutes. True once: the record is used up, so
+    /// a second ask for the same bytes is false. False too if it was never
+    /// signed, was signed longer ago, or keyd started again since. An
+    /// error is keyd's refusal or silence, which a caller must also take
+    /// as no.
+    pub fn fresh(&self, h: &[u8]) -> Result<bool, KeyError> {
+        let mut message = [0u8; 4 + HOST_SIGNED_MAX + 8];
+        let length = protocol::Fresh { h }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        match ask(self.channel, &message[..length], None) {
+            Ok(_) => Ok(true),
+            Err(KeyError::Refused(NO_SUCH, _)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// keyring.admin's: unlocked with `passphrase` - true if there was no
