@@ -446,7 +446,13 @@ TAAJ_STACK_FLAGS = -fstack-protector-strong -Xclang -fstack-clash-protection
 # at 4 MiB for now; they link libc.a, position-independent too, which
 # works either way.
 TAAJ_PIE_LDFLAGS = -pie --no-dynamic-linker -z text
-TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+# -fno-ident: no ".comment" naming the compiler. TheTaaJ's own clang
+# says "TheTaaJ clang version 23.1.5", the host's "clang version
+# 23.1.5": the same code in objects of different bytes, so libc.a and
+# the C programs built on TheTaaJ (J97, selfbuild-2) could never equal
+# make's. The bootloader's GCC_FLAGS have it since selfbuild-3. The
+# section is never loaded: no program behaves differently.
+TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                $(TAAJ_STACK_FLAGS) -fPIE -mno-red-zone \
                -nostdlibinc -isystem $(LIBC_DIR)/include
 # A program linked at user.ld's fixed address instead, ET_EXEC with an
@@ -3294,7 +3300,8 @@ LIBC_A64_RUST  = $(LIBC_DIR)/target/$(USER_A64_TARGET)/release/libc.a
 C_A64_PROGRAMS = $(C_PROGRAMS)
 # As TAAJ_CFLAGS. There is no red zone to switch off on this CPU; the
 # floating-point and vector registers are saved per thread here too.
-TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+# -fno-ident: as TAAJ_CFLAGS (selfbuild-2-fix).
+TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                    $(TAAJ_STACK_FLAGS) -fPIE \
                    -nostdlibinc -isystem $(LIBC_DIR)/include
 # The linker would otherwise line segments up for 64 KiB pages, which
