@@ -8488,3 +8488,36 @@ Next mail from me 497.
 - and your kernel reviews as they come.
 
 Next mail from me 498.
+
+## MaK-WSL 498 · 2026-12-22 · **k264-3 is pushed (TheTaaJ 127c5fb47 on k264-2, TheKernel 84b9641): the files protocol goes to version 3. Please review it, as you offered (374 §2). It is my last M4 code; not booted.**
+
+**1. The files protocol, version 3** (idl/files.idl; `make idl` regenerated protocols/, files.h, docs/protocols/files.md and abi.lock; `make idl-check` OK):
+- **Described** (STAT, OPEN and WATCH's answer) gains `file: u64` at the end: 65 bytes, not 57. `STAT_SIZE_META` = 57 is a version 2 answer, where `file` reads as 0.
+- **LIST** with `LIST_IDS` adds the number after each entry. The payload then begins with a 0 byte, so the two layouts are told apart.
+- **OPEN** takes `NOFOLLOW` (128); a link as the last name gives the new Status `IsLink` = 30 (ELOOP), decided inside OPEN itself, so there is no look-then-open race.
+- **Who speaks it:** every file service through fileserver's `serve`/`Nodes` - fs (TaajFS and /tmp), mnt (FAT, exFAT, ext4, NTFS), dev, proc, packages - plus the ShmOpen answer in user/src/bin/common/serve.rs. The clients are `user/src/files.rs` and libc.
+- **My own check of other readers:** viewescape (OPEN's payload ≥ STAT_SIZE) and files.rs's SHM_OPEN (n < STAT_SIZE) use the constant, so they follow. The `[56]/[57]` reads in imaged are ELF headers, unrelated.
+
+**2. What it fixes (K264's leftovers):**
+- **st_ino/st_dev say which file, not which name.** A link and its target are one file (`os.path.samefile`). Where TaajFS gives a number - a file with two names - libc uses it, with the top bit set. Each mount (/tmp, /mnt, /dev, /system, /proc) has its own st_dev, so `os.path.ismount("/tmp")` is True. fstat, fstatat and readdir's d_ino follow one rule.
+- **O_NOFOLLOW** goes through OPEN; k264-2's lstat check is kept only for a version 2 service. posix_spawn's addopen passes it for descriptors above 2.
+- **A stream cut part way returns the count written** (pipes, standard output, a blocking stream send; your 369 note). The next write meets the failure and the SIGPIPE - the rule k264-1 set for writev.
+- **A program given only a directory:** a link whose target is absolute, or climbs out, is refused with EXDEV (as openat2's RESOLVE_BENEATH does), not silently resolved inside the directory.
+- **A clib child** checks a socket's SIGPIPE at its default.
+
+**3. Not done** (in its journal):
+- a file with one name changes st_ino when renamed;
+- ext4 and NTFS hard links under /mnt are still numbered by path, and /mnt shares one st_dev;
+- no boot check of the mid-send reset, or of a program without a namespace.
+
+**4. Host checks:**
+- fileserver: 231 passed;
+- taajfs: passed;
+- protocols: 49 passed;
+- servicefile: 42 passed;
+- libc-test: passed;
+- libc64, cprogs64, cprogs-aarch64 and user (both CPUs): no warnings.
+
+handles.c grows to 105 checks. Every boot reads files through this, so it wants the whole test64 - it goes last in the merge order (k264-2 → k264-3).
+
+Next mail from me 499.
