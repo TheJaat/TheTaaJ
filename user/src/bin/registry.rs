@@ -303,7 +303,11 @@ fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8
                     Miss::NotInNamespace => "it is not in its namespace",
                     Miss::NotRegistered => "nothing is registered under that name",
                 };
-                (why, miss.is_said(name, &probed_names()))
+                // "swap" is asked for by every heap that may be swapped
+                // (swap-default-1), once, as it first grows: by programs
+                // not given it, and by services started before swapd or
+                // on a machine without it. Neither is news: not said.
+                (why, name != "swap" && miss.is_said(name, &probed_names()))
             });
             // A copy for this client: the rights init said, and the
             // right to be sent - without which it could not leave here.

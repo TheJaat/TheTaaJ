@@ -2754,8 +2754,9 @@ fn main() -> i64 {
             program => program,
         };
         let present = file.runs(holds);
-        // Its channel to the registry, if it asks for names.
-        let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
+        // Its channel to the registry, if it asks for names - "swap",
+        // for its heap, counts (swap-default-1).
+        let names = if file.uses.is_empty() && !file.swap { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         let mut hold = None;
@@ -2861,7 +2862,14 @@ fn main() -> i64 {
     let mut namespaces: alloc::vec::Vec<(&str, Handle, alloc::vec::Vec<&str>)> = alloc::vec::Vec::new();
     for service in &services {
         if let Some((_, rx)) = service.names {
-            namespaces.push((service.file.name, rx, service.file.uses.clone()));
+            let mut names = service.file.uses.clone();
+            // "swap" for its heap (swap-default-1) unless its file says
+            // `swap no`: a name, not a use - a use also orders restarts
+            // after a resume, and swapd's would restart every service.
+            if service.file.swap && !names.contains(&"swap") {
+                names.push("swap");
+            }
+            namespaces.push((service.file.name, rx, names));
         }
     }
     namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
@@ -4616,7 +4624,10 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
 /// init register as the sticks come (K78). A shutdown stops `user` first.
 fn uses_names_of(user: &Service, server: &Service) -> bool {
     let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
-    user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
+    // A heap that may be swapped (swap-default-1) uses swapd's "swap":
+    // stopped first, so no service loses its heap's pages as it saves.
+    let swaps = user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
+    swaps || user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for

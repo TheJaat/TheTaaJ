@@ -1,6 +1,8 @@
 # The keyring (K182): keys a program may use but never read, kept in
 # /var/keys sealed under a key made from a passphrase. "keyring" makes
 # and opens keys; "keyring.admin" also unlocks, locks, lists and forgets.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no its secrets never go to swap, even encrypted: a key in swap outlives the boot's key in a hibernate image
 grant keyring.in receive
 grant keyring.admin.in receive
 grant files.out send

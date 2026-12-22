@@ -1,5 +1,7 @@
 # The service registry: who answers to which name, and who may ask.
 # Started first: everything after it may ask it for something.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no a heap's session with swapd starts with a lookup here: the registry's own heap asking would ask itself
 grant admin.rx receive
 # Watched (K145): asked on init's own names channel, with nothing on it,
 # what it may ask for - nothing, at once.

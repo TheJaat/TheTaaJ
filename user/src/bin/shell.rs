@@ -163,10 +163,23 @@ const RAW_KEYS_MAX: usize = 16;
 include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
 
 /// The names `name`'s manifest gives it: each as (its name for it, the
-/// registry's). None if it has none, or one the shell cannot read.
+/// registry's). None if it has none, or one the shell cannot read. With
+/// them "swap", for its heap (swap-default-1), unless the manifest says
+/// `swap no` - a program with no manifest too.
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
-    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
-    servicefile::manifest(text).unwrap_or_default()
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return alloc::vec![servicefile::SWAP_NAME] };
+    let Ok(mut names) = servicefile::manifest(text) else { return Vec::new() };
+    if servicefile::swaps(text) {
+        with_swap(&mut names);
+    }
+    names
+}
+
+/// "swap" added to `names`, if not there (swap-default-1).
+fn with_swap(names: &mut Vec<(&'static str, &'static str)>) {
+    if !names.iter().any(|&(name, _)| name == servicefile::SWAP_NAME.0) {
+        names.push(servicefile::SWAP_NAME);
+    }
 }
 
 /// The shell's own commands - the words `run_words` knows, and must be
@@ -2528,7 +2541,12 @@ impl Shell {
             let user = if self.session_has().is_some() { taaj::signed::session_user(files) } else { None };
             match taaj::signed::developer(files, "", &path, image, size, user.as_deref()) {
                 taaj::signed::Developer::NotHome => {}
-                taaj::signed::Developer::Signed(uses) => return uses,
+                // A user's own program's heap may be swapped too: its
+                // pages count against it (swap-default-1).
+                taaj::signed::Developer::Signed(mut uses) => {
+                    with_swap(&mut uses);
+                    return uses;
+                }
                 taaj::signed::Developer::Unsigned(why) => {
                     println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                     tell!(self, "{name}: not signed ({why}): started with no names\n");
@@ -2801,9 +2819,10 @@ impl Shell {
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
             // nothing, and nothing in /proc can be written.
-            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged")],
-            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            // Each with "swap", for its heap (swap-default-1).
+            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), servicefile::SWAP_NAME],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged"), servicefile::SWAP_NAME],
+            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), servicefile::SWAP_NAME],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
         };
