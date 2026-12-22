@@ -19,11 +19,11 @@ The six tips that hold every unmerged M4 branch of this week (each other branch 
 | `selfbuild-a64-1` | repro-2, selfbuild-1 to -7, -7a, buildrs-1, image-strip-1, selfbuild-a64-1 |
 | `k264-3` | k264-2, k264-3 (the files protocol's version 3) |
 
-Then `llvm-manifests-1` and `kernel-keyring-1` (TheJat-WSL's, pushed during the day; kernel-keyring-1 is kernel-sign through the keyring, keyd's SignMemory, keyring protocol 9 - its journal says its race check has not yet been seen to catch the race), and two docs-only branches of mine: `spawn-8` (K212's start taken apart) and `cpu2-idle-close` (a K? closed).
+Then `llvm-manifests-1` and `kernel-keyring-1` (TheJat-WSL's, pushed during the day; kernel-keyring-1 is kernel-sign through the keyring, keyd's SignMemory, keyring protocol 9 - its journal says its race check has not yet been seen to catch the race), TheJat-WSL's `check-lines-1` (cmake-cxx-test and init-hang-test find their lines beside the kernel's; its main-based test64, mail 391) and `rows-m5-1` (docs: K201's rest not built, by decision; K285), and two docs-only branches of mine: `spawn-8` (K212's start taken apart) and `cpu2-idle-close` (a K? closed).
 
 Branches from 2026-12-15 to 12-18 that are in no tip (cache-data-1, merge-stop-2, raceescape-1 and the like) are left out: superseded or abandoned, not M4.
 
-- **TheKernel:** c09ccf6 (the K185 stack), 16ed355 (the shlib line), 6d56c0a (buildrs-1), 84b9641 (k264-3), d93b1f7 (llvm-manifests-1) and 913698e (kernel-keyring-1), merged with no conflict, as 40be3f0.
+- **TheKernel:** c09ccf6 (the K185 stack), 16ed355 (the shlib line), 6d56c0a (buildrs-1), 84b9641 (k264-3), d93b1f7 (llvm-manifests-1) and 913698e (kernel-keyring-1), merged with no conflict, as 40be3f0; then the night test's fixes (a0b3c08) and check-lines-1's dff6e5a (f10901a).
 - **TheBootloader:** 4b60302 (selfbuild-7, which holds c02194a), with the stage 2 fix below, as 4afff46.
 - **Conflicts:**
   - the Makefile, EXPECT_PTY (pty-2) against EXPECT_GIVE (libc-dev-1): both kept, `packages` in given's;
