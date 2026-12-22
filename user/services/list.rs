@@ -39,6 +39,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("serial", include_str!("serial.service")),
     ("settingsd", include_str!("settingsd.service")),
     ("shell", include_str!("shell.service")),
+    ("sshd", include_str!("sshd.service")),
     ("swapd", include_str!("swapd.service")),
     ("term", include_str!("term.service")),
     ("tmp", include_str!("tmp.service")),
