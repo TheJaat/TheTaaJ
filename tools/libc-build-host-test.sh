@@ -149,6 +149,22 @@ done
     ports/hacl-blake2s) | (cd "$WORK/tree" && tar -xf -) || fail "cannot copy the tree"
 cp "$SCRIPT" "$WORK/tree/libc-build.sh"
 
+# crypto's audited C first (buildrs-1 took it out of crypto/build.rs):
+# libc's Rust half links crypto, which finds libtaaj_audited.a where
+# libc/.cargo/config.toml's rustflags say, build/crypto-c/ARCH from the
+# tree's top. tools/crypto-c.sh's script for this copy's place, run by
+# TheTaaJ's sh language, as TheTaaJ's own build runs it (self-build-7's
+# driver: its step 1). Not in libc-build-ARCH.sh: crypto-c.sh writes
+# the tree's absolute place into its commands, and that script is the
+# same wherever it runs.
+mkdir -p "$WORK/tree/build/crypto-c/$ARCH"
+"$HERE/crypto-c.sh" "$ARCH" "$WORK/tree" "$WORK/tree/build/crypto-c/$ARCH" > "$WORK/tree/crypto-c.sh" \
+    || fail "no crypto-c script for $WORK/tree"
+(cd "$WORK/tree" && CC=clang AR="$LLVM_AR" "$SH_HOST" crypto-c.sh) > "$WORK/crypto-c.txt" 2>&1 \
+    || fail "crypto's C did not build: $(tail -2 "$WORK/crypto-c.txt" | tr '\n' ' ')"
+cmp -s "$WORK/tree/build/crypto-c/$ARCH/libtaaj_audited.a" "$ROOT/build/crypto-c/$ARCH/libtaaj_audited.a" \
+    || fail "crypto's C built by the script is not make's build/crypto-c/$ARCH/libtaaj_audited.a"
+
 # The build, by TheTaaJ's shell language.
 echo "  the build in $WORK/tree, by TheTaaJ's sh language (taaj-sh-host)"
 (cd "$WORK/tree" && CLANG=clang LLD=ld.lld AR="$LLVM_AR" OBJCOPY="$LLVM_OBJCOPY" NM="$LLVM_NM" CARGO=cargo AWK="$AWK" \

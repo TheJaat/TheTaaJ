@@ -92,10 +92,11 @@ def main():
     for d in ("build", OUT, f"{OUT}/tools"):
         say(f"md {d}")
     obj, tool = f"{OUT}/tools/kernel-sign.o", f"{OUT}/tools/kernel-sign"
-    # -fno-ident: the object is compared with the host's run's, and
-    # TheTaaJ's clang names itself in .comment (CLANG_VENDOR) where the
-    # host's does not; the program drops .comment (user.ld).
-    say(f"$CLANG {q(spec['taaj-cflags'])} -fno-ident -I{mono} -I{mono}/optional -c tools/kernel-sign.c -o {obj}")
+    # No .comment naming the compiler in the object: TAAJ_CFLAGS has
+    # -fno-ident since selfbuild-2 (said here too until selfbuild-7).
+    if "-fno-ident" not in spec["taaj-cflags"]:
+        fail("TAAJ_CFLAGS has no -fno-ident: TheTaaJ's clang would name itself in the object (selfbuild-2)")
+    say(f"$CLANG {q(spec['taaj-cflags'])} -I{mono} -I{mono}/optional -c tools/kernel-sign.c -o {obj}")
     say(f"$LLD {q(spec['taaj-ldflags'])} {obj} {shlex.quote(libc)} -o {tool}")
     say("")
     say("echo '== sign-build: kernel-key.h =='")

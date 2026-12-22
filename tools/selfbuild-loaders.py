@@ -216,11 +216,12 @@ def main():
     say("echo '== loaders-build: the revision tool =='")
     directory(f"{OUT}/tools")
     tool_obj, tool = f"{OUT}/tools/revision.o", f"{OUT}/tools/revision"
-    # -fno-ident: the object is compared with the host's run's, and
-    # TheTaaJ's clang names itself in .comment ("TheTaaJ clang version
-    # ...", CLANG_VENDOR) where the host's does not; the program drops
-    # .comment (user.ld), the object keeps it.
-    say(f"$CLANG {q(spec['taaj-cflags'])} -fno-ident -c bootloader/tools/revision/revision.c -o {tool_obj}")
+    # No .comment naming the compiler in the object: TAAJ_CFLAGS has
+    # -fno-ident since selfbuild-2 (this script said it itself until the
+    # two met in selfbuild-7: twice on one line).
+    if "-fno-ident" not in spec["taaj-cflags"]:
+        fail("TAAJ_CFLAGS has no -fno-ident: TheTaaJ's clang would name itself in the object (selfbuild-2)")
+    say(f"$CLANG {q(spec['taaj-cflags'])} -c bootloader/tools/revision/revision.c -o {tool_obj}")
     say(f"$LLD {q(spec['taaj-ldflags'])} {tool_obj} {shlex.quote(libc)} -o {tool}")
     outputs += [("tool", tool_obj), ("tool", tool)]
 

@@ -137,6 +137,14 @@ done
     ports/monocypher ports/bearssl ports/mlkem-native ports/mldsa-native ports/hacl-blake2s) \
     | (cd "$WORK/tree" && tar -xf -) || fail "cannot copy libc/'s sources"
 cp "$SCRIPT" "$WORK/tree/libc-build.sh"
+# crypto's audited C (buildrs-1: no longer crypto/build.rs's), which
+# libc's Rust half links: tools/crypto-c.sh's script for the place, run
+# by sh before the script on both sides, into build/crypto-c/x86_64,
+# where libc/.cargo/config.toml's rustflags find it (self-build-7: the
+# merge of selfbuild-2 with buildrs-1 left this test without it).
+mkdir -p "$WORK/tree/build/crypto-c/x86_64"
+"$HERE/crypto-c.sh" x86_64 "$PLACE" "$PLACE/build/crypto-c/x86_64" > "$WORK/tree/build/crypto-c/x86_64/crypto-c.sh" \
+    || fail "no crypto-c script for $PLACE"
 (cd "$SYSROOT/lib/rustlib/src/rust" && tar -cf - library) | (cd "$WORK/tree/rust" && tar -xf -) || fail "cannot copy Rust's library/"
 python3 -I -c '
 import os, re, sys
@@ -208,7 +216,8 @@ echo "  the host's build at $PLACE (the script, LLVM 23.1.5, cargo 1.100.0)"
 (cd "$PLACE" && PATH="$HOST_LLVM:$PATH" CARGO_HOME="$PLACE/home" __CARGO_TESTS_ONLY_SRC_ROOT="$PLACE/rust/library" \
     RUSTC="$WORK/rustc-as-taaj" CARGO_BUILD_JOBS=4 CARGO="rustup run 1.100.0 cargo" CARGO_FLAGS=--offline \
     CLANG="$HOST_LLVM/clang" LLD="$HOST_LLVM/ld.lld" AR="$HOST_LLVM/llvm-ar" OBJCOPY="$HOST_LLVM/llvm-objcopy" \
-    NM="$HOST_LLVM/llvm-nm" AWK=awk sh libc-build.sh) > "$WORK/host-build.txt" 2>&1 \
+    NM="$HOST_LLVM/llvm-nm" AWK=awk CC="$HOST_LLVM/clang" sh -c 'sh build/crypto-c/x86_64/crypto-c.sh && sh libc-build.sh') \
+    > "$WORK/host-build.txt" 2>&1 \
     || fail "the host's run of the script stopped: $(grep -av '^ *\(CC\|Compiling\) ' "$WORK/host-build.txt" | tail -2 | tr '\n' ' ')"
 grep -aq '^== libc-build: done' "$WORK/host-build.txt" || fail "the host's run of the script did not finish"
 while read -r kind path; do
@@ -284,6 +293,7 @@ steps="$steps $(step sysroot 'rustc --print sysroot')"
 for setting in "CARGO_HOME=$PLACE/home" "__CARGO_TESTS_ONLY_SRC_ROOT=$PLACE/rust/library" CARGO_BUILD_JOBS=4 CARGO_FLAGS=--offline; do
     steps="$steps $(keys "export $setting") ret ~"
 done
+steps="$steps $(keys 'echo == crypto-c ==') ret ~ $(keys "with programs sh build/crypto-c/x86_64/crypto-c.sh") ret ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~"
 steps="$steps $(keys 'echo == build ==') ret ~ $(keys 'time with programs sh libc-build.sh') ret $WAIT"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
