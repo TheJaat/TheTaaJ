@@ -5314,7 +5314,10 @@ kernel-build-test: iso64 user64 cprogs64 tfstool-rs cargo64
 # TheTaaJ builds its own programs with cargo (J22 step 2, user-build-1;
 # tools/user-build-test.sh): every program of user/ by cargo and rustc on
 # TheTaaJ, offline, core and alloc from Rust's sources, crypto's C by
-# TheTaaJ's clang and llvm-ar - each the host cargo's, byte for byte. Needs
+# TheTaaJ's clang and llvm-ar, every path mapped as make's build maps it
+# (selfbuild-1). Built here the way TheTaaJ builds them, the programs are
+# make's own bytes (step 1 of the test, user-build-sim-test's check);
+# TheTaaJ's are the host cargo's told TheTaaJ's host, byte for byte. Needs
 # cargo64, rustc64 and llvm64; not in the night test, as cargo64-test is not.
 USER_BUILD_LOG = $(BUILD_DIR)/user-build.log
 .PHONY: user-build-test
@@ -5325,6 +5328,21 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib
 	@echo "user-build-test passed"
+
+# The same, on this machine only (selfbuild-1; no boot, about as long as
+# make user64): the copy of the tree TheTaaJ gets (tools/user-build-tree.sh)
+# built at another place the way TheTaaJ builds it (tools/user-build-sim.sh:
+# the path mappings as rustflags, tools/rustc-remap-flags.sh; Rust's
+# library in a sysroot of its own) - every program make's own bytes. Needs
+# rustc64's vendored crates (host-tools/rustc-1.100.0/vendor).
+USER_BUILD_SIM = $(BUILD_DIR)/user-build-sim
+.PHONY: user-build-sim-test
+user-build-sim-test: user64
+	@rm -rf $(USER_BUILD_SIM) && mkdir -p $(USER_BUILD_SIM)
+	@tools/user-build-tree.sh $(CURDIR)/$(USER_BUILD_SIM)/copy
+	@COMPARE=$(CURDIR)/$(USER_BIN) tools/user-build-sim.sh $(CURDIR)/$(USER_BUILD_SIM)/copy $(CURDIR)/$(USER_BUILD_SIM)/place $(CURDIR)/$(USER_BUILD_SIM)/out
+	@rm -rf $(USER_BUILD_SIM)
+	@echo "user-build-sim-test passed"
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
