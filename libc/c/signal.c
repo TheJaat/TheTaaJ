@@ -1473,7 +1473,7 @@ void __taaj_signal_dispatch(int signal, void *context)
      * exist only from a wait's start to the end of the run that follows
      * it (`with`, descriptors.rs). */
     int deferred_at = WHERE_DEFERRED((int)(self - slots));
-    if (__taaj_signals_must_wait() || (is_realtime(signal) && (kept_in_set(&self->deferred, deferred_at) & one))) {
+    if (__taaj_signals_must_wait()) { /* sigqueue-2-mut-libc: the deferred order undone */
         keep_in(&self->deferred, deferred_at, signal, &info, to, -1, 0);
         return;
     }
