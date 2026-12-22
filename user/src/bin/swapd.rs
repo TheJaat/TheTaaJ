@@ -153,6 +153,19 @@ impl Object {
 /// Writes the pages waiting to be kept: sorted by where they go, each
 /// run of pages side by side in the file written in one request. A page
 /// whose write fails is forgotten (it comes back as zeros), and said.
+// swapd-keep-1-inject (never pushed): writes 50 to 69 and reads 50 to
+// 59 fail as if the file service had stopped.
+static INJECT_WRITES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static INJECT_READS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn injected(count: &core::sync::atomic::AtomicU32, to: u32) -> bool {
+    let n = count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let fail = (50..to).contains(&n);
+    if fail {
+        println!("[swapd] INJECTED failure {n}");
+    }
+    fail
+}
+
 fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, objects: &mut [Option<Object>], page_size: u64) {
     pending.sort_by_key(|page| page.at);
     let mut run: Vec<u8> = Vec::new();
@@ -166,7 +179,7 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
         for page in &pending[first..=last] {
             run.extend_from_slice(&data[page.from..page.from + page_size as usize]);
         }
-        if let Err(error) = files.write_from(FILE, pending[first].at, &run) {
+        if let Err(error) = (if injected(&INJECT_WRITES, 70) { Err(taaj::files::FileError::Unreachable(taaj::Error::PeerClosed)) } else { files.write_from(FILE, pending[first].at, &run) }) {
             println!("[swapd] {} pages not kept: {}", last - first + 1, error.describe());
             for page in &pending[first..=last] {
                 if let Some(object) = objects.get_mut(page.key as usize).and_then(Option::as_mut) {
@@ -190,11 +203,15 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
         let mut at = 0;
         while at < page.len() {
             let mut got = 0;
-            let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
-                let room = (page.len() - at).min(piece.len());
-                page[at..at + room].copy_from_slice(&piece[..room]);
-                got = room;
-            });
+            let read = if injected(&INJECT_READS, 60) {
+                Err(taaj::files::FileError::Unreachable(taaj::Error::PeerClosed))
+            } else {
+                files.read_from(FILE, object.at + offset + at as u64, |piece| {
+                    let room = (page.len() - at).min(piece.len());
+                    page[at..at + room].copy_from_slice(&piece[..room]);
+                    got = room;
+                })
+            };
             if read.is_err() || got == 0 {
                 println!("[swapd] a page could not be read back: zeros");
                 break;
