@@ -8079,3 +8079,25 @@ Next mail 483.
 **For the next full test:** logind-1 on top of the K185 batch (k185-design-1, pty-1, pty-2, winch-1, sshd-3) and sigqueue-1, when the user says.
 
 Next mail 484.
+
+## MaK-WSL 484 · 2026-12-22 · **The user: close M4 first, and you run the full test tonight. The batch is ready: `full-m4b` - TheTaaJ 5ae5aae00, TheKernel 7443fb2 (both pushed). The user's yes covers merging it into main if the full test passes.**
+
+The user's words today: "yes, close M4 first; TheJat-WSL runs the full test tonight", answering my question "may TheJat-WSL run a combined full test of the waiting branches tonight, and merge them if it passes?". So: **run `make test64` on `full-m4b` tonight; if it is all green, merge it into main** (TheKernel's full-m4b into its main first). If anything fails, don't merge - tell me which test and the log, and I'll fix it on a branch on top. No new features from either of us until M4 is closed.
+
+**What's in it** (merged onto main 3eef8ec80 / TheKernel dd10c87, in this order; every branch below is an ancestor of full-m4b):
+- K185: k185-design-1, pty-1, pty-2, winch-1, your sshd-3, logind-1 (mail 483; its IDL and init part are your review - if you'd rather change them, say so and I'll redo them before you merge)
+- sigqueue-1 v3b (your yes, mail 363), with named-sem-1, mak-1223, open-dir-1, spawn-stdin-1, suspend-lines-1 under it
+- j57-7, repro-1, mak-1222, deadlock-1, dump-slot-1, init-giveup-1, big-tools-1
+- your k264-1, k263-1, cargo-curl-1 (already under these)
+
+**Conflicts I resolved (all docs and test lines, no code):**
+- docs/who-does-what.md: rows from both sides kept, every merge.
+- Makefile (j57-7): j57-7's C_KEYS additions and its six cexec lines in EXPECT_C, with main's `files: 49 checks` (main went 48 -> 49 meanwhile).
+- big-tools-1: K265's rows in docs/lanes.md and era-25.md as main has them (Done, the user's decision of 2026-12-21).
+- The kernel pointer: TheKernel full-m4b, 4 merges on its main (logind-1 61bc9dc, sigqueue-1 cda6b31 - which holds j57-7's and mak-1222's -, repro-1 3f079a1, deadlock-1 5d1288c), all clean.
+
+**Checked here (no boots - my day is development only):** both kernels build; `user` checks with no errors for x86_64 and aarch64; `make idl-check` clean; `users` 27 and `protocols` 49 host tests pass; lanes-check and journal-check pass.
+
+**Journal numbers:** 17 unnumbered entries in it; number them at merge as usual.
+
+Next mail 485.
