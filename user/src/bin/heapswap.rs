@@ -24,6 +24,11 @@
 //!                                  ended (`service kill swapd`), another
 //!                                  8 MiB block - from the swapd started
 //!                                  again - and the first read back
+//!   heapswap zero                  a swap object made with ZERO, this
+//!                                  program its pager: its pages the
+//!                                  kernel's zeros, never asked of the
+//!                                  pager, counted, and given back by
+//!                                  MEMORY_DISCARD (k208-zero-1)
 //!
 //! Each turns the heap's switch on (`taaj::heap_from_swap`) unless
 //! `reserve` is said, and says how many of its regions were swap pieces.
@@ -35,6 +40,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use taaj::println;
 
@@ -59,8 +65,9 @@ fn main() -> i64 {
         Some("survive") => survive(number(1, 10)),
         Some("hostile") => hostile(),
         Some("deaf") => deaf(),
+        Some("zero") => zero(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero");
             2
         }
     }
@@ -444,4 +451,97 @@ fn deaf() -> i64 {
         if right && second[0] == 1 { "every page as written" } else { "pages WRONG" }
     );
     i64::from(!(right && (900..=1300).contains(&waited) && waited_again < 100))
+}
+
+/// FILLs the kernel sent `zero`'s object: none, with ZERO.
+static ZERO_FILLS: AtomicU64 = AtomicU64::new(0);
+static ZERO_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A swap object made with ZERO (k208-zero-1), this program its pager:
+/// each page is the kernel's zeros at its first touch - never asked of
+/// the pager - and counted against this program; MEMORY_DISCARD gives a
+/// page's memory back, and the page is zeros again at its next touch.
+/// ZERO without SWAP is refused. A kernel without ZERO asks the pager
+/// for every page: the pager thread answers with zeros, so that such a
+/// kernel fails this by its count, not by a wait.
+fn zero() -> i64 {
+    const PAGES: u64 = 256;
+    let page = taaj::page_size();
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let alone = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::ZERO);
+    if let Ok(memory) = alone {
+        let _ = taaj::close(memory);
+    }
+    let Ok(memory) = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::SWAP | abi::pager::ZERO) else {
+        println!("heapswap: zero: the kernel refused SWAP | ZERO");
+        return 4;
+    };
+    let Ok(pager) = taaj::thread::spawn(move || {
+        let mut message = alloc::vec![0u8; abi::pager::HEADER + page as usize];
+        let zeros = alloc::vec![0u8; page as usize];
+        while !ZERO_DONE.load(Ordering::Relaxed) {
+            if !matches!(taaj::object_wait_until(&[ours], taaj::ticks() + 10), Ok(Some(_))) {
+                continue;
+            }
+            let Ok((n, _)) = taaj::receive(ours, &mut message, &mut []) else { return };
+            if let Some((abi::pager::FILL, _, offset)) = abi::pager::decode(&message[..n]) {
+                ZERO_FILLS.fetch_add(1, Ordering::SeqCst);
+                let _ = taaj::memory_supply(memory, offset, &zeros);
+            }
+        }
+    }) else {
+        return 5;
+    };
+    let Ok(base) = taaj::memory_map(memory, true) else { return 6 };
+    let word = |n: u64| 0x5a5a_0000_0000_0000 | n;
+    let read = |n: u64, at: u64| {
+        // SAFETY: n < PAGES and at < page: inside the mapping, which is
+        // unmapped only at the end.
+        unsafe { (base.add((n * page + at) as usize) as *const u64).read_volatile() }
+    };
+    let before = taaj::memory_used();
+    let mut wrong = 0u64;
+    for n in 0..PAGES {
+        for at in [0, page - 8] {
+            if read(n, at) != 0 {
+                wrong += 1;
+            }
+        }
+    }
+    let touched = (taaj::memory_used() - before) / page;
+    for n in 0..PAGES {
+        for at in [0, page - 8] {
+            // SAFETY: as `read`; the mapping is writable.
+            unsafe { (base.add((n * page + at) as usize) as *mut u64).write_volatile(word(n)) };
+        }
+    }
+    let written = taaj::memory_used();
+    let half = PAGES / 2;
+    let discarded = taaj::memory_discard(base, half * page).is_ok();
+    let dropped = written.saturating_sub(taaj::memory_used()) / page;
+    for n in 0..PAGES {
+        let want = if n < half { 0 } else { word(n) };
+        for at in [0, page - 8] {
+            if read(n, at) != want {
+                wrong += 1;
+            }
+        }
+    }
+    let fills = ZERO_FILLS.load(Ordering::SeqCst);
+    ZERO_DONE.store(true, Ordering::Relaxed);
+    let _ = pager.join();
+    let _ = taaj::memory_unmap(base);
+    let _ = taaj::close(memory);
+    let _ = taaj::close(theirs);
+    let _ = taaj::close(ours);
+    // A page's own count is exact; the mapping's page tables may add a
+    // few to the first touch's.
+    let right = alone.is_err() && fills == 0 && (PAGES..=PAGES + 8).contains(&touched) && discarded && dropped == half && wrong == 0;
+    println!(
+        "heapswap: zero: {PAGES} pages touched, {fills} asked of the pager, {touched} counted; {} of {half} discarded given back; ZERO alone {}; {}",
+        if discarded { alloc::format!("{dropped}") } else { "none (refused)".into() },
+        if alone.is_err() { "refused" } else { "TAKEN" },
+        if wrong == 0 { "every page zeros at its first touch, as written, and zeros again once discarded".into() } else { alloc::format!("{wrong} words WRONG") }
+    );
+    i64::from(!right)
 }
