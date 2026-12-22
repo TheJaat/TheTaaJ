@@ -464,6 +464,18 @@ fn main() -> i64 {
             }
         };
         for &key in &ready[..count] {
+            // The kernel's pager channel first, whenever it has anything,
+            // as object_wait's first handle was: reclaim's STOREs wait in
+            // a queue of 32, and a page touched waits for its FILL's
+            // answer - neither behind the sessions' turns (a review of
+            // swapd-port-1). Only the kernel sends on it, so a look that
+            // finds it ready finds a message (or the kernel gone).
+            if key != KEY_PAGER && matches!(taaj::object_wait_until(&[pager], taaj::ticks()), Ok(Some(_))) {
+                let globals: Vec<(u64, usize)> = objects.iter().enumerate().filter_map(|(at, object)| object.as_ref().and_then(|object| object.global).map(|key| (key, at))).collect();
+                if !keeper.serve(pager, &mut objects, usize::MAX, |key| globals.iter().find(|&&(k, _)| k == key).map(|&(_, at)| at)) {
+                    return 5;
+                }
+            }
             let index = (key & 0xffff_ffff) as usize;
             // What the key stands for now, and whether it has anything:
             // a key handed out in this batch may stand for something
