@@ -1,0 +1,11 @@
+# ld.lld (LLVM's linker on TheTaaJ, M4): by name, from /bin, signed.
+#   files     the objects and archives it links, the linker script, the
+#             program it writes
+#   tmp       a response file or output in /tmp, as a build may put them
+#   dev       /dev/null (-o /dev/null)
+#   packages  /system/lib: libc.a, libc.so, libc_nonshared.a, user.ld
+# Not init: it starts no program. Not proc (as clang).
+uses files
+uses tmp
+uses dev
+uses packages

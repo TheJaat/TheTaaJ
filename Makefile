@@ -6685,18 +6685,28 @@ endif
 #   make run-aarch64 RUN_A64_DISK=build/aarch64/llvm-disk.img
 # Not part of run-disk: the first LLVM build takes many minutes.
 LLVM_DISK     = $(BUILD_DIR)/llvm-disk.img
+# The C toolchain by name (clang-manifest-1): put-llvm.sh puts the tools
+# in /bin, and these three are signed into /bin/signed with the run
+# disk's programs (run-disk's DISK.tosign), so `clang x.c -o x` gets
+# user/manifests/clang.manifest's names - ld.lld and llvm-ar theirs -
+# and no `with files` is needed. The others (llc, llvm-mc, llvm-tblgen)
+# have no manifest yet: still `with files`.
+LLVM_SIGNED_X86 = clang=$(LLVM_X86_DIR)/bin/clang ld.lld=$(LLVM_X86_DIR)/bin/lld llvm-ar=$(LLVM_X86_DIR)/bin/llvm-ar
+LLVM_SIGNED_A64 = clang=$(LLVM_A64_DIR)/bin/clang ld.lld=$(LLVM_A64_DIR)/bin/lld llvm-ar=$(LLVM_A64_DIR)/bin/llvm-ar
 LLVM_A64_DISK = $(BUILD_DIR)/aarch64/llvm-disk.img
 llvm-put: llvm64 cprogs64 zlib64
 	@[ ! -f $(LLVM_DISK) ] || [ $$(stat -c %s $(LLVM_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_DISK) && echo "$(LLVM_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(LLVM_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_DISK) $(LLVM_X86_DIR)/bin $(C_BIN)
+	$(call sign-disk-for,$(LLVM_DISK),$(LLVM_SIGNED_X86))
 
 llvm-put-aarch64: llvm-aarch64 cprogs-aarch64 zlib-aarch64
 	@[ ! -f $(LLVM_A64_DISK) ] || [ $$(stat -c %s $(LLVM_A64_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_A64_DISK) && echo "$(LLVM_A64_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-aarch64-disk RUN_A64_DISK=$(LLVM_A64_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_A64_DISK) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
+	$(call sign-disk-for,$(LLVM_A64_DISK),$(LLVM_SIGNED_A64))
 
 # llvm-tblgen on TheTaaJ, writing what LLVM's own build writes first -
 # the value types and the intrinsics - compared byte for byte with the

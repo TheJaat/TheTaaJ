@@ -2777,9 +2777,16 @@ impl Shell {
         // the same name.)
         // Only for a program that is signed (K106): one whose image is
         // not as the signed list says runs with no names but its own.
+        // Looked at only when the manifest decides (Grant::Usual): a
+        // program started `with files`, `with programs` or `with
+        // readonly` gets that grant's names whatever its manifest says,
+        // and checking its signature then hashed the whole file for
+        // nothing - 89 MB for clang in /bin at every `with files clang`
+        // (clang-manifest-1) - and said "started with no names" of a
+        // program started with names.
         let from_manifest = match image {
-            Some(image) => self.signed_manifest(name, image),
-            None => Vec::new(),
+            Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
+            _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
