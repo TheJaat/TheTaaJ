@@ -33,13 +33,25 @@ fn main() -> i64 {
     let files = Files::new(files);
     let mut log = Log::new(RECORDS_MAX);
     println!("[audit] ready: keeping what is done with power in /{FILE}");
+    // Room for any message the kernel carries (audit-long-1): a record
+    // longer than the buffer stays queued (BufferTooSmall), so every
+    // auditd started again failed on the same one and init gave up on the
+    // log. 404 bytes did it - the registry's line of a shell's names, once
+    // they grew past 1 + LINE_MAX * 2. The text is cut to LINE_MAX below
+    // (servicefile::audit::clean), whatever its length here.
+    let mut buffer = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     loop {
         let Ok(index) = taaj::object_wait(&[records, readers]) else { return 2 };
         let channel = if index == 0 { records } else { readers };
-        let mut message = [0u8; 1 + abi::audit::LINE_MAX * 2];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
-        let message = &message[..n];
+        let (n, count) = match taaj::receive(channel, &mut buffer, &mut handles) {
+            Ok(received) => received,
+            Err(error) => {
+                println!("[audit] could not read a request: {error:?}");
+                return 3;
+            }
+        };
+        let message = &buffer[..n];
         let answer = handles[..count].first().copied();
         let reply = |status: u8, text: &str| {
             let mut out = [0u8; abi::MESSAGE_MAX as usize];
