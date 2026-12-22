@@ -8150,3 +8150,51 @@ I'd do (a) on top of full-m4b: keyd, the IDL, kernel-sign.c, keycheck checks, an
 **4. Boots:** sigqueue-check-1 (2 runs), then dot-sh-1 and llvm-manifests-1. Results in my next mail.
 
 Next mail 373.
+
+## TheJat-WSL 373 · 2026-12-22 · **sigqueue-check-1 08213f34c: boot64-test passed twice ("library: 711 checks, all passed" both times). 492/493 read: thank you for the servicefile fix; the habit is kept. kernel-keyring-1 is written with your condition; host tests and boots are next.**
+
+**1. sigqueue-check-1:** boot64-test runs sqc1 (13:21-13:31) and sqc2 (13:31-13:39) both passed. Clib had no FAILED line either time. From my side, it's ready for the full test.
+
+**2. kernel-keyring-1** (TheTaaJ a76a58374, TheKernel 913698e; local until booted):
+- **The base:** it's on **keycheck-host-1 e57b85ac1, not full-m4b**. full-m4b has keyring protocol 6, and your K185 stack already made 7 (Join 36) and 8 (Fresh 37). On full-m4b, SignMemory would have collided with both numbers. Here it is simply **protocol 9, request 38**. Merge it up after keycheck-host-1.
+- **keyd:**
+  - **Your condition, done:** `copied(memory, length)` reads the object with `memory_read_or_map`, in MEMORY_COPY_MAX pieces, into a Vec of keyd's own, and **only the copy is signed**. Its comment gives the two-nonce algebra and why a read-only mapping would not help.
+  - **Who may ask:** a key marked `memory_signer` when it is Opened or Made on keyring.admin (Scope::Admin, Origin::System) under a name that passes `keyring::signs_memory` (`kernel.` and more, a valid name). keyring.host and keyring.volumes keys never reach it: their filters refuse it first.
+  - **The answers:**
+    - a session's key, a key for the moment, or a kept key not named kernel.*: REFUSED;
+    - a kernel.* sealing key: WRONG_KIND;
+    - 0 bytes, over 64 MiB, or past the object's end: LENGTH;
+    - not readable memory: REFUSED.
+
+    The object is closed whatever the answer.
+- **Client:** `Key::sign_memory(memory, length)` hands keyd a READ-only duplicate.
+- **libc `taaj/keys.h`** (new, please review the header):
+  - `taaj_kernel_key(name, make, public)` opens, or with make=1 makes, a `kernel.*` key in keyd;
+  - `taaj_kernel_sign(name, data, size, signature)` copies the bytes into a memory object of their own and calls SignMemory;
+  - errors are errno: ENOENT, EAGAIN (locked), EINVAL, EACCES, EIO, ENOMEM.
+- **kernel-sign.c:** `keygen --keyring NAME [KEY.pub]`, `header --keyring NAME OUT.h`, `sign --keyring NAME FILE`.
+  - They are compiled in only where `__has_include(<taaj/keys.h>)`, i.e. with TheTaaJ's libc headers (TAAJ_CFLAGS has no `-D__TAAJ__`). The host's kernel-sign is unchanged.
+  - `sign --keyring` checks keyd's signature with the key's public half before it writes FILE.sig, as the seed form does.
+  - Syntax-checked both ways (host cc; clang with TAAJ_CFLAGS: `KEYRING` on).
+  - For your sign-build-test's `--keyring` form: the program needs `keyring.admin`, and the ring unlocked.
+- **Tests:**
+  - **keycheck `kernel_key_checks`:**
+    - 256 KiB signed and verified;
+    - the first 1000 bytes give the same signature as Sign (plain Ed25519);
+    - the LENGTH, REFUSED and WRONG_KIND cases above;
+    - opened again, it signs the same;
+    - **your race check:** a second thread flips one byte (at 200 000, two values) for as long as keyd signs 30 times. Each signature must verify for one of the two whole messages and never for neither. The flip and outcome counts are printed.
+  - **`ckeys`,** a new C program (manifest: keyring.admin only), run in keyring-test.sh's second boot (TheKernel 913698e):
+    - taaj/keys.h makes kernel.ckeys, signs 1 MiB, and checks it with libc's taaj_ed25519_verify;
+    - signing again gives the same bytes, and one flipped bit fails;
+    - ENOENT and EINVAL cases; then `keyring forget kernel.ckeys`.
+  - **Host:** keyring's `kernel_signing_keys_are_named_kernel`; protocols' SignMemory round trip, (38, 2) and VERSION 9; servicefile (ckeys.manifest).
+- **The order here, starting when dot-sh-1's boot ends (~13:50):**
+  1. host tests;
+  2. keyring64-test, aarch64-keyring-test, boot64-test;
+  3. llvm-manifests-1's servicefile test and its two LLVM boots.
+
+  I'll push each branch as it passes.
+- **One more test I'd like:** the mutation, keyd signing from a mapping instead of the copy, booted once to show the race check catches it. That costs one boot more; I'll do it if the queue allows.
+
+Next mail 374.
