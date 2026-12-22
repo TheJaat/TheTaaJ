@@ -59,6 +59,8 @@ const O_EXCL: c_int = 0o200;
 const O_TRUNC: c_int = 0o1000;
 const O_APPEND: c_int = 0o2000;
 pub(crate) const O_DIRECTORY: c_int = 0o200000;
+/// fcntl.h's: open no name that is itself a symbolic link (ELOOP).
+const O_NOFOLLOW: c_int = 0o400000;
 
 const SEEK_SET: c_int = 0;
 const SEEK_CUR: c_int = 1;
@@ -499,6 +501,18 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
                 Err(code) => fail(code),
             };
         }
+        // O_NOFOLLOW: a name that is itself a symbolic link is not
+        // opened - ELOOP, as POSIX and Linux say (open-dir-1 found it
+        // was never looked at: the link was followed). Links on the way
+        // to it are followed, as there. Rust's std (remove_dir_all) and
+        // CPython's os.open(..., O_NOFOLLOW) ask it so as never to go
+        // through a link. One STAT more, only when it is asked. The
+        // service's OPEN has no such flag, so a link made in between
+        // this look and the open is followed: the window the
+        // check-then-open of a program without O_NOFOLLOW always had.
+        if flags & O_NOFOLLOW != 0 && matches!(place.files.lstat(&place.name), Ok((Kind::Symlink, _))) {
+            return fail(ELOOP);
+        }
         // One request does all of it - the checks, making, emptying - in
         // the service, so nothing can change in between.
         // A directory is opened to read it, but what it gives is the
@@ -715,8 +729,17 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
     match open {
         Open::Output => output(bytes, after_some),
         Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
-        Open::Socket(socket) => socket.lock().write(bytes),
-        Open::PipeWrite(end) => crate::pipes::write(&end, bytes),
+        // The socket's lock let go before a broken pipe is said: a
+        // SIGPIPE handler may use the socket (k264-2).
+        Open::Socket(socket) => {
+            let sent = socket.lock().write(bytes);
+            match sent {
+                Ok(count) => count as isize,
+                Err(EPIPE) => broken_pipe(!after_some),
+                Err(code) => fail(code),
+            }
+        }
+        Open::PipeWrite(end) => crate::pipes::write(&end, bytes, after_some),
         Open::File(file) => {
             let mut file = file.lock();
             if !file.writes() {
@@ -1399,36 +1422,47 @@ extern "C" {
 /// SIGPIPE's number (Linux's, signal.h).
 const SIGPIPE: c_int = 13;
 
-/// A write to standard output. When it is a stream whose reader has
-/// gone, what SIGPIPE does decides: at its default the program ends
-/// there, with NO_READER (which waitpid says as SIGPIPE), as taaj::write
-/// ends it; ignored, write fails with EPIPE; caught (or blocked, to
-/// wait), SIGPIPE is raised and write fails with EPIPE - POSIX's write.
+/// A write whose reader is gone - on standard output, a pipe's write
+/// end (any descriptor dup'ed from it), or a socket whose connection is
+/// ended - as POSIX's write and Linux's send: with `signal`, what SIGPIPE
+/// does decides. At its default the program ends there, with NO_READER
+/// (which waitpid says as SIGPIPE), as taaj::write ends it; ignored,
+/// the call fails with EPIPE; caught (or blocked, to wait), SIGPIPE is
+/// raised and the call fails with EPIPE. Without `signal` - a later
+/// buffer of a writev after bytes went (write_part), a send with
+/// MSG_NOSIGNAL, a non-blocking write that wrote some - EPIPE alone.
 /// So Python - which ignores SIGPIPE - says BrokenPipeError, as on
-/// Linux, where it was ended (CPython's test_json, k264-1). What SIGPIPE
-/// does is read only once the reader is found gone: a write may wait
-/// long for room, and a sigaction on another thread meanwhile counts
-/// (k264-1's review). `after_some`: a later buffer of a writev, after
+/// Linux (CPython's test_json, k264-1, for standard output; k264-2
+/// for the rest, which said EPIPE and never raised SIGPIPE: `yes` into a
+/// pipe() whose reader ended went on). What SIGPIPE does is read only
+/// here, once the reader is found gone: a write may wait long for room,
+/// and a sigaction on another thread meanwhile counts (k264-1's review).
+/// The caller holds no lock: a handler may write again.
+pub(crate) fn broken_pipe(signal: bool) -> isize {
+    if signal {
+        // SAFETY: signal.c's; reads its table.
+        match unsafe { __taaj_signal_disposition(SIGPIPE) } {
+            0 => taaj::exit(abi::NO_READER),
+            1 => {}
+            // SAFETY: signal.c's raise: runs the handler, or keeps the
+            // signal pending while it is blocked.
+            _ => unsafe {
+                raise(SIGPIPE);
+            },
+        }
+    }
+    fail(EPIPE)
+}
+
+/// A write to standard output: when it is a stream whose reader has
+/// gone, `broken_pipe`. `after_some`: a later buffer of a writev, after
 /// bytes went - EPIPE alone (write_part).
 fn output(bytes: &[u8], after_some: bool) -> isize {
     let count = bytes.len() as isize;
     match taaj::stdout() {
         Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream(stream, bytes) {
             Ok(()) => count,
-            Err(Error::PeerClosed) if after_some => fail(EPIPE),
-            Err(Error::PeerClosed) => {
-                // SAFETY: signal.c's; reads its table.
-                match unsafe { __taaj_signal_disposition(SIGPIPE) } {
-                    0 => taaj::exit(abi::NO_READER),
-                    1 => {}
-                    // SAFETY: signal.c's raise: runs the handler, or
-                    // keeps the signal pending while it is blocked.
-                    _ => unsafe {
-                        raise(SIGPIPE);
-                    },
-                }
-                fail(EPIPE)
-            }
+            Err(Error::PeerClosed) => broken_pipe(!after_some),
             Err(_) => fail(EIO),
         },
         _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),

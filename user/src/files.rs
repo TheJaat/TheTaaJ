@@ -174,6 +174,11 @@ pub struct Files {
     /// has its own: those made from this one (`moved_to`, `mounted`)
     /// start without.
     windows: Mutex<Vec<(Handle, ReadWindow)>>,
+    /// A directory seen at a path, as a mount is, whose channel this
+    /// `Files` does not own (`beside`): libc's *at calls' directory
+    /// descriptor, held open by the descriptor while this lives. Never
+    /// closed here, never handed down (`mounts`).
+    borrowed: Option<(String, Handle)>,
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -235,7 +240,26 @@ fn not_kept(error: FileError) -> Result<(), FileError> {
 
 impl Files {
     pub fn new(requests: Handle) -> Files {
-        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), windows: Mutex::new(Vec::new()) }
+        Files { requests, patience: crate::ANSWER_WAIT, directory: String::new(), mounts: Vec::new(), windows: Mutex::new(Vec::new()), borrowed: None }
+    }
+
+    /// The same namespace, with names taken from `at` and the open
+    /// directory `channel` seen there - over whatever the namespace has
+    /// at `at` - for as long as this lives: what libc's *at calls ask a
+    /// directory descriptor's names on (k264-2). A name in the
+    /// directory goes on `channel`, as on a `Files::new(channel)`, but a
+    /// symbolic link met on the way is followed in the namespace, as a
+    /// link met by any other name is: an absolute target ("/usr/lib")
+    /// from the namespace's root, a relative one from the link's own
+    /// directory, ".." in it up from `at`. On `Files::new(channel)` the
+    /// directory was the root, so an absolute target was looked for
+    /// inside it (os.fwalk saw a link to /tmp/x as a file, test_os).
+    /// The namespace's own mounts under `at` are seen as anywhere else
+    /// in it. `channel` is borrowed: the caller keeps it open while the
+    /// result lives; it is neither closed nor handed down here.
+    pub fn beside(&self, at: &str, channel: Handle) -> Files {
+        let at = path::resolve("", at);
+        Files { borrowed: Some((at.clone(), channel)), ..self.moved_to(&alloc::format!("/{at}")) }
     }
 
     /// The same, for someone in `directory`: names are taken from there.
@@ -314,6 +338,15 @@ impl Files {
             .iter()
             .filter_map(|mount| under(&mount.at, &whole).map(|rest| (mount, rest)))
             .max_by_key(|(mount, _)| mount.at.len());
+        // The borrowed directory (`beside`) is over a mount at the same
+        // place, under any deeper one.
+        if let Some((at, channel)) = &self.borrowed {
+            if let Some(rest) = under(at, &whole) {
+                if deepest.as_ref().map_or(true, |(mount, _)| mount.at.len() <= at.len()) {
+                    return (*channel, String::from(rest), rest.is_empty());
+                }
+            }
+        }
         match deepest {
             Some((mount, rest)) => (mount.directory.channel(), String::from(rest), rest.is_empty()),
             None => (self.requests, whole, false),

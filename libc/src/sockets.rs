@@ -55,8 +55,12 @@ const TCP_NODELAY: c_int = 1;
 const SHUT_RD: c_int = 0;
 const SHUT_WR: c_int = 1;
 const SHUT_RDWR: c_int = 2;
-/// recv's and send's one flag known: this call does not wait.
+/// recv's and send's flag: this call does not wait.
 const MSG_DONTWAIT: c_int = 0x40;
+/// send's flag (Linux's): a connection found ended is EPIPE alone, no
+/// SIGPIPE (k264-2) - what servers ask so that one client gone
+/// cannot end them.
+const MSG_NOSIGNAL: c_int = 0x4000;
 /// The size of a struct sockaddr_in (netinet/in.h), and of a struct
 /// sockaddr_in6.
 const SOCKADDR_IN: usize = 16;
@@ -119,11 +123,13 @@ impl Socket {
         self.receive(out, nonblocking).map_or_else(fail, |(count, _)| count as isize)
     }
 
-    /// `write` on this socket: all of `bytes`, or -1 - or, non-blocking,
-    /// what could be written without waiting.
-    pub fn write(&mut self, bytes: &[u8]) -> isize {
+    /// `write` on this socket: all of `bytes` - or, non-blocking, what
+    /// could be written without waiting - or why not. EPIPE is for the
+    /// caller to say (descriptors.rs's `broken_pipe`, SIGPIPE), once
+    /// this socket's lock is let go.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, c_int> {
         let nonblocking = self.nonblocking;
-        self.send(bytes, nonblocking, None).map_or_else(fail, |count| count as isize)
+        self.send(bytes, nonblocking, None)
     }
 
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
@@ -536,14 +542,16 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
 
 /// `sendto(fd, buffer, count, flags, address, length)`: a datagram to the
 /// address (a null address: the connected peer); on a stream socket, as
-/// `send`. MSG_DONTWAIT the one flag known.
+/// `send`. MSG_DONTWAIT and MSG_NOSIGNAL the flags known. A connection
+/// found ended (EPIPE) raises SIGPIPE as write does (k264-2) -
+/// unless MSG_NOSIGNAL - once the socket's lock is let go.
 ///
 /// # Safety
 /// `buffer` must point to `count` readable bytes; `address` be null or
 /// point to `length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, flags: c_int, address: *const c_void, length: c_uint) -> isize {
-    if flags & !MSG_DONTWAIT != 0 {
+    if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
         return fail(EOPNOTSUPP);
     }
     if buffer.is_null() && count > 0 {
@@ -566,7 +574,13 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
         }
     };
     let dont_wait = socket.nonblocking || flags & MSG_DONTWAIT != 0;
-    socket.send(bytes, dont_wait, to).map_or_else(fail, |count| count as isize)
+    let sent = socket.send(bytes, dont_wait, to);
+    drop(socket);
+    match sent {
+        Ok(count) => count as isize,
+        Err(EPIPE) => crate::descriptors::broken_pipe(flags & MSG_NOSIGNAL == 0),
+        Err(code) => fail(code),
+    }
 }
 
 /// `recvfrom(fd, buffer, count, flags, address, length)`: a datagram, and

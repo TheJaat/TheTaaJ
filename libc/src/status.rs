@@ -328,7 +328,15 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_in
     }
     let allowed = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
         place.files.stat(&place.name).map_err(reason)?;
-        if mode & W_OK != 0 && place.files.read_only().map_err(reason)? {
+        // Asked of the directory's own channel for a name from a
+        // directory descriptor (place.on): `place.files` is then the
+        // namespace with that channel beside it (k264-2), whose
+        // `read_only` would answer for the namespace's root.
+        let read_only = match place.on {
+            Some(channel) => taaj::files::Files::new(channel).read_only(),
+            None => place.files.read_only(),
+        };
+        if mode & W_OK != 0 && read_only.map_err(reason)? {
             return Err(EROFS);
         }
         Ok(())

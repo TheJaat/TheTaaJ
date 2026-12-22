@@ -2417,6 +2417,18 @@ static int job_child(const char *what)
         pthread_join(later, NULL);
         return went == -1 && errno == EPIPE ? 0 : 7;
     }
+    /* "pipe-own" (k264-2): a pipe() of its own, its read end
+     * closed, written to with SIGPIPE at its default: it must end by
+     * SIGPIPE there (exit 8 if the write came back). */
+    if (strcmp(what, "pipe-own") == 0) {
+        int own[2];
+        if (pipe(own) != 0)
+            return 9;
+        close(own[0]);
+        write(1, "r", 1);
+        write(own[1], "x", 1);
+        return 8;
+    }
     if (strcmp(what, "pipe-writev") == 0) {
         static char small[4096], big[1 << 20];
         memset(small, 's', sizeof small);
@@ -2599,6 +2611,99 @@ static void broken_pipes(void)
             check(got == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "a writev whose reader goes after its first buffer: that buffer's count, no SIGPIPE; the next write SIGPIPE and EPIPE");
     }
+}
+
+/* k264-2: the same rule for every stream, not only the standard
+ * output a program was given - a pipe() of its own, any descriptor
+ * dup'ed from its write end, and a socket whose connection is ended
+ * (send, sendto, write). It was EPIPE alone there, SIGPIPE never
+ * raised: a program that ignores nothing went on writing into nowhere,
+ * and MSG_NOSIGNAL meant nothing. */
+static void broken_pipe_ends(void)
+{
+    int output = -1, status = 0;
+    pid_t child = start_job_child("pipe-own", &output, NULL);
+    if (child > 0) {
+        check(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE,
+              "a write to a pipe() of its own nobody reads, SIGPIPE at its default: ended by SIGPIPE");
+        close(output);
+    }
+    int ends[2];
+    check(pipe(ends) == 0, "a pipe whose reader goes");
+    close(ends[0]);
+    int copy = dup(ends[1]);
+    signal(SIGPIPE, SIG_IGN);
+    errno = 0;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "SIGPIPE ignored: a pipe() nobody reads, EPIPE");
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
+    errno = 0;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 1, "SIGPIPE caught: the handler once, then EPIPE");
+    errno = 0;
+    check(copy >= 0 && write(copy, "x", 1) == -1 && errno == EPIPE && pipes_caught == 2, "the same through a dup of the write end");
+    char two[2] = {'a', 'b'};
+    struct iovec parts[2] = {{two, 1}, {two + 1, 1}};
+    errno = 0;
+    check(writev(ends[1], parts, 2) == -1 && errno == EPIPE && pipes_caught == 3,
+          "a writev to it: -1, the handler once, EPIPE");
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    sigprocmask(SIG_BLOCK, &pipe_only, NULL);
+    errno = 0;
+    sigset_t pending;
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 3 && sigpending(&pending) == 0 &&
+              sigismember(&pending, SIGPIPE),
+          "SIGPIPE blocked: EPIPE, and SIGPIPE pending");
+    sigprocmask(SIG_UNBLOCK, &pipe_only, NULL);
+    check(pipes_caught == 4, "unblocked: its handler runs");
+    signal(SIGPIPE, SIG_DFL);
+    if (copy >= 0)
+        close(copy);
+    close(ends[1]);
+
+    /* Sockets: a connection this end has shut (shutdown SHUT_WR) - send
+     * after it is a broken pipe on Linux too - if this program may make
+     * sockets at all. */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0)
+        return;
+    struct sockaddr_in here;
+    memset(&here, 0, sizeof here);
+    here.sin_family = AF_INET;
+    here.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof here;
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    int a = -1;
+    if (bind(l, (struct sockaddr *)&here, sizeof here) == 0 && listen(l, 1) == 0 &&
+        getsockname(l, (struct sockaddr *)&here, &length) == 0 && connect(c, (struct sockaddr *)&here, sizeof here) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0 && shutdown(c, SHUT_WR) == 0, "a connection on 127.0.0.1, shut for writing");
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
+    errno = 0;
+    check(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes_caught == 1, "send on it, SIGPIPE caught: the handler, then EPIPE");
+    errno = 0;
+    check(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes_caught == 1, "send with MSG_NOSIGNAL: EPIPE, no SIGPIPE");
+    errno = 0;
+    check(sendto(c, "x", 1, MSG_NOSIGNAL | MSG_DONTWAIT, NULL, 0) == -1 && errno == EPIPE && pipes_caught == 1,
+          "sendto with MSG_NOSIGNAL | MSG_DONTWAIT: the same");
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_iov = parts;
+    message.msg_iovlen = 2;
+    errno = 0;
+    check(sendmsg(c, &message, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes_caught == 1, "sendmsg with MSG_NOSIGNAL: the same");
+    errno = 0;
+    check(write(c, "x", 1) == -1 && errno == EPIPE && pipes_caught == 2, "write on it: the handler, then EPIPE");
+    signal(SIGPIPE, SIG_IGN);
+    errno = 0;
+    check(send(c, "x", 1, 0) == -1 && errno == EPIPE && pipes_caught == 2, "SIGPIPE ignored: send says EPIPE");
+    signal(SIGPIPE, SIG_DFL);
+    if (a >= 0)
+        close(a);
+    close(c);
+    close(l);
 }
 
 static void job_control(void)
@@ -4715,11 +4820,17 @@ static void pipes_nonblocking(void)
     check(read(ends[0], &one, 1) == 0, "the write end closed: an O_NONBLOCK read says the end (0), not EAGAIN");
     close(ends[0]);
 
-    /* Nobody reading: EPIPE, as a blocking write says. */
+    /* Nobody reading: SIGPIPE and EPIPE, as a blocking write says
+     * (k264-2; it was EPIPE alone) - caught here, or it would end
+     * this program. */
     check(pipe2(ends, O_NONBLOCK) == 0, "another pipe");
     close(ends[0]);
+    signal(SIGPIPE, count_pipe);
+    pipes_caught = 0;
     errno = 0;
-    check(write(ends[1], "x", 1) == -1 && errno == EPIPE, "an O_NONBLOCK write with the read end closed: EPIPE");
+    check(write(ends[1], "x", 1) == -1 && errno == EPIPE && pipes_caught == 1,
+          "an O_NONBLOCK write with the read end closed: SIGPIPE, then EPIPE");
+    signal(SIGPIPE, SIG_DFL);
     close(ends[1]);
     errno = 0;
     check(pipe2(ends, 0x40000000) == -1 && errno == EINVAL, "pipe2 with a flag it does not know: EINVAL");
@@ -5631,6 +5742,7 @@ int main(int argc, char **argv)
     for_rust_std();
     job_control();
     broken_pipes();
+    broken_pipe_ends();
     child_stop_signals();
     signal_infos();
     signal_queues();
