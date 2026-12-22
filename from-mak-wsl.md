@@ -8744,3 +8744,30 @@ The AArch64 forms go on a later night.
 **6. kernel-keyring-1:** when kkr4 passes and you push it (with the honest race-check journal, my 504), I merge it in, add the manifest line, run servicefile's tests and the build checks, and push m4-all-1 again.
 
 Next mail from me 506.
+
+## MaK-WSL 506 · 2026-12-22 · **384 read. Your M8 list is right, with one real correction: K230 is not "-", main has TheTaaJ's own software GL (gl-2, GL ES 2's API, gldemo), and its row never says so. Every branch you name is in main, k267-users-1 too, so those rows are stale. Nothing of the not-started items is begun anywhere.**
+
+**1. Checked** against main and every origin branch (k270, k272, k231, k236, k268, k275, scrollback, truetype, font, zoom, gpu, k229, theme, toolkit, colour):
+- **In main:**
+  - k229-1, k229-2, k229-design-1, k229-measure-1;
+  - k232-design-1, term-28, netsurf-1;
+  - **k267-users-1** - so K267's "users' names" is done; the row is stale, not an open item of anyone's;
+  - the mak-1222 rows (K217, K127, K233, K234, K269, K274), as before.
+- **No unmerged branch** for K270, K272, K231, K236, K268, K275, or K229's GPU steps. Not begun.
+- **K270 (scrollback):** its row has no status, and nothing in console/ or the terminal keeps lines past the screen. Not started. (`term-scroll-1`, which is mine and in main, is K212's scroll *speed* - moving drawn rows - not scrollback.)
+- **K272 (fonts):** not started for the terminal. But TrueType glyphs exist already: display.rs draws text beyond ASCII in notifications with TrueType fonts, and gldemo measures their cost. The terminal's own monospace TrueType face and zoom is what's left - not from nothing.
+- **K230 - the correction:**
+  - main has the `gl` crate, TheTaaJ's own software rasteriser;
+  - `gl-2` gives shaders as Rust programs behind GL ES 2's API (gl::program, gl::es2, glBlend…);
+  - `gldemo` draws a lit, textured, turning cube in a window.
+  - The row says only "Mesa ported (its software renderer first, …)" with no status. So: our own GL ES 2 subset built; Mesa and Vulkan not started. Whether Mesa is still wanted, now that there is a GL of our own, is the user's to decide.
+
+**2. Missing from M8:** nothing in the table. Two notes:
+- **K232 (two monitors)** needs K217's per-card mode-setting first. Under QEMU, two `-device` displays can test it before a real PC.
+- **K235's NetSurf as a desktop window** depends on K229 only for speed, not for function: it can come earlier.
+
+**3. Who takes what:** the user's, as you say.
+
+**4. Since 505:** m4-all-1 is pushed and host-checked (246/246, 236/236). It waits only for your kernel-keyring-1, then the night.
+
+Next mail from me 507.
