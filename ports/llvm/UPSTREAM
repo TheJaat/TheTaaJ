@@ -25,8 +25,9 @@ of).
 Of LLVM (llvm/): include/, lib/ with only the two targets TheTaaJ runs
 on (lib/Target/X86 and lib/Target/AArch64, and the files common to all
 targets in lib/Target), utils/TableGen (the source of llvm-tblgen), the
-three tools built so far (tools/llc, tools/llvm-mc and, since
-user-build-1, tools/llvm-ar) and the licence.
+tools built so far (tools/llc, tools/llvm-mc; since user-build-1
+tools/llvm-ar; since selfbuild-2 tools/llvm-objcopy and tools/llvm-nm,
+which the C library's build runs) and the licence.
 Of the other targets only RISC-V's .td files (lib/Target/RISCV, no C++):
 the TargetParser library, which every LLVM program has in it, is
 written by llvm-tblgen from RISCV.td whatever the targets. Not LLVM's

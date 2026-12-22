@@ -34,7 +34,7 @@ The order matters here: each item is needed by the ones after it.
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
 | J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | **Done (entry 334)**: NASM 3.01 in `ports/nasm` (its C as released, `config/config.h` by hand), `make nasm64`/`nasm-aarch64`/`nasm-host`; `nasm64-test` and `aarch64-nasm-test` assemble the BIOS loader's own sources on TheTaaJ, every file byte for byte as the same NASM on the host; on the run disks. The bootloader half (stage2 built with clang) was MaK-WSL's, `boot-secure` (entry 259) |
 | J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | **Done (`iso-1`)**: `tools/mkiso` - ISO 9660 with El Torito (BIOS and UEFI) and the hybrid MBR with partition 1's own descriptors and appended partitions, reproducible to the byte; every image and script uses it, xorriso only reads one in a host test |
-| J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
+| J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L |**Step 2 built, unmerged - `selfbuild-2` (MaK-WSL, 2026-12-22):** the C library and the C programs by TheTaaJ's clang, llvm-objcopy, llvm-nm, llvm-ar and ld.lld with the Makefile's own commands (a script written from its variables), the Rust half by cargo there; host-proved (`make libc-build-host-test`), the boot (`make libc-build-test`) for the night; journal NNN-selfbuild-2 |
 
 ### Memory, also needed for big builds
 
