@@ -3313,7 +3313,7 @@ To try it by hand (`damage-1`), damage a file's block on the host with the machi
     tfstool copies DISK            # once: the volume keeps copies from now on
     tfstool damage DISK d/kept.txt # one byte of its inode block flipped; its copy kept
 
-Then boot, and type `scrub`, or read the file. `tfstool damage` refuses a volume without copies (nothing could mend the block) and an encrypted one.
+Then boot, and type `scrub`, or read the file. `tfstool damage` refuses a volume without copies (nothing could mend the block) and an encrypted one. It reads the volume to find the file, and TaajFS mends a damaged block as it reads it, on the host too: damaging a second file, or reading it with any tfstool command, mends a block damaged earlier on the way to it, if it lies on that way (the directory above both, say).
 
 ### Read more
 

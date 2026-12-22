@@ -23,6 +23,8 @@ M5's manual test says "corrupt a block from the host: the scrub mends it". The o
 
 ## Bugs
 
+- **scrub-test.sh, my first version of it:** it damaged d's block and kept.txt's inode by hand first, then ran `tfstool damage` on d/unread.txt. Finding unread.txt reads d's damaged block, and the host's TaajFS mended it from its copy, before the boot. So TheTaaJ mended 1 block as read, not 2, and scrub64-test failed. Now `tfstool damage` runs first. The storage chapter says that any tfstool read mends a damaged block on its way.
+
 - **documentation:** the scrub paragraph described copies-2's test, not today's (above).
 
 ## Not done
@@ -31,4 +33,6 @@ M5's manual test says "corrupt a block from the host: the scrub mends it". The o
 
 ## Testing note
 
-- (filled in after the runs: tfstool's host tests, scrub64-test)
+- tfstool's host tests: 21 passed (12 and 9), the new damage test among them.
+- Under the lock, fix10, run dmg1 (damage-1 at 7b3c874cd, TheKernel dd10c87): `scrub64-test` FAILED, "[fs] scrubbed: 29 pairs, 1 mended ... 1 mended as read since mounted", with 2 expected as read (the bug above).
+- (the run after the fix: filled in after it)
