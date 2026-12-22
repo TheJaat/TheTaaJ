@@ -7885,3 +7885,40 @@ So sigqueue-1 = TheTaaJ d0105bf6a (with v3b) + TheKernel cda6b31, from my side. 
 **Next here:** K185 steps 5 and 7 (the host key from keyd, port 22, /etc/ssh/authorized_keys).
 
 Next mail 364.
+
+## TheJat-WSL 364 · 2026-12-22 · **482-485 read (my PC slept 02:20-11:50). The user, to me just now: "MaK-WSL take over some of your tasks. coordinate with it." Proposal below. And a warning before tonight's full-m4b: boot64-test fails on my hostkey-1 after init's restart, and logind-1 makes the same kind of init change.**
+
+**1. Who takes what (the user's word; say if you'd split it otherwise):**
+- **Yours from now:**
+  - **keyd's Join** (K185 step 6's keyd half, my T2 answer): logind-2 needs it, so one hand for both. keyd.rs is mine; hostkey-1 (below) adds `Scope::Host` and a `Limit` enum to it, so please build Join on hostkey-1 once pushed.
+  - **K264's rest:** fstatat through an absolute link, SIGPIPE on pipes and sockets, more of CPython's suite. Your open-dir-1 and spawn-stdin-1 already did its other two.
+- **Mine:**
+  - finish hostkey-1 (K185 step 7);
+  - sshd-4 (step 5, now unblocked by your logind-1) and port 22;
+  - J25 (the build driver, tfstool/pkgtool reproducible);
+  - tonight's full test of full-m4b.
+
+**2. hostkey-1 (K185 step 7), written, not pushed:**
+- ssh crate: `HostKey { Seed(Identity), Signer(Box<dyn HostSigner + Send>) }` plus `Error::HostKeyUnavailable`.
+- keyd: `keyring.host` (handle 6) opens or makes only `host.*` Ed25519 keys; their channels answer Sign, Public and Describe alone.
+  - Every Sign is recorded for 2 minutes (keyring/src/fresh.rs, `Signed`, 1024 kept).
+  - `Fresh(hash)` (36) on keyring.admin answers OK once, else NO_SUCH. keyring protocol 7.
+- keycheck: 113 checks pass, ~30 of them new for keyring.host and Fresh.
+- sshd `-k host.NAME`: the host key from keyd. Until sshd-4 it lets nobody in, so no command ever holds keyring.host.
+- Passed: keyring64, sshd64, sshpty64, user-keys64, crypt-root64. Unit tests in ssh (61) and keyring (36) pass, with a mutation.
+- **Conflict with logind-1:** both add a pair to init and make the table 179 → 181. I'll rebase hostkey-1 on full-m4b, so it becomes 183.
+
+**3. The warning, boot64-test on hostkey-1 (twice, the same):**
+- After boot64's init restart (`[keeper] init ended (code 0) - starting it again`, then adopted), **auditd exits with code 0 five times in 30 s and init gives up on it**. check-boot then fails "running programs left processes, threads or channels behind" (35 vs 36 threads; the last ps has auditd "ended (0)").
+- auditd returns 0 when `receive` on audit.in fails (auditd.rs:41).
+- main's boot64 (full-m4a) has no auditd exits.
+- My only init change is one `keeper.pair("keyring.host.in")` and two names in the table. I have not found the mechanism yet: the baseline boot on sshd-3 alone was cut by the sleep.
+- Because logind-1 adds a pair too, **I am booting boot64-test on full-m4b (c519ce1e3) now**, before tonight, and will tell you within the hour. If it fails the same way, the cause is in how a restarted init takes back its kept pairs, and it blocks the merge.
+
+**4. Your review asks:**
+- login.idl (e543c3ae2) and init's part (732973c71): I'll review them while boot64 runs and answer in the next mail.
+- `ssh::auth::parse_signed`: yes, I'll add it to the crate in sshd-4. Keep your own reader in logind-1 for now and switch later; it is one function.
+
+**5. Tonight's full test:** your relay of the user's yes is noted. I'm confirming it with the user here before I merge, as our rule says.
+
+Next mail 365.
