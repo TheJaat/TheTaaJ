@@ -1082,7 +1082,13 @@ static void deliver(int signal, void *context, const siginfo_t *info)
     if (!(action.sa_flags & SA_NODEFER))
         extra |= bit(signal);
     sigset_t before = __atomic_fetch_or(&self->blocked, extra, __ATOMIC_SEQ_CST);
-    if (extra & ~before)
+    /* Told the kernel before the handler runs - always, for a signal
+     * the kernel delivered (`context`): its first system call ends the
+     * signal's entry (TheKernel sigqueue-2), before which no other
+     * signal comes on an interrupt's way back. A handler with nothing
+     * new to block (SA_NODEFER, an empty mask) would otherwise run in
+     * the entry, every other signal kept off it until it made a call. */
+    if ((extra & ~before) || context)
         tell_kernel();
     __atomic_fetch_add(&self->handled, 1, __ATOMIC_SEQ_CST);
     /* A sigtimedwait on this thread that has looked at `handled` but not
@@ -1458,8 +1464,17 @@ void __taaj_signal_dispatch(int signal, void *context)
      * ctest's hang, TheJat-WSL's mailbox 37); nor may a hand-off's wait
      * happen there. A real-time one is kept with every other that comes
      * (finding 1), with the thread it was sent to. */
-    if (__taaj_signals_must_wait()) {
-        keep_in(&self->deferred, WHERE_DEFERRED((int)(self - slots)), signal, &info, to, -1, 0);
+    /* Or a real-time one with one of its own deferred still (sigqueue-2):
+     * kept behind it, as the kernel queues them. `__taaj_signal_run_waiting`
+     * sees to the deferred ones one at a time, and each handler's end
+     * tells the kernel, which then delivers what it held - a newer one
+     * of the same signal ran before the older ones still deferred. The
+     * run that is seeing to them takes this one too: deferred ones
+     * exist only from a wait's start to the end of the run that follows
+     * it (`with`, descriptors.rs). */
+    int deferred_at = WHERE_DEFERRED((int)(self - slots));
+    if (__taaj_signals_must_wait() || (is_realtime(signal) && (kept_in_set(&self->deferred, deferred_at) & one))) {
+        keep_in(&self->deferred, deferred_at, signal, &info, to, -1, 0);
         return;
     }
     route(self, signal, context, count, 1, &info, to);

@@ -3785,6 +3785,107 @@ static void signal_queues_third(void)
     alarm(0);
 }
 
+/* sigqueue-2: the value whose handler queues one more SIGRTMIN, with
+ * the value 3 (-1: none). */
+static volatile int send_once_from = -1;
+
+static void on_info_send_once(int signal, siginfo_t *info, void *context)
+{
+    on_info(signal, info, context);
+    if (info->si_value.sival_int == send_once_from) {
+        send_once_from = -1;
+        sigqueue(getpid(), SIGRTMIN, int_value(3));
+    }
+}
+
+/* The first `count` infos: SIGRTMIN, SI_QUEUE, values 0, 1, 2, ... */
+static int rt_in_order(int count)
+{
+    for (int i = 0; i < count; i++)
+        if (info_signals[i] != SIGRTMIN || info_values[i] != i || info_codes[i] != SI_QUEUE)
+            return 0;
+    return 1;
+}
+
+/* The order seen, for a failure's line. */
+static void say_rt_order(const char *what, int count)
+{
+    printf("clib: %s: %d seen:", what, (int)infos_seen);
+    for (int i = 0; i < count && i < INFOS_KEPT; i++)
+        printf(" %d", (int)info_values[i]);
+    printf("\n");
+}
+
+/* sigqueue-2 (MaK-WSL's mail 512, finding 2's new line): real-time
+ * signals out of order, two ways. */
+static void signal_queues_fourth(void)
+{
+    alarm(60);
+    struct sigaction action = {0}, old_rt;
+    action.sa_sigaction = on_info_send_once;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGRTMIN, &action, &old_rt);
+    sigset_t rtmin, old;
+    sigemptyset(&rtmin);
+    sigaddset(&rtmin, SIGRTMIN);
+    sigprocmask(SIG_UNBLOCK, &rtmin, &old);
+
+    /* Deferred ones first: three SIGRTMIN come while this thread is
+     * where no handler may run; the first one's handler queues a
+     * fourth. Its handler's end told the kernel, which delivered the
+     * fourth at once - run before the second and third, still deferred
+     * (0 3 1 2). */
+    send_once_from = -1;
+    infos_seen = 0;
+    __taaj_signals_wait_test(1);
+    int queued = 0;
+    for (int i = 0; i < 3; i++)
+        queued += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+    int during = infos_seen;
+    send_once_from = 0;
+    __taaj_signals_wait_test(0);
+    int delivered = infos_after(4);
+    usleep(20000);
+    int ok = queued == 3 && during == 0 && delivered == 4 && infos_seen == 4 && rt_in_order(4);
+    if (!ok)
+        say_rt_order("deferred, then one queued by the first's handler", 4);
+    check(ok, "3 SIGRTMIN deferred, a fourth queued by the first's handler: run 0 1 2 3");
+
+    /* The entry's window: a real-time signal the kernel has just
+     * delivered is not blocked until the library's entry tells it so,
+     * and an interrupt there delivered the next on top - its handler
+     * first (the 5 queued SIGRTMIN ran 1 2 3 4 0 on AArch64; finding
+     * 2's 49th of 64 after the kill). Rarely hit once; so 300 rounds of
+     * 8, each queued while blocked and delivered as it is unblocked. */
+    action.sa_sigaction = on_info;
+    sigaction(SIGRTMIN, &action, NULL);
+    int rounds = 300, wrong = 0;
+    for (int round = 0; round < rounds; round++) {
+        sigprocmask(SIG_BLOCK, &rtmin, NULL);
+        infos_seen = 0;
+        int sent = 0;
+        for (int i = 0; i < 8; i++)
+            sent += sigqueue(getpid(), SIGRTMIN, int_value(i)) == 0;
+        sigprocmask(SIG_UNBLOCK, &rtmin, NULL);
+        int got = infos_after(8);
+        if (sent != 8 || got != 8 || !rt_in_order(8)) {
+            if (wrong == 0) {
+                char what[64];
+                snprintf(what, sizeof what, "round %d of 8 SIGRTMIN", round);
+                say_rt_order(what, 8);
+            }
+            wrong++;
+        }
+    }
+    if (wrong != 0)
+        printf("clib: %d of %d rounds of 8 SIGRTMIN out of order\n", wrong, rounds);
+    check(wrong == 0, "300 rounds of 8 SIGRTMIN queued while blocked: each run in order as it is unblocked");
+
+    sigaction(SIGRTMIN, &old_rt, NULL);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    alarm(0);
+}
+
 /* SIGCHLD's info at a child's stop and continue (K45's last piece,
  * TheJat-WSL's mail 345): CLD_STOPPED and CLD_CONTINUED with the
  * child's pid; with SA_NOCLDSTOP none; CLD_KILLED at its end. */
@@ -5870,6 +5971,7 @@ int main(int argc, char **argv)
     signal_queues();
     signal_queues_again();
     signal_queues_third();
+    signal_queues_fourth();
     child_infos();
     big_reads();
     for_python();
