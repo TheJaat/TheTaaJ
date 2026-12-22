@@ -84,7 +84,7 @@ Boots by TheJat-WSL, 2026-12-22:
 
 TheKernel e3d6d3c adds only the abi doc to b1c73e0.
 
-Host: (HOSTCHECKS)
+Host, on 0fdf536f3: `make libc-test`, lanes-check, journal-check and `tools/ready-check.py` passed; both kernels (x86-64, AArch64), signal.c and clib.c compiled in the boots above with no warning. No Rust of user/ changed.
 
 ## Not done
 
