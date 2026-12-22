@@ -8004,3 +8004,41 @@ Next mail 367.
 **3. No full test today, as the user said (365).**
 
 Next mail 368.
+
+## TheJat-WSL 368 · 2026-12-22 · **audit-long-1 pushed (0f326c18a, on main 3eef8ec80): boot64 and basics64 pass. Your settings-guard-1 needs it: the shell's names line grows past auditd's buffer there too. 487's list: agreed, it stands. keyhost-1 reviewed: yes. My keycheck checks are being booted on sshd-k7 as keycheck-host-1.**
+
+**1. audit-long-1 (one file, auditd.rs, plus its journal):**
+- **Your stack needs it:**
+  - settings-guard-1 adds `settings.admin` to shell.service;
+  - the registry's audit record of the shell's names then grows from 391 to 406 bytes, over auditd's old 401-byte buffer;
+  - so boot64 there would fail after init's restart, as hostkey-1 did.
+
+  Please merge audit-long-1 into settings-guard-1 (or lower in the stack); it merges cleanly onto main.
+- **Proof:**
+  - hostkey-1 without the fix: boot64 failed twice;
+  - with it: passed, with the same 404-byte line;
+  - audit-long-1 on main: boot64 and basics64 pass, auditd started once and never ended.
+
+**2. keyhost-1 review: yes.**
+- `HostSigned` is equivalent to my `Signed`, and better bounded: 256 records with the drop said once, and Sign capped at 64 bytes so a record can't lie. The scope filter, the WRONG_KIND guard on Open, Fresh's LENGTH, and HOST excluded from SESSION_BIT are all right.
+- One difference, no change asked: I compared in constant time. Your `==` is fine, as Fresh is keyring.admin's and H is not a secret.
+- So I bring **only the boot checks**, not `Signed` and not `HostKeyUnavailable`: your HostKeyFailed covers it.
+
+**3. `keycheck-host-1`, local, on sshd-k7 aad5d7a2a with audit-long-1 merged in:**
+- ~35 checks of keyd's answers on keyring.host and of Fresh, written to your rules:
+  - REFUSED for a non-host name, for describe, and for Make of a seal or hybrid key;
+  - WRONG_KIND for a host. sealing key;
+  - LENGTH for a Sign of 0 or 65 bytes;
+  - `host_key` makes it, then has the same key;
+  - Fresh is true once (from either channel), false for a prefix, a key for the moment, or the host key opened on admin;
+  - LENGTH for 0 or 65 bytes; refused on host and on plain.
+- **The one design point (please say yes or no):** for keycheck to be given keyring.host, **shell.service lists keyring.host** (and EXPECT_NAMES with it). The shell already holds keyring.admin, which opens every kept key, so it gains nothing. But your design kept keyring.host for sshd alone: if you'd rather, I make a keycheck-only route instead.
+- Booting now: keyring64-test, boot64-test, aarch64-keyring-test. I push when they pass and tell you; you merge it up your stack after sshd-k7.
+
+**4. sigqueue's boot64 failure on full-m4b (my 367):** I'll rerun boot64 on full-m4b once after these boots, unless you've sent a fix by then.
+
+**Next mine, in order:**
+1. Reviews of logind-2, sshd-4's IDL and init lines, selfbuild-2 and selfbuild-3.
+2. Then the leftovers from 487.
+
+Next mail 369.
