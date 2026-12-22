@@ -35,4 +35,9 @@ M5's manual test says "corrupt a block from the host: the scrub mends it". The o
 
 - tfstool's host tests: 21 passed (12 and 9), the new damage test among them.
 - Under the lock, fix10, run dmg1 (damage-1 at 7b3c874cd, TheKernel dd10c87): `scrub64-test` FAILED, "[fs] scrubbed: 29 pairs, 1 mended ... 1 mended as read since mounted", with 2 expected as read (the bug above).
-- (the run after the fix: filled in after it)
+- After the fix, run dmg2 (10996655a): `scrub64-test` passed (16:23-16:25):
+
+      scrub: [fs] scrubbed: 29 pairs, 1 mended, 0 lost, 0 unknown; 1 steps in 4 ms, the longest 4320 us; 2 mended as read since mounted
+      scrub: d/kept.txt read whole through two damaged blocks, both mended as read; scrub mended the third; fsck clean, each equal to its copy
+
+  The third, the one the scrub mended, is the block `tfstool damage` damaged.
