@@ -44,6 +44,8 @@ pub mod station;
 mod test_ap;
 #[cfg(test)]
 mod tests_sim;
+#[cfg(test)]
+mod tests_station;
 
 /// A MAC address.
 pub type Mac = [u8; 6];
