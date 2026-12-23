@@ -44,6 +44,9 @@ struct Node {
 }
 
 struct State {
+    /// How many pauses make a tick (10 ms) of playing and recording
+    /// (k239-lead-1: a 10 ms lead is fed more often than once a tick).
+    parts: u32,
     gctl: u32,
     /// Ticks until the link comes out of reset once GCTL.CRST is set.
     reset_delay: u64,
@@ -149,7 +152,7 @@ impl State {
         if self.input.ctl & reg::sd::CTL_RUN == 0 {
             return;
         }
-        let bytes = u64::from(bytes_per_second(self.input.fmt).expect("a format the crate makes") / 100);
+        let bytes = u64::from(bytes_per_second(self.input.fmt).expect("a format the crate makes") / 100 / self.parts);
         for _ in 0..bytes {
             let mut at = self.input.lpib;
             let mut entry = 0;
@@ -178,7 +181,7 @@ impl State {
         }
         let rate = if self.fmt & 1 << 14 != 0 { 44_100 } else { 48_000 };
         let channels = u32::from(self.fmt & 0xF) + 1;
-        let bytes = rate * channels * 2 / 100;
+        let bytes = rate * channels * 2 / 100 / self.parts;
         for _ in 0..bytes {
             // Which buffer the position is in, by the BDL.
             let mut at = self.lpib;
@@ -365,6 +368,7 @@ fn mixer_codec() -> Vec<Node> {
 
 fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
     Sim(Rc::new(RefCell::new(State {
+        parts: 1,
         gctl: reg::GCTL_RUN,
         reset_delay: 3,
         reset_at: None,
@@ -510,6 +514,8 @@ fn taken_too_late_the_oldest_is_lost_and_counted() {
 #[test]
 fn it_plays_and_records_at_once() {
     let sim = machine(qemu_micro(), 1 + 8 + 1 + 8);
+    // Fed four times a tick: the 10 ms lead is a tick (k239-lead-1).
+    sim.0.borrow_mut().parts = 4;
     let mut p = player_with_input(&sim, 9).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
     p.record(format(22_050, 1).unwrap()).unwrap();
@@ -517,7 +523,7 @@ fn it_plays_and_records_at_once() {
     let mut fed = 0;
     let mut taken = Vec::new();
     let mut buffer = vec![0u8; 4096];
-    for _ in 0..40 {
+    for _ in 0..160 {
         fed += p.feed(&sound[fed..]);
         p.poll().unwrap();
         p.controller.bus().pause();
@@ -525,8 +531,8 @@ fn it_plays_and_records_at_once() {
         taken.extend_from_slice(&buffer[..n]);
     }
     assert!(sim.0.borrow().played[..20_000].iter().all(|&b| b == 0x5A), "played");
-    // 22.05 kHz mono: 441 bytes a tick, 40 ticks.
-    assert!(taken.len() >= 40 * 441 - 4 && taken.iter().enumerate().all(|(n, &b)| b == heard(n as u64)), "recorded");
+    // 22.05 kHz mono: 441 bytes a tick (110 a quarter), 40 ticks.
+    assert!(taken.len() >= 160 * 110 - 4 && taken.iter().enumerate().all(|(n, &b)| b == heard(n as u64)), "recorded");
 }
 
 fn player(sim: &Sim) -> Result<Player<Sim>, Failure> {
@@ -692,6 +698,8 @@ fn a_codec_that_does_not_answer_is_an_error_not_a_hang() {
 #[test]
 fn what_is_fed_is_played_in_order_then_silence() {
     let sim = machine(qemu_output(), 1 + 8); // the BDL and 8 buffers: 32 KiB
+    // Fed four times a tick: the 10 ms lead is a tick (k239-lead-1).
+    sim.0.borrow_mut().parts = 4;
     let mut p = player(&sim).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
     let sound: Vec<u8> = (0..100_000u32).map(|i| (i * 7 + i / 300) as u8).collect();
@@ -702,7 +710,7 @@ fn what_is_fed_is_played_in_order_then_silence() {
         p.poll().unwrap();
         p.controller.bus().pause();
         ticks += 1;
-        assert!(ticks < 1000, "it never finished");
+        assert!(ticks < 4000, "it never finished");
     }
     assert!(p.ring().played >= sound.len() as u64, "nothing pending means all of it played");
     // The silence after it is not waited for: pending stays 0.
@@ -714,8 +722,10 @@ fn what_is_fed_is_played_in_order_then_silence() {
     let played = sim.0.borrow().played.clone();
     assert!(played.len() >= sound.len());
     assert!(played[..sound.len()] == sound[..], "the samples came out as they went in");
-    // 100000 bytes at 176400 a second: 57 ticks, a few more to start.
-    assert!((57..70).contains(&ticks), "{ticks} ticks");
+    // 100000 bytes at 176400 a second: 57 ticks (228 quarters), a few
+    // more to start.
+    assert!((227..240).contains(&ticks), "{ticks} quarter ticks");
+    assert_eq!(p.underruns, 0, "fed four times a tick, the 10 ms lead holds");
 }
 
 /// Fed too slowly: the controller plays silence, never a ring-old
@@ -727,8 +737,8 @@ fn starved_it_plays_silence_and_then_what_comes() {
     let sim = machine(qemu_output(), 1 + 16);
     let mut p = player(&sim).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
-    let first = vec![0x11u8; 3000];
-    assert_eq!(p.feed(&first), 3000);
+    let first = vec![0x11u8; 1500];
+    assert_eq!(p.feed(&first), 1500);
     // Too little to start on its own: nothing plays until it is begun.
     for _ in 0..3 {
         p.poll().unwrap();
@@ -740,25 +750,25 @@ fn starved_it_plays_silence_and_then_what_comes() {
         p.poll().unwrap();
         p.controller.bus().pause();
     }
-    let second = vec![0x22u8; 3000];
+    let second = vec![0x22u8; 1500];
     let fed_at = sim.0.borrow().played.len();
-    assert_eq!(p.feed(&second), 3000);
+    assert_eq!(p.feed(&second), 1500);
     for _ in 0..30 {
         p.poll().unwrap();
         p.controller.bus().pause();
     }
     let played = sim.0.borrow().played.clone();
-    assert!(played[..3000].iter().all(|&b| b == 0x11));
-    let gap = &played[3000..];
+    assert!(played[..1500].iter().all(|&b| b == 0x11));
+    let gap = &played[1500..];
     let start = gap.iter().position(|&b| b != 0).expect("the second sound was played");
     assert!(start > 0, "silence between them");
-    assert!(gap[start..start + 3000].iter().all(|&b| b == 0x22), "the second sound whole");
-    assert!(gap[start + 3000..].iter().all(|&b| b == 0), "then silence, not the ring again");
+    assert!(gap[start..start + 1500].iter().all(|&b| b == 0x22), "the second sound whole");
+    assert!(gap[start + 1500..].iter().all(|&b| b == 0), "then silence, not the ring again");
     // Once fed, the second sound waits only for the segment it is put
     // ahead of the controller (AHEAD_OF_CONTROLLER, 1 KiB) and the tick
     // the simulated controller plays at once - not a quarter of the
     // ring, nor (K239) three ticks of silence kept ahead.
-    let waited = 3000 + start - fed_at;
+    let waited = 1500 + start - fed_at;
     assert!(waited <= 4 * 1764, "it was heard {waited} bytes after it was fed");
 }
 
@@ -775,22 +785,24 @@ fn the_ring_counts_what_is_played_round_its_end() {
     assert_eq!(ring.at(), 900);
 }
 
-/// K239: no more is taken than the lead - 20 ms, 3528 bytes at 44.1 kHz
-/// stereo - and once that much is in, the stream starts on its own.
+/// K239: no more is taken than the lead - 10 ms (k239-lead-1), 1764
+/// bytes at 44.1 kHz stereo - and once that much is in, the stream
+/// starts on its own.
 #[test]
 fn what_is_taken_is_bounded_by_the_lead_and_starts_the_stream() {
     let sim = machine(qemu_output(), 1 + 16);
+    sim.0.borrow_mut().parts = 4;
     let mut p = player(&sim).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
-    assert_eq!(p.lead(), 3528);
+    assert_eq!(p.lead(), 1764);
     let sound = vec![0x33u8; 20_000];
-    assert_eq!(p.feed(&sound), 3528, "the lead and no more");
+    assert_eq!(p.feed(&sound), 1764, "the lead and no more");
     assert_eq!(p.feed(&sound), 0, "nothing more until the controller moves");
     assert!(!p.running());
     p.poll().unwrap();
     assert!(p.running(), "a lead's worth starts it");
-    p.controller.bus().pause(); // a tick: 1764 bytes played
-    assert_eq!(p.feed(&sound), 1764, "room as it plays");
+    p.controller.bus().pause(); // a quarter tick: 441 bytes played
+    assert_eq!(p.feed(&sound), 441, "room as it plays");
     assert_eq!(p.underruns, 0);
 }
 
@@ -802,8 +814,8 @@ fn an_underrun_lengthens_the_lead_up_to_its_most() {
     let sim = machine(qemu_output(), 1 + 32);
     let mut p = player(&sim).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
-    let piece = vec![0x44u8; 3528];
-    assert_eq!(p.feed(&piece), 3528);
+    let piece = vec![0x44u8; 1764];
+    assert_eq!(p.feed(&piece), 1764);
     p.poll().unwrap();
     // Starved within the first 100 ms (two ticks played): the device
     // filling its own buffer, not counted.
@@ -811,7 +823,7 @@ fn an_underrun_lengthens_the_lead_up_to_its_most() {
         p.controller.bus().pause();
     }
     assert!(p.feed(&piece) > 0);
-    assert_eq!((p.underruns, p.lead()), (0, 3528));
+    assert_eq!((p.underruns, p.lead()), (0, 1764));
     let mut leads = Vec::new();
     for _ in 0..12 {
         // Starved for long past the grace: the controller passes all of it.
@@ -822,8 +834,51 @@ fn an_underrun_lengthens_the_lead_up_to_its_most() {
         leads.push(p.lead());
     }
     assert_eq!(p.underruns, 12);
-    assert_eq!(&leads[..3], &[5292, 7056, 8820], "10 ms more each time");
+    assert_eq!(&leads[..3], &[3528, 5292, 7056], "10 ms more each time");
     assert_eq!(*leads.last().unwrap(), 17640, "100 ms at most");
+    assert_eq!(p.lead_most, 17640);
+}
+
+/// k239-lead-1: a lead that grew steps back, 10 ms for each RELAX_MS
+/// (5 s) of sound played with no underrun, to LEAD_MS and no shorter;
+/// the longest it was stays in `lead_most`.
+#[test]
+fn a_lead_that_grew_steps_back_after_steady_playing() {
+    let sim = machine(qemu_output(), 1 + 32);
+    sim.0.borrow_mut().parts = 4;
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let sound = vec![0x55u8; 4096];
+    let step = |p: &mut Player<Sim>, n: u32| {
+        for _ in 0..n {
+            p.feed(&sound);
+            p.poll().unwrap();
+            p.controller.bus().pause();
+        }
+    };
+    step(&mut p, 60); // past the start's grace, fed in time
+    assert_eq!((p.underruns, p.lead()), (0, 1764));
+    // Two stalls: 30 ms.
+    for _ in 0..2 {
+        for _ in 0..60 {
+            p.controller.bus().pause();
+        }
+        step(&mut p, 1);
+    }
+    assert_eq!((p.underruns, p.lead()), (2, 5292));
+    // Just short of 5 s steady (500 ticks, 2000 quarters): still 30 ms.
+    step(&mut p, 1990);
+    assert_eq!(p.lead(), 5292, "not yet");
+    step(&mut p, 20);
+    assert_eq!(p.lead(), 3528, "a step back after 5 s");
+    step(&mut p, 2010);
+    assert_eq!(p.lead(), 1764, "and another");
+    step(&mut p, 4020);
+    assert_eq!(p.lead(), 1764, "never shorter than LEAD_MS");
+    assert_eq!((p.underruns, p.lead_most), (2, 5292));
+    // The next sound starts anew: its own longest.
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    assert_eq!((p.underruns, p.lead(), p.lead_most), (0, 1764, 1764));
 }
 
 /// K239: the output's BDL is in segments of a quarter page, each one

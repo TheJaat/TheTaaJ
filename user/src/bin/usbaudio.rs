@@ -128,6 +128,8 @@ struct Driver {
     page: usize,
     /// When the bus last answered (or the first batch went), in ticks.
     heard_at: u64,
+    /// The last sound's, for LATENCY once it has ended (k239-lead-1).
+    last: audio::Latency,
 }
 
 fn answer(to: Handle, reply: &[u8]) {
@@ -140,6 +142,35 @@ impl Driver {
         let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return 0 };
         let ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
         (u64::from(speaker.sound.rate) * ms / 1000) as usize
+    }
+
+    /// LATENCY's answer for the stream now (k239-lead-1), in
+    /// microseconds; the last sound's if none is playing.
+    fn latency(&self) -> audio::Latency {
+        let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return self.last };
+        let rate = u64::from(speaker.sound.rate.max(1));
+        let us = |frames: u64| u32::try_from(frames * 1_000_000 / rate).unwrap_or(u32::MAX);
+        let ms_of = |underruns: u32| (LEAD_MS + LEAD_STEP_MS * u64::from(underruns)).min(LEAD_MOST_MS) as u32 * 1000;
+        let a = stream.ahead;
+        let (least, most, average) = if a.3 > 0 { (us(a.0), us(a.1), us(a.2 / a.3)) } else { (0, 0, 0) };
+        audio::Latency {
+            playing: true,
+            // The lead only grows here (one step an underrun).
+            lead: ms_of(stream.underruns),
+            lead_most: ms_of(stream.underruns),
+            underruns: stream.underruns,
+            ahead_least: least,
+            ahead_most: most,
+            ahead_average: average.clamp(least, most),
+            ahead_count: u32::try_from(a.3).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The stream about to end: kept for LATENCY.
+    fn keep_latency(&mut self) {
+        if self.stream.is_some() {
+            self.last = audio::Latency { playing: false, ..self.latency() };
+        }
     }
 
     /// Frames ahead of the speaker: queued here, and in flight.
@@ -157,6 +188,7 @@ impl Driver {
     /// The stream ended (STOP, or the speaker gone): held answers given
     /// `status`. What is in flight goes on, and is answered by the bus.
     fn end(&mut self, status: u8) {
+        self.keep_latency();
         if let Some(stream) = self.stream.take() {
             for held in [stream.held, stream.draining].into_iter().flatten() {
                 answer(held, &[status]);
@@ -288,6 +320,7 @@ impl Driver {
             };
             println!("[usbaudio] played {} bytes{delay}", stream.given);
             let drained = stream.draining.take();
+            self.keep_latency();
             self.stream = None;
             if let Some(to) = drained {
                 answer(to, &[audio::OK]);
@@ -303,6 +336,13 @@ impl Driver {
             }
         };
         match request.split_first() {
+            Some((&audio::LATENCY, [])) => {
+                if let Some(to) = reply_to {
+                    let mut reply = [0u8; 1 + audio::Latency::BYTES];
+                    reply[1..].copy_from_slice(&self.latency().encode());
+                    answer(to, &reply);
+                }
+            }
             Some((&audio::INFO, [])) => {
                 let text = match &self.speaker {
                     Some(s) => alloc::format!(
@@ -503,7 +543,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0 };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default() };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

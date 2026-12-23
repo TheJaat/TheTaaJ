@@ -868,11 +868,19 @@ pub struct Player<B: Bus> {
     per_second: u32,
     /// How far ahead of the controller what is fed may be, in bytes:
     /// `feed` takes no more (K239). Starts at `LEAD_MS`, and grows by
-    /// `LEAD_STEP_MS` with each underrun, to `LEAD_MOST_MS`.
+    /// `LEAD_STEP_MS` with each underrun, to `LEAD_MOST_MS`; after
+    /// `RELAX_MS` played with none, it is a step shorter again
+    /// (k239-lead-1), down to `LEAD_MS`.
     lead: u32,
     /// Underruns since `start`: the controller caught up with what was
     /// fed while the sound went on.
     pub underruns: u32,
+    /// The longest the lead was since `start`, in bytes (k239-lead-1:
+    /// for the driver's line, as the lead may have grown and shrunk).
+    pub lead_most: u32,
+    /// Where the controller was at the last underrun or the last step
+    /// back: the lead steps back once `RELAX_MS` more is played.
+    steady_since: u64,
     /// Bytes played and made silent again behind the controller.
     cleared: u64,
     /// Asked to start whatever is fed so far (`begin`).
@@ -883,16 +891,25 @@ pub struct Player<B: Bus> {
 
 /// How far ahead of the controller sound is kept at first, in
 /// milliseconds: the delay from a sample's arrival to its being read
-/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top. The
-/// stream starts on its own once this much is fed; a drain starts it
-/// sooner (`begin`).
-pub const LEAD_MS: u32 = 20;
+/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top;
+/// sound-3 made it 20, k239-lead-1 10 - two of the output's segments
+/// (5.3 ms each at 48 kHz stereo), each one's interrupt waking the
+/// mixer. The stream starts on its own once this much is fed; a drain
+/// starts it sooner (`begin`).
+pub const LEAD_MS: u32 = 10;
 /// An underrun - the feeding fell behind the controller - makes the
 /// lead this much longer, up to `LEAD_MOST_MS` (the old 100 ms): a
 /// machine that cannot keep up with 20 ms gets the lead it can keep,
 /// with one gap per step, not a gap every few milliseconds.
 pub const LEAD_STEP_MS: u32 = 10;
 pub const LEAD_MOST_MS: u32 = 100;
+/// After this much sound played with no underrun, a lead that grew is a
+/// step (`LEAD_STEP_MS`) shorter again, down to `LEAD_MS` (k239-lead-1):
+/// a stall of the machine's (another program's burst) costs a longer
+/// delay for a while, not for the rest of the sound. Long enough that a
+/// machine that cannot keep the short lead gets an underrun only every
+/// few seconds, not each time the lead steps back.
+pub const RELAX_MS: u32 = 5000;
 /// The first this many milliseconds of a stream do not count as
 /// underruns: a device first fills a buffer of its own at once (QEMU's
 /// `hda-output` takes 8 KiB, 46 ms at 44.1 kHz stereo), and catches up
@@ -971,6 +988,8 @@ impl<B: Bus> Player<B> {
             per_second: 176_400,
             lead: bytes_for(LEAD_MS, 176_400),
             underruns: 0,
+            lead_most: bytes_for(LEAD_MS, 176_400),
+            steady_since: 0,
             cleared: 0,
             begun: false,
             recorder,
@@ -990,6 +1009,8 @@ impl<B: Bus> Player<B> {
         self.per_second = bytes_per_second(format).unwrap_or(176_400);
         self.lead = bytes_for(LEAD_MS, self.per_second).min(size / 2);
         self.underruns = 0;
+        self.lead_most = self.lead;
+        self.steady_since = 0;
         self.cleared = 0;
         self.controller.open(&self.path, TAG, format)?;
         let entries = (size as usize / SEGMENT) as u16;
@@ -1012,8 +1033,16 @@ impl<B: Bus> Player<B> {
                 self.underruns += 1;
                 let most = bytes_for(LEAD_MOST_MS, self.per_second).min(self.ring.size / 2);
                 self.lead = (self.lead + bytes_for(LEAD_STEP_MS, self.per_second)).min(most);
+                self.lead_most = self.lead_most.max(self.lead);
+                self.steady_since = self.ring.played;
             }
             self.ring.written = self.ring.played + u64::from(AHEAD_OF_CONTROLLER);
+        }
+        // A lead that grew, steady for RELAX_MS since: a step back.
+        let shortest = bytes_for(LEAD_MS, self.per_second).min(self.ring.size / 2);
+        if self.lead > shortest && self.ring.played >= self.steady_since + u64::from(bytes_for(RELAX_MS, self.per_second)) {
+            self.lead = self.lead.saturating_sub(bytes_for(LEAD_STEP_MS, self.per_second)).max(shortest);
+            self.steady_since = self.ring.played;
         }
         let ahead = self.ring.written.saturating_sub(self.ring.played);
         let within = u64::from(self.lead).saturating_sub(ahead) as usize;

@@ -248,6 +248,15 @@ open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p i
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
+    audio_latency)
+        # k239-lead-1: a LATENCY answer as the driver writes it (playing,
+        # a 10 ms lead grown to 30, 2 underruns, 4-11 ms ahead, 8 on
+        # average, 97 pieces), and the last sound's with none measured.
+        python3 -I -c '
+import struct, sys
+open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
+open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
+        ;;
     esac
 }
 

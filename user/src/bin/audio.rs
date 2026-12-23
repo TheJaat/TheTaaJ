@@ -16,9 +16,14 @@
 //! controller interrupts each time it has read a segment of the ring
 //! (5.8 ms at 44.1 kHz stereo: K239), and the driver looks then - at
 //! where it is, and whether a held SAMPLES now fits. Only `lead` bytes
-//! (20 ms at first) are kept ahead of it, so that a sound is heard soon
-//! after it comes; before K239 the driver looked once a tick and kept
-//! 100 ms. A controller without MSI is polled, once a tick, as before.
+//! (10 ms at first: k239-lead-1; 20 with sound-3) are kept ahead of it,
+//! so that a sound is heard soon after it comes; before K239 the driver
+//! looked once a tick and kept 100 ms. The lead grows 10 ms with each
+//! underrun and steps back after 5 s of steady sound (hda::RELAX_MS).
+//! A controller without MSI is polled, once a tick, as before - its
+//! lead grows past a tick after the first underrun. LATENCY says the
+//! lead, its longest, the underruns and how far ahead of the card the
+//! sound was (`soundlag`).
 
 #![no_std]
 #![no_main]
@@ -167,6 +172,24 @@ fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8])
     n
 }
 
+/// LATENCY's answer (k239-lead-1): the player's lead, its longest and
+/// its underruns, and `ahead` (bytes: least, most, sum, count) - all
+/// in microseconds of a stream of `per_second` bytes.
+fn latency(player: &Player<Registers>, ahead: (u64, u64, u64, u64), per_second: u64, playing: bool) -> audio::Latency {
+    let us = |bytes: u64| u32::try_from(bytes * 1_000_000 / per_second.max(1)).unwrap_or(u32::MAX);
+    let (least, most, average) = if ahead.3 > 0 { (us(ahead.0), us(ahead.1), us(ahead.2 / ahead.3)) } else { (0, 0, 0) };
+    audio::Latency {
+        playing,
+        lead: us(u64::from(player.lead())),
+        lead_most: us(u64::from(player.lead_most)),
+        underruns: player.underruns,
+        ahead_least: least,
+        ahead_most: most,
+        ahead_average: average.clamp(least, most),
+        ahead_count: u32::try_from(ahead.3).unwrap_or(u32::MAX),
+    }
+}
+
 fn main() -> i64 {
     let (Some(device), Some(dma), Some(described), Some(requests)) =
         (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2), taaj::startup_handle(3))
@@ -237,6 +260,8 @@ fn main() -> i64 {
     // controller reading it. Bytes: the least, the most, the sum, how
     // many.
     let mut ahead = (u64::MAX, 0u64, 0u64, 0u64);
+    // The last sound's, for LATENCY once it has ended (k239-lead-1).
+    let mut last = audio::Latency::default();
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
@@ -408,17 +433,19 @@ fn main() -> i64 {
                 let ms = |bytes: u64| bytes * 1000 / per_second.max(1);
                 let delay = if ahead.3 > 0 {
                     alloc::format!(
-                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s)",
+                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s), at most {} ms",
                         ms(ahead.0),
                         ms(ahead.1),
                         ms(ahead.2 / ahead.3),
                         ms(u64::from(player.lead())),
-                        player.underruns
+                        player.underruns,
+                        ms(u64::from(player.lead_most))
                     )
                 } else {
                     alloc::string::String::new()
                 };
                 println!("[audio] played {played_total} bytes{}{delay}", if drained { "" } else { " (not all of them: the card stopped)" });
+                last = latency(&player, ahead, per_second, false);
                 played_total = 0;
                 ahead = (u64::MAX, 0, 0, 0);
                 if drained { audio::OK } else { audio::DEVICE }
@@ -474,8 +501,18 @@ fn main() -> i64 {
                 Err(_) => audio::DEVICE,
             },
             Some((&audio::STOP, [])) => {
+                if started {
+                    last = latency(&player, ahead, per_second, false);
+                }
                 let _ = player.stop();
                 started = false;
+                ahead = (u64::MAX, 0, 0, 0);
+                audio::OK
+            }
+            Some((&audio::LATENCY, [])) => {
+                let now = if started { latency(&player, ahead, per_second, true) } else { last };
+                reply[1..=audio::Latency::BYTES].copy_from_slice(&now.encode());
+                reply_length += audio::Latency::BYTES;
                 audio::OK
             }
             _ => audio::BAD_REQUEST,

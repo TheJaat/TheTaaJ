@@ -112,6 +112,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("signcheck", include_str!("signcheck.manifest")),
     ("snap", include_str!("snap.manifest")),
     ("snapcheck", include_str!("snapcheck.manifest")),
+    ("soundlag", include_str!("soundlag.manifest")),
     ("ssh", include_str!("ssh.manifest")),
     ("sshd", include_str!("sshd.manifest")),
     ("swapcheck", include_str!("swapcheck.manifest")),

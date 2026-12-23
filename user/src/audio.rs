@@ -12,7 +12,7 @@
 
 use abi::audio;
 /// The kept volume's setting and its text (K237, volume-kept-1).
-pub use abi::audio::{kept_volume, parse_kept_volume, KEPT_VOLUME};
+pub use abi::audio::{kept_volume, parse_kept_volume, Latency, KEPT_VOLUME};
 
 use crate::{Error, Handle};
 
@@ -236,6 +236,14 @@ impl Audio {
             return Err(AudioError::Unreachable(Error::InvalidArgument));
         }
         Ok(((reply[1], reply[2] != 0), (reply[3], reply[4] != 0)))
+    }
+
+    /// How far ahead of the card the sound is kept, and was, and its
+    /// underruns (k239-lead-1): the sound playing now, else the last.
+    pub fn latency(&self) -> Result<audio::Latency, AudioError> {
+        let mut reply = [0u8; 160];
+        let n = self.ask(&[audio::LATENCY], &mut reply)?;
+        audio::Latency::decode(&reply[1..=n]).ok_or(AudioError::Unreachable(Error::InvalidArgument))
     }
 
     /// The card, described by its driver.

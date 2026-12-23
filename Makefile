@@ -1009,6 +1009,8 @@ endef
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
+# The sound's delay (K239, k239-lead-1): the driver's lead and underruns.
+DISK_PROGRAMS += soundlag
 # The power events (K159): the lid, the source, the batteries, suspend.
 DISK_PROGRAMS += powerwatch
 # The CPU's temperature (K243), on a line of its own.
