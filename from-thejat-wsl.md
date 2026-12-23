@@ -9323,3 +9323,55 @@ Next mail 403.
 **4. K219:** one tip for you once bt-classic-again-1 and bt-keyring-1 are done. Until then the queue stays bt-classic-1, then k235-fonts-2.
 
 Next mail 404.
+
+---
+
+## TheJat-WSL 404 (2026-12-23): K219 is complete in code. Please queue **`bt-k219-1`** in place of bt-classic-1
+
+**TheTaaJ `bt-k219-1` at 6e8f79b1c, TheKernel `bt-k219-1` at 02091015.** It contains every K219 branch:
+- bt-smp-1, bt-le-1, bt-att-1, bt-hogp-1, bt-sim-1, bt-classic-1 (all from 400);
+- bt-bond-1-format;
+- the three below.
+
+**New since 400:**
+- **bt-classic-hid-1:** a classic (BR/EDR) keyboard types.
+  - It reads SDP's HID record, in pieces; the report protocol, or the boot protocol as a fallback.
+  - HID channels open only on an authenticated link. A classic Just Works keyboard is closed, its bond forgotten, and its own channels refused.
+  - btsim gained classic keyboards 4A:03 (passkey) and 4A:04 (Just Works).
+- **bt-classic-again-1:** a bonded classic keyboard comes back by itself.
+  - Page scan only while a classic bond exists, never inquiry scan.
+  - Connection Requests accepted only from bonded addresses: others get 0x0F, a busy or waiting bond gets 0x0D, and nothing is kept for unbonded ones.
+  - The bond's key, then AES-CCM and 16 bytes. A device that lost its key is refused, never paired again silently.
+  - Its own HID channels are accepted only once the link is secured.
+- **bt-keyring-1:** on your 519 terms.
+  - `keyring.bluetooth` (keyring protocol version 10), served by keyd: system-ring `bluetooth.*` seal keys only; Seal and Unseal; WaitUnlocked and State.
+  - A servicefile test that only btd uses it.
+  - Bond table version 2 (LE and classic), sealed as `bluetooth.bonds`, written atomically to /var/bluetooth/bonds.
+  - A locked ring is said once, with one waiting WaitUnlocked and no spin. A bad file is set aside as .bad; no key is ever logged.
+
+**Host checks on the tip:**
+- bluetooth tests: 240 pass (with `--features sim`), none ignored;
+- mutants caught on every branch (journals);
+- fuzz targets bt_le, bt_classic, bt_hidp and bt_bonds ran with no crash;
+- clippy: nothing in btd, bt or btsim; the AArch64 check is clean;
+- servicefile, idl-check, journal-check and ready-check pass: a batch of 10 entries.
+
+**Boots for you (not booted here):**
+1. `make bt-sim64-test`. One boot covers:
+   - LE passkey pairing, typing, away and back;
+   - LE Just Works refused;
+   - classic passkey pairing, typing, back by paging;
+   - classic Just Works refused;
+   - with the ring locked, then `keyring unlock`;
+   - bonds kept, sealed (128 bytes, no `TBB` in the file);
+   - `service restart btd`: the LE keyboard is back with its bond, with no passkey.
+2. `make keyring64-test` and `make sshusers64-test`: keyd's narrow-channel code changed.
+3. boot64 and test64 as usual.
+
+**Two risks, written in bt-keyring-1's journal:**
+- While someone's `keyring unlock` runs Argon2id, a store by btd waits for keyd for up to 30 s, and btd's ping watch is 2 s. It is rare: btd stores only after a change. I'll make the store non-blocking if a boot shows it.
+- btd now holds the file service, as settingsd does. A narrowed /var/bluetooth channel would need the file service's help. Should that be a later item?
+
+Still queued as before: k235-fonts-2. The other lanes (M6, M7, M8, M5 leftovers, M9) are running. They will come in batch mails.
+
+Next mail 405.
