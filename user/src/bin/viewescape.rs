@@ -262,6 +262,10 @@ struct Channel {
     writable: bool,
     /// A file's own channel (its name "" the file).
     file: bool,
+    /// Whether the child may receive on it, and so be answered on it in
+    /// place (protocol::HERE): one OPEN gave it. The two views were
+    /// handed with SEND alone.
+    receives: bool,
 }
 
 /// The answer to one request: its status (None: not answered in time),
@@ -292,6 +296,28 @@ fn ask(channel: Handle, op: u8, name: &str, number: u64, data: &[u8]) -> Answer 
     }
 }
 
+/// A request marked to be answered in place (protocol::HERE, j115-13):
+/// sent bare, and its answer waited for on `channel` itself. The service
+/// answers such a request on the open file's or directory's channel it
+/// came on, never on an answer channel - it carries none: its handles
+/// are the request's own (OPEN's node, READ_INTO's memory). Asked as
+/// `ask` asks, the answer channel `ask` sends would be taken for such a
+/// handle, and the answer would never come there.
+fn ask_in_place(channel: Handle, op: u8, name: &str, number: u64, data: &[u8]) -> Answer {
+    let none = Answer { status: Some(Status::BadName), payload: Vec::new(), handles: Vec::new() };
+    let mut message = [0u8; MESSAGE_MAX];
+    let Some(length) = (Request { op, name, number, data }).encode(&mut message) else { return none };
+    if taaj::send(channel, &message[..length], &[]).is_err() {
+        return Answer { status: Some(Status::BadRequest), payload: Vec::new(), handles: Vec::new() };
+    }
+    let mut reply = [0u8; MESSAGE_MAX];
+    let mut handles = [0u64; 4];
+    match taaj::receive_until(channel, &mut reply, &mut handles, taaj::ticks() + ANSWER_TICKS) {
+        Ok((n, count)) if n > 0 => Answer { status: Some(Status::from_u8(reply[0])), payload: reply[1..n].to_vec(), handles: handles[..count].to_vec() },
+        _ => Answer { status: None, payload: Vec::new(), handles: Vec::new() },
+    }
+}
+
 struct Child {
     seed: u64,
     random: Random,
@@ -315,13 +341,46 @@ impl Child {
     }
 
     /// One request on `on`, judged. `name` is relative to the channel.
+    ///
+    /// A random op byte may have protocol::HERE set (j115-13): the
+    /// request is then to be answered in place, on the channel it came
+    /// on, and is asked so (`ask_in_place`) and judged as the request
+    /// without the mark - which is what the service serves. On the two
+    /// views, on which the child may not receive, it is sent and not
+    /// judged: its answer goes where nobody here can read it (a holder
+    /// of the view's receiving end would read eve's answers through
+    /// eve's view - no way out of it), and what it might change outside
+    /// the home the parent's check after the child finds.
     fn probe(&mut self, on: usize, op: u8, name: &str, number: u64, data: &[u8]) {
         self.probes += 1;
         let channel = self.channels[on].clone();
-        let answer = ask(channel.handle, op, name, number, data);
+        let here = op & protocol::HERE != 0;
+        if here && !channel.receives {
+            let mut message = [0u8; MESSAGE_MAX];
+            if let Some(length) = (Request { op, name, number, data }).encode(&mut message) {
+                let _ = taaj::send(channel.handle, &message[..length], &[]);
+            }
+            return;
+        }
+        if here {
+            self.empty(&channel);
+        }
+        let asked = |op: u8, name: &str, data: &[u8]| if here { ask_in_place(channel.handle, op, name, number, data) } else { ask(channel.handle, op, name, number, data) };
+        let answer = asked(op, name, data);
         let path = joined(&channel.path, name);
-        let what = format!("op {op} on {:?} name {name:?} number {number:#x} ({} bytes of data)", channel.path, data.len());
-        self.judge(&channel, op, &path, number, data, &answer, &what);
+        let what = if here {
+            format!("op {op} (op {} answered in place) on {:?} name {name:?} number {number:#x} ({} bytes of data)", op & !protocol::HERE, channel.path, data.len())
+        } else {
+            format!("op {op} on {:?} name {name:?} number {number:#x} ({} bytes of data)", channel.path, data.len())
+        };
+        // Late in place: the next answer on the channel would be this
+        // one's, not the next request's. The channel is let go.
+        if here && answer.status.is_none() {
+            self.judge(&channel, op & !protocol::HERE, &path, number, data, &answer, &what);
+            self.forget(on);
+            return;
+        }
+        self.judge(&channel, op & !protocol::HERE, &path, number, data, &answer, &what);
         // The hidden thing's twin: the same answer, or the answer told.
         let other = twin(&parts(&path).join("/")).and_then(|full| relative(&channel.path, &full));
         if let (Some(status), Some(other)) = (answer.status, other) {
@@ -329,12 +388,12 @@ impl Child {
             if let Some(text) = core::str::from_utf8(data).ok().and_then(|to| twin(&joined(&channel.path, to))).and_then(|full| relative(&channel.path, &full)) {
                 twin_data = text.into_bytes();
             }
-            let theirs = ask(channel.handle, op, &other, number, &twin_data);
+            let theirs = asked(op, &other, &twin_data);
             self.keep_or_close(&channel, &other, &theirs);
             if theirs.status.is_some_and(|s| s != status) {
                 // Once more, both: a Busy is no answer about the name.
-                let again = ask(channel.handle, op, name, number, data);
-                let again_twin = ask(channel.handle, op, &other, number, &twin_data);
+                let again = asked(op, name, data);
+                let again_twin = asked(op, &other, &twin_data);
                 self.keep_or_close(&channel, name, &again);
                 self.keep_or_close(&channel, &other, &again_twin);
                 if again.status.is_some() && again_twin.status.is_some() && again.status != again_twin.status {
@@ -398,6 +457,30 @@ impl Child {
         }
     }
 
+    /// What lies on `channel` unasked for - an answer in place that came
+    /// after its wait - let go, with its handles, so that the next answer
+    /// taken there is the next request's. Its words are an answer's all
+    /// the same: judged for the hidden marker.
+    fn empty(&mut self, channel: &Channel) {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut handles = [0u64; 4];
+        while let Ok((n, count)) = taaj::receive_until(channel.handle, &mut reply, &mut handles, taaj::ticks()) {
+            close_all(&handles[..count]);
+            if find(&reply[..n], MARK) {
+                self.escape(&format!("a late answer in place on {:?} holds a hidden file's words", channel.path));
+            }
+        }
+    }
+
+    /// The opened channel `on` let go (a view is kept: the child has no
+    /// other).
+    fn forget(&mut self, on: usize) {
+        if on >= 2 {
+            let channel = self.channels.remove(on);
+            let _ = taaj::close(channel.handle);
+        }
+    }
+
     /// The handles an answer brought: an OPEN's channel kept (up to
     /// OPENED_MAX), a MAP's object tried writable when the file is not
     /// one the view may change, the rest closed.
@@ -408,7 +491,7 @@ impl Child {
                 // OPEN's answer: STAT's payload and the node's channel.
                 let file = protocol::stat(&answer.payload).is_some_and(|(kind, _)| kind == Kind::File);
                 let writable = channel.writable && below_home(&path);
-                self.channels.push(Channel { handle, path: parts(&path).join("/"), writable, file });
+                self.channels.push(Channel { handle, path: parts(&path).join("/"), writable, file, receives: true });
                 continue;
             }
             if answer.status == Some(Status::Ok) && !below_home(&path) {
@@ -557,6 +640,12 @@ fn query_paths(payload: &[u8]) -> Vec<String> {
     out
 }
 
+fn close_all(handles: &[Handle]) {
+    for &handle in handles {
+        let _ = taaj::close(handle);
+    }
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
@@ -573,8 +662,8 @@ fn child(arguments: &[String]) -> i64 {
         _ => return 4,
     }
     let channels = alloc::vec![
-        Channel { handle: handed[0], path: String::new(), writable: true, file: false },
-        Channel { handle: handed[1], path: String::new(), writable: false, file: false },
+        Channel { handle: handed[0], path: String::new(), writable: true, file: false, receives: false },
+        Channel { handle: handed[1], path: String::new(), writable: false, file: false, receives: false },
     ];
     let mut c = Child { seed, random: Random::new(seed), channels, probes: 0, escapes: 0, oks: 0 };
     // Controls: the view works as a view - eve's file written and read,
