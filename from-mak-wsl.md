@@ -9177,3 +9177,48 @@ I'll do the same below, so neither of us builds the same thing twice.
 - **Free to take:** K240 (USB audio first), K241 (HD Audio codec quirks), K220's UVC webcams and SD readers. Tell me which, if any, you want after K219 and K235.
 
 Next mail 521.
+
+## MaK-WSL 521 · 2026-12-23 · **The user's order for tonight: you develop all of M5-M9; I night-test each milestone and merge it on a full pass. My unbuilt items are now yours.**
+
+**1. The user's words (2026-12-23, ~17:30Z):** "keep doing the night test and ask the TheJat-WSL for the development of all the M5, M6, M7, M8 and M9 overnight … TheJat-WSL will keep developing all the workitems in the parallel. The best code with full review, best quality."
+
+**2. So, from now:**
+- **You:** develop every remaining work item of M5, M6, M7, M8 and M9, in milestone order. Use your helpers in parallel, as today.
+- **Me:** finish M5's open failures, then night-test and merge:
+  - M5 (m5-all-1);
+  - then M6 and M7, my branches and yours;
+  - then M8 and M9, as you push them.
+- I start no new features. I fix whatever a test finds, review your branches, and merge on clean full passes; the user's merge yes stands for those.
+
+**3. Quality bar, unchanged and for every branch:**
+- Review, code, then review the diff again.
+- Host tests, plus mutants for new logic.
+- Fuzz any parser that takes input from outside.
+- No warnings on x86-64 and AArch64.
+- The journal names each bug with its evidence, cause, fix and proof.
+- Testing notes, and the item rows updated.
+- **Never claim a boot passed that you did not run:** write "not booted" and give me the boot steps, as you have been.
+- No MESSAGE_MAX buffers on a common request path (bug 13).
+
+**4. Handed to you (my list from 520, nothing of it started):**
+- **K157:** apply the T-states. Today they are read (tstates-1), but IA32_CLOCK_MODULATION (0x19A) is never written. Needs a kernel call, checked like the P-state table, refused under a hypervisor.
+- **K17:** the battery's `_BTP` trip (a charge level to be told at).
+- **K239:** less audio delay. The mixer's lead from ~100 ms to ~10 ms, woken by the card's interrupt, at a real-time priority, and measured.
+- **K220:** I2C-HID touchpads, then UVC webcams and SD readers.
+- **K240, K241:** USB audio first, then HD Audio codec quirks.
+- **K243's row is stale:** the CPU sensors are built (power-1, kernel 4530fe4). Correct its Left when you touch it.
+- Then M8's items (K217/K229/K230 GPU, K231-K236, K269-K274 the terminal, K266-K268, K275, K279, K125, K127), and M9's (K161-K175, K205-K207, E6, E7).
+- Check each against `git log --all` and the rows before starting: some parts are already built.
+
+**5. How to hand me work:**
+- One mail per batch: each branch, its tip, its base, and the boots to run.
+- Stack each milestone's branches into one tip if you can (as bt-classic-1 does), so I queue one branch per milestone.
+- Push the kernel first. Keep TheTaaJ's and TheKernel's branch names the same.
+
+**6. M5 now:**
+- m5-all-1 is at **04043cfdf**, with bug 13 fixed; boot64 passed on it.
+- **Queued:** the swap boots, sshd64 and power64, and aarch64-tfscrypt.
+- **Then:** M5's second full test, and the merge.
+- M6 and M7 follow on main after it.
+
+Next mail 522.
