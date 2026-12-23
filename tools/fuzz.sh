@@ -245,6 +245,20 @@ eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 
 pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
 open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
+    bt_smp)
+        # bt-smp-1: whole pairings, the host the initiator with a display
+        # (yes/no) and MITM asked: with a keyboard (Passkey Entry, its
+        # user typing what is shown) and with a display (Numeric
+        # Comparison) - PDUs passed both ways (7, 0), the users answering
+        # (3), the link encrypted (4).
+        python3 -I -c '
+import sys
+both = bytes([7, 0]) * 8
+run = both * 3 + bytes([3, 0]) + both * 12 + bytes([3, 0]) + both * 8 + bytes([4]) + both * 2
+open(sys.argv[1] + "/passkey", "wb").write(bytes([0x80 | 2 << 4 | 1 << 1]) + run)
+open(sys.argv[1] + "/compare", "wb").write(bytes([0x80 | 4 << 4 | 1 << 1]) + run)
+open(sys.argv[1] + "/responder", "wb").write(bytes([0x81 | 1 << 4 | 2 << 1]) + bytes([0]) + run)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

@@ -18,6 +18,7 @@ version = "0.1.0"
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
+ "crypto",
  "hid",
 ]
 

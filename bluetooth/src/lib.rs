@@ -988,6 +988,7 @@ pub mod l2cap;
 pub mod link;
 pub mod policy;
 pub mod sdp;
+pub mod smp;
 pub mod usb;
 
 #[cfg(test)]
