@@ -4882,6 +4882,21 @@ scrub64-test: iso64 user64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) tools/scrub-test.sh $(ISO64_IMG) $(SCRUB64_LOG).disk $(SCRUB64_LOG) $(USER_BIN)
 	@echo "scrub64-test passed"
 
+# K168 (k168-3): the same scrub on AArch64 - tools/scrub-test.sh
+# unchanged but for where it finds qemu-boot.sh ($TEST_SCRIPTS), booted
+# through tools/on-aarch64.sh's shim: the damaged disk on the virt
+# machine's PCIe (virtio-blk-pci, as the script gives it), cat and scrub
+# built for AArch64.
+SCRUB_A64_LOG = $(BUILD_DIR)/aarch64/scrub.log
+aarch64-scrub-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-scrub $(CURDIR)/tools/scrub-test.sh $(KERNEL_A64_IMAGE) $(SCRUB_A64_LOG).disk $(SCRUB_A64_LOG) $(A64_USER_BIN)
+	@echo "aarch64-scrub-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 trimdisk64-test: iso64 user64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/trimdisk-test.sh $(ISO64_IMG) $(TRIMDISK64_LOG).disk $(TRIMDISK64_LOG) $(USER_BIN)
 	@echo "trimdisk64-test passed"
@@ -7513,12 +7528,17 @@ endif
 # unchanged and booted through tools/on-aarch64.sh; the C program a test
 # puts on its disk built with AArch64's libc. docs/tier1-tests.md says
 # which pass and are in test64.
+# aarch64-screenoff-test (k168-3): the machine is given a screen
+# (ramfb) and a virtio keyboard, as run-aarch64-screen has - without
+# them the display never starts ("[screen] none: QEMU has no ramfb
+# device") and never says its screen-off time; SCREEN=1 has
+# aarch64-boot.sh type the steps on that keyboard (qmp-type.py).
 SCREENOFF_A64_LOG = $(BUILD_DIR)/aarch64/screenoff.log
 aarch64-screenoff-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(SCREENOFF_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-screenoff screenoff-test.sh $(KERNEL_A64_IMAGE) $(SCREENOFF_A64_LOG).disk $(SCREENOFF_A64_LOG)
+	@SCREEN=1 QEMU_ARGS="-device ramfb -device virtio-keyboard-device" sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-screenoff screenoff-test.sh $(KERNEL_A64_IMAGE) $(SCREENOFF_A64_LOG).disk $(SCREENOFF_A64_LOG)
 	@echo "aarch64-screenoff-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
