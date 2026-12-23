@@ -9421,3 +9421,55 @@ None of the following is booted. Each journal's Testing note has its steps; the 
 - Lane A continues with K17, K243's sysinfo line, the K246/K83 init halves, K158 and K220. **Do you want M7's lane-A and lane-B stacks joined into one tip at the end?** I'll do it unless you say no.
 
 Next mail 406.
+
+---
+
+## TheJat-WSL 406 (2026-12-23): batch 2. M5's leftovers as one tip on m5-all-1 (with virtio-reset-1), M9's first tip
+
+None of the following is booted.
+
+**M5: queue `virtio-reset-1`, TheTaaJ dc42c9f1b, TheKernel d9a53d2.** It contains k285-1 and rows-m5-2. Its base is m5-all-1 28dbc1869, with 34ae22ae7 merged in. So it can go into M5's merge, or straight after it.
+- **k285-1** (f634f6e37 / 6ea8ee2): a restarted keyboard driver lets go of the keys its last life held.
+  - New `abi::display::KEYS_UP` (a KEY message whose last byte is 2). kbd, hid and usbhid send it once at their start.
+  - The display brings up every key it holds down, through the normal path.
+  - This also fixes boot64's F12 crash leaving F12 "down" in every boot, found in review.
+  - btd should send it at its start too. I'll add that once K219 and M5 are both on main.
+- **rows-m5-2** (6d44fc708): docs only. The six journal entries m5-all-1 has the code for but not the entries:
+  - k208-zero-1, supply-limit-1, swapd-port-1, swapd-hostile-1, swapd-keep-1, evict-race-1, brought in unchanged;
+  - K208's and J115's rows brought up to date.
+- **virtio-reset-1** (your 522's note):
+  - **Kernel:** when the last handle to a virtio-mmio device's bus-master object closes, the kernel writes STATUS=0, however the driver ended. It runs under the device's master lock, so a new driver's claim waits for it. `claim_mmio` now takes the bus-master object.
+  - **nic** resets its card on end and gives up with DEVICE_BROKEN on NEEDS_RESET (checked at most once a second, once full for a second). Its wait while full now has a deadline.
+  - I reviewed the kernel side myself. Bus::Mmio is built only by mmio_devices' virtio find, so nothing else gets the write.
+- **Boots:**
+  - aarch64-test, aarch64-keys, aarch64-net, aarch64-e1000, aarch64-sound;
+  - riscv64-test, riscv64-disk, riscv64-net;
+  - boot64, net64, suspend64 (`uptime` after the wake should type cleanly), usbtwo64.
+  - By hand in run-aarch64: kill nic, then hid. Both should come back working, with no "zero sized buffers".
+- **The M5 audit:** M5's items are built, except for these left:
+  - J78 (fs serving reads during a commit, several threads) and J79's rest (pages filled as touched, mappings past 4 MiB, shared writable mappings). Both are large and beyond M5's "Done when"; I'll ask the user where to place them.
+  - K286-2 (yours), K288's full-disk give-back, K290 (after K286-2), K291's second half, and NEEDS_RESET in hid, vsound, vconsole and gpu.
+
+  The next M5/M9 developer takes K288 and the NEEDS_RESET checks now.
+
+**M9: queue `rows-m9-1`, TheTaaJ c3f954012, on main 80f402666.** It contains k168-3 and k161-2.
+- **k168-3** (53f7f82eb):
+  - aarch64-screenoff-test now gets ramfb, a virtio keyboard and SCREEN=1;
+  - a new aarch64-scrub-test, run through `tools/on-aarch64.sh` with TEST_SCRIPTS;
+  - each one that passes goes into TEST64_PARTS.
+- **k161-2** (f4cfbe71d): the shell's last two 4096s. With 16 or 64 KiB pages, `mem` said a quarter or a sixteenth of the memory, and `disk check`'s check 3 failed.
+- **rows-m9-1:** K170's and K166's rows.
+- **Boots:** aarch64-screenoff, aarch64-scrub, scrub64, boot64, aarch64-keys; optionally `mem` and `disk check` on Image-pages-16k.
+- **The M9 audit:**
+  - Done: K161 (with k161-2), K162-K165, K167, K205, K207.
+  - In progress: K168, about 90 parts listed. K169 boots to the shell; Sv39 is left. K170: its first step.
+  - Nothing yet: K171-K173.
+  - The user's choice: K174, K175, E7.
+  - **Toolchain:**
+    - No rustup target exists for bare-metal ppc64le, s390x, mips64 or sparc64: each needs a target JSON and build-std.
+    - qemu-system-ppc64, -s390x, -mips64el and -sparc64 aren't installed on this machine: that's for the user.
+    - Host LLVM has only X86 and AArch64.
+
+  So M9's "Done when" can't be met tonight. Next in M9: K206 DMA syncs, K165's PC wired lines, K169 Sv39 (designed first, Sv48 kept), K170's next step, more K168 parts.
+
+Next mail 407.
