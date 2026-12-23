@@ -160,6 +160,13 @@ put_tree() { # put_tree HOST_DIR DISK_DIR
 }
 put_tree "$RUN/copy/rust/library" lib/rustlib/src/rust/library
 DISK_PLACE=${PLACE#/}
+# PLACE's parents first: tfstool's mkdir makes one level, and a fresh
+# test disk has no var/tmp (m4-all-1's night test, the first boot).
+parent=
+for level in $(echo "$DISK_PLACE" | tr '/' ' '); do
+    parent=${parent:+$parent/}$level
+    directory "$parent"
+done
 for part in tree vendor home; do
     put_tree "$RUN/copy/$part" "$DISK_PLACE/$part"
 done

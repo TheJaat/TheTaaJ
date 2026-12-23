@@ -146,6 +146,8 @@ The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed
     - kernel's lldb-test.sh (lldb64, which passed): the same lines unanchored, before the same failure hits it.
 30. **aarch64-lldb-native: interrupted at line 0.** Both interrupts stopped debugloop at the same instruction in `spinning`, which the compiler tied to no line (`debugloop.c:0`, lldb said so); the test wanted the loop's line. It now takes the loop's line or 0; frame #1 still has to be main at its call.
 
+31. **self-build: "cannot make var/tmp/taaj-self-build/tree on the disk".** Its first boot ever. tfstool's mkdir makes one level, and a fresh test disk has no `var/tmp`. self-build-test.sh now makes PLACE's parents first.
+
 **All ten of the outside tests pass now** (sshkeys64, sshusers64, imaged-restart64, aarch64-imaged-restart, lldb64-native, aarch64-lldb-native, repro64, libc-build, loaders-build, user-build).
 
 ## Tests (host only - a development day)
