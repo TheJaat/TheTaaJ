@@ -82,7 +82,9 @@ with each library's own Makefile and then NetSurf's:
                        front end's font back end over libc's taaj/font.h
                        (the ttf crate's TrueType rasteriser; DejaVu Sans
                        Mono built in, /fonts' other faces and scripts
-                       read when wanted), measured as drawn, the glyphs'
+                       read when wanted; CSS's sans-serif and serif in
+                       DejaVu Sans and DejaVu Serif from /fonts/sans and
+                       /fonts/serif, k235-fonts-2), measured as drawn, the glyphs'
                        coverage blended onto the page with libnsfb's
                        nsfb_plot_glyph8 - in place of the built-in
                        bitmap font and FreeType

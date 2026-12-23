@@ -12,10 +12,13 @@
  * (TAAJ_FONT_DIR: tools/put-fonts.sh puts them on a disk) - DejaVu Sans
  * Mono's bold and oblique faces, and Noto's for Chinese, Japanese,
  * Korean, the Indian scripts and Thai - each read the first time it is
- * wanted. Every family is DejaVu Sans Mono for now: the Latin TheTaaJ
- * carries is in that face only (fonts/README.txt). Bold is a weight of
- * 700 or more, italic CSS's italic or oblique; a style without a face is
- * made from the regular one. Sizes are CSS's points at the browser's
+ * wanted. The families (k235-fonts-2): CSS's monospace is DejaVu Sans
+ * Mono; serif is DejaVu Serif (/fonts/serif: regular and bold, italic
+ * made from them); sans-serif, cursive, fantasy and the default are
+ * DejaVu Sans (/fonts/serif's place taken by it if there is no serif,
+ * and both by the monospace if /fonts/sans is not there either). Bold
+ * is a weight of 700 or more, italic CSS's italic or oblique; a style
+ * without a face is made from the nearest one. Sizes are CSS's points at the browser's
  * DPI, as font_freetype.c has them.
  *
  * Measuring (the layout table's width, position and split) and drawing
@@ -45,6 +48,8 @@
 #define BOLD_WEIGHT 700
 
 static taaj_fonts *fonts;
+/* What CSS's serif is drawn in: DejaVu Serif, or DejaVu Sans without it. */
+static unsigned serif_family = TAAJ_FONT_SANS;
 
 /* What the fonts have to say, said. */
 static void
@@ -70,6 +75,16 @@ fb_font_style(const plot_font_style_t *fstyle)
 		style |= TAAJ_FONT_BOLD;
 	if ((fstyle->flags & FONTF_ITALIC) || (fstyle->flags & FONTF_OBLIQUE))
 		style |= TAAJ_FONT_ITALIC;
+	switch (fstyle->family) {
+	case PLOT_FONT_FAMILY_MONOSPACE:
+		break;
+	case PLOT_FONT_FAMILY_SERIF:
+		style |= serif_family;
+		break;
+	default:
+		style |= TAAJ_FONT_SANS;
+		break;
+	}
 	return style;
 }
 
@@ -92,13 +107,17 @@ fb_font_pixels(const plot_font_style_t *fstyle)
 bool
 fb_font_init(void)
 {
-	size_t offered;
+	size_t offered, sans, serif;
 
 	fonts = taaj_fonts_new((size_t)nsoption_int(fb_font_cachesize) * 1024);
 	if (fonts == NULL)
 		return false;
 	offered = taaj_fonts_load(fonts, TAAJ_FONT_DIR);
-	printf("[netsurf] fonts: TrueType, DejaVu Sans Mono built in, %zu more from %s\n", offered, TAAJ_FONT_DIR);
+	sans = taaj_fonts_load_family(fonts, TAAJ_FONT_SANS, TAAJ_FONT_SANS_DIR);
+	serif = taaj_fonts_load_family(fonts, TAAJ_FONT_SERIF, TAAJ_FONT_SERIF_DIR);
+	serif_family = serif > 0 ? TAAJ_FONT_SERIF : TAAJ_FONT_SANS;
+	printf("[netsurf] fonts: TrueType, DejaVu Sans Mono built in, %zu more from %s, %zu sans-serif faces from %s, %zu serif from %s\n",
+	       offered, TAAJ_FONT_DIR, sans, TAAJ_FONT_SANS_DIR, serif, TAAJ_FONT_SERIF_DIR);
 	fflush(stdout);
 	return true;
 }

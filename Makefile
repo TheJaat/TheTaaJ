@@ -5153,9 +5153,12 @@ endif
 # host checks the screen it wrote (kernel64/scripts/netsurf-test.sh).
 # Its text is TheTaaJ's TrueType (k235-fonts-1: ports/netsurf/taaj-font.c
 # over libc's taaj/font.h, the ttf crate's src/c.rs, host-tested by
-# kernel64-test): the disk has /fonts, and the test checks that the bold,
-# oblique and CJK fonts are read from it for the page's bold, italic and
-# Chinese, and that the heading is anti-aliased (netsurf-check.py).
+# kernel64-test): the disk has /fonts, and the test checks that DejaVu
+# Sans (regular, bold, oblique: k235-fonts-2's /fonts/sans), DejaVu Serif
+# and the CJK font are read from it for the page's text, bold, italic,
+# serif and Chinese, and that the heading is anti-aliased
+# (netsurf-check.py). netsurf-window64-test and netsurf-web64-test have
+# /fonts too, and check their text anti-aliased.
 netsurf64-test: iso64 netsurf64 cprogs64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/netsurf-test.sh x86_64 $(ISO64_IMG) $(NETSURF64_LOG).disk $(NETSURF64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res

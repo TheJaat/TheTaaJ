@@ -9,7 +9,10 @@
 //!   read now, with pread; the whole file read, through the same open
 //!   and read a C program has, the first time it is wanted (a bold or
 //!   italic face when text in its style is drawn, another font when it
-//!   is the only one with a character), as `gui::glyphs` reads them.
+//!   is the only one with a character), as `gui::glyphs` reads them;
+//! - `taaj_fonts_load_family` (k235-fonts-2): the same, each file a face
+//!   of a family (TAAJ_FONT_SANS for /fonts/sans, TAAJ_FONT_SERIF for
+//!   /fonts/serif), all read the first time the family is drawn.
 
 use core::ffi::{c_char, c_void, CStr};
 
@@ -18,7 +21,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use ttf::c::{style_of_name, TaajFonts, FILE_MAX};
+use ttf::c::{style_of_name, TaajFonts, FAMILY_MASK, FILE_MAX};
 use ttf::CharMap;
 
 use crate::descriptors::{__taaj_open, close, pread, read};
@@ -109,6 +112,17 @@ fn whole(path: &str) -> Option<Vec<u8>> {
 /// ending in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn taaj_fonts_load(fonts: *mut TaajFonts, directory: *const c_char) -> usize {
+    // SAFETY: the caller's promises.
+    unsafe { taaj_fonts_load_family(fonts, 0, directory) }
+}
+
+/// taaj_fonts_load_family: the header's (k235-fonts-2).
+///
+/// # Safety
+/// `fonts` must be NULL or live fonts; `directory` NULL or a string
+/// ending in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_fonts_load_family(fonts: *mut TaajFonts, family: u32, directory: *const c_char) -> usize {
     // SAFETY: NULL or live fonts, as the caller says.
     let Some(fonts) = (unsafe { fonts.as_mut() }) else { return 0 };
     if directory.is_null() {
@@ -147,7 +161,7 @@ pub unsafe extern "C" fn taaj_fonts_load(fonts: *mut TaajFonts, directory: *cons
         let path = if prefix.ends_with('/') { alloc::format!("{prefix}{name}") } else { alloc::format!("{prefix}/{name}") };
         let Some(style) = style_of_name(&name) else { continue };
         if let Some(map) = map_of(&path) {
-            if fonts.offer(path, style, map) {
+            if fonts.offer(path, style | (family & FAMILY_MASK), map) {
                 offered += 1;
             }
         }
@@ -163,6 +177,7 @@ pub unsafe extern "C" fn taaj_fonts_load(fonts: *mut TaajFonts, directory: *cons
 // bound that is not there.
 const _: () = {
     assert!(ttf::c::BOLD == 1 && ttf::c::ITALIC == 2); // TAAJ_FONT_BOLD, _ITALIC
+    assert!(ttf::c::SANS == 1 << 8 && ttf::c::SERIF == 2 << 8 && ttf::c::FAMILY_SHIFT == 8); // TAAJ_FONT_SANS, _SERIF, TAAJ_FONT_FAMILY
     assert!(ttf::SIZE_MAX == 256); // TAAJ_FONT_SIZE_MAX
     assert!(ttf::c::CACHE_MIN == 64 << 10); // TAAJ_FONT_CACHE_MIN
     assert!(ttf::c::CACHE_MAX == 64 << 20); // TAAJ_FONT_CACHE_MAX

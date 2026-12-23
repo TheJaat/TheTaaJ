@@ -12,6 +12,12 @@
 //!   text in its style is first drawn, any other the first time it is
 //!   the only one with a character (Chinese, Japanese, Korean, the
 //!   Indian scripts, Thai) - the way `gui::glyphs` does it.
+//! - Families (k235-fonts-2): a face may be of a family (TAAJ_FONT_SANS,
+//!   TAAJ_FONT_SERIF, in the style's word), drawn only when that family
+//!   is asked for, before family 0's - the built-in monospace faces and
+//!   the fonts to fall back on, which draw what a family has not. A
+//!   family's faces are all read the first time it is drawn in a style
+//!   they fit.
 //! - A style the fonts have not a face for is made from the nearest one:
 //!   bold drawn again a pixel or more to the right (and as much wider),
 //!   italic each row moved right by a fifth of its height above the
@@ -41,6 +47,18 @@ use crate::{embedded, rasterise_with, CharMap, Font, Glyph, Render, SIZE_MAX};
 pub const BOLD: u32 = 1;
 pub const ITALIC: u32 = 2;
 const STYLES: u32 = BOLD | ITALIC;
+/// The families (k235-fonts-2), in the same word as the style, above
+/// it: TAAJ_FONT_FAMILY(n) is n << 8. 0 is the built-in monospace
+/// faces' and the fonts to fall back on; TAAJ_FONT_SANS and
+/// TAAJ_FONT_SERIF are the ones NetSurf asks for. A face of a family is
+/// drawn only for that family; a family with no face for a character is
+/// drawn by family 0's.
+pub const FAMILY_SHIFT: u32 = 8;
+pub const FAMILY_MASK: u32 = 0xff << FAMILY_SHIFT;
+pub const SANS: u32 = 1 << FAMILY_SHIFT;
+pub const SERIF: u32 = 2 << FAMILY_SHIFT;
+/// What of the word a glyph is kept by: the style and the family.
+const WORD: u32 = STYLES | FAMILY_MASK;
 
 /// The cache's bounds, in bytes (TAAJ_FONT_CACHE_MIN, _MAX, _DEFAULT): a
 /// bound asked for is held between the first two, 0 is the third.
@@ -77,10 +95,11 @@ impl Data {
     }
 }
 
-/// A font loaded: its bytes, and the style it is a face of.
+/// A font loaded: its bytes, and the style and family it is a face of.
 struct Face {
     data: Data,
     style: u32,
+    family: u32,
 }
 
 /// A font offered and not loaded yet: its name, the style it is a face
@@ -88,6 +107,7 @@ struct Face {
 struct Offered {
     name: String,
     style: u32,
+    family: u32,
     map: CharMap,
 }
 
@@ -283,7 +303,7 @@ impl TaajFonts {
     /// The built-in fonts, glyphs kept in at most `cache_bound(bound)`
     /// bytes.
     pub fn new(bound: usize) -> TaajFonts {
-        let faces = [embedded::MONO, embedded::SANS].into_iter().map(|bytes| Face { data: Data::Built(bytes), style: 0 }).collect();
+        let faces = [embedded::MONO, embedded::SANS].into_iter().map(|bytes| Face { data: Data::Built(bytes), style: 0, family: 0 }).collect();
         TaajFonts {
             faces,
             offered: Vec::new(),
@@ -304,13 +324,14 @@ impl TaajFonts {
     }
 
     /// A font file, whole: a face of `style` (0 for regular, or one to
-    /// fall back on), after those there are. False if it is not a
+    /// fall back on) and of the family in its upper bits (0, SANS,
+    /// SERIF, ...), after those there are. False if it is not a
     /// TrueType font this reads, or FONTS_MAX are held.
     pub fn add(&mut self, style: u32, bytes: Vec<u8>) -> bool {
         if self.full() || bytes.len() > FILE_MAX || Font::parse(&bytes).is_none() {
             return false;
         }
-        self.faces.push(Face { data: Data::Owned(bytes), style: style & STYLES });
+        self.faces.push(Face { data: Data::Owned(bytes), style: style & STYLES, family: style & FAMILY_MASK });
         self.forget();
         true
     }
@@ -322,7 +343,7 @@ impl TaajFonts {
         if self.full() {
             return false;
         }
-        self.offered.push(Offered { name, style: style & STYLES, map });
+        self.offered.push(Offered { name, style: style & STYLES, family: style & FAMILY_MASK, map });
         true
     }
 
@@ -377,7 +398,7 @@ impl TaajFonts {
         let bytes = self.reader.as_mut().and_then(|read| read(&offered.name));
         match bytes {
             Some(bytes) if bytes.len() <= FILE_MAX && Font::parse(&bytes).is_some() => {
-                self.faces.push(Face { data: Data::Owned(bytes), style: offered.style });
+                self.faces.push(Face { data: Data::Owned(bytes), style: offered.style, family: offered.family });
                 self.forget();
                 self.say(alloc::format!("font {} loaded", offered.name));
             }
@@ -385,44 +406,60 @@ impl TaajFonts {
         }
     }
 
-    /// The faces of a style in `style` (not regular) offered, loaded: the
-    /// first time text in it is drawn.
-    fn load_styles(&mut self, style: u32) {
-        while let Some(n) = self.offered.iter().position(|o| o.style != 0 && o.style & !style == 0) {
+    /// The faces offered for what `word` asks, loaded, the first time
+    /// text in it is drawn: of family 0, those of a style in it (not the
+    /// regular ones, which are loaded for a character only they have);
+    /// of another family, every face of a style in it, the regular too -
+    /// a family's own faces come before family 0's.
+    fn load_styles(&mut self, word: u32) {
+        let (style, family) = (word & STYLES, word & FAMILY_MASK);
+        while let Some(n) = self.offered.iter().position(|o| o.family == family && o.style & !style == 0 && (o.style != 0 || family != 0)) {
             self.load(n);
         }
+    }
+
+    /// Whether the fonts have a face of `family` (TAAJ_FONT_SANS, ...),
+    /// loaded or offered.
+    pub fn has_family(&self, family: u32) -> bool {
+        let family = family & FAMILY_MASK;
+        self.faces.iter().any(|f| f.family == family) || self.offered.iter().any(|o| o.family == family)
     }
 
     /// The face that draws `c` in `style`, its glyph, and the style left
     /// to make: of the faces whose style is part of `style`, those with
     /// the most of it first, in the order they came.
-    fn find(&self, c: char, style: u32) -> Option<(usize, u16, u32)> {
-        let mut best: Option<(usize, u16, u32)> = None;
+    fn find(&self, c: char, word: u32) -> Option<(usize, u16, u32)> {
+        let (style, family) = (word & STYLES, word & FAMILY_MASK);
+        // The family's own faces first, then family 0's; of each, the
+        // most of the style first.
+        let mut best: Option<(usize, u16, u32, (bool, u32))> = None;
         for (n, face) in self.faces.iter().enumerate() {
-            if face.style & !style != 0 {
+            if face.style & !style != 0 || (face.family != family && face.family != 0) {
                 continue;
             }
-            if best.is_some_and(|(_, _, left)| (style & !face.style).count_ones() >= left.count_ones()) {
+            let rank = (face.family != family, (style & !face.style).count_ones());
+            if best.is_some_and(|(_, _, _, best)| best <= rank) {
                 continue;
             }
             if let Some(glyph) = Font::parse(face.data.bytes()).and_then(|font| font.glyph(c)) {
-                best = Some((n, glyph, style & !face.style));
+                best = Some((n, glyph, style & !face.style, rank));
             }
         }
-        best
+        best.map(|(n, glyph, left, _)| (n, glyph, left))
     }
 
-    /// `c` drawn at `size` in `style`, from the fonts.
-    fn draw(&mut self, c: char, size: u32, style: u32) -> Glyph {
+    /// `c` drawn at `size` in `word`'s style and family, from the fonts.
+    fn draw(&mut self, c: char, size: u32, word: u32) -> Glyph {
+        let (style, family) = (word & STYLES, word & FAMILY_MASK);
         if size == 0 || zero_width(c) {
             return Glyph::default();
         }
-        self.load_styles(style);
-        let mut found = self.find(c, style);
+        self.load_styles(word);
+        let mut found = self.find(c, word);
         if found.is_none() {
-            if let Some(n) = self.offered.iter().position(|o| o.style & !style == 0 && o.map.has(c)) {
+            if let Some(n) = self.offered.iter().position(|o| o.style & !style == 0 && (o.family == family || o.family == 0) && o.map.has(c)) {
                 self.load(n);
-                found = self.find(c, style);
+                found = self.find(c, word);
             }
         }
         let drawn = found.and_then(|(n, glyph, left)| {
@@ -442,7 +479,7 @@ impl TaajFonts {
     /// `c` at `size` in `style`, kept: drawn the first time, from the
     /// cache after.
     pub fn glyph(&mut self, c: char, size: u32, style: u32) -> &Glyph {
-        let key = (c as u32, size, style & STYLES);
+        let key = (c as u32, size, style & WORD);
         self.clock += 1;
         let now = self.clock;
         if let Some(kept) = self.kept.get_mut(&key) {
@@ -605,6 +642,16 @@ pub unsafe extern "C" fn taaj_fonts_cached(fonts: *const TaajFonts) -> usize {
     unsafe { fonts.as_ref() }.map_or(0, |fonts| fonts.cached().0)
 }
 
+/// taaj_fonts_has_family: the header's.
+///
+/// # Safety
+/// `fonts` must be NULL or live fonts.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_fonts_has_family(fonts: *const TaajFonts, family: u32) -> c_int {
+    // SAFETY: NULL or live fonts.
+    unsafe { fonts.as_ref() }.map_or(0, |fonts| c_int::from(fonts.has_family(family)))
+}
+
 /// taaj_fonts_free: the header's.
 ///
 /// # Safety
@@ -711,8 +758,23 @@ mod tests {
     use core::ffi::CStr;
     use std::collections::HashMap;
 
+    /// A font file of fonts/disk, or of fonts/sans and fonts/serif
+    /// ("sans/NAME").
     fn disk(name: &str) -> Vec<u8> {
-        std::fs::read(std::format!("{}/../fonts/disk/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fonts/disk")
+        let place = if name.contains('/') { "" } else { "disk/" };
+        std::fs::read(std::format!("{}/../fonts/{place}{name}", env!("CARGO_MANIFEST_DIR"))).expect("fonts/disk")
+    }
+
+    /// The family a test font's place says: fonts/sans, fonts/serif, or
+    /// fonts/disk's 0.
+    fn family_of(name: &str) -> u32 {
+        if name.starts_with("sans/") {
+            SANS
+        } else if name.starts_with("serif/") {
+            SERIF
+        } else {
+            0
+        }
     }
 
     /// The character map of a font file, as libc reads it from a file.
@@ -729,7 +791,8 @@ mod tests {
         let mut files = HashMap::new();
         for name in names {
             let bytes = disk(name);
-            assert!(fonts.offer(String::from(*name), style_of_name(name).unwrap(), map_of(&bytes)));
+            let file = name.rsplit('/').next().unwrap();
+            assert!(fonts.offer(String::from(*name), style_of_name(file).unwrap() | family_of(name), map_of(&bytes)));
             files.insert(String::from(*name), bytes);
         }
         let read = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -774,24 +837,32 @@ mod tests {
     }
 
     fn position(fonts: &mut TaajFonts, text: &[u8], size: c_int, x: i32) -> (usize, i32) {
+        position_as(fonts, text, size, 0, x)
+    }
+
+    fn position_as(fonts: &mut TaajFonts, text: &[u8], size: c_int, style: u32, x: i32) -> (usize, i32) {
         let mut actual = -7;
-        let offset = unsafe { taaj_font_position(fonts, 0, size, text.as_ptr().cast(), text.len(), x, &mut actual) };
+        let offset = unsafe { taaj_font_position(fonts, style, size, text.as_ptr().cast(), text.len(), x, &mut actual) };
         (offset, actual)
     }
 
     fn split(fonts: &mut TaajFonts, text: &[u8], size: c_int, x: i32) -> (usize, i32) {
+        split_as(fonts, text, size, 0, x)
+    }
+
+    fn split_as(fonts: &mut TaajFonts, text: &[u8], size: c_int, style: u32, x: i32) -> (usize, i32) {
         let mut actual = -7;
-        let offset = unsafe { taaj_font_split(fonts, 0, size, text.as_ptr().cast(), text.len(), x, &mut actual) };
+        let offset = unsafe { taaj_font_split(fonts, style, size, text.as_ptr().cast(), text.len(), x, &mut actual) };
         (offset, actual)
     }
 
     /// Every boundary of `text` (by `decode`) and the pen there.
-    fn boundaries(fonts: &mut TaajFonts, text: &[u8], size: c_int) -> Vec<(usize, i32)> {
+    fn boundaries(fonts: &mut TaajFonts, text: &[u8], size: c_int, style: u32) -> Vec<(usize, i32)> {
         let mut out = vec![(0, 0)];
         let mut at = 0;
         while at < text.len() {
             at = decode(text, at).1;
-            out.push((at, width(fonts, &text[..at], size, 0)));
+            out.push((at, width(fonts, &text[..at], size, style)));
         }
         out
     }
@@ -809,22 +880,22 @@ mod tests {
             let slack = size / 3 + 2;
             assert!(left >= -slack && right <= w + slack, "{text:?}: ink {left}..{right} outside 0..{w}");
         }
-        if style == 0 {
-            let marks = boundaries(fonts, bytes, size);
+        {
+            let marks = boundaries(fonts, bytes, size, style);
             assert_eq!(marks.last().unwrap().1, w);
             for &(offset, x) in &marks {
                 // That boundary, or another at the same x (after a
                 // character that takes no room).
-                let found = position(fonts, bytes, size, x);
+                let found = position_as(fonts, bytes, size, style, x);
                 assert!(found.1 == x && marks.contains(&found), "{text:?}: the boundary at {offset}: {found:?}");
                 assert!(marks.iter().filter(|m| m.1 == x).count() > 1 || found.0 == offset, "{text:?}: the boundary at {offset}");
             }
             for x in [-5, 0, 1, w / 3, w / 2, w - 1, w, w + 50] {
-                let found = position(fonts, bytes, size, x);
+                let found = position_as(fonts, bytes, size, style, x);
                 assert!(marks.contains(&found), "{text:?}: position({x}) = {found:?} is a boundary");
                 // The nearest: no boundary nearer.
                 assert!(marks.iter().all(|&(_, bx)| (bx - x).abs() >= (found.1 - x).abs()), "{text:?}: position({x}) is the nearest");
-                let (offset, actual) = split(fonts, bytes, size, x);
+                let (offset, actual) = split_as(fonts, bytes, size, style, x);
                 assert!(marks.contains(&(offset, actual)), "{text:?}: split({x}) = {offset}, {actual}");
                 if offset < bytes.len() {
                     assert_eq!(bytes[offset], b' ', "split at a space");
@@ -833,6 +904,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    const WEB: [&str; 7] = ["sans/DejaVuSans.ttf", "sans/DejaVuSans-Bold.ttf", "sans/DejaVuSans-Oblique.ttf", "sans/DejaVuSans-BoldOblique.ttf", "serif/DejaVuSerif.ttf", "serif/DejaVuSerif-Bold.ttf", "NotoSansCJK-Regular.ttf"];
+
+    /// The face `name` alone draws `c`: what the fonts must give for it.
+    fn alone(name: &str, c: char, size: u32) -> Glyph {
+        let bytes = disk(name);
+        let font = Font::parse(&bytes).unwrap();
+        rasterise_with(&font, font.glyph(c).unwrap(), size, Render::DEFAULT).unwrap()
+    }
+
+    #[test]
+    fn families_are_proportional_and_measured_as_drawn() {
+        let (mut fonts, read) = with_disk(0, &WEB);
+        // Offered, not yet read: the families are there.
+        assert!(fonts.has_family(SANS) && fonts.has_family(SERIF | BOLD));
+        assert!(read.borrow().is_empty());
+        // Monospace (family 0): every letter as wide; the families'
+        // faces are not read for it.
+        let (i, m) = (width(&mut fonts, b"i", 16, 0), width(&mut fonts, b"m", 16, 0));
+        assert_eq!(i, m, "monospace");
+        assert!(read.borrow().is_empty());
+        for family in [SANS, SERIF] {
+            let (i, m) = (width(&mut fonts, b"i", 16, family), width(&mut fonts, b"m", 16, family));
+            assert!(2 * i < m, "family {family:#x}: i {i} narrower than m {m}");
+            assert_ne!(width(&mut fonts, b"Proportional", 16, family), width(&mut fonts, b"Proportional", 16, 0));
+        }
+        assert_eq!(*read.borrow(), ["sans/DejaVuSans.ttf", "serif/DejaVuSerif.ttf"], "each family's regular face, when the family is first drawn");
+        for family in [0, SANS, SERIF] {
+            for style in [0, BOLD, ITALIC, BOLD | ITALIC] {
+                consistent(&mut fonts, "Proportional text, ÆØÅ and 中文", 16, family | style);
+            }
+        }
+        assert_eq!(read.borrow().len(), 7, "the bold and oblique faces when drawn, and the CJK font for the Chinese");
+        assert!(fonts.has_family(SANS) && fonts.has_family(SERIF) && fonts.has_family(0));
+        assert!(!fonts.has_family(3 << FAMILY_SHIFT));
+        assert!(!TaajFonts::new(0).has_family(SANS));
+        // Measuring and splitting agree in a proportional face: a break at
+        // a space, the part before it no wider than asked.
+        let text = b"iiii mmmm iiii mmmm";
+        let all = width(&mut fonts, text, 16, SANS);
+        assert_eq!(split_as(&mut fonts, text, 16, SANS, all), (text.len(), all), "it all fits: no break");
+        let w10 = width(&mut fonts, &text[..9], 16, SANS);
+        assert_eq!(split_as(&mut fonts, text, 16, SANS, w10 + 1), (9, w10));
+    }
+
+    /// A family's face draws only for it: a character only DejaVu Sans
+    /// has is a box in monospace and in serif, and asking for it there
+    /// does not read DejaVu Sans.
+    #[test]
+    fn a_family_draws_only_for_itself() {
+        let sans = disk("sans/DejaVuSans.ttf");
+        let sans = Font::parse(&sans).unwrap();
+        let cjk = disk("NotoSansCJK-Regular.ttf");
+        let cjk = Font::parse(&cjk).unwrap();
+        let serif = disk("serif/DejaVuSerif.ttf");
+        let serif = Font::parse(&serif).unwrap();
+        let (mono, small) = (Font::parse(embedded::MONO).unwrap(), Font::parse(embedded::SANS).unwrap());
+        let only = (0x80u32..0x3000)
+            .filter_map(char::from_u32)
+            .find(|&c| !zero_width(c) && sans.glyph(c).is_some() && [&mono, &small, &cjk, &serif].iter().all(|f| f.glyph(c).is_none()))
+            .expect("a character only DejaVu Sans has");
+        let (mut fonts, read) = with_disk(0, &WEB);
+        for word in [0, SERIF, BOLD, SERIF | ITALIC] {
+            assert_eq!(fonts.glyph(only, 16, word), &missing_box(16), "{only:?} in {word:#x}");
+        }
+        assert!(!read.borrow().iter().any(|name| name.starts_with("sans/")), "DejaVu Sans not read: {:?}", read.borrow());
+        assert_ne!(fonts.glyph(only, 16, SANS), &missing_box(16));
+        // Once DejaVu Sans is read, still not for the others.
+        for word in [0, SERIF, BOLD, SERIF | ITALIC] {
+            assert_eq!(fonts.glyph(only, 16, word), &missing_box(16), "{only:?} in {word:#x}, DejaVu Sans read");
+        }
+    }
+
+    #[test]
+    fn each_family_is_chosen() {
+        let (mut fonts, _) = with_disk(0, &WEB);
+        let plain = TaajFonts::new(0).glyph('a', 16, 0).clone();
+        // Each family and style its own face's glyph.
+        for (word, name) in [(SANS, "sans/DejaVuSans.ttf"), (SANS | BOLD, "sans/DejaVuSans-Bold.ttf"), (SANS | ITALIC, "sans/DejaVuSans-Oblique.ttf"), (SANS | BOLD | ITALIC, "sans/DejaVuSans-BoldOblique.ttf"), (SERIF, "serif/DejaVuSerif.ttf"), (SERIF | BOLD, "serif/DejaVuSerif-Bold.ttf")] {
+            assert_eq!(fonts.glyph('a', 16, word), &alone(name, 'a', 16), "{word:#x}: {name}");
+        }
+        // Serif italic has no face: made from Serif's regular, not taken
+        // from Sans or from a monospace oblique.
+        assert_eq!(fonts.glyph('a', 16, SERIF | ITALIC), &slant(&alone("serif/DejaVuSerif.ttf", 'a', 16)));
+        assert_eq!(fonts.glyph('a', 16, SERIF | BOLD | ITALIC), &slant(&alone("serif/DejaVuSerif-Bold.ttf", 'a', 16)));
+        // Monospace is untouched by the families' faces.
+        assert_eq!(fonts.glyph('a', 16, 0), &plain);
+        // A character a family has not: family 0's (the CJK font).
+        let han = fonts.glyph('中', 16, SANS).clone();
+        assert_ne!(han, missing_box(16));
+        assert_eq!(han, alone("NotoSansCJK-Regular.ttf", '中', 16));
+        assert_eq!(fonts.glyph('中', 16, SERIF), &han);
+        // A family with no faces: family 0's.
+        assert_eq!(fonts.glyph('a', 16, 7 << FAMILY_SHIFT), &plain);
+        // Box drawing, which DejaVu Sans has and the families must use
+        // first, before the built-in monospace.
+        assert_eq!(fonts.glyph('─', 16, SANS), &alone("sans/DejaVuSans.ttf", '─', 16));
+        // Of two faces as good, the first: a second regular Sans after
+        // DejaVu Sans does not draw Sans's 'a'.
+        let mut two = TaajFonts::new(0);
+        assert!(two.add(SANS, disk("sans/DejaVuSans.ttf")));
+        assert!(two.add(SANS, disk("serif/DejaVuSerif.ttf")));
+        assert_eq!(two.glyph('a', 16, SANS), &alone("sans/DejaVuSans.ttf", 'a', 16));
+        // Any family number of the eight bits is its own.
+        let mut far = TaajFonts::new(0);
+        assert!(far.add(0x10 << FAMILY_SHIFT, disk("serif/DejaVuSerif.ttf")));
+        assert!(far.has_family(0x10 << FAMILY_SHIFT) && !far.has_family(4 << FAMILY_SHIFT));
+        assert_eq!(far.glyph('a', 16, 0x10 << FAMILY_SHIFT), &alone("serif/DejaVuSerif.ttf", 'a', 16));
+        assert_eq!(far.glyph('a', 16, 0), &plain);
+        // Faces added whole take the family from the word too.
+        let mut added = TaajFonts::new(0);
+        assert!(added.add(SERIF, disk("serif/DejaVuSerif.ttf")));
+        assert!(added.has_family(SERIF) && !added.has_family(SANS));
+        assert_eq!(added.glyph('a', 16, SERIF), &alone("serif/DejaVuSerif.ttf", 'a', 16));
+        assert_eq!(added.glyph('a', 16, SANS), &plain, "no Sans: family 0's");
+        assert_eq!(added.glyph('a', 16, 0), &plain);
     }
 
     #[test]
@@ -1039,7 +1227,7 @@ mod tests {
         assert_eq!(glyphs, 10);
         assert_eq!(pen, width(&mut fonts, text, 16, 0));
         // Every position and split is a boundary decode gives.
-        let marks = boundaries(&mut fonts, text, 16);
+        let marks = boundaries(&mut fonts, text, 16, 0);
         for x in 0..pen + 10 {
             assert!(marks.contains(&position(&mut fonts, text, 16, x)));
             assert!(marks.contains(&split(&mut fonts, text, 16, x)));
@@ -1113,10 +1301,14 @@ mod tests {
             assert_eq!(taaj_font_position(fonts, 0, 16, text.as_ptr().cast(), 4, 1000, core::ptr::null_mut()), 4);
             // A style past the two: the two only, kept as theirs.
             let before = taaj_fonts_cached(fonts);
-            taaj_font_width(fonts, 0xffff_fffc, 16, text.as_ptr().cast(), 4);
+            taaj_font_width(fonts, 0xffff_0000, 16, text.as_ptr().cast(), 4);
             assert_eq!(taaj_fonts_cached(fonts), before, "the same glyphs");
-            assert_eq!(taaj_font_width(fonts, 0xffff_fffc, 16, text.as_ptr().cast(), 4), taaj_font_width(fonts, 0, 16, text.as_ptr().cast(), 4));
-            assert_eq!(taaj_font_width(fonts, 0xffff_ffff, 16, text.as_ptr().cast(), 4), taaj_font_width(fonts, BOLD | ITALIC, 16, text.as_ptr().cast(), 4));
+            assert_eq!(taaj_font_width(fonts, 0xffff_00fc, 16, text.as_ptr().cast(), 4), taaj_font_width(fonts, 0, 16, text.as_ptr().cast(), 4));
+            assert_eq!(taaj_font_width(fonts, 0xffff_00ff, 16, text.as_ptr().cast(), 4), taaj_font_width(fonts, BOLD | ITALIC, 16, text.as_ptr().cast(), 4));
+            // A family with no faces: family 0's.
+            assert_eq!(taaj_font_width(fonts, 0x0000_ff00, 16, text.as_ptr().cast(), 4), taaj_font_width(fonts, 0, 16, text.as_ptr().cast(), 4));
+            assert_eq!(taaj_fonts_has_family(fonts, SANS), 0);
+            assert_eq!(taaj_fonts_has_family(core::ptr::null(), 0), 0);
             taaj_fonts_free(fonts);
         }
     }

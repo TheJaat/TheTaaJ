@@ -163,8 +163,12 @@ Two follow-ups, each waiting on a TheJat-WSL branch (mailbox 17). Neither is bui
    as they are drawn - and NetSurf's framebuffer font back end over it
    (`ports/netsurf/taaj-font.c`, NETSURF_FB_FONTLIB `taaj`), the
    coverage blended onto the page by libnsfb's `nsfb_plot_glyph8`.
-   Every CSS family is DejaVu Sans Mono for now: the Latin TheTaaJ
-   carries is in that face only (a proportional face would be a new
-   font on the disk).
+   k235-fonts-2 added the proportional families: DejaVu Sans's four
+   faces in `/fonts/sans` and DejaVu Serif and Serif Bold in
+   `/fonts/serif` (whole, from Ubuntu's fonts-dejavu 2.37;
+   fonts/README.txt), offered by `taaj_fonts_load_family`. CSS's
+   sans-serif (and the default, cursive and fantasy) is DejaVu Sans,
+   serif DejaVu Serif, monospace DejaVu Sans Mono. Every NetSurf boot
+   test's disk has `/fonts`, and each checks its text anti-aliased.
 5. A boot test: a local page loaded, a link followed, the screen's
    pixels checked (as the GUI tests do).
