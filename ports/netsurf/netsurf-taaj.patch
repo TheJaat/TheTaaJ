@@ -25,7 +25,7 @@ diff -ruN a/libnsfb/src/surface/Makefile b/libnsfb/src/surface/Makefile
 diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 --- a/libnsfb/src/surface/taaj.c
 +++ b/libnsfb/src/surface/taaj.c
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,557 @@
 +/*
 + * Copyright 2009 Vincent Sanders <vince@simtec.co.uk>
 + *
@@ -33,26 +33,44 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 + * Licenced under the MIT License,
 + *                http://www.opensource.org/licenses/mit-license.php
 + *
-+ * TheTaaJ's surface (ports/netsurf, K235). For now it is ram.c's surface
-+ * under another name - the pixels are kept in memory - with two
-+ * differences, so that NetSurf can run headless in a boot test:
++ * TheTaaJ's surface (ports/netsurf, K235). Two ways to run, chosen when
++ * the surface starts (taaj_initialise), by the environment:
 + *
-+ * - input does not return at once, as ram's does, which would make the
-+ *   front end's loop spin: it sleeps for the time it is given (at most
-+ *   100 ms a call, so a quit is never far away), and once the deadline
-+ *   in NSFB_TAAJ_SECONDS (30 seconds if unset) has passed it says quit.
-+ * - finalise writes the screen to the file named by NSFB_TAAJ_DUMP, if
-+ *   set, as a binary PPM (P6): nsfb_dump's P3 prints every pixel with
-+ *   fprintf, which is slow and four times the size.
++ * - In a window (k235-window-1), unless one of the two below is set: a
++ *   TheTaaJ window (libc's taaj/window.h) of the size asked for (-w,
++ *   -h), titled "NetSurf". The plotters draw straight into the window's
++ *   pixels, in the window's own format; what they changed is shown once
++ *   per turn of the front end's loop, as one rectangle (update gathers,
++ *   input damages). The window's keys, pointer, wheel, resizes and close
++ *   box become libnsfb's events (taaj_input.h, from
++ *   ports/netsurf/taaj-input.h). A resize the window asks for is
++ *   answered when the front end sets the new geometry; the close box
++ *   quits. No cursor is drawn: the desktop draws its own pointer.
++ * - Headless (netsurf-1), when NSFB_TAAJ_DUMP or NSFB_TAAJ_HEADLESS is
++ *   set and not empty: ram.c's surface under another name - the pixels
++ *   are kept in memory - with two differences, so that NetSurf can run
++ *   in a boot test with no display:
++ *   - input does not return at once, as ram's does, which would make
++ *     the front end's loop spin: it sleeps for the time it is given (at
++ *     most 100 ms a call, so a quit is never far away);
++ *   - finalise writes the screen to the file named by NSFB_TAAJ_DUMP,
++ *     if set, as a binary PPM (P6): nsfb_dump's P3 prints every pixel
++ *     with fprintf, which is slow and four times the size.
 + *
-+ * A later step puts the pixels in a window instead of in memory.
++ * Either way, NSFB_TAAJ_SECONDS (a whole number above 0) is a deadline:
++ * once that many seconds have passed since the start, input says quit.
++ * Headless it is 30 if unset; in a window there is none unless set.
 + */
 +
++#include <errno.h>
 +#include <stdbool.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
++#include <string.h>
 +#include <time.h>
++
++#include <taaj/window.h>
 +
 +#include "libnsfb.h"
 +#include "libnsfb_plot.h"
@@ -62,13 +80,41 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +#include "surface.h"
 +#include "plot.h"
 +
++#include "taaj_input.h"
++
 +#define UNUSED(x) ((x) = (x))
 +
-+/* The longest one input call sleeps, in milliseconds. */
++/* The longest one headless input call sleeps, in milliseconds. */
 +#define TAAJ_MAX_WAIT_MS 100
 +
-+/* When input starts saying quit, on CLOCK_MONOTONIC. */
++/* The window's title. */
++#define TAAJ_TITLE "NetSurf"
++
++/* The surface's own, kept in nsfb->surface_priv in a window. */
++struct taaj_surface {
++    taaj_window *window;
++    struct taaj_input input;
++    /* Events made from one window event, not yet given out. */
++    nsfb_event_t queued[TAAJ_INPUT_EVENTS_MAX];
++    int queued_count;
++    int queued_next;
++    /* What the plotters changed since the last damage: x0 >= x1 if
++     * nothing. */
++    nsfb_bbox_t changed;
++    /* The window asked for a resize, not yet answered. */
++    bool resize_asked;
++};
++
++/* When input starts saying quit, on CLOCK_MONOTONIC; has_deadline
++ * false: never. */
++static bool taaj_has_deadline;
 +static struct timespec taaj_deadline;
++
++static bool taaj_set(const char *name)
++{
++    const char *value = getenv(name);
++    return value != NULL && *value != '\0';
++}
 +
 +static int taaj_defaults(nsfb_t *nsfb)
 +{
@@ -82,13 +128,141 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +    return 0;
 +}
 +
++/* The deadline, from NSFB_TAAJ_SECONDS or `fallback` (0: none). */
++static void taaj_start_deadline(long fallback)
++{
++    const char *seconds = getenv("NSFB_TAAJ_SECONDS");
++    long limit = fallback;
++
++    if (seconds != NULL && *seconds != '\0') {
++        char *end;
++        long value = strtol(seconds, &end, 10);
++        if (*end == '\0' && value > 0) {
++            limit = value;
++        }
++    }
++    taaj_has_deadline = limit > 0;
++    if (taaj_has_deadline) {
++        clock_gettime(CLOCK_MONOTONIC, &taaj_deadline);
++        taaj_deadline.tv_sec += limit;
++    }
++}
++
++/* Milliseconds to the deadline (0 or less: passed), or -1 with none. */
++static long taaj_left_ms(void)
++{
++    struct timespec now;
++    long left;
++
++    if (!taaj_has_deadline) {
++        return -1;
++    }
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    left = (taaj_deadline.tv_sec - now.tv_sec) * 1000 +
++           (taaj_deadline.tv_nsec - now.tv_nsec) / 1000000;
++    return left > 0 ? left : 0;
++}
++
++/* libnsfb's format for the window's: 8 bits of each colour, the red at
++ * 16 and blue at 0 (XRGB8888) or the other way round (XBGR8888). The
++ * display's screens so far are the first. */
++static bool taaj_window_nsfb_format(const taaj_window *window, enum nsfb_format_e *format)
++{
++    struct taaj_window_format f;
++
++    taaj_window_format(window, &f);
++    if (f.red_size != 8 || f.green_size != 8 || f.blue_size != 8 || f.green_shift != 8) {
++        return false;
++    }
++    if (f.red_shift == 16 && f.blue_shift == 0) {
++        *format = NSFB_FMT_XRGB8888;
++        return true;
++    }
++    if (f.red_shift == 0 && f.blue_shift == 16) {
++        *format = NSFB_FMT_XBGR8888;
++        return true;
++    }
++    return false;
++}
++
++/* The window's pixels as the surface's memory: after the open and after
++ * each resize. */
++static void taaj_take_pixels(nsfb_t *nsfb, struct taaj_surface *surface)
++{
++    uint32_t width;
++    uint32_t height;
++    size_t stride;
++
++    nsfb->ptr = (uint8_t *)taaj_window_pixels(surface->window, &width, &height, &stride);
++    nsfb->width = (int)width;
++    nsfb->height = (int)height;
++    nsfb->linelen = (int)(stride * 4);
++}
++
++static int taaj_window_initialise(nsfb_t *nsfb)
++{
++    struct taaj_surface *surface;
++    enum nsfb_format_e format;
++
++    if (nsfb->width <= 0 || nsfb->height <= 0 ||
++        nsfb->width > TAAJ_WINDOW_SIZE_MAX || nsfb->height > TAAJ_WINDOW_SIZE_MAX) {
++        fprintf(stderr, "nsfb taaj: a window of %d x %d cannot be (each side 1 to %d)\n",
++                nsfb->width, nsfb->height, TAAJ_WINDOW_SIZE_MAX);
++        return -1;
++    }
++    surface = calloc(1, sizeof(*surface));
++    if (surface == NULL) {
++        return -1;
++    }
++    surface->window = taaj_window_open(TAAJ_TITLE, (uint32_t)nsfb->width, (uint32_t)nsfb->height);
++    if (surface->window == NULL) {
++        int error = errno;
++        char why[80] = "";
++
++        if (error == EACCES) {
++            taaj_window_refused(why, sizeof(why));
++        }
++        fprintf(stderr, "nsfb taaj: no window: %s%s%s%s\n", strerror(error),
++                error == ENOENT ? " (this program was not given \"windows\"; "
++                                  "NSFB_TAAJ_HEADLESS=1 runs it with none)" : "",
++                *why != '\0' ? ": " : "", why);
++        free(surface);
++        return -1;
++    }
++    if (!taaj_window_nsfb_format(surface->window, &format)) {
++        struct taaj_window_format f;
++
++        taaj_window_format(surface->window, &f);
++        fprintf(stderr, "nsfb taaj: the window's pixels are in a format libnsfb has no plotters for "
++                "(red %u at %u, green %u at %u, blue %u at %u)\n",
++                f.red_size, f.red_shift, f.green_size, f.green_shift, f.blue_size, f.blue_shift);
++        taaj_window_close(surface->window);
++        free(surface);
++        return -1;
++    }
++    /* The front end asked for the format of its -b; the window's wins,
++     * since the plotters draw in its pixels. */
++    nsfb->format = format;
++    select_plotters(nsfb);
++    free(nsfb->ptr);
++    taaj_take_pixels(nsfb, surface);
++    nsfb->surface_priv = surface;
++    surface->changed.x0 = surface->changed.x1 = 0;
++    printf("[netsurf] a window of %dx%d\n", nsfb->width, nsfb->height);
++    fflush(stdout);
++    return 0;
++}
 +
 +static int taaj_initialise(nsfb_t *nsfb)
 +{
 +    size_t size;
 +    uint8_t *fbptr;
-+    const char *seconds;
-+    long limit = 30;
++
++    /* Headless or in a window: decided here, once. */
++    if (!taaj_set("NSFB_TAAJ_DUMP") && !taaj_set("NSFB_TAAJ_HEADLESS")) {
++        taaj_start_deadline(0);
++        return taaj_window_initialise(nsfb);
++    }
 +
 +    size = (nsfb->width * nsfb->height * nsfb->bpp) / 8;
 +    fbptr = realloc(nsfb->ptr, size);
@@ -99,17 +273,33 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +    nsfb->ptr = fbptr;
 +    nsfb->linelen = (nsfb->width * nsfb->bpp) / 8;
 +
-+    seconds = getenv("NSFB_TAAJ_SECONDS");
-+    if (seconds != NULL && *seconds != '\0') {
-+        char *end;
-+        long value = strtol(seconds, &end, 10);
-+        if (*end == '\0' && value > 0) {
-+            limit = value;
-+        }
-+    }
-+    clock_gettime(CLOCK_MONOTONIC, &taaj_deadline);
-+    taaj_deadline.tv_sec += limit;
++    taaj_start_deadline(30);
 +
++    return 0;
++}
++
++/* In a window: new pixels of the size asked, as the answer to the
++ * window's resize. Only then: the display takes new pixels only when it
++ * asked for them. The format stays the window's. */
++static int taaj_window_geometry(nsfb_t *nsfb, struct taaj_surface *surface, int width, int height)
++{
++    if (width == nsfb->width && height == nsfb->height && !surface->resize_asked) {
++        return 0;
++    }
++    if (!surface->resize_asked || width <= 0 || height <= 0 ||
++        width > TAAJ_WINDOW_SIZE_MAX || height > TAAJ_WINDOW_SIZE_MAX) {
++        return -1;
++    }
++    if (taaj_window_resize(surface->window, (uint32_t)width, (uint32_t)height) != 0) {
++        return -1;
++    }
++    surface->resize_asked = false;
++    taaj_take_pixels(nsfb, surface);
++    /* The front end draws everything again (gui_resize); until then
++     * the new pixels are blank, and nothing old is gathered. */
++    surface->changed.x0 = surface->changed.x1 = 0;
++    printf("[netsurf] resized to %dx%d\n", nsfb->width, nsfb->height);
++    fflush(stdout);
 +    return 0;
 +}
 +
@@ -122,6 +312,10 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +    int prev_width;
 +    int prev_height;
 +    enum nsfb_format_e prev_format;
++
++    if (nsfb->surface_priv != NULL) {
++        return taaj_window_geometry(nsfb, nsfb->surface_priv, width, height);
++    }
 +
 +    prev_width = nsfb->width;
 +    prev_height = nsfb->height;
@@ -232,8 +426,19 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +
 +static int taaj_finalise(nsfb_t *nsfb)
 +{
++    struct taaj_surface *surface = nsfb->surface_priv;
 +    const char *path = getenv("NSFB_TAAJ_DUMP");
 +
++    if (surface != NULL) {
++        /* The pixels are the window's: they go with it. */
++        taaj_window_close(surface->window);
++        free(surface);
++        nsfb->surface_priv = NULL;
++        nsfb->ptr = NULL;
++        printf("[netsurf] the window closed\n");
++        fflush(stdout);
++        return 0;
++    }
 +    if (path != NULL && *path != '\0') {
 +        taaj_dump(nsfb, path);
 +    }
@@ -242,28 +447,115 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +    return 0;
 +}
 +
++/* Gathers what the plotters changed, to be shown at the next input. */
++static int taaj_update(nsfb_t *nsfb, nsfb_bbox_t *box)
++{
++    struct taaj_surface *surface = nsfb->surface_priv;
++    nsfb_bbox_t *changed;
++
++    if (surface == NULL || box == NULL || box->x0 >= box->x1 || box->y0 >= box->y1) {
++        return 0;
++    }
++    changed = &surface->changed;
++    if (changed->x0 >= changed->x1) {
++        *changed = *box;
++    } else {
++        if (box->x0 < changed->x0) changed->x0 = box->x0;
++        if (box->y0 < changed->y0) changed->y0 = box->y0;
++        if (box->x1 > changed->x1) changed->x1 = box->x1;
++        if (box->y1 > changed->y1) changed->y1 = box->y1;
++    }
++    return 0;
++}
++
++/* Shows what was gathered, in one damage (the window clips it). */
++static void taaj_show(struct taaj_surface *surface)
++{
++    nsfb_bbox_t *changed = &surface->changed;
++
++    if (changed->x0 < changed->x1 && changed->y0 < changed->y1) {
++        taaj_window_damage(surface->window, changed->x0, changed->y0,
++                           (uint32_t)(changed->x1 - changed->x0),
++                           (uint32_t)(changed->y1 - changed->y0));
++    }
++    changed->x0 = changed->x1 = 0;
++}
++
++static bool taaj_quit(nsfb_event_t *event)
++{
++    memset(event, 0, sizeof(*event));
++    event->type = NSFB_EVENT_CONTROL;
++    event->value.controlcode = NSFB_CONTROL_QUIT;
++    return true;
++}
++
++static bool taaj_window_input(nsfb_t *nsfb, struct taaj_surface *surface,
++                              nsfb_event_t *event, int timeout)
++{
++    struct taaj_window_event got;
++    long left;
++    int ready;
++
++    for (;;) {
++        if (surface->queued_next < surface->queued_count) {
++            *event = surface->queued[surface->queued_next++];
++            if (event->type == NSFB_EVENT_RESIZE) {
++                surface->resize_asked = true;
++            }
++            return true;
++        }
++        taaj_show(surface);
++        left = taaj_left_ms();
++        if (left == 0) {
++            return taaj_quit(event);
++        }
++        if (left > 0 && (timeout < 0 || timeout > left)) {
++            timeout = (int)left;
++        }
++        ready = taaj_window_wait(surface->window, timeout);
++        if (ready < 0) {
++            /* The display has gone, and the window with it. */
++            return taaj_quit(event);
++        }
++        if (ready == 0) {
++            return false;
++        }
++        if (taaj_window_event(surface->window, &got) != 0) {
++            return taaj_quit(event);
++        }
++        if (got.kind == TAAJ_WINDOW_REDRAW) {
++            /* The pixels are still ours, drawn: shown whole again. */
++            taaj_window_damage(surface->window, 0, 0, (uint32_t)nsfb->width, (uint32_t)nsfb->height);
++        }
++        surface->queued_count = taaj_input_translate(&surface->input, &got, surface->queued);
++        surface->queued_next = 0;
++        /* Nothing for libnsfb: back to the front end, which asks again
++         * with its own timeout. */
++        if (surface->queued_count == 0) {
++            return false;
++        }
++    }
++}
++
 +static bool taaj_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
 +{
-+    struct timespec now;
 +    struct timespec wait;
 +    long left_ms;
 +
-+    UNUSED(nsfb);
++    if (nsfb->surface_priv != NULL) {
++        return taaj_window_input(nsfb, nsfb->surface_priv, event, timeout);
++    }
 +
-+    clock_gettime(CLOCK_MONOTONIC, &now);
-+    left_ms = (taaj_deadline.tv_sec - now.tv_sec) * 1000 +
-+              (taaj_deadline.tv_nsec - now.tv_nsec) / 1000000;
-+    if (left_ms <= 0) {
-+        event->type = NSFB_EVENT_CONTROL;
-+        event->value.controlcode = NSFB_CONTROL_QUIT;
-+        return true;
++    left_ms = taaj_left_ms();
++    if (left_ms == 0) {
++        return taaj_quit(event);
 +    }
 +
 +    /* A negative timeout is "wait for input", which never comes. */
 +    if (timeout < 0 || timeout > TAAJ_MAX_WAIT_MS) {
 +        timeout = TAAJ_MAX_WAIT_MS;
 +    }
-+    if (timeout > left_ms) {
++    if (left_ms > 0 && timeout > left_ms) {
 +        timeout = (int)left_ms;
 +    }
 +    if (timeout > 0) {
@@ -279,6 +571,7 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 +    .initialise = taaj_initialise,
 +    .finalise = taaj_finalise,
 +    .input = taaj_input,
++    .update = taaj_update,
 +    .geometry = taaj_set_geometry,
 +};
 +
@@ -306,6 +599,43 @@ diff -ruN a/netsurf/content/fetch.c b/netsurf/content/fetch.c
  #include "content/fetchers/data.h"
  #include "content/fetchers/file/file.h"
  #include "javascript/fetcher.h"
+diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/gui.c
+--- a/netsurf/frontends/framebuffer/gui.c
++++ b/netsurf/frontends/framebuffer/gui.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdint.h>
++#include <stdio.h>
+ #include <limits.h>
+ #include <getopt.h>
+ #include <assert.h>
+@@ -485,6 +486,12 @@
+ 	NSLOG(netsurf, INFO, "argc %d, argv %p", argc, argv);
+ 
+ 	nsfb_enumerate_surface_types(framebuffer_pick_default_fename, NULL);
++	/* TheTaaJ (ports/netsurf): its own surface, a window, unless -f
++	 * says another - not the last one registered, which the line
++	 * above picks, and which depends on the order of the link. */
++	if (nsfb_type_from_name("taaj") != NSFB_SURFACE_NONE) {
++		fename = "taaj";
++	}
+ 
+ 	febpp = 32;
+ 
+@@ -2066,6 +2073,12 @@
+ 
+ 	fb_update_back_forward(gw);
+ 
++	/* TheTaaJ (ports/netsurf): a line in the log when a page has
++	 * loaded - no address, nothing of the page - for the boot tests to
++	 * wait on (netsurf-window-test.sh). */
++	printf("[netsurf] a page loaded\n");
++	fflush(stdout);
++
+ }
+ 
+ static void
 diff -ruN a/netsurf/tools/Makefile b/netsurf/tools/Makefile
 --- a/netsurf/tools/Makefile
 +++ b/netsurf/tools/Makefile

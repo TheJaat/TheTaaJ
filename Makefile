@@ -1367,7 +1367,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 netsurf64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1414,6 +1414,12 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),git,$(GIT_X86_DIR)/git)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-http,$(USER_BIN)/git-remote-http)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-https,$(USER_BIN)/git-remote-https)
+	@# NetSurf (K235, k235-window-1): `netsurf file:///PATH` in a
+	@# terminal shows the page in a window - its manifest gives it the
+	@# windows and the files to read - with its resources in
+	@# /share/netsurf, where it looks for them. About 4 MB.
+	@$(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -5149,6 +5155,34 @@ else
 	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# NetSurf in a window (k235-window-1, K235 step 2): the "taaj" surface
+# draws in a TheTaaJ window (libc's taaj/window.h) unless NSFB_TAAJ_DUMP
+# or NSFB_TAAJ_HEADLESS is set (netsurf64-test sets the first, so it
+# stays headless). netsurf-input-test checks on the host how the
+# window's events become libnsfb's (ports/netsurf/taaj-input.h: the key
+# table, the buttons, the wheel, a resize, the close box), compiled with
+# the host's cc against libnsfb_event.h from the tree netsurf64 unpacks
+# and libc's taaj/window.h (-idirafter: the host's own headers first).
+# netsurf-window64-test boots to it: a page shown in a window on the
+# desktop, scrolled by a key, resized and closed by the window manager's
+# keys, its pixels checked on QEMU's screen
+# (kernel64/scripts/netsurf-window-test.sh, netsurf-window-check.py).
+NETSURF_WINDOW64_LOG = $(BUILD_DIR)/netsurf-window64.log
+.PHONY: netsurf-input-test netsurf-window64-test
+netsurf-input-test: netsurf64
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I $(NETSURF_X86_DIR)/netsurf-all-3.11/libnsfb/include \
+	    -idirafter $(LIBC_DIR)/include ports/netsurf/taaj-input-test.c -o $(BUILD_DIR)/netsurf-input-test
+	@$(BUILD_DIR)/netsurf-input-test
+	@echo "netsurf-input-test passed"
+
+netsurf-window64-test: iso64 netsurf64 netsurf-input-test tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/netsurf-window-test.sh $(ISO64_IMG) $(NETSURF_WINDOW64_LOG).disk $(NETSURF_WINDOW64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf-window64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
 # over SMTP, both TLS from the first byte, to the host's mail-host.py;
 # the message sent comes back and is read again (scripts/mail-test.sh).
@@ -8078,6 +8112,7 @@ TEST64_PARTS = \
 	paths-check \
 	cwindow64-test \
 	netsurf64-test \
+	netsurf-window64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

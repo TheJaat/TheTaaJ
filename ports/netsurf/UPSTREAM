@@ -20,13 +20,25 @@ with each library's own Makefile and then NetSurf's:
   netsurf-taaj.patch   TheTaaJ's change to the release (a diff of the
                        unpacked tree):
                        - libnsfb/src/surface/taaj.c, a surface "taaj"
-                         (-f taaj): ram.c's pixels in memory, but its
-                         input sleeps for the time it is given (100 ms
-                         at most a call) and says quit after
-                         NSFB_TAAJ_SECONDS (30), and it writes the screen
-                         to NSFB_TAAJ_DUMP as a binary PPM when it ends;
-                         libnsfb.h's NSFB_SURFACE_TAAJ and the line that
-                         builds it
+                         (-f taaj, and the front end's default): a
+                         TheTaaJ window (libc's taaj/window.h,
+                         k235-window-1) - the plotters draw in its
+                         pixels, its keys, pointer, wheel, resizes and
+                         close box are libnsfb's events (taaj-input.h) -
+                         or, with NSFB_TAAJ_DUMP or NSFB_TAAJ_HEADLESS
+                         set, headless as netsurf-1 made it: ram.c's
+                         pixels in memory, input that sleeps for the
+                         time it is given (100 ms at most a call) and
+                         says quit after NSFB_TAAJ_SECONDS (30), and the
+                         screen written to NSFB_TAAJ_DUMP as a binary
+                         PPM at the end; libnsfb.h's NSFB_SURFACE_TAAJ
+                         and the line that builds it
+                       - netsurf/frontends/framebuffer/gui.c: "taaj" as
+                         the surface when -f names none (the release
+                         takes the last one registered, which depends
+                         on the link's order), and a line
+                         "[netsurf] a page loaded" when a page's load
+                         ends, for the boot tests to wait on
                        - netsurf/tools/taaj-testament.h and the rule in
                          netsurf/tools/Makefile that copies it: a fixed
                          testament, as git-testament.pl's names the
@@ -34,6 +46,13 @@ with each library's own Makefile and then NetSurf's:
                        - netsurf/content/fetch.c includes the curl
                          fetcher's header only with curl, as its other
                          uses are: without curl there is no <curl/curl.h>
+  taaj-input.h         a TheTaaJ window's events as libnsfb's: the
+                       Linux key codes the window gives to libnsfb's
+                       (SDL 1.2's) key codes, the buttons, the wheel, a
+                       resize, the close box. Copied into the tree as
+                       libnsfb/src/surface/taaj_input.h; a header of
+                       its own so that the host can check it
+  taaj-input-test.c    that check, on the host (make netsurf-input-test)
   Makefile.config      NetSurf's Makefile told what TheTaaJ has (copied
                        to netsurf/Makefile.config, which NetSurf reads
                        after its defaults): no curl or OpenSSL, BMP and
