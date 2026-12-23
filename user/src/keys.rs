@@ -64,6 +64,18 @@ impl Out {
         self.codes.send(&abi::display::key_message(code, pressed), |message| sent(crate::send(channel, message, &[]), &mut ignored));
     }
 
+    /// This driver has just started (K285): every key a driver said was
+    /// down is up (`abi::display::KEYS_UP`). Called once, before the
+    /// driver's first key, so that what a life before this one left
+    /// held down - its ups lost with it - stops repeating. Held, as a
+    /// key is, if the display's queue is full: it goes before the keys
+    /// typed after it.
+    pub fn keys_up(&mut self) {
+        let Some(channel) = self.codes_to else { return };
+        let mut ignored = false;
+        self.codes.send(&abi::display::keys_up_message(), |message| sent(crate::send(channel, message, &[]), &mut ignored));
+    }
+
     /// The bytes a key makes, for a terminal.
     pub fn bytes(&mut self, bytes: &[u8]) {
         let channel = self.bytes_to;

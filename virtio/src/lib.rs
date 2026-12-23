@@ -681,6 +681,40 @@ pub struct Queue {
 // threads with it.
 unsafe impl Send for Queue {}
 
+/// When to ask a device that has stopped giving anything back whether it
+/// will ever again (virtio-reset-1): a driver reads its status - an exit
+/// to the hypervisor on a VM - only once it has been stuck `after` ticks,
+/// and then at most once each `after`, never while work comes back.
+/// What "stuck" means is the driver's: no room to send, a request with
+/// the device.
+pub struct Stuck {
+    after: u64,
+    since: Option<u64>,
+    asked: Option<u64>,
+}
+
+impl Stuck {
+    pub const fn new(after: u64) -> Stuck {
+        Stuck { after, since: None, asked: None }
+    }
+
+    /// At tick `now`, the device is `stuck` or not: whether to read its
+    /// status now. Not stuck forgets when it began.
+    pub fn ask(&mut self, now: u64, stuck: bool) -> bool {
+        if !stuck {
+            self.since = None;
+            self.asked = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now.saturating_sub(since) >= self.after && self.asked.is_none_or(|at| now.saturating_sub(at) >= self.after);
+        if due {
+            self.asked = Some(now);
+        }
+        due
+    }
+}
+
 impl Queue {
     /// Sets up a queue in the `layout.total` bytes at `base`, zeroing
     /// them.
@@ -1031,6 +1065,29 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_device_is_asked_after_a_while_then_once_each_while() {
+        let mut stuck = Stuck::new(100);
+        // Never while work comes back.
+        assert!(!stuck.ask(0, false));
+        assert!(!stuck.ask(1000, false));
+        // Stuck from 1000: not at once, nor just before 100 ticks.
+        assert!(!stuck.ask(1000, true));
+        assert!(!stuck.ask(1099, true));
+        assert!(stuck.ask(1100, true));
+        // Asked: not again until 100 more.
+        assert!(!stuck.ask(1101, true));
+        assert!(!stuck.ask(1199, true));
+        assert!(stuck.ask(1200, true));
+        // Unstuck forgets: the next stretch waits its 100 again.
+        assert!(!stuck.ask(1201, false));
+        assert!(!stuck.ask(1250, true));
+        assert!(!stuck.ask(1349, true));
+        assert!(stuck.ask(1350, true));
+        // A clock that goes back (saturating): not asked again early.
+        assert!(!stuck.ask(1300, true));
+    }
 
     #[test]
     fn a_buffer_of_length_0_is_never_offered() {

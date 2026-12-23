@@ -340,6 +340,14 @@ pub fn claim_mmio(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Result<(
         false => None,
     };
     let (registers, _) = self::bar(handle, 0)?;
+    // Held for as long as this driver runs, as `claim_pci`'s is: when it
+    // ends, whatever the way - a crash, a kill, init's watchdog - its
+    // last handle closes and the kernel resets the device
+    // (virtio-reset-1), so that no queue of a driver that is gone stays
+    // running in memory. Before the device is touched: a new driver's
+    // claim waits for an old driver's reset, never the other way round.
+    // A kernel older than that gives one too, and does nothing with it.
+    self::bus_master(handle)?;
     println!(
         "[{name}] {:#x} virtio kind {}: registers in the page at {:#x}, {} KiB DMA at {:#x}, {}",
         info.registers,
