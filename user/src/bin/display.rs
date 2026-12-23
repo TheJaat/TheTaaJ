@@ -1001,6 +1001,9 @@ struct Server {
     /// same way: read and watched, never waited for. Until it answers the
     /// default holds (a screen staying on a little longer loses nothing).
     blank_setting: Option<taaj::settings::Watched>,
+    /// Lock as the screen goes off (lock-blank-1): `desktop.screen-off`'s
+    /// "lock" - "5 lock". Off until settingsd says so.
+    blank_lock: bool,
     /// settingsd's audio.volume, watched (K237, volume-keys-1): the
     /// volume keys change it, and `volumed` puts it on the mixer.
     volume_setting: Option<taaj::settings::Watched>,
@@ -2237,12 +2240,12 @@ impl Server {
         let Some(watched) = self.blank_setting.as_mut() else { return };
         let name = gui::idle::SETTING;
         let read = match watched.event(channel) {
-            taaj::settings::Event::Value(Some(text)) => Some((gui::idle::read_minutes(&text), text)),
+            taaj::settings::Event::Value(Some(text)) => Some((gui::idle::read(&text), text)),
             taaj::settings::Event::Value(None) => {
                 println!("[display] the screen-off time: none kept - {} minutes", gui::idle::DEFAULT_MINUTES);
                 None
             }
-            taaj::settings::Event::Changed(text) => gui::idle::changed_minutes(&text).map(|read| (read, text)),
+            taaj::settings::Event::Changed(text) => gui::idle::changed(&text).map(|read| (read, text)),
             taaj::settings::Event::Gone => {
                 let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
                 println!("[display] the screen-off time: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
@@ -2251,9 +2254,10 @@ impl Server {
             taaj::settings::Event::Nothing => None,
         };
         match read {
-            Some((Ok(minutes), _)) => {
-                println!("[display] the screen-off time: {name} says {minutes}");
-                self.set_blank(minutes, false);
+            Some((Ok(off), _)) => {
+                println!("[display] the screen-off time: {name} says {}", off.value());
+                self.blank_lock = off.lock;
+                self.set_blank(off.minutes, false);
             }
             Some((Err(why), text)) => println!("[display] the screen-off time: {text:?} refused ({why:?}): kept as it is"),
             None => {}
@@ -2378,6 +2382,18 @@ impl Server {
     /// and sleeps on. Nothing is drawn while it is off (the main loop);
     /// windows go on drawing into their own pixels.
     fn blank(&mut self) {
+        // Locked first (lock-blank-1, K244), if the setting asks and a
+        // passphrase is chosen: the screen that comes back on is the
+        // lock's, and the first key only wakes it (the blanker swallows
+        // it), never types into the passphrase.
+        if self.blank_lock {
+            if self.trusted.can_lock() {
+                let outcome = self.trusted.lock_if_chosen();
+                self.trusted_said(outcome);
+            } else {
+                println!("[display] the screen goes off unlocked: no passphrase chosen yet (Ctrl+Alt+L chooses one)");
+            }
+        }
         let (width, height) = (self.screen.fb.width, self.screen.fb.height);
         self.screen.surface().fill(Rect::new(0, 0, width, height), 0);
         self.screen.touch(Rect::new(0, 0, width, height));
@@ -2404,7 +2420,10 @@ impl Server {
             if let Some(watched) = self.blank_setting.as_mut() {
                 // The user's choice wins over a read still on its way.
                 watched.forget_read();
-                if !watched.set(&format!("{}={minutes}", gui::idle::SETTING)) {
+                // The lock word kept as it is (lock-blank-1): `display
+                // blank N` changes only the minutes.
+                let off = gui::idle::Off { minutes, lock: self.blank_lock };
+                if !watched.set(&format!("{}={}", gui::idle::SETTING, off.value())) {
                     println!("[display] the screen-off time: settingsd did not take it - not kept");
                 }
             }
@@ -4822,6 +4841,7 @@ fn main() -> i64 {
         reduce_motion: false,
         reduce_setting: None,
         blank_setting: None,
+        blank_lock: false,
         volume_setting: None,
         volume: None,
         theme_setting: None,
