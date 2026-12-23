@@ -17,7 +17,7 @@ M6's full test64 (18:54-20:17Z) passed 339 parts and failed one, aarch64-imaged-
 ## Tests
 
 - `bash -n imaged-test.sh`: ok. The new grep on the failed log finds the line.
-- aarch64-imaged-test again (`make test64-again`), on m6-all-1 with this fix: see the commit that records it.
+- aarch64-imaged-test again (`make test64-again`, alone under the lock) on m6-all-1 bd28e2412 with this fix: **passed** (47 s). With it, all of M6's full test has passed: 339 parts in the full run, and this one.
 
 ## Not done
 
