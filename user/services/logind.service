@@ -7,6 +7,8 @@
 # /tmp, and init, imaged, net, dev and settings (U3: a shell only). So
 # sshd holds none of what makes a session: the root's files, the tmp
 # service's root, registry.give.
+# Its heap is never swapped (K292, the M5 review):
+swap no it reads users' keys and proofs, and unlocks their rings: a secret in swap outlives the boot's key in a hibernate image (keyd's reason)
 grant login.remote.in receive
 grant names send
 # packages (users-system-1): /system for a session over SSH - REMOTE_NAMES

@@ -1,5 +1,7 @@
 # The audit log (K113): what init and the registry do with their power,
 # numbered and kept in /var/log/audit. Readable only on "audit".
+# Its heap is never swapped (K292, the M5 review):
+swap no init and the registry, whose heaps are never swapped, write to it while they serve
 grant audit.in receive
 grant audit.look.in receive
 grant files.out send

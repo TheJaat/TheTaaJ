@@ -1,4 +1,6 @@
 # ssh (ssh-1): the network, its key and known_hosts from the files -
 # which it writes too: accept-new adds a host's key to known_hosts.
+# Its heap is never swapped (K292, the M5 review):
+swap no it holds the user's private key and the connection's session keys: a key in swap outlives the boot's key in a hibernate image
 uses net
 uses files

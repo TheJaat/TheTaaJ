@@ -178,9 +178,10 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// "swap" added to `names`, if they are not empty and it is not there
 /// (swap-default-1). Never to none: each program given names has a
 /// namespace of its own in the registry while it runs, and the registry
-/// holds at most NAMESPACES_MAX (30: it waits on all their channels at
-/// once, and the kernel on 32 things at most) - one for every program
-/// run would fill it. A program given no names keeps its heap reserved.
+/// held at most 30 until k286-1 (it waited on all their channels with one
+/// object_wait, 32 things at most) - one for every program run would have
+/// filled it. It holds 256 now (a port); until k286-2 a program given no
+/// names keeps its heap reserved.
 fn with_swap(names: &mut Vec<(&'static str, &'static str)>) {
     if !names.is_empty() && !names.iter().any(|&(name, _)| name == servicefile::SWAP_NAME.0) {
         names.push(servicefile::SWAP_NAME);

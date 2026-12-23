@@ -2802,11 +2802,12 @@ fn main() -> i64 {
         };
         let present = file.runs(holds);
         // Its channel to the registry, if it asks for names. Not for
-        // "swap" alone (swap-default-1): the registry waits on every
-        // namespace's channel at once, and the kernel waits on 32
-        // things at most - a namespace for each of the 40 services
-        // left it too many (NAMESPACES_MAX), registrations dropped
-        // and the registry stopped as unanswering, again and again.
+        // "swap" alone (swap-default-1): until k286-1 the registry
+        // waited on every namespace's channel with one object_wait, 32
+        // things at most - a namespace for each of the 40 services left
+        // it too many, registrations dropped and the registry stopped as
+        // unanswering, again and again. It waits on a port now (256
+        // namespaces); the services with no names get "swap" in k286-2.
         let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
