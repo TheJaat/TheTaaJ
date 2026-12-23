@@ -87,6 +87,11 @@ struct Answer {
     bytes: Vec<u8>,
     /// A handle that goes with it: a MAP's object (J79).
     handle: Option<Handle>,
+    /// `to` is the open file's own channel, the request having asked to
+    /// be answered there (protocol::HERE, j115-13): it stays open after
+    /// the answer, for the file's next request. Otherwise `to` is the
+    /// answer channel the request brought, closed once answered.
+    here: bool,
 }
 
 impl Answer {
@@ -103,7 +108,9 @@ impl Answer {
                 let _ = taaj::close(handle);
             }
         }
-        let _ = taaj::close(self.to);
+        if !self.here {
+            let _ = taaj::close(self.to);
+        }
     }
 
     /// Answered with `status` instead, and its handle let go.
@@ -112,7 +119,28 @@ impl Answer {
             let _ = taaj::close(handle);
         }
         let _ = taaj::send(self.to, &[status as u8], &[]);
-        let _ = taaj::close(self.to);
+        if !self.here {
+            let _ = taaj::close(self.to);
+        }
+    }
+}
+
+/// Each of `handles` closed: a request's that will not be served.
+fn close_all(handles: &[Handle]) {
+    for &handle in handles {
+        let _ = taaj::close(handle);
+    }
+}
+
+/// The channels of open files whose clients closed them during a group
+/// (j115-13): closed only once the group's answers are sent. An answer
+/// in place may still be on its way to one: closed at once, its number
+/// could be given to a handle received later in the same group - a new
+/// open file's channel, another client's - and the answer would go
+/// there.
+fn close_after_answers(closing: &mut Vec<Handle>) {
+    for channel in closing.drain(..) {
+        let _ = taaj::close(channel);
     }
 }
 
@@ -596,6 +624,9 @@ struct Service<'a, S: Store> {
     /// The open files and directories: each its channel, node, and
     /// number in the port's keys.
     opened: Vec<(Handle, NodeId, u64)>,
+    /// Open files' channels closed by their clients, to close here once
+    /// the group's answers are sent (`close_after_answers`).
+    closing: Vec<Handle>,
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
     watchers: Watchers,
@@ -1023,6 +1054,7 @@ pub fn serve_extra<'a, S: Store>(
         look,
         streams: Vec::new(),
         opened: Vec::new(),
+        closing: Vec::new(),
         watchers: Watchers::new(),
         lives: Vec::new(),
         crashes: None,
@@ -1341,6 +1373,7 @@ pub fn serve_extra<'a, S: Store>(
             for answer in answers.drain(..) {
                 answer.send();
             }
+            close_after_answers(&mut service.closing);
             service.times.lap(SEND);
             // The watches are told once it is on the disk; the MAP cache
             // forgets what changed now.
@@ -1364,11 +1397,13 @@ pub fn serve_extra<'a, S: Store>(
             for answer in answers.drain(..) {
                 answer.refuse(status);
             }
+            close_after_answers(&mut service.closing);
             return CANNOT_WRITE;
         }
         for answer in answers.drain(..) {
             answer.send();
         }
+        close_after_answers(&mut service.closing);
         service.times.lap(SEND);
         // And the watches told what changed: on the disk, and answered.
         // The MAP cache told first: what it keeps of them goes; and all
@@ -1496,11 +1531,6 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
             None => return Served::Nothing,
         },
     };
-    // A request on an open file's channel - a write, `fsync`'s STAT, or
-    // its last handle closed: what is held goes to the disk first.
-    if from >= 2 {
-        service.must_commit = true;
-    }
     let served = serve_request(service, channel, from);
     service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
@@ -1537,9 +1567,16 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     let (store, nodes, message, reply, times) = (&mut *service.store, &mut service.nodes, &mut service.message, &mut service.reply, &mut service.times);
     // Room for the largest message and the most handles one can carry:
     // a message that did not fit would stay at the head of the queue,
-    // and be refused again, forever.
-    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let received = taaj::receive(channel, message, &mut handles);
+    // and be refused again, forever. Received from the second place on:
+    // the first is where the answer goes - the answer channel the
+    // request brought, moved there below, or this channel itself for a
+    // request answered in place (j115-13).
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize + 1];
+    let received = taaj::receive(channel, message, &mut handles[1..]);
+    // Marked to be answered in place (protocol::HERE): the mark taken
+    // off at once, so that everything below - the times, the commit's
+    // judgement, the crash record - sees the request itself.
+    let here = matches!(received, Ok((n, _)) if n > 0) && protocol::take_here(&mut message[..1]);
     times.op = match received {
         Ok((n, _)) if n > 0 => message[0],
         Ok(_) => 0,
@@ -1549,6 +1586,18 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // A request on a root that may change something is committed before
     // it is answered; one that only reads is not, and an OPEN is judged
     // by what it did (below).
+    // A request on an open file's channel - a write, `fsync`'s STAT, or
+    // its last handle closed: what is held goes to the disk first. But
+    // one naming something inside an open directory is judged as the
+    // same request on the root is (j115-13): a client's private root, a
+    // twin of the root (open::TWIN), asks the root's path requests there,
+    // and a STAT or READ by name must not commit where on the root it
+    // would not. A request about the directory itself ("") still does:
+    // fsync of a directory.
+    let inside = from >= 2 && matches!(received, Ok((n, _)) if Request::decode(&message[..n]).is_some_and(|request| request.name.split('/').any(|part| !part.is_empty())));
+    if from >= 2 && !inside {
+        service.must_commit = true;
+    }
     if let Ok((n, _)) = received {
         let reads = n > 0
             && matches!(
@@ -1578,7 +1627,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 hold.forget(&alloc::format!("node.{id}"));
             }
             let _ = taaj::port_unbind(port(), NODE | id);
-            let _ = taaj::close(channel);
+            // Closed once this group's answers are sent: one may be on
+            // its way here, in place (j115-13).
+            service.closing.push(channel);
             // Its locks let go (and its waits ended) while the node is
             // still in the table: the others' are found by its path.
             let (woken, ended) = service.locks.release(nodes, store, node);
@@ -1591,7 +1642,27 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             return Served::Fail(2);
         }
     };
-    let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec(), handle: None };
+    // Where the answer goes. In place only on an open file's or
+    // directory's channel (`from` 2 on): one client's, made by it for its
+    // OPEN. The root's channels are shared - by every program the
+    // registry gave them to - and an answer sent on one would be taken
+    // by whichever of them receives next: a request marked so there is
+    // not a request, and is let go unanswered, its handles closed (as a
+    // service from before does with a request that brings no answer
+    // channel). A client only marks a request on a channel it opened
+    // with open::HERE.
+    let count = if here {
+        if from < 2 {
+            close_all(&handles[1..=count]);
+            return Served::Nothing;
+        }
+        handles[0] = channel;
+        count + 1
+    } else {
+        handles.copy_within(1..=count, 0);
+        count
+    };
+    let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec(), handle: None, here };
     // A request this service died serving twice is refused, unserved
     // (K148): it would only take the service down again, for everyone.
     // Otherwise it is in the record until it has been served.
@@ -1688,7 +1759,18 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
     if count == 2 && message[0] == protocol::OPEN {
-        let (length, opened) = nodes.open(store, node, &message[..n], reply);
+        // open::HERE (j115-13): its client will ask some requests on the
+        // new channel in place - which this loop answers on every open
+        // file's channel, so there is nothing to keep of it. Taken off,
+        // so the file table sees only what is opened; taking it at all
+        // is what tells the client it may.
+        protocol::take_open_here(&mut message[..n]);
+        // open::TWIN (j115-13): a second channel to this same directory,
+        // for the client's path requests in place. Only here, where
+        // requests are answered in place; the file table's OPEN refuses
+        // the flag.
+        let twin = Request::decode(&message[..n]).is_some_and(|request| request.number & protocol::open::TWIN != 0);
+        let (length, opened) = if twin { nodes.twin(store, node, &message[..n], reply) } else { nodes.open(store, node, &message[..n], reply) };
         // A file emptied is a change to what was there: committed first.
         match nodes.last_opened {
             Opened::Emptied => service.must_commit = true,
@@ -1747,6 +1829,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         let _ = taaj::close(handles[1]);
         return match length {
             Some(length) => Served::Answer(answer(handles[0], &reply[..length])),
+            // In place there is no channel to close, and an answer must
+            // come: BadRequest - which a client reading through a window
+            // takes, as a closed answer channel, for a service that does
+            // not know the request (files.rs `not_known`).
+            None if here => Served::Answer(answer(handles[0], &[Status::BadRequest as u8])),
             // No answer worth sending: the client sees its reply
             // channel closed.
             None => {
@@ -1755,12 +1842,26 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             }
         };
     }
-    // One handle, the reply channel. Anything else: not a request.
+    // One handle, the reply channel. Anything else: not a request. In
+    // place the first is this channel, kept - and answered, BadRequest:
+    // its client waits on it.
     if count != 1 && hold.is_none() {
-        for &handle in &handles[..count] {
-            let _ = taaj::close(handle);
+        if here {
+            close_all(&handles[1..count]);
+            return Served::Answer(answer(handles[0], &[Status::BadRequest as u8]));
         }
+        close_all(&handles[..count]);
         return Served::Nothing;
+    }
+    // Requests whose answer is sent after the group, when a scrub or a
+    // trim ends or a lock can be had, are never answered in place: a
+    // lock's wait is watched on its answer channel, for the client
+    // giving up (locks-2), and an answer that late could find the open
+    // file closed and its channel's number someone else's
+    // (`close_after_answers` covers only the group). A client never
+    // asks them so: refused.
+    if here && (Locks::asks(&message[..n]) || matches!(message[0], protocol::SCRUB | protocol::TRIM)) {
+        return Served::Answer(answer(handles[0], &[Status::BadRequest as u8]));
     }
     // A scrub (J116): answered when it is done, its steps taken between
     // requests (`scrub_step`). It writes the volume, so only on the
@@ -1973,11 +2074,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     }
     if message[0] == protocol::MAP {
         let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
-        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
+        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
     if matches!(message[0], protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK) {
         let (length, handle) = shm(service.shm.as_mut(), access, root, &message[..n], reply);
-        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
+        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
     let length = nodes.serve(store, node, &message[..n], reply);
     // A rename or a remove may have moved open nodes (K146): what the hold

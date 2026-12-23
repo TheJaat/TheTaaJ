@@ -2,7 +2,7 @@
 
 *Version 3. Written by `tools/idl` from `idl/files.idl`.*
 
-The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles. Answers in place (j115-13, an addition to version 3): on an opened file's or directory's own channel - never a root channel, which many share - a request whose byte has 128 added (HERE) brings no answer channel, its handles are only its own, and it is answered on that channel itself; a client sends one only on a channel whose Open took flag 256 (HERE). Every request is answered so but a lock's and a Scrub's or Trim's, refused BadRequest; one marked so on a root channel is let go unanswered, its handles closed.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -214,7 +214,7 @@ Handles, in order: answer, memory.
 
 ## Open (request 80)
 
-What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are.
+What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table.
 
 | Byte | Field | Type |
 |---|---|---|
