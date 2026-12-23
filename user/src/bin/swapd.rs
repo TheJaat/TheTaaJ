@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 
 use crypto::{Chosen, Suite};
 use protocols::swap;
-use taaj::files::{FileError, Files};
+use taaj::files::{FileError, Files, Status};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -55,6 +55,18 @@ const REFUSED: u8 = 2;
 
 /// Pages kept at most before they are written: 256 KiB of 4 KiB pages.
 const BATCH: usize = 64;
+
+/// While pages wait because the file service would not take them, how
+/// often swapd tries again (swapd-safe-1): each second, never waiting in
+/// between - FILLs are answered meanwhile, the waiting ones from memory.
+/// Not each tick: a full volume refuses at once, and asking a hundred
+/// times a second only loads the file service.
+const RETRY_TICKS: u64 = abi::TICKS_PER_SECOND;
+
+/// How long a read the file service may yet answer (it is restarting, or
+/// busy) is tried again before the page is given up (swapd-safe-1):
+/// 30 s, as long as init takes to start a file service again.
+const READ_PATIENCE_TICKS: u64 = 30 * abi::TICKS_PER_SECOND;
 
 /// A page to keep, not written yet: where in the file, and where its
 /// bytes are in the batch.
@@ -173,7 +185,13 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
         for page in &pending[first..=last] {
             run.extend_from_slice(&data[page.from..page.from + page_size as usize]);
         }
-        if let Err(error) = files.write_from(FILE, pending[first].at, &run) {
+        // After a failure, the rest are kept without asking: the file
+        // service that refused one run would refuse the next (swapd-safe-1).
+        let result = match failed {
+            Some(error) => Err(error),
+            None => files.write_from(FILE, pending[first].at, &run),
+        };
+        if let Err(error) = result {
             for page in &pending[first..=last] {
                 left.push(Pending { from: left_data.len(), ..*page });
                 left_data.extend_from_slice(&data[page.from..page.from + page_size as usize]);
@@ -187,16 +205,37 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
     failed.map_or(Ok(()), Err)
 }
 
+/// Whether the file service may yet answer: it could not be reached
+/// (stopped, restarting, not answering) or said it is busy. A full
+/// volume, a disk error, a file gone or read-only will not pass by
+/// themselves within a read's wait (swapd-safe-1).
+fn may_pass(error: FileError) -> bool {
+    matches!(error, FileError::Unreachable(_) | FileError::Refused(Status::Busy))
+}
+
 /// Answers a FILL: the page from the file if it was kept there, else
-/// zeros. A read that fails is tried again each tick until the file
-/// service answers (swapd-keep-1): zeros for a page that was kept would
-/// be a program's memory lost without a word.
-fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8]) {
+/// zeros. `waiting`: its bytes, sealed, if they are still waiting to be
+/// written - given from memory, never read before the write (swapd-safe-1:
+/// FILLs waited for a write the file service refused, and every swapped
+/// program with them). A read that fails is tried again each tick while
+/// the file service may yet answer (swapd-keep-1), for READ_PATIENCE_TICKS
+/// at most; then, or at once for a lasting error, the page is not given:
+/// the one program that touches it waits, and can be ended, where zeros
+/// would be its memory changed without a word - and swapd goes on serving
+/// every other (a review of the M5 stack: one bad block stopped swapd).
+fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8], waiting: Option<&[u8]>) {
     page.fill(0);
     let n = offset / page.len() as u64;
-    if object.is_stored(n) {
+    if let Some(bytes) = waiting.filter(|_| object.is_stored(n)) {
+        page.copy_from_slice(bytes);
+        if !sealer.open(object.at + offset, page, &object.seals[n as usize]) {
+            println!("[swapd] a page waiting to be written is not as it was kept: its check failed - zeros");
+            page.fill(0);
+        }
+    } else if object.is_stored(n) {
         let mut at = 0;
         let mut said = false;
+        let since = taaj::ticks();
         while at < page.len() {
             let mut got = 0;
             let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
@@ -212,12 +251,16 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
                     println!("[swapd] a page kept in /{FILE} is not there: zeros");
                     break;
                 }
-                Err(error) => {
+                Err(error) if may_pass(error) && taaj::ticks().saturating_sub(since) < READ_PATIENCE_TICKS => {
                     if !said {
                         println!("[swapd] a page could not be read back yet: {} - tried again each tick", error.describe());
                         said = true;
                     }
                     taaj::sleep(1);
+                }
+                Err(error) => {
+                    println!("[swapd] a page kept in /{FILE} cannot be read: {} - not given: the program that touches it waits until it is ended", error.describe());
+                    return;
                 }
             }
         }
@@ -363,9 +406,18 @@ fn place(objects: &mut Vec<Option<Object>>, object: Object) -> usize {
 }
 
 /// An object given back: its handle closed, its stretch of the file free
-/// for the next. Its pages still waiting must have been written first
-/// (`Keeper::write`), so that the stretch is not reused under them.
-fn forget(objects: &mut [Option<Object>], space: &mut Space, at: usize, page_size: u64) {
+/// for the next. Its pages still waiting are dropped first
+/// (`Keeper::drop_waiting`), so that the stretch is not reused under them.
+fn forget(objects: &mut [Option<Object>], space: &mut Space, keeper: &mut Keeper, at: usize, page_size: u64) {
+    if let Some(object) = objects.get(at).and_then(Option::as_ref) {
+        keeper.drop_waiting(object.at, object.pages * page_size);
+    }
+    forget_unstored(objects, space, at, page_size);
+}
+
+/// `forget` for an object none of whose pages was ever stored - given
+/// back as it was made - so none can be waiting.
+fn forget_unstored(objects: &mut [Option<Object>], space: &mut Space, at: usize, page_size: u64) {
     if let Some(object) = objects.get_mut(at).and_then(Option::take) {
         if object.memory != 0 {
             let _ = taaj::close(object.memory);
@@ -386,6 +438,9 @@ struct Keeper {
     message: Vec<u8>,
     pending: Vec<Pending>,
     data: Vec<u8>,
+    /// The last write failed: the pages wait in `pending`, tried again
+    /// each RETRY_TICKS (swapd-safe-1).
+    failing: bool,
 }
 
 impl Keeper {
@@ -418,14 +473,21 @@ impl Keeper {
                                 object.mark(offset / page_size, true);
                             }
                         }
-                        if self.pending.len() >= BATCH {
+                        // Not while writes fail: then only `main`'s timer
+                        // tries again (swapd-safe-1).
+                        if self.pending.len() >= BATCH && !self.failing {
                             self.write();
                         }
                     }
                     abi::pager::FILL => {
-                        self.write();
                         if let Some(object) = at_object.and_then(|index| objects.get_mut(index)).and_then(Option::as_mut).filter(inside) {
-                            fill(&self.files, &self.sealer, object, offset, &mut self.page);
+                            // Still waiting to be written: its latest bytes
+                            // (a page kept twice waits twice; the later is
+                            // the one written last).
+                            let at = object.at + offset;
+                            let waiting = self.pending.iter().rposition(|page| page.at == at).map(|i| self.pending[i].from);
+                            let bytes = waiting.map(|from| &self.data[from..from + page_size as usize]);
+                            fill(&self.files, &self.sealer, object, offset, &mut self.page, bytes);
                         }
                     }
                     _ => {}
@@ -436,25 +498,65 @@ impl Keeper {
                 break;
             }
         }
-        self.write();
+        if !self.failing {
+            self.write();
+        }
         true
     }
 
-    /// Writes every page waiting, trying again each tick until the file
-    /// service takes them (swapd-keep-1). Meanwhile nothing more is read
-    /// from the pager channels: the kernel, finding them full, keeps its
-    /// pages, so no more pages wait here than BATCH and one turn's.
+    /// Writes the pages waiting, once (swapd-safe-1). What the file
+    /// service does not take stays waiting, its bytes the only copy
+    /// (swapd-keep-1), and is tried again each RETRY_TICKS from `main` -
+    /// never waited for here. swapd-keep-1 waited, tick after tick, and
+    /// read no channel meanwhile: on a full volume or a disk error every
+    /// swapped program's next FILL waited for ever, the shell's too, so
+    /// nobody could free the room (a review of the M5 stack). Pages
+    /// waiting here cost what they did as the programs' own: the kernel
+    /// freed each one's frame as it sent it. A swap that refuses pages it
+    /// cannot keep is K288.
     fn write(&mut self) {
-        let mut said = false;
-        while let Err(error) = write_pending(&self.files, &mut self.pending, &mut self.data, self.page_size) {
-            if !said {
-                println!("[swapd] {} pages not written yet: {} - kept, and tried again each tick", self.pending.len(), error.describe());
-                said = true;
-            }
-            taaj::sleep(1);
+        if self.pending.is_empty() {
+            return;
         }
-        if said {
-            println!("[swapd] the file service answers again: every page kept");
+        match write_pending(&self.files, &mut self.pending, &mut self.data, self.page_size) {
+            Ok(()) => {
+                if self.failing {
+                    println!("[swapd] the file service takes pages again: every page kept");
+                    self.failing = false;
+                }
+            }
+            Err(error) => {
+                if !self.failing {
+                    println!("[swapd] {} pages not written: {} - kept in swapd's memory, tried again each tick", self.pending.len(), error.describe());
+                    self.failing = true;
+                }
+            }
+        }
+    }
+
+    /// Drops the pages waiting in the file's stretch `start..start+bytes`
+    /// (swapd-safe-1): its object is gone, so they are read by nobody,
+    /// and its stretch is given back next - written later, they would
+    /// land under the next object's pages. Before, a write that waited
+    /// until done made sure of that.
+    fn drop_waiting(&mut self, start: u64, bytes: u64) {
+        if !self.pending.iter().any(|page| page.at >= start && page.at < start + bytes) {
+            return;
+        }
+        let size = self.page_size as usize;
+        let mut pending = Vec::with_capacity(self.pending.len());
+        let mut data = Vec::with_capacity(self.data.len());
+        for page in &self.pending {
+            if page.at < start || page.at >= start + bytes {
+                pending.push(Pending { at: page.at, from: data.len() });
+                data.extend_from_slice(&self.data[page.from..page.from + size]);
+            }
+        }
+        self.pending = pending;
+        self.data = data;
+        if self.pending.is_empty() && self.failing {
+            println!("[swapd] no pages wait to be written any more");
+            self.failing = false;
         }
     }
 }
@@ -500,6 +602,7 @@ fn main() -> i64 {
         // Pages to keep, not written yet, and their bytes.
         pending: Vec::with_capacity(BATCH),
         data: Vec::with_capacity(BATCH * page_size as usize),
+        failing: false,
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     // Requests are read whole, however big, with every handle they
@@ -522,9 +625,14 @@ fn main() -> i64 {
     }
     let mut ready = [0u64; 64];
     loop {
-        let count = match taaj::port_wait(port, &mut ready, None) {
+        // While pages wait unwritten, woken each RETRY_TICKS to try again.
+        let deadline = keeper.failing.then(|| taaj::ticks() + RETRY_TICKS);
+        let count = match taaj::port_wait(port, &mut ready, deadline) {
             Ok(Some(count)) => count,
-            Ok(None) => continue,
+            Ok(None) => {
+                keeper.write();
+                continue;
+            }
             // Never expected: said, a tick waited, and on - swapd ending
             // would take every program's swap with it (k208-1 review, 5).
             Err(error) => {
@@ -604,8 +712,7 @@ fn main() -> i64 {
                             // file may go to the next object at once.
                             let _ = taaj::port_unbind(port, key);
                             let_go(&mut objects, core::iter::once(index));
-                            keeper.write();
-                            forget(&mut objects, &mut space, index, page_size);
+                            forget(&mut objects, &mut space, &mut keeper, index, page_size);
                         }
                     }
                 }
@@ -770,7 +877,7 @@ fn take_request(
                             // is given back at once rather than never.
                             if !watch(port, life, key(KIND_LIFE, index)) {
                                 let_go(objects, core::iter::once(index));
-                                forget(objects, space, index, page_size);
+                                forget_unstored(objects, space, index, page_size);
                             }
                         } else {
                             for handle in [theirs, their_life, life, memory] {
@@ -968,9 +1075,9 @@ fn end_session(sessions: &mut [Option<Session>], at: usize, objects: &mut [Optio
     // waiting written: memory may be what ran out, and the file service
     // they are written through may be waiting for some (k208-1's Bug 2).
     let_go(objects, session.pieces.iter().map(|&(_, object)| object));
-    keeper.write();
+    let page_size = keeper.page_size;
     for &(_, object) in &session.pieces {
-        forget(objects, space, object, keeper.page_size);
+        forget(objects, space, keeper, object, page_size);
     }
     let _ = taaj::close(session.channel);
     let _ = taaj::close(session.pager);

@@ -4635,8 +4635,16 @@ fn uses_names_of(user: &Service, server: &Service) -> bool {
     let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
     // A heap that may be swapped (swap-default-1) uses swapd's "swap":
     // stopped first, so no service loses its heap's pages as it saves.
-    let swaps = user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
-    swaps || user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
+    // Only one given "swap" - a service with a namespace, whose file does
+    // not say `swap no` (as the namespaces are made) - not each of the
+    // 28 with no namespace (swapd-safe-1, a review of the M5 stack).
+    let swaps = user.names.is_some() && user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
+    // A handle granted that `server` serves its name through - swapd's
+    // `grant files.out`: swapd writes the pages it keeps through fs, so fs
+    // is stopped after it. Without this, swapd and fs were ordered only by
+    // "the last started first" (swapd-safe-1).
+    let granted = user.file.grants.iter().any(|grant| server.file.serves.iter().any(|serve| serve.handle == grant.handle));
+    swaps || granted || user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for
