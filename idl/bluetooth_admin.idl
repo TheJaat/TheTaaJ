@@ -1,0 +1,37 @@
+# Bluetooth's administration (K219, bt-le-1), served by btd on "bluetooth.admin": pairing with a device, and the bonds kept. Only what the user runs gets it (bt, from the shell); a program that only looks for devices gets "bluetooth". Answers are text; statuses: 0 OK, 1 NO_RADIO, 2 BUSY (a connection or pairing is already running), 3 FAILED (the reason is the text), 4 REFUSED (no request of this protocol, or nothing to answer: a passkey with no pairing asking for one), 5 SHOW (Pair: the text is six digits to type on the device; more answers follow), 6 ASK (Pair: type the six digits the device shows, as Passkey; more follow), 7 COMPARE (Pair: the text is six digits; does the device show the same? Answer with Confirm; more follow), 8 BAD (an address not as `bt list` writes it).
+protocol bluetooth_admin 1
+
+# Connects to an LE device and pairs with it (LE Secure Connections only), or, if it has a bond, encrypts the link with it. `random`: 1 if the device's address is a random one (`bt list` says "LE random"). Answered Answer as it goes - SHOW, ASK or COMPARE when the user must act - and last OK (the text says the method and whether it protects against a man in the middle) or FAILED. One at a time.
+request Pair 1
+    address: text8
+    random: u8
+    handle answer
+
+# The six digits the device shows, after Pair's ASK. Answered Answer.
+request Passkey 2
+    value: u32
+    handle answer
+
+# The user's answer to Pair's COMPARE: 1 the same, 0 not. Answered Answer.
+request Confirm 3
+    same: u8
+    handle answer
+
+# Gives up the connection or pairing running. Answered Answer.
+request Cancel 4
+    handle answer
+
+# The bonds kept: a line each - the address paired with, its identity address if it gave one, and whether the pairing protected against a man in the middle. Answered Answer.
+request Bonds 5
+    handle answer
+
+# Forgets a device's bond (by any of its addresses). Answered Answer: OK, or FAILED if there was none.
+request Forget 6
+    address: text8
+    random: u8
+    handle answer
+
+# What a request is answered: its status, and its text.
+reply Answer
+    status: u8
+    text: text

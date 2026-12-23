@@ -4,8 +4,21 @@
 //!   bt scan [SECONDS]    looks for devices (10 s; 1 to 30), and lists them
 //!   bt list              what the last search found, without looking again
 //!
-//! Nothing here connects or pairs: this host is not discoverable, not
-//! connectable and not pairable until pairing comes (bt-5, bt-6).
+//!
+//! And on "bluetooth.admin" (bt-le-1):
+//!
+//!   bt pair ADDRESS [random]   connects to an LE device and pairs with it
+//!                              (LE Secure Connections only), or, with a
+//!                              bond, encrypts the link with it; "random"
+//!                              when `bt list` says "LE random"
+//!   bt bonds                   the bonds kept
+//!   bt forget ADDRESS [random] forgets a device's bond
+//!   bt cancel                  gives up a pairing running
+//!
+//! While pairing, what the method needs: six digits to type on the device
+//! (then Enter on it), six digits the device shows to type here, or six
+//! digits to compare and answer y or n. The host is not discoverable and
+//! connects only to the device named.
 
 #![no_std]
 #![no_main]
@@ -13,7 +26,8 @@
 extern crate alloc;
 
 use protocols::bluetooth::{Answer, Devices, Radios, Scan};
-use taaj::{eprintln, print, Handle};
+use protocols::bluetooth_admin as admin;
+use taaj::{eprintln, print, println, Handle};
 
 taaj::program!(main);
 
@@ -52,6 +66,131 @@ fn ask(service: Handle, encode: impl Fn(&mut [u8]) -> Option<usize>, wait: u64) 
     }
 }
 
+/// Admin statuses (idl/bluetooth_admin.idl), past the common ones.
+const FAILED: u8 = 3;
+const SHOW: u8 = 5;
+const ASK: u8 = 6;
+const COMPARE: u8 = 7;
+const BAD: u8 = 8;
+
+/// Sends one admin request; its answer channel is returned, to be read.
+fn send_admin(service: Handle, encode: impl Fn(&mut [u8]) -> Option<usize>) -> Result<Handle, &'static str> {
+    let mut request = [0u8; 48];
+    let n = encode(&mut request).ok_or("the request did not fit")?;
+    let (answer, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
+    if taaj::send(service, &request[..n], &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        let _ = taaj::close(answer);
+        return Err("btd did not take the request");
+    }
+    Ok(answer)
+}
+
+/// One answer on `answer`, waited for until `until`: its status and text.
+fn next_answer(answer: Handle, until: u64) -> Result<(u8, alloc::string::String), &'static str> {
+    let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    let Ok((n, _)) = taaj::receive_until(answer, &mut reply, &mut [], until) else { return Err("no answer from btd") };
+    match admin::Answer::decode(&reply[..n]) {
+        Some(admin::Answer { status, text }) => Ok((status, alloc::string::String::from(text))),
+        None => Err("an answer not understood"),
+    }
+}
+
+/// One admin request answered once: its text printed, or why not.
+fn ask_admin(service: Handle, encode: impl Fn(&mut [u8]) -> Option<usize>) -> Result<(), &'static str> {
+    let answer = send_admin(service, encode)?;
+    let got = next_answer(answer, taaj::ticks() + 500);
+    let _ = taaj::close(answer);
+    let (status, text) = got?;
+    finish(status, &text)
+}
+
+fn finish(status: u8, text: &str) -> Result<(), &'static str> {
+    match status {
+        OK => {
+            print!("{}", text);
+            Ok(())
+        }
+        NO_RADIO => Err("no Bluetooth radio is plugged in"),
+        BUSY => Err("a pairing is already running (bt cancel gives it up)"),
+        BAD => Err("an address is six pairs of hex digits, as bt list writes it"),
+        FAILED if !text.is_empty() => {
+            eprintln!("bt: {}", text.trim_end());
+            Err("failed")
+        }
+        _ => Err("refused"),
+    }
+}
+
+/// A line typed by the user, trimmed; None if there is no input.
+fn read_line() -> Option<alloc::string::String> {
+    let mut input = taaj::input();
+    if !input.is_given() {
+        return None;
+    }
+    let mut line = [0u8; 32];
+    let mut length = 0;
+    while length < line.len() {
+        let got = input.read(&mut line[length..]);
+        if got == 0 {
+            break;
+        }
+        length += got;
+        if line[..length].contains(&b'\n') {
+            break;
+        }
+    }
+    let end = line[..length].iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(length);
+    core::str::from_utf8(&line[..end]).ok().map(|text| alloc::string::String::from(text.trim()))
+}
+
+/// `bt pair`: the request, then its answers as they come, the user asked
+/// what the pairing needs. Each wait is the pairing's own 30 s and some.
+fn pair(service: Handle, address: &str, random: u8) -> Result<(), &'static str> {
+    let answer = send_admin(service, |out| admin::Pair { address, random }.encode(out))?;
+    let result = loop {
+        let (status, text) = match next_answer(answer, taaj::ticks() + 40 * 100) {
+            Ok(got) => got,
+            Err(why) => break Err(why),
+        };
+        match status {
+            SHOW => println!("Type {} on the device, then Enter on it.", text),
+            ASK => {
+                print!("Type the six digits the device shows, then Enter: ");
+                let typed = read_line().and_then(|line| line.parse::<u32>().ok()).filter(|&v| v <= 999_999);
+                match typed {
+                    Some(value) => {
+                        if let Err(why) = ask_admin(service, |out| admin::Passkey { value }.encode(out)) {
+                            eprintln!("bt: the passkey was not taken: {why}");
+                        }
+                    }
+                    None => {
+                        eprintln!("bt: six digits are needed; giving up");
+                        let _ = ask_admin(service, |out| admin::Cancel.encode(out));
+                    }
+                }
+            }
+            COMPARE => {
+                print!("Does the device show {}? [y/n] ", text);
+                let same = read_line().is_some_and(|line| matches!(&line[..], "y" | "Y" | "yes"));
+                let _ = ask_admin(service, |out| admin::Confirm { same: same as u8 }.encode(out));
+            }
+            status => break finish(status, &text),
+        }
+    };
+    let _ = taaj::close(answer);
+    result
+}
+
+/// An address's words: ADDRESS, and "random" or nothing.
+fn address_words(words: &[&str]) -> Option<(alloc::string::String, u8)> {
+    match words {
+        [address] => Some((alloc::string::String::from(*address), 0)),
+        [address, "random"] => Some((alloc::string::String::from(*address), 1)),
+        _ => None,
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -75,8 +214,24 @@ fn main() -> i64 {
             };
             ask(service, |out| Scan { seconds }.encode(out), u64::from(seconds) * 100 + 500)
         }
+        ["pair" | "forget" | "bonds" | "cancel", ..] => {
+            let Some(admin_service) = taaj::services().and_then(|services| services.lookup("bluetooth.admin").ok()) else {
+                eprintln!("bt: this program was not given Bluetooth's administration");
+                return 1;
+            };
+            match (words[0], address_words(&words[1..])) {
+                ("pair", Some((address, random))) => pair(admin_service, &address, random),
+                ("forget", Some((address, random))) => ask_admin(admin_service, |out| admin::Forget { address: &address, random }.encode(out)),
+                ("bonds", _) if words.len() == 1 => ask_admin(admin_service, |out| admin::Bonds.encode(out)),
+                ("cancel", _) if words.len() == 1 => ask_admin(admin_service, |out| admin::Cancel.encode(out)),
+                _ => {
+                    eprintln!("usage: bt pair ADDRESS [random] | forget ADDRESS [random] | bonds | cancel");
+                    return 2;
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: bt radios | scan [SECONDS] | list");
+            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random] | bonds | forget ADDRESS [random] | cancel");
             return 2;
         }
     };

@@ -259,6 +259,19 @@ open(sys.argv[1] + "/passkey", "wb").write(bytes([0x80 | 2 << 4 | 1 << 1]) + run
 open(sys.argv[1] + "/compare", "wb").write(bytes([0x80 | 4 << 4 | 1 << 1]) + run)
 open(sys.argv[1] + "/responder", "wb").write(bytes([0x81 | 1 << 4 | 2 << 1]) + bytes([0]) + run)' "$2"
         ;;
+    bt_le)
+        # bt-le-1: the user asks to pair with device 1 (0, its top bits
+        # 01), its link up as central (1), a bond from before for device
+        # 2 and its link encrypted; a connection that failed; time.
+        python3 -I -c '
+import sys
+pair = bytes([0x40, 0x41, 0x04 | 1])
+bond = bytes([0x8B, 1, 0x80, 0x81, 0x04 | 2, 0x04, 0x04 | 2])
+fail = bytes([0xC0, 0x02, 0x3E, 0x09, 40])
+open(sys.argv[1] + "/pair", "wb").write(pair + bytes([0x05, 1, 7, 2, 2, 0, 0x0D, 16, 0, 2]))
+open(sys.argv[1] + "/bond", "wb").write(bond)
+open(sys.argv[1] + "/fail", "wb").write(fail)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

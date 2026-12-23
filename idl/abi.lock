@@ -695,3 +695,11 @@ keyring 9 Fresh 37 h:bytes &answer
 keyring 9 SignMemory 38 length:u64 &answer &memory
 keyring 9 WaitUnlocked 24 name:text8 &answer
 keyring 9 Answer reply status:u8 data:bytes
+bluetooth_admin 1 Version 0 version:u16 &answer
+bluetooth_admin 1 Pair 1 address:text8 random:u8 &answer
+bluetooth_admin 1 Passkey 2 value:u32 &answer
+bluetooth_admin 1 Confirm 3 same:u8 &answer
+bluetooth_admin 1 Cancel 4 &answer
+bluetooth_admin 1 Bonds 5 &answer
+bluetooth_admin 1 Forget 6 address:text8 random:u8 &answer
+bluetooth_admin 1 Answer reply status:u8 text:text

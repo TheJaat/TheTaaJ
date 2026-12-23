@@ -9,5 +9,8 @@ grant btd.ping.rx receive
 # Its requests (bt-4): radios, scans, what was found.
 grant bluetooth.in receive
 serves bluetooth bluetooth.out send
+# Its administration (bt-le-1): pairing and the bonds, for bt.
+grant bluetooth.admin.in receive
+serves bluetooth.admin bluetooth.admin.out send
 watch btd.ping.tx ping 200
 priority watched

@@ -720,6 +720,7 @@ mod engine_tests {
         Closed(u16, u16),
         Data(u16, Vec<u8>),
         Refused(u16, u16),
+        Fixed(u16, u16, Vec<u8>),
     }
 
     struct Peer {
@@ -752,6 +753,7 @@ mod engine_tests {
                     Out::Closed { cid, psm, .. } => Said::Closed(cid, psm),
                     Out::Data { cid, payload, .. } => Said::Data(cid, payload.to_vec()),
                     Out::Refused { psm, result, .. } => Said::Refused(psm, result),
+                    Out::Fixed { handle, cid, payload } => Said::Fixed(handle, cid, payload.to_vec()),
                 })
             }
         }
@@ -1011,6 +1013,59 @@ mod engine_tests {
     }
 
     #[test]
+    fn pairing_and_an_attribute_client_take_their_channels_when_allowed() {
+        let mut peer = Peer::new(Policy::none());
+        let request = [0x01, 3, 0, 0x2D, 16, 7, 7];
+        // Not on a classic link, nor on one that is not up.
+        assert!(!peer.engine.allow_pairing(LINK, true));
+        assert!(!peer.engine.att_client(LINK, true));
+        assert!(!peer.engine.allow_pairing(0x0EEE, true));
+        // Nor may the host send on them before.
+        let mut said = Vec::new();
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_SMP, &[0x01, 4, 0, 0x2D, 16, 0, 2], &mut Peer::sink(&mut said)));
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_ATT, &[0x02, 23, 0], &mut Peer::sink(&mut said)));
+        assert!(said.is_empty());
+        // Pairing allowed: the PDU goes to the host, not refused.
+        assert!(peer.engine.allow_pairing(LE_LINK, true));
+        peer.send(LE_LINK, l2cap::CID_SMP, &request);
+        assert_eq!(peer.take(), [Said::Fixed(LE_LINK, l2cap::CID_SMP, request.to_vec())]);
+        assert_eq!(peer.engine.counts.pairing_refused, 0);
+        assert!(peer.engine.send_fixed(LE_LINK, l2cap::CID_SMP, &[0x02, 2, 0, 0x2D, 16, 0, 2], &mut Peer::sink(&mut said)));
+        assert_eq!(said, [Said::Frame(LE_LINK, l2cap::CID_SMP, vec![0x02, 2, 0, 0x2D, 16, 0, 2])]);
+        said.clear();
+        // Still not the attribute channel, nor anything too long or empty.
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_ATT, &[0x02, 23, 0], &mut Peer::sink(&mut said)));
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_SMP, &[0; l2cap::FIXED_MAX + 1], &mut Peer::sink(&mut said)));
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_SMP, &[], &mut Peer::sink(&mut said)));
+        assert!(!peer.engine.send_fixed(LE_LINK, l2cap::CID_LE_SIGNALLING, &[1], &mut Peer::sink(&mut said)));
+        assert!(said.is_empty());
+        // Taken back: refused again.
+        assert!(peer.engine.allow_pairing(LE_LINK, false));
+        peer.send(LE_LINK, l2cap::CID_SMP, &request);
+        assert_eq!(peer.take(), [Said::Frame(LE_LINK, l2cap::CID_SMP, vec![5, 5])]);
+        // An attribute client: answers, notifications and indications to
+        // the host (which confirms indications itself); requests from the
+        // peer still answered here.
+        assert!(peer.engine.att_client(LE_LINK, true));
+        for pdu in [&[0x03u8, 0x40, 0][..], &[0x01, 0x10, 1, 0, 0x0A], &[0x1B, 3, 0, 1, 2], &[0x1D, 3, 0, 1]] {
+            peer.send(LE_LINK, l2cap::CID_ATT, pdu);
+            assert_eq!(peer.take(), [Said::Fixed(LE_LINK, l2cap::CID_ATT, pdu.to_vec())], "{pdu:02x?}");
+        }
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x0A, 0x03, 0x00]);
+        assert_eq!(peer.take(), [Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x01, 0x0A, 0, 0, 0x06])]);
+        peer.send(LE_LINK, l2cap::CID_ATT, &[0x02, 0x00, 0x02]);
+        assert_eq!(peer.take(), [Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x03, 23, 0])]);
+        assert!(peer.engine.send_fixed(LE_LINK, l2cap::CID_ATT, &[0x02, 247, 0], &mut Peer::sink(&mut said)));
+        assert_eq!(said, [Said::Frame(LE_LINK, l2cap::CID_ATT, vec![0x02, 247, 0])]);
+        // A link gone and up again starts with neither.
+        let mut sink = Vec::new();
+        peer.engine.link_down(LE_LINK, &mut Peer::sink(&mut sink));
+        assert!(peer.engine.link_up(LE_LINK, true));
+        peer.send(LE_LINK, l2cap::CID_SMP, &request);
+        assert_eq!(peer.take(), [Said::Frame(LE_LINK, l2cap::CID_SMP, vec![5, 5])]);
+    }
+
+    #[test]
     fn le_links_refuse_pairing_channels_and_attributes() {
         let mut peer = Peer::new(Policy::none());
         // Pairing asked for, or security: "pairing not supported".
@@ -1145,12 +1200,23 @@ mod policy_tests {
     }
 
     #[test]
+    fn addresses_are_read_as_written() {
+        let address = Address([0x06, 0x05, 0x04, 0x03, 0x02, 0xC1]);
+        assert_eq!(format!("{address}"), "C1:02:03:04:05:06");
+        assert_eq!(Address::parse("C1:02:03:04:05:06"), Some(address));
+        assert_eq!(Address::parse("c1:02:03:04:05:06"), Some(address), "either case");
+        for bad in ["", "C1:02:03:04:05", "C1:02:03:04:05:06:07", "C1:02:03:04:05:6", "C1:02:03:04:05:G6", "C1-02-03-04-05-06", "+1:02:03:04:05:06", "C1:02:03:04:05:06:"] {
+            assert_eq!(Address::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn links_encryption_and_completed_packets_are_read() {
         let mut controller = started();
         let mut complete = vec![0, 0x0B, 0x00];
         complete.extend_from_slice(&PEER);
         complete.extend_from_slice(&[1, 0]);
-        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::LinkUp { handle: 0x0B, address: Address(PEER), le: false });
+        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::LinkUp { handle: 0x0B, address: Address(PEER), le: false, random: false, central: true });
         // A failed one, or an SCO link: nothing.
         complete[0] = 4;
         assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::Nothing);
@@ -1160,7 +1226,18 @@ mod policy_tests {
         let mut le = vec![ev::LE_CONNECTION_COMPLETE, 0, 0x0C, 0x00, 0, 0];
         le.extend_from_slice(&PEER);
         le.extend_from_slice(&[0x18, 0, 0, 0, 0xC8, 0, 0]);
-        assert_eq!(act(&mut controller, ev::LE_META, &le), Act::LinkUp { handle: 0x0C, address: Address(PEER), le: true });
+        assert_eq!(act(&mut controller, ev::LE_META, &le), Act::LinkUp { handle: 0x0C, address: Address(PEER), le: true, random: false, central: true });
+        // A random address; this host the peripheral (not asked for).
+        le[4] = 1;
+        le[5] = 1;
+        assert_eq!(act(&mut controller, ev::LE_META, &le), Act::LinkUp { handle: 0x0C, address: Address(PEER), le: true, random: true, central: false });
+        // A connection that did not come up: its status.
+        assert_eq!(act(&mut controller, ev::LE_META, &[ev::LE_CONNECTION_COMPLETE, 0x02]), Act::ConnectFailed { status: 0x02 });
+        assert_eq!(act(&mut controller, ev::LE_META, &[ev::LE_CONNECTION_COMPLETE]), Act::Nothing, "too short");
+        // A key refreshed, or not.
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: true });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0x06, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: false });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0, 0x0C]), Act::Nothing, "too short");
         assert_eq!(act(&mut controller, ev::DISCONNECTION_COMPLETE, &[0, 0x0B, 0, 0x13]), Act::LinkDown { handle: 0x0B, reason: 0x13 });
         assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: true });
         assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0x05, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: false });

@@ -20,7 +20,13 @@
 //!     no more in flight than the radio has buffers for (its Number of
 //!     Completed Packets gives them back), and no more queued than 16;
 //!   - requests on "bluetooth" (idl/bluetooth.idl): the radios, a search
-//!     for devices of 1 to 30 s (answered when it ends), what it found.
+//!     for devices of 1 to 30 s (answered when it ends), what it found;
+//!   - requests on "bluetooth.admin" (idl/bluetooth_admin.idl, bt-le-1):
+//!     pairing with an LE device (`bluetooth::le::Central`: LE Secure
+//!     Connections only), the user shown or asked what the pairing needs
+//!     through the Pair request's answers; the bonds, kept for the run
+//!     (across boots: bt-bond-1). The passkey is never written to the log:
+//!     only to the one who asked to pair.
 //!
 //! Started again, it says `Hello` and `usbbt` announces each radio again;
 //! when `usbbt` starts again, its `Hello` makes this forget every radio.
@@ -29,6 +35,7 @@
 //!   0  the link to usbbt (send and receive)
 //!   1  pings from init (abi::PING)
 //!   2  requests on "bluetooth"
+//!   3  requests on "bluetooth.admin"
 
 #![no_std]
 #![no_main]
@@ -41,7 +48,10 @@ use bluetooth::link::{self, Channel, Host, ACL_KEPT_MAX};
 use bluetooth::policy::{self, Act};
 use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printable, EVENT_MAX};
 use core::fmt::Write;
+use bluetooth::le::{self, Central, Do, Stored, Why};
+use bluetooth::smp;
 use protocols::bluetooth as proto;
+use protocols::bluetooth_admin as admin;
 use taaj::{println, Error, Handle};
 use usb::class::Place;
 
@@ -53,6 +63,25 @@ const NO_RADIO: u8 = 1;
 const BUSY: u8 = 2;
 const FAILED: u8 = 3;
 const REFUSED: u8 = 4;
+/// And idl/bluetooth_admin.idl's, past those.
+const SHOW: u8 = 5;
+const ASK: u8 = 6;
+const COMPARE: u8 = 7;
+const BAD: u8 = 8;
+
+/// Time as `le` and `smp` take it: ms (a tick is 10 ms).
+fn ms(ticks: u64) -> u64 {
+    ticks * 10
+}
+
+/// Random bytes for pairing, from the kernel. Without them no key can be
+/// made that an onlooker could not guess: btd stops (init starts it
+/// again) rather than pair with anything less.
+fn random(out: &mut [u8]) {
+    if taaj::random(out).is_err() {
+        panic!("btd: no random bytes from the kernel: no pairing without them");
+    }
+}
 
 /// The link, as the host's `Channel`: init's pings answered while it
 /// waits, as a radio's start takes a while.
@@ -119,9 +148,10 @@ impl Link {
         }
     }
 
-    /// What to wait on: the link, pings, requests; and where pings are.
-    fn waiting(&self, requests: Option<Handle>) -> ([Handle; 3], usize, Option<usize>) {
-        let mut waiting = [self.channel; 3];
+    /// What to wait on: the link, pings, requests (both kinds); and where
+    /// pings are.
+    fn waiting(&self, requests: Requests) -> ([Handle; 4], usize, Option<usize>) {
+        let mut waiting = [self.channel; 4];
         let mut length = 1;
         let mut pings_at = None;
         if let Some(pings) = self.pings {
@@ -129,7 +159,7 @@ impl Link {
             waiting[length] = pings;
             length += 1;
         }
-        if let Some(requests) = requests {
+        for requests in [requests.plain, requests.admin].into_iter().flatten() {
             waiting[length] = requests;
             length += 1;
         }
@@ -304,6 +334,163 @@ fn next_request(requests: Option<Handle>) -> Option<(Option<proto::Request>, Opt
     }
 }
 
+/// The two request channels: "bluetooth" and "bluetooth.admin". Either
+/// is None once closed (or never given).
+#[derive(Clone, Copy)]
+struct Requests {
+    plain: Option<Handle>,
+    admin: Option<Handle>,
+}
+
+/// An answer on `answer` that is not the last: the channel stays open for
+/// the next (Pair's SHOW, ASK, COMPARE).
+fn say(answer: Option<Handle>, status: u8, text: &str) {
+    let Some(answer) = answer else { return };
+    let mut out = [0u8; 64];
+    if let Some(n) = (admin::Answer { status, text }).encode(&mut out) {
+        let _ = taaj::send(answer, &out[..n], &[]);
+    }
+}
+
+/// A request read from "bluetooth.admin", with its answer channel; None
+/// when none is waiting. Its address is copied out (the message is
+/// read into a buffer of this call's).
+fn next_admin(requests: Option<Handle>) -> Option<(Option<AdminRequest>, Option<Handle>)> {
+    let requests = requests?;
+    if !matches!(taaj::poll(&[requests]), Ok(Some(_))) {
+        return None;
+    }
+    let mut message = [0u8; 64];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    match taaj::receive(requests, &mut message, &mut handles) {
+        Ok((n, given)) => {
+            for &extra in handles.iter().take(given).skip(1) {
+                let _ = taaj::close(extra);
+            }
+            let answer = (given >= 1).then_some(handles[0]);
+            let address = |text: &str, random: u8| {
+                let address = bluetooth::Address::parse(text).filter(|_| random <= 1);
+                address.map(|a| smp::Address { bytes: a.0, random: random == 1 })
+            };
+            let request = admin::Request::decode(&message[..n]).map(|request| match request {
+                admin::Request::Pair(p) => AdminRequest::Pair(address(p.address, p.random)),
+                admin::Request::Passkey(p) => AdminRequest::Passkey(p.value),
+                admin::Request::Confirm(c) => AdminRequest::Confirm(c.same == 1),
+                admin::Request::Cancel(_) => AdminRequest::Cancel,
+                admin::Request::Bonds(_) => AdminRequest::Bonds,
+                admin::Request::Forget(f) => AdminRequest::Forget(address(f.address, f.random)),
+                admin::Request::Version(_) => AdminRequest::Version,
+            });
+            Some((request, answer))
+        }
+        Err(_) => Some((None, None)),
+    }
+}
+
+/// A "bluetooth.admin" request, read. An address None: not one.
+enum AdminRequest {
+    Pair(Option<smp::Address>),
+    Passkey(u32),
+    Confirm(bool),
+    Cancel,
+    Bonds,
+    Forget(Option<smp::Address>),
+    Version,
+}
+
+fn address_text(address: &smp::Address) -> String {
+    let mut text = String::new();
+    let _ = write!(text, "{}{}", bluetooth::Address(address.bytes), if address.random { " random" } else { "" });
+    text
+}
+
+/// The bonds, a line each.
+fn bonds_text(bonds: &[Option<Stored>]) -> String {
+    let mut text = String::new();
+    for stored in bonds.iter().flatten() {
+        let _ = write!(text, "{}", address_text(&stored.peer));
+        if let Some(identity) = stored.bond.peer_identity.filter(|id| *id != stored.peer) {
+            let _ = write!(text, ", identity {}", address_text(&identity));
+        }
+        let _ = writeln!(text, ", {}", if stored.bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" });
+    }
+    if text.is_empty() {
+        text.push_str("no bonds\n");
+    }
+    text
+}
+
+fn why_text(why: Why) -> String {
+    let mut text = String::new();
+    let _ = match why {
+        Why::Busy => write!(text, "a connection or pairing is already running"),
+        Why::NotConnected(status) => write!(text, "the device could not be connected to (status {status:#04x})"),
+        Why::TimedOut => write!(text, "the device was not found in {} s", le::CONNECT_TIMEOUT_MS / 1000),
+        Why::Cancelled => write!(text, "cancelled"),
+        Why::Pairing { reason, by_peer } => write!(
+            text,
+            "pairing failed: {} ({reason:#04x}){}",
+            match reason {
+                smp::reason::PASSKEY_ENTRY_FAILED => "no passkey",
+                smp::reason::AUTHENTICATION_REQUIREMENTS => "the device offers only legacy pairing, which this host refuses",
+                smp::reason::CONFIRM_VALUE_FAILED => "a wrong passkey, or someone in the middle",
+                smp::reason::PAIRING_NOT_SUPPORTED => "the device does not pair",
+                smp::reason::ENCRYPTION_KEY_SIZE => "the device's key is shorter than 16 bytes",
+                smp::reason::DHKEY_CHECK_FAILED => "the key checks did not agree: someone in the middle?",
+                smp::reason::NUMERIC_COMPARISON_FAILED => "the numbers were not the same",
+                smp::reason::INVALID_PARAMETERS => "the device sent something not allowed",
+                smp::reason::TIMEOUT => "no answer for 30 s",
+                _ => "refused",
+            },
+            if by_peer { ", said by the device" } else { "" }
+        ),
+        Why::Encryption => write!(text, "the link could not be encrypted with the bond's key: the device may have forgotten it (bt forget, then pair again)"),
+        Why::LinkLost => write!(text, "the link was lost"),
+    };
+    text.push('\n');
+    text
+}
+
+fn method_text(method: smp::Method) -> &'static str {
+    match method {
+        smp::Method::JustWorks => "Just Works: not protected against a man in the middle",
+        smp::Method::NumericComparison => "numeric comparison: protected against a man in the middle",
+        smp::Method::Passkey { .. } => "passkey entry: protected against a man in the middle",
+    }
+}
+
+/// An admin request with no radio driven.
+fn answer_admin_idle(request: Option<AdminRequest>, answer: Option<Handle>, bonds: &mut [Option<Stored>; le::BONDS]) {
+    match request {
+        Some(AdminRequest::Bonds) => reply(answer, OK, &bonds_text(bonds)),
+        Some(AdminRequest::Forget(Some(peer))) => {
+            let mut found = false;
+            for bond in bonds.iter_mut() {
+                if bond.as_ref().is_some_and(|b| b.matches(&peer)) {
+                    *bond = None;
+                    found = true;
+                }
+            }
+            if found {
+                reply(answer, OK, "forgotten\n")
+            } else {
+                reply(answer, FAILED, "no bond with that device")
+            }
+        }
+        Some(AdminRequest::Pair(None) | AdminRequest::Forget(None)) => reply(answer, BAD, ""),
+        Some(AdminRequest::Version) => {
+            if let Some(answer) = answer {
+                let mut out = [0u8; 3];
+                out[1..].copy_from_slice(&admin::VERSION.to_le_bytes());
+                let _ = taaj::send(answer, &out, &[]);
+                let _ = taaj::close(answer);
+            }
+        }
+        Some(AdminRequest::Pair(Some(_))) => reply(answer, NO_RADIO, ""),
+        Some(AdminRequest::Passkey(_) | AdminRequest::Confirm(_) | AdminRequest::Cancel) | None => reply(answer, REFUSED, ""),
+    }
+}
+
 /// What does not need a radio: answered the same, driven or not.
 fn answer_common(request: Option<proto::Request>, answer: Option<Handle>, radios: &Radios, found: &[Option<Found>]) {
     match request {
@@ -437,6 +624,71 @@ fn put(out: Out, info: &Info, le: bool, queue: &mut Queue) {
         Out::Closed { handle, cid, psm } => println!("[btd] link {handle:#x}: channel {cid:#x} closed (PSM {psm:#x})"),
         Out::Data { .. } => {}
         Out::Refused { handle, psm, result } => println!("[btd] link {handle:#x}: a channel to PSM {psm:#x} refused ({result})"),
+        // The host's own fixed-channel PDUs are read where `receive` is
+        // called; one past that (none is made) is dropped.
+        Out::Fixed { .. } => {}
+    }
+}
+
+/// What the central asks, done: commands to the radio, PDUs and
+/// security to L2CAP, and the user told through the Pair request's
+/// answer (`pairing`).
+fn act<T: bluetooth::Transport>(d: Do, controller: &mut Controller<T>, engine: &mut Engine, queue: &mut Queue, info: &Info, now: u64, pairing: &mut Option<Handle>) {
+    match d {
+        Do::Command { opcode, parameters } => {
+            if let Err(why) = controller.send(opcode, parameters) {
+                println!("[btd] a command to the radio was not sent: {why}");
+            }
+        }
+        Do::Smp { handle, pdu } => {
+            engine.send_fixed(handle, l2cap::CID_SMP, pdu, &mut |o| put(o, info, true, queue));
+        }
+        Do::AllowPairing { handle, on } => {
+            engine.allow_pairing(handle, on);
+        }
+        Do::Security { handle, security } => engine.set_security(handle, security, now, &mut |o| put(o, info, true, queue)),
+        Do::Show(value) => {
+            let mut text = String::new();
+            let _ = write!(text, "{value:06}");
+            say(*pairing, SHOW, &text);
+        }
+        Do::Ask => say(*pairing, ASK, ""),
+        Do::Compare(value) => {
+            let mut text = String::new();
+            let _ = write!(text, "{value:06}");
+            say(*pairing, COMPARE, &text);
+        }
+        Do::Connected { handle, peer } => println!("[btd] link {handle:#x} to {}: connected, as asked; securing it", address_text(&peer)),
+        Do::Paired { handle, peer, bond } => {
+            let mut text = String::new();
+            let _ = writeln!(text, "paired with {} ({}){}", address_text(&peer), method_text(bond.method), if bond.bonding { "; bonded" } else { "" });
+            println!("[btd] link {handle:#x}: {}", text.trim_end());
+            reply(pairing.take(), OK, &text);
+        }
+        Do::Secured { handle, peer, authenticated } => {
+            let mut text = String::new();
+            let _ = writeln!(
+                text,
+                "{} connected, encrypted with its bond ({})",
+                address_text(&peer),
+                if authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+            );
+            println!("[btd] link {handle:#x}: {}", text.trim_end());
+            reply(pairing.take(), OK, &text);
+        }
+        Do::Failed { peer, why } => {
+            let text = why_text(why);
+            println!("[btd] {}: {}", address_text(&peer), text.trim_end());
+            reply(pairing.take(), FAILED, &text);
+        }
+    }
+}
+
+/// The bonds the central keeps, copied out (to outlive the radio's drive).
+fn keep_bonds(central: &Central, bonds: &mut [Option<Stored>; le::BONDS]) {
+    *bonds = [None; le::BONDS];
+    for (place, stored) in bonds.iter_mut().zip(central.bonds()) {
+        *place = Some(*stored);
     }
 }
 
@@ -447,7 +699,7 @@ fn failure_text(why: impl core::fmt::Display) -> String {
 }
 
 /// Drives the radio `host` talks to until it is gone or fails.
-fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>; FOUND], mut requests: Option<Handle>) -> Ending {
+fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>; FOUND], mut requests: Requests, bonds: &mut [Option<Stored>; le::BONDS]) -> Ending {
     let radio = host.radio;
     let mut controller = match Controller::start(&mut *host) {
         Ok(controller) => controller,
@@ -484,6 +736,20 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
     };
     let mut queue = Queue { packets: [([0; ACL_KEPT_MAX], 0); QUEUE], first: 0, count: 0, dropped: 0 };
     let mut search: Option<Search> = None;
+    // LE links out, pairing and bonds (bt-le-1).
+    let mut central = Central::new(smp::Address { bytes: info.address.0, random: false }, Central::host_config());
+    for stored in bonds.iter().flatten() {
+        central.add_bond(*stored);
+    }
+    // The Pair request being answered, as it goes.
+    let mut pairing: Option<Handle> = None;
+    let mut fixed = [0u8; l2cap::FRAME_MAX];
+    // The central's asks, done (`act`), at each call.
+    macro_rules! out {
+        ($now:expr) => {
+            &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing)
+        };
+    }
     let mut next_tick = taaj::ticks() + 50;
     let mut event_bytes = [0u8; EVENT_MAX];
     let mut acl = [0u8; ACL_KEPT_MAX];
@@ -507,14 +773,29 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
                 controller.inquiry_complete = true;
             }
             match policy::on_event(&mut controller, &event) {
-                Act::LinkUp { handle, address, le } => {
+                // An LE link not asked for: this host never advertises,
+                // and connects only to the device the user pairs with.
+                Act::LinkUp { handle, address, le: true, random, central: is_central } if !central.accepts(&address, random, is_central) => {
+                    println!("[btd] link {handle:#x} to {address}: not asked for, closed");
+                    let mut parameters = [le::TERMINATED; 3];
+                    parameters[..2].copy_from_slice(&handle.to_le_bytes());
+                    let _ = controller.send(op::DISCONNECT, &parameters);
+                }
+                Act::LinkUp { handle, address, le, random, .. } => {
                     let free = credits.links.iter().position(Option::is_none);
                     match free.filter(|_| engine.link_up(handle, le)) {
                         Some(slot) => {
                             credits.links[slot] = Some(Flight { handle, le, in_flight: 0 });
                             println!("[btd] link {handle:#x} to {address} up");
+                            if le {
+                                central.start(handle, &address, random, ms(now), out!(now));
+                            }
                         }
                         None => {
+                            if le {
+                                // "Connection limit exceeded".
+                                central.connect_failed(0x09, out!(now));
+                            }
                             println!("[btd] link {handle:#x} to {address}: too many links, closed");
                             // "Remote user terminated" (0x13): one of the
                             // reasons Disconnect may give.
@@ -524,14 +805,23 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
                         }
                     }
                 }
+                Act::ConnectFailed { status } => {
+                    central.connect_failed(status, out!(now));
+                }
                 Act::LinkDown { handle, reason } => {
                     let le = credits.is_le(handle);
                     engine.link_down(handle, &mut |o| put(o, &info, le, &mut queue));
+                    central.link_down(handle, out!(now));
                     credits.gone(handle);
                     println!("[btd] link {handle:#x} down ({reason:#x})");
                 }
-                // Encrypted, never more until pairing says with what key
-                // (bt-5).
+                // An LE link's: the central says what it is worth (with
+                // the key pairing made, or a bond's).
+                Act::Encryption { handle, on } if credits.is_le(handle) => {
+                    central.encryption(handle, on, out!(now));
+                }
+                // A classic link's: encrypted, never more until classic
+                // pairing says with what key (bt-6).
                 Act::Encryption { handle, on } => {
                     let security = if on { Security::Encrypted } else { Security::None };
                     let le = credits.is_le(handle);
@@ -552,9 +842,25 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
             busy = true;
             let handle = u16::from_le_bytes([acl[0], acl[1]]) & 0x0FFF;
             let le = credits.is_le(handle);
-            engine.receive(&acl[..n], now, &mut |o| put(o, &info, le, &mut queue));
+            let mut mine = None;
+            engine.receive(&acl[..n], now, &mut |o| match o {
+                Out::Fixed { handle, cid, payload } => {
+                    let length = payload.len().min(fixed.len());
+                    fixed[..length].copy_from_slice(&payload[..length]);
+                    mine = Some((handle, cid, length));
+                }
+                o => put(o, &info, le, &mut queue),
+            });
+            match mine {
+                Some((handle, l2cap::CID_SMP, length)) => {
+                    central.smp(handle, &fixed[..length], ms(now), &mut random, out!(now));
+                }
+                // Attributes: no client reads them yet (bt-hogp-1).
+                _ => {}
+            }
         }
         if now >= next_tick {
+            central.tick(ms(now), out!(now));
             engine.tick(now, &mut |o| {
                 let le = match &o {
                     Out::Frame { handle, .. } => credits.is_le(*handle),
@@ -602,8 +908,48 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
         if controller.transport().gone || controller.transport().channel.closed {
             break Ending::Gone;
         }
+        // Administration: pairing and bonds.
+        while let Some((request, answer)) = next_admin(requests.admin) {
+            busy = true;
+            match request {
+                Some(AdminRequest::Pair(Some(_))) if pairing.is_some() || central.is_connecting() => reply(answer, BUSY, ""),
+                Some(AdminRequest::Pair(Some(peer))) => {
+                    match central.connect(peer, ms(now), out!(now)) {
+                        Ok(()) => {
+                            println!("[btd] radio {radio}: connecting to {} to pair, as the user asked", address_text(&peer));
+                            pairing = answer;
+                        }
+                        Err(_) => reply(answer, BUSY, ""),
+                    }
+                }
+                Some(AdminRequest::Passkey(value)) => {
+                    let taken = central.passkey(Some(value), &mut random, out!(now));
+                    reply(answer, if taken { OK } else { REFUSED }, "");
+                }
+                Some(AdminRequest::Confirm(same)) => {
+                    let taken = central.confirm(same, out!(now));
+                    reply(answer, if taken { OK } else { REFUSED }, "");
+                }
+                Some(AdminRequest::Cancel) => {
+                    central.cancel(out!(now));
+                    reply(answer, OK, "");
+                }
+                Some(AdminRequest::Forget(Some(peer))) => {
+                    if central.forget(&peer) {
+                        reply(answer, OK, "forgotten\n");
+                    } else {
+                        reply(answer, FAILED, "no bond with that device\n");
+                    }
+                }
+                other => {
+                    keep_bonds(&central, bonds);
+                    answer_admin_idle(other, answer, bonds);
+                }
+            }
+            keep_bonds(&central, bonds);
+        }
         // Requests.
-        while let Some((request, answer)) = next_request(requests) {
+        while let Some((request, answer)) = next_request(requests.plain) {
             busy = true;
             match request {
                 Some(proto::Request::Scan(_)) if search.is_some() => reply(answer, BUSY, ""),
@@ -644,9 +990,9 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
             // One of them closed: init's pings or requests (the system
             // going down), or the link - which the next look at it finds.
             // Only the link is waited on from then on.
-            Err(_) if controller.transport().channel.pings.is_some() || requests.is_some() => {
+            Err(_) if controller.transport().channel.pings.is_some() || requests.plain.is_some() || requests.admin.is_some() => {
                 controller.transport().channel.pings = None;
-                requests = None;
+                requests = Requests { plain: None, admin: None };
             }
             Err(_) => break Ending::Gone,
         }
@@ -654,6 +1000,8 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
     if let Some(running) = search.take() {
         reply(running.answer, FAILED, "the radio is gone\n");
     }
+    reply(pairing.take(), FAILED, "the radio is gone\n");
+    keep_bonds(&central, bonds);
     let (acl_dropped, dropped, events_dropped) = (controller.transport().acl_dropped, controller.transport().dropped, controller.events_dropped);
     if acl_dropped > 0 || dropped > 0 || events_dropped > 0 {
         println!("[btd] radio {radio}: dropped {acl_dropped} ACL packets, {dropped} messages for others, {events_dropped} events");
@@ -671,10 +1019,16 @@ fn main() -> i64 {
         return 1;
     };
     let mut link = Link { channel, pings: taaj::startup_handle(1), closed: false };
-    let requests = taaj::startup_handle(2);
-    if requests.is_none() {
+    let requests = Requests { plain: taaj::startup_handle(2), admin: taaj::startup_handle(3) };
+    if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
     }
+    if requests.admin.is_none() {
+        println!("[btd] started without \"bluetooth.admin\": no pairing is taken");
+    }
+    // The bonds, kept for the run across radios' drives (bt-bond-1 keeps
+    // them across boots).
+    let mut bonds: [Option<Stored>; le::BONDS] = [None; le::BONDS];
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
     if !link.send(&link::Message::Hello { nonce }) {
@@ -690,7 +1044,7 @@ fn main() -> i64 {
                 r.state = State::Driven;
             }
             let mut host = Host::new(link, next.radio);
-            let ending = drive(&mut host, &mut radios, &mut found, requests);
+            let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds);
             if let (Ending::Failed, Some(r)) = (ending, radios.get(next.radio)) {
                 r.state = State::Failed;
             }
@@ -710,9 +1064,13 @@ fn main() -> i64 {
             busy = true;
             radios.note(message);
         }
-        while let Some((request, answer)) = next_request(requests) {
+        while let Some((request, answer)) = next_request(requests.plain) {
             busy = true;
             answer_common(request, answer, &radios, &found);
+        }
+        while let Some((request, answer)) = next_admin(requests.admin) {
+            busy = true;
+            answer_admin_idle(request, answer, &mut bonds);
         }
         if busy {
             continue;

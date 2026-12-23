@@ -379,6 +379,10 @@ fn the_manifests_the_shell_is_built_with_are_right() {
             if given == "settings.admin" {
                 assert_eq!((program, mine), ("setting", "settings.admin"), "{path:?}: only `setting` is given settings.admin, by that name");
             }
+            // Pairing (bt-le-1): only `bt`, run by the user, pairs.
+            if given == "bluetooth.admin" {
+                assert_eq!((program, mine), ("bt", "bluetooth.admin"), "{path:?}: only `bt` is given bluetooth.admin, by that name");
+            }
         }
         if program == "setting" {
             assert_eq!(uses, vec![("settings", "settings.change"), ("settings.admin", "settings.admin")]);

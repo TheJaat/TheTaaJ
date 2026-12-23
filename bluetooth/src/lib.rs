@@ -97,6 +97,10 @@ pub mod op {
     pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(0x08, 0x000B);
     pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
     pub const LE_LONG_TERM_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x08, 0x001B);
+    // A connection out, and its encryption (bt-le-1).
+    pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
+    pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
+    pub const LE_ENABLE_ENCRYPTION: u16 = opcode(0x08, 0x0019);
 }
 
 /// Event codes.
@@ -120,6 +124,9 @@ pub mod ev {
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const LE_META: u8 = 0x3E;
+    /// An encrypted link's key refreshed (encryption started again on a
+    /// link already encrypted, bt-le-1).
+    pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     /// LE meta subevents.
     pub const LE_CONNECTION_COMPLETE: u8 = 0x01;
     pub const LE_ADVERTISING_REPORT: u8 = 0x02;
@@ -144,6 +151,21 @@ impl Address {
         let mut address = [0u8; 6];
         address.copy_from_slice(&bytes[..6]);
         Address(address)
+    }
+
+    /// An address as `Display` writes it: six pairs of hex digits, the
+    /// most significant first, joined by colons. None for anything else.
+    pub fn parse(text: &str) -> Option<Address> {
+        let mut address = [0u8; 6];
+        let mut parts = text.split(':');
+        for at in (0..6).rev() {
+            let part = parts.next()?;
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            address[at] = u8::from_str_radix(part, 16).ok()?;
+        }
+        parts.next().is_none().then_some(Address(address))
     }
 }
 
@@ -690,6 +712,7 @@ impl<T: Transport> Controller<T> {
             | 1 << (ev::IO_CAPABILITY_REQUEST - 1)
             | 1 << (ev::USER_CONFIRMATION_REQUEST - 1)
             | 1 << (ev::USER_PASSKEY_REQUEST - 1)
+            | 1 << (ev::ENCRYPTION_KEY_REFRESH_COMPLETE - 1)
             | 1 << 61; // LE meta (bit 61)
         controller.run(op::SET_EVENT_MASK, &mask.to_le_bytes())?;
         if controller.info.le {
@@ -985,6 +1008,7 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 }
 
 pub mod l2cap;
+pub mod le;
 pub mod link;
 pub mod policy;
 pub mod sdp;

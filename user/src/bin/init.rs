@@ -2433,6 +2433,9 @@ fn main() -> i64 {
     let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
     // btd's requests (bt-4), served as "bluetooth".
     let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
+    // And its administration (bt-le-1), served as "bluetooth.admin":
+    // pairing and bonds, for what the user runs.
+    let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -2475,7 +2478,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 189] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2621,6 +2624,8 @@ fn main() -> i64 {
         ("btd.ping.tx", btd_ping_tx),
         ("bluetooth.in", bluetooth_in),
         ("bluetooth.out", bluetooth_out),
+        ("bluetooth.admin.in", bluetooth_admin_in),
+        ("bluetooth.admin.out", bluetooth_admin_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),

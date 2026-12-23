@@ -12,9 +12,12 @@
 //!   negative reply. A link key asked for, a negative reply: no bonds
 //!   exist yet, and none are ever kept in the controller (Delete Stored
 //!   Link Key at the start). LE's long-term key asked for: a negative
-//!   reply. LE pairing on its channel is refused by `l2cap::Engine`.
+//!   reply. LE pairing on its channel is refused by `l2cap::Engine`,
+//!   except on the one link the user asked to pair with (`le::Central`,
+//!   bt-le-1), where this host is the central and asks for it.
 //! - **No connection taken that was not asked for**: one the radio
-//!   reports anyway is rejected.
+//!   reports anyway is rejected (classic), or closed (LE: `Act::LinkUp`
+//!   says the role, and `le::Central::accepts` whether it was asked for).
 //!
 //! The pairing window, Secure Connections only (also on every
 //! reconnection), the rate limit per address and the bonds in the
@@ -27,8 +30,17 @@ use crate::{ev, op, Address, Controller, Event, Failure, Transport};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Nothing,
-    /// A link is up (classic or LE).
-    LinkUp { handle: u16, address: Address, le: bool },
+    /// A link is up (classic or LE). `random`: an LE peer's address is a
+    /// random one (its address type 1). `central`: this host is the
+    /// link's central - it asked for the link (always, for classic:
+    /// connections asked of it are rejected). An LE link where this host
+    /// is the peripheral was not asked for (it never advertises): the
+    /// caller closes it.
+    LinkUp { handle: u16, address: Address, le: bool, random: bool, central: bool },
+    /// An LE connection this host asked for did not come up (bt-le-1):
+    /// the controller's status, e.g. 0x02 when it was cancelled or 0x3E
+    /// when it could not be made.
+    ConnectFailed { status: u8 },
     /// A link is gone.
     LinkDown { handle: u16, reason: u8 },
     /// A link's encryption changed. (Whether it counts as more than
@@ -91,13 +103,17 @@ pub fn on_event<T: Transport>(controller: &mut Controller<T>, event: &Event) -> 
         ev::USER_PASSKEY_REQUEST => refuse(controller, op::USER_PASSKEY_REQUEST_NEGATIVE_REPLY, "a passkey", &[]),
         // Status, handle, address, link type (1: ACL), encryption.
         ev::CONNECTION_COMPLETE if p.len() >= 11 => match (p[0], u16_at(1), address_at(p, 3), p[9]) {
-            (0, Some(handle), Some(address), 1) => Act::LinkUp { handle: handle & 0x0FFF, address, le: false },
+            (0, Some(handle), Some(address), 1) => Act::LinkUp { handle: handle & 0x0FFF, address, le: false, random: false, central: true },
             _ => Act::Nothing,
         },
         // Status, handle, reason.
         ev::DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => Act::LinkDown { handle: u16_at(1).unwrap_or(0) & 0x0FFF, reason: p[3] },
         // Status, handle, enabled.
         ev::ENCRYPTION_CHANGE if p.len() >= 4 => Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on: p[0] == 0 && p[3] != 0 },
+        // Status, handle: encryption started again on an encrypted link
+        // (a bond's key on a link paired just now). A failure leaves the
+        // link's encryption in doubt: taken as off.
+        ev::ENCRYPTION_KEY_REFRESH_COMPLETE if p.len() >= 3 => Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on: p[0] == 0 },
         // Count, then a handle and a count each.
         ev::NUMBER_OF_COMPLETED_PACKETS if !p.is_empty() => {
             let mut done = [(0, 0); COMPLETED];
@@ -110,11 +126,13 @@ pub fn on_event<T: Transport>(controller: &mut Controller<T>, event: &Event) -> 
             Act::Completed { done, count }
         }
         ev::LE_META => match p.first() {
-            // Subevent, status, handle, role, address type, address.
+            // Subevent, status, handle, role (0 central), address type,
+            // address.
             Some(&ev::LE_CONNECTION_COMPLETE) if p.len() >= 11 && p[1] == 0 => match (u16_at(2), address_at(p, 6)) {
-                (Some(handle), Some(address)) => Act::LinkUp { handle: handle & 0x0FFF, address, le: true },
+                (Some(handle), Some(address)) => Act::LinkUp { handle: handle & 0x0FFF, address, le: true, random: p[5] & 1 != 0, central: p[4] == 0 },
                 _ => Act::Nothing,
             },
+            Some(&ev::LE_CONNECTION_COMPLETE) if p.len() >= 2 => Act::ConnectFailed { status: p[1] },
             // Subevent, handle, random, diversifier.
             Some(&ev::LE_LONG_TERM_KEY_REQUEST) if p.len() >= 13 => {
                 let handle = u16_at(1).unwrap_or(0);
