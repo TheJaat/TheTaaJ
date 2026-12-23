@@ -470,6 +470,8 @@ struct Marks<'a> {
     matches: &'a Matches,
     /// The link under the pointer (term-8): row, cells `start..end`.
     link: Option<(usize, usize, usize)>,
+    /// A blinking cursor in its hidden half (k269-reports-1).
+    cursor_off: bool,
 }
 
 impl Marks<'_> {
@@ -829,7 +831,8 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
     let (columns, rows) = grid.size();
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
-    let cursor = if grid.cursor_shown() && view.back == 0 { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // Nor in a blinking cursor's hidden half (k269-reports-1).
+    let cursor = if grid.cursor_shown() && view.back == 0 && !marks.cursor_off { grid.cursor() } else { (usize::MAX, usize::MAX) };
     // Its shape (DECSCUSR, term-27): when it changes, the cells it was
     // drawn in and is to be drawn in are forgotten, so the comparison
     // below draws both again - the cursor may have moved in the same
@@ -1576,6 +1579,10 @@ struct Pane {
     /// A program's link's whole address (term-24, OSC 8), shown over its
     /// bottom rows after a Ctrl+click on it, until the next key or click.
     link_bar: Option<Vec<char>>,
+    /// Its cursor, blinking (DECSCUSR's odd shapes, k269-reports-1), in
+    /// its hidden half: only the pane with the keys, while the window
+    /// has them, blinks.
+    cursor_off: bool,
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
@@ -1593,6 +1600,13 @@ struct Pane {
 }
 
 impl Pane {
+    /// Whether its cursor blinks now (k269-reports-1): its program asked
+    /// for a blinking shape, shows the cursor, and the window has the
+    /// keys (`window_has_keys`). Only the pane with the keys is asked.
+    fn blinks(&self, window_has_keys: bool) -> bool {
+        window_has_keys && self.grid.cursor_shown() && self.grid.cursor_style().1
+    }
+
     fn send_keys(keys: &mut Held<32, PIECE_MAX>, shell_keys: Handle, piece: &[u8]) {
         keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])));
     }
@@ -1716,6 +1730,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
@@ -1802,6 +1817,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut swallow = false;
     // The modifiers held, as the last key code said (K274: Ctrl+click).
     let mut modifiers = 0u8;
+    // A blinking cursor (k269-reports-1): whether the window has the keys
+    // (it opens with them), and since when the cursor is shown - the
+    // last key, output in the pane with the keys, or the window getting
+    // them, each showing it again at once.
+    let mut window_has_keys = true;
+    let mut blink_since = taaj::ticks();
     // A Ctrl+click on a link: the pointer is the link's until the button
     // comes up - no selection is made by it.
     let mut on_link = false;
@@ -1884,6 +1905,8 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let deadline = if kept_dirty && kept.is_some() { deadline.min(kept_saved + KEPT_EVERY) } else { deadline };
         // A find bar's count to be counted again (k274-fold-1).
         let deadline = panes.iter().filter_map(|pane| pane.search.as_ref()?.recount_due).fold(deadline, u64::min);
+        // A blinking cursor's next change (k269-reports-1).
+        let deadline = if panes.get(focus).is_some_and(|pane| pane.blinks(window_has_keys)) { deadline.min(gui::terminal::blink_next(blink_since, taaj::ticks())) } else { deadline };
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
@@ -1969,6 +1992,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         }
                         let before = (grid.scrolls(), grid.history_len(), grid.alternate());
                         grid.write_all(bytes, &mut |_| {});
+                        if p == focus {
+                            blink_since = taaj::ticks();
+                        }
                         // The find bar open (k274-fold-1): its match kept
                         // on its text as a full history drops its oldest
                         // lines, and its count counted again soon.
@@ -2169,8 +2195,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             }
                             modifiers = held;
                         }
+                        if matches!(event, Some(Event::Key(_) | Event::KeyCode { down: true, .. })) {
+                            blink_since = taaj::ticks();
+                        }
                         if let Some(Event::Focus(focused)) = event {
                             modifiers = 0;
+                            (window_has_keys, blink_since) = (focused, taaj::ticks());
                             // To the program in the pane with the keys, if
                             // it asked (1004, term-6).
                             let Pane { grid, keys, shell_keys, .. } = &mut panes[focus];
@@ -2850,6 +2880,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // drawn with the pane below. Not logged: output may come ten
         // times a second.
         let now = taaj::ticks();
+        // The cursor's blink (k269-reports-1): the pane with the keys
+        // only; the others' cursors are steady.
+        for (p, pane) in panes.iter_mut().enumerate() {
+            pane.cursor_off = p == focus && pane.blinks(window_has_keys) && !gui::terminal::blink_shown(blink_since, now);
+        }
         for pane in panes.iter_mut() {
             let Pane { grid, search, .. } = pane;
             if let Some(open) = search.as_mut().filter(|open| open.recount_due.is_some_and(|due| now >= due)) {
@@ -2972,6 +3007,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place: *place,
         rect: Rect::default(),
         title: None,
@@ -3044,7 +3080,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
     // Every match of the search in sight (term-10), highlighted; the one
     // found is the selection, inverted.
     let matches = Matches::of(&pane.grid, pane.view, pane.search.as_ref());
-    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link };
+    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link, cursor_off: pane.cursor_off };
     let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &marks);
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));

@@ -33,7 +33,9 @@ SSH session's, the name of the client's own terminal (pty-req).
 | `ESC c` | RIS | Full reset: the main screen, cleared; colours, modes and region as new. The history stays |
 | `ESC ( B` and `ESC )`, `*`, `+`, `-`, `.`, `/`, `#`, `%`, space with a byte | Character sets, line sizes | Swallowed: one character set, UTF-8 |
 | `ESC ]` ... BEL or `ESC \` | OSC | Never shown. `0` and `2` (term-17): the pane's title, its tab's name in the tabs' bar - control and bidi controls taken out, 64 characters at most. `52`: the clipboard set, **only with the setting `terminal.clipboard-write=allow`** (off by default: any output could put a command there), with a notice on the screen each time; asking what it holds (`?`) is never answered; more than 9 KiB, or not base64, refused. `10;?`, `11;?` (term-22): the terminal's text and background colours told, and `4;N;?` palette entry N's (at most four in one), always as `ESC ] 11 ; rgb:RRRR/GGGG/BBBB ESC \`, made from numbers alone, never from what the program sent, so no question can make the terminal type text back to the shell. Setting colours is not done: they are the user's (theme, high contrast). `7;file://HOST/PATH` (term-23): where the program is, recorded as the pane's directory, for the next start's layout (as the shell's own is, term-18), only for this machine (no host, or `localhost`), %-decoded, and only a path `abi::stream::directory_of` takes (absolute, UTF-8, no control character, 240 bytes at most). Never logged. `8;params;ADDRESS` ... `8;;` (term-24): a link. Its text is drawn underlined, in its colour, and keeps its link as it scrolls into the history. A Ctrl+click on it **shows its whole address** over the pane's bottom rows, inverted, until the next key or click. A second Ctrl+click on the same link within 10 s opens it, only if the address is a file's path: one starting with `/`, or `file:///...` (`file://localhost/...`) %-decoded. It opens the way a path Ctrl+clicked in the text does (the shell's OPEN, the path its own argument). Any other address (`http:`, `mailto:`, another machine's file) is shown and never opened: there is no browser yet. The address is kept cleaned as a title is (no control or bidi characters) and at most 512 bytes; one so changed is shown and never opened. 64 links at once per pane: past them the oldest becomes plain text. The address is never logged. Others (an icon's name): nothing |
-| `ESC P`, `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
+| `ESC H` | HTS | A tab stop at the cursor's column (term-26) |
+| `ESC P $ q` setting `ESC \` (or BEL) | DECRQSS | A program asks a setting (k269-reports-1). The cursor's shape (`SP q`) is answered `ESC P 1 $ r N SP q ESC \`, the pen (`m`) `ESC P 1 $ r 0;...m ESC \` as SGR, and the scrolling region (`r`) `ESC P 1 $ r T;B r ESC \`. Any other setting gets `ESC P 0 $ r ESC \`. The answer is made of the terminal's own numbers, never of the question's bytes |
+| `ESC P` (any other), `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
 | `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says; back to its own characters. The keypad's Enter and `/` reach the terminal as the main keys, so they stay `\r` and `/` |
 | Any other | | Nothing |
 
@@ -54,7 +56,12 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI n K` | EL | 0 to the end of the line, 1 from its start, 2 all of it |
 | `CSI n L`, `M` | IL, DL | Lines in, out at the cursor's (inside the region) |
 | `CSI n @`, `P`, `X` | ICH, DCH, ECH | Blanks in, characters out, characters blanked at the cursor |
-| `CSI n I`, `Z` | CHT, CBT | Forward, back n tab stops (every 8 columns; term-25). Setting stops (`ESC H`, `CSI g`) is not done |
+| `CSI n I`, `Z` | CHT, CBT | Forward, back n tab stops (term-25) |
+| `CSI 0 g`, `CSI 3 g` | TBC | The tab stop at the cursor's column cleared, or every one (term-26) |
+| `CSI ? 5 W` | DECST8C | A tab stop every 8 columns again, as at the start (k269-reports-1) |
+| `CSI 2 $ w` | DECRQTSR | Answered `ESC P 2 $ u 1/9/17... ESC \` (DECTABSR): each tab stop's column from 1 (k269-reports-1); not answered if the list would not fit the replies' 128 bytes (a 320-column screen's 40 stops) |
+| `CSI n SP q` | DECSCUSR | The cursor's shape (term-27): 1 and 2 a block, 3 and 4 an underline, 5 and 6 a bar; the odd ones blink (k269-reports-1: half a second shown, half hidden, in the pane with the keys while the window has them; shown again at once at a key or output). 0: the terminal's own, steady |
+| `CSI ! p` | DECSTR | The soft reset (term-26) |
 | `CSI n b` | REP | The character just put, n more times (term-25), wrapping as written ones do; nothing after a control code or another sequence |
 | `CSI 4 h`, `l` | IRM | Insert mode (term-25): a character moves the rest of the row right, the end off the edge; or writes over (the default). Other ANSI modes: nothing |
 | `CSI n S`, `T` | SU, SD | The region up, down n |
@@ -63,7 +70,7 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI ... m` | SGR | Colours and style, below |
 | `CSI ? 25 h`, `l` | DECTCEM | Show, hide the cursor |
 | `CSI ? 7 h`, `l` | DECAWM | Wrap at the right edge (the default), or write over the last column |
-| `CSI ? 1049 h`, `l` (and 47, 1047) | | The alternate screen: the main one kept aside with its cursor, a blank one shown; back as it was |
+| `CSI ? 1049 h`, `l` (and 47, 1047) | | The alternate screen: the main one kept aside with its cursor (and origin mode, as DECSC keeps it: k269-reports-1), a blank one shown; back as it was |
 | `CSI ? 1000 h`, `l`; `CSI ? 1002 h`, `l` | | Mouse reports (K273): presses and releases; with moves while a button is held. One at a time: setting one replaces the other, resetting either ends them |
 | `CSI ? 1006 h`, `l` | | The reports in SGR's form, `CSI < b ; x ; y M` (`m` for a release), any column |
 | `CSI ? 1048 h`, `l` | | Save, restore the cursor |

@@ -445,6 +445,15 @@ const DESIGNATE: u32 = 6;
 const OSC: u32 = 7;
 /// ESC inside an OSC string: "\" ends it (ST); anything else drops it.
 const OSC_ESCAPE: u32 = 8;
+/// Inside "ESC P" (k269-reports-1): a DCS string, kept in `osc` to ST -
+/// DECRQSS (`$ q`, a program asking a setting) answered at its end, any
+/// other ignored. BEL ends it too, as xterm takes it.
+const DCS: u32 = 9;
+/// ESC inside a DCS string: as OSC_ESCAPE.
+const DCS_ESCAPE: u32 = 10;
+/// The most of a DCS string kept: DECRQSS's longest question is two
+/// bytes after "$q"; anything longer is no question this grid answers.
+const DCS_MAX: usize = 16;
 
 /// The most of an OSC string kept (term-17): enough for 9 KiB of
 /// clipboard in base64. Longer: a title is cut, a clipboard refused.
@@ -524,7 +533,11 @@ const SHAPE: u32 = 7 << SHAPE_SHIFT;
 /// sets it back. A mode bit rather than a fourth word of `saved`, so
 /// LAYOUT stays as it was.
 const SAVED_ORIGIN: u32 = 1 << 16;
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT | ORIGIN | SHAPE | SAVED_ORIGIN;
+/// The origin mode the main screen's cursor was set aside with by 1049
+/// (k269-reports-1): xterm saves it as DECSC does, and leaving the
+/// alternate screen sets it back. A mode bit, as SAVED_ORIGIN is.
+const MAIN_ORIGIN: u32 = 1 << 17;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT | ORIGIN | SHAPE | SAVED_ORIGIN | MAIN_ORIGIN;
 /// Room for the answers to reports asked for (term-6) between two looks
 /// by the terminal: a few dozen bytes each, so a program that asks many
 /// times in one write loses the last ones, not the terminal its memory.
@@ -1542,6 +1555,87 @@ impl Grid {
         n
     }
 
+    /// A DCS string ended (k269-reports-1): DECRQSS, `DCS $ q Pt ST`, a
+    /// program asking what a setting is - answered `DCS 1 $ r ... ST`
+    /// for the cursor's shape (`SP q`), the pen (`m`, as SGR) and the
+    /// scrolling region (`r`); `DCS 0 $ r ST` for any other setting.
+    /// The answer is made of the grid's own numbers only, never of the
+    /// question's bytes (term-22's rule). Any other DCS: nothing.
+    fn dcs_done(&mut self) {
+        let length = (self.osc_length as usize).min(DCS_MAX);
+        if self.osc_overflow != 0 || length < 2 || self.osc[..2] != *b"$q" {
+            return;
+        }
+        let mut question = [0u8; DCS_MAX];
+        question[..length - 2].copy_from_slice(&self.osc[2..length]);
+        let question = &question[..length - 2];
+        let mut out = [0u8; REPLIES_MAX];
+        let mut n = 0;
+        let mut put = |bytes: &[u8]| {
+            if n + bytes.len() <= out.len() {
+                out[n..n + bytes.len()].copy_from_slice(bytes);
+            }
+            n += bytes.len();
+        };
+        match question {
+            b" q" => {
+                put(b"\x1bP1$r");
+                put(&[b'0' + ((self.modes & SHAPE) >> SHAPE_SHIFT).min(6) as u8, b' ', b'q']);
+            }
+            b"m" => {
+                put(b"\x1bP1$r");
+                // `kept_look`'s SGR without its "ESC [".
+                let mut skip = 2;
+                self.kept_look(Attr(self.pen), &mut |bytes: &[u8]| {
+                    let from = skip.min(bytes.len());
+                    skip -= from;
+                    put(&bytes[from..]);
+                });
+            }
+            b"r" => {
+                put(b"\x1bP1$r");
+                let (top, bottom) = (self.top as u64 + 1, self.bottom as u64 + 1);
+                put(decimal(top, &mut [0; 20]));
+                put(b";");
+                put(decimal(bottom, &mut [0; 20]));
+                put(b"r");
+            }
+            _ => put(b"\x1bP0$r"),
+        }
+        put(b"\x1b\\");
+        if n <= out.len() {
+            self.reply(&out[..n]);
+        }
+    }
+
+    /// The tab stops' report (DECTABSR, `DCS 2 $ u Pt ST`, k269-reports-1)
+    /// to `CSI 2 $ w`: each stop's column from 1, between slashes, within
+    /// the screen's width. Not answered if it does not fit the replies'
+    /// room (40 stops of a 320-column screen are longer than it).
+    fn report_stops(&mut self) {
+        let mut out = [0u8; REPLIES_MAX];
+        let mut n = 0;
+        let mut put = |bytes: &[u8]| {
+            if n + bytes.len() <= out.len() {
+                out[n..n + bytes.len()].copy_from_slice(bytes);
+            }
+            n += bytes.len();
+        };
+        put(b"\x1bP2$u");
+        let mut first = true;
+        for column in (0..self.columns).filter(|&c| self.stop_at(c)) {
+            if !first {
+                put(b"/");
+            }
+            first = false;
+            put(decimal(column as u64 + 1, &mut [0; 20]));
+        }
+        put(b"\x1b\\");
+        if n <= out.len() {
+            self.reply(&out[..n]);
+        }
+    }
+
     /// An OSC string ended (term-17): a title (0, 2) kept, cleaned; a
     /// clipboard request (52) kept for the terminal, which decides; the
     /// rest (an icon's name, colours) nothing.
@@ -2413,7 +2507,8 @@ impl Grid {
                         (self.params, self.count, self.private, self.intermediate) = ([0; PARAMS], 0, 0, 0);
                     }
                     b']' => (self.escape, self.osc_length, self.osc_overflow) = (OSC, 0, 0),
-                    b'P' | b'X' | b'^' | b'_' => self.escape = STRING,
+                    b'P' => (self.escape, self.osc_length, self.osc_overflow) = (DCS, 0, 0),
+                    b'X' | b'^' | b'_' => self.escape = STRING,
                     b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => self.escape = DESIGNATE,
                     b'7' => self.save_cursor(),
                     b'8' => self.restore_cursor(),
@@ -2486,6 +2581,9 @@ impl Grid {
                     let plain = self.escape == CSI && self.private == 0;
                     let soft_reset = plain && self.intermediate == u32::from(b'!') && byte == b'p';
                     let shape = plain && self.intermediate == u32::from(b' ') && byte == b'q';
+                    // The tab stops' report asked (DECTABSR's request,
+                    // CSI 2 $ w; k269-reports-1).
+                    let stops_asked = plain && self.intermediate == u32::from(b'$') && byte == b'w' && self.params[0] == 2 && self.count == 0;
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
@@ -2500,6 +2598,9 @@ impl Grid {
                         // left as it was. Only the first number counts.
                         if shape && self.params[0] <= 6 {
                             self.modes = (self.modes & !SHAPE) | (self.params[0] << SHAPE_SHIFT);
+                        }
+                        if stops_asked {
+                            self.report_stops();
                         }
                     }
                 }
@@ -2538,6 +2639,33 @@ impl Grid {
                 self.escape = GROUND;
                 if byte == b'\\' {
                     self.osc_done();
+                } else {
+                    self.escape = ESCAPE;
+                    self.escape_byte(byte, damage);
+                }
+            }
+            DCS => match byte {
+                0x07 => {
+                    self.escape = GROUND;
+                    self.dcs_done();
+                }
+                0x18 | 0x1A => self.escape = GROUND,
+                0x1B => self.escape = DCS_ESCAPE,
+                0..=0x1F | 0x7F => {}
+                _ => {
+                    let at = self.osc_length as usize;
+                    if at < DCS_MAX {
+                        self.osc[at] = byte;
+                        self.osc_length += 1;
+                    } else {
+                        self.osc_overflow = 1;
+                    }
+                }
+            },
+            DCS_ESCAPE => {
+                self.escape = GROUND;
+                if byte == b'\\' {
+                    self.dcs_done();
                 } else {
                     self.escape = ESCAPE;
                     self.escape_byte(byte, damage);
@@ -2583,6 +2711,11 @@ impl Grid {
                 for i in 0..=(self.count as usize).min(PARAMS - 1) {
                     self.private_mode(self.params[i], last == b'h', damage);
                 }
+            }
+            // DECST8C (CSI ? 5 W, k269-reports-1): a stop every 8
+            // columns again, as at power-on.
+            if last == b'W' && self.params[0] == 5 && self.count == 0 {
+                self.stops = DEFAULT_STOPS;
             }
             return;
         }
@@ -2836,6 +2969,9 @@ impl Grid {
         self.main_cells.copy_from_slice(&self.cells);
         self.main_attrs.copy_from_slice(&self.attrs);
         self.main_cursor = [self.column.min(self.columns - 1) as u32, self.row as u32, self.pen];
+        // Origin mode with it, as DECSC saves it (k269-reports-1).
+        let origin = if self.modes & ORIGIN != 0 { MAIN_ORIGIN } else { 0 };
+        self.modes = (self.modes & !MAIN_ORIGIN) | origin;
         self.main_size = [self.columns as u32, self.rows as u32];
         (self.main_wrapped, self.wrapped) = (self.wrapped, [0; MAX_ROWS]);
         self.modes |= ALTERNATE;
@@ -2870,6 +3006,8 @@ impl Grid {
         self.column = (column as usize).min(self.columns - 1);
         self.row = (row as usize).min(self.rows - 1);
         self.pen = pen;
+        let origin = if self.modes & MAIN_ORIGIN != 0 { ORIGIN } else { 0 };
+        self.modes = (self.modes & !(ORIGIN | MAIN_ORIGIN)) | origin;
         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
         self.last = (NOWHERE, NOWHERE);
         if (self.columns, self.rows) != now {
@@ -4416,6 +4554,93 @@ mod tests {
     }
 
     #[test]
+    fn a_program_may_ask_a_setting_decrqss() {
+        // k269-reports-1: DECRQSS (DCS $ q Pt ST) for the cursor's shape,
+        // the pen and the scrolling region, as xterm answers: "1 $ r"
+        // and the setting; "0 $ r" and nothing for one not known.
+        let mut g = grid(80, 24);
+        let ask = |g: &mut Grid, question: &str| {
+            write(g, question);
+            String::from_utf8(replies(g)).unwrap()
+        };
+        assert_eq!(ask(&mut g, "\x1bP$q q\x1b\\"), "\x1bP1$r0 q\x1b\\", "the terminal's own shape");
+        write(&mut g, "\x1b[5 q");
+        assert_eq!(ask(&mut g, "\x1bP$q q\x1b\\"), "\x1bP1$r5 q\x1b\\", "a blinking bar");
+        assert_eq!(ask(&mut g, "\x1bP$qm\x1b\\"), "\x1bP1$r0m\x1b\\", "the plain pen");
+        write(&mut g, "\x1b[1;4;38;5;208;48;2;1;2;3m");
+        assert_eq!(ask(&mut g, "\x1bP$qm\x1b\\"), "\x1bP1$r0;1;4;38;5;208;48;2;1;2;3m\x1b\\");
+        assert_eq!(ask(&mut g, "\x1bP$qr\x1b\\"), "\x1bP1$r1;24r\x1b\\", "the whole screen");
+        write(&mut g, "\x1b[5;10r");
+        assert_eq!(ask(&mut g, "\x1bP$qr\x07"), "\x1bP1$r5;10r\x1b\\", "ended by BEL too");
+        // Not known: "0 $ r", the question never echoed.
+        assert_eq!(ask(&mut g, "\x1bP$q\"p\x1b\\"), "\x1bP0$r\x1b\\");
+        assert_eq!(ask(&mut g, "\x1bP$qevil\x1b\\"), "\x1bP0$r\x1b\\");
+        // Too long to be a question, cancelled, or another DCS: nothing.
+        assert_eq!(ask(&mut g, &format!("\x1bP$q{}\x1b\\", "m".repeat(64))), "");
+        assert_eq!(ask(&mut g, "\x1bP$qm\x18"), "");
+        assert_eq!(ask(&mut g, "x\x1b\\"), "", "cancelled: the x is text, the ST no string's end");
+        assert_eq!(ask(&mut g, "\x1bP+q544e\x1b\\"), "", "XTGETTCAP: not answered");
+        assert_eq!(ask(&mut g, "\x1bP\x1b\\"), "");
+        // Split anywhere, as a pipe may.
+        for piece in ["\x1bP", "$", "q", "r", "\x1b", "\\"] {
+            write(&mut g, piece);
+        }
+        assert_eq!(String::from_utf8(replies(&mut g)).unwrap(), "\x1bP1$r5;10r\x1b\\");
+        // Nothing of a DCS is shown, and text goes on after it.
+        let mut g = grid(20, 2);
+        write(&mut g, "a\x1bP$qm\x1b\\b\x1bPanything at all\x07c");
+        assert_eq!((g.at(0, 0), g.at(1, 0), g.at(2, 0), g.at(3, 0)), ('a', 'b', 'c', ' '));
+        assert_eq!(replies(&mut g), b"\x1bP1$r0m\x1b\\", "the first one answered");
+        // An ESC that is not ST ends the string and starts a sequence.
+        write(&mut g, "\x1bP$qm\x1b[31md");
+        assert_eq!((replies(&mut g), g.at(3, 0)), (Vec::new(), 'd'));
+        assert!(matches!(g.foreground(g.attr(3, 0)), Colour::Index(1)));
+    }
+
+    #[test]
+    fn the_tab_stops_are_reported_and_set_every_8_again() {
+        // k269-reports-1: DECTABSR (CSI 2 $ w, answered DCS 2 $ u ...)
+        // and DECST8C (CSI ? 5 W).
+        let mut g = grid(40, 2);
+        write(&mut g, "\x1b[2$w");
+        assert_eq!(String::from_utf8(replies(&mut g)).unwrap(), "\x1bP2$u1/9/17/25/33\x1b\\");
+        // Cleared, then two set (HTS), reported; then every 8 again.
+        write(&mut g, "\x1b[3g\x1b[1;4H\x1bH\x1b[1;30H\x1bH\x1b[2$w");
+        assert_eq!(String::from_utf8(replies(&mut g)).unwrap(), "\x1bP2$u4/30\x1b\\");
+        write(&mut g, "\x1b[?5W\x1b[2$w");
+        assert_eq!(String::from_utf8(replies(&mut g)).unwrap(), "\x1bP2$u1/9/17/25/33\x1b\\");
+        write(&mut g, "\x1b[1;1H\tx");
+        assert_eq!(g.at(8, 0), 'x');
+        // None set: an empty list - and only 5 sets every 8 again.
+        write(&mut g, "\x1b[3g\x1b[?6W\x1b[?5;1W\x1b[2$w");
+        assert_eq!(String::from_utf8(replies(&mut g)).unwrap(), "\x1bP2$u\x1b\\");
+        // Other numbers, markers or finals: nothing.
+        write(&mut g, "\x1b[1$w\x1b[2;1$w\x1b[?2$w\x1b[2w\x1b[?6W");
+        assert_eq!(replies(&mut g), Vec::<u8>::new());
+        // Too many for the replies' room: not answered, rather than cut.
+        let mut g = grid(MAX_COLUMNS, 2);
+        write(&mut g, "\x1b[2$w");
+        assert_eq!(replies(&mut g), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn the_alternate_screen_keeps_the_main_screens_origin_mode() {
+        // k269-reports-1: 1049 saves the main screen's cursor as DECSC
+        // does, origin mode with it (xterm's); leaving puts it back.
+        let mut g = grid(20, 12);
+        write(&mut g, "\x1b[?6h\x1b[?1049h");
+        write(&mut g, "\x1b[?6l");
+        assert!(!g.origin_mode());
+        write(&mut g, "\x1b[?1049l");
+        assert!(g.origin_mode(), "on again with the main screen");
+        write(&mut g, "\x1b[?6l\x1b[?1049h\x1b[?6h\x1b[?1049l");
+        assert!(!g.origin_mode(), "off again too");
+        // A reset forgets it.
+        write(&mut g, "\x1b[?6h\x1b[?1049h\x1bc");
+        assert!(!g.origin_mode() && !g.alternate());
+    }
+
+    #[test]
     fn rep_repeats_only_the_character_just_put() {
         // term-25: xterm-256color's `rep`, as curses sends it.
         let mut g = grid(20, 2);
@@ -4897,7 +5122,7 @@ mod tests {
         assert!(column <= columns && row < rows, "cursor ({column}, {row}) in {columns}x{rows}");
         assert!(g.top < g.bottom || g.top == 0, "region {}..{}", g.top, g.bottom);
         assert!((g.bottom as usize) < rows);
-        assert!(g.escape <= OSC_ESCAPE);
+        assert!(g.escape <= DCS_ESCAPE);
         for back in [0, 1, g.history_len() + 3] {
             for r in 0..rows {
                 let _ = g.shown_row_is_plain(back, r);

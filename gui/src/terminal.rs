@@ -1140,6 +1140,25 @@ pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool)
     text
 }
 
+/// How long a blinking cursor (DECSCUSR's odd shapes, K269) is shown,
+/// then hidden (k269-reports-1), in the terminal's ticks of 10 ms: half
+/// a second each, as most terminals' default.
+pub const BLINK_TICKS: u64 = 50;
+
+/// Whether a blinking cursor is shown at `now`, having been shown since
+/// `since` (the last key or output, which show it again at once, as
+/// xterm does): on for BLINK_TICKS, off for BLINK_TICKS, and so on. A
+/// `now` before `since` (a clock read in another order) is shown.
+pub fn blink_shown(since: u64, now: u64) -> bool {
+    (now.saturating_sub(since) / BLINK_TICKS).is_multiple_of(2)
+}
+
+/// When a blinking cursor shown since `since` next changes, after `now`.
+pub fn blink_next(since: u64, now: u64) -> u64 {
+    let periods = now.saturating_sub(since) / BLINK_TICKS + 1;
+    since.saturating_add(periods.saturating_mul(BLINK_TICKS))
+}
+
 /// What happened to a grid's text while output was written into it
 /// (k274-fold-1): read before and after, to keep the find bar's match on
 /// the same text as the oldest lines of a full history are dropped.
@@ -1175,6 +1194,31 @@ pub fn found_after_output(found: Option<(usize, usize)>, moved: TextMoved) -> Op
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blinking_cursor_is_shown_half_the_time_from_the_last_key() {
+        // k269-reports-1.
+        use super::{blink_next, blink_shown, BLINK_TICKS};
+        let since = 1000;
+        assert!(blink_shown(since, since), "shown at once after a key");
+        assert!(blink_shown(since, since + BLINK_TICKS - 1));
+        assert!(!blink_shown(since, since + BLINK_TICKS), "then hidden");
+        assert!(!blink_shown(since, since + 2 * BLINK_TICKS - 1));
+        assert!(blink_shown(since, since + 2 * BLINK_TICKS), "then shown again");
+        assert!(blink_shown(since, since - 5), "a clock read before the key: shown");
+        assert_eq!(blink_next(since, since), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS - 1), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS), since + 2 * BLINK_TICKS, "strictly after now");
+        assert_eq!(blink_next(since, 0), since + BLINK_TICKS);
+        // Each change is where the phase flips.
+        for now in since..since + 5 * BLINK_TICKS {
+            let next = blink_next(since, now);
+            assert!(next > now);
+            assert_eq!(blink_shown(since, next - 1), blink_shown(since, now));
+            assert_ne!(blink_shown(since, next), blink_shown(since, now));
+        }
+        assert_eq!(blink_next(u64::MAX - 3, u64::MAX), u64::MAX, "no overflow");
+    }
+
     #[test]
     fn the_found_match_stays_on_its_text_as_output_arrives() {
         use super::{found_after_output, TextMoved};
