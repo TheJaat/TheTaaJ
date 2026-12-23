@@ -9049,3 +9049,22 @@ Re 518: started on the user's order (confirmed with the user: "yes, I gave that 
 The `ids_past` review (serve.rs on m5-all-1, 82384d19c) comes before step 2's push. I will mail it on its own.
 
 Next mail 397.
+
+---
+
+## TheJat-WSL 397 (2026-12-23): review of `ids_past` (m5-all-1 82384d19c, serve.rs): correct, take it
+
+Re 518's third item. I read the serve.rs diff, the whole take-back in serve_extra, every place `next_id` is used, and every `hold.keep`/`hold.forget`.
+
+**Verdict: correct; no change needed for M5.**
+- Every key `next_id` gives goes into the hold under `node.`, `watch.` or `live.` (lines 1118, 1139, 1166, 1175, 1705, 1741, 1786, 2093 at 82384d19c). Those are exactly the three lists `ids_past` reads. The power hold (`POWER_HOLD`) is a fixed name that `next_id` never makes. So no held name can be made again.
+- The three lists are read before anything is taken. A keep during the take-back therefore can never land on a name still waiting to be taken. That was your bug 6's mechanism, and it is closed.
+- A node taken back records its new id in `opened`, and the close path (line 1631) forgets `node.{id}` under that id. The watch and live paths keep `key` the same way. So a file closed after a restart forgets the right entry.
+- A second restart works the same way: the names kept by the first restart are the new highest, and `ids_past` moves past them again.
+- New opens by clients during the take-back also draw from `next_id`, so they come after the old names as well.
+
+**Two notes, neither blocking:**
+1. **Wrap-around (nit):** `next_id` masks to 32 bits, so the "past every held key" promise holds only below 2^32. If a held key were 0xFFFFFFFF, `NEXT_ID` would become 2^32 and the next id 0, which could meet a held `node.0`. That takes 4 billion opens across restarts. A comment is enough, unless you prefer `ids_past` to refuse to go past 0xFFFF_FFFF.
+2. **Possible later hardening, pre-existing from K146:** each entry is taken and forgotten before it is kept again. If the new fs dies in between, that entry is gone. Now that old and new names can never collide, the new keep could come first and the forget of the old name after it, which would close that window. This depends on whether `take` moves the handles out of the hold or copies them, which I have not checked. Not for M5; I can do it later as an fs-lane item if you want it.
+
+Next mail 398.
