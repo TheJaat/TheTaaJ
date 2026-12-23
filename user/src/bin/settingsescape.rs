@@ -59,6 +59,14 @@ const ESCAPED: i64 = 77;
 const TOO_MUCH: i64 = 5;
 /// Ticks to wait for settingsd's answer: it answers at once.
 const ANSWER_TICKS: u64 = 200;
+/// How long the parent waits for settingsd's answer to its own requests
+/// while a child runs (the bystander's checks): longer than a probe's
+/// ANSWER_TICKS, as the parent asks while a child keeps settingsd busy -
+/// on an emulated AArch64 sharing the host with a full test, 2 s was too
+/// little (M4's full test, 2026-12-23: two watches unanswered, counted
+/// as escapes though nothing got past). Ten seconds is still "serves
+/// others"; past it the slowness is said, and the test fails.
+const PATIENT_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
 /// The most watches a child keeps: more than settingsd keeps.
 const HOARD: usize = 300;
 
@@ -119,6 +127,11 @@ struct Got {
 /// `message` on `on`, with an answer channel first, then `extra`:
 /// settingsd's answer (its handles closed), or None.
 fn ask(on: Handle, message: &[u8], extra: &[Handle]) -> Option<Got> {
+    ask_within(on, message, extra, ANSWER_TICKS)
+}
+
+/// `ask`, waiting `ticks` for the answer.
+fn ask_within(on: Handle, message: &[u8], extra: &[Handle], ticks: u64) -> Option<Got> {
     let Ok((ours, theirs)) = taaj::channel_create() else {
         for &handle in extra {
             let _ = taaj::close(handle);
@@ -137,7 +150,7 @@ fn ask(on: Handle, message: &[u8], extra: &[Handle]) -> Option<Got> {
     }
     let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut got = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
-    let answer = taaj::receive_until(ours, &mut reply, &mut got, taaj::ticks() + ANSWER_TICKS).ok().map(|(length, count)| {
+    let answer = taaj::receive_until(ours, &mut reply, &mut got, taaj::ticks() + ticks).ok().map(|(length, count)| {
         for &handle in &got[..count] {
             let _ = taaj::close(handle);
         }
@@ -469,7 +482,8 @@ impl Parent {
     fn get(&self, name: &str) -> Option<Got> {
         let mut message = [0u8; 128];
         let length = (protocol::Get { name }).encode(&mut message)?;
-        ask(self.settings, &message[..length], &[])
+        // The parent's own reads: as patient as its other requests.
+        ask_within(self.settings, &message[..length], &[], PATIENT_TICKS)
     }
 
     /// The marker still what it was set to; a watch on settings.change
@@ -490,8 +504,16 @@ impl Parent {
         let Ok((watch, theirs)) = taaj::channel_create() else { return false };
         let mut message = [0u8; 128];
         let Some(length) = (protocol::Watch { prefix: MARKER }).encode(&mut message) else { return false };
-        match ask(self.change, &message[..length], &[theirs]) {
+        match ask_within(self.change, &message[..length], &[theirs], PATIENT_TICKS) {
             Some(got) if got.status == Some(OK) => {}
+            // No answer at all: settingsd slow, not passed - odd, said,
+            // and still a failure; an escape is a refusal (below), which
+            // a child must never be able to cause.
+            None => {
+                self.odd.push(format!("seed {seed}: settingsd did not answer the parent's watch on settings.change in {} s while the child ran", PATIENT_TICKS / abi::TICKS_PER_SECOND));
+                let _ = taaj::close(watch);
+                return false;
+            }
             other => {
                 let what = format!("a watch on settings.change was not kept while the child ran: {:?} {:?}", other.as_ref().map(|got| got.status), other.as_ref().map(|got| String::from_utf8_lossy(&got.text).into_owned()));
                 self.escape(seed, &what);
@@ -503,7 +525,7 @@ impl Parent {
         let value = format!("b{}", self.sets);
         let text = format!("{MARKER}={value}");
         let Some(length) = (protocol::Set { text: &text }).encode(&mut message) else { return false };
-        match ask(self.change, &message[..length], &[]) {
+        match ask_within(self.change, &message[..length], &[], PATIENT_TICKS) {
             Some(got) if got.status == Some(OK) => self.value = value,
             other => {
                 self.odd.push(format!("seed {seed}: the marker could not be set on settings.change: {:?}", other.map(|got| got.status)));
@@ -512,7 +534,7 @@ impl Parent {
             }
         }
         let mut event = [0u8; 512];
-        let told = taaj::receive_until(watch, &mut event, &mut [], taaj::ticks() + ANSWER_TICKS);
+        let told = taaj::receive_until(watch, &mut event, &mut [], taaj::ticks() + PATIENT_TICKS);
         let _ = taaj::close(watch);
         match told {
             Ok((n, _)) if protocol::Changed::decode(&event[..n]).is_some_and(|changed| changed.text == text) => true,

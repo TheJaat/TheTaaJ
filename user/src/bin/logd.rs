@@ -82,6 +82,28 @@ const PERIOD: u64 = 5;
 /// step, TheJat-WSL's mail 281.)
 const CONSOLE_PERIOD: u64 = 1;
 
+/// Set by the console's thread once it has said where it got to, after
+/// a SIGTERM (or at once, if it has no console): logd may end then.
+static CONSOLE_SETTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// After a SIGTERM (init stopping logd, as at a power off): ends logd
+/// once its console's thread has said CARRIED for everything it gave
+/// vconsole - a second at most. Ended at once, as before m4-all-1's bug
+/// 36, logd could die between sending a batch and saying it carried;
+/// the kernel then wrote that batch on COM1 again (`holder_ended`
+/// replays from the place last said), and usb64-test saw every service
+/// stopped twice.
+fn end_if_asked() {
+    if !taaj::stop::asked() {
+        return;
+    }
+    let until = taaj::ticks() + abi::TICKS_PER_SECOND;
+    while !CONSOLE_SETTLED.load(core::sync::atomic::Ordering::Acquire) && taaj::ticks() < until {
+        taaj::sleep(1);
+    }
+    taaj::exit(0);
+}
+
 /// The virtio console, as logd sees it (K280).
 // One of these, for the console thread's life: a box would save nothing.
 #[allow(clippy::large_enum_variant)]
@@ -223,19 +245,34 @@ impl Console {
 /// test ended the machine before they came (vconsole-2's bug 5). Ends
 /// when the console is not, or no longer, logd's.
 fn start_console(channel: Option<taaj::Handle>, memory: taaj::Handle, ring: Ring) {
+    use core::sync::atomic::Ordering::Release;
     if channel.is_none() {
+        CONSOLE_SETTLED.store(true, Release);
         return;
     }
     let mut console = Console::new(channel);
     let started = taaj::thread::spawn(move || loop {
+        // A TERM read before the turn: the turn then sends what is left
+        // and says how far - and nothing is sent after it.
+        let asked = taaj::stop::asked();
         console.turn(memory, ring);
+        if asked || matches!(console, Console::Off) {
+            CONSOLE_SETTLED.store(true, Release);
+            if matches!(console, Console::Off) {
+                return;
+            }
+            // Asked: logd ends from its main thread; nothing more sent.
+            loop {
+                taaj::sleep(abi::TICKS_PER_SECOND);
+            }
+        }
         match console {
-            Console::Off => return,
             Console::Writing { .. } => taaj::sleep(CONSOLE_PERIOD),
-            Console::Waiting(_) => taaj::sleep(PERIOD),
+            _ => taaj::sleep(PERIOD),
         }
     });
     if started.is_err() {
+        CONSOLE_SETTLED.store(true, Release);
         println!("[logd] no thread for the console: the serial line keeps it");
     }
 }
@@ -281,6 +318,9 @@ fn main() -> i64 {
         println!("[logd] no system log ring from the kernel - nothing to keep");
         return 1;
     };
+    // SIGTERM caught (bug 36): logd ends where it says so, its
+    // console's place said first - not wherever the TERM finds it.
+    taaj::stop::catch();
     let files = Files::new(requests);
     start_console(taaj::startup_handle(2), memory, ring);
     let mut reader = Reader::new(ring);
@@ -359,6 +399,7 @@ fn main() -> i64 {
         let quiet = now.saturating_sub(last_new) >= QUIET;
         let overdue = waiting_since.is_some_and(|since| now.saturating_sub(since) >= LATEST_WAIT);
         if !(quiet || overdue || first) {
+            end_if_asked();
             taaj::sleep(PERIOD);
             continue;
         }
@@ -427,6 +468,7 @@ fn main() -> i64 {
                 }
             }
         }
+        end_if_asked();
         taaj::sleep(PERIOD);
     }
 }

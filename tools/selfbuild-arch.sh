@@ -41,7 +41,7 @@
 # limit is five times that estimate (the ratios are each measured on
 # one workload; LTO's long single-threaded links weigh more in user/),
 # at least an hour (a boot under TCG and its typed lines take minutes
-# whatever the work). The table is in docs/journal/NNN-selfbuild-a64-1.md.
+# whatever the work). The table is in docs/journal/1200-selfbuild-a64-1.md.
 ARCH=${ARCH:-x86_64}
 case $ARCH in
 x86_64)
