@@ -12,6 +12,20 @@
 //! keep their number small, each one is at least as big as the heap
 //! already is (doubling it), between 1 MiB and 4 GiB.
 //!
+//! Small blocks - 8 KiB or less, aligned to 16 or less - are not the
+//! list's (j115-11). The heap is a first-fit list, O(n) in its free
+//! blocks, and a program holding hundreds of thousands of small blocks
+//! (fs, its block cache's maps, with a cache of a quarter of its memory)
+//! walked a list fragmented by them on every allocation: fs spent 12.6 s
+//! of CPU in a 13.9 s cargo build. They are cut instead from pieces of
+//! 64 KiB, one size class each (`heap::pieces`, as libc's malloc has
+//! since J88): a block taken or given back is O(1). A piece is taken
+//! from the list, and goes back to it when all its blocks are free and
+//! its class has another; each class keeps one, so a program taking and
+//! freeing one block over and over does not make and break a piece each
+//! time. Which way a block went is decided by its layout alone, which
+//! `dealloc` is given too.
+//!
 //! Since pages are taken only when touched, running out shows then, not
 //! here: a program past its memory limit is ended at the page that
 //! would pass it (with "out of memory" in the log), as Linux does with
@@ -44,6 +58,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::Lock;
 
+use heap::pieces::{self, Pieces};
 use heap::Heap;
 
 const REGION_MIN: u64 = 1 << 20;
@@ -93,6 +108,18 @@ struct UserHeap {
     heap: core::cell::UnsafeCell<Heap>,
     /// Reached under `locked` too.
     swap: core::cell::UnsafeCell<SwapSession>,
+    /// The small blocks' pieces (j115-11), under `locked` too.
+    pieces: core::cell::UnsafeCell<Pieces>,
+    /// Bytes of small blocks in use, and of pieces the list has given:
+    /// `heap_usage` counts the blocks, not the pieces around them.
+    /// Under `locked` too.
+    small: core::cell::UnsafeCell<Small>,
+}
+
+/// What the pieces hold (j115-11).
+struct Small {
+    in_use: usize,
+    pieces: usize,
 }
 
 // SAFETY: `heap` is reached only while `locked` is held.
@@ -103,17 +130,64 @@ static HEAP: UserHeap = UserHeap {
     locked: Lock::new(),
     heap: core::cell::UnsafeCell::new(Heap::empty()),
     swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false }),
+    pieces: core::cell::UnsafeCell::new(Pieces::new()),
+    small: core::cell::UnsafeCell::new(Small { in_use: 0, pieces: 0 }),
 };
 
-impl UserHeap {
-    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
-        self.with_swap(|heap, _| f(heap))
-    }
+/// A piece's layout: PIECE bytes, aligned to PIECE.
+const PIECE_LAYOUT: Layout = match Layout::from_size_align(pieces::PIECE, pieces::PIECE) {
+    Ok(layout) => layout,
+    Err(_) => panic!("a piece's layout"),
+};
 
-    fn with_swap<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession) -> R) -> R {
+/// The class a block of `layout` is cut from, or None if it is the
+/// list's: bigger than the largest class, or aligned to more than 16.
+/// Decided by the layout alone, so `dealloc` finds the same answer.
+fn small_class(layout: Layout) -> Option<usize> {
+    if layout.align() > pieces::ALIGNMENT {
+        return None;
+    }
+    pieces::class_of(layout.size().max(1))
+}
+
+/// A block of `layout` from the list, growing the heap when it has no
+/// room: null if no region can be had.
+fn from_list(heap: &mut Heap, swap: &mut SwapSession, layout: Layout) -> *mut u8 {
+    loop {
+        if let Some(pointer) = heap.allocate(layout) {
+            return pointer;
+        }
+        // Room for this request even at its worst alignment.
+        let needed = layout.size() as u64 + layout.align() as u64;
+        if !grow(heap, swap, needed) {
+            return ptr::null_mut(); // `alloc` turns this into a panic
+        }
+    }
+}
+
+/// Gives a block of `layout` back to the list - and, for 64 KiB or more,
+/// the whole pages it frees back to the kernel. Under the lock: once it
+/// is let go, another thread may be handed these pages, and what it
+/// wrote would be lost.
+///
+/// # Safety
+/// `pointer` came from the list with this layout and is not in use.
+unsafe fn to_list(heap: &mut Heap, pointer: *mut u8, layout: Layout) {
+    // SAFETY: the caller's promise is the heap's requirement too.
+    let merged = unsafe { heap.deallocate(pointer, layout) };
+    if layout.size() >= GIVE_BACK_MIN {
+        let freed = (pointer as usize, layout.size());
+        if let Some((start, length)) = heap::pages_to_give_back(merged, freed, crate::page_size() as usize) {
+            let _ = crate::memory_discard(start as *mut u8, length as u64);
+        }
+    }
+}
+
+impl UserHeap {
+    fn with_all<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession, &mut Pieces, &mut Small) -> R) -> R {
         self.locked.lock();
         // SAFETY: the lock is held, so these are the only references.
-        let result = f(unsafe { &mut *self.heap.get() }, unsafe { &mut *self.swap.get() });
+        let result = unsafe { f(&mut *self.heap.get(), &mut *self.swap.get(), &mut *self.pieces.get(), &mut *self.small.get()) };
         self.locked.unlock();
         result
     }
@@ -337,31 +411,46 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
 // caller. `with` keeps two threads out of the heap at once.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with_swap(|heap, swap| loop {
-            if let Some(pointer) = heap.allocate(layout) {
-                return pointer;
+        self.with_all(|heap, swap, pieces, small| match small_class(layout) {
+            Some(class) => {
+                let block = pieces.take(class, || {
+                    let piece = from_list(heap, swap, PIECE_LAYOUT);
+                    if !piece.is_null() {
+                        small.pieces += pieces::PIECE;
+                    }
+                    piece
+                });
+                if !block.is_null() {
+                    small.in_use += pieces::class_size(class);
+                }
+                block
             }
-            // Room for this request even at its worst alignment.
-            let needed = layout.size() as u64 + layout.align() as u64;
-            if !grow(heap, swap, needed) {
-                return ptr::null_mut(); // `alloc` turns this into a panic
-            }
+            None => from_list(heap, swap, layout),
         })
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        self.with(|heap| {
-            // SAFETY: the caller's promise - `pointer` came from `alloc`
-            // with this layout - is the heap's requirement too.
-            let merged = unsafe { heap.deallocate(pointer, layout) };
-            // Still under the lock: once it is let go, another thread may
-            // be handed these pages, and what it wrote would be lost.
-            if layout.size() >= GIVE_BACK_MIN {
-                let freed = (pointer as usize, layout.size());
-                if let Some((start, length)) = heap::pages_to_give_back(merged, freed, crate::page_size() as usize) {
-                    let _ = crate::memory_discard(start as *mut u8, length as u64);
+        self.with_all(|heap, _, pieces, small| match small_class(layout) {
+            Some(class) => {
+                small.in_use -= pieces::class_size(class);
+                // SAFETY: the caller's promise - `pointer` came from
+                // `alloc` with this layout, so from `take` of this class -
+                // is give's; a piece released came from the list with
+                // PIECE_LAYOUT.
+                unsafe {
+                    pieces.give(pointer, |piece| {
+                        small.pieces -= pieces::PIECE;
+                        // Back to the list only, its pages kept, as a
+                        // small free's always were: one at a class's
+                        // edge, taken and given over and over, would
+                        // otherwise be a system call and a page fault
+                        // each time.
+                        heap.deallocate(piece, PIECE_LAYOUT);
+                    })
                 }
             }
+            // SAFETY: as above, from the list.
+            None => unsafe { to_list(heap, pointer, layout) },
         });
     }
 }
@@ -392,13 +481,15 @@ pub fn heap_regions() -> (u64, u64, u64) {
 }
 
 /// (bytes in use, bytes the heap holds), for programs that report it.
+/// A small block counts its class's size; the free room in pieces
+/// (j115-11) is not in use.
 pub fn heap_usage() -> (usize, usize) {
-    HEAP.with(|heap| (heap.used(), heap.total()))
+    HEAP.with_all(|heap, _, _, small| (heap.used() - small.pieces + small.in_use, heap.total()))
 }
 
 /// How many free blocks the heap's list holds: what each allocation may
 /// walk (first fit). For programs that report it (the file service's
 /// times, smallfiles-3).
 pub fn heap_free_blocks() -> usize {
-    HEAP.with(|heap| heap.free_blocks())
+    HEAP.with_all(|heap, _, _, _| heap.free_blocks())
 }
