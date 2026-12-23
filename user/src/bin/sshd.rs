@@ -341,10 +341,17 @@ fn main() -> i64 {
             }
         }
     }
+    // The registry: a program the shell starts has it flagged (SERVICES);
+    // init gives a service its `grant names send` as startup handle 0,
+    // with no flag (logind and volumed read it so). Looking only for the
+    // flag, init's sshd never found login.remote, took itself for a
+    // user's, and ended "no files for this program" five times
+    // (m4-all-1's first boot of sshkeys64 and sshusers64).
+    let names = taaj::services().or_else(|| taaj::startup_handle(0).map(taaj::services::Services::new));
     // The machine's sshd if init gave it logind's name (only the sshd
     // service has it: a user's shell has not, so a user's sshd is always
     // sshd-2's).
-    let login = taaj::services().and_then(|services| services.lookup("login.remote").ok());
+    let login = names.as_ref().and_then(|services| services.lookup("login.remote").ok());
     let (host, public, mode) = match login {
         Some(login) => {
             if host_path.is_some() || authorized_path.is_some() {
@@ -353,7 +360,7 @@ fn main() -> i64 {
             }
             // The machine's host key, kept by keyd (sshd-k7; T3): no file,
             // and no copy here - keyd signs each exchange.
-            let Some(ring) = Keyring::host() else {
+            let Some(ring) = names.as_ref().and_then(|services| services.lookup("keyring.host").ok()).map(Keyring::on) else {
                 eprintln!("sshd: no keyring.host: the machine's sshd has its host key from keyd (sshd.service)");
                 return 1;
             };
@@ -411,7 +418,7 @@ fn main() -> i64 {
     // nothing more of net.admin's); a personal one on "net".
     let (net, port) = match mode {
         Mode::Personal { .. } => (Net::find(), port.unwrap_or(PORT_PERSONAL)),
-        Mode::Machine { .. } => (taaj::services().and_then(|services| services.lookup("net.ssh").ok()).map(Net::new), port.unwrap_or(PORT_MACHINE)),
+        Mode::Machine { .. } => (names.as_ref().and_then(|services| services.lookup("net.ssh").ok()).map(Net::new), port.unwrap_or(PORT_MACHINE)),
     };
     let Some(net) = net else {
         eprintln!("sshd: no network for this program");

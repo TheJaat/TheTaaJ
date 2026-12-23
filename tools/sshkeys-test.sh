@@ -132,7 +132,7 @@ login() {
 # until_said PATTERN TENTHS: waits for PATTERN in the second boot's log.
 until_said() {
     waited=0
-    until tr -d '\r' < "$LOG.second" 2>/dev/null | grep -aEq -- "$1"; do
+    until tr -d '\r' 2>/dev/null < "$LOG.second" | grep -aEq -- "$1"; do
         [ "$waited" -ge "$2" ] && return 1
         sleep 0.5
         waited=$((waited + 1))

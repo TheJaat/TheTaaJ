@@ -65,7 +65,11 @@ fi
 # since K25 and this code is linked into them, swapd and net among them);
 # the host's own compiler and headers for the host, position-independent
 # as its tests are.
-FREE="-ffreestanding -fno-stack-protector -fPIE -nostdlibinc -isystem $ROOT/libc/include"
+# -fno-ident: no compiler's name in the objects (TAAJ_CFLAGS have it since
+# selfbuild-2) - TheTaaJ's clang says "TheTaaJ clang version", 8 bytes
+# more in each of the 53 objects, and libc-build-test's libc.a was 424
+# bytes longer than make's (m4-all-1's night test).
+FREE="-ffreestanding -fno-stack-protector -fno-ident -fPIE -nostdlibinc -isystem $ROOT/libc/include"
 case $KIND in
 # The programs' x86_64 (targets/x86_64-unknown-none-hardfloat.json: SSE2,
 # no red zone) and std's x86_64-unknown-taaj (selfbuild-5): one code.

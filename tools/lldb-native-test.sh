@@ -173,7 +173,9 @@ if [ "$ARCH" = aarch64 ]; then
 else
     DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 1500 > /dev/null 2> "$LOG.err" || true
 fi
-tr -d '\r' < "$LOG" > "$LOG.text"
+# Less a prompt first on a line: a background program's line (the
+# debugservers') comes after it (aarch64, m4-all-1's night test).
+tr -d '\r' < "$LOG" | sed 's/^taaj:[^>]*> //' > "$LOG.text"
 
 said() {
     grep -aEq "$1" "$LOG.text" || { echo "--- the machine said, from lldb on:"; sed -n '/== lldb ==$/,$p' "$LOG.text" | tail -60; fail "$2"; }
@@ -221,7 +223,11 @@ heard "debugloop: spinning" "debugloop did not run after continue"
 # in spinning, bt; run, interrupted again (by Ctrl+C: nothing else was
 # typed), bt; killed. debugloop ending by itself between - SIGINT sent to
 # it as well as to lldb - breaks the order.
-ORDER=$(awk -v loop="debugloop\`spinning at debugloop[.]c:$LOOP_LINE[^0-9]" -v call="frame #1: 0x[0-9a-f]+ debugloop\`main at debugloop[.]c:$CALL_LINE[^0-9]" '
+# Line 0 too: AArch64's loop has an instruction the compiler tied to no
+# line, and the interrupt can land on it (lldb: "not associated with a
+# specific line"; m4-all-1's night test, both stops at the same one) -
+# still spinning's, and frame #1 still says main's call.
+ORDER=$(awk -v loop="debugloop\`spinning at debugloop[.]c:($LOOP_LINE|0)[^0-9]" -v call="frame #1: 0x[0-9a-f]+ debugloop\`main at debugloop[.]c:$CALL_LINE[^0-9]" '
     /Process [0-9]+ resuming/ { printf "R" }
     /stop reason = signal SIGINT/ { printf "S" }
     /frame #0: 0x[0-9a-f]+ / && $0 ~ loop { printf "F" }

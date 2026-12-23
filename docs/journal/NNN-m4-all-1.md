@@ -110,10 +110,43 @@ The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed
 
 **Passed alone, so load:** satainstall64, stickinstall64 and handtest64 (stalls in the USB stick's chain on the 21-part night).
 
-**Not M4's to fix, but blocking its merge - finding 2 of sigqueue-1** (tcc64, aarch64-tcc, imaged64; TheJat-WSL's, mail 512):
+**Finding 2 of sigqueue-1, fixed by TheJat-WSL's sigqueue-2** (tcc64, aarch64-tcc, imaged64; mails 512, 394):
 - About one run in two of clib2/dclib, one SIGRTMIN record is delivered after the kill: `filled 64, delivered 65, ... the first out of order: K (value K+1)`, with K 20, 32 or 48.
-- Suspect: route's retake path keeping a fresh delivery for the process.
-- TheJat-WSL fixes it on its own branch, with a check that fails without it.
+- Our first suspect (a retake keeping a fresh delivery) was wrong: TheJat-WSL's trace showed no retake at all, and records 1-4 taken *inside* record 0's entry.
+- The cause is the kernel's: it blocks nothing as it delivers, and an interrupt before libc's entry tells it the mask delivered the next signal on top. Now a thread in a signal's entry gets no other signal on an interrupt's way back until its next system call (sigqueue-2's journal has the rest, and a second, libc-side order bug).
+- Merged here (TheKernel abf7bc2). My review: kill, stop, the debugger and the budget's throttle are all checked before the new gate, so an entry cannot make a program unkillable.
+- **Proof:** tcc64, aarch64-tcc and imaged64 three times each, all passed with no clib failure (before: one run in two failed). Both mutants fail on TheJat-WSL's machine.
+
+**Outside test64 (the same night): the tests that had never been booted.**
+
+18. **sshkeys64, sshusers64: init's sshd never found the registry.** sshd-4 and sshd-k7 looked up `login.remote`, `keyring.host` and `net.ssh` through `taaj::services()`, which wants a startup handle flagged SERVICES. init gives a service its `grant names send` as plain handle 0 (logind and volumed read it so). So the machine's sshd took itself for a user's and ended "sshd: no files for this program" five times; init gave up on it.
+    - Fix (`sshd.rs`): the registry is the flagged handle, or else handle 0; the three lookups use it.
+    - Also `tools/sshkeys-test.sh`: `2>/dev/null` before the `<` of a file not yet there (it printed "cannot open").
+19. **imaged-restart (both): `dchello` right after `pkg add` used the old libc.so.** pkg says "in use" once the list is written; the packages service takes the new tree on its next look (a watch event, then 0.2 s for the rest). The test ran dchello in that gap.
+    - Fix (the test): after `pkg add` the script does `read go`, typed only once `[packages] in use at /system: libc NEXT` is seen.
+    - AArch64's "no line": a typed key's echo was first on the `[packages] in use` line. The greps are no longer anchored, and the first key waits for that line.
+    - Left (K-item, not tonight): `pkg add` could wait until packages serves the new version, so its "in use" is true when said.
+20. **lldb64-native (both): `lldb-tblgen` was never built on this machine.** Not M4: the build step said "no LLVM 23.1.5 source". Built once into the shared LLVM prefix with `tools/build-host-lldb-tblgen.sh`.
+21. **repro64: the copies had no LLVM 23.** image-strip-1 strips the kernels with `$(HOST_LLVM)/bin/llvm-objcopy`; `host-tools/` is not tracked, so repro-test's copies had none (Error 127). `repro-test.sh` now passes make's `HOST_LLVM` to both builds and fails at once without it.
+22. **libc-build: libc.a 424 bytes longer on TheTaaJ.** 53 crypto C objects carry the compiler's name in `.comment`; TheTaaJ's clang says "TheTaaJ clang version", 8 bytes more (53 × 8 = 424). `tools/crypto-c.sh` built them without selfbuild-2's `-fno-ident`; now with it.
+23. **loaders-build: two UEFI objects kept their build's time.** monocypher's two `.obj` were built before repro-1's `-mno-incremental-linker-compatible`, and nothing made them again: offset 4 (the COFF time) was 2026-12-22 09:07:55. TheBootloader: every UEFI object now depends on its Makefile and config.mk, as stage 2's do since 4afff46.
+24. **user-build: the screen went off during a 660 s build, and ate a key.** K244's screen-off (10 minutes) is by design: the first key only wakes the screen. The shell got `cho == end ==`. sshusers64 lost a key the same way.
+    - Fix (`qemu-boot.sh`): before each key, if the log's last screen line says "off", a lone Shift wakes it, and the key waits for "the screen is on again". From the display's own state, not a time.
+
+**The second run of those ten** (the fixes above in): imaged-restart64, libc-build and lldb64-native passed; the others got further and showed the next fault.
+
+25. **loaders-build: every UEFI object 8 bytes apart, once they were made again.** The same compiler's name as item 22, in the bootloader's COFF objects. TheBootloader's uefi Makefile: `-fno-ident` in REPRO_CFLAGS.
+26. **repro64: crypto-c's records differ between the two places.** `build/crypto-c/*/crypto-c.sh` and `.log` list the commands run, with the tree's place in them, as a `.d` file does. The objects they made were the same. repro-test leaves the two records out, as it does `.d` files.
+27. **sshkeys64: `echo $USER` empty in an SSH log-in's shell.** logind gives the shell HOME, USER and LOGNAME; the shell kept only TERM of its environment (winch-1). It now keeps those three too. The console's shell is given none, so it is unchanged (`cd` alone still goes to the root).
+28. **sshusers64: `cat /system/share/probe` over SSH: no such file.** A program `sh -c` starts gets its names from sh's, and sh's manifest had no `uses packages`, so cat had no /system. The keyboard's shell had it, so users64 passed. `sh.manifest` now uses packages.
+28a. **The real cause of 28: logind had no `packages` to give.** The third run still failed. The registry's own line showed the session's names: `ssh-1001-1: files=... init imaged net dev settings` - no packages. users-system-1 put "packages" in logind's REMOTE_NAMES, but a session gets only what logind itself has, and logind.service did not use it; the registry left it out without a word. `logind.service` now uses packages. (sh's `uses packages` stays: it is needed for what `sh -c` starts.)
+29. **aarch64-imaged-restart and aarch64-lldb-native: a log line not at the start of its line.** The third `[imaged] ready` came after typed keys, and a background program's line (`debugserver: ...`, `memuser: holding ...`) after the prompt `taaj:/> `.
+    - imaged-restart-test: the `[imaged]`/`[packages]` greps are not anchored, and `has` drops a leading prompt before its anchored checks.
+    - tools/lldb-native-test.sh: the log's text has a leading prompt dropped before every check.
+    - kernel's lldb-test.sh (lldb64, which passed): the same lines unanchored, before the same failure hits it.
+30. **aarch64-lldb-native: interrupted at line 0.** Both interrupts stopped debugloop at the same instruction in `spinning`, which the compiler tied to no line (`debugloop.c:0`, lldb said so); the test wanted the loop's line. It now takes the loop's line or 0; frame #1 still has to be main at its call.
+
+**All ten of the outside tests pass now** (sshkeys64, sshusers64, imaged-restart64, aarch64-imaged-restart, lldb64-native, aarch64-lldb-native, repro64, libc-build, loaders-build, user-build).
 
 ## Tests (host only - a development day)
 

@@ -9,7 +9,10 @@
 # service's root, registry.give.
 grant login.remote.in receive
 grant names send
-uses files tmp init imaged net dev settings
+# packages (users-system-1): /system for a session over SSH - REMOTE_NAMES
+# names it, but a session gets only what logind has, and the registry left
+# it out without a word (sshusers64, m4-all-1's night test).
+uses files tmp init imaged net dev settings packages
 # A user's session's names are made by the registry's GIVE (users-2), as
 # the console's log-in makes them.
 uses registry.give

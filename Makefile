@@ -5639,7 +5639,7 @@ REPRO64_LOG = $(BUILD_DIR)/repro-64
 REPRO_TARGETS ?= iso64 run-iso64 cprogs64 kernel-aarch64 aarch64-esp
 .PHONY: repro64-test
 repro64-test:
-	@$(KERNEL64_DIR)/scripts/repro-test.sh $(CURDIR) $(REPRO64_LOG) $(REPRO_TARGETS)
+	@HOST_LLVM=$(HOST_LLVM) $(KERNEL64_DIR)/scripts/repro-test.sh $(CURDIR) $(REPRO64_LOG) $(REPRO_TARGETS)
 	@echo "repro64-test passed"
 
 # TheTaaJ builds its own kernel with cargo (J22 step 1, kernel-build-1;

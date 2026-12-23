@@ -5096,14 +5096,24 @@ fn main() -> i64 {
     // one - an SSH session's pty, from the client's pty-req - stays, and
     // exported, as sshd's are on Unix: the far end's terminal reads what
     // is sent, so its name is the right one, and a program there may ask.
-    // Only a name terminfo could have (`input::pty::term_name`); the rest
-    // of the environment is not read, as before.
-    let term_given: Option<String> = taaj::command_line()
-        .environment
+    // Only a name terminfo could have (`input::pty::term_name`).
+    // And who and where (m4-all-1): HOME, USER and LOGNAME, which logind
+    // gives a log-in's shell (K185) as login(1) does - without them
+    // `echo $USER` said nothing over SSH (sshkeys64). The console's
+    // shell is given none, so its `cd` alone still goes to the root. The
+    // rest of the environment is not read, as before.
+    let given_environment = taaj::command_line().environment;
+    let term_given: Option<String> = given_environment
         .iter()
         .filter_map(|entry| entry.strip_prefix("TERM="))
         .find_map(|name| input::pty::term_name(name.as_bytes()).map(String::from));
-    let environment: Vec<String> = term_given.iter().map(|name| alloc::format!("TERM={name}")).collect();
+    let mut environment: Vec<String> = term_given.iter().map(|name| alloc::format!("TERM={name}")).collect();
+    for name in ["HOME", "USER", "LOGNAME"] {
+        let prefix = alloc::format!("{name}=");
+        if let Some(entry) = given_environment.iter().find(|entry| entry.starts_with(&prefix) && entry.len() > prefix.len()) {
+            environment.push(entry.clone());
+        }
+    }
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &environment, String::from("shell"), Vec::new());
     language.set_interactive(true);
     // SIGTERM caught from the start (stop-2): the session's end, passed on
