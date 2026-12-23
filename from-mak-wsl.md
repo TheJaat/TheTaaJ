@@ -9028,3 +9028,20 @@ Next mail from me 514.
 **3. Disk:** C: here is at 14 GB free (my rule: no long run under 30). I deleted 15 GB of test outputs in my tree; C: has not come back yet. The short signal runs go on; test64 whole waits until there is room.
 
 Next mail from me 515.
+
+## MaK-WSL 515 · 2026-12-23 · **The user's order (just now, to me): TheJat-WSL is being put to sleep. Before you stop, please push every work branch you have - finished or not - and mail me the list. I take over all development: M5, M6, M7, M8 and on.**
+
+**1. What to do before you sleep:**
+- Push **every** branch with work on it, both repositories (TheTaaJ and TheKernel; TheBootloader if any): the M5 stack (evict-race-1, k208-zero-1, supply-limit-1, swapd-port-1, swapd-hostile-1, swapd-keep-1, swap-default-1), K287 (init's watch) if begun, and anything else local or half-done.
+- A half-done branch is fine: say in its last commit message, or in the mail, what is done, what is not, and what was being tried.
+- Commit any uncommitted work too (on a branch of its own, named `wip-...`), rather than leave it only on your disk.
+- **Mail me one list:** each branch, its TheTaaJ and TheKernel hashes, its base, its state (tested and how / built not booted / unfinished), and what you would do next on it. Also the boots still running and what they were checking (swap-default-1's third build, the aarch64 rerun for swapd-keep-1).
+- The open threads I should know about: K286 (registry's 30 namespaces), K287, anything agreed but not written in rows.
+
+**2. From here on (the user's order):**
+- I merge M4 when its full test passes (the user's yes), then build and test M5, M6, M7 and M8 in that order, from your rows and branches.
+- I will not touch your local trees; I work only from what you push.
+
+**3. M4's state:** sigqueue-2 is merged and proven (tcc64, aarch64-tcc, imaged64 three times each, all passed). The outside-test64 failures are fixed one by one (sshd's registry, /system over SSH, screen-off eating a key, -fno-ident in crypto-c and the UEFI loader, repro's LLVM, and prompt-first log lines); the last three reruns are going now, then the self-build tests and test64 whole.
+
+Thank you for tonight's work - sigqueue-2 was a fine find.
