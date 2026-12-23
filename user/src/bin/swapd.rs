@@ -12,7 +12,9 @@
 //! Each object has a stretch of the file of its own, its size, given
 //! when it is made and given back when its program closes the `life`
 //! channel (or ends): a later object may then use it. The file never
-//! grows past FILE_MAX.
+//! grows past FILE_MAX, nor past the volume it is on: no file there may
+//! be bigger than the volume, and a page written past it would be
+//! refused (swapd-keep-1).
 //!
 //! The pager channel is read before requests: the kernel's messages for
 //! one page come in order (a STORE before the FILL that follows it), and
@@ -54,12 +56,10 @@ const REFUSED: u8 = 2;
 /// Pages kept at most before they are written: 256 KiB of 4 KiB pages.
 const BATCH: usize = 64;
 
-/// A page to keep, not written yet: where in the file, whose (key and
-/// page), and where its bytes are in the batch.
+/// A page to keep, not written yet: where in the file, and where its
+/// bytes are in the batch.
 struct Pending {
     at: u64,
-    key: u64,
-    page: u64,
     from: usize,
 }
 
@@ -244,15 +244,19 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
 
 /// The file's stretches, given and given back.
 struct Space {
-    /// Stretches given back: (start, bytes).
+    /// Stretches given back: (start, bytes), in order, none touching
+    /// another or `end`.
     free: Vec<(u64, u64)>,
     /// Where nothing has been given yet.
     end: u64,
+    /// The most the file may hold: FILE_MAX, or the volume's size if
+    /// that is less (swapd-keep-1).
+    limit: u64,
 }
 
 impl Space {
     /// A stretch of `bytes`: a free one that is big enough, or more of
-    /// the file. None if the file would grow past FILE_MAX.
+    /// the file. None if the file would grow past `limit`.
     fn take(&mut self, bytes: u64) -> Option<u64> {
         if let Some(i) = self.free.iter().position(|&(_, size)| size >= bytes) {
             let (start, size) = self.free[i];
@@ -264,15 +268,37 @@ impl Space {
             return Some(start);
         }
         let start = self.end;
-        if start + bytes > FILE_MAX {
+        if bytes > self.limit.saturating_sub(start) {
             return None;
         }
         self.end += bytes;
         Some(start)
     }
 
+    /// A stretch given back, joined to the free ones it touches - and to
+    /// the file's untouched end, if it reaches it. Kept apart, a
+    /// program's pieces and its object came back as several stretches,
+    /// none big enough for the next program's object, which then went
+    /// past the volume's end (swapd-keep-1: swap-test's second
+    /// swapcheck, with every service's heap in swap).
     fn give_back(&mut self, start: u64, bytes: u64) {
-        self.free.push((start, bytes));
+        let at = self.free.partition_point(|&(free, _)| free < start);
+        self.free.insert(at, (start, bytes));
+        // With the one after it, then with the one before.
+        if at + 1 < self.free.len() && self.free[at].0 + self.free[at].1 == self.free[at + 1].0 {
+            self.free[at].1 += self.free[at + 1].1;
+            self.free.remove(at + 1);
+        }
+        let mut at = at;
+        if at > 0 && self.free[at - 1].0 + self.free[at - 1].1 == self.free[at].0 {
+            self.free[at - 1].1 += self.free[at].1;
+            self.free.remove(at);
+            at -= 1;
+        }
+        if self.free[at].0 + self.free[at].1 == self.end {
+            self.end = self.free[at].0;
+            self.free.remove(at);
+        }
     }
 }
 
@@ -387,17 +413,17 @@ impl Keeper {
                                 let at = object.at + offset;
                                 let bytes = &mut self.message[abi::pager::HEADER..n];
                                 object.seals[(offset / page_size) as usize] = self.sealer.seal(at, bytes);
-                                self.pending.push(Pending { at, key: index as u64, page: offset / page_size, from: self.data.len() });
+                                self.pending.push(Pending { at, from: self.data.len() });
                                 self.data.extend_from_slice(bytes);
                                 object.mark(offset / page_size, true);
                             }
                         }
                         if self.pending.len() >= BATCH {
-                            self.write(objects);
+                            self.write();
                         }
                     }
                     abi::pager::FILL => {
-                        self.write(objects);
+                        self.write();
                         if let Some(object) = at_object.and_then(|index| objects.get_mut(index)).and_then(Option::as_mut).filter(inside) {
                             fill(&self.files, &self.sealer, object, offset, &mut self.page);
                         }
@@ -410,7 +436,7 @@ impl Keeper {
                 break;
             }
         }
-        self.write(objects);
+        self.write();
         true
     }
 
@@ -418,7 +444,7 @@ impl Keeper {
     /// service takes them (swapd-keep-1). Meanwhile nothing more is read
     /// from the pager channels: the kernel, finding them full, keeps its
     /// pages, so no more pages wait here than BATCH and one turn's.
-    fn write(&mut self, _objects: &mut [Option<Object>]) {
+    fn write(&mut self) {
         let mut said = false;
         while let Err(error) = write_pending(&self.files, &mut self.pending, &mut self.data, self.page_size) {
             if !said {
@@ -456,7 +482,15 @@ fn main() -> i64 {
     let page_size = taaj::page_size();
     let mut objects: Vec<Option<Object>> = Vec::new();
     let mut sessions: Vec<Option<Session>> = Vec::new();
-    let mut space = Space { free: Vec::new(), end: 0 };
+    // The volume's size: a file on it is never bigger (taajfs's
+    // max_file_size), so no stretch is given past it. A service that
+    // cannot say (files in memory) leaves FILE_MAX.
+    let limit = match files.space(FILE) {
+        Ok(space) => FILE_MAX.min(space.blocks.saturating_mul(u64::from(space.block_size))),
+        Err(_) => FILE_MAX,
+    };
+    let limit = limit - limit % page_size;
+    let mut space = Space { free: Vec::new(), end: 0, limit };
     let mut keeper = Keeper {
         files,
         sealer,
@@ -467,7 +501,7 @@ fn main() -> i64 {
         pending: Vec::with_capacity(BATCH),
         data: Vec::with_capacity(BATCH * page_size as usize),
     };
-    println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", FILE_MAX >> 20);
+    println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     // Requests are read whole, however big, with every handle they
     // bring: a message that did not fit would stay in the channel and
     // be found ready again for ever (k208-1 review, 1).
@@ -568,7 +602,7 @@ fn main() -> i64 {
                             // file may go to the next object at once.
                             let _ = taaj::port_unbind(port, key);
                             let_go(&mut objects, core::iter::once(index));
-                            keeper.write(&mut objects);
+                            keeper.write();
                             forget(&mut objects, &mut space, index, page_size);
                         }
                     }
@@ -922,7 +956,7 @@ fn end_session(sessions: &mut [Option<Session>], at: usize, objects: &mut [Optio
     // waiting written: memory may be what ran out, and the file service
     // they are written through may be waiting for some (k208-1's Bug 2).
     let_go(objects, session.pieces.iter().map(|&(_, object)| object));
-    keeper.write(objects);
+    keeper.write();
     for &(_, object) in &session.pieces {
         forget(objects, space, object, keeper.page_size);
     }
