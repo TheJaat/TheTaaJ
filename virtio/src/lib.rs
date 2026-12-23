@@ -24,6 +24,10 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// Buffers as runs of slots in one area (K228 step 2).
+pub mod slots;
+/// Frames received in merged buffers (K228 step 3).
+pub mod merge;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
 
@@ -363,22 +367,35 @@ pub mod net {
     /// Feature bit: the card has an address of its own, in its
     /// configuration.
     pub const FEATURE_MAC: u32 = 1 << 5;
+    /// Feature bit: the card may hand over TCP segments over IPv4 longer
+    /// than a frame - joined by the host from many, as GRO does (K228
+    /// step 3). Needs FEATURE_GUEST_CSUM.
+    pub const FEATURE_GUEST_TSO4: u32 = 1 << 7;
     /// Feature bit: the card cuts TCP segments over IPv4 into frames
     /// (TSO, K58). Needs FEATURE_CSUM.
     pub const FEATURE_HOST_TSO4: u32 = 1 << 11;
+    /// Feature bit: a frame received may take several receive buffers,
+    /// as the header's `num_buffers` says (`merge`, K228 step 3) - and
+    /// the header is then twelve bytes on the legacy interface too.
+    pub const FEATURE_MRG_RXBUF: u32 = 1 << 15;
     /// Feature bit: the configuration says whether the link is up.
     pub const FEATURE_STATUS: u32 = 1 << 16;
     /// What this driver asks for, of what a card offers: its address,
-    /// its link, checksums both ways and TSO (K58). Never frames merged
-    /// on receive: each receive buffer is one whole frame.
+    /// its link, checksums both ways and TSO (K58) - and joined segments
+    /// coming in (K228 step 3), which take merged receive buffers: both,
+    /// with the checked sums, or neither. Without them every receive
+    /// buffer is one whole frame, as before.
     pub const fn accepted(offered: u32) -> u32 {
-        let wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        let mut wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
         // TSO without the checksum is not allowed.
         if wanted & FEATURE_CSUM == 0 {
-            wanted & !FEATURE_HOST_TSO4
-        } else {
-            wanted
+            wanted &= !FEATURE_HOST_TSO4;
         }
+        let joined = FEATURE_GUEST_TSO4 | FEATURE_MRG_RXBUF;
+        if wanted & FEATURE_GUEST_CSUM != 0 && offered & joined == joined {
+            wanted |= joined;
+        }
+        wanted
     }
 
     /// The header's fields (K58): flags, then what kind of segment it
@@ -1889,10 +1906,19 @@ mod tests {
         // queue...): the address, the link and the offloads (K58) are
         // taken, nothing else.
         let offered = 0x79bf_ffe7;
-        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4;
+        // (K228 step 3: joined segments coming in, with merged buffers.)
+        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4 | net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
         assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
         // Cutting segments without finishing checksums is not allowed.
         assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
+        // Joined segments only with checked sums and merged buffers, and
+        // merged buffers only for them: QEMU offers MRG_RXBUF on its own
+        // network too, where it would only change the header.
+        let joined = net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
+        assert_eq!(net::accepted(joined), 0);
+        assert_eq!(net::accepted(joined | net::FEATURE_GUEST_CSUM), joined | net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_GUEST_TSO4), net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_MRG_RXBUF), net::FEATURE_GUEST_CSUM);
         assert_eq!(net::accepted(net::FEATURE_MAC), net::FEATURE_MAC);
         assert_eq!(net::accepted(0), 0);
         // The link: what the status says, if the card says at all.
