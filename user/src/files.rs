@@ -48,6 +48,7 @@
 //! namespace is the parent's to give. No kernel is involved: a mount is
 //! a handle and a path, in the program's own memory.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -213,7 +214,21 @@ pub struct Files {
     /// `requests` (`moved_to`, `mounted`, `beside`...): closed with the
     /// last of them.
     root: Arc<PrivateRoot>,
+    /// The channels whose service answered a MAP NotPermitted - it keeps
+    /// no copies: the memory store, ext4, FAT, packages - and until when
+    /// (`monotonic_ns`) that is believed (`map`, k212-images-2): a start
+    /// from there then reads its file without a refused round trip
+    /// first. For MAPS_REFUSED_FOR only, since /mnt's service may later
+    /// stand for a volume that keeps them, and a handle closed may be
+    /// another channel later; at most MAPS_REFUSED_MAX are kept. Each
+    /// `Files` has its own, as `windows`.
+    maps_refused: Mutex<Vec<(Handle, u64)>>,
 }
+
+/// How long a refused MAP is remembered for its channel (`Files::map`).
+const MAPS_REFUSED_FOR: u64 = 10_000_000_000;
+/// The most channels remembered at once: the oldest goes first.
+const MAPS_REFUSED_MAX: usize = 8;
 
 /// Path requests made the old way on `requests` before a private root
 /// is opened (j115-13): a `Files` made for one or two requests - libc's
@@ -429,6 +444,7 @@ impl Files {
             confined: false,
             no_here: AtomicBool::new(false),
             root: PrivateRoot::new(),
+            maps_refused: Mutex::new(Vec::new()),
         }
     }
 
@@ -976,20 +992,37 @@ impl Files {
     /// k212-shared-images-1: a program's image, one request). Asked
     /// where a READ_INTO of the same name would be, so the service checks
     /// it as it checks that read (its view, its private root). A link on
-    /// the way is followed, as for any request by name. Returns the
-    /// object - READ, DUPLICATE and TRANSFER, never WRITE - and how many
-    /// of its bytes are the file's. NotPermitted where the service keeps
-    /// no such objects, Busy when it holds all it may, TooBig past
-    /// protocol::MAP_MAX: the caller reads the file itself.
-    pub fn map(&self, name: &str, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+    /// the way is followed, as for any request by name. `flags`:
+    /// protocol::MAP_PROGRAM for a program's image (k212-images-2), or 0.
+    /// Returns the object - READ, DUPLICATE and TRANSFER, never WRITE -
+    /// and how many of its bytes are the file's. NotPermitted where the
+    /// service keeps no such objects - remembered for that channel a
+    /// while, and answered here without asking (`maps_refused`) - Busy
+    /// when it holds all it may, TooBig past protocol::MAP_MAX: the
+    /// caller reads the file itself.
+    pub fn map(&self, name: &str, offset: u64, length: u64, flags: u64) -> Result<(Handle, u64), FileError> {
         let mut name = String::from(name);
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&length.to_le_bytes());
+        data[8..].copy_from_slice(&flags.to_le_bytes());
+        // The flags only if there are any: a service from before them
+        // takes the length alone.
+        let data = if flags == 0 { &data[..8] } else { &data[..] };
         for _ in 0..=LINKS_MAX {
             let (way, sent, _) = self.route_for(protocol::MAP, offset, &name);
-            let mut reply = [0u8; MESSAGE_MAX];
+            let channel = way.channel;
+            if self.map_refused(channel) {
+                return Err(FileError::Refused(Status::NotPermitted));
+            }
+            let mut reply = Box::new([0u8; MESSAGE_MAX]);
             let mut object = [0 as Handle; 1];
-            let request = Request { op: protocol::MAP, name: &sent, number: offset, data: &length.to_le_bytes() };
+            let request = Request { op: protocol::MAP, name: &sent, number: offset, data };
             match exchange_for(way, self.patience, request, &[], &mut reply, &mut object) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
+                Err(FileError::Refused(Status::NotPermitted)) => {
+                    self.refuse_maps(channel, crate::monotonic_ns());
+                    return Err(FileError::Refused(Status::NotPermitted));
+                }
                 Err(error) => return Err(error),
                 Ok((n, count)) => {
                     if count != 1 || n < 8 {
@@ -1001,6 +1034,25 @@ impl Files {
             }
         }
         Err(FileError::Refused(Status::Link))
+    }
+
+    /// Whether `channel`'s service refused a MAP not long ago (`map`).
+    fn map_refused(&self, channel: Handle) -> bool {
+        let now = crate::monotonic_ns();
+        let mut refused = self.maps_refused.lock();
+        refused.retain(|&(_, until)| until > now);
+        refused.iter().any(|&(refusing, _)| refusing == channel)
+    }
+
+    /// `channel`'s service refused a MAP at `now`: believed until
+    /// MAPS_REFUSED_FOR later.
+    fn refuse_maps(&self, channel: Handle, now: u64) {
+        let mut refused = self.maps_refused.lock();
+        refused.retain(|&(refusing, _)| refusing != channel);
+        if refused.len() >= MAPS_REFUSED_MAX {
+            refused.remove(0);
+        }
+        refused.push((channel, now.saturating_add(MAPS_REFUSED_FOR)));
     }
 
     /// One piece of the file, from `offset`: up to protocol::READ_MAX
