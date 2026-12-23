@@ -122,6 +122,12 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | K286 | 3 | The registry past 32 namespaces (a kernel port, or threads): K208's swap for every service and program waits on it |
 | K287 | 3 | init's watch asks memd before it stops a slow service, and waits longer while memory is short (MaK-WSL 513) |
 | K288 | 3 | Swap on a full disk: swapd gives pages back to their memory; MEMORY_SUPPLY waits out an eviction |
+| K289 | 3 | A heap's swap counted against its program, not swapd (LiveMemory) |
+| K290 | 3 | A cap on swap per program, not per session (after K286) |
+| K291 | 3 | MEMORY_DISCARD of a page Asked or Evicting; swapd's copy of a discarded page freed |
+| K292 | 3 | `swap no` for the services K286 gives swap (tmp, usb, dev, auditd, tpmd, mnt, sshd, logind) |
+| K293 | 3 | swapd: ask again after a missed ANSWER_WAIT; end a session whose watch fails |
+| K294 | 3 | MEMORY_SUPPLY's LOST: a page that cannot be had ends its toucher at once |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
