@@ -448,6 +448,15 @@ const RETRY_EVERY: u64 = 10;
 /// again (1 s before its first ping, then this), still ends five times
 /// in a service file's usual 30 s, and init gives up on it.
 const START_PATIENCE: u64 = 500;
+/// How long past its time a service may go unanswering while memory is
+/// short (K287), in ticks: its patience again and again, up to this. A
+/// service is slow then because memory is - its pages on their way back
+/// from swap, the file service busy writing others' - not hung, and
+/// stopping it frees nothing: it only delays the writes that would free
+/// memory (TheJat-WSL's evict-race-1 mutant: fs stopped six times, init
+/// gave up on it, swapd lost pages). One hung while memory is short is
+/// still stopped, this much later.
+const SHORT_PATIENCE: u64 = 60 * abi::TICKS_PER_SECOND;
 /// How much later than it asked to be woken init may look at the
 /// watchdog before it holds that time against itself, not the services:
 /// a machine that stood still (a virtual one its host gave no time, one
@@ -462,6 +471,21 @@ const ALIVE_LIMIT: u32 = 3000;
 /// The same for a job that may take long: a service asked to stop may
 /// have 30 s for it, and after a resume every driver is asked.
 const ALIVE_LONG: u32 = 30_000;
+
+/// Whether memory is short now: the kernel's pressure handle (K86) is
+/// ready while it is low. Made at the first look and kept; if the kernel
+/// will not give one, never short - the watchdog as before.
+fn memory_short() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PRESSURE: AtomicU64 = AtomicU64::new(0);
+    let mut pressure = PRESSURE.load(Relaxed);
+    if pressure == 0 {
+        let Ok(made) = taaj::memory_pressure() else { return false };
+        PRESSURE.store(made, Relaxed);
+        pressure = made;
+    }
+    matches!(taaj::poll(&[pressure]), Ok(Some(_)))
+}
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -488,6 +512,10 @@ struct Watch {
     /// Whether the process has not answered once yet: then the time
     /// limit is START_PATIENCE, if longer.
     starting: bool,
+    /// While memory is short (K287): when its time first ran out
+    /// unanswered, since which it has been given more. None once it
+    /// answers.
+    short_since: Option<u64>,
 }
 
 impl Watch {
@@ -495,7 +523,7 @@ impl Watch {
         let (answers_tx, answers_rx) = taaj::channel_create().ok()?;
         let mut bytes = [0u8; 16];
         bytes[..ping.len()].copy_from_slice(ping);
-        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true })
+        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true, short_since: None })
     }
 
     /// Sends a ping, if one is due. The time limit starts with the first
@@ -564,7 +592,21 @@ impl Watch {
             self.deadline = None;
             self.next_ping = now + PING_EVERY;
             self.starting = false;
+            self.short_since = None;
         }
+    }
+
+    /// Its time is up, unanswered, and memory is short (K287): its whole
+    /// patience again, if SHORT_PATIENCE has not passed since its time
+    /// first ran out. Some(first) if given - `first` true the first time
+    /// in this stretch, to be said once; None if its extra time is over.
+    fn short_of_memory(&mut self, now: u64) -> Option<bool> {
+        let since = *self.short_since.get_or_insert(now);
+        if now.saturating_sub(since) >= SHORT_PATIENCE {
+            return None;
+        }
+        self.deadline = Some(now + self.limit());
+        Some(since == now)
     }
 
     /// A new process serves this now: give it time to start, and forget
@@ -580,6 +622,7 @@ impl Watch {
         self.deadline = None;
         self.next_ping = now + PING_EVERY;
         self.starting = true;
+        self.short_since = None;
     }
 
     /// The next tick at which there is something to do.
@@ -3519,7 +3562,17 @@ fn main() -> i64 {
                 watch.excused(now);
             }
             watch.ask(now);
-            if watch.silent(now) {
+            // Silent while memory is short: slow, not hung (K287) - more
+            // time, said once, up to SHORT_PATIENCE.
+            let silent = watch.silent(now);
+            let more = if silent && memory_short() { watch.short_of_memory(now) } else { None };
+            if let Some(first) = more {
+                if first {
+                    // Not "has not answered for": the tests read that as a
+                    // service stopped, and this one is not.
+                    println!("[init] {name} is slow to answer ({} s) while memory is short - given up to {} s more", watch.limit() / 100, SHORT_PATIENCE / abi::TICKS_PER_SECOND);
+                }
+            } else if silent {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
