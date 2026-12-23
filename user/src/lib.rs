@@ -541,7 +541,14 @@ pub fn realtime_ns() -> u64 {
 /// system with WRITE - init's, or what init handed on (the network
 /// service's, for network time). AccessDenied with a copy to look.
 pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
-    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, 0)).map(|_| ())
+    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, abi::clock::SET)).map(|_| ())
+}
+
+/// Moves the time of day by `offset_ns` (ntp-slew-1): slewed - taken in
+/// slowly, never going back - when it is at most 128 ms, else stepped.
+/// True if slewed. Needs what `clock_set` needs.
+pub fn clock_adjust(system: Handle, offset_ns: i64) -> Result<bool, Error> {
+    abi::decode(syscall(call::CLOCK_SET, system, offset_ns as u64, abi::clock::ADJUST)).map(|how| how == abi::clock::SLEWED)
 }
 
 /// SCHED_SET: a thread's or a process's priority (as a level, see

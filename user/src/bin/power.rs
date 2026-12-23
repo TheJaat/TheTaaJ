@@ -598,6 +598,27 @@ impl Firmware {
         }
     }
 
+    /// The kept brightness (brightness-1, `power.brightness`): every
+    /// panel the firmware sets brought to its level nearest `percent`,
+    /// and the level the user's from now on (a change of power source no
+    /// longer sets `_BCL`'s default on it, as after a key).
+    fn kept_brightness(&mut self, percent: u64) {
+        for (output, levels) in self.backlights.clone() {
+            let Some(level) = levels.nearest(percent) else { continue };
+            if !self.brightness_moved.iter().any(|o| *o == output) {
+                self.brightness_moved.push(output.clone());
+            }
+            let (result, refused) = self.set_brightness(&output, &levels, level);
+            match result {
+                Ok(()) => println!("[power] backlight: {output}: {} {percent}% - level {level}", acpi_backlight::SETTING),
+                Err(error) => {
+                    println!("[power] backlight: {output}: {} {percent}% - level {level} failed ({error:?})", acpi_backlight::SETTING);
+                    self.say_refused(&output, &refused);
+                }
+            }
+        }
+    }
+
     /// A brightness key (backlight-1): the panel's level now read
     /// (`_BQC` - a firmware may have moved it itself), the next level in
     /// the key's direction set by `_BCM`, and said. At an end, nothing.
@@ -1873,11 +1894,14 @@ struct Settings {
     /// While settingsd is away: when to look again, the gap doubling
     /// (`acpi_lid::Retry`, host-tested).
     retry: acpi_lid::Retry,
+    /// The system handle, to set a kept profile with (`power.profile`,
+    /// k246-kept-1); None without one.
+    system: Option<Handle>,
 }
 
 impl Settings {
-    fn new() -> Settings {
-        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, suspend_wait: power::SUSPEND_WAIT_MS, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
+    fn new(system: Option<Handle>) -> Settings {
+        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, suspend_wait: power::SUSPEND_WAIT_MS, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST), system }
     }
 
     /// The watch, and both settings as they are now. False without
@@ -1908,7 +1932,7 @@ impl Settings {
             return false;
         }
         let mut firmware = firmware;
-        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING] {
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING, devices::power::PROFILE_SETTING, acpi_backlight::SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
                 // At the start said once by the caller, as it then is
@@ -1970,6 +1994,33 @@ impl Settings {
                     suspend_hold::WAIT_MAX_MS,
                     self.suspend_wait
                 ),
+            }
+        } else if let Some(kept) = acpi_backlight::from_setting(line) {
+            // The panels' brightness kept (brightness-1): where the
+            // firmware sets a panel's - read on every machine, used where
+            // there is one, as the lid's.
+            let Some(f) = firmware.filter(|f| !f.backlights.is_empty()) else { return };
+            match kept {
+                acpi_backlight::Kept::Percent(percent) => f.kept_brightness(percent),
+                acpi_backlight::Kept::Removed => {
+                    if say {
+                        println!("[power] backlight: {} taken away - the level left as it is", acpi_backlight::SETTING);
+                    }
+                }
+                acpi_backlight::Kept::Bad => println!("[power] backlight: {line:?} is no percentage (0 to 100): the level left as it is"),
+            }
+        } else if let Some(profile) = devices::power::profile_from_setting(line) {
+            // The profile kept (k246-kept-1): the kernel's (the CPU's
+            // side; the disks and USB follow it through this service). A
+            // kept one is said even at the start - it changes the machine
+            // from the kernel's own default.
+            match (profile, self.system) {
+                (Some(profile), Some(system)) => match taaj::energy_info(system, profile.number) {
+                    Ok(_) => println!("[power] profile: {} - {}", devices::power::PROFILE_SETTING, profile.name),
+                    Err(error) => println!("[power] profile: {} - {}, but the kernel did not take it ({error:?})", devices::power::PROFILE_SETTING, profile.name),
+                },
+                (Some(_), None) => println!("[power] profile: {line:?} - no system handle to set it with"),
+                (None, _) => println!("[power] profile: {line:?} is no profile (saver, balanced, performance or auto): kept as it is"),
             }
         } else if let Some(button) = acpi_lid::button_from_setting(line) {
             match button {
@@ -2352,7 +2403,7 @@ fn main() -> i64 {
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
     // on a machine with a lid or a button.
-    let mut settings = Settings::new();
+    let mut settings = Settings::new(system);
     // Watched also where the machine can only suspend (suspend-wait-1):
     // the holders' wait is a setting too.
     if button.is_some() || sleep.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {

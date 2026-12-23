@@ -196,13 +196,20 @@ impl Watched {
     /// answer's end let go, settingsd's log says it was kept. False if
     /// settingsd's channel did not take it.
     pub fn set(&self, text: &str) -> bool {
-        let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
-        let (Some(n), Ok((ours, theirs))) = (protocols::settings::Set { text }.encode(&mut message), crate::channel_create()) else { return false };
-        let sent = crate::send(self.settings, &message[..n], &[theirs]).is_ok();
-        if !sent {
-            let _ = crate::close(theirs);
-        }
-        let _ = crate::close(ours);
-        sent
+        set_on(self.settings, text)
     }
+}
+
+/// Sets `name=value` on `settings` (a "settings.change" channel), not
+/// waited for, as `Watched::set` - for a program that keeps a choice
+/// without watching it (the shell's `profile NAME`, k246-kept-1).
+pub fn set_on(settings: crate::Handle, text: &str) -> bool {
+    let mut message = [0u8; 1 + 2 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+    let (Some(n), Ok((ours, theirs))) = (protocols::settings::Set { text }.encode(&mut message), crate::channel_create()) else { return false };
+    let sent = crate::send(settings, &message[..n], &[theirs]).is_ok();
+    if !sent {
+        let _ = crate::close(theirs);
+    }
+    let _ = crate::close(ours);
+    sent
 }

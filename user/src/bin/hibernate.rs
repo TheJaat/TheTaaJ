@@ -29,8 +29,9 @@
 //! **Only on a test disk** for now: this writes as much as the machine
 //! has in use, and a disk without the file `hibernate-test` (the test
 //! puts it there) is left alone - the user's own disk is never written.
-//! The snapshot needs a single CPU (the others are not yet stopped for
-//! it) and as much memory free as is used.
+//! The snapshot needs as much memory free as is used. With several CPUs
+//! the kernel parks the others for it (k245-smp-1); an image is resumed
+//! only by a boot that runs the same CPUs it was made with.
 
 #![no_std]
 #![no_main]
@@ -286,8 +287,8 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             return restart_drivers(given.init_services);
         }
         Ok(handle) => handle,
-        Err(abi::Error::AccessDenied) if taaj::system_info(system).is_ok_and(|i| i.cpus > 1) => {
-            eprintln!("hibernate: more than one CPU runs - the snapshot needs one, until the others can be stopped for it");
+        Err(abi::Error::TimedOut) => {
+            eprintln!("hibernate: the other CPUs did not all stop for the snapshot (or this program could not move to the first CPU) - nothing made; try again");
             return 1;
         }
         Err(error) => {
@@ -533,18 +534,15 @@ fn check(files: &taaj::files::Files, secret: &Secret) -> i64 {
 /// Resumes the machine from the image (power-4): opened and checked
 /// page by page as `check` does, laid out in a memory object as the
 /// kernel's snapshot was, and handed to HIBERNATE_RESTORE - which
-/// replaces this boot's memory with it and does not come back. One CPU
-/// only, as the image was made with.
+/// replaces this boot's memory with it and does not come back. Only on
+/// as many CPUs as the image was made with (k245-smp-1): the kernel
+/// checks their APIC ids too.
 fn resume(given: &Given, secret: &Secret) -> i64 {
     let files = &given.files;
     let Some(system) = given.system else {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
-    if taaj::system_info(system).is_ok_and(|i| i.cpus > 1) {
-        println!("hibernate: more than one CPU runs - an image is resumed with one, as it was made: nothing done");
-        return 1;
-    }
     let (header, key, first) = match open(files, secret) {
         Ok(opened) => opened,
         Err(status) => return status,
@@ -553,6 +551,15 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
         println!("hibernate: /{FILE}: the kernel's words in its header fail their check");
         return 1;
     };
+    // The image's kernel goes on with the CPUs it had: said here, before
+    // the pages are read, and before the image is put aside.
+    let made_with = resume[RESUME_CPUS];
+    let cpus = taaj::system_info(system).map_or(0, |i| i.cpus);
+    if made_with != cpus {
+        let plural = if made_with == 1 { "" } else { "s" };
+        println!("hibernate: the image was made with {made_with} CPU{plural} and this boot runs {cpus} - it is resumed only with as many: nothing done");
+        return 1;
+    }
     let words = kernel64_header_words() as u64;
     let count = header.count;
     let index = ((words + count) * 8).div_ceil(PAGE as u64);
@@ -605,7 +612,10 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     println!("hibernate: {count} pages opened and checked; /{FILE} put aside as /{USED}; restoring");
     let refused = taaj::hibernate_restore(system, memory);
     let _ = files.rename(USED, FILE);
-    println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, or on a machine with other memory? /{FILE} is back");
+    match refused {
+        Err(abi::Error::TimedOut) => println!("hibernate: the kernel did not restore the image: this boot's other CPUs did not all stop for it (or this program could not move to the first CPU). /{FILE} is back: try again"),
+        _ => println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, on a machine with other memory, or with other CPUs? /{FILE} is back"),
+    }
     1
 }
 
@@ -639,13 +649,17 @@ fn restart_drivers(init_services: Option<taaj::Handle>) -> i64 {
 }
 
 /// The snapshot's header (kernel64::hibernate's: magic, version, frames,
-/// copies, index pages, page size, then the six resume words) - read
+/// copies, index pages, page size, then the eight resume words) - read
 /// here as words, the kernel's crate not being a user program's.
 fn kernel64_header_words() -> usize {
-    12
+    14
 }
 const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"TAAJSNAP");
-const SNAPSHOT_VERSION: u64 = 2;
+/// 3 since k245-smp-1: the CPUs' count and APIC ids in the resume words.
+const SNAPSHOT_VERSION: u64 = 3;
+/// The resume word that holds the CPUs' count (kernel64::hibernate's
+/// `Resume::cpus`, header word 12).
+const RESUME_CPUS: usize = 6;
 /// Where a resumed image is put aside.
 const USED: &str = "var/hibernate.used";
 

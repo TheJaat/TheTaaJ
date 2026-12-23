@@ -44,3 +44,9 @@ registers Intel's fixed hardware, the MSRs), `_PSS` at 2400, 1800 and
 800 MHz, and a `_PPC` method returning 1:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-pstates.aml --pss 1
+
+For `acpi_backlight` (brightness-1, K220): a panel `\_SB.GFX0.LCD0`
+with `_BCL` (100 on mains, 40 on battery; 10, 20, 40, 70, 100), `_BCM`
+and `_BQC` over a name at 70 - thermal64-test's lid table has the same:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-backlight.aml --backlight 1
