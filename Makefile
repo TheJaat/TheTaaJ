@@ -1367,7 +1367,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 netsurf64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1417,9 +1417,13 @@ ifeq ($(HAVE_CC),yes)
 	@# NetSurf (K235, k235-window-1): `netsurf file:///PATH` in a
 	@# terminal shows the page in a window - its manifest gives it the
 	@# windows and the files to read - with its resources in
-	@# /share/netsurf, where it looks for them. About 4 MB.
-	@$(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf)
-	@TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res
+	@# /share/netsurf, where it looks for them. About 4 MB. Only if it is
+	@# built already, or with NETSURF=1 (which builds it first): building
+	@# it downloads its source and needs gperf, too much for every run64.
+	@if [ -f $(NETSURF_X86_DIR)/netsurf ] && [ -f $(NETSURF_X86_DIR)/res/Messages ]; then \
+	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
+	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
+	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)

@@ -32,7 +32,10 @@ NetSurf has been built for TheTaaJ since netsurf-1. It could only draw into memo
 - **`user/manifests/netsurf.manifest`:** `uses windows` and `uses files from files.look`. The files are read-only, as browse's are: its resources and the `file:` pages it shows. NetSurf's cookie file is then not written, which NetSurf takes quietly. There is no `net` yet; step 3 adds it.
   - Under `sh -c`, NetSurf has sh's names and no window. That is how netsurf64-test runs it, headless.
   - `cd servicefile && cargo test --release` passes (52, 4 and 0 tests), and so does `make user-files-check`.
-- **The run disk** (`make run-disk`, so `make run64`) gets `/bin/netsurf`, signed with the disk's other programs, and its resources in `/share/netsurf` (tools/put-netsurf.sh, which replaces files already there). That adds about 4 MB, and run-disk now depends on netsurf64.
+- **The run disk** (`make run-disk`, so `make run64`) gets `/bin/netsurf`, signed with the disk's other programs, and its resources in `/share/netsurf` (tools/put-netsurf.sh, which replaces files already there). That adds about 4 MB.
+  - It does so **only if NetSurf is already built** (`build/netsurf/x86_64/netsurf` and its `res/Messages`), or with `NETSURF=1 make run64`, which builds it first (`NETSURF=yes` works too).
+  - Otherwise run-disk says `run-disk: NetSurf not built (make netsurf64): left out` and goes on (bug 3).
+  - netsurf-window64-test depends on netsurf64 itself and makes its own disk, so it is not affected.
 - **`make netsurf-input-test`** (host): taaj-input-test.c compiled with the host's cc against libnsfb_event.h from the tree netsurf64 unpacks, and libc's taaj/window.h through `-idirafter`, so that the host's own headers come first.
 - **`make netsurf-window64-test`** (TheKernel's netsurf-window-test.sh and netsurf-window-check.py) is in test64, after netsurf64-test. It is described below, under Testing note.
 
@@ -47,7 +50,15 @@ NetSurf has been built for TheTaaJ since netsurf-1. It could only draw into memo
    - Found by reading window.h while writing `update`. The front end calls `nsfb_update` once per widget it redraws, several per frame, and `taaj_window_damage` drops a damage when the display's queue is full, so whole regions could stay old until the next change.
    - Fix: the boxes are gathered into one, which is damaged when the front end next waits for input, once per turn of its loop.
    - Proof: in the boot test; on the host there is no display to fill.
-3. **No libc gaps.** Everything the surface uses was already there: taaj/window.h, clock_gettime, nanosleep, the stdio calls.
+3. **run-disk required NetSurf** (found in review).
+   - Evidence: the first push made run-disk depend on netsurf64. Every `make run64` would then download netsurf-all-3.11.tar.gz into host-tools/, need gperf, and build NetSurf, and it would fail on a machine without them.
+   - Fix: netsurf64 is a prerequisite only with `NETSURF=1` (or `yes`). The recipe puts NetSurf on the disk only if it is built, and otherwise says one line and leaves it out.
+   - Proof, with host-tools/netsurf-all-3.11.tar.gz moved aside, then put back:
+     - `make -pq run-disk` lists no netsurf64 among run-disk's prerequisites, and `NETSURF=1` adds it.
+     - `make -n run-disk`, with the other prerequisites taken as done (`-o`), runs no build-netsurf.sh.
+     - The recipe's own NetSurf lines, as make expanded them, run against a new scratch disk: with NetSurf built they put `/bin/netsurf` (3,030,720 bytes) and add it to the disk's list to sign. With the build directory pointed at one that does not exist they print `run-disk: NetSurf not built (make netsurf64): left out` and exit 0.
+     - A whole `make run-disk` was not run here: it also builds tcc, git and the C++ library, whose host LLVM takes one to two hours, too much for this shared machine.
+4. **No libc gaps.** Everything the surface uses was already there: taaj/window.h, clock_gettime, nanosleep, the stdio calls.
 
 ## Tests
 
@@ -79,7 +90,7 @@ Not tested here: anything in a boot. The keys and pointer are checked only as a 
     It prints `netsurf-window-test: a page in a 640x480 window, scrolled by Down, redrawn at WxH, closed by Alt+F4`.
   - `make netsurf64-test` must still pass, headless as before.
   - Both are in `make test64`.
-- **By hand** (`make run64`, then in a terminal):
+- **By hand** (`NETSURF=1 make run64`, or `make run64` once `make netsurf64` has run; then in a terminal):
   1. `netsurf file:///share/netsurf/welcome.html`: the welcome page in an 800x600 window titled NetSurf.
   2. Turn the wheel over the page: it scrolls. Down and Page Down scroll too.
   3. Click the address bar, type a `file:///` path (for example `file:///share/netsurf/licence.html`) and press Enter: that page loads. Shift types capitals and `:` (US layout).
