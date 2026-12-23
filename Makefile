@@ -795,7 +795,7 @@ EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[
 EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
-EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin\s*$$
+EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin swap\s*$$
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes

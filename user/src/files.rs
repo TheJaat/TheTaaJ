@@ -261,8 +261,24 @@ impl PrivateRoot {
     /// this one, go on with `requests` meanwhile).
     fn get(&self, requests: Handle, patience: u64) -> Option<&File> {
         match self.state.load(Ordering::Acquire) {
-            // SAFETY: OPEN seen with Acquire: written before, never again.
-            ROOT_OPEN => return unsafe { (*self.file.get()).as_ref() },
+            ROOT_OPEN => {
+                // SAFETY: OPEN seen with Acquire: written before, never again.
+                let file = unsafe { (*self.file.get()).as_ref() }?;
+                // Answered in place, a call at a time: between requests
+                // nothing waits on the twin - ready means the service
+                // that made it has ended (or a late answer came). An fs
+                // started again serves the root's channel (init's hold),
+                // never the old twin: kept, every path request went to a
+                // closed channel, and the shell found no program again
+                // (boot64-test, the review of j115-13). Retired for good
+                // then - not closed: another thread may be asking on it
+                // now; it goes with the `Files` - and `requests` used.
+                if !matches!(crate::poll(&[file.channel]), Ok(None)) {
+                    let _ = self.state.compare_exchange(ROOT_OPEN, ROOT_NEVER, Ordering::AcqRel, Ordering::Relaxed);
+                    return None;
+                }
+                return Some(file);
+            }
             ROOT_NOT_YET => {}
             _ => return None,
         }

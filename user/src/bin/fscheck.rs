@@ -470,7 +470,13 @@ fn main() -> i64 {
     //      link followed the same, and a read-only root's twin as
     //      read-only.
     check!(files.make_directory("pr") == Ok(()) && files.write("pr/f", b"private root") == Ok(12), "files for the private root");
-    check!(files.symlink("f", "pr/l") == Ok(()), "and a link");
+    // A link where the store makes them (TaajFS); the kernel's self-test
+    // runs this against a fresh fs on the RAM store, which has none and
+    // says BadRequest - checked without the link there (m5-boot-1: every
+    // boot of m5-all-1 panicked here).
+    let link = files.symlink("f", "pr/l");
+    check!(link == Ok(()) || link == refused(Status::BadRequest), "and a link, or none in a store without links");
+    let linked = link == Ok(());
     {
         let own = Files::new(requests);
         for _ in 0..4 {
@@ -478,12 +484,13 @@ fn main() -> i64 {
         }
         check!(own.has_private_root(), "a private root opened");
         check!(own.stat_timed("pr/f") == files.stat_timed("pr/f"), "the same STAT as the root's");
-        check!(own.stat("pr/l") == Ok((Kind::File, 12)) && matches_bytes(&own, "pr/l", b"private root"), "a link followed");
+        check!(!linked || (own.stat("pr/l") == Ok((Kind::File, 12)) && matches_bytes(&own, "pr/l", b"private root")), "a link followed");
         check!(own.size("pr/none") == refused(Status::NotFound) && own.size("pr/f/x") == refused(Status::NotDirectory), "the same refusals");
         check!(own.write("pr/g", b"xy") == Ok(2) && own.rename("pr/g", "pr/h") == Ok(()) && files.size("pr/h") == Ok(2), "changes, seen through the root");
         check!(own.remove("pr/h") == Ok(()) && files.size("pr/h") == refused(Status::NotFound), "a removal");
         let mut names = 0;
-        check!(own.list("pr", |_, _, _| names += 1) == Ok(2) && names == 2, "a listing");
+        let entries = if linked { 2 } else { 1 };
+        check!(own.list("pr", |_, _, _| names += 1) == Ok(entries) && names == entries, "a listing");
         let reading = Files::new(look.channel());
         for _ in 0..4 {
             check!(reading.size("pr/f") == Ok(12), "a path STAT on the read-only root");
@@ -492,7 +499,7 @@ fn main() -> i64 {
         check!(reading.write("pr/x", b"x") == refused(Status::ReadOnly) && reading.remove("pr/f") == refused(Status::ReadOnly), "read-only, as its root");
         check!(files.size("pr/x") == refused(Status::NotFound) && files.size("pr/f") == Ok(12), "and nothing changed");
     }
-    check!(files.remove("pr/l") == Ok(()) && files.remove("pr/f") == Ok(()) && files.remove("pr") == Ok(()), "removed");
+    check!((!linked || files.remove("pr/l") == Ok(())) && files.remove("pr/f") == Ok(()) && files.remove("pr") == Ok(()), "removed");
 
     // 14. Clean up: an empty file system.
     let mut names = [[0u8; COMPONENT_MAX]; 4];
