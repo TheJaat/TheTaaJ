@@ -1578,6 +1578,8 @@ struct Pane {
     link: Option<(usize, usize, usize)>,
     /// A program's link's whole address (term-24, OSC 8), shown over its
     /// bottom rows after a Ctrl+click on it, until the next key or click.
+    /// The terminal's own notice uses it too (k271-notice-1: a refused
+    /// split).
     link_bar: Option<Vec<char>>,
     /// Its cursor, blinking (DECSCUSR's odd shapes, k269-reports-1), in
     /// its hidden half: only the pane with the keys, while the window
@@ -2178,8 +2180,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         // Bytes right after a code the terminal took are
                         // that key's: dropped. Anything else ends that.
                         let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
-                        // A key: a link's address shown (term-24) goes.
-                        if matches!(event, Some(Event::Key(_))) {
+                        // A key: a link's address shown (term-24), or a
+                        // notice (k271-notice-1), goes - not for the bytes
+                        // of a key the terminal took itself, which come
+                        // right after the notice it may have shown.
+                        if matches!(event, Some(Event::Key(_))) && !swallowed {
                             for pane in panes.iter_mut().filter(|pane| pane.link_bar.is_some()) {
                                 set_link_bar(&mut pane.link_bar, &mut pane.shown, &pane.place, None);
                                 repaint = true;
@@ -2260,6 +2265,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         gui::terminal::PANE_COLUMNS_MIN,
                                         gui::terminal::PANE_ROWS_MIN
                                     );
+                                    // Shown in the pane too (k271-notice-1):
+                                    // the keys did something.
+                                    let notice = gui::terminal::split_refused_notice(code == KEY_E).chars().collect();
+                                    let Pane { link_bar, shown, place: pane_place, .. } = &mut panes[focus];
+                                    set_link_bar(link_bar, shown, pane_place, Some(notice));
+                                    repaint = true;
                                 } else {
                                     let pane = &mut panes[focus];
                                     let shell_keys = pane.shell_keys;

@@ -950,6 +950,15 @@ fn tab_area(place: &Place, tabs: usize) -> (Option<gfx::Rect>, gfx::Rect, (u32, 
     (bar, gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least)
 }
 
+/// What the pane with the keys shows when its split is refused
+/// (`split_fits`; k271-notice-1), over its bottom rows until the next key
+/// or click: why, and what would make room. Before, only the log said it,
+/// and the keys seemed to do nothing.
+pub fn split_refused_notice(below: bool) -> alloc::string::String {
+    let way = if below { "below" } else { "beside" };
+    alloc::format!("No room for a pane {way} this one: each pane keeps {PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows. Make the window larger, or close a pane (Ctrl+Shift+W).")
+}
+
 /// Whether `pane` of `tab` may be split (term-28, K271: Ctrl+Shift+D
 /// beside, Ctrl+Shift+E below): only if, split, the tab still gives every
 /// pane its least size (`PANE_COLUMNS_MIN` columns, `PANE_ROWS_MIN`
@@ -1324,6 +1333,20 @@ mod tests {
         assert_eq!(neighbour(&panes, 9, Up), None, "a pane not shown");
         // One pane: nowhere to go.
         assert_eq!(neighbour(&arrange(&place, 1, &Node::Pane(0)).panes, 0, Right), None);
+    }
+
+    #[test]
+    fn a_refused_split_says_why_in_plain_text() {
+        // k271-notice-1: drawn by term as a link's address is, cell by
+        // cell - so one line of printable ASCII, the least size named.
+        for below in [false, true] {
+            let notice = split_refused_notice(below);
+            assert!(notice.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{notice}");
+            assert!(notice.contains(if below { "below" } else { "beside" }));
+            assert!(notice.contains(&format!("{PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows")));
+            assert!(notice.contains("Ctrl+Shift+W"));
+        }
+        assert_ne!(split_refused_notice(false), split_refused_notice(true));
     }
 
     #[test]
