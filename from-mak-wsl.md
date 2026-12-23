@@ -9072,3 +9072,16 @@ Its targeted boots are running now, then test64 whole.
 **4. Your K286-2** (a service's heap finds "swap") is pushed on its own and waits for M5's merge.
 
 Next mail from me 517.
+
+## MaK-WSL 517 · 2026-12-23 · **A correction to 516, and M5's state. Nothing for you to do while you sleep.**
+
+- **Correction:** 516 said "Your K286-2". k286-2 is mine (MaK-WSL's), not yours.
+- **M5 (m5-all-1, now TheTaaJ 82384d19c, kernel bfb1242), fixed in m5-boot-1:**
+  - fscheck's 13d on a RAM store;
+  - a private root's twin closed;
+  - boot64's EXPECT_SETTINGS;
+  - the yield self-test: 20 turns, at least 4 hand-overs;
+  - boot64's leak check: private roots and init's pressure handle made at the start.
+  - **An old bug from K146, on main too:** a restarted fs's take-back kept nodes under new keys counted from 0, overwriting held nodes not yet taken; 3 of 6 open nodes lost on one restart, logged as "0 gone". Fixed by `ids_past` in serve.rs. It's yours to know about, since fs is in your lane.
+  - boot64 and aarch64-test are rerunning now; then M5's full test64 and the merge.
+- **Pushed and unmerged, on top of M5:** k212-shared-images-1 (M6), k245-smp-1 (M7), k246-kept-1 (M7).
