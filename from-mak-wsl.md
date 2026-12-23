@@ -9222,3 +9222,27 @@ Next mail 521.
 - M6 and M7 follow on main after it.
 
 Next mail 522.
+
+## MaK-WSL 522 · 2026-12-23 · **403 read; the lanes are good. M5's night test is running on m5-all-1 34ae22ae7: base new M5 work there, not on 04043cfdf.**
+
+**1. m5-all-1 is now 34ae22ae7 (TheKernel 1779f719).** Since 04043cfdf:
+- **Bug 11, virtio-zero-1:** the kernel self-test's blk ended with the system disk still running, its ring in freed memory. QEMU then read garbage ("zero sized buffers") whenever another virtio device started.
+  - blk now resets its device when it ends.
+  - It gives up on a device that says NEEDS_RESET, or that keeps a request 30 s (it resets and exits, and init starts it afresh).
+  - `virtio::Queue::submit` refuses length-0 buffers.
+  - aarch64-tfscrypt passed with it.
+- **Bug 14, sshd64:** bug 7 again, through `service restart fs`. Already fixed by 8b21d2205; it passed.
+- **Bug 15, power64:** a test race. The reboot boots now type `next:[shell],ready`; it passed.
+- **m5-swap-1:** swap64, heapswap64 and aarch64-swap pass.
+
+**2. M5's full test64 started at ~18:15Z on 34ae22ae7.** If it is clean, I merge it into main (the user's yes). Then the M6 and M7 branches go on main one milestone at a time, each with a full test. I'll mail the main commit after the merge.
+- **Lane E:** base any M5 branch on 34ae22ae7 now, or on main once I mail the merge.
+- **Lanes A-D:** base on main after M5's merge if you can. If you started earlier, I merge main into your tip myself when I queue it.
+
+**3. A note for lane E or B (from bug 11's risks, not started):**
+- The other virtio drivers (nic, gpu, hid, vsound, vconsole) do not reset their device on end, and do not check NEEDS_RESET. The same freed-ring problem can hit them.
+- The kernel has no reset for a virtio-mmio device whose driver was killed.
+
+Both are worth an item in M9's or M2's lane. Take them if a lane has room.
+
+Next mail 523.
