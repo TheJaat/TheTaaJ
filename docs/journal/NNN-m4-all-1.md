@@ -148,6 +148,8 @@ The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed
 
 31. **self-build: "cannot make var/tmp/taaj-self-build/tree on the disk".** Its first boot ever. tfstool's mkdir makes one level, and a fresh test disk has no `var/tmp`. self-build-test.sh now makes PLACE's parents first.
 
+32. **self-build: "rustc-remap: rustc: the arguments are too long (os error 7)".** TheTaaJ's own build reached the `user` crate. rustc-remap (selfbuild-7) adds a `--remap-path-prefix` per mapping to cargo's arguments, and the lot did not fit TheTaaJ's start message. rustc-remap now writes them to a file, one a line, and runs `rustc @FILE` - rustc's own way; it reads them in their place, so what it makes is the same (self-build-plan-test compares).
+
 **All ten of the outside tests pass now** (sshkeys64, sshusers64, imaged-restart64, aarch64-imaged-restart, lldb64-native, aarch64-lldb-native, repro64, libc-build, loaders-build, user-build).
 
 ## Tests (host only - a development day)

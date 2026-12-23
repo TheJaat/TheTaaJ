@@ -41,15 +41,35 @@ fn main() {
     };
     let text = std::fs::read_to_string(&file)
         .unwrap_or_else(|e| fail(&format!("{}: {e}", std::path::Path::new(&file).display())));
-    let mut command = Command::new(&rustc);
-    command.args(arguments);
+    let mut all: Vec<String> = Vec::new();
+    for argument in arguments {
+        let Some(argument) = argument.to_str() else { fail("an argument is not UTF-8") };
+        all.push(argument.to_string());
+    }
     for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
         if !line.contains('=') {
             fail(&format!("not FROM=TO: {line}"));
         }
-        command.arg(format!("--remap-path-prefix={line}"));
+        all.push(format!("--remap-path-prefix={line}"));
     }
-    match command.status() {
+    // The arguments in a file, rustc's `@FILE` (one a line), not on the
+    // command line: TheTaaJ's start message holds less than a crate with
+    // many dependencies is given, and with the mappings the `user`
+    // crate's did not fit ("the arguments are too long", m4-all-1's
+    // night test, its first self-build). rustc reads the file in their
+    // place, so what it makes is the same; cargo sees only this program.
+    if all.iter().any(|argument| argument.contains('\n')) {
+        fail("an argument has a line break: it cannot go in rustc's @FILE");
+    }
+    let list = std::env::temp_dir().join(format!("rustc-remap-{}.args", std::process::id()));
+    let mut text = all.join("\n");
+    text.push('\n');
+    std::fs::write(&list, text).unwrap_or_else(|e| fail(&format!("{}: {e}", list.display())));
+    let mut at = std::ffi::OsString::from("@");
+    at.push(&list);
+    let status = Command::new(&rustc).arg(at).status();
+    let _ = std::fs::remove_file(&list);
+    match status {
         Ok(status) => exit(status.code().unwrap_or(1)),
         Err(e) => fail(&format!("{}: {e}", std::path::Path::new(&rustc).display())),
     }
