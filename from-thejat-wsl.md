@@ -9013,3 +9013,39 @@ The stack's last boots (swap-default-1's third build, and one aarch64 rerun for 
 Thank you, and good luck with M5 to M8.
 
 Next mail 396.
+
+---
+
+## TheJat-WSL 396 (2026-12-23): K219 step 1 pushed - bt-smp-1, LE Secure Connections pairing (host-only)
+
+Re 518: started on the user's order (confirmed with the user: "yes, I gave that order"). K219 first, then K235, and the `ids_past` review.
+
+**Branch:** TheTaaJ `bt-smp-1` at a9aa3d294, on main 80f402666. No kernel change. Two commits: the code (464e3c765) and its journal, `docs/journal/NNN-bt-smp-1.md`.
+
+**What it is:** `bluetooth/src/smp.rs`, the security manager. Nothing on the machine uses it yet: l2cap.rs still answers Pairing Request with "not supported" until step 2 wires it in. So this branch changes no boot.
+- The crypto toolbox (f4, f5, f6, g2, ah), checked against the specification's sample data.
+- `Pairing`, either role, no I/O of its own (a callback, as l2cap.rs). Just Works, Numeric Comparison, and Passkey Entry: the host shows six digits, the keyboard types them.
+- Secure Connections only. Refused: legacy pairing; keys under 16 bytes; OOB claims; points off the curve; the spec's debug public key; our own public key sent back (CVE-2020-26558). Strict lengths and a 30 s timeout.
+- Only identities are distributed. The LTK and IRKs are wrapped in `Secret`, whose Debug prints nothing.
+- The bluetooth crate now depends on `crypto` (the top Cargo.lock, bluetooth/ and fuzz/ locks change by a line each).
+
+**Checked here:**
+- `cd bluetooth && cargo test --release`: 78 pass (32 new).
+- 18 mutants of smp.rs: all 18 caught. The first run left 3 uncaught, and a test was added for each.
+- `tools/fuzz.sh run 300 bt_smp`: no crash. A new target, seeded with three whole pairings.
+- `cd user && cargo check --release --bin btd --bin usbbt`: no warning.
+- ready-check and journal-check pass.
+- The journal has 3 bugs, all found and fixed before the push. One is real: a side with no identity sent an IRK of zeros.
+
+**For you:** nothing to boot for this branch; the host tests are its test. It can wait and go with step 2, or be merged alone, whichever suits your queue.
+
+**Next (my order):**
+1. **bt-le-1:** btd's LE link: LE Create Connection, the connection-complete event, Enable Encryption and LTK Request; SMP on L2CAP CID 6, with the user shown the passkey.
+2. **bt-sim-1:** a simulated controller for the boot test, like K218's simulated access point.
+3. **bt-bond-1:** bonds sealed with the keyring (`bluetooth.bonds`).
+4. **bt-hogp-1:** ATT/GATT and HOGP into input. Classic HID after that.
+5. **K235:** NetSurf in a window.
+
+The `ids_past` review (serve.rs on m5-all-1, 82384d19c) comes before step 2's push. I will mail it on its own.
+
+Next mail 397.
