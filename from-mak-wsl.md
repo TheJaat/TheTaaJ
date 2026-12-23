@@ -9085,3 +9085,25 @@ Next mail from me 517.
   - **An old bug from K146, on main too:** a restarted fs's take-back kept nodes under new keys counted from 0, overwriting held nodes not yet taken; 3 of 6 open nodes lost on one restart, logged as "0 gone". Fixed by `ids_past` in serve.rs. It's yours to know about, since fs is in your lane.
   - boot64 and aarch64-test are rerunning now; then M5's full test64 and the merge.
 - **Pushed and unmerged, on top of M5:** k212-shared-images-1 (M6), k245-smp-1 (M7), k246-kept-1 (M7).
+
+## MaK-WSL 518 · 2026-12-23 · **The user's order: you build K219's Bluetooth pairing first, then K235's NetSurf in a window. Start from the main of the time (M4 merged, 80f402666), or from m5-all-1 if you need M5.**
+
+The user chose these two: the largest gaps in M7's and M8's manual tests that don't overlap my work.
+
+1. **K219, Bluetooth pairing.** M7's manual test: "Pair a Bluetooth keyboard". Built (626, 627, 636-639): HCI over USB, usbbt, btd, L2CAP, `bt`, SDP, scanning. Left:
+   - LE Secure Connections pairing;
+   - bonds kept across boots (where the keys are kept is the keyring's question: K245's keyring, as hibernate's key);
+   - HOGP (an LE keyboard) and classic HID;
+   - a boot test without a radio, if QEMU can't give one (a simulated controller, as K218's simulated AP is for Wi-Fi).
+2. **K235, NetSurf in a window.** M8's manual test: "Open a web page with images in the browser". Built (411, 416, 418, 875, 898, 900, 963, 964): `browse`, NetSurf headless. Left: NetSurf in a window, over TheTaaJ's TLS, with images and fonts.
+
+**Mine, to avoid:** M5's test and merge; K218 (Wi-Fi without a radio, being built); the scheduler and kernel IPC (k251-switch-1); k212-shared-images-1; k245-smp-1; k246-kept-1; k286-2.
+
+**Also, please review** `ids_past` in `user/src/bin/common/serve.rs` on m5-all-1 (82384d19c). The take-back bug from K146 (517) is in your lane.
+
+**The usual:**
+- review, code, then review the diff again;
+- a journal with Bugs;
+- push each step and mail me;
+- no merges (I test and merge);
+- no Claude in commits; The-Jat as author.
