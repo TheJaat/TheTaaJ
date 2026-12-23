@@ -2751,6 +2751,9 @@ fn main() -> i64 {
         "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
+        // A simulated Bluetooth radio in usbbt's place (bt-sim-1): a
+        // test's word on the kernel's command line, never a default.
+        "btsim" => line.split(' ').any(|word| word == "btsim"),
         _ => false,
     };
 

@@ -3,11 +3,16 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
  "crypto",
  "hid",
+ "input",
 ]
 
 [[package]]
@@ -16,4 +21,21 @@ version = "0.1.0"
 
 [[package]]
 name = "hid"
+version = "0.1.0"
+
+[[package]]
+name = "imedict"
+version = "0.1.0"
+
+[[package]]
+name = "input"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "imedict",
+ "script",
+]
+
+[[package]]
+name = "script"
 version = "0.1.0"

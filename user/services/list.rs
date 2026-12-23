@@ -16,6 +16,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("auditd", include_str!("auditd.service")),
     ("bochs", include_str!("bochs.service")),
     ("btd", include_str!("btd.service")),
+    ("btsim", include_str!("btsim.service")),
     ("card", include_str!("card.service")),
     ("card2", include_str!("card2.service")),
     ("chooser", include_str!("chooser.service")),

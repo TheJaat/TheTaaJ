@@ -1045,6 +1045,10 @@ pub mod le;
 pub mod link;
 pub mod policy;
 pub mod sdp;
+/// A radio and two LE keyboards, simulated (bt-sim-1): for `btsim`
+/// and the tests, never for a real radio.
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 pub mod smp;
 pub mod usb;
 
