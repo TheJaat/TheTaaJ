@@ -111,6 +111,18 @@ impl Profile {
     }
 }
 
+/// The words init hands a disk driver (device-idle-init-1): the profile
+/// `profile` names (a `power.profile` byte; None before power said one)
+/// first, then the kernel's command line - the last word counts, so a
+/// hand-written `nvme.apst=off` still wins over the profile's choice.
+pub fn with_disk_words(profile: Option<u8>, line: &str) -> alloc::string::String {
+    match profile.and_then(|byte| Profile::from_byte(&[byte])) {
+        Some(p) if line.is_empty() => p.disk_options(),
+        Some(p) => alloc::format!("{} {line}", p.disk_options()),
+        None => alloc::string::String::from(line),
+    }
+}
+
 /// power's handle for `power.profile` (device-idle-2): its place among
 /// power.service's grants - after `config.windows` (device-config-1,
 /// place 6). Grants are handed over in their order; with no such grant
@@ -195,6 +207,21 @@ pub fn temperature_line(header: &[u64; abi::thermal::HEADER_WORDS], cpus: &[u64]
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_disk_driver_gets_the_profiles_words_then_the_command_lines() {
+        assert_eq!(with_disk_words(None, "nvme.apst=off quiet"), "nvme.apst=off quiet", "no profile yet: the line as it is");
+        assert_eq!(with_disk_words(Some(2), ""), "nvme.apst=5000 ahci.lpm=max_performance");
+        let both = with_disk_words(Some(0), "nvme.apst=off");
+        assert_eq!(both, "nvme.apst=250000 ahci.lpm=min_power nvme.apst=off");
+        // The driver's own reading: the hand-written word, last, wins.
+        let mut out = [0u8; 128];
+        let n = crate::driver_options(&both, "nvme", "", &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "options nvme.apst=250000 nvme.apst=off");
+        // A byte that is no profile: none, not a guess.
+        assert_eq!(with_disk_words(Some(0xFF), "x"), "x");
+        assert_eq!(with_disk_words(Some(3), "x"), "x", "auto is not a profile byte");
+    }
 
     #[test]
     fn the_temperature_line() {

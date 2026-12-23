@@ -425,9 +425,9 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
-/// pkgboot's channel while it runs (J102), and /etc/init/enabled's
-/// reader while it reads (sshd-boot-1).
-const WATCHED_OWN: usize = 10;
+/// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
+/// while it reads (sshd-boot-1), and power.profile (device-idle-init-1).
+const WATCHED_OWN: usize = 11;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -1234,12 +1234,58 @@ fn send_options(to: Handle, name: &str, line: &str, machine: &str, first: usize)
     if !DRIVERS_WITH_OPTIONS.contains(&name) {
         return;
     }
+    // The power profile's words (device-idle-init-1) before the command
+    // line's: the last word counts, so a hand-written `nvme.apst=off`
+    // still wins - and a driver started again after a profile change
+    // starts with the profile's choice.
+    let line = with_profile(line);
     // After the command line's own words: the last counts.
     let chosen = if name == "ahci" && first > 0 { alloc::format!("{line} {}{first}", ahci::FIRST_WORD) } else { alloc::string::String::new() };
-    let mut options = [0u8; abi::MESSAGE_MAX as usize];
-    let n = devices::driver_options(if chosen.is_empty() { line } else { &chosen }, name, machine, &mut options);
+    // On the heap: init's stack is small, and a MESSAGE_MAX array on a
+    // path init takes often broke it once (MaK's bug 13).
+    let mut options = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let n = devices::driver_options(if chosen.is_empty() { &line } else { &chosen }, name, machine, &mut options);
     if n > 0 {
         let _ = taaj::send(to, &options[..n], &[]);
+    }
+}
+
+/// The power profile power last named on `power.profile`
+/// (device-idle-2's byte, `devices::power::Profile::to_byte`), or
+/// NO_PROFILE before it says one: the disk drivers then have only the
+/// command line's words, as before.
+static DISK_PROFILE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(NO_PROFILE);
+const NO_PROFILE: u8 = 0xFF;
+
+/// `line` with the profile's disk words first, if power has named one.
+fn with_profile(line: &str) -> alloc::string::String {
+    let byte = DISK_PROFILE.load(core::sync::atomic::Ordering::Relaxed);
+    devices::power::with_disk_words((byte != NO_PROFILE).then_some(byte), line)
+}
+
+/// power's message on `power.profile` (device-idle-init-1, device-idle-2's
+/// init half): the profile now in force, one byte. Kept for every later
+/// start (`send_options`), and passed on at once to the system disk's
+/// driver - if it is one that reads `options` (DRIVERS_WITH_OPTIONS:
+/// virtio-blk would take it for a description) and is running - as
+/// `options` with the profile's words, then the command line's. Said
+/// once per change. Anything but one known byte is dropped, said.
+fn profile_changed(message: &[u8], disk: Option<(&str, Handle)>, line: &str, machine: &str, first: usize) {
+    let Some(profile) = devices::power::Profile::from_byte(message) else {
+        println!("[init] power.profile: a message that names no profile ({} bytes) - dropped", message.len());
+        return;
+    };
+    let byte = profile.to_byte();
+    if DISK_PROFILE.swap(byte, core::sync::atomic::Ordering::Relaxed) == byte {
+        return;
+    }
+    match disk {
+        Some((name, to)) if DRIVERS_WITH_OPTIONS.contains(&name) => {
+            send_options(to, name, line, machine, first);
+            println!("[init] power profile {}: the disk's driver ({name}) told {}", profile.name, profile.disk_options());
+        }
+        Some((name, _)) => println!("[init] power profile {}: the disk's driver ({name}) takes no options - kept for nothing", profile.name),
+        None => println!("[init] power profile {}: kept for the disk drivers' next start", profile.name),
     }
 }
 
@@ -1888,6 +1934,9 @@ fn main() -> i64 {
     }
     // The command line's words (K132, K133).
     let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
+    // Kept under its own name for the main loop, where `line` is a log
+    // line's buffer (device-idle-init-1: the profile's options).
+    let command_words = line;
     // The machine's SMBIOS names (dmi-quirks-1, from Track D's
     // machine_info): sent to the drivers that read options, which key
     // some quirks by the machine as Linux's dmi_match does. None on a
@@ -2381,6 +2430,11 @@ fn main() -> i64 {
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
     let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
+    // power's profile, for the disk drivers (device-idle-init-1): power
+    // sends the profile in force as one byte; init turns it into the
+    // drivers' `options` (`profile_changed`). Both ends kept, so either
+    // side started again finds the same channel.
+    let Ok((power_profile_tx, power_profile_rx)) = keeper.pair("power.profile") else { return 2 };
     // usb's: the controller's description for each new driver, and the
     // watchdog's pings (it answers no requests).
     let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
@@ -2475,7 +2529,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 188] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2584,6 +2638,7 @@ fn main() -> i64 {
         // power's requests (and its answers), and how to switch off.
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),
+        ("power.profile", power_profile_tx),
         ("usb.device", usb_device),
         ("usb.dma", usb_dma),
         ("usb.info.rx", usb_info_rx),
@@ -3549,6 +3604,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And power's profile (device-idle-init-1).
+        count += 1;
+        watched[count] = power_profile_rx;
+        let profile_index = count;
         // And pkgboot's channel while it runs (J102): it never sends on
         // it, so ready means it has ended - and the channel is let go.
         let pkg_boot = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
@@ -3601,6 +3660,19 @@ fn main() -> i64 {
             if PKG_BOOT.compare_exchange(pkg_boot, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
                 let _ = taaj::close(pkg_boot);
             }
+            continue;
+        }
+        if index == profile_index {
+            // Room for any message, so a wrong one is taken off the
+            // channel too (and said) - on the heap (MaK's bug 13).
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(power_profile_rx, &mut message, &mut handles) else { continue };
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            let running = services.iter().any(|s| s.name == disk_driver && !s.given_up && !s.absent && s.process != 0);
+            profile_changed(&message[..n], running.then_some((disk_driver, disk_info_tx)), command_words, machine, system_first);
             continue;
         }
         if index == watch_index {

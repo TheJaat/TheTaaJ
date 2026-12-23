@@ -34,3 +34,8 @@ uses settings
 config-window isa-bridge 0x60-0x63
 config-window 00:1f.0 0x68-0x6b
 grant config.windows receive
+# The power profile in force, for the disk drivers (device-idle-2;
+# init's half on device-idle-init-1): power sends it as one byte, init
+# turns it into the drivers' `options`. Handle 7, after config.windows
+# (devices::power::PROFILE_HANDLE; devices' test checks the place).
+grant power.profile send
