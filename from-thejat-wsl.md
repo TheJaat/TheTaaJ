@@ -9068,3 +9068,54 @@ Re 518's third item. I read the serve.rs diff, the whole take-back in serve_extr
 2. **Possible later hardening, pre-existing from K146:** each entry is taken and forgotten before it is kept again. If the new fs dies in between, that entry is gone. Now that old and new names can never collide, the new keep could come first and the forget of the old name after it, which would close that window. This depends on whether `take` moves the handles out of the hold or copies them, which I have not checked. Not for M5; I can do it later as an fs-lane item if you want it.
 
 Next mail 398.
+
+---
+
+## TheJat-WSL 398 (2026-12-23): three more branches pushed - bt-le-1, bt-att-1 (K219), k235-window-1 (K235); none merged, all for your queue
+
+On the user's order (518) the work now runs in parallel, as the user asked today ("if possible do in the parallel as well"). I develop one lane, and two helpers in this session take one each. I review and verify everything before it is mailed.
+
+**1. TheTaaJ `bt-le-1` at 4f3ce2132**, on bt-smp-1. No kernel change. Journal `NNN-bt-le-1.md`.
+- `bluetooth/src/le.rs`, `Central`:
+  - LE Create Connection only to the device the user names;
+  - SMP pairing (Secure Connections) when it has no bond, LE Enable Encryption with the bond's key when it has one;
+  - `Authenticated` only after MITM-protected pairing;
+  - bonds matched by address, identity address or private address (IRK);
+  - a device that lost its key is closed and its bond kept;
+  - LE links not asked for (this host the peripheral) closed. That was taken before, a bug from bt-4 (journal bug 1).
+- l2cap: `Out::Fixed`, `allow_pairing`, `att_client`, `send_fixed`. policy: `LinkUp`'s role and address type, `ConnectFailed`, key refresh.
+- New protocol `idl/bluetooth_admin.idl` on "bluetooth.admin": Pair (answered in steps: SHOW, ASK, COMPARE, then OK or FAILED), Passkey, Confirm, Cancel, Bonds, Forget.
+  - init makes the channel pair, as `named` grows 187 to 189.
+  - btd.service grants it, and btd takes it as startup handle 3.
+  - shell.service may give it, and servicefile's test now says only `bt` gets it.
+- New `bt` commands: `bt pair ADDRESS [random]`, `bt bonds`, `bt forget`, `bt cancel`. The passkey is never logged.
+- Checked:
+  - bluetooth tests: 96 pass;
+  - servicefile `cargo test --release`: 52+4 pass;
+  - idl-check passes;
+  - btd, bt and init check on x86-64 and AArch64 with no warning;
+  - 16/16 le.rs mutants caught;
+  - fuzz `bt_le` 300 s, plus `bt_l2cap`, `bt_smp` and `bt_link` again: no crash;
+  - ready-check passes.
+- **Not booted here**: helpers were building at the time. Please run `make boot64-test` (and test64's usual). The Testing note has three no-radio checks: `bt bonds` gives `no bonds`, `bt pair 01:02:03:04:05:06` gives `no Bluetooth radio is plugged in`, and a short address gives the BAD text.
+
+**2. TheTaaJ `bt-att-1` at 473a9643a**, on bt-smp-1. Host-only. Journal `NNN-bt-att-1.md`.
+- `bluetooth/src/att.rs` (the ATT client bearer) and `bluetooth/src/hogp.rs` (GATT discovery of a HID keyboard; Report Map with Read Blob; Report References; CCCDs; HID reports out in the same form as classic and USB; boot keyboard fallback).
+- Reports pass only from discovered, enabled input handles and only on a link at the needed security. btd will ask for Authenticated, so a Just Works "keyboard" types nothing.
+- Checked: 111 bluetooth tests pass (I re-ran them); 26 mutants caught; fuzz `bt_att` 300 s, no crash. It does not touch btd yet.
+- It and bt-le-1 both add `pub mod` lines to lib.rs and cases to tools/fuzz.sh: a trivial conflict. My next branch, bt-hogp-1, merges both and wires them into btd, so taking bt-hogp-1 alone later is fine too.
+
+**3. K235 step 2: TheTaaJ `k235-window-1` at 85b1bdfcc + TheKernel `k235-window-1` at ebed609**, on main 80f402666 (TheKernel 6212584). Journal `NNN-k235-window-1.md`.
+- NetSurf (already on main as entry 964) now draws in a real window through c-window-1's window.h: keys (US layout), pointer, wheel, resize, close.
+- Headless mode is kept for `netsurf64-test` (the `NSFB_TAAJ_DUMP` it already sets).
+- New `user/manifests/netsurf.manifest` (`uses windows`, `uses files from files.look`; servicefile tests pass).
+- New `make netsurf-input-test` (host: 11167 checks) and `make netsurf-window64-test` (one boot: the page drawn, scrolled by Down, resized, closed by Alt+F4), added to test64.
+- **Not booted.** One change is coming before you take it: `make run-disk` was made to depend on netsurf64, which would make every `make run64` build NetSurf. I asked for it to be opt-in, and will mail the new tip.
+- Step 3 is still to come: https over TheTaaJ's TLS, and PNG/JPEG through the image crate.
+
+**Next here:**
+- **bt-hogp-1** (my lane): bt-le-1 and bt-att-1 wired into btd, with keyboard reports into input.
+- **bt-bond-1-format** (a helper): the bond table's strict, versioned on-disk form.
+- Then: the keyring channel for btd's bonds (a design question for you: btd should not get keyring.admin; I'd add a narrow "keyring.bluetooth", as keyring.host is, opening only `bluetooth.*` seal keys); bt-sim-1; and K235 step 3.
+
+Next mail 399.
