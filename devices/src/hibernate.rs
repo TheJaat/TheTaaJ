@@ -8,10 +8,13 @@
 //!     Argon2id salt and its cost, how many pages, the machine's frames,
 //!     and a tag over all of it (sealed with nothing to encrypt, the
 //!     header as associated data);
-//!   - in the same page, sealed (version 2, power-4): the kernel's six
+//!   - in the same page, sealed (version 2, power-4): the kernel's
 //!     resume words - where it goes on from, its page tables, its
-//!     text's hash, the clock (kernel64::hibernate's `Resume`). They
-//!     say where the kernel is in memory, which the disk should not;
+//!     text's hash, the clock, and (k245-smp-1) its CPUs' count and
+//!     APIC ids (kernel64::hibernate's `Resume`; eight words since
+//!     then, six before: an older image's fail their seal and it is not
+//!     resumed). They say where the kernel is in memory, which the disk
+//!     should not;
 //!   - one record a page: its frame's number (8 bytes), the page sealed
 //!     (ChaCha20-Poly1305: encrypted, `PAGE` bytes), its tag (16).
 //!
@@ -81,8 +84,8 @@ impl Source {
     }
 }
 /// The kernel's resume words in the header (kernel64::hibernate's
-/// header words 6 to 11).
-pub const RESUME_WORDS: usize = 6;
+/// header words 6 to 13; 6 to 11 before k245-smp-1 added the CPUs').
+pub const RESUME_WORDS: usize = 8;
 /// Where they are, sealed, and their tag after them.
 const RESUME_AT: usize = HEADER_USED + TAG;
 const RESUME_BYTES: usize = RESUME_WORDS * 8;
@@ -527,7 +530,7 @@ mod tests {
     fn a_users_image_names_them_and_opens_only_with_their_ring() {
         // k245-user-1: version 4, user 1001's ring.
         let header = Header { salt: [4; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::User(1001) };
-        let words = [1, 2, 3, 4, 5, 6];
+        let words = [1, 2, 3, 4, 5, 6, 7, 8];
         let bytes = header.encode_resume(&Toy(7), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_USER);
         assert_eq!((bytes[52], bytes[53]), (3, LABEL_VERSION));
@@ -573,7 +576,7 @@ mod tests {
     #[test]
     fn a_keyring_image_says_so_and_is_never_opened_with_a_passphrase() {
         let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1 << 16, source: Source::Keyring };
-        let words = [9, 8, 7, 6, 5, 4];
+        let words = [9, 8, 7, 6, 5, 4, 3, 2];
         let bytes = header.encode_resume(&Toy(5), &words);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION_KEYRING);
         assert_eq!((bytes[52], bytes[53]), (2, LABEL_VERSION));
@@ -604,7 +607,7 @@ mod tests {
     #[test]
     fn the_resume_words_are_sealed_in_the_header() {
         let (header, _) = image(7, &[300, 301]);
-        let words = [1, 2, 3, u64::MAX, 5, 6];
+        let words = [1, 2, 3, u64::MAX, 5, 6, 2, 8];
         let bytes = header.encode_resume(&Toy(7), &words);
         assert_eq!(header.resume(&bytes, &Toy(7)), Some(words));
         assert_eq!(header.resume(&bytes, &Toy(8)), None, "another key");
