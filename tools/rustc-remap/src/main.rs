@@ -44,6 +44,14 @@ fn main() {
     let mut all: Vec<String> = Vec::new();
     for argument in arguments {
         let Some(argument) = argument.to_str() else { fail("an argument is not UTF-8") };
+        // Cargo's own @FILE (it writes one when a command line is too
+        // long - on TheTaaJ, for crates with many dependencies): read in
+        // here, since rustc does not read an @FILE named inside another.
+        if let Some(path) = argument.strip_prefix('@') {
+            let given = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{path}: {e}")));
+            all.extend(given.lines().map(String::from));
+            continue;
+        }
         all.push(argument.to_string());
     }
     for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
