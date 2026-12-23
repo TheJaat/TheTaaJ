@@ -52,6 +52,10 @@ with each library's own Makefile and then NetSurf's:
                          JPEG handler (nstaajimage_init); the fetchers'
                          and images' Makefiles build them when
                          NETSURF_USE_TAAJ is YES (k235-web-1)
+                       - with WITH_TAAJ: framebuffer.c draws text with
+                         fb_font_plot (font.h declares it), and the
+                         toolkit's text widgets (fbtk/text.c) size their
+                         font as for FreeType (k235-fonts-1)
   taaj-input.h         a TheTaaJ window's events as libnsfb's: the
                        Linux key codes the window gives to libnsfb's
                        (SDL 1.2's) key codes, the buttons, the wheel, a
@@ -73,13 +77,23 @@ with each library's own Makefile and then NetSurf's:
                        decoded by libc's taaj/image.h (the image crate),
                        at most 8192 pixels a side and 16 megapixels; a
                        broken or larger picture is shown as broken
+  taaj-font.c          text (k235-fonts-1), copied as
+                       netsurf/frontends/framebuffer/font_taaj.c: the
+                       front end's font back end over libc's taaj/font.h
+                       (the ttf crate's TrueType rasteriser; DejaVu Sans
+                       Mono built in, /fonts' other faces and scripts
+                       read when wanted), measured as drawn, the glyphs'
+                       coverage blended onto the page with libnsfb's
+                       nsfb_plot_glyph8 - in place of the built-in
+                       bitmap font and FreeType
   Makefile.config      NetSurf's Makefile told what TheTaaJ has (copied
                        to netsurf/Makefile.config, which NetSurf reads
                        after its defaults): TheTaaJ's fetcher and
                        PNG and JPEG (NETSURF_USE_TAAJ, WITH_TAAJ), no
                        curl, OpenSSL, libpng or libjpeg, BMP and GIF by
                        NetSurf's own libraries, no JavaScript, SVG, PDF or
-                       video, the font built in, resources in
+                       video, TheTaaJ's fonts (NETSURF_FB_FONTLIB
+                       taaj), resources in
                        /share/netsurf, the fixed testament
 
 Built: buildsystem, libnslog, libwapcaplet, libparserutils, libcss,

@@ -31,6 +31,10 @@ crypto = { path = "../crypto", features = ["c", "audited"] }
 tls = { path = "../tls", features = ["c"] }
 image = { path = "../image", features = ["c"] }
 http = { path = "../http", features = ["c"] }
+# k235-fonts-1: TrueType text for C programs - include/taaj/font.h (the
+# ttf crate's rasteriser, measured as drawn; src/font_files.rs adds the
+# loading of a directory's fonts).
+ttf = { path = "../ttf", features = ["c"] }
 
 # The profiles are in .cargo/config.toml (repro-1): this crate is a
 # member of the workspace at the tree's top (../Cargo.toml says why),

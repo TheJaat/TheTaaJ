@@ -104,6 +104,8 @@ extern crate crypto as _;
 // k235-web-1: the C names of taaj/tls.h, taaj/image.h and taaj/http.h.
 extern crate http as _;
 extern crate image as _;
+// k235-fonts-1: the C names of taaj/font.h.
+extern crate ttf as _;
 
 pub mod descriptors;
 pub mod dynamic;
@@ -146,6 +148,9 @@ pub mod window;
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).
 pub mod tls_trust;
+/// taaj/font.h's call that needs the machine: a directory's fonts
+/// offered, read when wanted (k235-fonts-1; the rest are the ttf crate's).
+pub mod font_files;
 /// taaj/keys.h: the kernel's signing key, kept by keyd, for C programs
 /// (kernel-keyring-1).
 pub mod keys;

@@ -672,6 +672,80 @@ diff -ruN a/netsurf/content/handlers/image/image.c b/netsurf/content/handlers/im
  
  #ifdef WITH_PNG
  	error = nspng_init();
+diff -ruN a/netsurf/frontends/framebuffer/fbtk/text.c b/netsurf/frontends/framebuffer/fbtk/text.c
+--- a/netsurf/frontends/framebuffer/fbtk/text.c
++++ b/netsurf/frontends/framebuffer/fbtk/text.c
+@@ -62,7 +62,7 @@
+ 	else
+ 		*padding = 0;
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(FB_USE_FREETYPE) || defined(WITH_TAAJ)
+ 	*padding += widget->height / 6;
+ 	*font_height = widget->height - *padding - *padding;
+ #else
+@@ -136,7 +136,7 @@
+ 		int x = bbox.x0 + padding;
+ 		int y = bbox.y0 + ((fh * 3 + 2) / 4) + padding;
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(FB_USE_FREETYPE) || defined(WITH_TAAJ)
+ 		/* Freetype renders text higher */
+ 		y += 1;
+ #endif
+diff -ruN a/netsurf/frontends/framebuffer/font.h b/netsurf/frontends/framebuffer/font.h
+--- a/netsurf/frontends/framebuffer/font.h
++++ b/netsurf/frontends/framebuffer/font.h
+@@ -58,7 +58,12 @@
+ nserror fb_font_width(const struct plot_font_style *fstyle, const char *string, size_t length, int *width);
+ 
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(WITH_TAAJ)
++/* TheTaaJ's TrueType text (font_taaj.c, ports/netsurf/taaj-font.c):
++ * a string drawn at its baseline, as it was measured. */
++struct nsfb_s;
++nserror fb_font_plot(struct nsfb_s *nsfb, const struct plot_font_style *fstyle, int x, int y, const char *text, size_t length);
++#elif defined(FB_USE_FREETYPE)
+ #include "framebuffer/font_freetype.h"
+ #else
+ #include "framebuffer/font_internal.h"
+diff -ruN a/netsurf/frontends/framebuffer/framebuffer.c b/netsurf/frontends/framebuffer/framebuffer.c
+--- a/netsurf/frontends/framebuffer/framebuffer.c
++++ b/netsurf/frontends/framebuffer/framebuffer.c
+@@ -397,7 +397,31 @@
+ }
+ 
+ 
+-#ifdef FB_USE_FREETYPE
++#if defined(WITH_TAAJ)
++/**
++ * Text plotting: TheTaaJ's TrueType glyphs, blended onto the page
++ * (font_taaj.c).
++ *
++ * \param ctx The current redraw context.
++ * \param fstyle plot style for this text
++ * \param x x coordinate
++ * \param y y coordinate
++ * \param text UTF-8 string to plot
++ * \param length length of string, in bytes
++ * \return NSERROR_OK on success else error code.
++ */
++static nserror
++framebuffer_plot_text(const struct redraw_context *ctx,
++		const struct plot_font_style *fstyle,
++		int x,
++		int y,
++		const char *text,
++		size_t length)
++{
++	return fb_font_plot(nsfb, fstyle, x, y, text, length);
++}
++
++#elif defined(FB_USE_FREETYPE)
+ /**
+  * Text plotting.
+  *
 diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/gui.c
 --- a/netsurf/frontends/framebuffer/gui.c
 +++ b/netsurf/frontends/framebuffer/gui.c

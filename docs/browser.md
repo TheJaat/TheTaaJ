@@ -48,7 +48,8 @@ buffer - TheTaaJ's windows are exactly that. Its libraries (`libcss`,
   NetSurf's content handlers, not libpng/libjpeg ports: one decoder in
   the system, already fuzzed and host-tested.
 - Fonts through `ttf` (NetSurf's framebuffer front end has a FreeType
-  path and an internal bitmap one: the bitmap one first, `ttf` next).
+  path and an internal bitmap one: the bitmap one first, `ttf` next -
+  done by k235-fonts-1, `taaj/font.h`).
 - Statically linked: needs no K216.
 
 **Why not write one:** a CSS layout engine that renders the real web is
@@ -152,6 +153,18 @@ Two follow-ups, each waiting on a TheJat-WSL branch (mailbox 17). Neither is bui
    NetSurf's http/https fetcher and image/png, image/jpeg handler over
    them (`ports/netsurf/taaj-fetch.c`, `taaj-image.c`). A certificate
    refused is NetSurf's error page, never its "proceed anyway".
-4. Fonts through `ttf`; text beyond ASCII.
+4. Fonts through `ttf`; text beyond ASCII. Done by k235-fonts-1: a C
+   shim in libc over the `ttf` crate, host-tested - `taaj/font.h`: the
+   built-in DejaVu Sans Mono and DejaVu Sans, then `/fonts`' faces and
+   scripts (DejaVu Sans Mono's bold and oblique, Noto's CJK, Indian
+   scripts and Thai), each read the first time it is wanted; bold and
+   italic made from the regular face where there is none; a box for a
+   character no font has; glyphs kept in a bounded cache, and measured
+   as they are drawn - and NetSurf's framebuffer font back end over it
+   (`ports/netsurf/taaj-font.c`, NETSURF_FB_FONTLIB `taaj`), the
+   coverage blended onto the page by libnsfb's `nsfb_plot_glyph8`.
+   Every CSS family is DejaVu Sans Mono for now: the Latin TheTaaJ
+   carries is in that face only (a proportional face would be a new
+   font on the disk).
 5. A boot test: a local page loaded, a link followed, the screen's
    pixels checked (as the GUI tests do).
