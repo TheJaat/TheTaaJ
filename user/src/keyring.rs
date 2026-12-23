@@ -149,6 +149,14 @@ impl Keyring {
         Keyring::named("keyring.host")
     }
 
+    /// "keyring.bluetooth" (bt-keyring-1, K219), if this program was
+    /// given it - btd: a Bluetooth key opened or made (`bluetooth_key`),
+    /// which seals and unseals alone, and the wait for the ring
+    /// (`wait_unlocked("")`).
+    pub fn bluetooth() -> Option<Keyring> {
+        Keyring::named("keyring.bluetooth")
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })
@@ -204,8 +212,23 @@ impl Keyring {
     /// is. Two programs making it at once: the second's EXISTS is taken as
     /// "open it".
     pub fn host_key(&self, name: &str) -> Result<Key, KeyError> {
+        self.open_or_make(Kind::Sign, name)
+    }
+
+    /// keyring.bluetooth's (bt-keyring-1): the Bluetooth key `name` (a
+    /// name starting `bluetooth.`, as `bluetooth.bonds`), made - a sealing
+    /// key, kept in the system ring - if there is none yet. LOCKED while
+    /// the ring is locked, as `host_key`.
+    pub fn bluetooth_key(&self, name: &str) -> Result<Key, KeyError> {
+        self.open_or_make(Kind::Seal, name)
+    }
+
+    /// The kept key `name` opened, or made as a key of `kind` if there is
+    /// none: two programs making it at once, the second's EXISTS is taken
+    /// as "open it".
+    fn open_or_make(&self, kind: Kind, name: &str) -> Result<Key, KeyError> {
         match self.open(name) {
-            Err(KeyError::Refused(NO_SUCH, _)) => match self.make_kept(Kind::Sign, name) {
+            Err(KeyError::Refused(NO_SUCH, _)) => match self.make_kept(kind, name) {
                 Err(KeyError::Refused(EXISTS, _)) => self.open(name),
                 made => made,
             },

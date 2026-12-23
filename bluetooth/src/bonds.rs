@@ -1,6 +1,6 @@
 //! The bond table's form on disk (bt-bond-1, K219): what `le::Central`
-//! keeps of each paired device, as bytes btd hands to the keyring to be
-//! sealed (AEAD) in a file, and read back strictly.
+//! and `classic::Pairer` keep of each paired device, as bytes btd hands
+//! to the keyring to be sealed (AEAD) in a file, and read back strictly.
 //!
 //! The keyring's seal says the bytes are the ones this host wrote, so
 //! `decode` is not the only line of defence; it is strict all the same.
@@ -17,10 +17,11 @@
 //!
 //! ```text
 //! header, 8 bytes:
-//!   0..4    magic and version: "TBB" 0x01
-//!   4       count of entries, 0..=le::BONDS
-//!   5..8    zero
-//! entry, ENTRY bytes (56), `count` of them:
+//!   0..4    magic and version: "TBB" 0x02
+//!   4       count of LE entries, 0..=le::BONDS
+//!   5       count of classic entries, 0..=classic::BONDS
+//!   6..8    zero
+//! LE entry, ENTRY bytes (56), as many as byte 4 says:
 //!   0..6    the peer's address as connected to
 //!   6       its type: 0 public, 1 random
 //!   7       flags: bit 0 authenticated, bit 1 bonding (always set),
@@ -34,15 +35,27 @@
 //!   48      its type: 0 public, 1 random (then random static: its top
 //!           two bits 11, as smp.rs takes one); zero if none
 //!   49..56  zero
+//! classic entry, CLASSIC_ENTRY bytes (24), as many as byte 5 says,
+//! after the LE entries:
+//!   0..6    the device's address
+//!   6       flags: bit 0 authenticated (a type 8 key: protected
+//!           against a man in the middle); others zero
+//!   7       zero
+//!   8..24   the link key
 //! ```
 //!
-//! The whole blob is `8 + count * 56` bytes exactly: `ENCODED_MAX` (456)
-//! for a full table.
+//! The whole blob is `8 + le * 56 + classic * 24` bytes exactly:
+//! `ENCODED_MAX` (648) for a full table.
+//!
+//! Version 1 (bt-bond-1-format) had no classic entries, and byte 5 was
+//! zero. No btd ever wrote it: btd keeps the table from version 2 on
+//! (bt-keyring-1), so version 1 is refused as any unknown version is.
 //!
 //! Also refused: `authenticated` other than what the method gives
 //! (`Method::authenticated`, as smp.rs sets it), and two entries for
 //! one device - as `Stored::matches` sees it, by address, identity
-//! address or IRK - which `le::Central` never keeps.
+//! address or IRK - which `le::Central` never keeps; and two classic
+//! entries for one address, which `classic::Pairer` never keeps.
 //!
 //! Only bonds (`bonding`) are kept: a pairing whose keys were for one
 //! link is not written (`le::Central` never stores one either).
@@ -51,17 +64,29 @@
 //! it after; `decode`, failing part way, wipes the keys it had already
 //! put in `out` before leaving it all None.
 
+use crate::classic;
 use crate::le::{Stored, BONDS};
 use crate::smp::{self, Bond, Method, Secret};
 
 /// The magic and version.
-pub const MAGIC: [u8; 4] = *b"TBB\x01";
+pub const MAGIC: [u8; 4] = *b"TBB\x02";
 /// The header's length.
 pub const HEADER: usize = 8;
-/// One entry's length.
+/// One LE entry's length.
 pub const ENTRY: usize = 56;
+/// One classic entry's length.
+pub const CLASSIC_ENTRY: usize = 24;
 /// A full table's length.
-pub const ENCODED_MAX: usize = HEADER + BONDS * ENTRY;
+pub const ENCODED_MAX: usize = HEADER + BONDS * ENTRY + classic::BONDS * CLASSIC_ENTRY;
+
+/// Why `decode` took no table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The magic's "TBB", with a version this build does not read.
+    Version(u8),
+    /// Anything else not exactly what `encode` writes.
+    Damaged,
+}
 
 mod flag {
     pub const AUTHENTICATED: u8 = 0x01;
@@ -88,6 +113,11 @@ fn wipe(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Wipes a classic bond's key.
+fn wipe_classic(bond: &mut classic::Bond) {
+    wipe(&mut bond.key.0);
+}
+
 /// Wipes a bond's keys.
 fn wipe_stored(stored: &mut Stored) {
     wipe(&mut stored.bond.ltk.0);
@@ -98,7 +128,7 @@ fn wipe_stored(stored: &mut Stored) {
 
 /// Whether two bonds are for one device (`le::Central::keep`'s test,
 /// both ways).
-fn same_device(a: &Stored, b: &Stored) -> bool {
+pub(crate) fn same_device(a: &Stored, b: &Stored) -> bool {
     let one_way = |x: &Stored, y: &Stored| x.matches(&y.peer) || y.bond.peer_identity.is_some_and(|id| x.matches(&id));
     one_way(a, b) || one_way(b, a)
 }
@@ -117,16 +147,17 @@ fn valid(stored: &Stored) -> bool {
         && bond.peer_identity.as_ref().map_or(true, identity_valid)
 }
 
-/// Writes the bonds (those with `bonding`) to `out`; the length written.
-/// None, and nothing written, if `out` is too short, more than `BONDS`
-/// are to be written, two are for one device, or one is not a bond this
+/// Writes the LE bonds (those with `bonding`) and the classic ones to
+/// `out`; the length written. None, and nothing written, if `out` is too
+/// short, more than `le::BONDS` LE or `classic::BONDS` classic bonds are
+/// to be written, two are for one device, or one is not a bond this
 /// format holds (its `authenticated` not its method's, a private
 /// identity address).
-pub fn encode(bonds: &[Stored], out: &mut [u8]) -> Option<usize> {
+pub fn encode(bonds: &[Stored], classic: &[classic::Bond], out: &mut [u8]) -> Option<usize> {
     let kept = || bonds.iter().filter(|s| s.bond.bonding);
     debug_assert!(bonds.iter().all(|s| s.bond.bonding), "le::Central keeps only bonds");
     let count = kept().count();
-    if count > BONDS || kept().any(|s| !valid(s)) {
+    if count > BONDS || kept().any(|s| !valid(s)) || classic.len() > classic::BONDS {
         return None;
     }
     for (i, a) in kept().enumerate() {
@@ -134,16 +165,30 @@ pub fn encode(bonds: &[Stored], out: &mut [u8]) -> Option<usize> {
             return None;
         }
     }
-    let length = HEADER + count * ENTRY;
+    for (i, a) in classic.iter().enumerate() {
+        if classic[i + 1..].iter().any(|b| b.peer == a.peer) {
+            return None;
+        }
+    }
+    let le_end = HEADER + count * ENTRY;
+    let length = le_end + classic.len() * CLASSIC_ENTRY;
     let out = out.get_mut(..length)?;
     out[..HEADER].fill(0);
     out[..4].copy_from_slice(&MAGIC);
     out[4] = count as u8;
+    out[5] = classic.len() as u8;
     for (i, stored) in kept().enumerate() {
         let mut entry = [0u8; ENTRY];
         write_entry(stored, &mut entry);
         out[HEADER + i * ENTRY..HEADER + (i + 1) * ENTRY].copy_from_slice(&entry);
         wipe(&mut entry);
+    }
+    for (i, bond) in classic.iter().enumerate() {
+        let e = &mut out[le_end + i * CLASSIC_ENTRY..le_end + (i + 1) * CLASSIC_ENTRY];
+        e[0..6].copy_from_slice(&bond.peer.0);
+        e[6] = u8::from(bond.authenticated) * flag::AUTHENTICATED;
+        e[7] = 0;
+        e[8..24].copy_from_slice(&bond.key.0);
     }
     Some(length)
 }
@@ -234,18 +279,36 @@ fn read_entry(e: &[u8]) -> Option<Stored> {
     Some(stored)
 }
 
-/// Reads a table `encode` wrote into `out`; the count. None, and `out`
-/// all None, for anything else: a wrong magic or version, a count past
-/// `BONDS`, a length not the count's, any entry not one `encode` would
-/// write, or two entries for one device. `out` is emptied first (the
-/// keys of any bond in it wiped).
-pub fn decode(bytes: &[u8], out: &mut [Option<Stored>; BONDS]) -> Option<usize> {
+/// Reads a table `encode` wrote into `out` (LE) and `classic_out`; the
+/// counts. Refused, and both all None, for anything else: `Version` for
+/// the magic's "TBB" with another version (an older or newer build's
+/// table, which this one cannot read), `Damaged` for the rest - a wrong
+/// magic, a count past `le::BONDS` or `classic::BONDS`, a length not the
+/// counts', any entry not one `encode` would write, or two entries for
+/// one device. Both are emptied first (the keys of any bond in them
+/// wiped).
+pub fn decode(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Option<classic::Bond>; classic::BONDS]) -> Result<(usize, usize), Refused> {
     clear(out);
-    let count = read(bytes, out);
-    if count.is_none() {
-        clear(out);
+    clear_classic(classic_out);
+    if bytes.len() >= 4 && bytes[..3] == MAGIC[..3] && bytes[3] != MAGIC[3] {
+        return Err(Refused::Version(bytes[3]));
     }
-    count
+    let counts = read(bytes, out, classic_out);
+    if counts.is_none() {
+        clear(out);
+        clear_classic(classic_out);
+    }
+    counts.ok_or(Refused::Damaged)
+}
+
+/// Wipes the key of every classic bond in `out`, then empties it.
+fn clear_classic(out: &mut [Option<classic::Bond>; classic::BONDS]) {
+    for slot in out.iter_mut() {
+        if let Some(bond) = slot.as_mut() {
+            wipe_classic(bond);
+        }
+        *slot = None;
+    }
 }
 
 /// Wipes the keys of every bond in `out`, then empties it.
@@ -258,13 +321,15 @@ fn clear(out: &mut [Option<Stored>; BONDS]) {
     }
 }
 
-fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS]) -> Option<usize> {
+fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Option<classic::Bond>; classic::BONDS]) -> Option<(usize, usize)> {
     let header = bytes.get(..HEADER)?;
-    if header[..4] != MAGIC || header[5..].iter().any(|&b| b != 0) {
+    if header[..4] != MAGIC || header[6..].iter().any(|&b| b != 0) {
         return None;
     }
     let count = usize::from(header[4]);
-    if count > BONDS || bytes.len() != HEADER + count * ENTRY {
+    let classic_count = usize::from(header[5]);
+    let le_end = HEADER + count * ENTRY;
+    if count > BONDS || classic_count > classic::BONDS || bytes.len() != le_end + classic_count * CLASSIC_ENTRY {
         return None;
     }
     for i in 0..count {
@@ -278,7 +343,23 @@ fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS]) -> Option<usize> {
             return None;
         }
     }
-    Some(count)
+    for i in 0..classic_count {
+        let e = &bytes[le_end + i * CLASSIC_ENTRY..le_end + (i + 1) * CLASSIC_ENTRY];
+        if e[6] & !flag::AUTHENTICATED != 0 || e[7] != 0 {
+            return None;
+        }
+        let mut peer = [0u8; 6];
+        peer.copy_from_slice(&e[0..6]);
+        let peer = crate::Address(peer);
+        if classic_out[..i].iter().flatten().any(|b| b.peer == peer) {
+            return None;
+        }
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&e[8..24]);
+        classic_out[i] = Some(classic::Bond { peer, key: Secret(key), authenticated: e[6] & flag::AUTHENTICATED != 0 });
+        wipe(&mut key);
+    }
+    Some((count, classic_count))
 }
 
 #[cfg(test)]

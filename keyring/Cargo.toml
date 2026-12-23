@@ -11,3 +11,6 @@ audited = ["crypto/audited", "pkg/audited"]
 [dependencies]
 crypto = { path = "../crypto" }
 pkg = { path = "../pkg" }
+# keyring.bluetooth's filter (bt-keyring-1) reads keyd's requests as the
+# protocol lays them out.
+protocols = { path = "../protocols" }
