@@ -304,14 +304,14 @@ fn a_manifest_says_what_a_program_is_given() {
 /// once.
 #[test]
 fn a_swap_line_says_why_a_heap_is_never_swapped() {
-    assert!(service("a", "uses files\n").unwrap().swap, "swapped unless it says");
+    assert!(service("a", "uses files\ngrant names send\n").unwrap().swap, "swapped unless it says");
     assert!(!service("a", "swap no its own pager\n").unwrap().swap);
     assert_eq!(service("a", "swap no\n").unwrap_err(), Error { line: 1, what: "swap no REASON..." });
     assert_eq!(service("a", "swap yes please\n").unwrap_err(), Error { line: 1, what: "swap no REASON..." });
     assert_eq!(service("a", "swap no one\nswap no two\n").unwrap_err(), Error { line: 2, what: "a second swap line" });
     // Not a use: a use also orders restarts after a resume.
     assert!(service("a", "swap no x\n").unwrap().uses.is_empty());
-    assert!(service("a", "uses files\n").unwrap().uses == vec!["files"]);
+    assert!(service("a", "uses files\ngrant names send\n").unwrap().uses == vec!["files"]);
     // A manifest: read and checked; `swaps` says what it means.
     assert_eq!(manifest("uses dev\nswap no a reason\n").unwrap(), vec![("dev", "dev")]);
     assert_eq!(manifest("swap no\n").unwrap_err(), Error { line: 1, what: "swap no REASON..." });
