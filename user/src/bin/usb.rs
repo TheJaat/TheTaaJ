@@ -740,8 +740,16 @@ impl Driver {
         }
         if let Some(playing) = attached.speaker {
             let s = playing.speaker;
+            // UAC2's (k240-uac2-1) said, and a feedback endpoint (not
+            // followed yet: usbaudio sends the nominal rate).
+            let class = match (s.version, s.feedback) {
+                (2, 0) => ", USB Audio 2",
+                (2, _) => ", USB Audio 2, with feedback",
+                (_, 0) => "",
+                _ => ", with feedback",
+            };
             println!(
-                "[usb] port {port}: a speaker ({vendor:04x}:{product:04x}, {speed}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
+                "[usb] port {port}: a speaker ({vendor:04x}:{product:04x}, {speed}{class}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
                 s.channels,
                 s.bits,
                 playing.rate,

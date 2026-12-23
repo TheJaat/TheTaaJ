@@ -93,6 +93,13 @@ pub struct Device {
     pub played: Option<Vec<u8>>,
     pub packets: Vec<usize>,
     pub alternates: HashMap<u8, u16>,
+    /// A UAC2 speaker's clock (k240-uac2-1): its id, its RANGE answer
+    /// (None: it refuses RANGE), its rate as CUR reads it, and the rate
+    /// the host set (CUR written).
+    pub clock: Option<u8>,
+    pub clock_ranges: Option<Vec<u8>>,
+    pub clock_rate: u32,
+    pub clock_set: Option<u32>,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -978,6 +985,21 @@ impl State {
             // A speaker's (K240) SET_CUR of its rate. (Its SET_INTERFACE is
             // the general arm's above, which records `alternates` too.)
             (0x22, 1) if d.played.is_some() && setup.value == 0x0100 && setup.length == 3 => Some(Vec::new()),
+            // A UAC2 speaker's clock (k240-uac2-1): RANGE, CUR read and
+            // written - asked of the AudioControl interface (0), the
+            // clock in wIndex's high byte.
+            (0xA1, 2) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 => {
+                assert!(d.configured.is_some(), "a clock asked before SET_CONFIGURATION");
+                d.clock_ranges.clone()
+            }
+            (0xA1, 1) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 && setup.length == 4 => {
+                Some(d.clock_rate.to_le_bytes().to_vec())
+            }
+            (0x21, 1) if d.clock.is_some_and(|c| setup.index == u16::from(c) << 8) && setup.value == 0x0100 && setup.length == 4 => {
+                assert!(d.alternates.get(&1).is_none_or(|&a| a == 0), "the clock set while streaming");
+                d.clock_set = Some(u32::from_le_bytes(d.out_data[..4].try_into().unwrap()));
+                Some(Vec::new())
+            }
             // A hub's (K2): its descriptor, its ports' features, status.
             // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
             // its own kind - the other is a stall.
@@ -1974,6 +1996,21 @@ pub mod make {
             descriptor: device(64, 0x8087, 0x0a2b),
             config: c,
             network: Some(super::Network { in_address: 0x82, out_address: 0x02, packet: 64, ..Default::default() }),
+            ..super::Device::default()
+        }
+    }
+
+    /// A UAC2 DAC (k240-uac2-1): high speed, `audio::tests::uac2_dac`'s
+    /// descriptors, its clock 0x29 at 44.1 and 48 kHz.
+    pub fn uac2_speaker() -> super::Device {
+        super::Device {
+            speed: 3,
+            descriptor: device(64, 0x20B1, 0x3008),
+            config: crate::audio::tests::uac2_dac(),
+            played: Some(Vec::new()),
+            clock: Some(0x29),
+            clock_ranges: Some(crate::audio::tests::range_answer(&[(44_100, 44_100, 0), (48_000, 48_000, 0)])),
+            clock_rate: 44_100,
             ..super::Device::default()
         }
     }

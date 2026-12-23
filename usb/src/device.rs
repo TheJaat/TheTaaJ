@@ -668,19 +668,43 @@ fn set_up_ntb<B: Bus>(controller: &mut Controller<B>, slot: u8, control: u8, cap
 /// from alternate 0, which has no endpoint and uses no bandwidth; and
 /// its rate set, if its endpoint takes that (a speaker of one rate need
 /// not). Its rate: 48 kHz if it takes it (`Speaker::best_rate`).
-fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
-    let rate = speaker.best_rate();
-    if !speaker.fits(rate, matches!(speed, Speed::High | Speed::Super)) {
+///
+/// UAC2 (k240-uac2-1): the rates are its clock's, asked once it is
+/// configured - RANGE, or for a clock that answers none, CUR - and the
+/// rate is set on the clock (CUR, four bytes) if the clock is
+/// programmable, before the streaming setting is chosen.
+fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, mut speaker: Speaker, speed: Speed) -> Result<Playing, &'static str> {
+    let high_speed = matches!(speed, Speed::High | Speed::Super);
+    if speaker.version == 1 && !speaker.fits(speaker.best_rate(), high_speed) {
         return Err("its largest packet does not hold an interval of its rate");
     }
     controller
         .control(slot, descriptor::set_configuration(configuration), &[])
         .map_err(|_| "the device would not take its configuration")?;
+    if speaker.version == 2 {
+        let asked = controller.control(slot, audio::get_rate_range(speaker.clock, speaker.control_interface), &[]);
+        let found = asked.is_ok_and(|n| audio::ranges(controller.control_data(n), &mut speaker))
+            || controller
+                .control(slot, audio::get_rate(speaker.clock, speaker.control_interface), &[])
+                .is_ok_and(|n| audio::one_rate(controller.control_data(n), &mut speaker));
+        if !found {
+            return Err("its clock said no rate");
+        }
+        if !speaker.fits(speaker.best_rate(), high_speed) {
+            return Err("its largest packet does not hold an interval of its rate");
+        }
+    }
+    let rate = speaker.best_rate();
+    if speaker.version == 2 && speaker.clock_programmable {
+        controller
+            .control(slot, audio::set_clock_rate(speaker.clock, speaker.control_interface), &rate.to_le_bytes())
+            .map_err(|_| "its clock would not take its rate")?;
+    }
     let dci = controller.configure_isoch_out(slot, speaker.endpoint, speaker.packet, speaker.interval)?;
     controller
         .control(slot, audio::set_interface(speaker.interface, speaker.alternate), &[])
         .map_err(|_| "the device would not take its streaming setting")?;
-    if speaker.rate_control {
+    if speaker.version == 1 && speaker.rate_control {
         controller
             .control(slot, audio::set_rate(speaker.endpoint), &audio::rate_bytes(rate))
             .map_err(|_| "the device would not take its rate")?;

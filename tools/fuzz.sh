@@ -248,6 +248,34 @@ open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p i
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
+    usb_audio)
+        # k240-uac2-1: QEMU's usb-audio (UAC1) with a 10.14 feedback
+        # value after it, and a UAC2 DAC (a clock 0x29, two settings,
+        # feedback) with its clock's RANGE answer - the configuration
+        # padded to a multiple of 4, its length/4 the first byte.
+        python3 -I -c '
+import struct, sys
+def total(c):
+    c[2:4] = struct.pack("<H", len(c)); return bytes(c)
+def seed(name, config, answer, high):
+    config = config + bytes(-len(config) % 4)
+    open(sys.argv[1] + "/" + name, "wb").write(bytes([len(config) // 4 | (0x80 if high else 0)]) + config + answer)
+q = [9, 2, 0, 0, 2, 1, 0, 0xC0, 0x32, 9, 4, 0, 0, 0, 1, 1, 0, 0, 9, 0x24, 1, 0, 1, 0x27, 0, 1, 1,
+     12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0, 9, 0x24, 6, 2, 1, 1, 3, 0, 0, 9, 0x24, 3, 3, 1, 3, 0, 2, 0,
+     9, 4, 1, 0, 0, 1, 2, 0, 0, 9, 4, 1, 1, 1, 1, 2, 0, 0, 7, 0x24, 1, 1, 1, 1, 0,
+     11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0, 9, 5, 1, 9, 0xC0, 0, 1, 0, 0, 7, 0x25, 1, 0, 0, 0, 0]
+seed("uac1", total(q), bytes([0, 0, 0x0C]), False)
+d = [9, 2, 0, 0, 2, 1, 0, 0x80, 50, 8, 0x0B, 0, 2, 1, 0, 0x20, 0, 9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+     9, 0x24, 1, 0, 2, 8, 0x40, 0, 0, 8, 0x24, 0x0A, 0x29, 3, 7, 0, 0,
+     17, 0x24, 2, 2, 1, 1, 0, 0x29, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+     12, 0x24, 3, 4, 1, 3, 0, 2, 0x29, 0, 0, 0, 9, 4, 1, 0, 0, 1, 2, 0x20, 0]
+for alt, sub, bits, packet in [(1, 4, 24, 64), (2, 2, 16, 32)]:
+    d += [9, 4, 1, alt, 2, 1, 2, 0x20, 0, 16, 0x24, 1, 2, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,
+          6, 0x24, 2, 1, sub, bits, 7, 5, 1, 5, packet, 0, 1, 8, 0x25, 1, 0, 0, 0, 0, 0, 7, 5, 0x81, 0x11, 4, 0, 4]
+rng = struct.pack("<H", 3) + struct.pack("<9I", 44100, 44100, 0, 48000, 48000, 0, 88200, 192000, 88200)
+seed("uac2", total(d), rng, True)
+seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
+        ;;
     audio_latency)
         # k239-lead-1: a LATENCY answer as the driver writes it (playing,
         # a 10 ms lead grown to 30, 2 underruns, 4-11 ms ahead, 8 on

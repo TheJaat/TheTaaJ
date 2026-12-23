@@ -42,7 +42,7 @@ use abi::audio;
 use alloc::collections::VecDeque;
 use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
-use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER};
+use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, QUEUED_MAX};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
 
 taaj::program!(main);
@@ -84,6 +84,7 @@ impl Speaker {
 struct InFlight {
     seq: u32,
     frames: usize,
+    packets: usize,
 }
 
 /// The stream the mixer started.
@@ -216,10 +217,14 @@ impl Driver {
         let lead = self.lead_frames().max(batch_frames);
         loop {
             let in_flight: usize = self.in_flight.iter().map(|b| b.frames).sum();
+            // And no more packets than the bus queues on the endpoint
+            // (k240-uac2-1): at high speed, a packet every microframe, 48
+            // are 6 ms - fewer than the batches the buffer holds.
+            let packets_in_flight: usize = self.in_flight.iter().map(|b| b.packets).sum();
             let Some(stream) = self.stream.as_mut() else { return };
             let draining = stream.draining.is_some();
             let ready = stream.queue.len() >= batch_frames || (draining && !stream.queue.is_empty());
-            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 {
+            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 || packets_in_flight + packets_max > QUEUED_MAX {
                 return;
             }
             let frames = stream.queue.len().min(batch_frames);
@@ -264,7 +269,7 @@ impl Driver {
             if self.in_flight.is_empty() {
                 self.heard_at = taaj::ticks();
             }
-            self.in_flight.push_back(InFlight { seq: self.seq, frames });
+            self.in_flight.push_back(InFlight { seq: self.seq, frames, packets });
             stream.flowing = true;
             self.page = (self.page + 1) % (BUFFER / BATCH_SPAN);
         }
