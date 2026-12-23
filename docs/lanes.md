@@ -119,7 +119,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | K285 | 3 | kbd's restart says a release for every key held (MaK-WSL 511: in TheJat-WSL's lane; a driver, kept here as a service's restart contract) |
-| K286 | 3 | The registry past 32 namespaces (a kernel port, or threads): K208's swap for every service and program waits on it |
+| K286 | 3 | The registry past 32 namespaces (a kernel port, or threads): K208's swap for every service and program waits on it **First step built in k286-1 (MaK-WSL, 2026-12-23): the registry waits on a port, NAMESPACES_MAX 256; its boots to run. Next: k286-2, a namespace with swap for every service, with K292.** |
 | K287 | 3 | init's watch asks memd before it stops a slow service, and waits longer while memory is short (MaK-WSL 513) |
 | K288 | 3 | Swap on a full disk: swapd gives pages back to their memory; MEMORY_SUPPLY waits out an eviction |
 | K289 | 3 | A heap's swap counted against its program, not swapd (LiveMemory) **Built in k289-1 (MaK-WSL, 2026-12-23): `Swap` is a session of one piece the program makes; swapd refuses LiveMemory and lost its own pager channel and life objects; its boots to run.** |
