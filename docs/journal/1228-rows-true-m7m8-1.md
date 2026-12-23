@@ -14,7 +14,7 @@ I am to build M5 to M8 and on (the user, 2026-12-23), so I need to know what is 
 Each of the 40 rows of `docs/milestones.md`'s M7 and M8 lists gets one bold sentence at the end of its last cell, "The state (audit of 2026-12-23 ...)": Done, Mostly done, Partly or Not started, the merged entries that show it, and what is left. The text before it is left as it was (its history).
 
 How it was found:
-- A read-only audit took each row, the journal entries naming it, and whether each entry is numbered (merged into main) or NNN (not).
+- A read-only audit took each row, the journal entries naming it, and whether each entry is numbered (merged into main) or 1228 (not).
 - I checked a sample myself: the entries named exist and are numbered. K245's "more than one CPU refused" is in `user/src/bin/hibernate.rs` and in `hibernate-test.sh`'s checks.
 
 In short:

@@ -1218,6 +1218,28 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1208 | [check-lines-1: two tests find their lines when the serial log puts another one beside them](1208-check-lines-1.md) | written | `c55dd637` (TheKernel `6212584`) |
 | 1209 | [rows-m5-1: K201's rest written as a decision with its design, K285 (a key held for ever after kbd restarts), intremap64's leak check explained](1209-rows-m5-1.md) | written | `d238bbed` (TheKernel `6212584`) |
 | 1210 | [sigqueue-2 (M4): real-time signals in order - none delivered into another's entry, and none ahead of its own deferred ones](1210-sigqueue-2.md) | written | `8f463da9` (TheKernel `6212584`) |
+| 1211 | [swap-default-1 (K208's default): every program and service given names may have its heap swapped, but those swapd works through, each saying why](1211-swap-default-1.md) | written | `43243147` (TheKernel `1779f71`) |
+| 1212 | [swapd-safe-1 (K208): a full volume or an unreadable page stops nobody but the program it is lost to; a first touch waits only while reclaim gets somewhere](1212-swapd-safe-1.md) | written | `54b7d13e` (TheKernel `1779f71`) |
+| 1213 | [j115-12 (J115): a commit's blocks side by side - one run on the disk, not five to seven](1213-j115-12.md) | written | `1512fd62` (TheKernel `1779f71`) |
+| 1214 | [j115-11: a Rust program's small blocks from size-class pieces - and fs's big cache back](1214-j115-11.md) | written | `f56ecedb` (TheKernel `1779f71`) |
+| 1215 | [damage-1: a block damaged from the host, for the scrub to mend](1215-damage-1.md) | written | `7b3c874c` (TheKernel `1779f71`) |
+| 1216 | [k228-2 (K228 step 1): 64 transmit buffers in the virtio network driver - several cut-up segments in the card at once, not one](1216-k228-2.md) | written | `b4dda316` (TheKernel `1779f71`) |
+| 1217 | [pipebench-1 (K251, M6): a pipe's round trip beside Linux's; schedbench builds for Linux again](1217-pipebench-1.md) | written | `6fc7480c` (TheKernel `1779f71`) |
+| 1218 | [k293-1 (K293): a slow swapd turns a heap's swap off for a while, not for good; a channel swapd cannot watch again ends what it served](1218-k293-1.md) | written | `99330a43` (TheKernel `1779f71`) |
+| 1219 | [k291-1 (K291): MEMORY_DISCARD waits out a page on its way in or out - zero at its next touch, never old bytes put back](1219-k291-1.md) | written | `e3a7839e` (TheKernel `1779f71`) |
+| 1220 | [k294-1 (K294): a page that cannot be had ends its toucher, said why - not a wait for ever, nor zeros](1220-k294-1.md) | written | `d6e76d08` (TheKernel `1779f71`) |
+| 1221 | [j115-13 (J115): requests answered on a channel of the client's own - open files', and path requests through a private root - no answer channel made for each](1221-j115-13.md) | written | `1d763e25` (TheKernel `1779f71`) |
+| 1222 | [k289-1 (K289): swap memory counted against its program - `Swap` is a session's piece; swapd refuses LiveMemory](1222-k289-1.md) | written | `41a4f659` (TheKernel `1779f71`) |
+| 1223 | [k286-1 (K286): the registry waits on a port - 256 namespaces, not 30](1223-k286-1.md) | written | `5b41c81b` (TheKernel `1779f71`) |
+| 1224 | [k292-1 (K292): `swap no` where swap must never be - keys, and swap's own path](1224-k292-1.md) | written | `e496e47d` (TheKernel `1779f71`) |
+| 1225 | [paged-guard-1: a Fresh page in an object without ZERO is asked for, not spun on](1225-paged-guard-1.md) | written | `d1dae9d6` (TheKernel `1779f71`) |
+| 1226 | [k287-1 (K287): init's watchdog gives a slow service more time while memory is short](1226-k287-1.md) | written | `9c8c335a` (TheKernel `1779f71`) |
+| 1227 | [m5-review-2: an independent review of k293-1, k291-1, k294-1, k289-1, k286-1 and k292-1, and its fixes](1227-m5-review-2.md) | written | `73f00f1d` (TheKernel `1779f71`) |
+| 1228 | [rows-true-m7m8-1: M7's and M8's item rows say what is built](1228-rows-true-m7m8-1.md) | written | `a05c6537` (TheKernel `1779f71`) |
+| 1229 | [k246-init-1 (K246, K83): a power profile's disk choices reach the system disk's driver - init's half](1229-k246-init-1.md) | written | `274eb706` (TheKernel `1779f71`) |
+| 1230 | [m5-boot-1: m5-all-1's first boots - fscheck's link on the RAM store, and a private root left on an fs that ended](1230-m5-boot-1.md) | written | `766c72f9` (TheKernel `1779f71`) |
+| 1231 | [m5-swap-1: a first touch waits for a pager that is behind - swapcheck was ended with the machine out of memory](1231-m5-swap-1.md) | written | `b09fcd5b` (TheKernel `1779f71`) |
+| 1232 | [virtio-zero-1: QEMU's "zero sized buffers are not allowed" - a disk left running by the self-test's blk - and a blk that never gives up on a broken disk](1232-virtio-zero-1.md) | written | `34ae22ae` (TheKernel `1779f71`) |
 
 ## How to run what the entries describe
 
