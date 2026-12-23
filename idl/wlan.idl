@@ -1,0 +1,25 @@
+# Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back, logged or kept.
+protocol wlan 1
+
+# Looks for networks on every channel, then answers Answer with what was found, a line each: the network's name, its address, channel, signal and security. Answered when the scan has ended (a few seconds).
+request Scan 1
+    handle answer
+
+# Joins the network `ssid` (1 to 32 bytes) with `passphrase` (WPA2-Personal: 8 to 63 printable characters): a scan, authentication, association and the 4-way handshake. Answered Answer when connected (OK, with the network's line) or when it has failed (NOT_FOUND, WRONG_KEY, FAILED).
+request Join 2
+    ssid: bytes8
+    passphrase: bytes
+    handle answer
+
+# Leaves the network joined, or stops a join. Answered Answer with OK.
+request Leave 3
+    handle answer
+
+# What the station is doing: a line - connected (to which network), joining, scanning or idle - and why the last join ended, if it failed; then the frames counted. Answered Answer.
+request Status 4
+    handle answer
+
+# What a request is answered: its status, and its text.
+reply Answer
+    status: u8
+    text: text

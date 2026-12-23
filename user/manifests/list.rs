@@ -134,5 +134,6 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("view", include_str!("view.manifest")),
     ("volume", include_str!("volume.manifest")),
     ("wc", include_str!("wc.manifest")),
+    ("wifi", include_str!("wifi.manifest")),
     ("write", include_str!("write.manifest")),
 ];

@@ -704,3 +704,9 @@ keyring 9 Fresh 37 h:bytes &answer
 keyring 9 SignMemory 38 length:u64 &answer &memory
 keyring 9 WaitUnlocked 24 name:text8 &answer
 keyring 9 Answer reply status:u8 data:bytes
+wlan 1 Version 0 version:u16 &answer
+wlan 1 Scan 1 &answer
+wlan 1 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 1 Leave 3 &answer
+wlan 1 Status 4 &answer
+wlan 1 Answer reply status:u8 text:text

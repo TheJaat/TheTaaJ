@@ -1,0 +1,656 @@
+//! The station: finding networks and joining one, then carrying
+//! Ethernet frames over it (k218-sim-1) - the "join sequence" wifi-1's
+//! journal left for later, above the radio.
+//!
+//! ```text
+//!   Idle --scan--> Scanning (each channel: tune, probe, listen)
+//!   Idle --join--> Scanning --found--> Authenticating (open system)
+//!        --> Associating (the RSN element chosen) --> Handshake
+//!        (handshake::Supplicant) --> Connected (CCMP both ways)
+//!   any --deauthenticated, refused, no answer--> Idle, with a Failure
+//! ```
+//!
+//! The radio is behind `Radio`, four calls wide - an address, tune,
+//! send, receive - so that a real card's driver (the AR9271's, Intel's:
+//! wifi-card-1's plan) replaces only that, and the simulated one
+//! (`sim`) proves everything above it. The station has no clock and no
+//! randomness of its own: the time comes with each call, in ms, and
+//! nonces from the function it is given (the system's random source).
+//!
+//! WPA2-Personal (PSK, PSK-SHA256) is joined. SAE (WPA3) needs its
+//! commit and confirm in the authentication frames (`sae`, host-tested)
+//! wired in here: not yet. Nor open networks: a passphrase is asked for.
+
+use crate::ccmp::{self, Receiver, Sender};
+use crate::element::{Rsn, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
+use crate::frame::{self, flag, subtype, Auth, AssocResponse, Beacon, Header, Kind};
+use crate::handshake::{Step, Supplicant};
+use crate::keys::{self, Akm};
+use crate::{eapol, llc, Error, Mac};
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A received frame's radio facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rx {
+    pub channel: u8,
+    /// The signal, in dBm.
+    pub signal: i8,
+}
+
+/// What the station needs of a card (wifi-card-1's `wlan` protocol's
+/// Info, Tune, Tx and Rx, in-process). A soft-MAC card hands over
+/// every frame it hears, without its FCS; filtering by address is the
+/// station's.
+pub trait Radio {
+    /// The card's own address.
+    fn address(&self) -> Mac;
+    /// Listen and send on `channel` (2.4 GHz, 1-13) from now on.
+    fn tune(&mut self, channel: u8);
+    /// Sends a whole 802.11 frame (no FCS). False if the card has no
+    /// room: the frame is lost, as on the air.
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// Every frame heard since the last call, in order.
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8], Rx));
+}
+
+/// The channels a scan visits: 2.4 GHz's 1 to 13.
+pub const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
+/// How long a scan listens on each channel, in ms (a beacon comes every
+/// ~102 ms; a probe's answer at once).
+pub const DWELL: u64 = 120;
+/// How long to wait for an authentication or association answer, in ms,
+/// and how many times the request is sent.
+pub const ANSWER_WAIT: u64 = 300;
+pub const TRIES: u8 = 3;
+/// How long the 4-way handshake may take, in ms (an access point tries
+/// message 1 a few times before giving up, ~1 s each in hostapd).
+pub const HANDSHAKE_WAIT: u64 = 5000;
+/// The rates offered: 1, 2, 5.5 and 11 Mb/s basic, 6, 9, 12 and 18.
+pub const RATES: [u8; 8] = [0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24];
+/// The most networks a scan keeps.
+pub const NETWORKS_MAX: usize = 32;
+
+/// A network found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub bssid: Mac,
+    pub ssid: Vec<u8>,
+    pub channel: u8,
+    pub signal: i8,
+    /// The RSN element, whole, if it has one.
+    pub rsn: Option<Vec<u8>>,
+    /// Its capability's Privacy bit.
+    pub privacy: bool,
+}
+
+impl Network {
+    /// What it asks of a station, in words.
+    pub fn security(&self) -> &'static str {
+        let akm = self.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).map(|rsn| rsn.akm);
+        match akm {
+            Some(akm) if akm.contains(&AKM_SAE) && (akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256)) => "WPA2/WPA3-Personal",
+            Some(akm) if akm.contains(&AKM_SAE) => "WPA3-Personal",
+            Some(akm) if akm.contains(&AKM_PSK) || akm.contains(&AKM_PSK_SHA256) => "WPA2-Personal",
+            Some(_) => "WPA2-Enterprise",
+            None if self.privacy => "WEP or WPA",
+            None => "open",
+        }
+    }
+
+    /// The SSID as text, with anything unprintable as '?'.
+    pub fn name(&self) -> String {
+        printable(&self.ssid)
+    }
+}
+
+/// The SSID as text: printable ASCII, anything else '?'.
+pub fn printable(ssid: &[u8]) -> String {
+    ssid.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '?' }).collect()
+}
+
+/// Why a join ended, or a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No network of that name answered the scan.
+    NotFound,
+    /// It asks for what this station does not do (WPA3 alone, TKIP,
+    /// Enterprise, an open network).
+    NotSupported,
+    /// A passphrase WPA2 does not allow: 8 to 63 printable characters.
+    Passphrase,
+    /// The access point refused authentication, or association, with
+    /// this status code.
+    AuthRefused(u16),
+    AssocRefused(u16),
+    /// No answer to authentication or association.
+    NoAnswer,
+    /// The 4-way handshake did not finish: the access point gave up on
+    /// it, or it took too long. With WPA2-Personal that is nearly always
+    /// a wrong passphrase.
+    Handshake,
+    /// Connected, then sent away (Deauthentication or Disassociation),
+    /// with this reason code.
+    Deauthenticated(u16),
+    /// The access point's message 3 had another RSN element than its
+    /// beacon: someone in between. Left at once.
+    Downgrade,
+}
+
+impl Failure {
+    pub fn describe(self) -> String {
+        match self {
+            Failure::NotFound => String::from("no network of that name answered"),
+            Failure::NotSupported => String::from("the network asks for security this station does not do (only WPA2-Personal so far)"),
+            Failure::Passphrase => String::from("a WPA2 passphrase is 8 to 63 printable characters"),
+            Failure::AuthRefused(status) => alloc::format!("the access point refused authentication (status {status})"),
+            Failure::AssocRefused(status) => alloc::format!("the access point refused association (status {status})"),
+            Failure::NoAnswer => String::from("the access point did not answer"),
+            Failure::Handshake => String::from("the 4-way handshake failed: the passphrase is probably wrong"),
+            Failure::Deauthenticated(reason) => alloc::format!("the access point ended the connection (reason {reason})"),
+            Failure::Downgrade => String::from("the access point's keys came with other security than its beacon's: left"),
+        }
+    }
+}
+
+/// Where the station is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    /// On `channel` until `until` (ms).
+    Scanning { channel: u8, until: u64 },
+    Authenticating { tries: u8, until: u64 },
+    Associating { tries: u8, until: u64 },
+    Handshake { until: u64 },
+    Connected,
+}
+
+/// What to do with the radio, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Out {
+    Tune(u8),
+    Send(Vec<u8>),
+}
+
+/// The counters since the station started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Data frames sent and received under CCMP.
+    pub sealed: u64,
+    pub opened: u64,
+    /// Frames dropped: a bad MIC, a replay, unprotected data while
+    /// keys are installed, or not for this station.
+    pub dropped: u64,
+}
+
+/// A join asked for, waiting for its scan to end.
+struct Wanted {
+    ssid: Vec<u8>,
+    pmk: [u8; 32],
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.pmk);
+    }
+}
+
+/// The network being joined or joined.
+struct Joined {
+    network: Network,
+    akm: Akm,
+    /// The RSN element sent in the association request.
+    ours: Vec<u8>,
+    pmk: [u8; 32],
+    supplicant: Option<Supplicant>,
+    tx: Option<Sender>,
+    rx: Option<Receiver>,
+    /// The group keys, by key ID.
+    group: [Option<Receiver>; 4],
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.pmk);
+    }
+}
+
+pub struct Station {
+    mac: Mac,
+    phase: Phase,
+    networks: Vec<Network>,
+    wanted: Option<Wanted>,
+    joined: Option<Joined>,
+    failure: Option<Failure>,
+    /// Whether a scan has ended since `scan` or `join` asked for one.
+    scanned: bool,
+    sequence: u16,
+    nonces: fn() -> [u8; 32],
+    out: VecDeque<Out>,
+    delivered: VecDeque<Vec<u8>>,
+    counters: Counters,
+}
+
+impl Station {
+    /// The station with the card's address `mac`; `nonces` gives 32
+    /// random bytes a call (the system's random source).
+    pub fn new(mac: Mac, nonces: fn() -> [u8; 32]) -> Station {
+        Station { mac, phase: Phase::Idle, networks: Vec::new(), wanted: None, joined: None, failure: None, scanned: false, sequence: 0, nonces, out: VecDeque::new(), delivered: VecDeque::new(), counters: Counters::default() }
+    }
+
+    pub fn address(&self) -> Mac {
+        self.mac
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.phase == Phase::Connected
+    }
+
+    /// Whether nothing is in progress: a scan or a join has ended.
+    pub fn is_settled(&self) -> bool {
+        matches!(self.phase, Phase::Idle | Phase::Connected)
+    }
+
+    /// Why the last join or connection ended; None if it has not.
+    pub fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+
+    /// What the last scan found, strongest first.
+    pub fn networks(&self) -> &[Network] {
+        &self.networks
+    }
+
+    /// Whether a scan has ended since the last ask.
+    pub fn scanned(&self) -> bool {
+        self.scanned
+    }
+
+    /// The network joined (or being joined).
+    pub fn network(&self) -> Option<&Network> {
+        self.joined.as_ref().map(|joined| &joined.network)
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Looks for networks on every channel. Only when nothing else is in
+    /// progress: a connection stays (it goes off channel only between
+    /// its own frames... not yet: a connected station does not scan).
+    pub fn scan(&mut self, now: u64) -> Result<(), Error> {
+        if self.phase != Phase::Idle {
+            return Err(Error::Unexpected);
+        }
+        self.start_scan(now);
+        Ok(())
+    }
+
+    fn start_scan(&mut self, now: u64) {
+        self.networks.clear();
+        self.scanned = false;
+        self.visit(*CHANNELS.start(), now);
+    }
+
+    fn visit(&mut self, channel: u8, now: u64) {
+        self.phase = Phase::Scanning { channel, until: now + DWELL };
+        self.out.push_back(Out::Tune(channel));
+        let sequence = self.next_sequence();
+        if let Ok(probe) = frame::probe_request(self.mac, &[], &RATES, sequence) {
+            self.out.push_back(Out::Send(probe));
+        }
+    }
+
+    /// Joins the network named `ssid` with `passphrase`: a scan first,
+    /// then authentication, association and the 4-way handshake, as the
+    /// station is run. A connection there was is left first. The
+    /// passphrase is turned into the PSK here and not kept.
+    pub fn join(&mut self, ssid: &[u8], passphrase: &[u8], now: u64) -> Result<(), Failure> {
+        let pmk = keys::psk(passphrase, ssid).map_err(|_| Failure::Passphrase)?;
+        self.leave();
+        self.failure = None;
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk });
+        self.start_scan(now);
+        Ok(())
+    }
+
+    /// Leaves the network (a Deauthentication, reason 3: leaving), or
+    /// stops a join. The keys are dropped (and wiped).
+    pub fn leave(&mut self) {
+        if let Some(joined) = self.joined.take() {
+            if !matches!(self.phase, Phase::Idle | Phase::Scanning { .. }) {
+                let bssid = joined.network.bssid;
+                let sequence = self.next_sequence();
+                let mut frame = Header::management(subtype::DEAUTH, bssid, self.mac, bssid, sequence).to_bytes();
+                frame.extend_from_slice(&3u16.to_le_bytes());
+                self.out.push_back(Out::Send(frame));
+            }
+        }
+        self.wanted = None;
+        self.delivered.clear();
+        self.phase = Phase::Idle;
+    }
+
+    fn fail(&mut self, why: Failure) {
+        self.joined = None;
+        self.wanted = None;
+        self.delivered.clear();
+        self.failure = Some(why);
+        self.phase = Phase::Idle;
+    }
+
+    fn next_sequence(&mut self) -> u16 {
+        self.sequence = (self.sequence + 1) & 0x0fff;
+        self.sequence
+    }
+
+    /// One turn: what the radio heard, the timers, and what is to be
+    /// sent - done.
+    pub fn run(&mut self, radio: &mut dyn Radio, now: u64) {
+        radio.receive(&mut |frame, rx| self.receive(frame, rx, now));
+        self.poll(now);
+        while let Some(out) = self.out.pop_front() {
+            match out {
+                Out::Tune(channel) => radio.tune(channel),
+                Out::Send(frame) => {
+                    let _ = radio.send(&frame);
+                }
+            }
+        }
+    }
+
+    /// What is to be done with the radio, taken (for a caller that does
+    /// not use `run`).
+    pub fn take_out(&mut self) -> Option<Out> {
+        self.out.pop_front()
+    }
+
+    /// The next Ethernet frame for the network service.
+    pub fn take_ethernet(&mut self) -> Option<Vec<u8>> {
+        self.delivered.pop_front()
+    }
+
+    /// The timers: the next channel of a scan, a request sent again, a
+    /// join given up on.
+    pub fn poll(&mut self, now: u64) {
+        match self.phase {
+            Phase::Scanning { channel, until } if now >= until => {
+                if channel < *CHANNELS.end() {
+                    return self.visit(channel + 1, now);
+                }
+                self.scanned = true;
+                self.phase = Phase::Idle;
+                self.networks.sort_by(|a, b| b.signal.cmp(&a.signal));
+                if let Some(wanted) = self.wanted.take() {
+                    self.choose(wanted, now);
+                }
+            }
+            Phase::Authenticating { tries, until } if now >= until => {
+                if tries >= TRIES {
+                    return self.fail(Failure::NoAnswer);
+                }
+                self.authenticate(tries + 1, now);
+            }
+            Phase::Associating { tries, until } if now >= until => {
+                if tries >= TRIES {
+                    return self.fail(Failure::NoAnswer);
+                }
+                self.associate(tries + 1, now);
+            }
+            Phase::Handshake { until } if now >= until => self.fail(Failure::Handshake),
+            _ => {}
+        }
+    }
+
+    /// The scan has ended: the strongest network of that name, if this
+    /// station can join it.
+    fn choose(&mut self, wanted: Wanted, now: u64) {
+        let Some(network) = self.networks.iter().find(|network| network.ssid == wanted.ssid).cloned() else {
+            return self.fail(Failure::NotFound);
+        };
+        let chosen = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).and_then(|rsn| rsn.choose(&[AKM_PSK, AKM_PSK_SHA256]));
+        let Some(chosen) = chosen else { return self.fail(Failure::NotSupported) };
+        let Some(akm) = chosen.akm.first().and_then(|&suite| Akm::from_suite(suite).ok()) else {
+            return self.fail(Failure::NotSupported);
+        };
+        self.out.push_back(Out::Tune(network.channel));
+        self.joined = Some(Joined { network, akm, ours: chosen.to_element(), pmk: wanted.pmk, supplicant: None, tx: None, rx: None, group: [None, None, None, None] });
+        self.authenticate(1, now);
+    }
+
+    fn authenticate(&mut self, tries: u8, now: u64) {
+        let Some(bssid) = self.joined.as_ref().map(|joined| joined.network.bssid) else { return };
+        let sequence = self.next_sequence();
+        self.out.push_back(Out::Send(frame::open_auth_request(self.mac, bssid, sequence)));
+        self.phase = Phase::Authenticating { tries, until: now + ANSWER_WAIT };
+    }
+
+    fn associate(&mut self, tries: u8, now: u64) {
+        let Some((bssid, ssid, ours)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone())) else { return };
+        let sequence = self.next_sequence();
+        if let Ok(request) = frame::assoc_request(self.mac, bssid, &ssid, &RATES, &ours, sequence) {
+            self.out.push_back(Out::Send(request));
+        }
+        self.phase = Phase::Associating { tries, until: now + ANSWER_WAIT };
+    }
+
+    /// A frame the radio heard. Anything that is not right is dropped.
+    pub fn receive(&mut self, frame: &[u8], rx: Rx, now: u64) {
+        let Ok(header) = Header::parse(frame) else { return };
+        let body = &frame[header.length..];
+        match header.control.kind() {
+            Kind::Management => self.management(&header, body, rx, now),
+            Kind::Data => self.data(&header, frame),
+            _ => {}
+        }
+    }
+
+    fn bssid(&self) -> Option<Mac> {
+        self.joined.as_ref().map(|joined| joined.network.bssid)
+    }
+
+    fn management(&mut self, header: &Header, body: &[u8], rx: Rx, now: u64) {
+        let subtype = header.control.subtype();
+        if matches!(subtype, subtype::BEACON | subtype::PROBE_RESPONSE) {
+            if let Phase::Scanning { .. } = self.phase {
+                self.found(header, body, rx);
+            }
+            return;
+        }
+        // The rest only from the network joined, and to this station.
+        if self.bssid() != Some(header.addr2) || header.addr1 != self.mac {
+            return;
+        }
+        match (subtype, self.phase) {
+            (subtype::AUTH, Phase::Authenticating { .. }) => {
+                let Ok(auth) = Auth::parse(body) else { return };
+                if auth.algorithm != frame::AUTH_OPEN || auth.sequence != 2 {
+                    return;
+                }
+                if auth.status != 0 {
+                    return self.fail(Failure::AuthRefused(auth.status));
+                }
+                self.associate(1, now);
+            }
+            (subtype::ASSOC_RESPONSE, Phase::Associating { .. }) => {
+                let Ok(response) = AssocResponse::parse(body) else { return };
+                if response.status != 0 {
+                    return self.fail(Failure::AssocRefused(response.status));
+                }
+                let (mac, nonces) = (self.mac, self.nonces);
+                let Some(joined) = self.joined.as_mut() else { return };
+                let theirs = joined.network.rsn.clone().unwrap_or_default();
+                joined.supplicant = Some(Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces));
+                // (The supplicant has its copy: this one is not needed.)
+                crypto::ct::wipe(&mut joined.pmk);
+                self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
+            }
+            (subtype::DEAUTH | subtype::DISASSOC, phase) if phase != Phase::Idle => {
+                let reason = frame::reason(body).unwrap_or(0);
+                let why = match phase {
+                    Phase::Handshake { .. } => Failure::Handshake,
+                    Phase::Connected => Failure::Deauthenticated(reason),
+                    _ => Failure::AssocRefused(reason),
+                };
+                self.fail(why);
+            }
+            _ => {}
+        }
+    }
+
+    fn found(&mut self, header: &Header, body: &[u8], rx: Rx) {
+        let Ok(beacon) = Beacon::parse(body) else { return };
+        let Some(ssid) = beacon.elements.ssid() else { return };
+        // A hidden network's beacon (no name) is not listed.
+        if ssid.is_empty() || ssid.iter().all(|&b| b == 0) {
+            return;
+        }
+        let network = Network {
+            bssid: header.addr3,
+            ssid: ssid.to_vec(),
+            channel: beacon.elements.channel().unwrap_or(rx.channel),
+            signal: rx.signal,
+            rsn: beacon.elements.rsn_bytes().map(<[u8]>::to_vec),
+            privacy: beacon.capability & frame::CAPABILITY_PRIVACY != 0,
+        };
+        // (Heard on a neighbouring channel: listed with its own.)
+        match self.networks.iter().position(|known| known.bssid == network.bssid) {
+            Some(at) => self.networks[at] = network,
+            None if self.networks.len() < NETWORKS_MAX => self.networks.push(network),
+            None => {}
+        }
+    }
+
+    fn data(&mut self, header: &Header, frame: &[u8]) {
+        let Some(bssid) = self.bssid() else { return };
+        let group = header.addr1[0] & 1 != 0;
+        let control = header.control;
+        if !control.has(flag::FROM_DS) || control.has(flag::TO_DS) || header.addr2 != bssid || (!group && header.addr1 != self.mac) {
+            return;
+        }
+        let Some(joined) = self.joined.as_mut() else { return };
+        let plain = if control.has(flag::PROTECTED) {
+            let receiver = if group {
+                let key_id = ccmp::parse_header(&frame[header.length..]).map(|(_, id)| id as usize).unwrap_or(0);
+                joined.group[key_id & 3].as_mut()
+            } else {
+                joined.rx.as_mut()
+            };
+            match receiver.map(|receiver| receiver.open(frame)) {
+                Some(Ok((plain, _))) => {
+                    self.counters.opened += 1;
+                    plain
+                }
+                _ => {
+                    self.counters.dropped += 1;
+                    return;
+                }
+            }
+        } else {
+            frame.to_vec()
+        };
+        let Ok(header) = Header::parse(&plain) else { return };
+        let Ok(ethernet) = llc::to_ethernet(&header, &plain[header.length..]) else { return };
+        let kind = u16::from_be_bytes([ethernet[12], ethernet[13]]);
+        // A group frame of this station's own, sent back by the access
+        // point: not taken again.
+        if ethernet[6..12] == self.mac {
+            return;
+        }
+        if kind == eapol::ETHERTYPE {
+            return self.eapol(&ethernet[llc::ETHERNET_HEADER..]);
+        }
+        // Data only under the keys: unprotected data is not taken from a
+        // network that has them.
+        if !control.has(flag::PROTECTED) || self.phase != Phase::Connected {
+            self.counters.dropped += 1;
+            return;
+        }
+        if self.delivered.len() < 256 {
+            self.delivered.push_back(ethernet);
+        } else {
+            self.counters.dropped += 1;
+        }
+    }
+
+    fn eapol(&mut self, body: &[u8]) {
+        if !matches!(self.phase, Phase::Handshake { .. } | Phase::Connected) {
+            return;
+        }
+        let Some(supplicant) = self.joined.as_mut().and_then(|joined| joined.supplicant.as_mut()) else { return };
+        match supplicant.receive(body) {
+            Ok(Step::Send(reply)) => self.send_eapol(&reply),
+            Ok(Step::Install(reply, keys)) => {
+                // Message 4 goes before the keys are installed: in the
+                // clear the first time (the access point installs its
+                // keys when it has it), under the old keys on a rekey.
+                self.send_eapol(&reply);
+                let Some(joined) = self.joined.as_mut() else { return };
+                joined.tx = Some(Sender::new(&keys.tk, 0));
+                joined.rx = Some(Receiver::new(&keys.tk));
+                if let Ok(gtk) = <[u8; 16]>::try_from(&keys.group.key[..]) {
+                    joined.group[usize::from(keys.group.id & 3)] = Some(Receiver::with_start(&gtk, keys.group.rsc));
+                }
+                self.phase = Phase::Connected;
+                self.failure = None;
+            }
+            Ok(Step::Group(reply, group)) => {
+                self.send_eapol(&reply);
+                let Some(joined) = self.joined.as_mut() else { return };
+                if let Ok(gtk) = <[u8; 16]>::try_from(&group.key[..]) {
+                    joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
+                }
+            }
+            Err(Error::Downgrade) => {
+                self.leave();
+                self.fail(Failure::Downgrade);
+            }
+            // Dropped, as the standard says: the access point sends again
+            // or gives up.
+            Err(_) => self.counters.dropped += 1,
+        }
+    }
+
+    fn send_eapol(&mut self, eapol: &[u8]) {
+        let Some(bssid) = self.bssid() else { return };
+        let mut ethernet = Vec::with_capacity(llc::ETHERNET_HEADER + eapol.len());
+        ethernet.extend_from_slice(&bssid);
+        ethernet.extend_from_slice(&self.mac);
+        ethernet.extend_from_slice(&eapol::ETHERTYPE.to_be_bytes());
+        ethernet.extend_from_slice(eapol);
+        let _ = self.send_frame(&ethernet);
+    }
+
+    /// An Ethernet frame from the network service: sent to the access
+    /// point under the pairwise key. `Unexpected` if not connected.
+    pub fn send_ethernet(&mut self, ethernet: &[u8]) -> Result<(), Error> {
+        if self.phase != Phase::Connected {
+            return Err(Error::Unexpected);
+        }
+        self.send_frame(ethernet)
+    }
+
+    /// Sealed if the pairwise key is installed, in the clear if not (the
+    /// handshake's own frames only).
+    fn send_frame(&mut self, ethernet: &[u8]) -> Result<(), Error> {
+        let bssid = self.bssid().ok_or(Error::Unexpected)?;
+        let sequence = self.next_sequence();
+        let plain = llc::from_ethernet(ethernet, self.mac, bssid, None, sequence)?;
+        let joined = self.joined.as_mut().ok_or(Error::Unexpected)?;
+        let frame = match joined.tx.as_mut() {
+            Some(tx) => {
+                let sealed = tx.seal(&plain)?;
+                self.counters.sealed += 1;
+                sealed
+            }
+            None => plain,
+        };
+        self.out.push_back(Out::Send(frame));
+        Ok(())
+    }
+}

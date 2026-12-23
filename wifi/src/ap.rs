@@ -1,0 +1,329 @@
+//! The 4-way and group key handshakes as the access point - the
+//! authenticator (802.11-2020 12.7.6, 12.7.7): the other side of
+//! `handshake::Supplicant` (k218-sim-1).
+//!
+//! Written from the standard's state machine (12.7.6.2-12.7.6.5,
+//! 12.7.7), not from the supplicant's code: the two are tested against
+//! each other, and against `test_ap` (the tests' own, older access
+//! point), so a mistake cannot hide in both.
+//!
+//! What it does with each message:
+//!
+//!   - message 1: its ANonce, the replay counter one higher; no MIC.
+//!   - message 2: the PTK from the PMK and both nonces, the MIC checked
+//!     under its KCK (a wrong passphrase fails here: `Error::Mic`, and
+//!     the frame is dropped, as 12.7.6.3 says), and the RSN element in
+//!     it compared with the one the station associated with - another
+//!     one is someone in between (`Error::Downgrade`).
+//!   - message 3: its own RSN element (the beacon's) and the group key,
+//!     wrapped under the KEK, under a MIC.
+//!   - message 4: its MIC checked; then the pairwise key is installed.
+//!   - the group handshake: a new group key wrapped and signed; the
+//!     station's answer checked.
+//!
+//! Each message from the station must carry the replay counter of the
+//! message it answers (12.7.6.1): an old one is `Error::Replay`.
+//!
+//! No randomness of its own: each ANonce is given by the caller (the
+//! system's random source), as the supplicant's SNonces are.
+
+use crate::eapol::{self, info, Key};
+use crate::handshake::GroupKey;
+use crate::keys::{Akm, Ptk};
+use crate::{Error, Mac};
+use alloc::vec::Vec;
+use crypto::aes::Aes;
+
+/// Where the authenticator is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Message 1 sent: waiting for message 2.
+    Sent1,
+    /// Message 3 sent: waiting for message 4.
+    Sent3,
+    /// The pairwise key installed.
+    Done,
+    /// A group key message sent: waiting for its answer (the pairwise
+    /// key stays installed).
+    GroupSent,
+}
+
+/// What the access point does after a frame from the station.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Send this EAPOL frame (message 3).
+    Send(Vec<u8>),
+    /// Message 4 was good: install this pairwise key (the TK).
+    Install([u8; 16]),
+    /// The group handshake's answer was good: the new group key is in
+    /// use at the station.
+    GroupDone,
+}
+
+/// One station's handshakes, as its access point.
+pub struct Authenticator {
+    akm: Akm,
+    pmk: [u8; 32],
+    /// The access point's address (AA) and the station's (SPA).
+    aa: Mac,
+    spa: Mac,
+    /// The access point's RSN element (its beacon's), whole, sent again
+    /// in message 3; and the station's, whole, from its association
+    /// request, which message 2 must repeat.
+    ours: Vec<u8>,
+    theirs: Vec<u8>,
+    anonce: [u8; 32],
+    /// The replay counter of the last message sent.
+    replay: u64,
+    ptk: Option<Ptk>,
+    group: GroupKey,
+    state: State,
+}
+
+impl Drop for Authenticator {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.pmk);
+        crypto::ct::wipe(&mut self.anonce);
+    }
+}
+
+impl Authenticator {
+    /// The access point `aa` with `pmk` (the PSK), for the station `spa`
+    /// that associated with `theirs`; `ours` is the beacon's RSN element,
+    /// `anonce` random (the caller's), `group` the group key in use.
+    pub fn new(akm: Akm, pmk: [u8; 32], aa: Mac, spa: Mac, ours: &[u8], theirs: &[u8], anonce: [u8; 32], group: &GroupKey) -> Authenticator {
+        Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1 }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Whether the pairwise key is installed.
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, State::Done | State::GroupSent)
+    }
+
+    /// A key frame from the access point, its counter one past the last.
+    fn key(&mut self, bits: u16, nonce: [u8; 32], rsc: u64, data: Vec<u8>) -> Key {
+        self.replay += 1;
+        let mut rsc_bytes = [0u8; 8];
+        rsc_bytes[..6].copy_from_slice(&rsc.to_le_bytes()[..6]);
+        Key { version: 2, info: self.akm.descriptor_version() | bits, key_length: if bits & info::PAIRWISE != 0 { 16 } else { 0 }, replay: self.replay, nonce, iv: [0; 16], rsc: rsc_bytes, mic: [0; eapol::MIC], data }
+    }
+
+    /// Message 1: the first, or sent again (message 2 lost, or wrong) -
+    /// the same ANonce, a new replay counter. Only before message 2 was
+    /// good; after that, message 3 is what is sent again.
+    pub fn message1(&mut self) -> Result<Vec<u8>, Error> {
+        if self.state != State::Sent1 {
+            return Err(Error::Unexpected);
+        }
+        let anonce = self.anonce;
+        Ok(self.key(info::PAIRWISE | info::ACK, anonce, 0, Vec::new()).to_bytes())
+    }
+
+    /// Message 3 (again, if message 4 did not come): the beacon's RSN
+    /// element and the group key, wrapped, under a MIC.
+    pub fn message3(&mut self) -> Result<Vec<u8>, Error> {
+        if self.state != State::Sent3 {
+            return Err(Error::Unexpected);
+        }
+        let data = self.wrap([&self.ours[..], &eapol::gtk_kde(self.group.id, &self.group.key)].concat())?;
+        let (anonce, rsc) = (self.anonce, self.group.rsc);
+        let key = self.key(info::PAIRWISE | info::ACK | info::MIC | info::INSTALL | info::SECURE | info::ENCRYPTED, anonce, rsc, data);
+        self.signed(key)
+    }
+
+    /// The group key handshake's first message: `group` wrapped for this
+    /// station. Only once the pairwise key is installed.
+    pub fn group_message(&mut self, group: &GroupKey) -> Result<Vec<u8>, Error> {
+        if !self.is_done() {
+            return Err(Error::Unexpected);
+        }
+        self.group = group.clone();
+        let data = self.wrap(eapol::gtk_kde(group.id, &group.key))?;
+        let key = self.key(info::ACK | info::MIC | info::SECURE | info::ENCRYPTED, [0; 32], group.rsc, data);
+        self.state = State::GroupSent;
+        self.signed(key)
+    }
+
+    /// Takes an EAPOL frame from the station. An error means it is
+    /// dropped and nothing changed: the caller sends again on its timer,
+    /// and gives up (a deauthentication) after a few tries.
+    pub fn receive(&mut self, frame: &[u8]) -> Result<Step, Error> {
+        let key = Key::parse(frame)?;
+        // From a station: a MIC, never ACK; requests and error reports
+        // (TKIP's countermeasures, rekey asks) are not taken here.
+        if !key.has(info::MIC) || key.has(info::ACK) || key.has(info::REQUEST) || key.has(info::ERROR) {
+            return Err(Error::Unexpected);
+        }
+        if key.descriptor_version() != self.akm.descriptor_version() {
+            return Err(Error::Unsupported);
+        }
+        if key.replay != self.replay {
+            return Err(Error::Replay);
+        }
+        match (self.state, key.has(info::PAIRWISE), key.has(info::SECURE)) {
+            (State::Sent1, true, false) => self.message2(&key),
+            (State::Sent3, true, true) => self.message4(&key),
+            (State::GroupSent, false, true) => {
+                let ptk = self.ptk.as_ref().ok_or(Error::Unexpected)?;
+                if !self.akm.verify(&ptk.kck, &key.for_mic(), &key.mic) {
+                    return Err(Error::Mic);
+                }
+                self.state = State::Done;
+                Ok(Step::GroupDone)
+            }
+            _ => Err(Error::Unexpected),
+        }
+    }
+
+    fn message2(&mut self, key: &Key) -> Result<Step, Error> {
+        let ptk = self.akm.ptk(&self.pmk, &self.aa, &self.spa, &self.anonce, &key.nonce);
+        // The MIC first: only a station with the PMK gets further. A
+        // wrong passphrase ends here, every time.
+        if !self.akm.verify(&ptk.kck, &key.for_mic(), &key.mic) {
+            return Err(Error::Mic);
+        }
+        // Then the element it associated with (12.7.6.3: "if not
+        // identical ... the Authenticator shall deauthenticate").
+        if key.data != self.theirs {
+            return Err(Error::Downgrade);
+        }
+        self.ptk = Some(ptk);
+        self.state = State::Sent3;
+        Ok(Step::Send(self.message3()?))
+    }
+
+    fn message4(&mut self, key: &Key) -> Result<Step, Error> {
+        let ptk = self.ptk.as_ref().ok_or(Error::Unexpected)?;
+        if !self.akm.verify(&ptk.kck, &key.for_mic(), &key.mic) {
+            return Err(Error::Mic);
+        }
+        self.state = State::Done;
+        Ok(Step::Install(ptk.tk))
+    }
+
+    /// Key data padded and wrapped under the KEK.
+    fn wrap(&self, mut data: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let ptk = self.ptk.as_ref().ok_or(Error::Unexpected)?;
+        eapol::pad(&mut data);
+        let aes = Aes::new(&ptk.kek).map_err(|_| Error::Malformed)?;
+        let mut out = alloc::vec![0u8; data.len() + 8];
+        let wrapped = crypto::keywrap::wrap(&aes, &data, &mut out).map_err(|_| Error::Malformed);
+        crypto::ct::wipe(&mut data);
+        wrapped?;
+        Ok(out)
+    }
+
+    fn signed(&self, mut key: Key) -> Result<Vec<u8>, Error> {
+        let ptk = self.ptk.as_ref().ok_or(Error::Unexpected)?;
+        key.mic = self.akm.mic(&ptk.kck, &key.to_bytes());
+        Ok(key.to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::Rsn;
+    use crate::handshake::{Step as Station, Supplicant};
+    use crate::keys::psk;
+
+    const AP: Mac = [2, 0, 0, 0, 0, 1];
+    const STA: Mac = [2, 0, 0, 0, 0, 9];
+
+    fn group() -> GroupKey {
+        GroupKey { key: alloc::vec![0x5a; 16], id: 1, rsc: 7 }
+    }
+
+    fn pair(akm: Akm, station_pass: &[u8]) -> (Authenticator, Supplicant) {
+        let rsn = Rsn::wpa2_psk().to_element();
+        let ap = Authenticator::new(akm, psk(b"correct horse", b"TheTaaJ").unwrap(), AP, STA, &rsn, &rsn, [0x42; 32], &group());
+        let mut n = 0u8;
+        let sta = Supplicant::new(akm, psk(station_pass, b"TheTaaJ").unwrap(), STA, AP, &rsn, &rsn, move || {
+            n += 1;
+            [n; 32]
+        });
+        (ap, sta)
+    }
+
+    fn sent(step: Station) -> Vec<u8> {
+        match step {
+            Station::Send(frame) => frame,
+            _ => panic!("not a reply only"),
+        }
+    }
+
+    #[test]
+    fn the_4_way_and_group_handshakes_with_the_supplicant() {
+        for akm in [Akm::Psk, Akm::PskSha256, Akm::Sae] {
+            let (mut ap, mut sta) = pair(akm, b"correct horse");
+            let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+            let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!("{akm:?}: no message 3") };
+            let Station::Install(m4, keys) = sta.receive(&m3).unwrap() else { panic!("{akm:?}: not installed") };
+            assert_eq!((keys.group.key.as_slice(), keys.group.id, keys.group.rsc), (&[0x5a; 16][..], 1, 7));
+            let Step::Install(tk) = ap.receive(&m4).unwrap() else { panic!("{akm:?}: message 4") };
+            assert_eq!(tk, keys.tk);
+            assert!(ap.is_done() && sta.is_done());
+            // A new group key.
+            let next = GroupKey { key: alloc::vec![0x6b; 16], id: 2, rsc: 0 };
+            let Station::Group(answer, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("no group key") };
+            assert_eq!((got.key.as_slice(), got.id), (&[0x6b; 16][..], 2));
+            assert_eq!(ap.receive(&answer), Ok(Step::GroupDone));
+            assert_eq!(ap.state(), State::Done);
+        }
+    }
+
+    #[test]
+    fn a_wrong_passphrase_fails_at_message_2_every_time() {
+        let (mut ap, mut sta) = pair(Akm::Psk, b"wrong horse!");
+        for _ in 0..3 {
+            let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+            assert_eq!(ap.receive(&m2), Err(Error::Mic));
+            assert_eq!(ap.state(), State::Sent1);
+        }
+        assert!(!sta.is_done());
+    }
+
+    #[test]
+    fn old_counters_another_element_and_out_of_order_messages_are_dropped() {
+        let (mut ap, mut sta) = pair(Akm::Psk, b"correct horse");
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        // Message 1 sent again: the first answer's counter is old now.
+        let m2_again = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        assert_eq!(ap.receive(&m2), Err(Error::Replay));
+        // Message 2 with another RSN element (under a good MIC: the
+        // station's own keys) is someone in between.
+        let other = Rsn { akm: alloc::vec![crate::element::AKM_PSK_SHA256], ..Rsn::wpa2_psk() }.to_element();
+        let mut ap2 = Authenticator::new(Akm::Psk, psk(b"correct horse", b"TheTaaJ").unwrap(), AP, STA, &Rsn::wpa2_psk().to_element(), &other, [0x42; 32], &group());
+        let mut sta2 = pair(Akm::Psk, b"correct horse").1;
+        let m2_other = sent(sta2.receive(&ap2.message1().unwrap()).unwrap());
+        assert_eq!(ap2.receive(&m2_other), Err(Error::Downgrade));
+        // The right one goes on; a message 4 before message 3 is not one.
+        assert!(matches!(ap.receive(&m2_again), Ok(Step::Send(_))));
+        assert_eq!(ap.message1(), Err(Error::Unexpected));
+        assert_eq!(ap.group_message(&group()), Err(Error::Unexpected));
+        // A frame flagged as from an access point is not taken.
+        let mut forged = Key::parse(&m2_again).unwrap();
+        forged.info |= info::ACK;
+        assert_eq!(ap.receive(&forged.to_bytes()), Err(Error::Unexpected));
+    }
+
+    #[test]
+    fn the_supplicant_and_the_tests_access_point_agree_with_it() {
+        // This authenticator's message 3, for the same keys, is what the
+        // tests' own access point (test_ap, written apart) makes, but for
+        // the counter and the RSC: both read by the same supplicant.
+        let (mut ap, mut sta) = pair(Akm::Psk, b"correct horse");
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        let mut theirs = crate::test_ap::Authenticator::new(Akm::Psk, psk(b"correct horse", b"TheTaaJ").unwrap(), Rsn::wpa2_psk().to_element());
+        theirs.replay = 1;
+        assert!(theirs.take2(&m2, &Rsn::wpa2_psk().to_element()), "the tests' access point takes the same message 2");
+        let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+        let ours = Key::parse(&m3).unwrap();
+        assert!(ours.has(info::PAIRWISE | info::ACK | info::MIC | info::INSTALL | info::SECURE | info::ENCRYPTED));
+        assert_eq!(theirs.ptk.as_ref().unwrap().tk, ap.ptk.as_ref().unwrap().tk);
+    }
+}
