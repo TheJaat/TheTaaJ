@@ -273,6 +273,19 @@ open(sys.argv[1] + "/passkey", "wb").write(bytes([0x80 | 2 << 4 | 1 << 1]) + run
 open(sys.argv[1] + "/compare", "wb").write(bytes([0x80 | 4 << 4 | 1 << 1]) + run)
 open(sys.argv[1] + "/responder", "wb").write(bytes([0x81 | 1 << 4 | 2 << 1]) + bytes([0]) + run)' "$2"
         ;;
+    bt_classic)
+        # bt-classic-1: pairing device 0 by a passkey shown here (link key
+        # request refused, I/O capabilities, the passkey shown, a type 8
+        # key, authenticated, AES-CCM, 16 bytes); then down, and back with
+        # the bond.
+        python3 -I -c '
+import sys
+pair = bytes([0x00, 0x01, 0, 0x05, 0, 0, 0x05, 1, 0, 0x05, 4, 4, 0x40, 0xE2, 1, 0, 0x05, 7, 17]) + bytes([0x4C] * 16) + bytes([8])
+pair += bytes([0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
+back = bytes([0x03, 0, 0x00, 0x01, 0, 0x05, 0, 0, 0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
+open(sys.argv[1] + "/pair", "wb").write(pair)
+open(sys.argv[1] + "/back", "wb").write(pair + back)' "$2"
+        ;;
     bt_le)
         # bt-le-1: the user asks to pair with device 1 (0, its top bits
         # 01), its link up as central (1), a bond from before for device

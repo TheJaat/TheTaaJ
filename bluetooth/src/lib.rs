@@ -101,6 +101,19 @@ pub mod op {
     pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
     pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
     pub const LE_ENABLE_ENCRYPTION: u16 = opcode(0x08, 0x0019);
+    // Classic links out, Secure Simple Pairing's answers, encryption
+    // (bt-classic-1).
+    pub const CREATE_CONNECTION: u16 = opcode(0x01, 0x0005);
+    pub const CREATE_CONNECTION_CANCEL: u16 = opcode(0x01, 0x0008);
+    pub const LINK_KEY_REQUEST_REPLY: u16 = opcode(0x01, 0x000B);
+    pub const AUTHENTICATION_REQUESTED: u16 = opcode(0x01, 0x0011);
+    pub const SET_CONNECTION_ENCRYPTION: u16 = opcode(0x01, 0x0013);
+    pub const IO_CAPABILITY_REQUEST_REPLY: u16 = opcode(0x01, 0x002B);
+    pub const USER_CONFIRMATION_REQUEST_REPLY: u16 = opcode(0x01, 0x002C);
+    pub const USER_PASSKEY_REQUEST_REPLY: u16 = opcode(0x01, 0x002E);
+    pub const WRITE_SIMPLE_PAIRING_MODE: u16 = opcode(0x03, 0x0056);
+    pub const WRITE_SECURE_CONNECTIONS_HOST_SUPPORT: u16 = opcode(0x03, 0x007A);
+    pub const READ_ENCRYPTION_KEY_SIZE: u16 = opcode(0x05, 0x0008);
 }
 
 /// Event codes.
@@ -124,6 +137,12 @@ pub mod ev {
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const LE_META: u8 = 0x3E;
+    // Secure Simple Pairing's (bt-classic-1).
+    pub const AUTHENTICATION_COMPLETE: u8 = 0x06;
+    pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
+    pub const IO_CAPABILITY_RESPONSE: u8 = 0x32;
+    pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+    pub const USER_PASSKEY_NOTIFICATION: u8 = 0x3B;
     /// An encrypted link's key refreshed (encryption started again on a
     /// link already encrypted, bt-le-1).
     pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
@@ -717,6 +736,12 @@ impl<T: Transport> Controller<T> {
             | 1 << (ev::USER_CONFIRMATION_REQUEST - 1)
             | 1 << (ev::USER_PASSKEY_REQUEST - 1)
             | 1 << (ev::ENCRYPTION_KEY_REFRESH_COMPLETE - 1)
+            // Classic pairing's steps (bt-classic-1, `classic`).
+            | 1 << (ev::AUTHENTICATION_COMPLETE - 1)
+            | 1 << (ev::LINK_KEY_NOTIFICATION - 1)
+            | 1 << (ev::IO_CAPABILITY_RESPONSE - 1)
+            | 1 << (ev::SIMPLE_PAIRING_COMPLETE - 1)
+            | 1 << (ev::USER_PASSKEY_NOTIFICATION - 1)
             | 1 << 61; // LE meta (bit 61)
         controller.run(op::SET_EVENT_MASK, &mask.to_le_bytes())?;
         if controller.info.le {
@@ -1015,6 +1040,7 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 pub mod att;
 pub mod hogp;
 pub mod l2cap;
+pub mod classic;
 pub mod le;
 pub mod link;
 pub mod policy;

@@ -46,7 +46,7 @@ impl Version {
     }
 }
 
-/// Connects to an LE device and pairs with it (LE Secure Connections only), or, if it has a bond, encrypts the link with it. `random`: 1 if the device's address is a random one (`bt list` says "LE random"). Answered Answer as it goes - SHOW, ASK or COMPARE when the user must act - and last OK (the text says the method and whether it protects against a man in the middle) or FAILED. One at a time.
+/// Connects to a device and pairs with it (Secure Connections only), or, if it has a bond, encrypts the link with it. `random`: 0 for an LE device's public address - or a classic device's, if the last search found it by inquiry and not by LE (bt-classic-1); 1 if the address is a random one (`bt list` says "LE random"); 2 for a classic device. Answered Answer as it goes - SHOW, ASK or COMPARE when the user must act - and last OK (the text says the method and whether it protects against a man in the middle) or FAILED. One at a time.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

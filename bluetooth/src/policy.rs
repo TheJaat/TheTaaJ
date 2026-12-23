@@ -41,12 +41,17 @@ pub enum Act {
     /// the controller's status, e.g. 0x02 when it was cancelled or 0x3E
     /// when it could not be made.
     ConnectFailed { status: u8 },
+    /// A classic connection this host asked for did not come up
+    /// (bt-classic-1): the device, the controller's status.
+    ClassicFailed { address: Address, status: u8 },
     /// A link is gone.
     LinkDown { handle: u16, reason: u8 },
     /// A link's encryption changed. (Whether it counts as more than
     /// "encrypted" is pairing's to say, with the key's size checked:
     /// bt-5.)
-    Encryption { handle: u16, on: bool },
+    /// `enabled`: Encryption Change's value (1 E0, 2 AES-CCM; 0 off), or
+    /// `REFRESHED` for a key refresh, which says no mode.
+    Encryption { handle: u16, on: bool, enabled: u8 },
     /// The controller sent on some of the host's ACL packets: as many
     /// more may go. A handle and its count each, `count` of them.
     Completed { done: [(u16, u16); COMPLETED], count: usize },
@@ -61,6 +66,8 @@ pub const REJECT_REASON: u8 = 0x0F;
 /// An I/O capability request's negative reply's reason: "pairing not
 /// allowed" (0x18).
 pub const PAIRING_NOT_ALLOWED: u8 = 0x18;
+/// `Act::Encryption`'s `enabled` after a key refresh.
+pub const REFRESHED: u8 = 0xFF;
 /// Handles read from one Number of Completed Packets event (as many as
 /// `l2cap::LINKS`, and some: entries past this are passed over).
 pub const COMPLETED: usize = 8;
@@ -70,6 +77,16 @@ pub const COMPLETED: usize = 8;
 /// is optional) is not refused for that.
 pub fn start<T: Transport>(controller: &mut Controller<T>) -> Result<(), Failure> {
     controller.run(op::WRITE_SCAN_ENABLE, &[0])?;
+    // Secure Simple Pairing on, and Secure Connections on this host's
+    // side (bt-classic-1): what `classic` pairs with. A radio without
+    // them is not refused for that - its pairings then give keys that
+    // are not Secure Connections', which `classic` never keeps.
+    for (opcode, on) in [(op::WRITE_SIMPLE_PAIRING_MODE, 1u8), (op::WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, 1)] {
+        match controller.run(opcode, &[on]) {
+            Ok(()) | Err(Failure::Status(_, _)) => {}
+            Err(other) => return Err(other),
+        }
+    }
     match controller.run(op::DELETE_STORED_LINK_KEY, &[0, 0, 0, 0, 0, 0, 1]) {
         Ok(()) | Err(Failure::Status(_, _)) => Ok(()),
         Err(other) => Err(other),
@@ -104,16 +121,23 @@ pub fn on_event<T: Transport>(controller: &mut Controller<T>, event: &Event) -> 
         // Status, handle, address, link type (1: ACL), encryption.
         ev::CONNECTION_COMPLETE if p.len() >= 11 => match (p[0], u16_at(1), address_at(p, 3), p[9]) {
             (0, Some(handle), Some(address), 1) => Act::LinkUp { handle: handle & 0x0FFF, address, le: false, random: false, central: true },
+            (status, _, Some(address), _) if status != 0 => Act::ClassicFailed { address, status },
             _ => Act::Nothing,
         },
         // Status, handle, reason.
         ev::DISCONNECTION_COMPLETE if p.len() >= 4 && p[0] == 0 => Act::LinkDown { handle: u16_at(1).unwrap_or(0) & 0x0FFF, reason: p[3] },
         // Status, handle, enabled.
-        ev::ENCRYPTION_CHANGE if p.len() >= 4 => Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on: p[0] == 0 && p[3] != 0 },
+        ev::ENCRYPTION_CHANGE if p.len() >= 4 => {
+            let on = p[0] == 0 && p[3] != 0;
+            Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on, enabled: if on { p[3] } else { 0 } }
+        }
         // Status, handle: encryption started again on an encrypted link
         // (a bond's key on a link paired just now). A failure leaves the
         // link's encryption in doubt: taken as off.
-        ev::ENCRYPTION_KEY_REFRESH_COMPLETE if p.len() >= 3 => Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on: p[0] == 0 },
+        ev::ENCRYPTION_KEY_REFRESH_COMPLETE if p.len() >= 3 => {
+            let on = p[0] == 0;
+            Act::Encryption { handle: u16_at(1).unwrap_or(0) & 0x0FFF, on, enabled: if on { REFRESHED } else { 0 } }
+        }
         // Count, then a handle and a count each.
         ev::NUMBER_OF_COMPLETED_PACKETS if !p.is_empty() => {
             let mut done = [(0, 0); COMPLETED];

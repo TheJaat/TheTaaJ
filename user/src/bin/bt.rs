@@ -7,10 +7,14 @@
 //!
 //! And on "bluetooth.admin" (bt-le-1):
 //!
-//!   bt pair ADDRESS [random]   connects to an LE device and pairs with it
-//!                              (LE Secure Connections only), or, with a
+//!   bt pair ADDRESS [random|classic]
+//!                              connects to a device and pairs with it
+//!                              (Secure Connections only), or, with a
 //!                              bond, encrypts the link with it; "random"
-//!                              when `bt list` says "LE random"
+//!                              when `bt list` says "LE random". A device
+//!                              `bt scan` found as a classic one (and not
+//!                              by LE) is paired as one; "classic" says
+//!                              so for one it did not (bt-classic-1)
 //!   bt bonds                   the bonds kept
 //!   bt forget ADDRESS [random] forgets a device's bond
 //!   bt cancel                  gives up a pairing running
@@ -182,11 +186,12 @@ fn pair(service: Handle, address: &str, random: u8) -> Result<(), &'static str> 
     result
 }
 
-/// An address's words: ADDRESS, and "random" or nothing.
+/// An address's words: ADDRESS, and "random", "classic" or nothing.
 fn address_words(words: &[&str]) -> Option<(alloc::string::String, u8)> {
     match words {
         [address] => Some((alloc::string::String::from(*address), 0)),
         [address, "random"] => Some((alloc::string::String::from(*address), 1)),
+        [address, "classic"] => Some((alloc::string::String::from(*address), 2)),
         _ => None,
     }
 }
@@ -225,13 +230,13 @@ fn main() -> i64 {
                 ("bonds", _) if words.len() == 1 => ask_admin(admin_service, |out| admin::Bonds.encode(out)),
                 ("cancel", _) if words.len() == 1 => ask_admin(admin_service, |out| admin::Cancel.encode(out)),
                 _ => {
-                    eprintln!("usage: bt pair ADDRESS [random] | forget ADDRESS [random] | bonds | cancel");
+                    eprintln!("usage: bt pair ADDRESS [random|classic] | forget ADDRESS [random] | bonds | cancel");
                     return 2;
                 }
             }
         }
         _ => {
-            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random] | bonds | forget ADDRESS [random] | cancel");
+            eprintln!("usage: bt radios | scan [SECONDS] | list | pair ADDRESS [random|classic] | bonds | forget ADDRESS [random] | cancel");
             return 2;
         }
     };

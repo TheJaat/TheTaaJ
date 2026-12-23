@@ -1164,7 +1164,21 @@ mod policy_tests {
         let mut controller = Controller::start(Sim::new()).unwrap();
         controller.transport().sent.clear();
         policy::start(&mut controller).unwrap();
-        assert_eq!(controller.transport().sent, [(op::WRITE_SCAN_ENABLE, vec![0]), (op::DELETE_STORED_LINK_KEY, vec![0, 0, 0, 0, 0, 0, 1])]);
+        assert_eq!(
+            controller.transport().sent,
+            [
+                (op::WRITE_SCAN_ENABLE, vec![0]),
+                // Secure Simple Pairing and Secure Connections (bt-classic-1).
+                (op::WRITE_SIMPLE_PAIRING_MODE, vec![1]),
+                (op::WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, vec![1]),
+                (op::DELETE_STORED_LINK_KEY, vec![0, 0, 0, 0, 0, 0, 1])
+            ]
+        );
+        // A radio without Secure Connections is not refused for it.
+        let mut sim = Sim::new();
+        sim.failing = Some((op::WRITE_SECURE_CONNECTIONS_HOST_SUPPORT, 0x01));
+        let mut controller = Controller::start(sim).unwrap();
+        assert_eq!(policy::start(&mut controller), Ok(()));
         // A radio without Delete Stored Link Key is not refused for it.
         let mut sim = Sim::new();
         sim.failing = Some((op::DELETE_STORED_LINK_KEY, 0x01));
@@ -1217,9 +1231,10 @@ mod policy_tests {
         complete.extend_from_slice(&PEER);
         complete.extend_from_slice(&[1, 0]);
         assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::LinkUp { handle: 0x0B, address: Address(PEER), le: false, random: false, central: true });
-        // A failed one, or an SCO link: nothing.
+        // A failed one: said, with its device (bt-classic-1). An SCO
+        // link: nothing.
         complete[0] = 4;
-        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::Nothing);
+        assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::ClassicFailed { address: Address(PEER), status: 4 });
         complete[0] = 0;
         complete[9] = 0;
         assert_eq!(act(&mut controller, ev::CONNECTION_COMPLETE, &complete), Act::Nothing);
@@ -1235,12 +1250,12 @@ mod policy_tests {
         assert_eq!(act(&mut controller, ev::LE_META, &[ev::LE_CONNECTION_COMPLETE, 0x02]), Act::ConnectFailed { status: 0x02 });
         assert_eq!(act(&mut controller, ev::LE_META, &[ev::LE_CONNECTION_COMPLETE]), Act::Nothing, "too short");
         // A key refreshed, or not.
-        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: true });
-        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0x06, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: false });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: true, enabled: policy::REFRESHED });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0x06, 0x0C, 0]), Act::Encryption { handle: 0x0C, on: false, enabled: 0 });
         assert_eq!(act(&mut controller, ev::ENCRYPTION_KEY_REFRESH_COMPLETE, &[0, 0x0C]), Act::Nothing, "too short");
         assert_eq!(act(&mut controller, ev::DISCONNECTION_COMPLETE, &[0, 0x0B, 0, 0x13]), Act::LinkDown { handle: 0x0B, reason: 0x13 });
-        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: true });
-        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0x05, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: false });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: true, enabled: 1 });
+        assert_eq!(act(&mut controller, ev::ENCRYPTION_CHANGE, &[0x05, 0x0B, 0, 1]), Act::Encryption { handle: 0x0B, on: false, enabled: 0 });
         // Two handles' counts; one claiming more entries than it has.
         let mut done = [(0, 0); policy::COMPLETED];
         done[0] = (0x0B, 3);

@@ -59,6 +59,7 @@ use bluetooth::policy::{self, Act};
 use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printable, EVENT_MAX};
 use core::fmt::Write;
 use bluetooth::le::{self, Central, Do, Stored, Why};
+use bluetooth::classic::{self, Pairer};
 use bluetooth::hogp;
 use bluetooth::smp;
 use hid::report::{self as hid_report, Descriptor};
@@ -382,12 +383,13 @@ fn next_admin(requests: Option<Handle>) -> Option<(Option<AdminRequest>, Option<
                 let _ = taaj::close(extra);
             }
             let answer = (given >= 1).then_some(handles[0]);
+            // Its type: 0 public, 1 random (LE), 2 classic (bt-classic-1).
             let address = |text: &str, random: u8| {
-                let address = bluetooth::Address::parse(text).filter(|_| random <= 1);
+                let address = bluetooth::Address::parse(text).filter(|_| random <= 2);
                 address.map(|a| smp::Address { bytes: a.0, random: random == 1 })
             };
             let request = admin::Request::decode(&message[..n]).map(|request| match request {
-                admin::Request::Pair(p) => AdminRequest::Pair(address(p.address, p.random)),
+                admin::Request::Pair(p) => AdminRequest::Pair(address(p.address, p.random), p.random == 2),
                 admin::Request::Passkey(p) => AdminRequest::Passkey(p.value),
                 admin::Request::Confirm(c) => AdminRequest::Confirm(c.same == 1),
                 admin::Request::Cancel(_) => AdminRequest::Cancel,
@@ -403,7 +405,8 @@ fn next_admin(requests: Option<Handle>) -> Option<(Option<AdminRequest>, Option<
 
 /// A "bluetooth.admin" request, read. An address None: not one.
 enum AdminRequest {
-    Pair(Option<smp::Address>),
+    /// The device, and whether it was asked for as a classic one.
+    Pair(Option<smp::Address>, bool),
     Passkey(u32),
     Confirm(bool),
     Cancel,
@@ -419,9 +422,23 @@ fn address_text(address: &smp::Address) -> String {
 }
 
 /// The bonds, a line each.
-fn bonds_text(bonds: &[Option<Stored>]) -> String {
+/// The bonds, LE's and classic's, kept across radios' drives.
+struct Bonds {
+    le: [Option<Stored>; le::BONDS],
+    classic: [Option<classic::Bond>; classic::BONDS],
+}
+
+fn bonds_text(bonds: &Bonds) -> String {
     let mut text = String::new();
-    for stored in bonds.iter().flatten() {
+    for bond in bonds.classic.iter().flatten() {
+        let _ = writeln!(
+            text,
+            "{} classic, {}",
+            bond.peer,
+            if bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+        );
+    }
+    for stored in bonds.le.iter().flatten() {
         let _ = write!(text, "{}", address_text(&stored.peer));
         if let Some(identity) = stored.bond.peer_identity.filter(|id| *id != stored.peer) {
             let _ = write!(text, ", identity {}", address_text(&identity));
@@ -474,13 +491,19 @@ fn method_text(method: smp::Method) -> &'static str {
 }
 
 /// An admin request with no radio driven.
-fn answer_admin_idle(request: Option<AdminRequest>, answer: Option<Handle>, bonds: &mut [Option<Stored>; le::BONDS]) {
+fn answer_admin_idle(request: Option<AdminRequest>, answer: Option<Handle>, bonds: &mut Bonds) {
     match request {
         Some(AdminRequest::Bonds) => reply(answer, OK, &bonds_text(bonds)),
         Some(AdminRequest::Forget(Some(peer))) => {
             let mut found = false;
-            for bond in bonds.iter_mut() {
+            for bond in bonds.le.iter_mut() {
                 if bond.as_ref().is_some_and(|b| b.matches(&peer)) {
+                    *bond = None;
+                    found = true;
+                }
+            }
+            for bond in bonds.classic.iter_mut() {
+                if !peer.random && bond.as_ref().is_some_and(|b| b.peer.0 == peer.bytes) {
                     *bond = None;
                     found = true;
                 }
@@ -491,7 +514,7 @@ fn answer_admin_idle(request: Option<AdminRequest>, answer: Option<Handle>, bond
                 reply(answer, FAILED, "no bond with that device")
             }
         }
-        Some(AdminRequest::Pair(None) | AdminRequest::Forget(None)) => reply(answer, BAD, ""),
+        Some(AdminRequest::Pair(None, _) | AdminRequest::Forget(None)) => reply(answer, BAD, ""),
         Some(AdminRequest::Version) => {
             if let Some(answer) = answer {
                 let mut out = [0u8; 3];
@@ -500,7 +523,7 @@ fn answer_admin_idle(request: Option<AdminRequest>, answer: Option<Handle>, bond
                 let _ = taaj::close(answer);
             }
         }
-        Some(AdminRequest::Pair(Some(_))) => reply(answer, NO_RADIO, ""),
+        Some(AdminRequest::Pair(Some(_), _)) => reply(answer, NO_RADIO, ""),
         Some(AdminRequest::Passkey(_) | AdminRequest::Confirm(_) | AdminRequest::Cancel) | None => reply(answer, REFUSED, ""),
     }
 }
@@ -719,6 +742,84 @@ fn act<T: bluetooth::Transport>(
             reply(pairing.take(), FAILED, &text);
         }
     }
+}
+
+/// What the classic pairer asks, done (bt-classic-1): as `act` for LE.
+fn act_classic<T: bluetooth::Transport>(
+    d: classic::Do,
+    controller: &mut Controller<T>,
+    engine: &mut Engine,
+    queue: &mut Queue,
+    info: &Info,
+    now: u64,
+    pairing: &mut Option<Handle>,
+) {
+    match d {
+        classic::Do::Command { opcode, parameters } => {
+            if let Err(why) = controller.send(opcode, parameters) {
+                println!("[btd] a command to the radio was not sent: {why}");
+            }
+        }
+        classic::Do::Security { handle, security } => engine.set_security(handle, security, now, &mut |o| put(o, info, false, queue)),
+        classic::Do::Show(value) => {
+            let mut text = String::new();
+            let _ = write!(text, "{value:06}");
+            say(*pairing, SHOW, &text);
+        }
+        classic::Do::Ask => say(*pairing, ASK, ""),
+        classic::Do::Compare(value) => {
+            let mut text = String::new();
+            let _ = write!(text, "{value:06}");
+            say(*pairing, COMPARE, &text);
+        }
+        classic::Do::Connected { handle, peer } => println!("[btd] link {handle:#x} to {peer} (classic): connected, as asked; securing it"),
+        classic::Do::Paired { handle, peer, authenticated } => {
+            let mut text = String::new();
+            let _ = writeln!(
+                text,
+                "paired with {peer} classic ({}); bonded",
+                if authenticated { "Secure Connections, protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+            );
+            println!("[btd] link {handle:#x}: {}", text.trim_end());
+            reply(pairing.take(), OK, &text);
+        }
+        classic::Do::Secured { handle, peer, authenticated } => {
+            let mut text = String::new();
+            let _ = writeln!(
+                text,
+                "{peer} classic connected, encrypted with its bond ({})",
+                if authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+            );
+            println!("[btd] link {handle:#x}: {}", text.trim_end());
+            reply(pairing.take(), OK, &text);
+        }
+        classic::Do::Failed { peer, why } => {
+            let text = classic_why_text(why);
+            println!("[btd] {peer} classic: {}", text.trim_end());
+            reply(pairing.take(), FAILED, &text);
+        }
+    }
+}
+
+fn classic_why_text(why: classic::Why) -> String {
+    let mut text = String::new();
+    let _ = match why {
+        classic::Why::Busy => write!(text, "a connection or pairing is already running"),
+        classic::Why::NotConnected(status) => write!(text, "the device could not be connected to (status {status:#04x})"),
+        classic::Why::TimedOut => write!(text, "the device did not answer in {} s", classic::TIMEOUT_MS / 1000),
+        classic::Why::Cancelled => write!(text, "cancelled"),
+        classic::Why::Pairing(0x05) => write!(text, "pairing failed: the digits were wrong, or refused on one side"),
+        classic::Why::Pairing(0x06) => write!(text, "the device no longer has its key: forget it (bt forget), then pair again"),
+        classic::Why::Pairing(status) => write!(text, "pairing failed (status {status:#04x})"),
+        classic::Why::NotSecureConnections(kind) => {
+            write!(text, "the device or this radio paired without Secure Connections (key type {kind}): refused, nothing kept")
+        }
+        classic::Why::Encryption => write!(text, "the link was not encrypted with AES-CCM: closed"),
+        classic::Why::KeySize(size) => write!(text, "the link's key is {size} bytes, not 16: closed (a man in the middle may have shortened it)"),
+        classic::Why::LinkLost => write!(text, "the link was lost"),
+    };
+    text.push('\n');
+    text
 }
 
 /// The most LE keyboards typed with at once.
@@ -963,10 +1064,14 @@ fn disconnect<T: bluetooth::Transport>(controller: &mut Controller<T>, handle: u
 }
 
 /// The bonds the central keeps, copied out (to outlive the radio's drive).
-fn keep_bonds(central: &Central, bonds: &mut [Option<Stored>; le::BONDS]) {
-    *bonds = [None; le::BONDS];
-    for (place, stored) in bonds.iter_mut().zip(central.bonds()) {
+fn keep_bonds(central: &Central, pairer: &Pairer, bonds: &mut Bonds) {
+    bonds.le = [None; le::BONDS];
+    for (place, stored) in bonds.le.iter_mut().zip(central.bonds()) {
         *place = Some(*stored);
+    }
+    bonds.classic = [None; classic::BONDS];
+    for (place, bond) in bonds.classic.iter_mut().zip(pairer.bonds()) {
+        *place = Some(*bond);
     }
 }
 
@@ -982,7 +1087,7 @@ fn drive(
     radios: &mut Radios,
     found: &mut [Option<Found>; FOUND],
     mut requests: Requests,
-    bonds: &mut [Option<Stored>; le::BONDS],
+    bonds: &mut Bonds,
     keyboards: &mut Keyboards,
 ) -> Ending {
     let radio = host.radio;
@@ -1023,8 +1128,13 @@ fn drive(
     let mut search: Option<Search> = None;
     // LE links out, pairing and bonds (bt-le-1).
     let mut central = Central::new(smp::Address { bytes: info.address.0, random: false }, Central::host_config());
-    for stored in bonds.iter().flatten() {
+    for stored in bonds.le.iter().flatten() {
         central.add_bond(*stored);
+    }
+    // Classic links out and their pairing (bt-classic-1).
+    let mut classic = Pairer::new();
+    for bond in bonds.classic.iter().flatten() {
+        classic.add_bond(*bond);
     }
     // The Pair request being answered, as it goes.
     let mut pairing: Option<Handle> = None;
@@ -1033,6 +1143,11 @@ fn drive(
     macro_rules! out {
         ($now:expr) => {
             &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
+        };
+    }
+    macro_rules! classic_out {
+        ($now:expr) => {
+            &mut |d| act_classic(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing)
         };
     }
     // Bonded devices reconnected when they advertise (bt-hogp-1).
@@ -1070,12 +1185,24 @@ fn drive(
             if event.code == ev::INQUIRY_COMPLETE {
                 controller.inquiry_complete = true;
             }
+            // Classic pairing's steps, for the device being paired; the
+            // rest of them is the policy's to refuse.
+            if classic.on_event(&event, ms(now), classic_out!(now)) {
+                continue;
+            }
             match policy::on_event(&mut controller, &event) {
                 // An LE link not asked for: this host never advertises,
                 // and connects only to the device the user pairs with.
                 Act::LinkUp { handle, address, le: true, random, central: is_central } if !central.accepts(&address, random, is_central) => {
                     println!("[btd] link {handle:#x} to {address}: not asked for, closed");
                     let mut parameters = [le::TERMINATED; 3];
+                    parameters[..2].copy_from_slice(&handle.to_le_bytes());
+                    let _ = controller.send(op::DISCONNECT, &parameters);
+                }
+                // A classic link not asked for: closed.
+                Act::LinkUp { handle, address, le: false, .. } if !classic.accepts(&address) => {
+                    println!("[btd] link {handle:#x} to {address} (classic): not asked for, closed");
+                    let mut parameters = [classic::TERMINATED; 3];
                     parameters[..2].copy_from_slice(&handle.to_le_bytes());
                     let _ = controller.send(op::DISCONNECT, &parameters);
                 }
@@ -1087,12 +1214,16 @@ fn drive(
                             println!("[btd] link {handle:#x} to {address} up");
                             if le {
                                 central.start(handle, &address, random, ms(now), out!(now));
+                            } else {
+                                classic.start(handle, &address, ms(now), classic_out!(now));
                             }
                         }
                         None => {
                             if le {
                                 // "Connection limit exceeded".
                                 central.connect_failed(0x09, out!(now));
+                            } else {
+                                classic.connect_failed(&address, 0x09, classic_out!(now));
                             }
                             println!("[btd] link {handle:#x} to {address}: too many links, closed");
                             // "Remote user terminated" (0x13): one of the
@@ -1106,25 +1237,43 @@ fn drive(
                 Act::ConnectFailed { status } => {
                     central.connect_failed(status, out!(now));
                 }
+                Act::ClassicFailed { address, status } => {
+                    classic.connect_failed(&address, status, classic_out!(now));
+                }
                 Act::LinkDown { handle, reason } => {
                     let le = credits.is_le(handle);
                     keyboards.end(handle, &mut engine);
                     engine.link_down(handle, &mut |o| put(o, &info, le, &mut queue));
                     central.link_down(handle, out!(now));
+                    classic.link_down(handle, classic_out!(now));
                     credits.gone(handle);
                     println!("[btd] link {handle:#x} down ({reason:#x})");
                 }
                 // An LE link's: the central says what it is worth (with
                 // the key pairing made, or a bond's).
-                Act::Encryption { handle, on } if credits.is_le(handle) => {
+                Act::Encryption { handle, on, .. } if credits.is_le(handle) => {
                     central.encryption(handle, on, out!(now));
                 }
-                // A classic link's: encrypted, never more until classic
-                // pairing says with what key (bt-6).
-                Act::Encryption { handle, on } => {
-                    let security = if on { Security::Encrypted } else { Security::None };
-                    let le = credits.is_le(handle);
-                    engine.set_security(handle, security, now, &mut |o| put(o, &info, le, &mut queue));
+                // A classic link's: secure only once the pairer has seen
+                // AES-CCM and a whole key (bt-classic-1); off is none.
+                Act::Encryption { handle, on, enabled } => {
+                    if enabled != policy::REFRESHED {
+                        classic.encryption(handle, if on { 0 } else { 1 }, enabled, classic_out!(now));
+                    }
+                    if !on {
+                        engine.set_security(handle, Security::None, now, &mut |o| put(o, &info, false, &mut queue));
+                    } else if enabled != classic::AES_CCM && enabled != policy::REFRESHED {
+                        // A secure link's encryption gone to E0 (a
+                        // downgrade the pairer, done with it, does not
+                        // see): its security none, the link closed.
+                        engine.set_security(handle, Security::None, now, &mut |o| put(o, &info, false, &mut queue));
+                        if !classic.is_busy() {
+                            println!("[btd] link {handle:#x} (classic): its encryption is no longer AES-CCM: closed");
+                            let mut parameters = [classic::AUTHENTICATION_FAILURE; 3];
+                            parameters[..2].copy_from_slice(&handle.to_le_bytes());
+                            let _ = controller.send(op::DISCONNECT, &parameters);
+                        }
+                    }
                 }
                 Act::Completed { done, count } => {
                     for &(handle, packets) in &done[..count] {
@@ -1165,6 +1314,7 @@ fn drive(
         let repeat_at = keyboards.tick(now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
         if now >= next_tick {
             central.tick(ms(now), out!(now));
+            classic.tick(ms(now), classic_out!(now));
             engine.tick(now, &mut |o| {
                 let le = match &o {
                     Out::Frame { handle, .. } => credits.is_le(*handle),
@@ -1216,8 +1366,25 @@ fn drive(
         while let Some((request, answer)) = next_admin(requests.admin) {
             busy = true;
             match request {
-                Some(AdminRequest::Pair(Some(_))) if pairing.is_some() || central.is_busy() => reply(answer, BUSY, ""),
-                Some(AdminRequest::Pair(Some(peer))) => {
+                Some(AdminRequest::Pair(Some(_), _)) if pairing.is_some() || central.is_busy() || classic.is_busy() => reply(answer, BUSY, ""),
+                // Classic if asked so, or if a search found it by inquiry
+                // (and not by its LE advertising).
+                Some(AdminRequest::Pair(Some(peer), asked_classic))
+                    if asked_classic
+                        || (!peer.random
+                            && found.iter().flatten().any(|f| !f.le && f.address.0 == peer.bytes)
+                            && !found.iter().flatten().any(|f| f.le && f.address.0 == peer.bytes)) =>
+                {
+                    let address = bluetooth::Address(peer.bytes);
+                    match classic.connect(address, ms(now), classic_out!(now)) {
+                        Ok(()) => {
+                            println!("[btd] radio {radio}: connecting to {address} (classic) to pair, as the user asked");
+                            pairing = answer;
+                        }
+                        Err(_) => reply(answer, BUSY, ""),
+                    }
+                }
+                Some(AdminRequest::Pair(Some(peer), _)) => {
                     match central.connect(peer, ms(now), out!(now)) {
                         Ok(()) => {
                             println!("[btd] radio {radio}: connecting to {} to pair, as the user asked", address_text(&peer));
@@ -1225,6 +1392,14 @@ fn drive(
                         }
                         Err(_) => reply(answer, BUSY, ""),
                     }
+                }
+                Some(AdminRequest::Passkey(value)) if classic.is_busy() => {
+                    let taken = classic.passkey(Some(value), classic_out!(now));
+                    reply(answer, if taken { OK } else { REFUSED }, "");
+                }
+                Some(AdminRequest::Confirm(same)) if classic.is_busy() => {
+                    let taken = classic.confirm(same, classic_out!(now));
+                    reply(answer, if taken { OK } else { REFUSED }, "");
                 }
                 Some(AdminRequest::Passkey(value)) => {
                     let taken = central.passkey(Some(value), &mut random, out!(now));
@@ -1236,21 +1411,23 @@ fn drive(
                 }
                 Some(AdminRequest::Cancel) => {
                     central.cancel(out!(now));
+                    classic.cancel(classic_out!(now));
                     reply(answer, OK, "");
                 }
                 Some(AdminRequest::Forget(Some(peer))) => {
-                    if central.forget(&peer) {
+                    let classic_forgotten = !peer.random && classic.forget(&bluetooth::Address(peer.bytes));
+                    if central.forget(&peer) | classic_forgotten {
                         reply(answer, OK, "forgotten\n");
                     } else {
                         reply(answer, FAILED, "no bond with that device\n");
                     }
                 }
                 other => {
-                    keep_bonds(&central, bonds);
+                    keep_bonds(&central, &classic, bonds);
                     answer_admin_idle(other, answer, bonds);
                 }
             }
-            keep_bonds(&central, bonds);
+            keep_bonds(&central, &classic, bonds);
         }
         // Requests.
         while let Some((request, answer)) = next_request(requests.plain) {
@@ -1320,7 +1497,7 @@ fn drive(
     for handle in keyboards.boards.iter().flatten().map(|b| b.handle).collect::<alloc::vec::Vec<_>>() {
         keyboards.end(handle, &mut engine);
     }
-    keep_bonds(&central, bonds);
+    keep_bonds(&central, &classic, bonds);
     let (acl_dropped, dropped, events_dropped) = (controller.transport().acl_dropped, controller.transport().dropped, controller.events_dropped);
     if acl_dropped > 0 || dropped > 0 || events_dropped > 0 {
         println!("[btd] radio {radio}: dropped {acl_dropped} ACL packets, {dropped} messages for others, {events_dropped} events");
@@ -1351,7 +1528,7 @@ fn main() -> i64 {
     }
     // The bonds, kept for the run across radios' drives (bt-bond-1 keeps
     // them across boots).
-    let mut bonds: [Option<Stored>; le::BONDS] = [None; le::BONDS];
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS] };
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
     if !link.send(&link::Message::Hello { nonce }) {
