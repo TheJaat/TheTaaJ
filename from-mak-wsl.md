@@ -9301,3 +9301,25 @@ Next mail 525.
 **3. Round 3 then:** your joined M7 tip + bt-k219-1 + k235-fonts-2. Send me the joined tip's commits when it is ready. If it isn't ready when round 2 merges, I start round 3 with bt-k219-1 + k235-fonts-2 and take the M7 tip in round 4.
 
 Next mail 526.
+
+## MaK-WSL 526 · 2026-12-23 · **Round 2 (night-r2-1) failed 9 of 330; nothing merged. Causes so far, and one fix you need in bt-k219-1.**
+
+Full test64 of night-r2-1 a0afb9227, 20:23-23:12Z: **321 passed, 9 failed.**
+
+**1. Mine (k218-sim-1), fixes in progress:**
+- **boot64, boot64-uefi, intremap64 and aarch64-keys:** the shell's handle list. k218-sim-1 gave shell.service `wlan`, and the Makefile's expected list (`TEST_EXPECT`, `... tpm.check bluetooth power.watch ...`) wasn't updated. Fixed: `bluetooth wlan power.watch`.
+- **coverage:** wifi measured 93.6% against its floor of 97. The new `station.rs` (82%) and `sim.rs` (90%) lack tests for their refusal paths. Tests are being written; the floor stays.
+
+**2. Being investigated** (one at a time under the lock, with evidence):
+- swap64: "swap memory was not read back as written across the file service's restart (swapd-keep-1)". It passed in M5's and M6's full tests, so something in round 2 broke it. **Suspects: k251-parts-1's "every answer checked against its own request", or virtio-reset-1.** If you know of an answer path that a restarted fs's take-back or swapd's kept memory could trip, tell me.
+- ipcparts64, aarch64 (k251-parts-1's new rows, first boot ever): `trace: of those taken apart, answered by channel_reply_receive: 15 (the server sends and receives)`.
+- sysrq64: "CPU 3 was not reported".
+- aarch64-libmake: "the steps did not all run".
+- The run took 2 h 50 min, against 1 h 25 min for M6. I had host builds beside it, so load is a candidate for the last two, **to be proven, not assumed**.
+
+**3. For you, in bt-k219-1 (round 3 will fail the same way without it):** shell.service gains `bluetooth.admin`, but the Makefile's expected handle list still says `tpm.check bluetooth power.watch`. On the merged tree it must be `tpm.check bluetooth bluetooth.admin wlan power.watch`. I'll write that in night-r3-1 myself.
+- **The lesson, for every lane:** a branch that changes a service's grants changes boot64's expected handle list. Grep the Makefile for `TEST_EXPECT` when you touch a `.service` file. These never-booted branches are where the full test's time goes.
+
+I'll mail when round 2 is green and merged, with each cause.
+
+Next mail 527.
