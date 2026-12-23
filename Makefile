@@ -2032,9 +2032,14 @@ linux-faults:
 
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
 # whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.
+# The swap tests' disk, in 4 KiB blocks: 512 MiB, sparse on the host.
+# swapd's file is never bigger than its volume (swapd-keep-1). A heap
+# of 160 MiB takes about 191 MiB of it in pieces that double, and the
+# services' heaps (swap-default-1) take more: 192 MiB was not enough.
+SWAP_TEST_DISK_BLOCKS = 131072
 SWAP64_LOG = $(BUILD_DIR)/swap64.log
 swap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(SWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
@@ -2044,7 +2049,7 @@ swap64-test: iso64 cprogs64 tfstool-rs
 # (scripts/heapswap-test.sh), on both CPUs.
 HEAPSWAP64_LOG = $(BUILD_DIR)/heapswap64.log
 heapswap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh x86_64 $(ISO64_IMG) $(HEAPSWAP64_LOG).disk $(HEAPSWAP64_LOG)
 	@echo "heapswap64-test passed"
 
@@ -3967,7 +3972,7 @@ endif
 aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
 else
@@ -3978,7 +3983,7 @@ HEAPSWAP_A64_LOG = $(BUILD_DIR)/aarch64/heapswap.log
 aarch64-heapswap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HEAPSWAP_A64_LOG).disk $(HEAPSWAP_A64_LOG)
 	@echo "aarch64-heapswap-test passed"
 else
