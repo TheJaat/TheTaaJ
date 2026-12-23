@@ -30,7 +30,8 @@ The full test64 of m5-all-1 (82384d19c, TheKernel bfb1242) failed swap64-test an
 ## Tests
 
 - Host: TheKernel's `cargo check --release` for x86-64 and `aarch64-unknown-none` (each forced to recheck `reclaim.rs`): no warnings. The program stand-ins it needs were all present; none was made.
-- Queued (in this tree, each under `flock /tmp/taaj-test64.lock`, behind the full test): swap64-test, heapswap64-test, aarch64-swap-test. Not run when this was written. Results to be filled in when they run.
+- The first queued runs (on b09fcd5b2) failed for another cause: init killed at every boot (m5-boot-1, bug 13), swap64 never reached its steps.
+- With bug 13 fixed (m5-all-1 04043cfdf), each alone under the lock, 2026-12-23: swap64-test **passed** (17:10-17:19Z), heapswap64-test **passed**, aarch64-swap-test **passed** (17:21-17:28Z).
 
 ## Not done
 
