@@ -167,8 +167,44 @@ pub fn shares(use_: &[(u64, u64)], out: &mut [u64]) {
     }
 }
 
+/// `sysinfo`'s temperature line (K243, sysinfo-temp-1), from
+/// THERMAL_INFO's header (abi::thermal) and each CPU's reading (°C, 0
+/// none): the package, the hottest core and which CPU it is (the first
+/// of the hottest), and TjMax - where the CPU starts slowing itself -
+/// or why there is no reading at all.
+pub fn temperature_line(header: &[u64; abi::thermal::HEADER_WORDS], cpus: &[u64]) -> alloc::string::String {
+    if header[0] == abi::thermal::SENSOR_NONE {
+        return alloc::string::String::from("no CPU sensor this system can read (an emulator's CPU, AMD's, or AArch64's)");
+    }
+    let mut parts = alloc::vec::Vec::new();
+    if header[2] != 0 {
+        parts.push(alloc::format!("package {} °C", header[2]));
+    }
+    let mut hottest: Option<(usize, u64)> = None;
+    for (n, &c) in cpus.iter().enumerate() {
+        if c != 0 && hottest.is_none_or(|(_, h)| c > h) {
+            hottest = Some((n, c));
+        }
+    }
+    match hottest {
+        Some((cpu, celsius)) => parts.push(alloc::format!("hottest core {celsius} °C (CPU {cpu} of {})", cpus.len())),
+        None => parts.push(alloc::string::String::from("no core read yet")),
+    }
+    alloc::format!("{}; TjMax {} °C", parts.join(", "), header[1])
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_temperature_line() {
+        use abi::thermal::{SENSOR_INTEL, SENSOR_NONE};
+        assert_eq!(temperature_line(&[SENSOR_NONE, 0, 0, 0], &[]), "no CPU sensor this system can read (an emulator's CPU, AMD's, or AArch64's)");
+        assert_eq!(temperature_line(&[SENSOR_INTEL, 100, 54, 90], &[52, 56, 0, 56]), "package 54 °C, hottest core 56 °C (CPU 1 of 4); TjMax 100 °C");
+        // No package sensor (before Sandy Bridge), and no core read yet.
+        assert_eq!(temperature_line(&[SENSOR_INTEL, 95, 0, 85], &[40]), "hottest core 40 °C (CPU 0 of 1); TjMax 95 °C");
+        assert_eq!(temperature_line(&[SENSOR_INTEL, 100, 0, 90], &[0, 0]), "no core read yet; TjMax 100 °C");
+    }
     use super::*;
     extern crate std;
 
