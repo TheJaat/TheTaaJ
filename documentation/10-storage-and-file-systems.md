@@ -3306,7 +3306,14 @@ A read falls back to the copy, but the bad block stays bad until something write
 
 On the host: `tfstool copies v.img`, then damage a byte of a directory block. `tfstool ls v.img` still lists it; `tfstool fsck v.img` says "mended from its copy"; `tfstool fsck v.img --repair` writes it again, and the next `fsck` is clean. `cargo test` in `taajfs/` damages a directory block, an inode, an index block and an attribute block at once, and reads every file whole.
 
-On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata blocks were read with their copies, and how many were mended. `make scrub64-test` damages two blocks on the host before the boot; `cat` reads the file whole, `scrub` says "2 mended", and the disk checks clean afterwards.
+On TheTaaJ, on a disk with copies, type `scrub`: it says how many metadata blocks were read with their copies, and how many were mended. `make scrub64-test` damages three blocks on the host before the boot. `cat` reads one file whole and mends its two damaged blocks as it reads them, `scrub` mends the third ("1 mended"), and the disk checks clean afterwards.
+
+To try it by hand (`damage-1`), damage a file's block on the host with the machine shut down:
+
+    tfstool copies DISK            # once: the volume keeps copies from now on
+    tfstool damage DISK d/kept.txt # one byte of its inode block flipped; its copy kept
+
+Then boot, and type `scrub`, or read the file. `tfstool damage` refuses a volume without copies (nothing could mend the block) and an encrypted one. It reads the volume to find the file, and TaajFS mends a damaged block as it reads it, on the host too: damaging a second file, or reading it with any tfstool command, mends a block damaged earlier on the way to it, if it lies on that way (the directory above both, say).
 
 ### Read more
 
