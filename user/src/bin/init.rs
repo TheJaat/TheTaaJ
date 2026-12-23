@@ -425,9 +425,9 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
-/// pkgboot's channel while it runs (J102), and /etc/init/enabled's
-/// reader while it reads (sshd-boot-1).
-const WATCHED_OWN: usize = 10;
+/// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
+/// while it reads (sshd-boot-1), and power's profile (K246).
+const WATCHED_OWN: usize = 11;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -1948,6 +1948,15 @@ fn main() -> i64 {
         Err(_) => alloc::string::String::new(),
     };
     let machine = machine.as_str();
+    // The disks' option words a power profile chose (K246/K83's init
+    // half, device-idle-2), before the command line's - whose words come
+    // last and so still win: a hand-written `nvme.apst=off` holds under
+    // any profile. The command line alone until power says a profile; a
+    // disk driver started again gets them at its start too.
+    let profile_line = core::cell::RefCell::new(alloc::string::String::from(line));
+    // The command line under a name of its own: the main loop has a
+    // `line` of its own (a buffer).
+    let command_words = line;
     // The system's disk is the one booted from, where the loader could
     // read what is written on it (K78's boot record): not the first found.
     // A PC started from a stick has a disk of its own inside, and took
@@ -2485,6 +2494,11 @@ fn main() -> i64 {
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
     // power sends, usb receives; both ends kept, so either restarts.
     let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
+    // power's profile to init (device-idle-2's other half): one byte, the
+    // profile's number, whenever it changes - turned here into the disk
+    // drivers' `options`. power sends; init keeps the receiving end, so
+    // either may be started again.
+    let Ok((power_profile_tx, power_profile_rx)) = keeper.pair("power.profile") else { return 2 };
     // usbstorage's requests to name a stick (K78, `usb::disks::Publication`):
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
@@ -2522,7 +2536,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 188] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2655,6 +2669,7 @@ fn main() -> i64 {
         ("usb.serial.link", usb_serial_link),
         ("usb.power.rx", usb_power_rx),
         ("usb.power.tx", usb_power_tx),
+        ("power.profile", power_profile_tx),
         ("usbnet.link", usbnet_link),
         ("usbnet.ping.rx", usbnet_ping_rx),
         ("usbnet.ping.tx", usbnet_ping_tx),
@@ -3172,7 +3187,7 @@ fn main() -> i64 {
             // Its options from the command line first (nvme-apst-1), at
             // every start: `nvme.apst=off`. Only to drivers that read
             // them before the description.
-            send_options(disk_info_tx, disk_driver, line, machine, system_first);
+            send_options(disk_info_tx, disk_driver, &profile_line.borrow(), machine, system_first);
             // The extra disks first (ahci-ports-3), once: the driver reads
             // them until the description comes.
             send_extras(disk_info_tx, ahci_extras.take());
@@ -3620,6 +3635,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
+        // And power's profile (K246).
+        count += 1;
+        watched[count] = power_profile_rx;
+        let profile_index = count;
         // And pkgboot's channel while it runs (J102): it never sends on
         // it, so ready means it has ended - and the channel is let go.
         let pkg_boot = PKG_BOOT.load(core::sync::atomic::Ordering::Relaxed);
@@ -3671,6 +3690,25 @@ fn main() -> i64 {
             // init started again holds (boot64-test's leak check, bug 4).
             if PKG_BOOT.compare_exchange(pkg_boot, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
                 let _ = taaj::close(pkg_boot);
+            }
+            continue;
+        }
+        if index == profile_index {
+            // A profile from power (K246): its disk choices, with the
+            // command line's words after them, to the system disk's
+            // driver if it reads options - nvme and ahci take them at run
+            // time. One byte, a profile's number; anything else dropped.
+            let mut said = [0u8; 8];
+            let Ok((n, count)) = taaj::receive(power_profile_rx, &mut said, &mut []) else { continue };
+            if count == 0 {
+                if let Some(profile) = devices::power::Profile::from_byte(&said[..n]) {
+                    let words = alloc::format!("{} {command_words}", profile.disk_options());
+                    if disk.is_some() && DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
+                        send_options(disk_info_tx, disk_driver, &words, machine, system_first);
+                        println!("[init] the {} profile's disk choices sent to {disk_driver}", profile.name);
+                    }
+                    *profile_line.borrow_mut() = words;
+                }
             }
             continue;
         }
