@@ -571,3 +571,124 @@ fn hid_descriptors_and_commands_byte_for_byte() {
     assert_eq!(designware::scl_counts(133_000, Speed::Fast), (112, 212));
     assert_eq!(designware::scl_counts(100_000, Speed::Standard), (422, 499));
 }
+
+/// The HID specification's boot keyboard (Device Class Definition, B.1):
+/// eight modifier bits, a reserved byte, five LEDs out, six key slots.
+const BOOT_KEYBOARD: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03,
+    0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+];
+
+/// The same keyboard as report 1, with media keys as report 3 (the
+/// consumer page) and an n-key-rollover bitmap as report 2: what LE
+/// keyboards' Report Maps look like.
+fn keyboard_with_ids() -> Vec<u8> {
+    let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01];
+    d.extend_from_slice(&BOOT_KEYBOARD[6..BOOT_KEYBOARD.len() - 1]);
+    d.push(0xC0);
+    // Report 2: modifiers and a bitmap of 0x04..=0x63.
+    d.extend_from_slice(&[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x02, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01]);
+    d.extend_from_slice(&[0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x19, 0x04, 0x29, 0x63, 0x95, 0x60, 0x75, 0x01, 0x81, 0x02, 0xC0]);
+    // Report 3: a 16-bit consumer usage.
+    d.extend_from_slice(&[0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03]);
+    d.extend_from_slice(&[0x75, 0x10, 0x95, 0x01, 0x81, 0x00, 0xC0]);
+    d
+}
+
+#[test]
+fn a_boot_keyboards_report_is_read_as_the_boot_protocol() {
+    let d = Descriptor::parse(BOOT_KEYBOARD).unwrap();
+    assert!(!d.has_ids);
+    // Left Shift and right Alt; A, then Z.
+    let report = [0x42, 0, 0x04, 0x1D, 0, 0, 0, 0];
+    assert_eq!(report::keyboard(&d, &report), Some(report));
+    assert_eq!(report::keyboard(&d, &[0; 8]), Some([0; 8]), "nothing down");
+    // Rollover is said as rollover.
+    assert_eq!(report::keyboard(&d, &[0, 0, 1, 1, 1, 1, 1, 1]), Some([0, 0, 1, 1, 1, 1, 1, 1]));
+    // A slot past the logical range (0x66 > 0x65) is no key.
+    assert_eq!(report::keyboard(&d, &[0, 0, 0x66, 0x05, 0, 0, 0, 0]), Some([0, 0, 0x05, 0, 0, 0, 0, 0]));
+    // Too short: not read.
+    assert_eq!(report::keyboard(&d, &[0, 0, 4]), None);
+    // A mouse is no keyboard.
+    let mouse = Descriptor::parse(MOUSE).unwrap();
+    assert_eq!(report::keyboard(&mouse, &[1, 2, 3, 4]), None);
+}
+
+#[test]
+fn a_keyboard_with_ids_bitmaps_and_media_keys_is_read() {
+    let d = Descriptor::parse(&keyboard_with_ids()).unwrap();
+    assert!(d.has_ids);
+    // Report 1: as the boot one, after its ID.
+    assert_eq!(report::keyboard(&d, &[1, 0x02, 0, 0x0B, 0x0C, 0, 0, 0, 0]), Some([0x02, 0, 0x0B, 0x0C, 0, 0, 0, 0]));
+    // Report 2: Ctrl, and keys 0x04 (bit 0) and 0x28 (Enter, bit 36).
+    let mut bitmap = [0u8; 1 + 1 + 12];
+    bitmap[0] = 2;
+    bitmap[1] = 0x01;
+    bitmap[2] |= 1;
+    bitmap[2 + 36 / 8] |= 1 << (36 % 8);
+    assert_eq!(report::keyboard(&d, &bitmap), Some([0x01, 0, 0x04, 0x28, 0, 0, 0, 0]));
+    // Seven keys down in the bitmap: rollover, the modifiers kept.
+    let mut seven = bitmap;
+    seven[2] = 0x7F;
+    seven[2 + 36 / 8] = 0;
+    assert_eq!(report::keyboard(&d, &seven), Some([0x01, 0, 1, 1, 1, 1, 1, 1]));
+    // Report 3, the media keys: not the keyboard's.
+    assert_eq!(report::keyboard(&d, &[3, 0xE9, 0x00]), None);
+    // An unknown report ID: nothing.
+    assert_eq!(report::keyboard(&d, &[9, 0, 0, 4, 0, 0, 0, 0, 0]), None);
+}
+
+/// A keyboard of one report: `items` after the application's start, its
+/// usage page the keyboard's.
+fn keyboard_of(items: &[u8]) -> Descriptor {
+    let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07];
+    d.extend_from_slice(items);
+    d.push(0xC0);
+    Descriptor::parse(&d).unwrap()
+}
+
+#[test]
+fn six_keys_fit_and_one_key_twice_is_one_key() {
+    let d = Descriptor::parse(BOOT_KEYBOARD).unwrap();
+    // The same key in two slots (a keyboard's bug): once.
+    assert_eq!(report::keyboard(&d, &[0, 0, 4, 4, 5, 0, 0, 0]), Some([0, 0, 4, 5, 0, 0, 0, 0]));
+    // Six keys in a bitmap: all six, no rollover.
+    let ids = Descriptor::parse(&keyboard_with_ids()).unwrap();
+    let mut six = [0u8; 14];
+    six[0] = 2;
+    six[2] = 0x3F;
+    assert_eq!(report::keyboard(&ids, &six), Some([0, 0, 4, 5, 6, 7, 8, 9]));
+}
+
+#[test]
+fn an_arrays_value_is_read_within_both_its_ranges() {
+    // Logical 0..=0x65, usages 0..=0xFF: a slot of 0x70 is past the
+    // logical range.
+    let narrow_logical = keyboard_of(&[0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00]);
+    assert_eq!(report::keyboard(&narrow_logical, &[0x70, 0x05, 0, 0, 0, 0]), Some([0, 0, 0x05, 0, 0, 0, 0, 0]));
+    // Logical 0..=0xFF, usages 0..=0x65: past the usages.
+    let narrow_usages = keyboard_of(&[0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00]);
+    assert_eq!(report::keyboard(&narrow_usages, &[0x70, 0x05, 0, 0, 0, 0]), Some([0, 0, 0x05, 0, 0, 0, 0, 0]));
+    // Logical 1..=0x62 for usages 4..=0x65: a value is counted from the
+    // logical minimum (1 is A, 0 is nothing).
+    let from_one = keyboard_of(&[0x95, 0x02, 0x75, 0x08, 0x15, 0x01, 0x25, 0x62, 0x19, 0x04, 0x29, 0x65, 0x81, 0x00]);
+    assert_eq!(report::keyboard(&from_one, &[0x01, 0x02]), Some([0, 0, 0x04, 0x05, 0, 0, 0, 0]));
+    assert_eq!(report::keyboard(&from_one, &[0x00, 0x00]), Some([0; 8]));
+}
+
+#[test]
+fn constants_and_other_pages_are_no_keys() {
+    // A constant byte with a usage of its own (padding some descriptors
+    // label), then one variable key, A.
+    let padded = keyboard_of(&[0x19, 0x05, 0x29, 0x05, 0x95, 0x01, 0x75, 0x08, 0x81, 0x03, 0x19, 0x04, 0x29, 0x04, 0x75, 0x01, 0x81, 0x02]);
+    assert_eq!(report::keyboard(&padded, &[0xFF, 0x00]), Some([0; 8]), "the constant byte is no B");
+    assert_eq!(report::keyboard(&padded, &[0x00, 0x01]), Some([0, 0, 0x04, 0, 0, 0, 0, 0]));
+    // An array whose usages run from the keyboard page into the next
+    // (four-byte usages 7:0xFE to 8:0x05): not a keyboard's field.
+    let across = keyboard_of(&[0x95, 0x01, 0x75, 0x08, 0x15, 0x00, 0x25, 0x10, 0x1B, 0xFE, 0x00, 0x07, 0x00, 0x2B, 0x05, 0x00, 0x08, 0x00, 0x81, 0x00]);
+    assert_eq!(report::keyboard(&across, &[0x03]), None);
+    // And from the page before into it (6:0xFE to 7:0x05).
+    let into = keyboard_of(&[0x95, 0x01, 0x75, 0x08, 0x15, 0x00, 0x25, 0x10, 0x1B, 0xFE, 0x00, 0x06, 0x00, 0x2B, 0x05, 0x00, 0x07, 0x00, 0x81, 0x00]);
+    assert_eq!(report::keyboard(&into, &[0x06]), None);
+}

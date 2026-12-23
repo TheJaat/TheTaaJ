@@ -26,7 +26,14 @@
 //!     Connections only), the user shown or asked what the pairing needs
 //!     through the Pair request's answers; the bonds, kept for the run
 //!     (across boots: bt-bond-1). The passkey is never written to the log:
-//!     only to the one who asked to pair.
+//!     only to the one who asked to pair;
+//!   - an LE device paired or secured with its bond: HID over GATT read
+//!     on it (`bluetooth::hogp`, bt-hogp-1). A keyboard's reports become
+//!     keys as a USB keyboard's do in usbhid (`hid::report::keyboard`,
+//!     `input::usb::BootKeyboard`, the PS/2 decoder), to the keys'
+//!     channel and the display. Only a link paired with a passkey (or a
+//!     comparison) types: one paired with Just Works is closed. A device
+//!     without a HID keyboard is closed too (nothing else is driven yet).
 //!
 //! Started again, it says `Hello` and `usbbt` announces each radio again;
 //! when `usbbt` starts again, its `Hello` makes this forget every radio.
@@ -36,12 +43,15 @@
 //!   1  pings from init (abi::PING)
 //!   2  requests on "bluetooth"
 //!   3  requests on "bluetooth.admin"
+//!   4  the keys' channel: LE keyboards' bytes (send only)
+//!   5  the display's channel: their key codes (send only)
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use bluetooth::l2cap::{self, Engine, Out, Policy, Security};
 use bluetooth::link::{self, Channel, Host, ACL_KEPT_MAX};
@@ -49,10 +59,14 @@ use bluetooth::policy::{self, Act};
 use bluetooth::{ev, found_in, merge, op, Controller, Event, Found, Info, Printable, EVENT_MAX};
 use core::fmt::Write;
 use bluetooth::le::{self, Central, Do, Stored, Why};
+use bluetooth::hogp;
 use bluetooth::smp;
+use hid::report::{self as hid_report, Descriptor};
+use input::usb::{BootKeyboard, Repeat};
+use input::{evdev, terminal_bytes, Decoder};
 use protocols::bluetooth as proto;
 use protocols::bluetooth_admin as admin;
-use taaj::{println, Error, Handle};
+use taaj::{keys, println, Error, Handle};
 use usb::class::Place;
 
 taaj::program!(main);
@@ -633,7 +647,17 @@ fn put(out: Out, info: &Info, le: bool, queue: &mut Queue) {
 /// What the central asks, done: commands to the radio, PDUs and
 /// security to L2CAP, and the user told through the Pair request's
 /// answer (`pairing`).
-fn act<T: bluetooth::Transport>(d: Do, controller: &mut Controller<T>, engine: &mut Engine, queue: &mut Queue, info: &Info, now: u64, pairing: &mut Option<Handle>) {
+#[allow(clippy::too_many_arguments)]
+fn act<T: bluetooth::Transport>(
+    d: Do,
+    controller: &mut Controller<T>,
+    engine: &mut Engine,
+    queue: &mut Queue,
+    info: &Info,
+    now: u64,
+    pairing: &mut Option<Handle>,
+    keyboards: &mut Keyboards,
+) {
     match d {
         Do::Command { opcode, parameters } => {
             if let Err(why) = controller.send(opcode, parameters) {
@@ -646,7 +670,16 @@ fn act<T: bluetooth::Transport>(d: Do, controller: &mut Controller<T>, engine: &
         Do::AllowPairing { handle, on } => {
             engine.allow_pairing(handle, on);
         }
-        Do::Security { handle, security } => engine.set_security(handle, security, now, &mut |o| put(o, info, true, queue)),
+        Do::Security { handle, security } => {
+            engine.set_security(handle, security, now, &mut |o| put(o, info, true, queue));
+            if security == Security::None {
+                // Its encryption lost: the central closes the link; its
+                // keyboard, if any, is let go of now.
+                keyboards.end(handle, engine);
+            } else {
+                keyboards.security(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            }
+        }
         Do::Show(value) => {
             let mut text = String::new();
             let _ = write!(text, "{value:06}");
@@ -664,6 +697,8 @@ fn act<T: bluetooth::Transport>(d: Do, controller: &mut Controller<T>, engine: &
             let _ = writeln!(text, "paired with {} ({}){}", address_text(&peer), method_text(bond.method), if bond.bonding { "; bonded" } else { "" });
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
+            let security = if bond.authenticated { Security::Authenticated } else { Security::Encrypted };
+            keyboards.start(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
         }
         Do::Secured { handle, peer, authenticated } => {
             let mut text = String::new();
@@ -675,12 +710,255 @@ fn act<T: bluetooth::Transport>(d: Do, controller: &mut Controller<T>, engine: &
             );
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
+            let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
+            keyboards.start(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
         }
         Do::Failed { peer, why } => {
             let text = why_text(why);
             println!("[btd] {}: {}", address_text(&peer), text.trim_end());
             reply(pairing.take(), FAILED, &text);
         }
+    }
+}
+
+/// The most LE keyboards typed with at once.
+const KEYBOARDS: usize = 4;
+
+/// What a keyboard's reports are made into keys with.
+struct Typing {
+    /// Its Report Map, read; None for the boot protocol (or not yet).
+    map: Option<Box<Descriptor>>,
+    boot: bool,
+    keyboard: BootKeyboard,
+    decoder: Decoder,
+    repeat: Repeat,
+}
+
+/// An LE keyboard: HID over GATT's client on its link (bt-hogp-1).
+struct Board {
+    handle: u16,
+    client: hogp::Client,
+    typing: Typing,
+    /// Its link's security, as L2CAP has it.
+    security: Security,
+}
+
+/// The LE keyboards, and where their keys go (the keys' channel and the
+/// display, as every keyboard driver's do).
+struct Keyboards {
+    boards: [Option<Box<Board>>; KEYBOARDS],
+    keys: Option<keys::Out>,
+}
+
+/// One key going down or up, as usbhid's: through the PS/2 decoder, out
+/// as terminal bytes and (not a repeat) as the key's code.
+fn press(decoder: &mut Decoder, keys: &mut Option<keys::Out>, events: bool, code: u16, pressed: bool) {
+    let Some(out) = keys else { return };
+    let Some((bytes, length)) = evdev::scancode(code, pressed) else { return };
+    for &byte in &bytes[..length] {
+        let Some(event) = decoder.feed(byte) else { continue };
+        if events {
+            out.code(code, event.pressed);
+        }
+        if let Some(text) = terminal_bytes(event, decoder.control_held(), decoder.alt_held()) {
+            out.bytes(text.as_bytes());
+        }
+    }
+}
+
+/// What a keyboard's client says, done: PDUs to its link, reports to
+/// keys. Sets `close` to the reason its link is to be closed with.
+#[allow(clippy::too_many_arguments)]
+fn board_out(
+    o: hogp::Out,
+    handle: u16,
+    security: Security,
+    typing: &mut Typing,
+    close: &mut Option<u8>,
+    engine: &mut Engine,
+    queue: &mut Queue,
+    info: &Info,
+    keys: &mut Option<keys::Out>,
+) {
+    match o {
+        hogp::Out::Send(pdu) => {
+            engine.send_fixed(handle, l2cap::CID_ATT, pdu, &mut |o| put(o, info, true, queue));
+        }
+        // Pairing, or the bond, gave what it gave: a keyboard paired
+        // without a passkey (Just Works) is never raised to more, and
+        // types nothing (CVE-2023-45866's keyboards).
+        hogp::Out::NeedsSecurity(wanted) if security < wanted => {
+            println!(
+                "[btd] link {handle:#x}: a keyboard must be paired with a passkey; this one was not (bt forget it, then bt pair it again): closed"
+            );
+            *close = Some(le::AUTHENTICATION_FAILURE);
+        }
+        hogp::Out::NeedsSecurity(_) => {}
+        hogp::Out::Ready(k) => {
+            if k.boot {
+                typing.boot = true;
+                println!("[btd] link {handle:#x}: a keyboard (the boot protocol), typing");
+                return;
+            }
+            match Descriptor::parse(k.report_map) {
+                Ok(d) if d.applications().any(|a| a == hid_report::KEYBOARD) => {
+                    println!("[btd] link {handle:#x}: a keyboard ({} bytes of Report Map), typing", k.report_map.len());
+                    typing.map = Some(Box::new(d));
+                }
+                Ok(_) => {
+                    println!("[btd] link {handle:#x}: a HID device, not a keyboard: not driven, closed");
+                    *close = Some(le::TERMINATED);
+                }
+                Err(why) => {
+                    println!("[btd] link {handle:#x}: its Report Map is not read ({why:?}): closed");
+                    *close = Some(le::TERMINATED);
+                }
+            }
+        }
+        hogp::Out::Report(report) => {
+            let boot = if typing.boot {
+                report.get(..8).map(|r| {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(r);
+                    b
+                })
+            } else {
+                typing.map.as_deref().and_then(|d| hid_report::keyboard(d, report))
+            };
+            let Some(boot) = boot else { return };
+            let Typing { keyboard, decoder, repeat, .. } = typing;
+            keyboard.feed(&boot, |code, pressed| press(decoder, keys, true, code, pressed));
+            repeat.held(keyboard.held(), taaj::ticks());
+        }
+        hogp::Out::Failed(why) => {
+            println!("[btd] link {handle:#x}: HID over GATT failed ({why:?}): closed");
+            *close = Some(le::TERMINATED);
+        }
+    }
+}
+
+impl Keyboards {
+    fn board(&mut self, handle: u16) -> Option<&mut Board> {
+        self.boards.iter_mut().flatten().find(|b| b.handle == handle).map(|b| &mut **b)
+    }
+
+    /// A link paired or secured: its HID service read, if it has one.
+    /// `close(handle, reason)` for a link that is to be closed.
+    #[allow(clippy::too_many_arguments)]
+    fn start(&mut self, handle: u16, security: Security, now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) {
+        if let Some(board) = self.board(handle) {
+            // Secured again (a key refresh): the client goes on.
+            board.security = security;
+            return self.security(handle, security, now, engine, queue, info, close);
+        }
+        let Some(place) = self.boards.iter_mut().find(|b| b.is_none()) else {
+            println!("[btd] link {handle:#x}: {KEYBOARDS} keyboards already: not read");
+            return;
+        };
+        if !engine.att_client(handle, true) {
+            return;
+        }
+        let config = hogp::Config { mtu: bluetooth::att::MTU_MAX, needs: Security::Authenticated };
+        let typing = Typing { map: None, boot: false, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new() };
+        let board = place.insert(Box::new(Board { handle, client: hogp::Client::new(config, security), typing, security }));
+        let mut reason = None;
+        let Board { client, typing, .. } = &mut **board;
+        let keys = &mut self.keys;
+        client.start(ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
+        if let Some(reason) = reason {
+            self.end(handle, engine);
+            close(handle, reason);
+        }
+    }
+
+    /// An ATT PDU from `handle`'s peer.
+    #[allow(clippy::too_many_arguments)]
+    fn receive(&mut self, handle: u16, pdu: &[u8], now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) {
+        let keys = &mut self.keys;
+        let Some(board) = self.boards.iter_mut().flatten().find(|b| b.handle == handle) else { return };
+        let mut reason = None;
+        let Board { client, typing, security, .. } = &mut **board;
+        let security = *security;
+        client.receive(pdu, ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
+        if let Some(reason) = reason {
+            self.end(handle, engine);
+            close(handle, reason);
+        }
+    }
+
+    /// `handle`'s link's security changed.
+    #[allow(clippy::too_many_arguments)]
+    fn security(&mut self, handle: u16, security: Security, now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) {
+        let keys = &mut self.keys;
+        let Some(board) = self.boards.iter_mut().flatten().find(|b| b.handle == handle) else { return };
+        board.security = security;
+        let mut reason = None;
+        let Board { client, typing, .. } = &mut **board;
+        client.security(security, ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
+        if let Some(reason) = reason {
+            self.end(handle, engine);
+            close(handle, reason);
+        }
+    }
+
+    /// The clients' timeouts, and held keys' repeats; when to look next
+    /// for a repeat.
+    fn tick(&mut self, now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        for slot in 0..KEYBOARDS {
+            let keys = &mut self.keys;
+            let Some(board) = &mut self.boards[slot] else { continue };
+            let handle = board.handle;
+            let security = board.security;
+            let mut reason = None;
+            let Board { client, typing, .. } = &mut **board;
+            client.tick(ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
+            if let Some(code) = typing.repeat.due(now) {
+                // A repeat: bytes again, no new key event (the display
+                // repeats held keys itself, K116).
+                press(&mut typing.decoder, keys, false, code, true);
+            }
+            if let Some(at) = typing.repeat.next() {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+            if let Some(reason) = reason {
+                self.end(handle, engine);
+                close(handle, reason);
+            }
+        }
+        next
+    }
+
+    /// `handle`'s keyboard let go of: its keys still down said up (nobody
+    /// else will), its client gone.
+    fn end(&mut self, handle: u16, engine: &mut Engine) {
+        let keys = &mut self.keys;
+        let Some(slot) = self.boards.iter_mut().find(|b| b.as_ref().is_some_and(|b| b.handle == handle)) else { return };
+        if let Some(mut board) = slot.take() {
+            let Typing { keyboard, decoder, .. } = &mut board.typing;
+            keyboard.let_go(|code, pressed| press(decoder, keys, true, code, pressed));
+            engine.att_client(handle, false);
+            let c = board.client.counts();
+            if c != Default::default() {
+                println!("[btd] link {handle:#x}: HID over GATT {c:?}");
+            }
+        }
+    }
+
+    /// What is held for a lagging reader, tried again.
+    fn flush(&mut self) {
+        if let Some(keys) = &mut self.keys {
+            keys.flush();
+        }
+    }
+}
+
+/// Closes `handle`'s link with `reason`.
+fn disconnect<T: bluetooth::Transport>(controller: &mut Controller<T>, handle: u16, reason: u8) {
+    let mut parameters = [reason; 3];
+    parameters[..2].copy_from_slice(&handle.to_le_bytes());
+    if let Err(why) = controller.send(op::DISCONNECT, &parameters) {
+        println!("[btd] link {handle:#x}: Disconnect was not sent: {why}");
     }
 }
 
@@ -699,7 +977,14 @@ fn failure_text(why: impl core::fmt::Display) -> String {
 }
 
 /// Drives the radio `host` talks to until it is gone or fails.
-fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>; FOUND], mut requests: Requests, bonds: &mut [Option<Stored>; le::BONDS]) -> Ending {
+fn drive(
+    host: &mut Host<Link>,
+    radios: &mut Radios,
+    found: &mut [Option<Found>; FOUND],
+    mut requests: Requests,
+    bonds: &mut [Option<Stored>; le::BONDS],
+    keyboards: &mut Keyboards,
+) -> Ending {
     let radio = host.radio;
     let mut controller = match Controller::start(&mut *host) {
         Ok(controller) => controller,
@@ -747,7 +1032,7 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
     // The central's asks, done (`act`), at each call.
     macro_rules! out {
         ($now:expr) => {
-            &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing)
+            &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
         };
     }
     let mut next_tick = taaj::ticks() + 50;
@@ -756,6 +1041,8 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
     let ending = 'drive: loop {
         let now = taaj::ticks();
         let mut busy = false;
+        // Keys a lagging reader did not take, first.
+        keyboards.flush();
         // Events: devices found, links, what the defaults answer.
         while let Some(n) = controller.next_event(&mut event_bytes) {
             busy = true;
@@ -810,6 +1097,7 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
                 }
                 Act::LinkDown { handle, reason } => {
                     let le = credits.is_le(handle);
+                    keyboards.end(handle, &mut engine);
                     engine.link_down(handle, &mut |o| put(o, &info, le, &mut queue));
                     central.link_down(handle, out!(now));
                     credits.gone(handle);
@@ -855,10 +1143,15 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
                 Some((handle, l2cap::CID_SMP, length)) => {
                     central.smp(handle, &fixed[..length], ms(now), &mut random, out!(now));
                 }
-                // Attributes: no client reads them yet (bt-hogp-1).
+                // Attributes: a keyboard's (bt-hogp-1).
+                Some((handle, l2cap::CID_ATT, length)) => {
+                    keyboards.receive(handle, &fixed[..length], now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
+                }
                 _ => {}
             }
         }
+        // Keyboards' timeouts and held keys' repeats, each turn.
+        let repeat_at = keyboards.tick(now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
         if now >= next_tick {
             central.tick(ms(now), out!(now));
             engine.tick(now, &mut |o| {
@@ -983,7 +1276,13 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
         // Nothing to do: wait for the link, a ping, a request, or the
         // next deadline.
         let (waiting, length, pings_at) = controller.transport().channel.waiting(requests);
-        let deadline = search.as_ref().map_or(next_tick, |s| s.end.min(next_tick));
+        let mut deadline = search.as_ref().map_or(next_tick, |s| s.end.min(next_tick));
+        if let Some(at) = repeat_at {
+            deadline = deadline.min(at);
+        }
+        if keyboards.keys.as_ref().is_some_and(|k| k.waiting()) {
+            deadline = deadline.min(now + 1);
+        }
         match taaj::object_wait_until(&waiting[..length], deadline) {
             Ok(Some(n)) if Some(n) == pings_at => controller.transport().channel.answer_pings(),
             Ok(_) => {}
@@ -1001,6 +1300,9 @@ fn drive(host: &mut Host<Link>, radios: &mut Radios, found: &mut [Option<Found>;
         reply(running.answer, FAILED, "the radio is gone\n");
     }
     reply(pairing.take(), FAILED, "the radio is gone\n");
+    for handle in keyboards.boards.iter().flatten().map(|b| b.handle).collect::<alloc::vec::Vec<_>>() {
+        keyboards.end(handle, &mut engine);
+    }
     keep_bonds(&central, bonds);
     let (acl_dropped, dropped, events_dropped) = (controller.transport().acl_dropped, controller.transport().dropped, controller.events_dropped);
     if acl_dropped > 0 || dropped > 0 || events_dropped > 0 {
@@ -1020,6 +1322,10 @@ fn main() -> i64 {
     };
     let mut link = Link { channel, pings: taaj::startup_handle(1), closed: false };
     let requests = Requests { plain: taaj::startup_handle(2), admin: taaj::startup_handle(3) };
+    // LE keyboards' keys (bt-hogp-1): bytes to the shell, codes to the
+    // display, as every keyboard driver's.
+    let keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
+    let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys };
     if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
     }
@@ -1044,7 +1350,7 @@ fn main() -> i64 {
                 r.state = State::Driven;
             }
             let mut host = Host::new(link, next.radio);
-            let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds);
+            let ending = drive(&mut host, &mut radios, &mut found, requests, &mut bonds, &mut keyboards);
             if let (Ending::Failed, Some(r)) = (ending, radios.get(next.radio)) {
                 r.state = State::Failed;
             }

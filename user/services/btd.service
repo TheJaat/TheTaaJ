@@ -12,5 +12,9 @@ serves bluetooth bluetooth.out send
 # Its administration (bt-le-1): pairing and the bonds, for bt.
 grant bluetooth.admin.in receive
 serves bluetooth.admin bluetooth.admin.out send
+# LE keyboards' keys (bt-hogp-1), as usbhid's: bytes to the shell,
+# codes to the display.
+grant keys.out send
+grant display.tx send
 watch btd.ping.tx ping 200
 priority watched
