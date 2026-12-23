@@ -4542,7 +4542,12 @@ fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
         println!("[init] /etc/init/enabled not read: no channel - no when-asked service started at boot");
         return None;
     };
-    match taaj::thread::spawn_with(64 * 1024, move || {
+    // 256 KiB, as fs's own threads (m5-boot-1, bug 13): a file request
+    // keeps the request and its answer on the stack, 16 KiB each, under
+    // the reader's own frames - 64 KiB left too little, and one more
+    // buffer on that path (the in-place probe) ran this thread past its
+    // stack's end, init killed by a page fault at every boot.
+    match taaj::thread::spawn_with(256 * 1024, move || {
         let said = enabled_text(files);
         let _ = taaj::send(tell, &said, &[]);
         let _ = taaj::close(tell);

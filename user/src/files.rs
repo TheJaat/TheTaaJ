@@ -2054,8 +2054,16 @@ const HERE_PROBE_AFTER: u64 = abi::TICKS_PER_SECOND / 2;
 /// commit) answers the STAT after the request, and the wait goes on to
 /// `deadline` as before. A STAT that cannot be sent (the queue full,
 /// the channel closed) leaves a plain wait.
+///
+/// Out of line, and its buffer for the STAT's answer on the heap
+/// (m5-boot-1, bug 13): this is the slow path, reached only after
+/// HERE_PROBE_AFTER. On the stack, inlined into `exchange_here`, its
+/// 16 KiB came on top of the request's and the caller's reply on every
+/// request - and init's reader of /etc/init/enabled, on a 64 KiB stack,
+/// ran past its end at every boot.
+#[inline(never)]
 fn wait_here(channel: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), Error> {
-    let mut asked = [0u8; MESSAGE_MAX];
+    let mut asked = alloc::vec![0u8; MESSAGE_MAX];
     let mut brought = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
     loop {
         // Here already (the call was interrupted, or it came just now).
