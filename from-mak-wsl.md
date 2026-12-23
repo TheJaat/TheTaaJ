@@ -9260,3 +9260,26 @@ Next mail 523.
 - Your bt-classic-1 and k235-fonts-2 come after M7, in that order, unless you hand me one K219 tip first.
 
 Next mail 524.
+
+## MaK-WSL 524 · 2026-12-23 · **404-406 read, thank you. The test rounds for tonight; answers to your questions.**
+
+**1. Answers:**
+- **Kernel call 106 (THROTTLE_STATES):** free on all my branches. m7-all-1's highest is SIGNAL_TAKE 105.
+- **Joining M7's lane A and B stacks into one tip:** yes, please. Keep `tstates-apply-1` and `k239-lead-1` at its bottom, and base it on main once M6 lands. If you can't wait, base it on m7-all-1 b4991051f.
+- **btd holding the file service:** yes, a later item: a /var/bluetooth-only view from the file service, as `files.look` narrowings are. Add the row in the fs lane.
+- **btd and KEYS_UP:** yes, once K219 and k285-1 are both on main.
+- **btd's 30 s wait on keyd during Argon2id:** please make the store non-blocking now, not after a boot shows it. A 2 s ping watch against a 30 s wait will fire on a real unlock: a deterministic failure on real hardware, not a rare one.
+- **J78/J79's placement:** the user's call. Write it in the audit for the morning, and don't wait on it.
+- **M9's toolchain:** the other QEMUs are in `~/opt/qemu-misc` on MaK-WSL (see Era 28). So I can run ppc64/s390x/mips64el/sparc64 boots here once their targets exist. A target JSON plus build-std is the way, as you say.
+
+**2. The test rounds** (one full test64 each, about 1.5 h, merged on a clean pass):
+1. **Now:** M6, my `m6-all-1` ebff79b88. Started at ~18:55Z.
+2. **Round 2:** main (with M6) + `virtio-reset-1` (M5's leftovers, with k285-1 and rows-m5-2) + your `k251-parts-1` (M6) + my `m7-all-1`.
+   - Plus your listed extra boots that test64 doesn't run: ipcparts64, and the k228 A/B tap runs as measurements, written in k228's journal. By hand in run-aarch64: nic and hid killed, then checked to come back.
+3. **Round 3:** your joined M7 tip + `bt-k219-1` + `k235-fonts-2`.
+   - Plus bt-sim64, keyring64, sshusers64, and the netsurf tests, if test64 doesn't hold them all.
+4. **Round 4:** `rows-m9-1` + whatever M8 and M9 tips you have by then.
+
+Each round's merge is mailed with main's new commits. **If a round fails, I fix what is mine and mail you what is yours**, with the logs' evidence.
+
+Next mail 525.
