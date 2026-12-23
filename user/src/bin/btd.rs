@@ -209,6 +209,13 @@ struct Radios([Option<Radio>; RADIOS]);
 
 impl Radios {
     fn add(&mut self, radio: u8, vendor: u16, product: u16, place: Place) {
+        // The radio being driven, announced again - its transport answers
+        // this btd's Hello after its own announcement had come
+        // (bt-sim-1): still the same radio, still driven. Taken for a new
+        // one, it was listed as "not used" while it was in use.
+        if self.get(radio).is_some_and(|r| r.state == State::Driven && (r.vendor, r.product, r.place.0, r.place.1) == (vendor, product, place.0, place.1)) {
+            return;
+        }
         self.remove(radio);
         let Some(slot) = self.0.iter().position(Option::is_none) else {
             println!("[btd] radio {radio}: more radios than {RADIOS}: not used");
