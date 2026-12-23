@@ -361,6 +361,8 @@ fn main() -> i64 {
     // Where the keys go - held, not dropped, when their reader's queue
     // is full (K?-lost-key).
     let mut out = keys::Out::new("kbd", output, pointer_out);
+    // What a life before this one left held down is up (K285).
+    out.keys_up();
     let mut early = early.bytes.into_iter().take(early.count);
     loop {
         // Keys that did not fit before, first: older keys go first.

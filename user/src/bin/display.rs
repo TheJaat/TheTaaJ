@@ -93,7 +93,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use input::access::{Access, Out as AccessOut};
 use input::held::{Held, Sent};
-use input::keyboard::{Keyboard, Press};
+use input::keyboard::{Keyboard, KeysDown, Press};
 use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
 use input::pointer::Acceleration;
 use input::Layout;
@@ -1035,6 +1035,9 @@ struct Server {
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
+    /// The keys the drivers said are down, before sticky, slow and mouse
+    /// keys (K285): let go of when a driver starts (`keys_up`).
+    driver_keys: KeysDown,
     /// Sticky keys and slow keys (K127, access-keys-1), in front of the
     /// keyboard: both off unless turned on (`display sticky on`,
     /// `display slowkeys on`, a window's Setting, five Shift presses, the
@@ -1352,8 +1355,26 @@ impl Server {
     /// and slow keys (K127: unchanged while both are off), then the
     /// keyboard (a keyboard's own repeats dropped), then told.
     fn key_code(&mut self, code: u16, down: bool, now: u64) {
+        self.driver_keys.key(code, down);
         let outs = self.access.key(code, down, now);
         self.access_outs(outs, now);
+    }
+
+    /// A keyboard's driver has just started (`abi::display::KEYS_UP`,
+    /// K285): each key a driver said was down comes up, as if its up had
+    /// come - to the window that heard its down, its repeat ended, sticky
+    /// and slow keys told. The life before that driver's ended without
+    /// saying them.
+    fn keys_up(&mut self, now: u64) {
+        let mut held = core::mem::take(&mut self.driver_keys);
+        let mut count = 0;
+        held.take_all(|code| {
+            self.key_code(code, false, now);
+            count += 1;
+        });
+        if count > 0 {
+            println!("[display] a keyboard's driver started: {count} keys held let go");
+        }
     }
 
     /// What sticky and slow keys passed on: each key through the
@@ -4833,6 +4854,7 @@ fn main() -> i64 {
         modifiers: 0,
         key_mode: false,
         keyboard: Keyboard::new(),
+        driver_keys: KeysDown::new(),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
         key_window: [0; KEY_CODES],
@@ -4917,7 +4939,10 @@ fn main() -> i64 {
     if early.count > 0 || early.lost > 0 {
         let now = taaj::ticks();
         for &(code, down) in &early.keys[..early.count] {
-            server.key_code(code, down, now);
+            match down {
+                abi::display::KEYS_UP => server.keys_up(now),
+                _ => server.key_code(code, down == 1, now),
+            }
         }
         println!("[display] {} key events from before the screen was set up taken, {} lost", early.count, early.lost);
     }
@@ -5376,7 +5401,9 @@ const EARLY_KEY_EVENTS: usize = 128;
 /// The keys that came before the display's INFO: those typed while the
 /// display before this one had stopped (K?-replaced-display-keys).
 struct EarlyKeys {
-    keys: [(u16, bool); EARLY_KEY_EVENTS],
+    /// Each a KEY's code and last byte: 1 down, 0 up, or KEYS_UP
+    /// (K285), let go of in order with the rest.
+    keys: [(u16, u8); EARLY_KEY_EVENTS],
     count: usize,
     /// Past EARLY_KEY_EVENTS: counted, and said.
     lost: usize,
@@ -5384,7 +5411,7 @@ struct EarlyKeys {
 
 impl Default for EarlyKeys {
     fn default() -> Self {
-        EarlyKeys { keys: [(0, false); EARLY_KEY_EVENTS], count: 0, lost: 0 }
+        EarlyKeys { keys: [(0, 0); EARLY_KEY_EVENTS], count: 0, lost: 0 }
     }
 }
 
@@ -5393,11 +5420,12 @@ impl EarlyKeys {
     /// pointer, what the shell asked of the display that stopped) not.
     fn keep(&mut self, message: &[u8]) {
         if let [abi::display::KEY, low, high, down] = *message {
-            if down > 1 {
+            let keys_up = [low, high, down] == [0, 0, abi::display::KEYS_UP];
+            if down > 1 && !keys_up {
                 return;
             }
             if self.count < EARLY_KEY_EVENTS {
-                self.keys[self.count] = (u16::from_le_bytes([low, high]), down == 1);
+                self.keys[self.count] = (u16::from_le_bytes([low, high]), down);
                 self.count += 1;
             } else {
                 self.lost += 1;
@@ -5541,6 +5569,10 @@ impl Server {
             [abi::display::KEY, low, high, down] if down <= 1 => {
                 self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
                 // The keypad's moves and clicks with mouse keys on (K127).
+                self.mouse_keys_flush(mouse, batch);
+            }
+            [abi::display::KEY, 0, 0, abi::display::KEYS_UP] => {
+                self.keys_up(taaj::ticks());
                 self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),

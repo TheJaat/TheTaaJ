@@ -417,6 +417,8 @@ fn main() -> i64 {
     }
 
     let mut out = keys::Out::new("hid", keys_out, Some(pointer_out));
+    // What a life before this one left held down is up (K285).
+    out.keys_up();
     loop {
         // Keys that did not fit before, first: older keys go first.
         out.flush();

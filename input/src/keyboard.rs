@@ -160,10 +160,113 @@ impl Keyboard {
     }
 }
 
+/// The keys the drivers said are down, as they said them (K285): before
+/// sticky, slow and mouse keys, which may hold a key back or take it, so
+/// that `Keyboard`'s own set would miss some. When a driver starts again
+/// (`abi::display::KEYS_UP`) the display lets go of each one here, as if
+/// its up had come - through every layer, as a real up goes.
+pub struct KeysDown {
+    down: [u64; KEYS / 64],
+}
+
+impl Default for KeysDown {
+    fn default() -> KeysDown {
+        KeysDown::new()
+    }
+}
+
+impl KeysDown {
+    pub const fn new() -> KeysDown {
+        KeysDown { down: [0; KEYS / 64] }
+    }
+
+    /// A driver's KEY: `code` went down or up. Codes past KEY_MAX are
+    /// not kept (`Keyboard::key` drops them too).
+    pub fn key(&mut self, code: u16, down: bool) {
+        let index = usize::from(code);
+        if index >= KEYS {
+            return;
+        }
+        if down {
+            self.down[index / 64] |= 1 << (index % 64);
+        } else {
+            self.down[index / 64] &= !(1 << (index % 64));
+        }
+    }
+
+    pub fn is_down(&self, code: u16) -> bool {
+        let code = usize::from(code);
+        code < KEYS && self.down[code / 64] & (1 << (code % 64)) != 0
+    }
+
+    /// Every key down, lowest code first, given to `up` - and none down
+    /// any more.
+    pub fn take_all(&mut self, mut up: impl FnMut(u16)) {
+        let down = core::mem::replace(&mut self.down, [0; KEYS / 64]);
+        for (word, bits) in down.iter().enumerate() {
+            let mut bits = *bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                up((word * 64 + bit) as u16);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::usb::{REPEAT_DELAY, REPEAT_INTERVAL};
+
+    /// Every code `take_all` gives, in order.
+    fn all_up(keys: &mut KeysDown) -> Vec<u16> {
+        let mut out = Vec::new();
+        keys.take_all(|code| out.push(code));
+        out
+    }
+
+    #[test]
+    fn keys_down_gives_every_held_key_up_once() {
+        let mut keys = KeysDown::new();
+        assert!(all_up(&mut keys).is_empty());
+        // Codes at each word's edges, and the last kept one.
+        for code in [0, 63, 64, 127, 128, 0x2FF, 30] {
+            keys.key(code, true);
+        }
+        keys.key(127, false);
+        // A second down changes nothing; past KEY_MAX is not kept.
+        keys.key(30, true);
+        keys.key(0x300, true);
+        keys.key(u16::MAX, true);
+        assert!(keys.is_down(30) && !keys.is_down(127) && !keys.is_down(0x300));
+        assert_eq!(all_up(&mut keys), [0, 30, 63, 64, 128, 0x2FF]);
+        // Taken: nothing down now, and nothing given a second time.
+        assert!(!keys.is_down(30));
+        assert!(all_up(&mut keys).is_empty());
+    }
+
+    /// The display's path for a driver restarted with a key held: the
+    /// key's repeat stops, and its next press is a press, not dropped as
+    /// the keyboard's own repeat (usbtwo64-test's lost Enter, K285).
+    #[test]
+    fn a_held_key_let_go_stops_repeating_and_presses_again() {
+        let mut keyboard = Keyboard::new();
+        let mut keys = KeysDown::new();
+        const J: u16 = 36;
+        keys.key(J, true);
+        assert!(keyboard.key(J, true, 0).is_some());
+        assert!(keyboard.due(REPEAT_DELAY).is_some_and(|press| press.repeat));
+        // The driver restarts: its up never came.
+        let mut ups = Vec::new();
+        keys.take_all(|code| ups.push(keyboard.key(code, false, REPEAT_DELAY + 1)));
+        assert_eq!(ups.len(), 1);
+        assert!(ups[0].is_some_and(|press| !press.down && press.code == J));
+        assert_eq!(keyboard.next(), None);
+        assert_eq!(keyboard.due(REPEAT_DELAY + 10 * REPEAT_INTERVAL), None);
+        // Pressed again: a press.
+        assert!(keyboard.key(J, true, REPEAT_DELAY + 20 * REPEAT_INTERVAL).is_some_and(|press| press.down && !press.repeat));
+    }
 
     const SHIFT: u16 = 42;
     const CONTROL: u16 = 29;
