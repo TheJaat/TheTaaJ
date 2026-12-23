@@ -95,9 +95,55 @@ struct SwapSession {
     pager: crate::Handle,
     /// The next piece's key: each is new in the session.
     next_key: u64,
-    /// swapd could not be had (no "swap", no answer, refused): not asked
+    /// swapd will not be had (no "swap" given, or it refused): not asked
     /// again - the heap reserves memory as it always has.
     off: bool,
+    /// swapd could not be had just now (no answer in ANSWER_WAIT, gone
+    /// while it restarts, full): not asked again before this tick (0:
+    /// not waiting). Before K293 that was off for good, so a program
+    /// started while swapd was slow never got a swapped heap.
+    again_at: u64,
+    /// The wait before the next ask, doubled at each failure from
+    /// AGAIN_FIRST up to AGAIN_MOST; back to the first when one works.
+    again_wait: u64,
+}
+
+/// The first wait before swapd is asked again after it could not be had
+/// (K293): 10 s, then twice as long each time, up to 10 minutes. Each
+/// ask may wait ANSWER_WAIT under the heap's lock, so not often.
+const AGAIN_FIRST: u64 = 10 * abi::TICKS_PER_SECOND;
+const AGAIN_MOST: u64 = 600 * abi::TICKS_PER_SECOND;
+
+/// Why swapd could not be had: for good, or for now (K293).
+enum NotHad {
+    ForGood,
+    ForNow,
+}
+
+impl NotHad {
+    /// An error from asking swapd: lasting (it refused the request, or
+    /// the name is not given) or passing (no answer in time, swapd gone
+    /// - restarted on the same name - or out of room).
+    fn of(error: crate::Error) -> NotHad {
+        match error {
+            crate::Error::TimedOut | crate::Error::PeerClosed | crate::Error::OutOfMemory | crate::Error::Interrupted => NotHad::ForNow,
+            _ => NotHad::ForGood,
+        }
+    }
+}
+
+impl SwapSession {
+    /// swapd not had: off for good, or until `again_at`.
+    fn not_had(&mut self, why: NotHad) {
+        match why {
+            NotHad::ForGood => self.off = true,
+            NotHad::ForNow => {
+                let wait = self.again_wait.clamp(AGAIN_FIRST, AGAIN_MOST);
+                self.again_at = crate::ticks().saturating_add(wait).max(1);
+                self.again_wait = (wait * 2).min(AGAIN_MOST);
+            }
+        }
+    }
 }
 
 struct UserHeap {
@@ -129,7 +175,7 @@ unsafe impl Sync for UserHeap {}
 static HEAP: UserHeap = UserHeap {
     locked: Lock::new(),
     heap: core::cell::UnsafeCell::new(Heap::empty()),
-    swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false }),
+    swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false, again_at: 0, again_wait: AGAIN_FIRST }),
     pieces: core::cell::UnsafeCell::new(Pieces::new()),
     small: core::cell::UnsafeCell::new(Small { in_use: 0, pieces: 0 }),
 };
@@ -234,10 +280,19 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
         swap.session = 0;
         swap.pager = 0;
         swap.off = false;
+        swap.again_at = 0;
     }
     for _ in 0..2 {
         if swap.off {
             return None;
+        }
+        // Waiting before asking again: reserved memory meanwhile. A tick
+        // read only on this path, the heap growing.
+        if swap.again_at != 0 {
+            if crate::ticks() < swap.again_at {
+                return None;
+            }
+            swap.again_at = 0;
         }
         if swap.session == 0 {
             // No names known yet - libc's start allocates before it has
@@ -251,13 +306,14 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
                 return None;
             }
             match open_session() {
-                Some((session, pager)) => {
+                Ok((session, pager)) => {
                     SESSIONS.fetch_add(1, Ordering::Relaxed);
                     swap.session = session;
                     swap.pager = pager;
+                    swap.again_wait = AGAIN_FIRST;
                 }
-                None => {
-                    swap.off = true;
+                Err(why) => {
+                    swap.not_had(why);
                     return None;
                 }
             }
@@ -269,8 +325,11 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
                 swap.session = 0;
                 swap.pager = 0;
             }
+            // No answer in time: this piece is not had, nor are others
+            // asked for until the wait (K293); the session is kept - a
+            // slow swapd is not a gone one.
             Err(crate::Error::TimedOut) => {
-                swap.off = true;
+                swap.not_had(NotHad::ForNow);
                 return None;
             }
             Err(_) => return None,
@@ -326,11 +385,12 @@ fn kept(answer: crate::Handle) -> Result<(crate::Handle, crate::Handle), crate::
 /// end, the pager channel's sending end). HeapSession (swap 2): swapd
 /// makes both channels and keeps their receiving ends - this program
 /// holds no end swapd reads (swapd-hostile-1).
-fn open_session() -> Option<(crate::Handle, crate::Handle)> {
+fn open_session() -> Result<(crate::Handle, crate::Handle), NotHad> {
     // A small buffer for the name: this runs inside `alloc`, on whatever
     // stack the allocating thread has (k208-1 review).
     let service = match SWAP_SERVICE.swap(0, Ordering::Relaxed) {
-        0 => crate::services()?.lookup_short(protocols::swap::NAME).ok()?,
+        // No names, or no "swap" among them: given nothing, for good.
+        0 => crate::services().ok_or(NotHad::ForGood)?.lookup_short(protocols::swap::NAME).map_err(|_| NotHad::ForGood)?,
         given => given,
     };
     let mut message = [0u8; 8];
@@ -346,10 +406,10 @@ fn open_session() -> Option<(crate::Handle, crate::Handle)> {
         }
     });
     let _ = crate::close(service);
-    let answer = sent.ok()?;
+    let answer = sent.map_err(NotHad::of)?;
     // Kept's handles: `memory` the pager channel's end, `channel` the
     // session's.
-    kept(answer).ok().map(|(pager, session)| (session, pager))
+    kept(answer).map(|(pager, session)| (session, pager)).map_err(NotHad::of)
 }
 
 /// A piece made, registered on the session and mapped. PeerClosed if

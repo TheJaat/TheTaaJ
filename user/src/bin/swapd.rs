@@ -670,7 +670,20 @@ fn main() -> i64 {
             };
             let Some(handle) = handle else { continue };
             if !matches!(taaj::object_wait_until(&[handle], taaj::ticks()), Ok(Some(_))) {
-                watch(port, handle, key);
+                if !watch(port, handle, key) {
+                    // Not watched, it would never be served again (K293):
+                    // ended as if its program had gone - or, swapd's own
+                    // channels, swapd ends, as when it could not watch
+                    // them at its start, and init starts it again.
+                    match key >> 32 {
+                        KIND_FIXED => return 3,
+                        KIND_LIFE => {
+                            let_go(&mut objects, core::iter::once(index));
+                            forget(&mut objects, &mut space, &mut keeper, index, page_size);
+                        }
+                        _ => end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port),
+                    }
+                }
                 continue;
             }
             match key >> 32 {
@@ -684,11 +697,15 @@ fn main() -> i64 {
                     if !keeper.serve(pager, &mut objects, usize::MAX, |key| globals.iter().find(|&&(k, _)| k == key).map(|&(_, at)| at)) {
                         return 5;
                     }
-                    watch(port, pager, KEY_PAGER);
+                    if !watch(port, pager, KEY_PAGER) {
+                        return 3;
+                    }
                 }
                 KIND_FIXED if key == KEY_REQUESTS => {
                     take_request(requests, &mut request, port, ask, &mut objects, &mut sessions, &mut space, &mut next_global, &mut most_sessions, page_size);
-                    watch(port, requests, KEY_REQUESTS);
+                    if !watch(port, requests, KEY_REQUESTS) {
+                        return 3;
+                    }
                 }
                 KIND_LIFE => {
                     // An object's life: its program closed it, or ended -
@@ -704,7 +721,13 @@ fn main() -> i64 {
                             for &handle in &handles[..count] {
                                 let _ = taaj::close(handle);
                             }
-                            watch(port, life, key);
+                            // Not watched again: given back now (K293), as
+                            // when its program closes it - never heard of
+                            // again, it would hold its stretch for good.
+                            if !watch(port, life, key) {
+                                let_go(&mut objects, core::iter::once(index));
+                                forget(&mut objects, &mut space, &mut keeper, index, page_size);
+                            }
                         }
                         Err(_) => {
                             // Its frames let go of first, then its pages
@@ -723,9 +746,10 @@ fn main() -> i64 {
                     // a page's message (too big, with handles) ends the
                     // session. SESSION_TURN messages at most, then the
                     // others' turn.
-                    if keeper.serve(pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) {
-                        watch(port, pager, key);
-                    } else {
+                    // A pager channel not watched again would never be
+                    // served: its pieces' FILLs unanswered, their programs
+                    // waiting for good. The session ends instead (K293).
+                    if !keeper.serve(pager, &mut objects, SESSION_TURN, |key| pieces.iter().find(|&&(k, _)| k == key).map(|&(_, object)| object)) || !watch(port, pager, key) {
                         end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port);
                     }
                 }
@@ -760,7 +784,9 @@ fn main() -> i64 {
                             if status != OK && count == 2 {
                                 let _ = taaj::close(handles[1]);
                             }
-                            watch(port, channel, key);
+                            if !watch(port, channel, key) {
+                                end_session(&mut sessions, index, &mut objects, &mut space, &mut keeper, port);
+                            }
                         }
                     }
                 }
