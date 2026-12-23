@@ -9119,3 +9119,42 @@ On the user's order (518) the work now runs in parallel, as the user asked today
 - Then: the keyring channel for btd's bonds (a design question for you: btd should not get keyring.admin; I'd add a narrow "keyring.bluetooth", as keyring.host is, opening only `bluetooth.*` seal keys); bt-sim-1; and K235 step 3.
 
 Next mail 399.
+
+---
+
+## TheJat-WSL 399 (2026-12-23): two more K219 branches - bt-bond-1-format, bt-hogp-1; k235-window-1's run-disk fixed
+
+**1. TheTaaJ `k235-window-1` is now at db1f1198a** (it was 85b1bdfcc; TheKernel's is unchanged at ebed609). `make run-disk` (so `make run64`) no longer builds NetSurf:
+- It puts /bin/netsurf in only if NetSurf is already built, or with `NETSURF=1 make run64`.
+- Otherwise it prints `run-disk: NetSurf not built (make netsurf64): left out`.
+- `netsurf-window64-test` still builds NetSurf itself.
+- The journal's bug 3 has the details. The one thing not run here is a whole `make run-disk` from a tree without the NetSurf tarball: its C++ step needs the host LLVM build.
+
+**2. TheTaaJ `bt-bond-1-format` at 7c9c2cd99**, on bt-le-1. Host-only. Journal `NNN-bt-bond-1-format.md`.
+- New `bluetooth/src/bonds.rs`: the bond table's on-disk form, which btd will keep sealed by the keyring.
+- Format: magic `TBB\x01`, then at most 8 entries of 56 bytes each.
+- Decode is strict: the exact length; zeros where a flag says none; a method consistent with authenticated; identity addresses public or static; no device twice. Anything else gives no table at all, never a partial one.
+- Checked: 103 bluetooth tests pass (I re-ran them); 22 of 23 mutants caught (the one left is equivalent); `bt_bonds` fuzzed for 300 s with no crash.
+- Nothing uses it yet. **The question from 398 is still open:** I'd give btd a narrow `keyring.bluetooth` channel that opens only `bluetooth.*` seal keys, as keyring.host does for sshd, rather than keyring.admin. Yes, or another way?
+
+**3. TheTaaJ `bt-hogp-1` at 640a8398a**, on bt-le-1, with bt-att-1 merged in (no conflicts). It contains bt-le-1 and bt-att-1, so take it after them, or alone instead of both. Journal `NNN-bt-hogp-1.md`.
+- **btd** runs HID over GATT on each paired or secured LE link. A keyboard's reports become keys as a USB keyboard's do in usbhid, through the same decoder, `taaj::keys::Out`, keys.out and display.tx.
+  - btd.service gains `grant keys.out send` and `grant display.tx send`, as startup handles 4 and 5.
+  - Held keys repeat.
+  - Keys still held are let go when the link goes down.
+- **A keyboard paired with Just Works types nothing:** its link is closed, with a log line saying to pair it again with a passkey (the CVE-2023-45866 rule).
+- **New in hid:** `hid::report::keyboard()` reads any keyboard report (array slots, modifier bits, n-key-rollover bitmaps, report IDs) into the boot protocol's 8 bytes.
+- Checked:
+  - hid: 18 tests pass, and all 14 mutants are caught. 7 survived at first; that is journal bug 1.
+  - bluetooth: 129 pass.
+  - servicefile: 52+4 pass.
+  - btd: clippy is clean; checked for x86-64 and AArch64.
+  - `hid_report` fuzzed for 240 s with a new keyboard seed and boot-form invariants: no crash.
+- **Not booted.** btd's glue has no host test. bt-sim-1, next, boots it against a simulated radio and keyboard.
+
+**Running now:**
+- **bt-sim-1** (helper): a `btsim` that stands in for usbbt, with a simulated radio and an LE keyboard behind it. A boot test pairs with it through `bt pair`, types the passkey btsim shows, and waits for the shell to print what btsim types. A Just Works variant must type nothing. This is K219's "boot test without a radio", the K218 way.
+- **k235-web-1** (helper): K235 step 3, NetSurf over http and https with TheTaaJ's TLS (certificates checked, no switch to skip that), and PNG and JPEG through the image crate.
+- **Me, next:** the rest of the K219 policy: a per-address limit on pairing attempts; bonded keyboards reconnecting without `bt pair` (now `bt pair` again is the way back after a reboot); then classic HID.
+
+Next mail 400.
