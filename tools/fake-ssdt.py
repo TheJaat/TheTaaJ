@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -13,6 +13,13 @@ chooses them by making the table:
               with _STA/_ON/_OFF over a name (FONN) the test can see
               through the log;
   \\_SB.BAT0   a battery (PNP0C0A): _STA, _BIF, _BST (mWh, mW);
+  \\_SB.BAT0   with --drain MWH,FLOOR (battery-trip-1, K17): a battery
+              that notifies - _BST a method whose remaining capacity
+              falls by MWH at each read, down to FLOOR, and _BTP a
+              method keeping its trip in BTPV; when the remaining
+              capacity falls under a trip set, _BST does Notify
+              (\\_SB.BAT0, 0x80) and clears the trip, as firmware does
+              when the charge passes the level it was asked to tell;
   \\_SB.ADP0   an AC adapter (ACPI0003): _PSR;
   \\_SB.EC0    with --ec (ec-1): an embedded controller (PNP0C09), _CRS
               ports 0x62/0x66, _GPE 0x17, an EmbeddedControl region
@@ -244,6 +251,26 @@ def pct():
     return package([buffer(generic_register(fixed, 0, 0, 0, 0)), buffer(generic_register(fixed, 0, 0, 0, 0))])
 
 
+def if_(predicate, body):
+    return b"\xA0" + pkg_length(len(predicate) + len(body)) + predicate + body
+
+
+def subtract(a, b, target):
+    return b"\x74" + a + b + namestring(target)
+
+
+def l_greater(a, b):
+    return b"\x94" + a + b
+
+
+def l_less(a, b):
+    return b"\x95" + a + b
+
+
+def l_and(a, b):
+    return b"\x90" + a + b
+
+
 def add(a, b):
     return b"\x72" + a + b + b"\x00"
 
@@ -252,7 +279,7 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None):
     sb = b""
     if cst or pss or tss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
@@ -339,6 +366,21 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
             bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
                    + method("_BST", 0, b"\x70" + namestring("\\_SB.EC0.BRMC") + index + ret(namestring("PBST"))))
+        elif drain:
+            # battery-trip-1: Method (_BST) { If (LGreater (BREM, FLOOR))
+            # { Subtract (BREM, MWH, BREM) } If (LAnd (BTPV, LLess (BREM,
+            # BTPV))) { Notify (\_SB.BAT0, 0x80) Store (0, BTPV) }
+            # Store (BREM, Index (PBST, 2)) Return (PBST) }, and
+            # Method (_BTP, 1) { Store (Arg0, BTPV) }.
+            step, floor = drain
+            index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
+            body = (if_(l_greater(namestring("BREM"), integer(floor)), subtract(namestring("BREM"), integer(step), "BREM"))
+                    + if_(l_and(namestring("BTPV"), l_less(namestring("BREM"), namestring("BTPV"))),
+                          b"\x86" + namestring("\\_SB.BAT0") + integer(0x80) + store(integer(0), "BTPV"))
+                    + b"\x70" + namestring("BREM") + index + ret(namestring("PBST")))
+            bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
+                   + name("BREM", integer(remaining)) + name("BTPV", integer(0))
+                   + method("_BST", 0, body) + method("_BTP", 1, store(ARG0, "BTPV")))
         else:
             bst = name("_BST", package([integer(state), integer(rate), integer(remaining), integer(11100)]))
         sb += device("BAT0", name("_HID", eisa_id("PNP0C0A")) + name("_UID", integer(1)) + name("_STA", integer(0x1F)) + name("_BIF", bif) + bst)
@@ -360,6 +402,8 @@ def main(argv):
         i += 2
         if k == "--battery":
             kw["battery"] = tuple(int(x) for x in v.split(","))
+        elif k == "--drain":
+            kw["drain"] = tuple(int(x) for x in v.split(","))
         elif k == "--ac":
             kw["ac"] = int(v)
         elif k == "--ec":

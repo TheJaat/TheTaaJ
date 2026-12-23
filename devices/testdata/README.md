@@ -51,3 +51,10 @@ clock (IA32_CLOCK_MODULATION 0, 0x1C, 0x18, 0x14) and a `_TPC` method
 returning 1:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-tstates.aml --tss 1
+
+For `acpi_battery`'s trip (battery-trip-1): a battery at 30000 of 45000
+mWh, discharging, whose `_BST` drains 1000 mWh a read down to 26000, and
+whose `_BTP` keeps its trip - `_BST` notifies (0x80) when the charge
+falls under it:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-trip.aml --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000

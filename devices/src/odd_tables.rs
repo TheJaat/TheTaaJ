@@ -117,6 +117,12 @@ fn batteries_that_say_little() {
             "BAT2",
             &[hid(), name("_BIF", package(&[int(1), int(5000), int(4000), int(1), int(12000), int(0), int(0), int(0), int(0), int(7)])), name("_BST", int(0))],
         ),
+        // In mAh with a design voltage of 0 (battery-trip-1): its
+        // capacities unknown, and nothing to turn a trip back with.
+        device("BAT4", &[hid(), name("_BIF", package(&[int(1), int(5000), int(4000), int(1), int(0)]))]),
+        // A power unit that is no number, with a voltage: counted as
+        // mWh (`to_mwh`), so nothing turned into mAh either.
+        device("BAT5", &[hid(), name("_BIF", package(&[string("?"), int(5000), int(4000), int(1), int(11000)]))]),
         // By _BIX (a revision first), in mWh; one field not a number.
         device(
             "BAT3",
@@ -131,7 +137,7 @@ fn batteries_that_say_little() {
         device("DEV0", &[failing("_HID")]),
     ]);
     let host = &mut Nothing;
-    assert_eq!(acpi_battery::batteries(&mut aml, host), ["\\_SB_.BAT0", "\\_SB_.BAT1", "\\_SB_.BAT2", "\\_SB_.BAT3"]);
+    assert_eq!(acpi_battery::batteries(&mut aml, host), ["\\_SB_.BAT0", "\\_SB_.BAT1", "\\_SB_.BAT2", "\\_SB_.BAT3", "\\_SB_.BAT4", "\\_SB_.BAT5"]);
 
     let gone = acpi_battery::read(&mut aml, "\\_SB_.BAT0", host);
     assert_eq!((gone.present, gone.state_text()), (false, "not in its bay"));
@@ -143,9 +149,17 @@ fn batteries_that_say_little() {
 
     let mah = acpi_battery::read(&mut aml, "\\_SB_.BAT2", host);
     assert_eq!((mah.design, mah.full, mah.model.as_str()), (Some(60000), Some(48000), ""), "5000 and 4000 mAh at 12 V");
+    // battery-trip-1: its _BTP trip turned back into mAh at 12 V.
+    assert_eq!(mah.mah_voltage, Some(12000));
+    assert_eq!(acpi_battery::in_own_units(&mah, 24000), 2000);
+    let no_volts = acpi_battery::read(&mut aml, "\\_SB_.BAT4", host);
+    assert_eq!((no_volts.full, no_volts.mah_voltage), (Some(0), None), "0 V: no mAh to turn back into");
+    let no_unit = acpi_battery::read(&mut aml, "\\_SB_.BAT5", host);
+    assert_eq!((no_unit.full, no_unit.mah_voltage), (Some(4000), None));
 
     let low = acpi_battery::read(&mut aml, "\\_SB_.BAT3", host);
     assert_eq!((low.design, low.full, low.rate, low.remaining), (Some(50000), None, Some(9000), Some(1000)));
+    assert_eq!(low.mah_voltage, None, "in mWh");
     assert_eq!(low.state_text(), "discharging, critical");
 
     assert_eq!(acpi_battery::online(&mut aml, "\\_SB_.ADP0", host), None, "a _PSR that is no number");

@@ -118,6 +118,13 @@ wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
         ;;
+    acpi_battery)
+        # battery-trip-1: fake-ssdt's batteries - one that notifies at
+        # its trip (devices/testdata), one discharging, one charging.
+        for t in ssdt-battery-trip ssdt-battery-discharging ssdt-battery-charging; do
+            cp "$ROOT/devices/testdata/$t.aml" "$2/$t"
+        done
+        ;;
     throttle_table)
         # tstates-apply-1: fake-ssdt's _TSS (100, 75, 50, 25 % in
         # eighths) on an Intel CPU with clock modulation, _TPC 1; and

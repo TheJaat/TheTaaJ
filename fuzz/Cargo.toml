@@ -35,6 +35,9 @@ ssh = { path = "../ssh" }
 # The SSH session's terminal (pty-1): the client's bytes, the screen's messages.
 input = { path = "../input" }
 abi = { path = "../kernel/abi" }
+# The power service's battery reading (battery-trip-1): the firmware's AML.
+aml = { path = "../aml" }
+devices = { path = "../devices" }
 
 [profile.release]
 # The checks host tests have: an overflow found here is one the kernel

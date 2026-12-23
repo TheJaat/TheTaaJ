@@ -907,3 +907,26 @@ fn the_srs_template_is_in_the_prs_descriptors_form() {
     let made = resource::interrupt_template(&small, 11).unwrap().unwrap();
     assert_eq!(resource::parse(&made), Ok(vec![Resource::Irq { lines: vec![11], level: true, active_low: true, shared: true }]));
 }
+
+#[test]
+fn a_buffer_or_a_field_that_runs_past_what_it_may_is_refused() {
+    // battery-trip-1's fuzz (acpi_battery): two panics, from a table.
+    // Method (BUF0) { Return (Buffer (0x1000) {}) } with the buffer's
+    // PkgLength (1) shorter than its size's own term (0x0B 0x00 0x10):
+    // the initialiser's slice started after its end.
+    let short = [vec![0x11, 0x01, 0x0B, 0x00, 0x10]].concat();
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    let _ = aml.load(&dsdt(&[method("BUF0", 0, &[ret(short)])]), &mut m);
+    assert!(aml.evaluate("\\BUF0", &[], &mut m).is_err());
+    // Method (FLD0) { CreateDWordField (Buffer (4) {}, 0x2000000000000000,
+    // FLDX) }: the byte index times 8 overflowed.
+    let huge = [vec![0x8A], buffer(&[0, 0, 0, 0]), int(1 << 61), nm("FLDX")].concat();
+    let (mut aml, mut m) = loaded(&[method("FLD0", 0, &[huge])]);
+    assert!(aml.evaluate("\\FLD0", &[], &mut m).is_err());
+    // An index just inside: taken (a field past the buffer is the
+    // reader's to refuse, as before).
+    let fits = [vec![0x8A], buffer(&[0, 0, 0, 0]), int(0), nm("FLDY"), ret(nm("FLDY"))].concat();
+    let (mut aml, mut m) = loaded(&[method("FLD1", 0, &[fits])]);
+    assert_eq!(aml.evaluate("\\FLD1", &[], &mut m), Ok(Object::Integer(0)));
+}

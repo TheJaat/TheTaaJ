@@ -1127,6 +1127,11 @@ impl Interpreter {
                 if size > 1 << 20 {
                     return Err(Error::Type("a buffer over 1 MiB").into());
                 }
+                // The size's own term may run past the buffer's end
+                // (battery-trip-1's fuzz: a PkgLength shorter than it).
+                if code.pos > end {
+                    return Err(Error::Type("a buffer's size past its end").into());
+                }
                 let init = &code.bytes[code.pos..end];
                 let mut buffer = vec![0u8; size.max(init.len())];
                 buffer[..init.len()].copy_from_slice(init);
@@ -1197,12 +1202,15 @@ impl Interpreter {
             0x8A..=0x8D | 0x8F => {
                 let source = self.source(code, frame, host)?;
                 let index = self.int(code, frame, host)?;
+                // A byte index past 2^61 is no bit index (battery-trip-1's
+                // fuzz: the multiplication overflowed).
+                let byte = || index.checked_mul(8).ok_or(Error::Type("a buffer field's index past any buffer"));
                 let (bit, bits) = match first {
-                    0x8A => (index * 8, 32),
-                    0x8B => (index * 8, 16),
-                    0x8C => (index * 8, 8),
+                    0x8A => (byte()?, 32),
+                    0x8B => (byte()?, 16),
+                    0x8C => (byte()?, 8),
                     0x8D => (index, 1),
-                    _ => (index * 8, 64),
+                    _ => (byte()?, 64),
                 };
                 let name = code.name()?;
                 self.define(frame, &name, Object::BufferField { source: Box::new(source), bit, bits })?;

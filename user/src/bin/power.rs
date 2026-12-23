@@ -202,6 +202,12 @@ struct Firmware {
     on_battery: Option<bool>,
     /// The batteries as last logged, so that a change is logged once.
     seen: alloc::vec::Vec<acpi_battery::Battery>,
+    /// Each battery's `_BTP` trip as last set, in its own units, 0
+    /// cleared (battery-trip-1, K17): set again only when the charge's
+    /// next step moves. `trip_off`: no `_BTP`, or it failed (said once) -
+    /// not tried again; the battery is then read every LOOK_TICKS only.
+    trips: alloc::vec::Vec<Option<u64>>,
+    trip_off: alloc::vec::Vec<bool>,
     looked: bool,
     /// The interpreter's host: the EC, if one answers (ec-1).
     machine: Machine,
@@ -473,6 +479,8 @@ impl Firmware {
             adapters,
             on_battery: None,
             seen: alloc::vec::Vec::new(),
+            trips: alloc::vec::Vec::new(),
+            trip_off: alloc::vec::Vec::new(),
             looked: false,
             machine,
             ec,
@@ -976,6 +984,7 @@ impl Firmware {
                 println!("[power] AC adapter {path}: {what}");
             }
         }
+        self.set_trips(&read);
         let now = acpi_battery::on_battery(&online, &read);
         self.seen = read;
         if now.is_some() && now != self.on_battery {
@@ -1013,6 +1022,45 @@ impl Firmware {
         }
         self.act_on_charge(&summary);
         self.summary = Some(summary);
+    }
+
+    /// Each battery asked to tell its next step (battery-trip-1, K17):
+    /// `_BTP` set to the remaining capacity where power's reading of it
+    /// next changes (acpi_battery::trip) - the firmware then notifies
+    /// (0x80) when the charge passes it, and the battery is read at once
+    /// (thermal-notify-1) instead of at the next look. Set only when it
+    /// moves; cleared (0) when there is no next step. A battery without
+    /// `_BTP` (it is optional) is left to the looks, quietly.
+    fn set_trips(&mut self, read: &[acpi_battery::Battery]) {
+        self.trips.resize(read.len(), None);
+        self.trip_off.resize(read.len(), false);
+        for (n, b) in read.iter().enumerate() {
+            if self.trip_off[n] {
+                continue;
+            }
+            let next = acpi_battery::trip(b);
+            let level = next.map_or(0, |mwh| acpi_battery::in_own_units(b, mwh));
+            if self.trips[n] == Some(level) || (self.trips[n].is_none() && level == 0) {
+                continue;
+            }
+            match acpi_battery::set_trip(&mut self.aml, &b.path, level, &mut self.machine) {
+                None => self.trip_off[n] = true,
+                Some(false) => {
+                    self.trip_off[n] = true;
+                    println!("[power] battery {}: its trip (_BTP) failed - read every {} s only", b.path, LOOK_TICKS / abi::TICKS_PER_SECOND);
+                }
+                Some(true) => {
+                    self.trips[n] = Some(level);
+                    match (next, b.full) {
+                        (Some(mwh), Some(full)) if full > 0 => {
+                            let unit = if b.mah_voltage.is_some() { "mAh" } else { "mWh" };
+                            println!("[power] battery {}: the firmware asked to notify at {level} {unit} (_BTP: the next step, {}%)", b.path, mwh * 100 / full);
+                        }
+                        _ => println!("[power] battery {}: its trip cleared (_BTP 0: no next step)", b.path),
+                    }
+                }
+            }
+        }
     }
 
     /// What `critical` says on this machine: the action, and what it
