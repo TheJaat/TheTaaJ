@@ -984,6 +984,8 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
     Some(free)
 }
 
+pub mod att;
+pub mod hogp;
 pub mod l2cap;
 pub mod link;
 pub mod policy;

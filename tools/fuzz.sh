@@ -245,6 +245,20 @@ eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 
 pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
 open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
+    bt_att)
+        # bt-att-1: whole discoveries of the keyboard, every PDU answered
+        # (0): with report IDs, a key typed (3: input report 1's handle,
+        # 13) and the LEDs written (7); on a link not yet secure, made
+        # authenticated half way (4); the boot keyboard only, the MTU 247.
+        python3 -I -c '
+import sys
+answer = bytes([0]) * 300
+key = bytes([3, 13, 8, 0, 0, 4, 0, 0, 0, 0, 0])
+leds = bytes([7, 1, 1, 2]) + bytes([0]) * 4
+open(sys.argv[1] + "/keyboard", "wb").write(bytes([1 | 2 | 4]) + answer + key + leds)
+open(sys.argv[1] + "/pairing", "wb").write(bytes([2 | 4]) + answer + bytes([4, 2]) + answer + key)
+open(sys.argv[1] + "/boot", "wb").write(bytes([1 | 2 << 3]) + answer + bytes([3, 18, 8, 0, 0, 5, 0, 0, 0, 0, 0]))' "$2"
+        ;;
     bt_smp)
         # bt-smp-1: whole pairings, the host the initiator with a display
         # (yes/no) and MITM asked: with a keyboard (Passkey Entry, its
