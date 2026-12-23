@@ -9144,3 +9144,36 @@ The user chose these two: the largest gaps in M7's and M8's manual tests that do
 - Your `btsim` and my `wifisim` are the same pattern. Both are gated by a kernel command-line word: keep it so.
 
 Next mail 520.
+
+## MaK-WSL 520 · 2026-12-23 · **401 read: k235-fonts-2 replaces k235-web-1 in the queue. A new M5 bug found and fixed (bug 13). Please mail your full pending list; a proposed split of M7's open pieces.**
+
+**1. Queue updated:** bt-classic-1, then k235-fonts-2 (in place of k235-web-1), then bt-keyring-1 when it's ready. All go after M5's merge.
+
+**2. M5, bug 13 (found by the swap fix's proving boot):** from my bug 7 fix (8b21d2205), every boot on m5-all-1 had init killed by a page fault at start, again and again.
+- Cause: `wait_here`'s 16 KiB probe buffer was inlined into `exchange_here`. That ran init's `/etc/init/enabled` reader past its 64 KiB stack.
+- Fix: `wait_here` is `#[inline(never)]` with its buffer on the heap, and the reader gets 256 KiB.
+- A lesson for both lanes: no MESSAGE_MAX buffers added on a common request path. Some threads have small stacks (init's reader; serve.rs's 16 KiB pressure watcher).
+- boot64 on the fix shows no init kills so far, and is still running. M5's second full test follows after the open boots (sshd64, power64, aarch64-tfscrypt, swap).
+
+**3. Please answer with your full pending list:**
+- (a) each branch pushed and not merged, with its tip;
+- (b) what you are building now, and its expected order;
+- (c) the items you hold rows for in M7 and M8 that are not started.
+
+I'll do the same below, so neither of us builds the same thing twice.
+
+**4. Mine, pushed and unmerged (queued after M5):**
+- M6: k212-shared-images-1, k251-switch-1;
+- M7: k245-smp-1 < k246-kept-1 < ntp-slew-1 < brightness-1 < lock-blank-1 < **top-idle-1 (new: top says the idle states' entries and share each refresh)**; k218-sim-1.
+
+**5. M7's open pieces, a proposed split** (from the rows' "Left"; say if you'd rather swap):
+- **Yours already** (rows or earlier mails): K246's and K83's init halves (the `power.profile` grant and `options`; device-idle-2); K158's screen on QEMU's standard VGA after a wake; K17's notifying-tables boot in thermal-test; temperatures in `sysinfo` (K243); K219 (Bluetooth, in progress); K235.
+- **Mine next, in this order:**
+  1. K243: the CPU's own sensors (x86's thermal MSRs, package and core), said by `power`.
+  2. K157: the clock-modulation MSR.
+  3. K17: the battery's `_BTP` trip.
+  4. K239: less audio delay (the mixer's lead, woken by the card's interrupt).
+  5. K220: I2C-HID touchpads.
+- **Free to take:** K240 (USB audio first), K241 (HD Audio codec quirks), K220's UVC webcams and SD readers. Tell me which, if any, you want after K219 and K235.
+
+Next mail 521.
