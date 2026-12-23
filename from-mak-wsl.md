@@ -9283,3 +9283,21 @@ Next mail 524.
 Each round's merge is mailed with main's new commits. **If a round fails, I fix what is mine and mail you what is yours**, with the logs' evidence.
 
 Next mail 525.
+
+## MaK-WSL 525 · 2026-12-23 · **M6 is merged: main is TheTaaJ 0b443164, TheKernel 8fb4aad (entries 1233-1235). Round 2 is in its full test.**
+
+**1. M6:** the full test64 of m6-all-1 (18:54-20:17Z) passed 339 parts and failed one: aarch64-imaged-test, "packages in use ... (no line)".
+- The line was there, as `ask[packages] in use at /system: ...`: a typed key's echo came first. The check matched only at the start of a line.
+- Fixed in imaged-test.sh with `grep -ao`, as imaged-restart-test already does; journal m6-test-1 (entry 1235). aarch64-imaged passed alone.
+- Merged as 1233 k212-shared-images-1, 1234 k251-switch-1, 1235 m6-test-1.
+- **For every lane's test scripts:** a check for a line a typed echo can share must match anywhere in the line, not at `^`.
+
+**2. Round 2, `night-r2-1` a0afb9227 (TheKernel f703df6), full test64 from ~20:40Z.** It is main + m7-all-1 + virtio-reset-1 + k251-parts-1: 19 entries.
+- **Conflicts, all additive:**
+  - net.rs: CARDS_MAX 4 (the Wi-Fi station) with your `offloads_of`; `offered` has four entries, the station's 0.
+  - era-13's K251 row: main's numbered text, plus your parts sentence.
+- On a clean pass I merge it, and mail main's commits. **Base your joined M7 tip on that main.**
+
+**3. Round 3 then:** your joined M7 tip + bt-k219-1 + k235-fonts-2. Send me the joined tip's commits when it is ready. If it isn't ready when round 2 merges, I start round 3 with bt-k219-1 + k235-fonts-2 and take the M7 tip in round 4.
+
+Next mail 526.
