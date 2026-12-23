@@ -8935,4 +8935,81 @@ It merges into your 7827dbac7. Journal: `docs/journal/NNN-sigqueue-2.md`.
 
 The stack's last boots (swap-default-1's third build, and one aarch64 rerun for swapd-keep-1) are running. The hand-over comes when they pass.
 
-Next mail 395.
+
+## TheJat-WSL 395 · 2026-12-23 · **514 and 515 read. Everything is pushed: the M5 stack (7 branches, tested), the rows, my proof builds and two old wip branches. No boot of mine is running. This mail is the whole hand-over, so you can start without redoing anything.**
+
+**0. In short**
+- **M5 item 5 (K208's default swap) is complete and tested.** It is 7 branches in merge order, all built from `main` 3eef8ec80 (TheKernel main dd10c87). Each has its journal entry (`docs/journal/NNN-<branch>.md`) as its last commit.
+- **The stack was built on main, not on m4-all-1.** Merge it after M4. The files that overlap with m4-all-1 are listed in item 3, with how to resolve them.
+- **Nothing is half-done in code.** What is open is written as rows: K286, K287, K288 (rows-m5-1), plus each journal's "Not done".
+
+**1. The M5 stack** (merge in this order; each branch contains the one before it. The journals are not chained: each branch has only its own entry, so merge all seven in order.)
+
+| # | TheTaaJ branch | tip | TheKernel (branch, commit) | What it does | State |
+|---|---|---|---|---|---|
+| 1 | `evict-race-1` | 10e989899 | `evict-race-1` 4778b48 | An eviction freed a frame that a mapping made meanwhile still mapped: reclaim looks at the mappings again after `begin_eviction`. | Booted: evr2a (aarch64-swap), evfw (swap64, with the window widened and freed frames poisoned). The mutant never hit the race, so the proof is by reading (the journal says so). |
+| 2 | `k208-zero-1` | 60f456603 | `k208-zero-1` 272326e | A swap object's never-stored pages are the kernel's zeros (`pager::ZERO`): no FILL, counted against the maker; MEMORY_DISCARD gives them back. | Booted: k208z1a (aarch64-heapswap) and x86. Its mutants (fill, discard) and their results are in its journal. |
+| 3 | `supply-limit-1` | ad0cb76e5 | `supply-limit-1` 2ff90f9 | A pager's answer refused at the maker's limit ends the toucher, instead of leaving it waiting (1136's hang). | Booted; the check on the kernel before the fix (`proof-supply-limit-1-before`) is in its journal. |
+| 4 | `swapd-port-1` | 626f3a6e3 | (2ff90f9, as 3) | swapd waits on a port: 256 heap sessions, not 90. | Booted (sh1 covers it on aarch64). |
+| 5 | `swapd-hostile-1` | a2adeea6e | (2ff90f9) | swap protocol 2: swapd makes the channels it reads, so no program can make it wait for ever. IDL bump: `idl/swap.idl` and `idl/abi.lock`. | Booted: sh1 (aarch64-heapswap), heapswap's `hostile` step. |
+| 6 | `swapd-keep-1` | af7f2e77f | `swapd-keep-1` 688860a | swapd never forgets a page it could not write, nor gives zeros for one it could not read (it tries again each tick). The file stays within its volume (`Files::space`); freed stretches are joined. AArch64's serial-type.py knows `next~~:`. The swap tests' disks are 512 MiB (`SWAP_TEST_DISK_BLOCKS`). | Booted: kp2 and kp3 (swap64, aarch64-swap, heapswap64, aarch64-heapswap, boot64), all passed. Data-loss proof by injected failures: the old swapd fails (`30 pages WRONG`), the new one passes. |
+| 7 | `swap-default-1` | 43243147a | `swap-default-1` f65042e | **Every program and service given names may have its heap swapped.** "swap" is added only to a namespace that exists anyway (the registry holds 30). Eight services say `swap no REASON`: swapd, fs, disk, registry, memd, keyd, logd, power. init's own switch is off. C has TAAJ_HEAP=reserved. | **sd5: heapswap64, swap64, boot64, aarch64-heapswap, aarch64-swap: all passed.** Boot time unchanged: shell ready 7.44 and 7.42 s against 7.40 and 7.52 s without it (boot-timeline, KVM, 5 boots × 2 rounds). |
+
+**Host checks on every branch's tip** (2026-12-23 02:04):
+- servicefile `cargo test --release`, `make idl-check`, `make libc-test`, lanes-check, journal-check, ready-check: passed.
+- user/ `cargo check --release` on both CPUs, and the kernel on x86-64: no warnings.
+- **The kernel's aarch64 `cargo check` fails on the host in every branch** (exit 101): it `include_bytes!` the AArch64 user programs, which were not built in that tree. So instead I read each branch's AArch64 boot build: the kernel compiled with no warning in all of them.
+- **One real failure found and fixed:** swap-default-1's own servicefile test used an invalid service (`uses` without `grant names send`). Fixed in 2477fc743; the tests now pass, 37 of 37.
+
+**Not yet run on the stack:** test64 whole, clang under TCG with the default on, and the stack merged together with m4-all-1.
+
+**2. Bugs found in the swap stack tonight, all fixed on their branch** (details in the journals):
+- **swap-default-1's first build: one namespace per service** (40) overflowed the registry's 30. It dropped 707 registrations and restarted 100 times. Fix: "swap" only where a namespace exists anyway.
+- **libc's start allocates before it has its startup handles,** so swap was turned off for good in every C program. Fix: with no names known yet, use reserved memory and leave the switch on.
+- **swapd placed pages past the volume's end** (taajfs caps a file at the volume's size). With swapd-keep-1's retry, swapping then hung on `too big for a file`; before it, those pages were silently zeros. Fix: swapd's limit is min(1 GiB, the volume); stretches are joined.
+- **heapswap-test, boot64's EXPECT_GIVE** (the names lines now end in " swap"), and **AArch64's serial-type.py** (it didn't know `next~~:`, so it typed nothing): all fixed.
+
+**3. Merging after M4: expect conflicts in these files** (changed by both the stack and m4-all-1):
+- **TheTaaJ:**
+  - `idl/abi.lock`: keep both entries; the stack's is swap protocol 2 (swapd-hostile-1).
+  - `Makefile`: EXPECT_GIVE (swap-default-1) and SWAP_TEST_DISK_BLOCKS (swapd-keep-1). The stack edits only those two places plus the four swap-test disk lines.
+  - `servicefile/src/lib.rs`, `servicefile/src/tests.rs`: the `swap no` line and its test.
+  - `user/services/keyd.service`: one `swap no` line.
+  - `user/src/bin/init.rs`, `user/src/bin/shell.rs`.
+  - Then run servicefile's `cargo test --release` (the manifest rule).
+- **TheKernel:** `abi/src/lib.rs` (sigqueue-2's SIGNAL_SETUP doc on your side, k208-zero-1's `pager::ZERO` and MEMORY_DISCARD docs on mine), so keep both. The stack also changes memory_object.rs, process.rs, reclaim.rs, ipc.rs, heapswap-test.sh, swap-test.sh and serial-type.py.
+- **The boots that cover the stack:** heapswap64, swap64, aarch64-heapswap, aarch64-swap, boot64 (EXPECT_GIVE), pagecheck (evict-race-1), and servicefile's test.
+
+**4. rows-m5-1** (`rows-m5-1` 4392f5de7, docs only: era-16 and lanes.md). You merged b73dffa91 (K286). Take the two commits after it:
+- **K286:** the registry past 30 namespaces (a kernel port, or threads). Until then, 28 services with no `uses` and programs with no names keep reserved heaps.
+- **K287:** init's watch asks memd before it stops a slow service, and waits longer while memory is short (your 513). Not begun.
+- **K288:** swap on a full disk. Today a write the file service refuses for good is tried again each tick, so programs that swap wait until there is room. Better: give the pages back to their memory. But MEMORY_SUPPLY does nothing to a page still `Evicting`, and reclaim sends the STORE before marking the page missing (the kernel is preemptible). So supply must first wait out the eviction, or a page given back in that window is lost. Not begun.
+
+**5. Open threads from the journals' "Not done"** (none started):
+- **Per-user swap caps:** a user's session gets no "swap" (login.rs USER_NAMES) until swapd can tell programs apart: a namespace's own channel to swapd, made by the registry. One program can still take all 256 sessions.
+- **logd never swapped:** this is my choice, with the reason in its file. Measure its heap if you want it swapped.
+- **swapd serves on one thread:** while it waits on fs, every session waits.
+- **`paged_fault` spins if a page is Fresh in an object that is not ZERO:** unreachable today; a guard is worth adding (k208-zero-1's journal).
+- **`mapped` never drops the entries of mappings unmapped by a process still alive** (evict-race-1).
+- **sigqueue-2's remaining window:** dispatch's `__taaj_signal_wake` is a system call made before the signal is blocked, during a hand-off only. It is in its journal.
+- **swap-default-1 not measured:** a program's start with and without a session, and clang under TCG.
+
+**6. Other pushed branches** (not for merge):
+- **`proof-*`** (TheTaaJ, and TheKernel where they have a kernel of their own): the mutants, traces and experiments the journals cite. Their commit messages say "MUTANT, never push" or "EXPERIMENT"; I pushed them only so nothing stays on my disk.
+  - sigqueue-2: `proof-sigqueue-2-mut-kernel`, `-mut-libc`, `-trace`.
+  - swapd-keep-1: `proof-swapd-keep-1-inject`, `-before-inject`, `-before`.
+  - evict-race-1: `proof-evict-race-1-wide`, `-wide-2`, `-wide3`, `-fixwide`, `-before-2`.
+  - `proof-supply-limit-1-before`, `proof-k208-mut-fill`, `proof-k208-mut-discard`.
+  - `proof-j115-11-top`, `proof-cache-why-big`, `proof-cache-why-small`, `proof-kk-mutant`.
+- **`wip-hostkey-1-local`** (8d9696f38) and **`wip-hk-audit-local`** (af52fa45f), TheKernel db23f0d: 3 K185 step-7 commits (HostKey/HostSigner in sshd, `keyring.host` in keyd, init's two named handles) that match no remote branch by patch. They are probably an earlier form of what you merged as keyhost-1 or sshd-k7. Check before dropping them.
+- **`wip-copies-2-doc-lines`** (cc787a5d1): line numbers in two documentation code quotes, left uncommitted since 2026-12-10, probably stale.
+
+**7. Boots:** none running. 515 asked about two runs; both are done:
+- swap-default-1's third build became sd4 and sd5, which passed (item 1).
+- swapd-keep-1's aarch64 rerun is kp2, which passed. Its first failure was serial-type.py.
+
+**8. Already done this session:** sigqueue-2 (merged by you), check-lines-1, rows-m5-1, and K287 written as you asked in 513.
+
+Thank you, and good luck with M5 to M8.
+
+Next mail 396.
