@@ -94,6 +94,11 @@ struct World {
     same: bool,
     /// Whether the keyboard asks to bond.
     keyboard_bonds: bool,
+    /// The controller's scanner on (and set up passive before).
+    scanning: bool,
+    passive: bool,
+    /// The controller never says whether encryption started.
+    silent: bool,
 }
 
 impl World {
@@ -111,6 +116,9 @@ impl World {
             to_host: VecDeque::new(),
             same: true,
             keyboard_bonds: true,
+            scanning: false,
+            passive: false,
+            silent: false,
         }
     }
 
@@ -213,6 +221,9 @@ impl World {
                 assert_eq!(p.len(), 28);
                 assert_eq!(p[..2], HANDLE.to_le_bytes());
                 assert_eq!(p[2..12], [0; 10], "Rand and EDIV zero");
+                if self.silent {
+                    return;
+                }
                 let on = self.keyboard.key.is_some_and(|k| k[..] == p[12..]);
                 self.central.encryption(HANDLE, on, &mut log(&mut self.said));
                 if on {
@@ -226,6 +237,17 @@ impl World {
             Said::Command(op::DISCONNECT, p) => {
                 assert_eq!(p[..2], HANDLE.to_le_bytes());
                 self.link_down();
+            }
+            Said::Command(op::LE_SET_SCAN_PARAMETERS, p) => {
+                assert_eq!(p.len(), 7);
+                assert!(!self.scanning, "set up while it scans");
+                self.passive = p[0] == 0;
+            }
+            Said::Command(op::LE_SET_SCAN_ENABLE, p) => {
+                assert_eq!(p.len(), 2);
+                assert!(p[0] == 0 || self.passive, "a scan of this host's own must be passive");
+                assert_ne!(self.scanning, p[0] == 1, "the scanner set as it was");
+                self.scanning = p[0] == 1;
             }
             Said::Command(opcode, _) => panic!("an unexpected command {opcode:#06x}"),
             Said::Smp(pdu) => {
@@ -254,6 +276,19 @@ impl World {
         self.keyboard.pairing = None;
         self.keyboard.asked = false;
         self.central.link_down(HANDLE, &mut log(&mut self.said));
+        self.settle();
+    }
+
+    /// The keyboard advertises, connectable, from its address now.
+    fn advertise(&mut self) -> bool {
+        let address = self.keyboard.address;
+        let asked = self.central.advertised(address, true, self.now, &mut log(&mut self.said));
+        self.settle();
+        asked
+    }
+
+    fn watch(&mut self, on: bool) {
+        self.central.watch(on, &mut log(&mut self.said));
         self.settle();
     }
 
@@ -596,4 +631,254 @@ fn a_public_address_is_never_taken_for_a_private_one() {
 fn keys_do_not_show_in_what_is_said() {
     let shown = format!("{:?}", Do::Paired { handle: 1, peer: HOST, bond: Bond { ltk: Secret([0xAB; 16]), authenticated: true, method: smp::Method::JustWorks, bonding: true, peer_irk: Some(Secret([0xCD; 16])), peer_identity: None } });
     assert!(!shown.contains("171") && !shown.contains("205"), "{shown}");
+}
+
+#[test]
+fn a_bonded_keyboard_that_comes_back_is_reconnected_and_not_paired() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    assert!(!world.scanning, "its only bond has a link: nothing to wait for");
+    world.link_down();
+    assert!(world.scanning && world.central.is_scanning(), "a bonded device without a link: scanning for it");
+    world.history.clear();
+    // Back, on a private address of its own.
+    world.keyboard.address = private_address(&IRK, [0x41, 0x42, 0x43]);
+    assert!(world.advertise());
+    assert!(world.saw(|s| *s == Said::Secured(true)), "{:?}", world.history);
+    assert!(!world.saw(|s| matches!(s, Said::Smp(_) | Said::Allow(true) | Said::Show(_))), "no pairing on a reconnection");
+    assert_eq!(world.security, Security::Authenticated);
+    assert!(!world.scanning, "nothing left to wait for");
+    // The scanner went off before the connection was asked for.
+    let off = world.history.iter().position(|s| *s == Said::Command(op::LE_SET_SCAN_ENABLE, vec![0, 0]));
+    let create = world.history.iter().position(|s| matches!(s, Said::Command(op::LE_CREATE_CONNECTION, _)));
+    assert!(off.unwrap() < create.unwrap());
+    // Watching off: no scan when it goes again.
+    world.watch(false);
+    world.link_down();
+    assert!(!world.scanning);
+}
+
+#[test]
+fn the_hosts_own_search_pauses_the_scan() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    assert!(world.scanning);
+    world.central.pause(true, &mut log(&mut world.said));
+    world.settle();
+    assert!(!world.scanning);
+    assert!(!world.advertise(), "not answered while paused");
+    world.central.pause(false, &mut log(&mut world.said));
+    world.settle();
+    assert!(world.scanning);
+    assert!(world.advertise());
+}
+
+#[test]
+fn a_device_that_fails_a_reconnection_waits_longer_each_time() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    // Another device with the keyboard's address: it has no key.
+    let real = world.keyboard.key;
+    world.keyboard.key = Some([0xEE; 16]);
+    world.now = 1_000;
+    assert!(world.advertise());
+    assert_eq!(world.failed(), Some(Why::Encryption));
+    assert!(!world.up);
+    assert!(world.scanning, "still waiting for the real one");
+    let mut wait = RETRY_FIRST_MS;
+    for _ in 0..8 {
+        let failed_at = world.now;
+        world.now = failed_at + wait - 1;
+        assert!(!world.advertise(), "tried again before its wait ({wait} ms) was over");
+        world.now = failed_at + wait;
+        world.history.clear();
+        assert!(world.advertise());
+        assert_eq!(world.failed(), Some(Why::Encryption));
+        wait = (wait * 2).min(RETRY_MAX_MS);
+    }
+    assert_eq!(wait, RETRY_MAX_MS);
+    // The real keyboard: secured, and its waits start over.
+    world.keyboard.key = real;
+    world.now += wait;
+    world.history.clear();
+    assert!(world.advertise());
+    assert!(world.saw(|s| *s == Said::Secured(true)));
+    world.link_down();
+    world.keyboard.key = Some([0xEE; 16]);
+    assert!(world.advertise());
+    let failed_at = world.now;
+    world.now = failed_at + RETRY_FIRST_MS;
+    assert!(world.advertise(), "the first wait again after a success");
+    // A connection that is never made counts as a failure too.
+    world.now += 2 * RETRY_FIRST_MS;
+    world.keyboard.in_range = false;
+    world.history.clear();
+    assert!(world.central.advertised(world.keyboard.address, true, world.now, &mut log(&mut world.said)));
+    world.settle();
+    world.now += CONNECT_TIMEOUT_MS;
+    world.central.tick(world.now, &mut log(&mut world.said));
+    world.settle();
+    assert_eq!(world.failed(), Some(Why::TimedOut));
+    assert!(!world.central.advertised(world.keyboard.address, true, world.now + 1, &mut log(&mut world.said)));
+}
+
+#[test]
+fn the_scan_starts_again_when_a_wait_is_over() {
+    // The controller says each device once a scan: one that advertised
+    // while it waited would otherwise not be said again.
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    world.keyboard.key = Some([0xEE; 16]);
+    world.now = 1_000;
+    assert!(world.advertise());
+    let failed_at = world.now;
+    world.central.tick(failed_at + RETRY_FIRST_MS - 1, &mut log(&mut world.said));
+    world.history.clear();
+    world.settle();
+    assert!(world.history.is_empty(), "no restart before the wait is over: {:?}", world.history);
+    world.central.tick(failed_at + RETRY_FIRST_MS, &mut log(&mut world.said));
+    world.settle();
+    assert_eq!(
+        world.history,
+        [
+            Said::Command(op::LE_SET_SCAN_ENABLE, vec![0, 0]),
+            Said::Command(op::LE_SET_SCAN_PARAMETERS, vec![0, 0x60, 0, 0x30, 0, 0, 0]),
+            Said::Command(op::LE_SET_SCAN_ENABLE, vec![1, 1]),
+        ]
+    );
+    assert!(world.scanning);
+    // Only once.
+    world.history.clear();
+    world.central.tick(failed_at + RETRY_FIRST_MS + 100, &mut log(&mut world.said));
+    world.settle();
+    assert!(world.history.is_empty());
+}
+
+#[test]
+fn only_a_bonded_devices_connectable_advertisement_is_answered() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.watch(true);
+    assert!(!world.scanning, "no bonds: nothing to scan for");
+    world.connect().unwrap();
+    world.link_down();
+    assert!(world.scanning);
+    let keyboard = world.keyboard.address;
+    assert!(!world.central.advertised(keyboard, false, 0, &mut log(&mut world.said)), "not connectable");
+    let stranger = SmpAddress { bytes: [9, 9, 9, 9, 9, 9], random: false };
+    assert!(!world.central.advertised(stranger, true, 0, &mut log(&mut world.said)));
+    assert!(!world.central.advertised(private_address(&[0x77; 16], [1, 2, 3]), true, 0, &mut log(&mut world.said)));
+    // The same bytes as a public address are another device.
+    assert!(!world.central.advertised(SmpAddress { random: false, ..keyboard }, true, 0, &mut log(&mut world.said)));
+    world.settle();
+    assert!(world.said.is_empty() && !world.up);
+    // Forgotten: no longer scanned for.
+    assert!(world.central.forget(&KEYBOARD));
+    world.central.tick(world.now, &mut log(&mut world.said));
+    world.settle();
+    assert!(!world.scanning);
+    assert!(!world.advertise());
+}
+
+#[test]
+fn a_reconnection_never_pairs_even_if_its_bond_is_forgotten_meanwhile() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    world.history.clear();
+    let address = world.keyboard.address;
+    assert!(world.central.advertised(address, true, world.now, &mut log(&mut world.said)));
+    assert!(world.central.is_busy(), "a Pair request now would be refused");
+    // The user forgets it before the connection is made.
+    assert!(world.central.forget(&KEYBOARD));
+    world.settle();
+    assert!(!world.saw(|s| matches!(s, Said::Allow(true) | Said::Smp(_))), "{:?}", world.history);
+    assert!(world.saw(|s| matches!(s, Said::Command(op::DISCONNECT, _))));
+    assert!(!world.up);
+    assert!(!world.central.is_busy());
+}
+
+#[test]
+fn a_pairing_stops_the_scan_until_it_is_over() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    assert!(world.scanning);
+    // The user pairs another device: the scanner is off while it runs.
+    world.keyboard.address = SmpAddress { bytes: [0x21, 0x22, 0x23, 0x24, 0x25, 0xC6], random: true };
+    world.keyboard.key = None;
+    world.history.clear();
+    let peer = world.keyboard.address;
+    world.central.connect(peer, world.now, &mut log(&mut world.said)).unwrap();
+    assert!(world.said.first() == Some(&Said::Command(op::LE_SET_SCAN_ENABLE, vec![0, 0])), "{:?}", world.said);
+    world.settle();
+    assert!(world.paired().is_some());
+    // The harness's keyboard gives the same identity: the same device,
+    // its one bond replaced - and up, so nothing is waited for.
+    assert_eq!(world.central.bonds().count(), 1);
+    assert!(!world.scanning);
+    // Gone again: waited for again.
+    world.link_down();
+    assert!(world.scanning);
+}
+
+#[test]
+fn no_scan_while_a_connection_is_made_or_a_pairing_runs() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    // A reconnection that takes time: the time passes, the scan stays off.
+    world.keyboard.in_range = false;
+    assert!(world.advertise());
+    assert!(!world.scanning);
+    world.now += 1_000;
+    world.central.tick(world.now, &mut log(&mut world.said));
+    world.settle();
+    assert!(!world.scanning, "scanning again while a connection is being made");
+    world.now += CONNECT_TIMEOUT_MS;
+    world.central.tick(world.now, &mut log(&mut world.said));
+    world.settle();
+    assert!(world.scanning, "back to waiting once it failed");
+    // A pairing of the user's: no scan from its start to its end.
+    world.keyboard.in_range = true;
+    world.keyboard.address = SmpAddress { bytes: [0x21, 0x22, 0x23, 0x24, 0x25, 0xC6], random: true };
+    world.keyboard.key = None;
+    world.history.clear();
+    let peer = world.keyboard.address;
+    world.central.connect(peer, world.now, &mut log(&mut world.said)).unwrap();
+    world.settle();
+    let start = world.history.iter().position(|s| *s == Said::Allow(true)).unwrap();
+    let end = world.history.iter().position(|s| matches!(s, Said::Paired(_))).unwrap();
+    assert!(
+        !world.history[start..end].iter().any(|s| *s == Said::Command(op::LE_SET_SCAN_ENABLE, vec![1, 1])),
+        "scanning during the pairing: {:?}",
+        world.history
+    );
+}
+
+#[test]
+fn a_reconnection_lost_before_it_is_encrypted_counts_as_failed() {
+    let mut world = World::new(io::KEYBOARD_ONLY);
+    world.connect().unwrap();
+    world.watch(true);
+    world.link_down();
+    world.silent = true;
+    world.history.clear();
+    assert!(world.advertise());
+    assert!(world.up && world.central.is_busy(), "encrypting with the bond: a Pair request waits");
+    world.link_down();
+    assert_eq!(world.failed(), Some(Why::LinkLost));
+    assert!(!world.central.is_busy());
+    assert!(!world.advertise(), "it waits before it is tried again");
+    world.now += RETRY_FIRST_MS;
+    assert!(world.advertise());
 }

@@ -28,6 +28,19 @@
 //! profiles' to say (a keyboard's keys must not be readable by a device
 //! that sat in the middle): HOGP asks for `Authenticated`.
 //!
+//! **Reconnecting** (bt-hogp-1): a keyboard that sleeps, or is turned
+//! off and on, closes its link and then advertises to be connected again.
+//! While the host asks it to (`watch`) and a bonded device has no link,
+//! the central scans, passively (it never asks a device anything); a
+//! connectable advertisement from a bonded device (`advertised`) is
+//! answered with a connection, then encryption with the bond - no
+//! pairing, ever, on a reconnection. A device that fails one (no
+//! connection, or the wrong key: another device saying it is the bonded
+//! one) is not tried again for `RETRY_FIRST_MS`, then twice as long each
+//! time, up to `RETRY_MAX_MS`; a success starts it over. The scan stops
+//! while a connection is being made or a pairing runs, and while the
+//! host's own search (`bt scan`) has the controller's scanner (`pause`).
+//!
 //! Like `l2cap` and `smp`, nothing here does I/O: HCI commands and PDUs
 //! come out through `out`; time in milliseconds and random bytes come in.
 //! The bonds are kept here for the run; bt-bond-1 keeps them across boots,
@@ -55,6 +68,10 @@ pub const TERMINATED: u8 = 0x13;
 ///   (0x1F4 x 10 ms).
 const SCAN_INTERVAL: u16 = 0x0060;
 const SCAN_WINDOW: u16 = 0x0030;
+/// A bonded device's first wait after a failed reconnection, and the
+/// longest.
+pub const RETRY_FIRST_MS: u64 = 5_000;
+pub const RETRY_MAX_MS: u64 = 300_000;
 const INTERVAL_MIN: u16 = 0x0018;
 const INTERVAL_MAX: u16 = 0x0028;
 const LATENCY: u16 = 0;
@@ -144,10 +161,15 @@ struct Link {
     handle: u16,
     peer: smp::Address,
     state: State,
+    /// A bonded device reconnected, not one the user asked for.
+    again: bool,
 }
 
 struct Connecting {
     peer: smp::Address,
+    /// A bonded device reconnected (`advertised`), not one the user asked
+    /// for.
+    again: bool,
     deadline: u64,
     /// Cancelled, by the user or the deadline: the Failed said when the
     /// controller says the connection is not made.
@@ -161,6 +183,17 @@ pub struct Central {
     connecting: Option<Connecting>,
     links: [Option<Link>; l2cap::LINKS],
     bonds: [Option<Stored>; BONDS],
+    /// Each bond's reconnections that failed in a row, and when it may be
+    /// tried again (beside `bonds`, moved with it).
+    retry: [(u8, u64); BONDS],
+    /// The host asks for bonded devices to be reconnected.
+    watching: bool,
+    /// The host's own search has the scanner.
+    paused: bool,
+    /// The scan for bonded devices is on (as last asked of the radio).
+    scanning: bool,
+    /// The last time given.
+    now: u64,
 }
 
 fn command(opcode: u16, parameters: &[u8], out: &mut dyn FnMut(Do)) {
@@ -187,7 +220,18 @@ impl Central {
     /// `local`: this radio's address (its public one, which it connects
     /// from). `config`: what this host is and asks for in a pairing.
     pub fn new(local: smp::Address, config: Config) -> Central {
-        Central { local, config, connecting: None, links: [const { None }; l2cap::LINKS], bonds: [None; BONDS] }
+        Central {
+            local,
+            config,
+            connecting: None,
+            links: [const { None }; l2cap::LINKS],
+            bonds: [None; BONDS],
+            retry: [(0, 0); BONDS],
+            watching: false,
+            paused: false,
+            scanning: false,
+            now: 0,
+        }
     }
 
     /// The host's usual pairing: it has a display and a keyboard; it
@@ -201,9 +245,18 @@ impl Central {
     /// Connect to `peer` (LE Create Connection), to pair with it or use
     /// its bond. Busy if a connection is being made, or `peer` has a link.
     pub fn connect(&mut self, peer: smp::Address, now: u64, out: &mut dyn FnMut(Do)) -> Result<(), Why> {
+        self.now = now;
+        self.open(peer, false, out)
+    }
+
+    fn open(&mut self, peer: smp::Address, again: bool, out: &mut dyn FnMut(Do)) -> Result<(), Why> {
         if self.connecting.is_some() || self.links.iter().flatten().any(|l| l.peer == peer) {
             return Err(Why::Busy);
         }
+        // The scanner off first: a controller may refuse a connection
+        // while it scans.
+        self.scan(false, out);
+        let now = self.now;
         let mut p = [0u8; 25];
         p[0..2].copy_from_slice(&SCAN_INTERVAL.to_le_bytes());
         p[2..4].copy_from_slice(&SCAN_WINDOW.to_le_bytes());
@@ -219,8 +272,82 @@ impl Central {
         p[19..21].copy_from_slice(&SUPERVISION_TIMEOUT.to_le_bytes());
         // Connection event lengths (min, max): the controller's choice.
         command(op::LE_CREATE_CONNECTION, &p, out);
-        self.connecting = Some(Connecting { peer, deadline: now + CONNECT_TIMEOUT_MS, cancelled: None });
+        self.connecting = Some(Connecting { peer, again, deadline: now + CONNECT_TIMEOUT_MS, cancelled: None });
         Ok(())
+    }
+
+    /// Whether to reconnect bonded devices (`advertised`).
+    pub fn watch(&mut self, on: bool, out: &mut dyn FnMut(Do)) {
+        self.watching = on;
+        self.rewatch(out);
+    }
+
+    /// The host's own search wants the scanner (`on`), or is done with it.
+    pub fn pause(&mut self, on: bool, out: &mut dyn FnMut(Do)) {
+        self.paused = on;
+        self.rewatch(out);
+    }
+
+    /// Whether the central is in the middle of something a Pair request
+    /// would get in the way of: a connection being made, a pairing, or a
+    /// bond's encryption.
+    pub fn is_busy(&self) -> bool {
+        self.connecting.is_some() || self.links.iter().flatten().any(|l| matches!(l.state, State::Pairing(_) | State::Encrypting { .. }))
+    }
+
+    /// Whether the scan for bonded devices is on.
+    pub fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
+    /// The scan on or off, as the bonds, the links and the host want it.
+    fn rewatch(&mut self, out: &mut dyn FnMut(Do)) {
+        let waiting = self.bonds.iter().flatten().any(|b| !self.links.iter().flatten().any(|l| b.matches(&l.peer)));
+        let pairing = self.links.iter().flatten().any(|l| matches!(l.state, State::Pairing(_)));
+        let on = self.watching && !self.paused && waiting && self.connecting.is_none() && !pairing;
+        self.scan(on, out);
+    }
+
+    fn scan(&mut self, on: bool, out: &mut dyn FnMut(Do)) {
+        if on == self.scanning {
+            return;
+        }
+        self.scanning = on;
+        if on {
+            // Passive (0), the same interval and window as connecting,
+            // own address public, every advertisement (the host matches).
+            let mut p = [0u8; 7];
+            p[1..3].copy_from_slice(&SCAN_INTERVAL.to_le_bytes());
+            p[3..5].copy_from_slice(&SCAN_WINDOW.to_le_bytes());
+            command(op::LE_SET_SCAN_PARAMETERS, &p, out);
+            // On, duplicates filtered.
+            command(op::LE_SET_SCAN_ENABLE, &[1, 1], out);
+        } else {
+            command(op::LE_SET_SCAN_ENABLE, &[0, 0], out);
+        }
+    }
+
+    /// An advertisement seen while scanning (`bluetooth::found_in`'s,
+    /// `connectable`): a bonded device without a link, its wait over, is
+    /// connected to. Whether a connection was asked for.
+    pub fn advertised(&mut self, address: smp::Address, connectable: bool, now: u64, out: &mut dyn FnMut(Do)) -> bool {
+        self.now = now;
+        if !self.scanning || !connectable || self.connecting.is_some() {
+            return false;
+        }
+        let Some(at) = self.bonds.iter().position(|b| b.as_ref().is_some_and(|b| b.matches(&address))) else { return false };
+        if now < self.retry[at].1 || self.links.iter().flatten().any(|l| self.bonds[at].as_ref().is_some_and(|b| b.matches(&l.peer))) {
+            return false;
+        }
+        self.open(address, true, out).is_ok()
+    }
+
+    /// A bonded device's reconnection failed: it waits before the next.
+    fn failed_again(&mut self, peer: &smp::Address) {
+        let Some(at) = self.bonds.iter().position(|b| b.as_ref().is_some_and(|b| b.matches(peer))) else { return };
+        let (failures, _) = self.retry[at];
+        let wait = RETRY_FIRST_MS.saturating_mul(1 << failures.min(16)).min(RETRY_MAX_MS);
+        self.retry[at] = (failures.saturating_add(1), self.now.saturating_add(wait));
     }
 
     /// The user gives up: a connection being made is cancelled, a link
@@ -235,6 +362,7 @@ impl Central {
                 self.close(at, Why::Cancelled, out);
             }
         }
+        self.rewatch(out);
     }
 
     /// Whether a connection is being made.
@@ -247,8 +375,12 @@ impl Central {
     pub fn connect_failed(&mut self, status: u8, out: &mut dyn FnMut(Do)) {
         if let Some(connecting) = self.connecting.take() {
             let why = connecting.cancelled.unwrap_or(Why::NotConnected(status));
+            if connecting.again {
+                self.failed_again(&connecting.peer);
+            }
             out(Do::Failed { peer: connecting.peer, why });
         }
+        self.rewatch(out);
     }
 
     /// An LE link is up. Whether the host keeps it: false for one it did
@@ -264,8 +396,14 @@ impl Central {
     /// An accepted link's start: encryption with the device's bond, or
     /// pairing.
     pub fn start(&mut self, handle: u16, address: &Address, random: bool, now: u64, out: &mut dyn FnMut(Do)) {
-        let peer = smp::Address { bytes: address.0, random };
+        self.now = now;
+        self.begin(handle, smp::Address { bytes: address.0, random }, now, out);
+        self.rewatch(out);
+    }
+
+    fn begin(&mut self, handle: u16, peer: smp::Address, now: u64, out: &mut dyn FnMut(Do)) {
         let Some(connecting) = self.connecting.take_if(|c| c.peer == peer) else { return };
+        let again = connecting.again;
         let Some(slot) = self.links.iter().position(Option::is_none) else {
             disconnect(handle, TERMINATED, out);
             out(Do::Failed { peer: connecting.peer, why: Why::Busy });
@@ -276,13 +414,19 @@ impl Central {
             if let Some(stored) = &self.bonds[bond] {
                 encrypt(handle, &stored.bond.ltk, out);
             }
-            self.links[slot] = Some(Link { handle, peer, state: State::Encrypting { bond } });
+            self.links[slot] = Some(Link { handle, peer, state: State::Encrypting { bond }, again });
             return;
+        }
+        if again {
+            // Its bond forgotten while it was being connected to: a
+            // reconnection never pairs.
+            self.links[slot] = Some(Link { handle, peer, state: State::Secure, again });
+            return self.close(slot, Why::Cancelled, out);
         }
         out(Do::AllowPairing { handle, on: true });
         let mut done = Outcome::default();
         let pairing = Pairing::initiate(self.config, self.local, peer, now, &mut |o| done.take(handle, o, out));
-        self.links[slot] = Some(Link { handle, peer, state: State::Pairing(pairing) });
+        self.links[slot] = Some(Link { handle, peer, state: State::Pairing(pairing), again });
         self.after(slot, done, out);
     }
 
@@ -293,13 +437,16 @@ impl Central {
     /// A security manager PDU from link `handle` (`l2cap::Out::Fixed` on
     /// `CID_SMP`).
     pub fn smp(&mut self, handle: u16, pdu: &[u8], now: u64, random: &mut dyn FnMut(&mut [u8]), out: &mut dyn FnMut(Do)) {
+        self.now = now;
         self.with_pairing(handle, out, |pairing, o| pairing.receive(pdu, now, random, o));
+        self.rewatch(out);
     }
 
     /// The user's six digits, typed (after `Do::Ask`), or None: given up.
     pub fn passkey(&mut self, typed: Option<u32>, random: &mut dyn FnMut(&mut [u8]), out: &mut dyn FnMut(Do)) -> bool {
         let Some(handle) = self.pairing_handle() else { return false };
         self.with_pairing(handle, out, |pairing, o| pairing.passkey(typed, random, o));
+        self.rewatch(out);
         true
     }
 
@@ -307,6 +454,7 @@ impl Central {
     pub fn confirm(&mut self, same: bool, out: &mut dyn FnMut(Do)) -> bool {
         let Some(handle) = self.pairing_handle() else { return false };
         self.with_pairing(handle, out, |pairing, o| pairing.confirm(same, o));
+        self.rewatch(out);
         true
     }
 
@@ -357,10 +505,15 @@ impl Central {
             b.as_ref().is_some_and(|b| b.matches(&stored.peer) || stored.bond.peer_identity.is_some_and(|id| b.matches(&id)))
         });
         match same.or_else(|| self.bonds.iter().position(Option::is_none)) {
-            Some(at) => self.bonds[at] = Some(stored),
+            Some(at) => {
+                self.bonds[at] = Some(stored);
+                self.retry[at] = (0, 0);
+            }
             None => {
                 self.bonds.rotate_left(1);
+                self.retry.rotate_left(1);
                 self.bonds[BONDS - 1] = Some(stored);
+                self.retry[BONDS - 1] = (0, 0);
             }
         }
     }
@@ -373,8 +526,11 @@ impl Central {
         if matches!(link.state, State::Closing) {
             return;
         }
-        let (handle, peer) = (link.handle, link.peer);
+        let (handle, peer, again) = (link.handle, link.peer, link.again);
         link.state = State::Closing;
+        if again {
+            self.failed_again(&peer);
+        }
         out(Do::AllowPairing { handle, on: false });
         out(Do::Security { handle, security: Security::None });
         disconnect(handle, AUTHENTICATION_FAILURE, out);
@@ -391,7 +547,9 @@ impl Central {
             (State::Encrypting { bond }, true) => {
                 let authenticated = self.bonds[*bond].as_ref().is_some_and(|b| b.bond.authenticated);
                 let peer = link.peer;
+                let bond = *bond;
                 link.state = State::Secure;
+                self.retry[bond] = (0, 0);
                 let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
                 out(Do::Security { handle, security });
                 out(Do::Secured { handle, peer, authenticated });
@@ -401,11 +559,20 @@ impl Central {
             // its bond), or a link that was encrypted is no longer.
             (_, false) => self.close(at, Why::Encryption, out),
         }
+        self.rewatch(out);
     }
 
     /// Time: a connection not made by its deadline is cancelled; a
     /// pairing not answered for 30 s fails.
     pub fn tick(&mut self, now: u64, out: &mut dyn FnMut(Do)) {
+        // A wait over since the last look: the scan started again, so
+        // that the controller (which says each device once a scan, its
+        // duplicates filtered) says that device again.
+        let since = self.now;
+        if self.scanning && self.retry.iter().any(|&(failures, at)| failures > 0 && at > since && at <= now) {
+            self.scan(false, out);
+        }
+        self.now = now;
         if let Some(connecting) = self.connecting.as_mut().filter(|c| c.cancelled.is_none() && now >= c.deadline) {
             connecting.cancelled = Some(Why::TimedOut);
             command(op::LE_CREATE_CONNECTION_CANCEL, &[], out);
@@ -414,6 +581,7 @@ impl Central {
             let Some(handle) = self.links[at].as_ref().filter(|l| matches!(l.state, State::Pairing(_))).map(|l| l.handle) else { continue };
             self.with_pairing(handle, out, |pairing, o| pairing.tick(now, o));
         }
+        self.rewatch(out);
     }
 
     /// A link is down: forgotten; a pairing on it failed.
@@ -421,9 +589,13 @@ impl Central {
         let Some(at) = self.find(handle) else { return };
         if let Some(link) = self.links[at].take() {
             if matches!(link.state, State::Pairing(_) | State::Encrypting { .. }) {
+                if link.again {
+                    self.failed_again(&link.peer);
+                }
                 out(Do::Failed { peer: link.peer, why: Why::LinkLost });
             }
         }
+        self.rewatch(out);
     }
 
     /// A bond from before (bt-bond-1: the keyring's). False if all
@@ -432,6 +604,7 @@ impl Central {
         match self.bonds.iter().position(Option::is_none) {
             Some(at) => {
                 self.bonds[at] = Some(stored);
+                self.retry[at] = (0, 0);
                 true
             }
             None => false,
@@ -442,9 +615,10 @@ impl Central {
     /// one is up, stays as it is until it goes down.
     pub fn forget(&mut self, peer: &smp::Address) -> bool {
         let mut found = false;
-        for bond in self.bonds.iter_mut() {
+        for (bond, retry) in self.bonds.iter_mut().zip(self.retry.iter_mut()) {
             if bond.as_ref().is_some_and(|b| b.matches(peer)) {
                 *bond = None;
+                *retry = (0, 0);
                 found = true;
             }
         }

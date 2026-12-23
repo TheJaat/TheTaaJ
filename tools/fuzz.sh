@@ -284,7 +284,11 @@ bond = bytes([0x8B, 1, 0x80, 0x81, 0x04 | 2, 0x04, 0x04 | 2])
 fail = bytes([0xC0, 0x02, 0x3E, 0x09, 40])
 open(sys.argv[1] + "/pair", "wb").write(pair + bytes([0x05, 1, 7, 2, 2, 0, 0x0D, 16, 0, 2]))
 open(sys.argv[1] + "/bond", "wb").write(bond)
-open(sys.argv[1] + "/fail", "wb").write(fail)' "$2"
+open(sys.argv[1] + "/fail", "wb").write(fail)
+# bt-hogp-1: a bond for device 2, watched for; it advertises, is
+# connected to and encrypted; goes; advertises at once, then after 6 s.
+back = bytes([0x8B, 1, 0x0C, 1, 0x8E, 1, 0x81, 0x04 | 2, 0x04, 0x04 | 2, 0x03, 2, 0x8E, 1, 0x09, 6, 0x8E, 1, 0x0D, 1, 0x0D, 0])
+open(sys.argv[1] + "/back", "wb").write(back)' "$2"
         ;;
     hid_report)
         # bt-hogp-1: the HID specification's boot keyboard (63 bytes, and

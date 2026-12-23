@@ -508,6 +508,10 @@ pub struct Found {
     /// an advertisement without the flags, only fills in a device
     /// already listed.
     pub discoverable: bool,
+    /// An LE advertisement a connection may answer (ADV_IND, or
+    /// ADV_DIRECT_IND to this host): what a bonded device sends to be
+    /// reconnected (bt-hogp-1's `le::Central::advertised`).
+    pub connectable: bool,
 }
 
 /// Devices kept by a search, at most (btd's list): past it, the weakest
@@ -562,7 +566,7 @@ impl core::fmt::Display for Printable<'_> {
 
 impl Found {
     fn new(address: Address, le: bool) -> Found {
-        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None, random: false, hid_service: false, tx_power: None, discoverable: true }
+        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None, random: false, hid_service: false, tx_power: None, discoverable: true, connectable: false }
     }
 
     pub fn name(&self) -> &[u8] {
@@ -924,6 +928,7 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
                 // it fills in, it does not list. An advertisement lists
                 // only with a discoverable flag.
                 found.discoverable = header[0] != 4 && ad::flags(data).is_some_and(|f| f & ad::DISCOVERABLE != 0);
+                found.connectable = header[0] <= 1;
                 if let Some(name) = ad::name(data) {
                     found.set_name(name);
                 }

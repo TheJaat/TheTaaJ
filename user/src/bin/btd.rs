@@ -1035,6 +1035,8 @@ fn drive(
             &mut |d| act(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards)
         };
     }
+    // Bonded devices reconnected when they advertise (bt-hogp-1).
+    central.watch(true, out!(taaj::ticks()));
     let mut next_tick = taaj::ticks() + 50;
     let mut event_bytes = [0u8; EVENT_MAX];
     let mut acl = [0u8; ACL_KEPT_MAX];
@@ -1054,6 +1056,15 @@ fn drive(
             if search.is_some() {
                 for report in found_in(&event).into_iter().flatten() {
                     merge(found, report);
+                }
+            } else if central.is_scanning() && event.code == ev::LE_META {
+                // A bonded device back: connected to, and secured with
+                // its bond.
+                for report in found_in(&event).into_iter().flatten().filter(|r| r.le) {
+                    let address = smp::Address { bytes: report.address.0, random: report.random };
+                    if central.advertised(address, report.connectable, ms(now), out!(now)) {
+                        println!("[btd] radio {radio}: a bonded device is back, at {}: reconnecting", address_text(&address));
+                    }
                 }
             }
             if event.code == ev::INQUIRY_COMPLETE {
@@ -1205,7 +1216,7 @@ fn drive(
         while let Some((request, answer)) = next_admin(requests.admin) {
             busy = true;
             match request {
-                Some(AdminRequest::Pair(Some(_))) if pairing.is_some() || central.is_connecting() => reply(answer, BUSY, ""),
+                Some(AdminRequest::Pair(Some(_))) if pairing.is_some() || central.is_busy() => reply(answer, BUSY, ""),
                 Some(AdminRequest::Pair(Some(peer))) => {
                     match central.connect(peer, ms(now), out!(now)) {
                         Ok(()) => {
@@ -1252,9 +1263,14 @@ fn drive(
                     // Inquiry in units of 1.28 s, within the search; what
                     // is left of it at the end is cancelled.
                     let units = (u16::from(seconds) * 100 / 128).max(1) as u8;
+                    // The scanner is the search's while it runs.
+                    central.pause(true, out!(now));
                     match controller.scan(units) {
                         Ok(()) => search = Some(Search { answer, end: taaj::ticks() + u64::from(seconds) * 100 }),
-                        Err(why) => reply(answer, FAILED, &failure_text(why)),
+                        Err(why) => {
+                            central.pause(false, out!(now));
+                            reply(answer, FAILED, &failure_text(why));
+                        }
                     }
                 }
                 other => answer_common(other, answer, radios, found),
@@ -1267,6 +1283,7 @@ fn drive(
                 Ok(()) => reply(running.answer, OK, &devices_text(found)),
                 Err(why) => reply(running.answer, FAILED, &failure_text(why)),
             }
+            central.pause(false, out!(now));
             println!("[btd] radio {radio}: a search found {} devices", found.iter().flatten().count());
             busy = true;
         }

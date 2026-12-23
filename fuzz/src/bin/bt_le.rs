@@ -14,12 +14,17 @@
 //!   9  time passes: that many seconds
 //!   10 the user forgets device D
 //!   11 a bond added from before, for device D
+//!   12 the host watches for bonded devices, or stops (bt-hogp-1)
+//!   13 the host's own search takes the scanner, or gives it back
+//!   14 device D advertises, connectable or not
 //! Nothing may panic. An SMP PDU is sent only on a link where the pairing
 //! channel was given to the host, and only while it is; the security a
 //! link is given when paired or secured with a bond is authenticated
 //! exactly when that pairing or bond is; at
 //! most `BONDS` bonds are kept; every command is one the central makes,
-//! with its parameters' length.
+//! with its parameters' length; the scanner is turned on only when off
+//! and off only when on, never on while the host's search has it, and
+//! no connection is asked for while it is on.
 #![no_main]
 use bluetooth::l2cap::Security;
 use bluetooth::le::{Central, Do, Stored, BONDS};
@@ -39,6 +44,10 @@ struct Watch {
     allowed: [bool; 4],
     /// Per handle: the security last given.
     security: [Option<Security>; 4],
+    /// The scanner as the central last set it.
+    scanning: bool,
+    /// The host's search has the scanner.
+    paused: bool,
 }
 
 impl Watch {
@@ -50,9 +59,22 @@ impl Watch {
                     op::LE_CREATE_CONNECTION_CANCEL => 0,
                     op::LE_ENABLE_ENCRYPTION => 28,
                     op::DISCONNECT => 3,
+                    op::LE_SET_SCAN_PARAMETERS => 7,
+                    op::LE_SET_SCAN_ENABLE => 2,
                     other => panic!("an unknown command {other:#06x}"),
                 };
                 assert_eq!(parameters.len(), length);
+                match opcode {
+                    op::LE_SET_SCAN_PARAMETERS => assert!(!self.scanning && parameters[0] == 0, "set up while on, or not passive"),
+                    op::LE_SET_SCAN_ENABLE => {
+                        let on = parameters[0] == 1;
+                        assert_ne!(on, self.scanning, "the scanner set as it was");
+                        assert!(!(on && self.paused), "scanning while the host's search has the scanner");
+                        self.scanning = on;
+                    }
+                    op::LE_CREATE_CONNECTION => assert!(!self.scanning, "a connection asked for while scanning"),
+                    _ => {}
+                }
             }
             Do::Smp { handle, pdu } => {
                 assert!(self.allowed[usize::from(handle & 3)], "SMP sent on a link not pairing");
@@ -167,8 +189,22 @@ fuzz::fuzz_target!(|data: &[u8]| {
                 };
                 central.add_bond(Stored { peer: device, bond });
             }
+            12 => {
+                let Some(&[on]) = take(1) else { break };
+                central.watch(on & 1 == 1, &mut watch.out());
+            }
+            13 => {
+                let Some(&[on]) = take(1) else { break };
+                watch.paused = on & 1 == 1;
+                central.pause(watch.paused, &mut watch.out());
+            }
+            14 => {
+                let Some(&[connectable]) = take(1) else { break };
+                central.advertised(device, connectable & 1 == 1, now, &mut watch.out());
+            }
             _ => {}
         }
         assert!(central.bonds().count() <= BONDS);
+        assert_eq!(central.is_scanning(), watch.scanning);
     }
 });

@@ -1580,6 +1580,17 @@ mod found_tests {
     }
 
     #[test]
+    fn only_undirected_and_directed_advertising_is_connectable() {
+        // Types: 0 ADV_IND, 1 ADV_DIRECT_IND, 2 ADV_SCAN_IND, 3
+        // ADV_NONCONN_IND, 4 a scan response.
+        for (kind, connectable) in [(0, true), (1, true), (2, false), (3, false), (4, false)] {
+            let found = one(&advertising_of(kind, 1, [0xC1; 6], &[2, ad::FLAGS, 6], -60));
+            assert_eq!(found.connectable, connectable, "type {kind}");
+            assert!(found.random);
+        }
+    }
+
+    #[test]
     fn a_name_is_shown_without_escapes_reordering_or_bad_bytes() {
         // ESC [2J (clear the screen), ESC ]0; (the window's title), a
         // bell, a C1 CSI.
