@@ -341,7 +341,7 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
 
 /// The answer on `answer`: OK, Err(OutOfMemory) for FULL, or the error.
 /// One handle with it, if one came.
-fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
+pub(crate) fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
     let mut reply = [0u8; 8];
     let mut handles = [0u64; 1];
     // Not for ever: this waits under the heap's lock, and every thread
@@ -364,7 +364,7 @@ fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
 
 /// A Kept answer on `answer` (swap 2): OK and its two handles,
 /// Err(OutOfMemory) for FULL, or the error. Not for ever, as `given`.
-fn kept(answer: crate::Handle) -> Result<(crate::Handle, crate::Handle), crate::Error> {
+pub(crate) fn kept(answer: crate::Handle) -> Result<(crate::Handle, crate::Handle), crate::Error> {
     let mut reply = [0u8; 8];
     let mut handles = [0u64; 2];
     let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);

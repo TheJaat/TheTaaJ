@@ -345,14 +345,16 @@ fn hostile() -> i64 {
     let ended = bad.is_some_and(|(channel, _)| closed_by_swapd(channel));
     check(ended, "the session with a message too big ended");
 
-    // 2. A Memory object's life channel sent two bytes: the object is
-    // given back, and the sessions are still served.
+    // 2. LiveMemory, whose object swapd made - counted against swapd, not
+    // the asker - is refused (K289); swap memory is a session's piece
+    // the asker makes (`taaj::swap::Swap`). Sessions still served after.
     let memory = live_memory(service, mib);
-    check(memory.is_ok(), "swap memory asked for");
-    if let Ok((_, life)) = memory {
-        let _ = taaj::send(life, &[1, 2], &[]);
+    if let Ok((memory, life)) = memory {
+        let _ = taaj::close(memory);
+        let _ = taaj::close(life);
     }
-    check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after a life channel's message");
+    check(memory == Err(2), "LiveMemory refused - swap memory counted against swapd, not its asker (K289)");
+    check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after LiveMemory refused");
 
     // 3. Pieces of a page, then as many 1 MiB pieces as a session takes:
     // refused past the limits, every one answered.
@@ -422,7 +424,7 @@ fn hostile() -> i64 {
     let _ = taaj::send(service, &[2u8; 9], &eight);
     check(alive(service), "swapd after a request too big and one with eight handles");
 
-    // 7. Sessions and swap memory until swapd says FULL: it must refuse,
+    // 7. Sessions until swapd says FULL: it must refuse,
     // not end. Since swapd-port-1 it waits on a port, not on 256 handles
     // at most: more than the 90 sessions it took before, 256 at most.
     let mut sessions = Vec::new();
@@ -432,19 +434,8 @@ fn hostile() -> i64 {
             break;
         }
     }
-    let mut objects = 0;
-    for _ in 0..200 {
-        match live_memory(service, mib) {
-            Ok((memory, _life)) => {
-                objects += 1;
-                let _ = taaj::close(memory);
-                // _life kept open, not closed: the object lives
-            }
-            Err(_) => break,
-        }
-    }
     let opened = sessions.len();
-    check((128..=256).contains(&opened) && objects <= 64, "sessions and swap memory refused at their limits");
+    check((128..=256).contains(&opened), "sessions refused at their limit");
     check(alive(service), "swapd at its limits");
 
     // 8. swapd-hostile-1: version 1's Memory and Heap, which handed
@@ -471,7 +462,7 @@ fn hostile() -> i64 {
         let _ = taaj::close(pager);
     }
     println!(
-        "heapswap: hostile: {opened} more sessions then FULL, {objects} swap memory objects then FULL; {}",
+        "heapswap: hostile: {opened} more sessions then FULL, LiveMemory refused; {}",
         if failed.is_empty() { "swapd answered every step and served the others".into() } else { alloc::format!("FAILED: {}", failed.join("; ")) }
     );
     i64::from(!failed.is_empty())

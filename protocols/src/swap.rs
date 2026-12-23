@@ -191,7 +191,7 @@ impl Piece {
     }
 }
 
-/// Memory of `size` bytes (rounded up to whole pages), zeroed: answered Kept with OK, `memory` the memory (which the asker maps writable) and `channel` the sending end of its life: it lasts while that end is open; closing it, or ending, gives it back. Nothing is to be sent on it (a message is read and passed over).
+/// Refused since k289-1 (answered Kept REFUSED): swapd made the object, so its pages were counted against swapd, not the asker - 64 objects of up to MEMORY_MAX each, past the asker's own limit (K289). Use a HeapSession of one piece (`taaj::swap::Swap`). Was: memory of `size` bytes (rounded up to whole pages), zeroed: answered Kept with OK, `memory` the memory (which the asker maps writable) and `channel` the sending end of its life: it lasted while that end was open; closing it, or ending, gave it back.
 ///
 /// Its handles, in order: answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +249,7 @@ impl HeapSession {
     }
 }
 
-/// What LiveMemory and HeapSession are answered: 0 OK, 1 FULL, 2 REFUSED (as Given); with OK, the two handles each says.
+/// What HeapSession (and LiveMemory, refused) are answered: 0 OK, 1 FULL, 2 REFUSED (as Given); with OK, the two handles each says.
 ///
 /// Its handles, in order: memory, channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

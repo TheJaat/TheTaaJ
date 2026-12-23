@@ -122,7 +122,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | K286 | 3 | The registry past 32 namespaces (a kernel port, or threads): K208's swap for every service and program waits on it |
 | K287 | 3 | init's watch asks memd before it stops a slow service, and waits longer while memory is short (MaK-WSL 513) |
 | K288 | 3 | Swap on a full disk: swapd gives pages back to their memory; MEMORY_SUPPLY waits out an eviction |
-| K289 | 3 | A heap's swap counted against its program, not swapd (LiveMemory) |
+| K289 | 3 | A heap's swap counted against its program, not swapd (LiveMemory) **Built in k289-1 (MaK-WSL, 2026-12-23): `Swap` is a session of one piece the program makes; swapd refuses LiveMemory and lost its own pager channel and life objects; its boots to run.** |
 | K290 | 3 | A cap on swap per program, not per session (after K286) |
 | K291 | 3 | MEMORY_DISCARD of a page Asked or Evicting; swapd's copy of a discarded page freed **First half built in k291-1 (MaK-WSL, 2026-12-23): a discard waits out Asked and Evicting pages; its boots to run. Left: swapd's copy of a discarded page freed (a kernel-to-pager message).** |
 | K292 | 3 | `swap no` for the services K286 gives swap (tmp, usb, dev, auditd, tpmd, mnt, sshd, logind) |

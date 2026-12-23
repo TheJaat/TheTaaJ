@@ -76,7 +76,7 @@ static inline size_t swap_piece_encode(unsigned char *out, size_t room, uint64_t
     return at;
 }
 
-/* Memory of `size` bytes (rounded up to whole pages), zeroed: answered Kept with OK, `memory` the memory (which the asker maps writable) and `channel` the sending end of its life: it lasts while that end is open; closing it, or ending, gives it back. Nothing is to be sent on it (a message is read and passed over). Handles: answer. Its length, or 0 if it does not fit. */
+/* Refused since k289-1 (answered Kept REFUSED): swapd made the object, so its pages were counted against swapd, not the asker - 64 objects of up to MEMORY_MAX each, past the asker's own limit (K289). Use a HeapSession of one piece (`taaj::swap::Swap`). Was: memory of `size` bytes (rounded up to whole pages), zeroed: answered Kept with OK, `memory` the memory (which the asker maps writable) and `channel` the sending end of its life: it lasted while that end was open; closing it, or ending, gave it back. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t swap_live_memory_encode(unsigned char *out, size_t room, uint64_t size)
 {
     size_t at = 0;
@@ -96,7 +96,7 @@ static inline size_t swap_heap_session_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* What LiveMemory and HeapSession are answered: 0 OK, 1 FULL, 2 REFUSED (as Given); with OK, the two handles each says. Handles: memory, channel. Its length, or 0 if it does not fit. */
+/* What HeapSession (and LiveMemory, refused) are answered: 0 OK, 1 FULL, 2 REFUSED (as Given); with OK, the two handles each says. Handles: memory, channel. Its length, or 0 if it does not fit. */
 static inline size_t swap_kept_encode(unsigned char *out, size_t room, uint8_t status)
 {
     size_t at = 0;
