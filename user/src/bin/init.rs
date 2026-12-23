@@ -2480,6 +2480,11 @@ fn main() -> i64 {
     let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
     // btd's requests (bt-4), served as "bluetooth".
     let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
+    // The Wi-Fi station's (k218-sim-1): its card protocol, served as
+    // "nic.wlan", and its own requests, as "wlan". Made on every boot,
+    // as every service's are; wlan runs only with `wifisim`.
+    let Ok((wlan_nic_in, wlan_nic_out)) = keeper.pair("wlan.nic.in") else { return 2 };
+    let Ok((wlan_in, wlan_out)) = keeper.pair("wlan.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -2522,7 +2527,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 191] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2668,6 +2673,10 @@ fn main() -> i64 {
         ("btd.ping.tx", btd_ping_tx),
         ("bluetooth.in", bluetooth_in),
         ("bluetooth.out", bluetooth_out),
+        ("wlan.nic.in", wlan_nic_in),
+        ("wlan.nic.out", wlan_nic_out),
+        ("wlan.in", wlan_in),
+        ("wlan.out", wlan_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
@@ -2793,6 +2802,9 @@ fn main() -> i64 {
         "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
+        // The simulated Wi-Fi card and its access point (k218-sim-1):
+        // a test's word on the kernel's command line, never a default.
+        "wifisim" => line.split(' ').any(|word| word == "wifisim"),
         _ => false,
     };
 

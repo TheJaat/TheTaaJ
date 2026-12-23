@@ -1103,6 +1103,8 @@ $(TEST_CLIP): tools/make-test-avi.py
 test-clip: $(TEST_CLIP)
 # Bluetooth (K219, bt-4): the radios, a search, what was found.
 DISK_PROGRAMS += bt
+# Wi-Fi (K218, k218-sim-1): scan, join, leave, status - asked of wlan.
+DISK_PROGRAMS += wifi
 # The CPUs, online and off (K256): listed by anyone; taken offline or
 # brought back only with the power right.
 DISK_PROGRAMS += cpus
@@ -3933,6 +3935,18 @@ net-usb64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(NET_USB64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/net-usb-test.sh $(ISO64_IMG) $(NET_USB64_LOG).disk $(NET_USB64_LOG)
 	@echo "net-usb64-test passed"
+
+# Wi-Fi end to end without a radio (K218, k218-sim-1): the kernel's
+# `wifisim` word starts wlan with its simulated card and access point;
+# a scan, a wrong passphrase refused, the right one joined, DHCP and
+# pings through CCMP, leaving - and no passphrase in any log
+# (kernel64/scripts/wifi-test.sh). Normal boots never start wlan.
+WIFI64_LOG = $(BUILD_DIR)/wifi64.log
+.PHONY: wifi64-test
+wifi64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(WIFI64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
+	@echo "wifi64-test passed"
 
 # More PCI functions than a channel holds (32): VMware's 32 root ports
 # filled the kernel's hand-off to init, and its disk was dropped. A q35

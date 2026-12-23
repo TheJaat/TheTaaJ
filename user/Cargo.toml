@@ -78,6 +78,10 @@ ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
 bluetooth = { path = "../bluetooth" }
+# Wi-Fi above the card (K218): the station, and the simulated access
+# point the `wlan` program drives until a card's driver exists
+# (k218-sim-1; started only with the kernel's `wifisim` word).
+wifi = { path = "../wifi", features = ["sim"] }
 e1000 = { path = "../e1000" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }

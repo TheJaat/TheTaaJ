@@ -137,6 +137,10 @@ pub const FACTS: &[&str] = &[
     // The audio service runs: a sound card, or a USB controller for a
     // speaker (K237: volumed keeps its volume).
     "audio",
+    // The kernel's command line says `wifisim` (k218-sim-1): the Wi-Fi
+    // station with its simulated card and access point (wlan.service).
+    // A test's word: no card's driver exists yet.
+    "wifisim",
 ];
 
 /// Rights a copy can be passed on with: whoever holds it may give it

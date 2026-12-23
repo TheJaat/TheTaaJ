@@ -1,0 +1,676 @@
+//! A simulated access point, its little network, and a radio that hears
+//! it (k218-sim-1) - TheTaaJ's mac80211_hwsim: QEMU has no Wi-Fi card,
+//! so everything above the radio is proved against this.
+//!
+//! Only built with the `sim` feature (and in the crate's tests): the
+//! `wlan` program, which uses it until a card's driver exists, starts
+//! only when the kernel's command line says `wifisim`.
+//!
+//! - `AccessPoint`: a WPA2-Personal (PSK, CCMP) access point - beacons
+//!   every ~100 ms, probe answers, open-system authentication,
+//!   association (the station's RSN element checked), the 4-way
+//!   handshake as the authenticator (`ap::Authenticator`, message 1 and
+//!   3 sent again on a timer, a deauthentication with reason 15 when
+//!   it gives up - what a wrong passphrase looks like to a station),
+//!   then CCMP both ways: the pairwise key to each station, the group
+//!   key to everyone.
+//! - `Lan`: what is behind it - a router at 192.168.50.1 that answers
+//!   ARP and pings, and gives addresses by DHCP (192.168.50.20 on).
+//! - `SimRadio`: a `station::Radio` tuned to channels, with the access
+//!   point on one of them.
+
+use crate::ap::{self, Authenticator};
+use crate::ccmp::{Receiver, Sender};
+use crate::element::{self, Rsn};
+use crate::frame::{self, flag, subtype, Header, Kind};
+use crate::handshake::GroupKey;
+use crate::keys::{self, Akm};
+use crate::station::{Radio, Rx};
+use crate::{eapol, llc, Mac};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+/// A beacon every 100 time units: 102.4 ms, said as 100 ms here.
+pub const BEACON_EVERY: u64 = 100;
+/// How long the access point waits for message 2 or 4 before sending
+/// message 1 or 3 again, in ms, and how many times it sends each.
+pub const RESEND_AFTER: u64 = 250;
+pub const SENDS: u8 = 3;
+/// Reason 15: 4-way handshake timeout.
+pub const REASON_HANDSHAKE_TIMEOUT: u16 = 15;
+/// The most stations at once.
+pub const STATIONS_MAX: usize = 8;
+
+/// Status codes (Table 9-50).
+const REFUSED: u16 = 1;
+const ALGORITHM_NOT_SUPPORTED: u16 = 13;
+const INVALID_RSNE: u16 = 72;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Authenticated,
+    /// Associated: the handshake running; sent so many times, the next
+    /// at a time.
+    Handshake { sends: u8, next: u64 },
+    Connected,
+}
+
+struct Client {
+    mac: Mac,
+    phase: Phase,
+    aid: u16,
+    authenticator: Option<Authenticator>,
+    tx: Option<Sender>,
+    rx: Option<Receiver>,
+}
+
+/// What the access point has counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Messages 2 whose MIC was wrong: a station with another passphrase.
+    pub bad_mic: u64,
+    /// Handshakes finished, and given up on.
+    pub joined: u64,
+    pub timed_out: u64,
+    /// Data frames opened from stations, and sealed to them.
+    pub opened: u64,
+    pub sealed: u64,
+}
+
+pub struct AccessPoint {
+    bssid: Mac,
+    ssid: Vec<u8>,
+    channel: u8,
+    pmk: [u8; 32],
+    /// Its RSN element, whole: WPA2-Personal, CCMP.
+    rsn: Vec<u8>,
+    group: GroupKey,
+    group_tx: Sender,
+    random: fn() -> [u8; 32],
+    sequence: u16,
+    next_beacon: u64,
+    clients: Vec<Client>,
+    air: VecDeque<Vec<u8>>,
+    lan: Lan,
+    counters: Counters,
+}
+
+impl Drop for AccessPoint {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.pmk);
+    }
+}
+
+impl AccessPoint {
+    /// The network `ssid` with `passphrase` (WPA2-PSK) on `channel`, its
+    /// address `bssid`; `random` for its nonces and group key.
+    pub fn new(ssid: &[u8], passphrase: &[u8], channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        let pmk = keys::psk(passphrase, ssid)?;
+        let mut key = random();
+        let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0 };
+        let group_tx = Sender::new(&key[..16].try_into().map_err(|_| crate::Error::Length)?, 1);
+        crypto::ct::wipe(&mut key);
+        Ok(AccessPoint {
+            bssid,
+            ssid: ssid.to_vec(),
+            channel,
+            pmk,
+            rsn: Rsn::wpa2_psk().to_element(),
+            group,
+            group_tx,
+            random,
+            sequence: 0,
+            next_beacon: 0,
+            clients: Vec::new(),
+            air: VecDeque::new(),
+            lan: Lan::new(),
+            counters: Counters::default(),
+        })
+    }
+
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    pub fn bssid(&self) -> Mac {
+        self.bssid
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    pub fn lan(&self) -> &Lan {
+        &self.lan
+    }
+
+    /// Whether `station` has finished the handshake.
+    pub fn is_connected(&self, station: Mac) -> bool {
+        self.clients.iter().any(|client| client.mac == station && client.phase == Phase::Connected)
+    }
+
+    /// The next frame it puts on the air.
+    pub fn take_air(&mut self) -> Option<Vec<u8>> {
+        self.air.pop_front()
+    }
+
+    fn next_sequence(&mut self) -> u16 {
+        self.sequence = (self.sequence + 1) & 0x0fff;
+        self.sequence
+    }
+
+    fn management(&mut self, kind: u8, to: Mac) -> Vec<u8> {
+        let sequence = self.next_sequence();
+        Header::management(kind, to, self.bssid, self.bssid, sequence).to_bytes()
+    }
+
+    /// A beacon's or probe response's body after the header.
+    fn advertisement(&self, kind: u8, to: Mac, sequence: u16, now: u64) -> Vec<u8> {
+        let mut frame = Header::management(kind, to, self.bssid, self.bssid, sequence).to_bytes();
+        frame.extend_from_slice(&(now * 1000).to_le_bytes());
+        frame.extend_from_slice(&100u16.to_le_bytes());
+        frame.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+        // (An SSID of up to 32 bytes and 8 rates: pushing cannot fail.)
+        let _ = element::push(&mut frame, element::SSID, &self.ssid);
+        let _ = element::push(&mut frame, element::RATES, &crate::station::RATES);
+        let _ = element::push(&mut frame, element::DS_PARAMETERS, &[self.channel]);
+        frame.extend_from_slice(&self.rsn);
+        frame
+    }
+
+    /// Its timers: the beacon, handshakes sent again or given up on.
+    pub fn poll(&mut self, now: u64) {
+        if now >= self.next_beacon {
+            self.next_beacon = now + BEACON_EVERY;
+            let sequence = self.next_sequence();
+            let beacon = self.advertisement(subtype::BEACON, [0xff; 6], sequence, now);
+            self.air.push_back(beacon);
+        }
+        let mut given_up = Vec::new();
+        for at in 0..self.clients.len() {
+            let Phase::Handshake { sends, next } = self.clients[at].phase else { continue };
+            if now < next {
+                continue;
+            }
+            if sends >= SENDS {
+                given_up.push(self.clients[at].mac);
+                continue;
+            }
+            let Some(authenticator) = self.clients[at].authenticator.as_mut() else { continue };
+            let again = match authenticator.state() {
+                ap::State::Sent1 => authenticator.message1(),
+                ap::State::Sent3 => authenticator.message3(),
+                _ => continue,
+            };
+            self.clients[at].phase = Phase::Handshake { sends: sends + 1, next: now + RESEND_AFTER };
+            if let Ok(message) = again {
+                let mac = self.clients[at].mac;
+                self.send_eapol(mac, &message);
+            }
+        }
+        for mac in given_up {
+            self.counters.timed_out += 1;
+            self.deauthenticate(mac, REASON_HANDSHAKE_TIMEOUT);
+        }
+    }
+
+    fn deauthenticate(&mut self, mac: Mac, reason: u16) {
+        self.clients.retain(|client| client.mac != mac);
+        let mut frame = self.management(subtype::DEAUTH, mac);
+        frame.extend_from_slice(&reason.to_le_bytes());
+        self.air.push_back(frame);
+    }
+
+    /// A frame from the air.
+    pub fn receive(&mut self, frame: &[u8], now: u64) {
+        let Ok(header) = Header::parse(frame) else { return };
+        let body = &frame[header.length..];
+        match header.control.kind() {
+            Kind::Management => self.management_in(&header, body, now),
+            Kind::Data => self.data_in(&header, frame, now),
+            _ => {}
+        }
+    }
+
+    fn management_in(&mut self, header: &Header, body: &[u8], now: u64) {
+        let from = header.addr2;
+        let subtype = header.control.subtype();
+        if subtype == subtype::PROBE_REQUEST {
+            let Ok(elements) = element::Elements::new(body) else { return };
+            let ssid = elements.get(element::SSID).unwrap_or(&[]);
+            if ssid.is_empty() || ssid == self.ssid.as_slice() {
+                let sequence = self.next_sequence();
+                let answer = self.advertisement(subtype::PROBE_RESPONSE, from, sequence, now);
+                self.air.push_back(answer);
+            }
+            return;
+        }
+        if header.addr1 != self.bssid {
+            return;
+        }
+        match subtype {
+            subtype::AUTH => {
+                let Ok(auth) = frame::Auth::parse(body) else { return };
+                if auth.sequence != 1 {
+                    return;
+                }
+                let status = if auth.algorithm != frame::AUTH_OPEN {
+                    ALGORITHM_NOT_SUPPORTED
+                } else if !self.clients.iter().any(|client| client.mac == from) && self.clients.len() >= STATIONS_MAX {
+                    REFUSED
+                } else {
+                    // Authenticated again: whatever it had is dropped.
+                    self.clients.retain(|client| client.mac != from);
+                    self.clients.push(Client { mac: from, phase: Phase::Authenticated, aid: 0, authenticator: None, tx: None, rx: None });
+                    0
+                };
+                let mut answer = self.management(subtype::AUTH, from);
+                answer.extend_from_slice(&auth.algorithm.to_le_bytes());
+                answer.extend_from_slice(&2u16.to_le_bytes());
+                answer.extend_from_slice(&status.to_le_bytes());
+                self.air.push_back(answer);
+            }
+            subtype::ASSOC_REQUEST => self.associate(from, body, now),
+            subtype::DEAUTH | subtype::DISASSOC => self.clients.retain(|client| client.mac != from),
+            _ => {}
+        }
+    }
+
+    fn associate(&mut self, from: Mac, body: &[u8], now: u64) {
+        let Some(at) = self.clients.iter().position(|client| client.mac == from) else {
+            // Not authenticated: told so (reason 6, class 2 frame).
+            return self.deauthenticate(from, 6);
+        };
+        // Capability, listen interval, then elements.
+        let elements = body.get(4..).and_then(|rest| element::Elements::new(rest).ok());
+        let theirs = elements.and_then(|elements| {
+            let rsn = elements.rsn_bytes()?.to_vec();
+            let parsed = Rsn::parse(rsn.get(2..)?).ok()?;
+            let ours = elements.ssid()? == self.ssid.as_slice();
+            (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [element::AKM_PSK]).then_some(rsn)
+        });
+        let status = if theirs.is_some() { 0 } else { INVALID_RSNE };
+        let aid = at as u16 + 1;
+        let mut answer = self.management(subtype::ASSOC_RESPONSE, from);
+        answer.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+        answer.extend_from_slice(&status.to_le_bytes());
+        answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
+        let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
+        self.air.push_back(answer);
+        let Some(theirs) = theirs else { return };
+        let anonce = (self.random)();
+        let mut authenticator = Authenticator::new(Akm::Psk, self.pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
+        let message1 = authenticator.message1();
+        let client = &mut self.clients[at];
+        client.aid = aid;
+        client.tx = None;
+        client.rx = None;
+        client.authenticator = Some(authenticator);
+        client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+        if let Ok(message1) = message1 {
+            self.send_eapol(from, &message1);
+        }
+    }
+
+    fn data_in(&mut self, header: &Header, frame: &[u8], now: u64) {
+        let control = header.control;
+        if !control.has(flag::TO_DS) || control.has(flag::FROM_DS) || header.addr1 != self.bssid {
+            return;
+        }
+        let from = header.addr2;
+        let Some(at) = self.clients.iter().position(|client| client.mac == from) else { return };
+        let plain = if control.has(flag::PROTECTED) {
+            let Some(Ok((plain, _))) = self.clients[at].rx.as_mut().map(|rx| rx.open(frame)) else { return };
+            self.counters.opened += 1;
+            plain
+        } else {
+            frame.to_vec()
+        };
+        let Ok(header) = Header::parse(&plain) else { return };
+        let Ok(ethernet) = llc::to_ethernet(&header, &plain[header.length..]) else { return };
+        if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE {
+            return self.eapol_in(at, &ethernet[llc::ETHERNET_HEADER..], now);
+        }
+        // Data only from a connected station, and only sealed.
+        if self.clients[at].phase != Phase::Connected || !control.has(flag::PROTECTED) {
+            return;
+        }
+        for answer in self.lan.receive(&ethernet) {
+            self.deliver(&answer);
+        }
+    }
+
+    fn eapol_in(&mut self, at: usize, body: &[u8], now: u64) {
+        let mac = self.clients[at].mac;
+        let Some(authenticator) = self.clients[at].authenticator.as_mut() else { return };
+        match authenticator.receive(body) {
+            Ok(ap::Step::Send(message3)) => {
+                // Sent again if message 4 does not come in time.
+                self.clients[at].phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                self.send_eapol(mac, &message3);
+            }
+            Ok(ap::Step::Install(tk)) => {
+                let client = &mut self.clients[at];
+                client.tx = Some(Sender::new(&tk, 0));
+                client.rx = Some(Receiver::new(&tk));
+                client.phase = Phase::Connected;
+                self.counters.joined += 1;
+            }
+            Ok(ap::Step::GroupDone) => {}
+            Err(crate::Error::Mic) => self.counters.bad_mic += 1,
+            // Another RSN element than it associated with: someone in
+            // between (12.7.6.3: deauthenticate).
+            Err(crate::Error::Downgrade) => self.deauthenticate(mac, 17),
+            Err(_) => {}
+        }
+    }
+
+    /// An EAPOL frame to `to`: in the clear before its keys, sealed after.
+    fn send_eapol(&mut self, to: Mac, eapol: &[u8]) {
+        let mut ethernet = Vec::with_capacity(llc::ETHERNET_HEADER + eapol.len());
+        ethernet.extend_from_slice(&to);
+        ethernet.extend_from_slice(&self.bssid);
+        ethernet.extend_from_slice(&eapol::ETHERTYPE.to_be_bytes());
+        ethernet.extend_from_slice(eapol);
+        self.deliver(&ethernet);
+    }
+
+    /// An Ethernet frame from the network to a station, or to everyone:
+    /// under that station's pairwise key, or the group key. A station
+    /// with no keys yet gets EAPOL only, in the clear.
+    fn deliver(&mut self, ethernet: &[u8]) {
+        let Some(to) = ethernet.get(..6) else { return };
+        let sequence = self.next_sequence();
+        let Ok(plain) = llc::to_station(ethernet, self.bssid, None, sequence) else { return };
+        let sealed = if to[0] & 1 != 0 {
+            if !self.clients.iter().any(|client| client.phase == Phase::Connected) {
+                return;
+            }
+            self.group_tx.seal(&plain)
+        } else {
+            let Some(client) = self.clients.iter_mut().find(|client| client.mac == to) else { return };
+            match client.tx.as_mut() {
+                Some(tx) => tx.seal(&plain),
+                None if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE => Ok(plain),
+                None => return,
+            }
+        };
+        if let Ok(frame) = sealed {
+            if frame[1] & flag::PROTECTED != 0 {
+                self.counters.sealed += 1;
+            }
+            self.air.push_back(frame);
+        }
+    }
+}
+
+/// The network behind the access point: a router at 192.168.50.1 that
+/// answers ARP and pings, and a DHCP server giving 192.168.50.20 on.
+pub struct Lan {
+    leases: Vec<Mac>,
+    counters: LanCounters,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LanCounters {
+    pub arp_answered: u64,
+    pub offers: u64,
+    pub acks: u64,
+    pub pings_answered: u64,
+}
+
+/// The router's addresses.
+pub const ROUTER: [u8; 4] = [192, 168, 50, 1];
+pub const ROUTER_MAC: Mac = [0x02, 0x00, 0x00, 0x00, 0x50, 0x01];
+/// The first address leased; the network's prefix.
+pub const FIRST_LEASE: u8 = 20;
+pub const PREFIX: u8 = 24;
+/// How long a lease is, in seconds.
+pub const LEASE_SECONDS: u32 = 3600;
+
+const ARP: u16 = 0x0806;
+const IPV4: u16 = 0x0800;
+const UDP: u8 = 17;
+const ICMP: u8 = 1;
+
+impl Lan {
+    pub fn new() -> Lan {
+        Lan { leases: Vec::new(), counters: LanCounters::default() }
+    }
+
+    pub fn counters(&self) -> LanCounters {
+        self.counters
+    }
+
+    /// The address leased to `mac`, if any.
+    pub fn leased(&self, mac: Mac) -> Option<[u8; 4]> {
+        self.leases.iter().position(|&m| m == mac).map(|at| [192, 168, 50, FIRST_LEASE + at as u8])
+    }
+
+    fn lease(&mut self, mac: Mac) -> [u8; 4] {
+        if self.leased(mac).is_none() && self.leases.len() < 200 {
+            self.leases.push(mac);
+        }
+        self.leased(mac).unwrap_or([0; 4])
+    }
+
+    /// A frame from a station: the answers, if it asked something.
+    pub fn receive(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if frame.len() < 14 {
+            return out;
+        }
+        let source: Mac = frame[6..12].try_into().unwrap_or([0; 6]);
+        let payload = &frame[14..];
+        match u16::from_be_bytes([frame[12], frame[13]]) {
+            ARP => {
+                // A request (1) for the router's address.
+                if payload.len() >= 28 && payload[6..8] == [0, 1] && payload[24..28] == ROUTER {
+                    let mut answer = Vec::with_capacity(28);
+                    answer.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                    answer.extend_from_slice(&ROUTER_MAC);
+                    answer.extend_from_slice(&ROUTER);
+                    answer.extend_from_slice(&payload[8..18]);
+                    self.counters.arp_answered += 1;
+                    out.push(ethernet(source, ARP, &answer));
+                }
+            }
+            IPV4 => {
+                let Some(ihl) = payload.first().map(|b| usize::from(b & 0x0f) * 4) else { return out };
+                if payload.len() < 20 || ihl < 20 || payload.len() < ihl || payload[0] >> 4 != 4 {
+                    return out;
+                }
+                let total = usize::from(u16::from_be_bytes([payload[2], payload[3]])).min(payload.len());
+                let (protocol, from, to) = (payload[9], &payload[12..16], &payload[16..20]);
+                let data = &payload[ihl..total.max(ihl)];
+                match protocol {
+                    ICMP if to == ROUTER && data.len() >= 8 && data[0] == 8 => {
+                        let mut reply = data.to_vec();
+                        reply[0] = 0;
+                        reply[2..4].copy_from_slice(&[0, 0]);
+                        let sum = checksum(&reply, 0);
+                        reply[2..4].copy_from_slice(&sum.to_be_bytes());
+                        let to: [u8; 4] = from.try_into().unwrap_or([0; 4]);
+                        self.counters.pings_answered += 1;
+                        out.push(ethernet(source, IPV4, &ipv4(ICMP, ROUTER, to, &reply)));
+                    }
+                    UDP if data.len() >= 8 && data[2..4] == 67u16.to_be_bytes() => {
+                        if let Some(answer) = self.dhcp(source, &data[8..]) {
+                            let udp = udp(67, 68, ROUTER, [255; 4], &answer);
+                            out.push(ethernet([0xff; 6], IPV4, &ipv4(UDP, ROUTER, [255; 4], &udp)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// A DHCP DISCOVER or REQUEST from `mac`: an OFFER or ACK, as RFC
+    /// 2131 says, with the network's mask, router and lease time.
+    fn dhcp(&mut self, mac: Mac, message: &[u8]) -> Option<Vec<u8>> {
+        if message.len() < 240 || message[0] != 1 || message[236..240] != [99, 130, 83, 99] {
+            return None;
+        }
+        let mut kind = 0;
+        let mut at = 240;
+        while at + 1 < message.len() && message[at] != 255 {
+            if message[at] == 0 {
+                at += 1;
+                continue;
+            }
+            let length = usize::from(message[at + 1]);
+            if message[at] == 53 && length == 1 {
+                kind = *message.get(at + 2)?;
+            }
+            at += 2 + length;
+        }
+        let answer = match kind {
+            1 => 2, // DISCOVER: OFFER
+            3 => 5, // REQUEST: ACK
+            _ => return None,
+        };
+        let address = self.lease(mac);
+        if answer == 2 {
+            self.counters.offers += 1;
+        } else {
+            self.counters.acks += 1;
+        }
+        let mut out = alloc::vec![0u8; 240];
+        out[0] = 2;
+        out[1] = 1;
+        out[2] = 6;
+        out[4..8].copy_from_slice(&message[4..8]);
+        out[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        out[16..20].copy_from_slice(&address);
+        out[20..24].copy_from_slice(&ROUTER);
+        out[28..44].copy_from_slice(&message[28..44]);
+        out[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        for (option, value) in [(53u8, &[answer][..]), (54, &ROUTER[..]), (51, &LEASE_SECONDS.to_be_bytes()[..]), (1, &[255, 255, 255, 0][..]), (3, &ROUTER[..])] {
+            out.push(option);
+            out.push(value.len() as u8);
+            out.extend_from_slice(value);
+        }
+        out.push(255);
+        Some(out)
+    }
+}
+
+impl Default for Lan {
+    fn default() -> Lan {
+        Lan::new()
+    }
+}
+
+/// An Ethernet frame from the router, at least 60 bytes long (padded,
+/// as a wire's are).
+fn ethernet(to: Mac, kind: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + payload.len().max(46));
+    out.extend_from_slice(&to);
+    out.extend_from_slice(&ROUTER_MAC);
+    out.extend_from_slice(&kind.to_be_bytes());
+    out.extend_from_slice(payload);
+    out.resize(out.len().max(60), 0);
+    out
+}
+
+/// The Internet checksum of `data`, starting from `sum`.
+pub(crate) fn checksum(data: &[u8], mut sum: u32) -> u16 {
+    for pair in data.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub(crate) fn ipv4(protocol: u8, from: [u8; 4], to: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + data.len());
+    out.extend_from_slice(&[0x45, 0]);
+    out.extend_from_slice(&((20 + data.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0x40, 0, 64, protocol, 0, 0]);
+    out.extend_from_slice(&from);
+    out.extend_from_slice(&to);
+    let sum = checksum(&out, 0);
+    out[10..12].copy_from_slice(&sum.to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub(crate) fn udp(from_port: u16, to_port: u16, from: [u8; 4], to: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let length = (8 + data.len()) as u16;
+    let mut out = Vec::with_capacity(usize::from(length));
+    out.extend_from_slice(&from_port.to_be_bytes());
+    out.extend_from_slice(&to_port.to_be_bytes());
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(data);
+    // The pseudo-header: both addresses, the protocol, the length.
+    let mut pseudo = 0u32;
+    for pair in [from, to].concat().chunks(2) {
+        pseudo += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    pseudo += u32::from(UDP) + u32::from(length);
+    let sum = match checksum(&out, pseudo) {
+        0 => 0xffff,
+        sum => sum,
+    };
+    out[6..8].copy_from_slice(&sum.to_be_bytes());
+    out
+}
+
+/// A radio that hears the simulated access point (k218-sim-1): on its
+/// channel, every frame it sends; anything sent on that channel, given
+/// to it. `clock` is the time in ms.
+pub struct SimRadio {
+    mac: Mac,
+    channel: u8,
+    ap: AccessPoint,
+    clock: fn() -> u64,
+    /// The signal the access point is heard with, in dBm.
+    pub signal: i8,
+}
+
+impl SimRadio {
+    pub fn new(mac: Mac, ap: AccessPoint, clock: fn() -> u64) -> SimRadio {
+        SimRadio { mac, channel: 0, ap, clock, signal: -42 }
+    }
+
+    pub fn access_point(&self) -> &AccessPoint {
+        &self.ap
+    }
+}
+
+impl Radio for SimRadio {
+    fn address(&self) -> Mac {
+        self.mac
+    }
+
+    fn tune(&mut self, channel: u8) {
+        self.channel = channel;
+    }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if self.channel == self.ap.channel() {
+            let now = (self.clock)();
+            self.ap.receive(frame, now);
+        }
+        true
+    }
+
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8], Rx)) {
+        let now = (self.clock)();
+        self.ap.poll(now);
+        let heard = self.channel == self.ap.channel();
+        let rx = Rx { channel: self.channel, signal: self.signal };
+        while let Some(frame) = self.ap.take_air() {
+            // Off its channel, the access point is not heard.
+            if heard {
+                pass(&frame, rx);
+            }
+        }
+    }
+}

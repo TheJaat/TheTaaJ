@@ -519,9 +519,11 @@ struct Service {
     hold: Option<Hold>,
     /// Its registry, where "files.look" is found when first needed.
     registry: Handle,
-    /// The USB adapter's interface, once it has had one (net-usb-1): its
-    /// link is looked at through its INFO answers, not by `link`.
-    usb_slot: Option<usize>,
+    /// The interface of each card that comes and goes - the USB
+    /// adapter (net-usb-1), the Wi-Fi station (k218-sim-1) - once it has
+    /// had one, by HOTPLUG's order: its link is looked at through its
+    /// INFO answers, not by `link`.
+    hot_slots: [Option<usize>; HOTPLUGS],
     /// `/etc/hosts`, read through "files.look" (hosts-1) for programs
     /// given the network and not the files: None until first asked.
     hosts: Option<taaj::net::HostsFile>,
@@ -570,21 +572,37 @@ impl Service {
 
 /// How often the card's link is looked at (K32): a second.
 const LINK_LOOK: u64 = 100;
-/// Cards at most (K57): "nic", "nic.2", and a USB adapter (net-usb-1).
-const CARDS_MAX: usize = 3;
+/// Cards at most (K57): "nic", "nic.2", a USB adapter (net-usb-1) and
+/// a Wi-Fi station (k218-sim-1) - net::stack's INTERFACES_MAX.
+const CARDS_MAX: usize = 4;
 /// The second card's frames, on the port (K57).
 const KEY_FRAMES_2: u64 = 3;
 /// The third's (net-usb-1).
 const KEY_FRAMES_3: u64 = 4;
+/// The fourth's (k218-sim-1).
+const KEY_FRAMES_4: u64 = 7;
 /// Each card's frames' key, by its interface.
-const KEY_FRAMES_OF: [u64; CARDS_MAX] = [KEY_FRAMES, KEY_FRAMES_2, KEY_FRAMES_3];
-/// The answer to the INFO the USB adapter's driver was asked (net-usb-1).
+const KEY_FRAMES_OF: [u64; CARDS_MAX] = [KEY_FRAMES, KEY_FRAMES_2, KEY_FRAMES_3, KEY_FRAMES_4];
+/// The answer to the INFO the USB adapter's driver was asked (net-usb-1),
+/// and the Wi-Fi station's (k218-sim-1).
 const KEY_USB_INFO: u64 = 5;
+const KEY_WLAN_INFO: u64 = 8;
 
-/// The USB adapter (net-usb-1): its driver, "nic.usb", found and asked
-/// without holding up the loop - it answers INFO only once an adapter is
+/// The cards that come and go: their names, what the log calls them,
+/// and the key their INFO's answer comes with. The USB adapter first
+/// (net-usb-1); the Wi-Fi station (k218-sim-1) is one too - its card is
+/// there from the start, its link up only while it has joined a
+/// network, and DHCP asked when it comes up, as for an adapter plugged
+/// in.
+const HOTPLUG: [(&str, &str, u64); HOTPLUGS] = [("nic.usb", "USB adapter", KEY_USB_INFO), ("nic.wlan", "Wi-Fi station", KEY_WLAN_INFO)];
+const HOTPLUGS: usize = 2;
+
+/// A card that comes and goes: its driver found and asked without
+/// holding up the loop - "nic.usb" answers INFO only once an adapter is
 /// plugged in - and what that changes, as `net::hotplug` decides.
-struct Usb {
+struct Hotplug {
+    /// Its place in HOTPLUG.
+    which: usize,
     /// The driver's requests, once found.
     driver: Option<Handle>,
     /// An INFO asked and not answered yet: the channel its answer comes
@@ -595,7 +613,7 @@ struct Usb {
     plug: hotplug::Plug,
 }
 
-impl Usb {
+impl Hotplug {
     /// At its time: the driver looked for, if it has not been found, and
     /// asked INFO, if nothing is asked - one question at a time, so that
     /// a driver that reads none yet is not sent more.
@@ -605,7 +623,7 @@ impl Usb {
         }
         self.next = now + self.plug.ask_every() / MS_PER_TICK;
         if self.driver.is_none() {
-            self.driver = Services::new(registry).lookup("nic.usb").ok();
+            self.driver = Services::new(registry).lookup(HOTPLUG[self.which].0).ok();
         }
         if let Some(driver) = self.driver {
             match Nic::new(driver).ask_info() {
@@ -1017,7 +1035,7 @@ impl Service {
         }
         self.link_look = now + LINK_LOOK;
         for on in 0..card.len().min(frames.len()) {
-            if self.usb_slot == Some(on) || frames[on].is_none() {
+            if self.hot_slots.contains(&Some(on)) || frames[on].is_none() {
                 continue;
             }
             let Ok(info) = card[on].info() else { continue };
@@ -1049,38 +1067,40 @@ impl Service {
         }
     }
 
-    /// What the USB adapter's driver said, or its going (net-usb-1), made
-    /// so: `change` is `net::hotplug`'s. An adapter gets the interface it
+    /// What a card that comes and goes said, or its going - the USB
+    /// adapter's driver (net-usb-1), the Wi-Fi station (k218-sim-1):
+    /// `which` in HOTPLUG - made so: `change` is `net::hotplug`'s. An adapter gets the interface it
     /// had before, else the first if no other card has it (a machine
     /// whose network is the adapter alone), else a new one; it is
     /// listened to, its IPv6 started, and DHCP asked if its link is up.
     /// Another adapter in its place, or its driver gone: the interface
     /// dropped - everything of the old one's - and, for another, given to
     /// the new.
-    fn usb_changed(&mut self, change: hotplug::Change, driver: Handle, card: &mut alloc::vec::Vec<Nic>, frames: &mut alloc::vec::Vec<Option<Frames>>, now: u64) {
+    fn hot_changed(&mut self, which: usize, change: hotplug::Change, driver: Handle, card: &mut alloc::vec::Vec<Nic>, frames: &mut alloc::vec::Vec<Option<Frames>>, now: u64) {
         let ms = now * MS_PER_TICK;
+        let what = HOTPLUG[which].1;
         let empty = |mac| Config { mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE };
         let (mac, link_up) = match change {
             hotplug::Change::Nothing => return,
             hotplug::Change::Attach { mac, link_up } | hotplug::Change::Replace { mac, link_up } => (mac, link_up),
             hotplug::Change::LinkDown | hotplug::Change::LinkUp | hotplug::Change::Gone => {
-                let Some(on) = self.usb_slot else { return };
+                let Some(on) = self.hot_slots[which] else { return };
                 match change {
                     hotplug::Change::LinkDown => {
                         self.link_up[on] = false;
-                        println!("[net] the USB adapter's link is down: nothing reaches its network until it is back");
+                        println!("[net] the {what}'s link is down: nothing reaches its network until it is back");
                     }
                     hotplug::Change::Gone => {
                         self.link_up[on] = false;
                         frames[on] = None;
                         self.stack.reset_interface(on, empty([0; 6]));
                         self.groups_told = None;
-                        println!("[net] the USB adapter has gone: its interface dropped");
+                        println!("[net] the {what} has gone: its interface dropped");
                     }
                     _ => {
                         self.link_up[on] = true;
-                        println!("[net] the USB adapter's link is back: asking DHCP again");
-                        self.usb_dhcp(on, card, frames);
+                        println!("[net] the {what}'s link is back: asking DHCP again");
+                        self.hot_dhcp(which, on, card, frames);
                     }
                 }
                 return;
@@ -1088,13 +1108,13 @@ impl Service {
         };
         // Its interface: the one it had; the first, kept for it on a
         // machine with no other card; or a new one.
-        let on = match self.usb_slot {
+        let on = match self.hot_slots[which] {
             Some(on) => on,
             None if card.is_empty() => 0,
             None => match self.stack.add_interface(empty(mac)) {
                 Some(on) if on == card.len() && on < CARDS_MAX => on,
                 _ => {
-                    println!("[net] a USB adapter, and no room for another interface");
+                    println!("[net] a {what}, and no room for another interface");
                     return;
                 }
             },
@@ -1106,7 +1126,7 @@ impl Service {
         } else {
             card[on] = Nic::new(driver);
         }
-        self.usb_slot = Some(on);
+        self.hot_slots[which] = Some(on);
         self.link_up[on] = link_up;
         self.groups_told = None;
         // The driver answered: it takes LISTEN now. Once; if it does not,
@@ -1115,7 +1135,7 @@ impl Service {
         self.stack.enable_ipv6(on, ms);
         let replaced = matches!(change, hotplug::Change::Replace { .. });
         println!(
-            "[net] {} USB adapter {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
+            "[net] {} {what} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
             if replaced { "another" } else { "a" },
             mac[0],
             mac[1],
@@ -1126,13 +1146,15 @@ impl Service {
             if link_up { "" } else { " - its link is down" }
         );
         if link_up {
-            self.usb_dhcp(on, card, frames);
+            self.hot_dhcp(which, on, card, frames);
         }
     }
 
-    /// DHCP on the USB adapter's interface `on` (net-usb-1), as for a
-    /// second card: its address, network and router if a server answers.
-    fn usb_dhcp(&mut self, on: usize, card: &mut alloc::vec::Vec<Nic>, frames: &mut alloc::vec::Vec<Option<Frames>>) {
+    /// DHCP on the interface `on` of a card that comes and goes (`which`
+    /// in HOTPLUG: net-usb-1, k218-sim-1), as for a second card: its
+    /// address, network and router if a server answers.
+    fn hot_dhcp(&mut self, which: usize, on: usize, card: &mut alloc::vec::Vec<Nic>, frames: &mut alloc::vec::Vec<Option<Frames>>) {
+        let what = HOTPLUG[which].1;
         let Some(listened) = frames.get_mut(on).and_then(Option::as_mut) else { return };
         let mac = self.stack.interfaces()[on].mac;
         match self.ask_dhcp(card, on, listened) {
@@ -1143,7 +1165,7 @@ impl Service {
                     self.dns = dns;
                 }
                 println!(
-                    "[net] the USB adapter {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is {}/{}, from {}, for {} s, with its router at {}",
+                    "[net] the {what} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is {}/{}, from {}, for {} s, with its router at {}",
                     mac[0],
                     mac[1],
                     mac[2],
@@ -1157,7 +1179,7 @@ impl Service {
                     lease.router.unwrap_or(Ipv4::NONE)
                 );
             }
-            None => println!("[net] no DHCP server answered on the USB adapter: it has no address"),
+            None => println!("[net] no DHCP server answered on the {what}: it has no address"),
         }
     }
 
@@ -2022,7 +2044,7 @@ fn main() -> i64 {
         stuck: false,
         system: taaj::startup_handle(3),
         time: None,
-        link_up: [described.is_some_and(|described| described.link_up), false, false],
+        link_up: [described.is_some_and(|described| described.link_up), false, false, false],
         frames_in: [0; CARDS_MAX],
         loss: 0,
         dice: taaj::ticks() | 1,
@@ -2031,7 +2053,7 @@ fn main() -> i64 {
         said6: alloc::vec::Vec::new(),
         hold: Hold::find(),
         registry,
-        usb_slot: None,
+        hot_slots: [None; HOTPLUGS],
         hosts: None,
         ending: false,
         crashes: taaj::crash_record().map(|(crashes, died)| {
@@ -2152,7 +2174,8 @@ fn main() -> i64 {
     let mut bindings = Bindings { port, armed: alloc::collections::BTreeMap::new() };
     // The USB adapter (net-usb-1): looked for at once, then as
     // `net::hotplug` says.
-    let mut usb = Usb { driver: None, asked: None, next: 0, plug: hotplug::Plug::new() };
+    // And the Wi-Fi station (k218-sim-1), the same way.
+    let mut hot: [Hotplug; HOTPLUGS] = core::array::from_fn(|which| Hotplug { which, driver: None, asked: None, next: 0, plug: hotplug::Plug::new() });
     let mut wanted: alloc::vec::Vec<(u64, Handle)> = alloc::vec::Vec::new();
     loop {
         let now = taaj::ticks();
@@ -2183,7 +2206,9 @@ fn main() -> i64 {
         }
 
         // The USB adapter's driver, looked for or asked, at its time.
-        usb.turn(registry, now);
+        for one in hot.iter_mut() {
+            one.turn(registry, now);
+        }
 
         // The card, a request, a socket, a listener or a stream - or
         // the clock: through the port (K55).
@@ -2193,8 +2218,10 @@ fn main() -> i64 {
                 wanted.push((KEY_FRAMES_OF[on], listened.channel()));
             }
         }
-        if let Some(answer) = usb.asked {
-            wanted.push((KEY_USB_INFO, answer));
+        for one in &hot {
+            if let Some(answer) = one.asked {
+                wanted.push((HOTPLUG[one.which].2, answer));
+            }
         }
         wanted.push((KEY_REQUESTS, requests));
         if let Some(admin) = admin_requests {
@@ -2214,7 +2241,7 @@ fn main() -> i64 {
         let asleep = !ringed && frames.iter().flatten().fold(true, |all, f| f.sleep() && all);
         // (The USB adapter's next look, unless an answer is awaited: that
         // comes through the port.)
-        let usb_next = if usb.asked.is_some() { u64::MAX } else { usb.next };
+        let usb_next = hot.iter().map(|one| if one.asked.is_some() { u64::MAX } else { one.next }).min().unwrap_or(u64::MAX);
         let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next) };
         let waited = taaj::port_wait(port, &mut keys, Some(deadline));
         for f in frames.iter().flatten() {
@@ -2238,19 +2265,21 @@ fn main() -> i64 {
         };
         let now = taaj::ticks();
         match key {
-            KEY_USB_INFO => {
-                let Some(answer) = usb.asked else { continue };
+            KEY_USB_INFO | KEY_WLAN_INFO => {
+                let which = usize::from(key == KEY_WLAN_INFO);
+                let one = &mut hot[which];
+                let Some(answer) = one.asked else { continue };
                 let change = match Nic::info_answer(answer) {
                     Ok(None) => continue,
-                    Ok(Some(info)) => usb.plug.answered(info.address, info.link_up),
+                    Ok(Some(info)) => one.plug.answered(info.address, info.link_up),
                     // Dropped unanswered: the driver went, the adapter
                     // with it; another is looked for.
-                    Err(_) => usb.plug.lost(),
+                    Err(_) => one.plug.lost(),
                 };
-                usb.asked = None;
-                usb.next = now + usb.plug.ask_every() / MS_PER_TICK;
-                if let Some(driver) = usb.driver {
-                    service.usb_changed(change, driver, &mut card, &mut frames, now);
+                one.asked = None;
+                one.next = now + one.plug.ask_every() / MS_PER_TICK;
+                if let Some(driver) = one.driver {
+                    service.hot_changed(which, change, driver, &mut card, &mut frames, now);
                 }
             }
             key if KEY_FRAMES_OF.contains(&key) => {
@@ -2271,14 +2300,15 @@ fn main() -> i64 {
                         // it ends when another adapter comes, and answers
                         // nothing until one has - so not waited for here;
                         // its INFO's answer brings the next.
-                        Err(_) if service.usb_slot == Some(on) => {
-                            // (The batch ends first: `usb_changed` may ask
+                        Err(_) if service.hot_slots.contains(&Some(on)) => {
+                            // (The batch ends first: `hot_changed` may ask
                             // DHCP, which receives, and must not hold an
                             // acknowledgment back while it waits.)
                             service.end_of_batch(&mut card, now);
-                            let change = usb.plug.lost();
-                            if let Some(driver) = usb.driver {
-                                service.usb_changed(change, driver, &mut card, &mut frames, now);
+                            let which = service.hot_slots.iter().position(|&slot| slot == Some(on)).unwrap_or(0);
+                            let change = hot[which].plug.lost();
+                            if let Some(driver) = hot[which].driver {
+                                service.hot_changed(which, change, driver, &mut card, &mut frames, now);
                             }
                             break;
                         }
