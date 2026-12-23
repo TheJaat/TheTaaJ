@@ -130,6 +130,26 @@ pub fn for_devices(in_force: u64, flags: u64) -> Option<&'static Profile> {
     by_number(in_force)
 }
 
+/// The profile kept in settingsd (k246-kept-1): `power.profile`, set by
+/// the shell's `profile NAME` (or `setting set power.profile NAME`), read
+/// by `power` at its start and watched - so the profile chosen lasts past
+/// a restart, as the lid's action does.
+pub const PROFILE_SETTING: &str = "power.profile";
+
+/// What a setting's `name=value` line says of the profile: None if it is
+/// another setting; Some(None) for `power.profile` with a word that is
+/// no profile - kept as it was, and said; Some(Some(profile)) otherwise,
+/// `auto` among them. An empty value is the setting taken away: the
+/// kernel's own, balanced.
+pub fn profile_from_setting(line: &str) -> Option<Option<&'static Profile>> {
+    let value = line.strip_prefix(PROFILE_SETTING)?.strip_prefix('=')?.trim();
+    Some(match value {
+        "" => by_number(abi::energy::PROFILE_BALANCED),
+        "auto" => Some(&AUTO),
+        other => by_name(other),
+    })
+}
+
 pub fn by_name(name: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.name == name)
 }
@@ -237,6 +257,17 @@ mod tests {
             assert!(!words.contains(&"if") && !words.contains(&"unless"), "{program}.service: \"{line}\" counts only on some machines, before grant {name}");
         }
         Some(place as u64)
+    }
+
+    #[test]
+    fn the_kept_profile_is_read_from_its_setting() {
+        assert_eq!(profile_from_setting("power.profile=saver").map(|p| p.map(|p| p.name)), Some(Some("saver")));
+        assert_eq!(profile_from_setting("power.profile= performance ").map(|p| p.map(|p| p.name)), Some(Some("performance")));
+        assert_eq!(profile_from_setting("power.profile=auto").map(|p| p.map(|p| p.number)), Some(Some(abi::energy::PROFILE_AUTO)));
+        assert_eq!(profile_from_setting("power.profile=").map(|p| p.map(|p| p.number)), Some(Some(abi::energy::PROFILE_BALANCED)));
+        assert!(matches!(profile_from_setting("power.profile=turbo"), Some(None)), "a word that is no profile: kept as it was");
+        assert!(profile_from_setting("power.lid=suspend").is_none(), "another setting");
+        assert!(profile_from_setting("power.profiles=saver").is_none(), "a longer name is another setting");
     }
 
     #[test]

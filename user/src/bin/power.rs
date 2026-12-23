@@ -1873,11 +1873,14 @@ struct Settings {
     /// While settingsd is away: when to look again, the gap doubling
     /// (`acpi_lid::Retry`, host-tested).
     retry: acpi_lid::Retry,
+    /// The system handle, to set a kept profile with (`power.profile`,
+    /// k246-kept-1); None without one.
+    system: Option<Handle>,
 }
 
 impl Settings {
-    fn new() -> Settings {
-        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, suspend_wait: power::SUSPEND_WAIT_MS, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST) }
+    fn new(system: Option<Handle>) -> Settings {
+        Settings { events: None, button: acpi_lid::BUTTON_DEFAULT, suspend_wait: power::SUSPEND_WAIT_MS, retry: acpi_lid::Retry::new(SETTINGS_RETRY_FIRST, SETTINGS_RETRY_MOST), system }
     }
 
     /// The watch, and both settings as they are now. False without
@@ -1908,7 +1911,7 @@ impl Settings {
             return false;
         }
         let mut firmware = firmware;
-        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING] {
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING, devices::power::PROFILE_SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
                 // At the start said once by the caller, as it then is
@@ -1970,6 +1973,19 @@ impl Settings {
                     suspend_hold::WAIT_MAX_MS,
                     self.suspend_wait
                 ),
+            }
+        } else if let Some(profile) = devices::power::profile_from_setting(line) {
+            // The profile kept (k246-kept-1): the kernel's (the CPU's
+            // side; the disks and USB follow it through this service). A
+            // kept one is said even at the start - it changes the machine
+            // from the kernel's own default.
+            match (profile, self.system) {
+                (Some(profile), Some(system)) => match taaj::energy_info(system, profile.number) {
+                    Ok(_) => println!("[power] profile: {} - {}", devices::power::PROFILE_SETTING, profile.name),
+                    Err(error) => println!("[power] profile: {} - {}, but the kernel did not take it ({error:?})", devices::power::PROFILE_SETTING, profile.name),
+                },
+                (Some(_), None) => println!("[power] profile: {line:?} - no system handle to set it with"),
+                (None, _) => println!("[power] profile: {line:?} is no profile (saver, balanced, performance or auto): kept as it is"),
             }
         } else if let Some(button) = acpi_lid::button_from_setting(line) {
             match button {
@@ -2352,7 +2368,7 @@ fn main() -> i64 {
     // What the lid and the button do (lid-setting-1, power-setting-2):
     // `power.lid` and `power.button` in settingsd, read now and watched -
     // on a machine with a lid or a button.
-    let mut settings = Settings::new();
+    let mut settings = Settings::new(system);
     // Watched also where the machine can only suspend (suspend-wait-1):
     // the holders' wait is a setting too.
     if button.is_some() || sleep.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {

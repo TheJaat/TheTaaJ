@@ -2061,6 +2061,20 @@ impl Shell {
             }
         };
         say!(self, "profile: {}{why} - {}; {cpu}\n", now.name, now.about);
+        // Kept for the next boots (k246-kept-1): `power.profile` in
+        // settingsd, which the power service reads at its start. The
+        // name chosen, `auto` as `auto` - not the profile it gave now.
+        if let Some(chosen) = chosen {
+            let name = if chosen.number == abi::energy::PROFILE_AUTO { "auto" } else { chosen.name };
+            let kept = self.services.lookup("settings.change").is_ok_and(|settings| {
+                let sent = taaj::settings::set_on(settings, &alloc::format!("{}={name}", power::PROFILE_SETTING));
+                let _ = taaj::close(settings);
+                sent
+            });
+            if !kept {
+                self.write(b"profile: not kept for the next boot (no settings service here)\n");
+            }
+        }
     }
 
     fn uptime(&self) {
