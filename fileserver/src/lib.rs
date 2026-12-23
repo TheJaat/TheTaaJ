@@ -245,6 +245,15 @@ pub mod protocol {
         /// client learns, from the open itself, whether the service may
         /// be asked that way.
         pub const HERE: u64 = 256;
+        /// With the name "" and no other flag but HERE (j115-13): a
+        /// second channel to the directory the request came on, the
+        /// same in every way - its path, what it allows, the user's view
+        /// it sees through - so the client can ask path requests on a
+        /// channel of its own, answered in place, as it would ask them
+        /// on this one (`Nodes::twin`). Not in ALL: only the request loop
+        /// that answers in place takes it, anything else refuses it
+        /// (BadRequest) and the client goes on asking here.
+        pub const TWIN: u64 = 512;
     }
 
     /// A request's first byte with this bit set (j115-13): answer it on

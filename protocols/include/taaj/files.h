@@ -295,7 +295,7 @@ static inline size_t files_write_from_encode(unsigned char *out, size_t room, co
     return at;
 }
 
-/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Handles: answer, node. Its length, or 0 if it does not fit. */
+/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table. Handles: answer, node. Its length, or 0 if it does not fit. */
 static inline size_t files_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

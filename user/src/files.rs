@@ -51,7 +51,8 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
@@ -206,6 +207,135 @@ pub struct Files {
     /// cannot answer in place. Files are opened without it from then on,
     /// rather than asking twice each time.
     no_here: AtomicBool,
+    /// A channel of this program's own to the directory `requests` is,
+    /// for path requests answered in place (`PrivateRoot`, j115-13).
+    /// Shared by every `Files` made from this one with the same
+    /// `requests` (`moved_to`, `mounted`, `beside`...): closed with the
+    /// last of them.
+    root: Arc<PrivateRoot>,
+}
+
+/// Path requests made the old way on `requests` before a private root
+/// is opened (j115-13): a `Files` made for one or two requests - libc's
+/// for one *at call, a program's for one look - would pay an OPEN and a
+/// close more than it saves.
+const PRIVATE_ROOT_AFTER: u32 = 3;
+
+/// Not opened yet; being opened (by one thread); open; never (the
+/// service refused it, or it failed - not asked again).
+const ROOT_NOT_YET: u8 = 0;
+const ROOT_OPENING: u8 = 1;
+const ROOT_OPEN: u8 = 2;
+const ROOT_NEVER: u8 = 3;
+
+/// A `Files`' private root (j115-13): a twin of the directory its
+/// `requests` channel is (OPEN of "" with open::TWIN), the same in every
+/// way - path, what it allows, the user's view - made by the service
+/// for this program alone, so that path requests on it can be answered
+/// in place: the root's own channel is shared by every program the
+/// registry gave it to, and never answers so. Opened once, by the first
+/// thread to find it not opened yet past PRIVATE_ROOT_AFTER requests;
+/// any failure - a service from before, the open files' table full
+/// (Busy), a timeout - and the `Files` goes on with `requests` for good.
+struct PrivateRoot {
+    state: AtomicU8,
+    asked: AtomicU32,
+    /// Written once, by the thread that moved `state` from NOT_YET to
+    /// OPENING, before it says OPEN (Release); read only after OPEN is
+    /// seen (Acquire); never written again until dropped.
+    file: UnsafeCell<Option<File>>,
+}
+
+// SAFETY: `file` is written by one thread only, before `state` says
+// OPEN with Release ordering, and only read - shared - after a load of
+// OPEN with Acquire; a `File` itself is Sync (its `Line` is atomics).
+unsafe impl Sync for PrivateRoot {}
+
+impl PrivateRoot {
+    fn new() -> Arc<PrivateRoot> {
+        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None) })
+    }
+
+    /// The private root, if it is open - opened now if its time has
+    /// come and no other thread is opening it (that one's caller, and
+    /// this one, go on with `requests` meanwhile).
+    fn get(&self, requests: Handle, patience: u64) -> Option<&File> {
+        match self.state.load(Ordering::Acquire) {
+            // SAFETY: OPEN seen with Acquire: written before, never again.
+            ROOT_OPEN => return unsafe { (*self.file.get()).as_ref() },
+            ROOT_NOT_YET => {}
+            _ => return None,
+        }
+        if self.asked.fetch_add(1, Ordering::Relaxed) < PRIVATE_ROOT_AFTER {
+            return None;
+        }
+        if self.state.compare_exchange(ROOT_NOT_YET, ROOT_OPENING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        let Some(file) = open_twin(requests, patience) else {
+            self.state.store(ROOT_NEVER, Ordering::Release);
+            return None;
+        };
+        // SAFETY: this thread alone moved the state to OPENING; nobody
+        // reads `file` until OPEN is stored, below.
+        unsafe { *self.file.get() = Some(file) };
+        self.state.store(ROOT_OPEN, Ordering::Release);
+        // SAFETY: as above, written and published by this thread.
+        unsafe { (*self.file.get()).as_ref() }
+    }
+}
+
+/// A twin of the directory `requests` is (open::TWIN, with open::HERE),
+/// asked the old way on `requests`: answered in place from then on. None
+/// if the service refuses it or does not answer.
+fn open_twin(requests: Handle, patience: u64) -> Option<File> {
+    let (ours, theirs) = crate::channel_create().ok()?;
+    let mut reply = [0u8; MESSAGE_MAX];
+    match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE), &[theirs], &mut reply) {
+        Ok(_) => Some(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
+        Err(_) => {
+            let _ = crate::close(ours);
+            None
+        }
+    }
+}
+
+/// Whether a path request `op` (with `number`) may go on the private
+/// root (j115-13): every request about files that an open directory
+/// answers exactly as the root does (`Nodes::twin`'s tests). Not the
+/// ones the service treats the root's channel apart for - its admin
+/// requests, user keys, scrub, trim, quotas, snapshots and clones, /shm,
+/// STALL and CRASH, VIEW opens - nor locks, watches, live queries and
+/// streams, which have no need of it.
+fn private_root_takes(op: u8, number: u64) -> bool {
+    match op {
+        protocol::OPEN => number & (open::VIEW | open::TWIN) == 0,
+        protocol::LIST
+        | protocol::READ
+        | protocol::WRITE
+        | protocol::TRUNCATE
+        | protocol::REMOVE
+        | protocol::STAT
+        | protocol::MKDIR
+        | protocol::RENAME
+        | protocol::READ_INTO
+        | protocol::TOUCH
+        | protocol::WRITE_FROM
+        | protocol::CHMOD
+        | protocol::CHOWN
+        | protocol::UTIMES
+        | protocol::SYMLINK
+        | protocol::READLINK
+        | protocol::LINK
+        | protocol::MAP
+        | protocol::ATTRS
+        | protocol::ATTR_READ
+        | protocol::ATTR_WRITE
+        | protocol::ATTR_REMOVE
+        | protocol::WRITE_WHOLE
+        | protocol::READ_INTO_AT => true,
+        _ => false,
+    }
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -276,6 +406,7 @@ impl Files {
             borrowed: None,
             confined: false,
             no_here: AtomicBool::new(false),
+            root: PrivateRoot::new(),
         }
     }
 
@@ -326,7 +457,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -352,6 +483,12 @@ impl Files {
         }
         let mounts = self.mounts.iter().filter(|mount| mount.at != at).cloned().collect();
         Ok(Files { mounts, ..self.moved_to(".") })
+    }
+
+    /// Whether its path requests go on a private root now (j115-13):
+    /// for tests and measurements.
+    pub fn has_private_root(&self) -> bool {
+        self.root.state.load(Ordering::Acquire) == ROOT_OPEN
     }
 
     /// How many windows this `Files` keeps for reads past a message
@@ -384,6 +521,25 @@ impl Files {
     /// on whatever the namespace has there.
     pub fn mount_of(&self, whole: &str) -> Option<&str> {
         self.mounts.iter().filter(|mount| under(&mount.at, whole).is_some()).max_by_key(|mount| mount.at.len()).map(|mount| mount.at.as_str())
+    }
+
+    /// `route`, for request `op` (with `number`): on the private root
+    /// (j115-13) where `route` says `requests`, if the request is one it
+    /// takes, names something inside the root - a request about the root
+    /// itself stays there - and the private root is open.
+    fn route_for(&self, op: u8, number: u64, name: &str) -> (Way<'_>, String, bool) {
+        let (way, sent, mount) = self.route(name);
+        (self.privately(way, op, number, &sent), sent, mount)
+    }
+
+    /// `way`, or the private root in its place: where `route_for` says.
+    fn privately<'a>(&'a self, way: Way<'a>, op: u8, number: u64, sent: &str) -> Way<'a> {
+        if way.line.is_none() && way.channel == self.requests && !sent.is_empty() && private_root_takes(op, number) {
+            if let Some(root) = self.root.get(self.requests, self.patience) {
+                return root.way();
+            }
+        }
+        way
     }
 
     /// Where a request about `name` goes: the channel, and the name to
@@ -439,7 +595,7 @@ impl Files {
     fn call_reaching(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<(usize, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered.map(|n| (n, self.path(&name))),
@@ -453,7 +609,7 @@ impl Files {
     fn call_with(&self, op: u8, name: &str, number: u64, data: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[], reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered,
@@ -490,7 +646,7 @@ impl Files {
     pub fn follow(&self, name: &str) -> Result<String, FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::STAT, protocol::STAT_FOLLOW, &name);
             let mut reply = [0u8; MESSAGE_MAX];
             match exchange(channel, self.patience, Request::new(protocol::STAT, &sent, protocol::STAT_FOLLOW), &[], &mut reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
@@ -563,7 +719,7 @@ impl Files {
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
                 Err(FileError::Refused(Status::Link)) => {
@@ -675,7 +831,7 @@ impl Files {
         let mut name = String::from(name);
         let mut first = None;
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::READ, 0, &name);
             match exchange(channel, self.patience, Request::new(protocol::READ, &sent, 0), &[], &mut reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => {
@@ -685,7 +841,7 @@ impl Files {
             }
         }
         let n = first.ok_or(FileError::Refused(Status::Link))?;
-        let (channel, name, _) = self.route(&name);
+        let (channel, name, _) = self.route_for(protocol::READ, 0, &name);
         if n > 0 {
             each(&reply[1..=n]);
         }
@@ -744,7 +900,7 @@ impl Files {
         let mut followed = false;
         let mut offset = 0u64;
         loop {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::READ_INTO, offset, &name);
             let lent = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
                 .map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
@@ -792,7 +948,7 @@ impl Files {
     pub fn write(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let followed = self.follow_if(name, protocol::STAT)?;
-        let (channel, sent, _) = self.route(&followed);
+        let (channel, sent, _) = self.route_for(protocol::WRITE_WHOLE, 0, &followed);
         if data.len() <= protocol::write_max(&sent) && sent.len() <= protocol::NAME_MAX {
             match exchange(channel, self.patience, Request { op: protocol::WRITE_WHOLE, name: &sent, number: 0, data }, &[], &mut reply) {
                 Err(FileError::Refused(Status::BadRequest)) => {}
@@ -813,7 +969,7 @@ impl Files {
     /// file's size afterwards.
     pub fn write_from(&self, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
         let name = self.follow_if(name, protocol::STAT)?;
-        let (channel, name, _) = self.route(&name);
+        let (channel, name, _) = self.route_for(protocol::WRITE, offset, &name);
         write_at(channel, self.patience, &name, offset, data)
     }
 
@@ -822,9 +978,9 @@ impl Files {
     /// costs nothing for a path with none. For the requests that send a
     /// handle with each piece, or several pieces on one route.
     fn follow_if(&self, name: &str, op: u8) -> Result<String, FileError> {
-        let (channel, sent, _) = self.route(name);
-        let mut reply = [0u8; MESSAGE_MAX];
         let number = if op == protocol::STAT { protocol::STAT_FOLLOW } else { 0 };
+        let (channel, sent, _) = self.route_for(op, number, name);
+        let mut reply = [0u8; MESSAGE_MAX];
         match exchange(channel, self.patience, Request::new(op, &sent, number), &[], &mut reply) {
             Err(FileError::Refused(Status::Link)) => self.follow(name),
             _ => Ok(String::from(name)),
@@ -884,14 +1040,14 @@ impl Files {
         let mut data = [0u8; 16];
         data[..8].copy_from_slice(&accessed.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
         data[8..].copy_from_slice(&modified.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
-        let (channel, sent, _) = self.route(&self.follow_if(path, protocol::STAT)?);
+        let (channel, sent, _) = self.route_for(protocol::UTIMES, 0, &self.follow_if(path, protocol::STAT)?);
         let mut reply = [0u8; MESSAGE_MAX];
         exchange(channel, self.patience, Request { op: protocol::UTIMES, name: &sent, number: 0, data: &data }, &[], &mut reply).map(|_| ())
     }
 
     /// Makes a symbolic link at `path` pointing to `target` (J77).
     pub fn symlink(&self, target: &str, path: &str) -> Result<(), FileError> {
-        let (channel, sent, mount) = self.route(path);
+        let (channel, sent, mount) = self.route_for(protocol::SYMLINK, 0, path);
         if mount {
             return Err(FileError::Refused(Status::Exists));
         }
@@ -1353,6 +1509,9 @@ impl Files {
         if channel != other {
             return Err(FileError::Refused(Status::CrossMount));
         }
+        // Both on one channel, so on one service: sent on the private
+        // root where it may go (both names are the root's then too).
+        let channel = self.privately(channel, protocol::RENAME, 0, &from);
         let mut reply = [0u8; MESSAGE_MAX];
         let request = Request { op: protocol::RENAME, name: &from, number: 0, data: to.as_bytes() };
         exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())
@@ -1375,6 +1534,7 @@ impl Files {
         if channel != other {
             return Err(FileError::Refused(Status::CrossMount));
         }
+        let channel = self.privately(channel, protocol::LINK, 0, &from);
         let mut reply = [0u8; MESSAGE_MAX];
         let request = Request { op: protocol::LINK, name: &from, number: 0, data: to.as_bytes() };
         exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())

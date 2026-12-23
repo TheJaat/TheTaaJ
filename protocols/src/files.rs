@@ -646,7 +646,7 @@ impl<'a> WriteFrom<'a> {
     }
 }
 
-/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it.
+/// What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table.
 ///
 /// Its handles, in order: answer, node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

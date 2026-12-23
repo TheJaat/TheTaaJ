@@ -1531,11 +1531,6 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
             None => return Served::Nothing,
         },
     };
-    // A request on an open file's channel - a write, `fsync`'s STAT, or
-    // its last handle closed: what is held goes to the disk first.
-    if from >= 2 {
-        service.must_commit = true;
-    }
     let served = serve_request(service, channel, from);
     service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
@@ -1591,6 +1586,18 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // A request on a root that may change something is committed before
     // it is answered; one that only reads is not, and an OPEN is judged
     // by what it did (below).
+    // A request on an open file's channel - a write, `fsync`'s STAT, or
+    // its last handle closed: what is held goes to the disk first. But
+    // one naming something inside an open directory is judged as the
+    // same request on the root is (j115-13): a client's private root, a
+    // twin of the root (open::TWIN), asks the root's path requests there,
+    // and a STAT or READ by name must not commit where on the root it
+    // would not. A request about the directory itself ("") still does:
+    // fsync of a directory.
+    let inside = from >= 2 && matches!(received, Ok((n, _)) if Request::decode(&message[..n]).is_some_and(|request| request.name.split('/').any(|part| !part.is_empty())));
+    if from >= 2 && !inside {
+        service.must_commit = true;
+    }
     if let Ok((n, _)) = received {
         let reads = n > 0
             && matches!(
@@ -1758,7 +1765,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // so the file table sees only what is opened; taking it at all
         // is what tells the client it may.
         protocol::take_open_here(&mut message[..n]);
-        let (length, opened) = nodes.open(store, node, &message[..n], reply);
+        // open::TWIN (j115-13): a second channel to this same directory,
+        // for the client's path requests in place. Only here, where
+        // requests are answered in place; the file table's OPEN refuses
+        // the flag.
+        let twin = Request::decode(&message[..n]).is_some_and(|request| request.number & protocol::open::TWIN != 0);
+        let (length, opened) = if twin { nodes.twin(store, node, &message[..n], reply) } else { nodes.open(store, node, &message[..n], reply) };
         // A file emptied is a change to what was there: committed first.
         match nodes.last_opened {
             Opened::Emptied => service.must_commit = true,

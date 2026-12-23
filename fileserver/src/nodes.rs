@@ -576,6 +576,53 @@ impl Nodes {
         Ok((length, self.insert(node)))
     }
 
+    /// An OPEN with open::TWIN (j115-13) - its HERE already taken off -
+    /// on directory `id`'s channel: a second node the same as `id` in
+    /// everything (path, access, view), so that a name sent on the new
+    /// channel means what it means on this one, and is allowed or
+    /// refused the same. As `open` replies. Counted as any open node, and
+    /// refused Busy past three quarters of OPEN_MAX: the client then goes
+    /// on with `id`'s channel.
+    pub fn twin(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<NodeId>) {
+        self.last_opened = Opened::Unchanged;
+        match self.twinned(store, id, message, &mut reply[1..]) {
+            Ok((length, node)) => {
+                reply[0] = Status::Ok as u8;
+                (1 + length, Some(node))
+            }
+            Err(status) => {
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
+    }
+
+    fn twinned(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<(usize, NodeId), Status> {
+        let request = Request::decode(message).filter(|request| request.op == protocol::OPEN).ok_or(Status::BadRequest)?;
+        if request.number != open::TWIN || !request.name.is_empty() {
+            return Err(Status::BadRequest);
+        }
+        let node = self.get(id).ok_or(Status::BadRequest)?;
+        if node.gone {
+            return Err(Status::NotFound);
+        }
+        if node.kind != Kind::Directory {
+            return Err(Status::NotDirectory);
+        }
+        // A twin only saves time: refused while a quarter of the table is
+        // all that is left, so that clients' twins never take the room
+        // their real opens need. The client goes on without (Busy).
+        if self.open_count() >= protocol::OPEN_MAX / 4 * 3 {
+            return Err(Status::Busy);
+        }
+        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone() };
+        let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
+        if let Some(view) = &node.view {
+            hide_size(view, &node.path, out);
+        }
+        Ok((length, self.insert(node)))
+    }
+
     /// A new node in the first free slot: its number.
     fn insert(&mut self, node: Node) -> NodeId {
         match self.slots.iter().skip(2).position(Option::is_none) {
@@ -1287,6 +1334,79 @@ mod tests {
         assert_eq!(store.stat("new"), Ok((Kind::File, 0)));
     }
 
+    /// A twin (open::TWIN) of node `id`.
+    fn twin_of(nodes: &mut Nodes, store: &mut impl Store, id: NodeId) -> Result<NodeId, Status> {
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "", open::TWIN).encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        match nodes.twin(store, id, &message[..length], &mut reply) {
+            (n, Some(node)) => {
+                assert_eq!(n, 1 + protocol::STAT_SIZE, "STAT's payload");
+                Ok(node)
+            }
+            (_, None) => Err(Status::from_u8(reply[0])),
+        }
+    }
+
+    #[test]
+    fn a_twin_of_a_root_answers_every_path_request_as_the_root_does() {
+        // j115-13: the client's private root. Each request asked on the
+        // root and on its twin, in turn: the same status and payload.
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let twin = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        let twin_read_only = twin_of(&mut nodes, &mut store, ROOT_READ_ONLY).unwrap();
+        let steps: [(u8, &str, u64, &[u8]); 14] = [
+            (protocol::MKDIR, "d", 0, b""),
+            (protocol::WRITE, "d/f", 0, b"bytes"),
+            (protocol::READ, "d/f", 0, b""),
+            (protocol::STAT, "d/f", 0, b""),
+            (protocol::LIST, "d", 0, b""),
+            (protocol::SYMLINK, "l", 0, b"d"),
+            (protocol::READ, "l/f", 0, b""),
+            (protocol::STAT, "l", 0, b""),
+            (protocol::RENAME, "d/f", 0, b"d/g"),
+            (protocol::READ, "d/../x", 0, b""),
+            (protocol::READ, ".taaj-removed", 0, b""),
+            (protocol::TRUNCATE, "d/g", 2, b""),
+            (protocol::REMOVE, "d/g", 0, b""),
+            (protocol::REMOVE, "l", 0, b""),
+        ];
+        for (op, name, number, data) in steps {
+            for (on, other) in [(ROOT, twin), (ROOT_READ_ONLY, twin_read_only)] {
+                // Asked on the twin first, then (a change undone by
+                // asking the root the same where it worked) on the root.
+                let there = ask(&mut nodes, &mut store, other, op, name, number, data);
+                if there.0 == Status::Ok && matches!(op, protocol::MKDIR | protocol::WRITE | protocol::SYMLINK | protocol::RENAME | protocol::TRUNCATE | protocol::REMOVE) {
+                    continue;
+                }
+                let here = ask(&mut nodes, &mut store, on, op, name, number, data);
+                assert_eq!(there, here, "op {op} {name:?} on node {on}'s twin");
+            }
+        }
+        // The read-only twin changes nothing.
+        assert_eq!(ask(&mut nodes, &mut store, twin_read_only, protocol::WRITE, "new", 0, b"x").0, Status::ReadOnly);
+        assert_eq!(store.stat("new"), Err(Status::NotFound));
+        // Only "" and only TWIN; a file has none.
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        for (name, flags) in [("d", open::TWIN), ("", open::TWIN | open::READ)] {
+            let length = Request::new(protocol::OPEN, name, flags).encode(&mut message).unwrap();
+            assert_eq!(nodes.twin(&mut store, ROOT, &message[..length], &mut reply).1, None);
+            assert_eq!(reply[0], Status::BadRequest as u8);
+        }
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "file", b"x"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "file", open::READ).unwrap();
+        assert_eq!(twin_of(&mut nodes, &mut store, file), Err(Status::NotDirectory));
+        // Plain OPEN refuses TWIN: it is the request loop's to take.
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "", open::TWIN), Err(Status::BadRequest));
+        // Kept in the hold as any node, and the same once restored.
+        let bytes = nodes.describe(twin_read_only).unwrap();
+        let mut again = Nodes::new(&mut store);
+        let restored = again.restore(&mut store, &bytes).unwrap();
+        assert_eq!(ask(&mut again, &mut store, restored, protocol::WRITE, "new", 0, b"x").0, Status::ReadOnly);
+    }
+
     #[test]
     fn open_files_follow_their_file_in_memory() {
         open_files_follow_their_file(&mut RamStore::new());
@@ -1876,6 +1996,49 @@ mod tests {
     fn view_of(nodes: &mut Nodes, store: &mut impl Store, home: &str, writes: bool) -> NodeId {
         let flags = open::VIEW | open::DIRECTORY | open::READ | if writes { open::WRITE } else { 0 };
         open_node(nodes, store, ROOT, home, flags).unwrap()
+    }
+
+    #[test]
+    fn twins_leave_a_quarter_of_the_open_files_table_to_real_opens() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        while nodes.open_count() < protocol::OPEN_MAX / 4 * 3 - 1 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert!(twin_of(&mut nodes, &mut store, ROOT).is_ok(), "the last twin there is room for");
+        assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy));
+        assert!(open_node(&mut nodes, &mut store, ROOT, "f", open::READ).is_ok(), "a real open still has room");
+    }
+
+    #[test]
+    fn a_twin_of_a_view_sees_and_changes_what_the_view_does() {
+        // j115-13: a session's private root is a twin of its view - the
+        // same home to change, the same system to read, nothing more.
+        let (mut store, mut nodes) = homes();
+        let (store, nodes) = (&mut store, &mut nodes);
+        for writes in [true, false] {
+            let ann = view_of(nodes, store, "home/ann", writes);
+            let twin = twin_of(nodes, store, ann).unwrap();
+            for (op, name, data) in [
+                (protocol::READ, "home/ann/mine", &b""[..]),
+                (protocol::READ, "home/bob/notes", b""),
+                (protocol::READ, "etc/users", b""),
+                (protocol::READ, "etc/hosts", b""),
+                (protocol::STAT, "home", b""),
+                (protocol::LIST, "home", b""),
+                (protocol::WRITE, "etc/hosts", b"x"),
+                (protocol::WRITE, "home/bob/x", b"x"),
+                (protocol::CHMOD, "home/ann", b""),
+            ] {
+                assert_eq!(ask(nodes, store, twin, op, name, 0, data), ask(nodes, store, ann, op, name, 0, data), "op {op} {name:?}, writes {writes}");
+            }
+            let wrote = ask(nodes, store, twin, protocol::WRITE, "home/ann/t", 0, b"t").0;
+            assert_eq!(wrote, if writes { Status::Ok } else { Status::ReadOnly });
+            // Nor a view opened from it: rights only narrow.
+            let flags = open::VIEW | open::DIRECTORY | open::READ;
+            assert_eq!(open_node(nodes, store, twin, "home/ann", flags), Err(Status::BadRequest));
+        }
     }
 
     #[test]

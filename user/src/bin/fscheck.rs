@@ -464,6 +464,36 @@ fn main() -> i64 {
         check!(files.remove("placed") == Ok(()), "removed");
     }
 
+    // 13d. Path requests through a private root (j115-13): a `Files`
+    //      opens a twin of its root channel after a few requests, and
+    //      asks there what it would ask the root - the same answers, a
+    //      link followed the same, and a read-only root's twin as
+    //      read-only.
+    check!(files.make_directory("pr") == Ok(()) && files.write("pr/f", b"private root") == Ok(12), "files for the private root");
+    check!(files.symlink("f", "pr/l") == Ok(()), "and a link");
+    {
+        let own = Files::new(requests);
+        for _ in 0..4 {
+            check!(own.size("pr/f") == Ok(12), "a path STAT, before and after the private root");
+        }
+        check!(own.has_private_root(), "a private root opened");
+        check!(own.stat_timed("pr/f") == files.stat_timed("pr/f"), "the same STAT as the root's");
+        check!(own.stat("pr/l") == Ok((Kind::File, 12)) && matches_bytes(&own, "pr/l", b"private root"), "a link followed");
+        check!(own.size("pr/none") == refused(Status::NotFound) && own.size("pr/f/x") == refused(Status::NotDirectory), "the same refusals");
+        check!(own.write("pr/g", b"xy") == Ok(2) && own.rename("pr/g", "pr/h") == Ok(()) && files.size("pr/h") == Ok(2), "changes, seen through the root");
+        check!(own.remove("pr/h") == Ok(()) && files.size("pr/h") == refused(Status::NotFound), "a removal");
+        let mut names = 0;
+        check!(own.list("pr", |_, _, _| names += 1) == Ok(2) && names == 2, "a listing");
+        let reading = Files::new(look.channel());
+        for _ in 0..4 {
+            check!(reading.size("pr/f") == Ok(12), "a path STAT on the read-only root");
+        }
+        check!(reading.has_private_root(), "a private root of the read-only root");
+        check!(reading.write("pr/x", b"x") == refused(Status::ReadOnly) && reading.remove("pr/f") == refused(Status::ReadOnly), "read-only, as its root");
+        check!(files.size("pr/x") == refused(Status::NotFound) && files.size("pr/f") == Ok(12), "and nothing changed");
+    }
+    check!(files.remove("pr/l") == Ok(()) && files.remove("pr/f") == Ok(()) && files.remove("pr") == Ok(()), "removed");
+
     // 14. Clean up: an empty file system.
     let mut names = [[0u8; COMPONENT_MAX]; 4];
     let mut lengths = [0usize; 4];
@@ -486,6 +516,6 @@ fn main() -> i64 {
     }
     check!(files.list("", |_, _, _| {}) == Ok(0), "nothing left");
 
-    println!("[fscheck] long files, boundaries, reads through the kept window, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once, answers in place: all passed");
+    println!("[fscheck] long files, boundaries, reads through the kept window, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once, answers in place, private roots: all passed");
     0
 }
