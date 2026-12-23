@@ -1977,6 +1977,21 @@ pub fn services() -> Option<services::Services> {
     flagged_handle(abi::startup::SERVICES).map(services::Services::new)
 }
 
+/// The channel to the registry the heap asks for "swap" on (K208): the
+/// program's own (SERVICES), or - a service's, given among its file's
+/// grants - the one its starter said where (abi::startup NAMES_AT,
+/// k286-2). Only the heap reads the second: what `services` gives a
+/// service's own code is unchanged.
+pub(crate) fn heap_names() -> Option<services::Services> {
+    services().or_else(|| names_at().and_then(startup_handle).map(services::Services::new))
+}
+
+/// The startup handle NAMES_AT names (k286-2), if any: a service's
+/// channel to the registry, perhaps after the handles its file grants.
+pub(crate) fn names_at() -> Option<u64> {
+    abi::startup::names_handle(STARTUP_ARGUMENT.load(Ordering::Relaxed))
+}
+
 /// The directory this program was started in (abi::startup::DIRECTORY),
 /// for a program that keeps its own (the shell, shell-16) rather than
 /// asking `file_service`: None if none was given, or it is not text.

@@ -302,7 +302,7 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
             // program given "swap" never had a swapped heap (heapswapc,
             // swap-default-1's second boot: 0 sessions). Nothing asked:
             // `services` only reads the startup handles' count.
-            if SWAP_SERVICE.load(Ordering::Relaxed) == 0 && crate::services().is_none() {
+            if SWAP_SERVICE.load(Ordering::Relaxed) == 0 && crate::heap_names().is_none() {
                 return None;
             }
             match open_session() {
@@ -389,8 +389,16 @@ fn open_session() -> Result<(crate::Handle, crate::Handle), NotHad> {
     // A small buffer for the name: this runs inside `alloc`, on whatever
     // stack the allocating thread has (k208-1 review).
     let service = match SWAP_SERVICE.swap(0, Ordering::Relaxed) {
-        // No names, or no "swap" among them: given nothing, for good.
-        0 => crate::services().ok_or(NotHad::ForGood)?.lookup_short(protocols::swap::NAME).map_err(|_| NotHad::ForGood)?,
+        // No names: given nothing, for good. "swap" not found: not given,
+        // or not there yet - a service started before swapd (every
+        // service's heap may be swapped since k286-2, and most start
+        // first), or swapd being started again - so asked again after a
+        // while (K293's AGAIN_FIRST, doubling to AGAIN_MOST): a lookup
+        // then, which the registry does not log for "swap".
+        0 => crate::heap_names().ok_or(NotHad::ForGood)?.lookup_short(protocols::swap::NAME).map_err(|error| match error {
+            crate::services::ServiceError::NotFound => NotHad::ForNow,
+            crate::services::ServiceError::Unreachable(error) => NotHad::of(error),
+        })?,
         given => given,
     };
     let mut message = [0u8; 8];
