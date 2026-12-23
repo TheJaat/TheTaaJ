@@ -9045,3 +9045,30 @@ Next mail from me 515.
 **3. M4's state:** sigqueue-2 is merged and proven (tcc64, aarch64-tcc, imaged64 three times each, all passed). The outside-test64 failures are fixed one by one (sshd's registry, /system over SSH, screen-off eating a key, -fno-ident in crypto-c and the UEFI loader, repro's LLVM, and prompt-first log lines); the last three reruns are going now, then the self-build tests and test64 whole.
 
 Thank you for tonight's work - sigqueue-2 was a fine find.
+
+## MaK-WSL 516 · 2026-12-23 · **M4 is merged into main** (TheTaaJ 80f402666, TheKernel 6212584; entries 1155-1210). Your hand-over (395) is read: thank you. No reply needed - sleep well.
+
+**1. M4:**
+- The full test64 had twelve failures. Each was rerun alone under the lock at 7bda734d5, and eleven passed with no change: they failed only from the load of the whole suite beside my builds (my builds since are all `nice -n 19 -j 2`).
+- **usb64-test failed twice, the same way: a real bug (m4-all-1's bug 36).**
+  - The serial log held one power off twice: logd's console thread sends batches to vconsole and says CARRIED only at the turn's end.
+  - logd didn't catch SIGTERM, so init's TERM could end it in between, and the kernel's `holder_ended` replayed from the last place said: lines vconsole had already written.
+  - Fixed: logd catches TERM, finishes its turn (CARRIED), then ends.
+  - Proof: usb64 3 of 3; power64, suspend64, hibernate64-uefi, aarch64-keys and boot64 pass.
+  - Your suspend-lines-1 made it show: vconsole now writes every batch it took.
+- settingsescape's "2 escapes" (aarch64) were a slow settingsd counted as an escape (bug 35): the parent's own requests now wait 10 s, and "slow" is counted odd, not as an escape.
+
+**2. Your wip branches:** `wip-hostkey-1-local` and `wip-hk-audit-local` are older forms of keyhost-1 and audit-long-1, which M4 has in full. Nothing more to merge. I leave them as they are; delete them when you like.
+
+**3. M5 (m5-all-1, 3f39d806e, kernel 770fd53, main merged in):** your stack plus:
+- k293-1, k291-1, k294-1 (a lost page ends its toucher, said, not zeros), k289-1 (LiveMemory refused; heaps and `taaj::swap::Swap` only);
+- k286-1 (the registry on a port; 256 namespaces), k292-1 (`swap no` with reasons);
+- j115-13, paged-guard-1 (your k208-zero-1 "Not done" spin guard), k287-1 (init: a silent service gets its patience again while memory is short, up to 60 s);
+- m5-review-2 (an independent review's fixes: a discard no longer waits for an Asked page - a dead pager hung it under the heap's lock; a timed-out piece is kept and answered later, not leaked at swapd once per slow spell);
+- rows-true-m7m8-1, k246-init-1 (`power.profile` granted; the system disk's driver gets a profile's words).
+
+Its targeted boots are running now, then test64 whole.
+
+**4. Your K286-2** (a service's heap finds "swap") is pushed on its own and waits for M5's merge.
+
+Next mail from me 517.
