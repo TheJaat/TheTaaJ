@@ -284,7 +284,11 @@ pair = bytes([0x00, 0x01, 0, 0x05, 0, 0, 0x05, 1, 0, 0x05, 4, 4, 0x40, 0xE2, 1, 
 pair += bytes([0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
 back = bytes([0x03, 0, 0x00, 0x01, 0, 0x05, 0, 0, 0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
 open(sys.argv[1] + "/pair", "wb").write(pair)
-open(sys.argv[1] + "/back", "wb").write(pair + back)' "$2"
+open(sys.argv[1] + "/back", "wb").write(pair + back)
+# bt-classic-again-1: down, then the device pages this host, is taken,
+# asks for its key, encrypts (AES-CCM), 16 bytes: secured.
+again = bytes([0x03, 0, 0x0D, 0, 1, 0x01, 1, 0x05, 0, 0, 0x04, 1, 0, 2, 0x0C, 1, 0, 16])
+open(sys.argv[1] + "/again", "wb").write(pair + again)' "$2"
         ;;
     bt_hidp)
         # bt-classic-hid-1: a keyboard with a descriptor on an
@@ -298,7 +302,12 @@ reports = bytes([6, 4, 6, 0])
 open(sys.argv[1] + "/report", "wb").write(bytes([0x2 | 0x4 | 0x10]) + answered + reports)
 open(sys.argv[1] + "/boot", "wb").write(bytes([0x2 | 0x10]) + answered + reports)
 open(sys.argv[1] + "/justworks", "wb").write(bytes([0x1 | 0x4]) + answered)
-open(sys.argv[1] + "/unplug", "wb").write(bytes([0x2 | 0x4 | 0x8]) + answered + bytes([6, 4, 0x41, 1, 0x15]) + reports)' "$2"
+open(sys.argv[1] + "/unplug", "wb").write(bytes([0x2 | 0x4 | 0x8]) + answered + bytes([6, 4, 0x41, 1, 0x15]) + reports)
+# bt-classic-again-1: a keyboard back opens control, then interrupt,
+# itself (its descriptor kept; then without one: the boot protocol).
+own = bytes([0x03, 1, 0, 0x03, 2, 1])
+open(sys.argv[1] + "/again", "wb").write(bytes([0x2 | 0x4 | 0x40]) + own + reports)
+open(sys.argv[1] + "/again-boot", "wb").write(bytes([0x2 | 0x40]) + own + bytes([0]) + reports)' "$2"
         ;;
     bt_le)
         # bt-le-1: the user asks to pair with device 1 (0, its top bits

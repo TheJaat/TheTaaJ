@@ -4,7 +4,9 @@
 //! the client and an honest keyboard. The first byte chooses the link's
 //! security at the start (bits 0-1: none, encrypted, authenticated) and
 //! the keyboard (bit 2: its record has a descriptor; bit 3: report IDs;
-//! bits 4-5: the SDP answer's piece size, 16 << n). Then steps, each's
+//! bits 4-5: the SDP answer's piece size, 16 << n; bit 6: a keyboard
+//! back, started with `again` - the descriptor kept if bit 2, else
+//! none; bt-classic-again-1). Then steps, each's
 //! first byte choosing (low three bits):
 //!   0  the client's last ask answered as the keyboard does: a channel
 //!      opened (its MTU the next byte, at least 48), SDP's next piece,
@@ -28,7 +30,7 @@
 //! is sent only on a channel opened to the client, never longer than its
 //! MTU, never empty; only channels opened are closed; reports come only
 //! after Ready, and are the boot keyboard's eight bytes in the boot
-//! protocol.
+//! protocol. A keyboard back is never asked for SDP.
 #![no_main]
 use bluetooth::hidp::{Client, Out, BOOT_KEYBOARD_ID, BOOT_REPORT, DATA_INPUT};
 use bluetooth::l2cap::{Security, PSM_HID_CONTROL, PSM_HID_INTERRUPT, PSM_SDP};
@@ -100,6 +102,7 @@ struct Watch {
     connect: Option<u16>,
     sdp_asked: Option<(u16, Vec<u8>)>,
     protocol_asked: bool,
+    again: bool,
 }
 
 impl Watch {
@@ -108,6 +111,7 @@ impl Watch {
         match o {
             Out::Connect(psm) => {
                 assert!(matches!(psm, PSM_SDP | PSM_HID_CONTROL | PSM_HID_INTERRUPT));
+                assert!(!(self.again && psm == PSM_SDP), "SDP asked of a keyboard back");
                 if psm != PSM_SDP {
                     assert!(self.security == Security::Authenticated, "a HID channel on a link short of authenticated");
                 }
@@ -175,7 +179,8 @@ fuzz::fuzz_target!(|data: &[u8]| {
     let lists = record((first & 4 != 0).then_some(descriptor));
     let piece = 16usize << ((first >> 4) & 3);
     let mut client = Client::new(security);
-    let mut watch = Watch { over: false, ready: false, boot: false, security, open: Vec::new(), connect: None, sdp_asked: None, protocol_asked: false };
+    let again = first & 0x40 != 0;
+    let mut watch = Watch { over: false, ready: false, boot: false, security, open: Vec::new(), connect: None, sdp_asked: None, protocol_asked: false, again };
     let mut now = 0u64;
     macro_rules! run {
         ($call:expr) => {{
@@ -184,7 +189,12 @@ fuzz::fuzz_target!(|data: &[u8]| {
             assert_eq!(watch.over, client.is_over(), "the end said and the end kept differ");
         }};
     }
-    run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.start(now, o));
+    if again {
+        let kept = (first & 4 != 0).then_some(descriptor);
+        run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.again(kept, now, o));
+    } else {
+        run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.start(now, o));
+    }
     let mut take = |n: usize| -> Option<&[u8]> {
         let (head, rest) = (at.get(..n)?, at.get(n..)?);
         at = rest;
@@ -224,7 +234,8 @@ fuzz::fuzz_target!(|data: &[u8]| {
                     run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.data(SDP, &pdu, now, o));
                 } else if watch.protocol_asked {
                     watch.protocol_asked = false;
-                    run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.data(CONTROL, &[0x00], now, o));
+                    let control = watch.open.iter().find(|c| c.1 == PSM_HID_CONTROL).map_or(CONTROL, |c| c.0);
+                    run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.data(control, &[0x00], now, o));
                 }
             }
             1 => {
@@ -281,7 +292,8 @@ fuzz::fuzz_target!(|data: &[u8]| {
                 } else {
                     r.extend_from_slice(&[0, 0, key, 0, 0, 0, 0, 0]);
                 }
-                run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.data(INTERRUPT, &r, now, o));
+                let interrupt = watch.open.iter().find(|c| c.1 == PSM_HID_INTERRUPT).map_or(INTERRUPT, |c| c.0);
+                run!(|c: &mut Client, o: &mut dyn FnMut(Out)| c.data(interrupt, &r, now, o));
             }
             _ => {
                 let Some(b) = take(2) else { break };

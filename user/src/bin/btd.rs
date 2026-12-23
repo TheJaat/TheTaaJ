@@ -796,6 +796,10 @@ fn act_classic<T: bluetooth::Transport>(
             say(*pairing, COMPARE, &text);
         }
         classic::Do::Connected { handle, peer } => println!("[btd] link {handle:#x} to {peer} (classic): connected, as asked; securing it"),
+        classic::Do::Back { handle, peer } => {
+            println!("[btd] link {handle:#x}: {peer} classic is back (it connected to this host): securing it with its bond");
+            keyboards.back = Some(handle);
+        }
         classic::Do::Paired { handle, peer, authenticated } => {
             let mut text = String::new();
             let _ = writeln!(
@@ -821,6 +825,7 @@ fn act_classic<T: bluetooth::Transport>(
             keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
         }
         classic::Do::Failed { peer, why } => {
+            keyboards.back = None;
             let text = classic_why_text(why);
             println!("[btd] {peer} classic: {}", text.trim_end());
             reply(pairing.take(), FAILED, &text);
@@ -898,6 +903,14 @@ struct Keyboards {
     /// Devices closed for a bond too weak for a keyboard (Just Works),
     /// whose bonds the central or the pairer is to forget.
     refused: [Option<Peer>; KEYBOARDS],
+    /// A bonded classic keyboard back (it connected to this host): its
+    /// link, until it is secured (bt-classic-again-1).
+    back: Option<u16>,
+    /// The report descriptors classic keyboards' pairings read (SDP), for
+    /// when they come back. In memory only: lost when btd restarts (the
+    /// keyboard then types in the boot protocol), until the keyring keeps
+    /// them with the bond.
+    descriptors: [Option<(bluetooth::Address, Box<[u8]>)>; KEYBOARDS],
 }
 
 /// A call of a classic keyboard's client, with what it says.
@@ -1011,6 +1024,7 @@ fn classic_out(
     typing: &mut Typing,
     close: &mut Option<u8>,
     refused: &mut Option<u16>,
+    kept: &mut Option<Box<[u8]>>,
     now: u64,
     engine: &mut Engine,
     queue: &mut Queue,
@@ -1045,6 +1059,7 @@ fn classic_out(
                 Ok(d) if d.applications().any(|a| a == hid_report::KEYBOARD) => {
                     println!("[btd] link {handle:#x}: a classic keyboard ({} bytes of report descriptor), typing", k.descriptor.len());
                     typing.map = Some(Box::new(d));
+                    *kept = Some(k.descriptor.into());
                 }
                 Ok(_) => {
                     println!("[btd] link {handle:#x}: a HID device, not a keyboard: not driven, closed");
@@ -1077,6 +1092,7 @@ fn fallback_text(why: Option<hidp::Fallback>) -> String {
     let mut text = String::new();
     let _ = match why {
         Some(hidp::Fallback::NoDescriptor) => write!(text, "its SDP record has no report descriptor"),
+        Some(hidp::Fallback::NotKept) => write!(text, "back, with no report descriptor kept from its pairing"),
         Some(hidp::Fallback::Closed) => write!(text, "SDP refused"),
         Some(hidp::Fallback::TimedOut) => write!(text, "SDP did not answer"),
         Some(hidp::Fallback::Sdp(why)) => write!(text, "its SDP answer was not read: {why:?}"),
@@ -1152,7 +1168,23 @@ impl Keyboards {
         };
         let typing = Typing { map: None, boot: false, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new() };
         *place = Some(Box::new(Board { handle, peer: Peer::Classic(peer), client: Client::Classic(Box::new(hidp::Client::new(security))), typing, security }));
+        if self.back.take() == Some(handle) {
+            // Back: it opens its own channels; SDP is not asked again.
+            let kept: Option<Box<[u8]>> = self.descriptors.iter().flatten().find(|(p, _)| *p == peer).map(|(_, d)| d.clone());
+            println!("[btd] link {handle:#x}: a keyboard back: its channels awaited ({})", if kept.is_some() { "its report descriptor kept" } else { "no report descriptor kept: the boot protocol" });
+            return self.classic(handle, now, engine, queue, info, close, &mut |c, o| c.again(kept.as_deref(), ms(now), o));
+        }
         self.classic(handle, now, engine, queue, info, close, &mut |c, o| c.start(ms(now), o));
+    }
+
+    /// A classic device's descriptor kept, or forgotten (None).
+    fn keep_descriptor(&mut self, peer: bluetooth::Address, descriptor: Option<Box<[u8]>>) {
+        for place in self.descriptors.iter_mut().filter(|d| d.as_ref().is_some_and(|(p, _)| *p == peer)) {
+            *place = None;
+        }
+        let Some(descriptor) = descriptor else { return };
+        let at = self.descriptors.iter().position(Option::is_none).unwrap_or(0);
+        self.descriptors[at] = Some((peer, descriptor));
     }
 
     /// Calls `handle`'s classic keyboard's client (`call`), and does what
@@ -1175,9 +1207,13 @@ impl Keyboards {
         let Board { client: Client::Classic(client), typing, .. } = &mut **board else { return };
         let mut reason = None;
         let mut refused = None;
-        call(client, &mut |o| classic_out(o, handle, typing, &mut reason, &mut refused, now, engine, queue, info, keys));
+        let mut kept = None;
+        call(client, &mut |o| classic_out(o, handle, typing, &mut reason, &mut refused, &mut kept, now, engine, queue, info, keys));
         while let Some(psm) = refused.take() {
-            client.closed(0, psm, ms(now), &mut |o| classic_out(o, handle, typing, &mut reason, &mut refused, now, engine, queue, info, keys));
+            client.closed(0, psm, ms(now), &mut |o| classic_out(o, handle, typing, &mut reason, &mut refused, &mut kept, now, engine, queue, info, keys));
+        }
+        if let (Some(descriptor), Peer::Classic(peer)) = (kept, board.peer) {
+            self.keep_descriptor(peer, Some(descriptor));
         }
         if let Some(reason) = reason {
             self.note_refused(handle, reason);
@@ -1190,6 +1226,11 @@ impl Keyboards {
     #[allow(clippy::too_many_arguments)]
     fn channel(&mut self, note: ChannelNote, now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) {
         match note {
+            // A channel a device opened on a link with no keyboard (more
+            // than KEYBOARDS of them): closed.
+            ChannelNote::Opened { handle, cid, .. } if !self.boards.iter().flatten().any(|b| b.handle == handle) => {
+                engine.disconnect(handle, cid, now, &mut |o| put(o, info, false, queue));
+            }
             ChannelNote::Opened { handle, cid, psm, mtu } => self.classic(handle, now, engine, queue, info, close, &mut |c, o| c.opened(cid, psm, mtu, ms(now), o)),
             ChannelNote::Closed { handle, cid, psm } => self.classic(handle, now, engine, queue, info, close, &mut |c, o| c.closed(cid, psm, ms(now), o)),
         }
@@ -1377,7 +1418,17 @@ fn drive(
     );
     // Nothing served yet: every channel a peer asks for is refused (SDP
     // and the HID profiles come with pairing, bt-5).
-    let mut engine = Engine::new(Policy::none());
+    // The HID channels served, on authenticated links only: a bonded
+    // classic keyboard back opens them itself (bt-classic-again-1). On any
+    // other link L2CAP refuses them (security block); one opened on an
+    // authenticated link that its keyboard did not wait for is closed.
+    let mut policy = Policy::none();
+    policy.serve(l2cap::PSM_HID_CONTROL, Security::Authenticated);
+    policy.serve(l2cap::PSM_HID_INTERRUPT, Security::Authenticated);
+    let mut engine = Engine::new(policy);
+    // Page scan while a classic bond exists (`policy::start` turned it
+    // off): for a bonded keyboard to come back.
+    let mut page_scan = false;
     let mut credits = Credits {
         classic: info.acl_packets,
         le: (info.le_acl_packets > 0 && info.le_acl_length > 0).then_some(u16::from(info.le_acl_packets)),
@@ -1596,7 +1647,8 @@ fn drive(
         }
         // Bonds too weak for the keyboards they are: forgotten, so that
         // they are not reconnected each time they advertise.
-        for peer in keyboards.refused.iter_mut().filter_map(Option::take) {
+        let refused: [Option<Peer>; KEYBOARDS] = core::array::from_fn(|n| keyboards.refused[n].take());
+        for peer in refused.into_iter().flatten() {
             match peer {
                 Peer::Le(peer) => {
                     if central.forget(&peer) {
@@ -1605,11 +1657,20 @@ fn drive(
                     }
                 }
                 Peer::Classic(peer) => {
+                    keyboards.keep_descriptor(peer, None);
                     if classic.forget(&peer) {
                         println!("[btd] {peer} classic: its Just Works bond forgotten");
                         keep_bonds(&central, &classic, bonds);
                     }
                 }
+            }
+        }
+        // Page scan on while a classic bond exists, off with the last.
+        if classic.page_scan() != page_scan {
+            page_scan = !page_scan;
+            match controller.send(op::WRITE_SCAN_ENABLE, &[if page_scan { 0x02 } else { 0 }]) {
+                Ok(()) => println!("[btd] radio {radio}: page scan {}", if page_scan { "on (a classic bond exists: its device may come back)" } else { "off (no classic bond)" }),
+                Err(why) => println!("[btd] radio {radio}: page scan not set: {why}"),
             }
         }
         // Keyboards' timeouts and held keys' repeats, each turn.
@@ -1726,6 +1787,9 @@ fn drive(
                 }
                 Some(AdminRequest::Forget(Some(peer))) => {
                     let classic_forgotten = !peer.random && classic.forget(&bluetooth::Address(peer.bytes));
+                    if classic_forgotten {
+                        keyboards.keep_descriptor(bluetooth::Address(peer.bytes), None);
+                    }
                     if central.forget(&peer) | classic_forgotten {
                         reply(answer, OK, "forgotten\n");
                     } else {
@@ -1829,7 +1893,7 @@ fn main() -> i64 {
     // Keyboards' keys (bt-hogp-1, bt-classic-hid-1): bytes to the shell, codes to the
     // display, as every keyboard driver's.
     let keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
-    let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys, refused: [None; KEYBOARDS] };
+    let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys, refused: [None; KEYBOARDS], back: None, descriptors: [const { None }; KEYBOARDS] };
     if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
     }

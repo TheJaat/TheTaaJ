@@ -34,6 +34,26 @@
 //! A bond whose key the device no longer has fails authentication; the
 //! link is closed and the bond kept (only the user forgets one), as on LE.
 //!
+//! **A bonded device that comes back** (bt-classic-again-1): a keyboard
+//! that slept, or was turned off and on, pages this host, which page
+//! scans while any classic bond exists. Its Connection Request is taken
+//! only if the address has a bond, its class of device is a peripheral,
+//! nothing else is being connected or paired, and its wait (below) is
+//! over; this host stays the peripheral (`ROLE_STAY_PERIPHERAL`). The
+//! device then authenticates: the bond's key is given (Link Key Request
+//! Reply), and the device starts encryption, which the controller does
+//! only on a link the key authenticated. If the device asks for neither
+//! within `AUTH_WAIT_MS`, this host asks for authentication itself, as on
+//! a link it made. From there it is as on a link out: AES-CCM and a
+//! 16-byte key, then `Do::Secured`. A device that asks to pair instead
+//! (it lost its key) is refused ("pairing not allowed") and closed; the
+//! bond is kept: never a pairing the user did not ask for. A reconnection
+//! that fails makes the device wait `RETRY_FIRST_MS` before the next is
+//! taken, then twice as long each time, up to `RETRY_MAX_MS`; a success
+//! starts it over. A busy host, or a device still waiting, is rejected
+//! with "limited resources" (0x0D). An address without a bond is not
+//! taken here: `policy` rejects it at once, and nothing is kept for it.
+//!
 //! Every pairing event for an address this host is not pairing with is
 //! not taken here (`on_event` says false): `policy` refuses it.
 //!
@@ -73,6 +93,22 @@ pub const AES_CCM: u8 = 2;
 const PACKET_TYPES: u16 = 0xCC18;
 /// The largest passkey.
 pub const PASSKEY_MAX: u32 = 999_999;
+/// A bonded device that connected to this host: how long it has to
+/// authenticate itself before this host asks.
+pub const AUTH_WAIT_MS: u64 = 2_000;
+/// The waits after a failed reconnection (as LE's, `le::RETRY_*`).
+pub const RETRY_FIRST_MS: u64 = 5_000;
+pub const RETRY_MAX_MS: u64 = 300_000;
+/// Accept Connection Request's role: stay the peripheral. A keyboard
+/// needs nothing of this host as its central, and a role switch is one
+/// more step that may fail (a device may refuse it).
+pub const ROLE_STAY_PERIPHERAL: u8 = 0x01;
+/// Reject Connection Request's reason for a bonded device that must wait
+/// (this host busy, or its wait not over): "limited resources".
+pub const LIMITED_RESOURCES: u8 = 0x0D;
+/// The major device class "peripheral" (keyboards, mice), bits 12-8 of
+/// the class of device.
+pub const MAJOR_PERIPHERAL: u32 = 0x05;
 
 /// A bond: the device and the key pairing gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +154,9 @@ pub enum Do<'a> {
     /// Ask whether the device shows these six digits (`confirm`).
     Compare(u32),
     Connected { handle: u16, peer: Address },
+    /// A bonded device connected to this host: being secured with its
+    /// bond (bt-classic-again-1).
+    Back { handle: u16, peer: Address },
     /// Paired, the link secure, the bond kept.
     Paired { handle: u16, peer: Address, authenticated: bool },
     /// A bond's link secure with its key.
@@ -159,11 +198,18 @@ struct Current {
     /// The device's I/O capability (IO Capability Response).
     peer_io: Option<u8>,
     cancelled: Option<Why>,
+    /// The device connected to this host (a bonded one, back), and
+    /// whether this host has asked for authentication on it.
+    incoming: bool,
+    asked: bool,
 }
 
 pub struct Pairer {
     current: Option<Current>,
     bonds: [Option<Bond>; BONDS],
+    /// Bonded devices whose reconnection failed: the failures, and until
+    /// when the next is rejected.
+    again: [Option<(Address, u8, u64)>; BONDS],
     now: u64,
 }
 
@@ -204,7 +250,7 @@ fn wipe(bytes: &mut [u8]) {
 
 impl Pairer {
     pub const fn new() -> Pairer {
-        Pairer { current: None, bonds: [None; BONDS], now: 0 }
+        Pairer { current: None, bonds: [None; BONDS], again: [None; BONDS], now: 0 }
     }
 
     /// Connect to `peer` (Create Connection), to pair with it or use its
@@ -222,7 +268,7 @@ impl Pairer {
         p[8] = 1;
         p[12] = 1;
         command(op::CREATE_CONNECTION, &p, out);
-        self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: false, peer_io: None, cancelled: None });
+        self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: false, peer_io: None, cancelled: None, incoming: false, asked: false });
         Ok(())
     }
 
@@ -239,6 +285,14 @@ impl Pairer {
     fn give_up(&mut self, why: Why, out: &mut dyn FnMut(Do)) {
         let Some(current) = self.current.as_mut() else { return };
         match (current.step, current.handle) {
+            // A device's connection to this host not up in time: there
+            // is nothing to cancel.
+            (Step::Connecting, None) if current.incoming => {
+                let peer = current.peer;
+                self.current = None;
+                self.wait_longer(&peer);
+                out(Do::Failed { peer, why });
+            }
             (Step::Connecting, _) => {
                 if current.cancelled.is_none() {
                     current.cancelled = Some(why);
@@ -269,6 +323,13 @@ impl Pairer {
             return self.close(why, out);
         }
         current.step = Step::Authenticating;
+        if current.incoming {
+            // The device authenticates (it made the link); asked for here
+            // only if it does not (`tick`).
+            current.deadline = now + AUTH_WAIT_MS;
+            out(Do::Back { handle, peer: *address });
+            return;
+        }
         out(Do::Connected { handle, peer: *address });
         command(op::AUTHENTICATION_REQUESTED, &handle.to_le_bytes(), out);
     }
@@ -278,6 +339,9 @@ impl Pairer {
     pub fn connect_failed(&mut self, address: &Address, status: u8, out: &mut dyn FnMut(Do)) {
         if self.current.as_ref().is_some_and(|c| c.step == Step::Connecting && c.handle.is_none() && c.peer == *address) {
             let current = self.current.take().unwrap();
+            if current.incoming {
+                self.wait_longer(&current.peer);
+            }
             out(Do::Failed { peer: current.peer, why: current.cancelled.unwrap_or(Why::NotConnected(status)) });
         }
     }
@@ -300,6 +364,22 @@ impl Pairer {
         self.now = now;
         let p = event.parameters;
         match event.code {
+            // Address, class of device, link type (1: ACL): a device pages
+            // this host. Only a bonded peripheral's is taken here.
+            ev::CONNECTION_REQUEST if p.len() >= 10 && p[9] == 1 => {
+                let peer = address_at(p, 0).unwrap();
+                let class = u32::from_le_bytes([p[6], p[7], p[8], 0]);
+                if self.bond_of(&peer).is_none() || (class >> 8) & 0x1F != MAJOR_PERIPHERAL {
+                    return false;
+                }
+                if self.current.is_some() || now < self.wait_of(&peer).map_or(0, |(_, until)| until) {
+                    to(op::REJECT_CONNECTION_REQUEST, &peer, &[LIMITED_RESOURCES], out);
+                    return true;
+                }
+                to(op::ACCEPT_CONNECTION_REQUEST, &peer, &[ROLE_STAY_PERIPHERAL], out);
+                self.current = Some(Current { peer, handle: None, step: Step::Connecting, deadline: now + TIMEOUT_MS, key: None, bonded: true, peer_io: None, cancelled: None, incoming: true, asked: false });
+                true
+            }
             ev::LINK_KEY_REQUEST if self.ours(address_at(p, 0)) => {
                 let peer = address_at(p, 0).unwrap();
                 match self.bond_of(&peer).and_then(|at| self.bonds[at]) {
@@ -322,6 +402,12 @@ impl Pairer {
                 // by saying it lost its key).
                 if self.current.as_ref().is_some_and(|c| c.bonded) {
                     to(op::IO_CAPABILITY_REQUEST_NEGATIVE_REPLY, &peer, &[crate::policy::PAIRING_NOT_ALLOWED], out);
+                    // A device back that asks to pair: no Authentication
+                    // Complete follows here (the device asked), so it is
+                    // closed now; the bond is kept.
+                    if self.current.as_ref().is_some_and(|c| c.incoming) {
+                        self.close(Why::Pairing(crate::policy::PAIRING_NOT_ALLOWED), out);
+                    }
                     return true;
                 }
                 to(op::IO_CAPABILITY_REQUEST_REPLY, &peer, &[io::DISPLAY_YES_NO, 0, AUTH_MITM_DEDICATED_BONDING], out);
@@ -375,6 +461,12 @@ impl Pairer {
             // Address, key, type.
             ev::LINK_KEY_NOTIFICATION if self.ours(address_at(p, 0)) && p.len() >= 23 => {
                 let kind = p[22];
+                // A device back is never paired: a key from a pairing
+                // nobody here agreed to.
+                if self.current.as_ref().is_some_and(|c| c.incoming) {
+                    self.close(Why::Pairing(0), out);
+                    return true;
+                }
                 let mut key = [0u8; 16];
                 key.copy_from_slice(&p[6..22]);
                 if kind == KEY_AUTHENTICATED_P256 || kind == KEY_UNAUTHENTICATED_P256 {
@@ -428,8 +520,9 @@ impl Pairer {
             }
             // Create Connection refused at once.
             ev::COMMAND_STATUS => match event.command_status() {
-                Some((op::CREATE_CONNECTION, status)) if status != 0 => {
-                    if let Some(peer) = self.current.as_ref().filter(|c| c.step == Step::Connecting && c.handle.is_none()).map(|c| c.peer) {
+                Some((opcode @ (op::CREATE_CONNECTION | op::ACCEPT_CONNECTION_REQUEST), status)) if status != 0 => {
+                    let incoming = opcode == op::ACCEPT_CONNECTION_REQUEST;
+                    if let Some(peer) = self.current.as_ref().filter(|c| c.step == Step::Connecting && c.handle.is_none() && c.incoming == incoming).map(|c| c.peer) {
                         self.connect_failed(&peer, status, out);
                         return true;
                     }
@@ -474,7 +567,11 @@ impl Pairer {
         if status != 0 || enabled != AES_CCM {
             return self.close(Why::Encryption, out);
         }
-        if current.step != Step::Encrypting {
+        // A device back starts encryption itself, after the key was
+        // given: the controller encrypts only a link that key
+        // authenticated.
+        let theirs = current.incoming && current.step == Step::Authenticating && current.key.is_some();
+        if current.step != Step::Encrypting && !theirs {
             // Said again (the controller repeating itself): nothing new.
             return;
         }
@@ -491,6 +588,9 @@ impl Pairer {
         out(Do::Security { handle, security });
         let peer = current.peer;
         if current.bonded {
+            if current.incoming {
+                self.again.iter_mut().filter(|a| a.is_some_and(|(p, _, _)| p == peer)).for_each(|a| *a = None);
+            }
             out(Do::Secured { handle, peer, authenticated });
         } else {
             self.keep(Bond { peer, key, authenticated });
@@ -518,8 +618,11 @@ impl Pairer {
         }
         current.step = Step::Closing;
         current.key = None;
-        let peer = current.peer;
-        if let Some(handle) = current.handle {
+        let (peer, handle, incoming) = (current.peer, current.handle, current.incoming);
+        if incoming {
+            self.wait_longer(&peer);
+        }
+        if let Some(handle) = handle {
             out(Do::Security { handle, security: Security::None });
             let mut p = [AUTHENTICATION_FAILURE; 3];
             p[..2].copy_from_slice(&handle.to_le_bytes());
@@ -531,6 +634,15 @@ impl Pairer {
     /// Time: a step not done by its deadline is given up.
     pub fn tick(&mut self, now: u64, out: &mut dyn FnMut(Do)) {
         self.now = now;
+        // A device back that did not authenticate itself: asked to.
+        if let Some(current) = self.current.as_mut().filter(|c| c.incoming && !c.asked && c.step == Step::Authenticating && now >= c.deadline) {
+            current.asked = true;
+            current.deadline = now + TIMEOUT_MS;
+            if let Some(handle) = current.handle {
+                command(op::AUTHENTICATION_REQUESTED, &handle.to_le_bytes(), out);
+            }
+            return;
+        }
         if self.current.as_ref().is_some_and(|c| c.step != Step::Closing && now >= c.deadline) {
             self.give_up(Why::TimedOut, out);
         }
@@ -540,6 +652,9 @@ impl Pairer {
     pub fn link_down(&mut self, handle: u16, out: &mut dyn FnMut(Do)) {
         if let Some(current) = self.current.take_if(|c| c.handle == Some(handle)) {
             if current.step != Step::Closing {
+                if current.incoming {
+                    self.wait_longer(&current.peer);
+                }
                 out(Do::Failed { peer: current.peer, why: Why::LinkLost });
             }
         }
@@ -557,6 +672,7 @@ impl Pairer {
     }
 
     pub fn forget(&mut self, peer: &Address) -> bool {
+        self.again.iter_mut().filter(|a| a.is_some_and(|(p, _, _)| p == *peer)).for_each(|a| *a = None);
         match self.bond_of(peer) {
             Some(at) => {
                 self.bonds[at] = None;
@@ -568,6 +684,30 @@ impl Pairer {
 
     pub fn bonds(&self) -> impl Iterator<Item = &Bond> {
         self.bonds.iter().flatten()
+    }
+
+    /// Whether this host should page scan: while any classic bond
+    /// exists, for its device to come back (Write Scan Enable 2; never
+    /// inquiry scan - this host is not discoverable).
+    pub fn page_scan(&self) -> bool {
+        self.bonds.iter().any(Option::is_some)
+    }
+
+    /// A bonded device's wait: its failures, and until when.
+    pub fn wait_of(&self, peer: &Address) -> Option<(u8, u64)> {
+        self.again.iter().flatten().find(|(p, _, _)| p == peer).map(|&(_, failures, until)| (failures, until))
+    }
+
+    /// A bonded device's reconnection failed: it waits before the next.
+    /// Only bonded devices have a place (at most `BONDS`); the one whose
+    /// wait ends first gives way.
+    fn wait_longer(&mut self, peer: &Address) {
+        let failures = self.wait_of(peer).map_or(0, |(f, _)| f);
+        let wait = RETRY_FIRST_MS.saturating_mul(1 << failures.min(16)).min(RETRY_MAX_MS);
+        let entry = Some((*peer, failures.saturating_add(1), self.now.saturating_add(wait)));
+        let at = self.again.iter().position(|a| a.is_some_and(|(p, _, _)| p == *peer)).or_else(|| self.again.iter().position(Option::is_none));
+        let at = at.unwrap_or_else(|| (0..BONDS).min_by_key(|&i| self.again[i].map_or(0, |(_, _, until)| until)).unwrap_or(0));
+        self.again[at] = entry;
     }
 }
 

@@ -622,3 +622,104 @@ fn a_descriptor_as_long_as_the_parser_takes_is_kept_and_a_longer_one_is_not() {
     world.data(SDP, &answer(t, &seq(&[record(Some(&[]))]), &[]));
     world.boot_protocol(true, Fallback::NoDescriptor);
 }
+
+// A bonded keyboard back, that opens its own channels (bt-classic-again-1).
+
+impl World {
+    fn again(security: Security, descriptor: Option<&[u8]>) -> World {
+        let mut world = World { client: Client::new(security), said: Vec::new(), now: 1000 };
+        world.client.again(descriptor, world.now, &mut log(&mut world.said));
+        world
+    }
+}
+
+#[test]
+fn a_keyboard_back_opens_its_own_channels_and_is_ready_with_the_descriptor_kept() {
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    assert!(world.take().is_empty(), "no SDP, nothing asked");
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    assert!(world.take().is_empty());
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    assert_eq!(world.take(), [Said::Ready(BOOT_DESCRIPTOR.to_vec(), false, None)]);
+    world.data(INTERRUPT, &[DATA_INPUT, 0, 0, 4, 0, 0, 0, 0, 0]);
+    assert_eq!(world.take(), [Said::Report(key(4).to_vec())]);
+    // Nothing more asked, later.
+    world.tick(WAIT_MS * 2);
+    assert!(world.take().is_empty());
+}
+
+#[test]
+fn a_keyboard_back_without_a_descriptor_kept_is_set_to_the_boot_protocol() {
+    for descriptor in [None, Some(&[][..]), Some(&[0u8; DESCRIPTOR_MAX + 1][..])] {
+        let mut world = World::again(Security::Authenticated, descriptor);
+        world.opened(CONTROL, PSM_HID_CONTROL);
+        world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+        assert_eq!(world.take(), [Said::Send(CONTROL, vec![SET_PROTOCOL_BOOT])]);
+        world.data(CONTROL, &[0x00]);
+        assert_eq!(world.take(), [Said::Ready(Vec::new(), true, Some(Fallback::NotKept))]);
+    }
+}
+
+#[test]
+fn a_keyboard_back_that_opens_nothing_gets_its_channels_asked_for() {
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    world.tick(WAIT_MS - 1);
+    assert!(world.take().is_empty());
+    world.tick(1);
+    assert_eq!(world.take(), [Said::Connect(PSM_HID_CONTROL)]);
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    assert_eq!(world.take(), [Said::Connect(PSM_HID_INTERRUPT)]);
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    assert_eq!(world.take(), [Said::Ready(BOOT_DESCRIPTOR.to_vec(), false, None)]);
+    // Only its control channel opened: the interrupt one asked for.
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    world.tick(WAIT_MS);
+    assert_eq!(world.take(), [Said::Connect(PSM_HID_INTERRUPT)]);
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    assert_eq!(world.take(), [Said::Ready(BOOT_DESCRIPTOR.to_vec(), false, None)]);
+}
+
+#[test]
+fn a_keyboard_back_opens_control_first_and_nothing_else_is_taken() {
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    // Interrupt before control, SDP, another PSM: closed.
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    world.opened(SDP, PSM_SDP);
+    world.opened(0x55, 0x0019);
+    assert_eq!(world.take(), [Said::Disconnect(INTERRUPT), Said::Disconnect(SDP), Said::Disconnect(0x55)]);
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    // A second control channel: closed.
+    world.opened(0x56, PSM_HID_CONTROL);
+    assert_eq!(world.take(), [Said::Disconnect(0x56)]);
+    assert_eq!(world.client.counts().unexpected, 4);
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    assert_eq!(world.take(), [Said::Ready(BOOT_DESCRIPTOR.to_vec(), false, None)]);
+    // Its control channel closed while waiting: over.
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    world.closed(0x57, PSM_HID_CONTROL);
+    assert!(world.take().is_empty(), "not its");
+    world.closed(CONTROL, PSM_HID_CONTROL);
+    assert_eq!(world.take(), [Said::Failed(Why::Closed(PSM_HID_CONTROL))]);
+}
+
+#[test]
+fn a_keyboard_back_on_a_link_short_of_authenticated_is_refused_at_once() {
+    for security in [Security::None, Security::Encrypted] {
+        let mut world = World::again(security, Some(BOOT_DESCRIPTOR));
+        assert_eq!(world.take(), [Said::NeedsSecurity(Security::Authenticated)]);
+        world.opened(CONTROL, PSM_HID_CONTROL);
+        world.tick(WAIT_MS);
+        assert!(world.take().is_empty());
+        assert!(world.client.is_over());
+    }
+    // Started once.
+    let mut world = World::again(Security::Authenticated, Some(BOOT_DESCRIPTOR));
+    world.client.again(None, world.now, &mut log(&mut world.said));
+    world.client.start(world.now, &mut log(&mut world.said));
+    assert!(world.take().is_empty());
+    world.opened(CONTROL, PSM_HID_CONTROL);
+    world.opened(INTERRUPT, PSM_HID_INTERRUPT);
+    assert_eq!(world.take(), [Said::Ready(BOOT_DESCRIPTOR.to_vec(), false, None)]);
+}

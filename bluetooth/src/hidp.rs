@@ -48,6 +48,18 @@
 //! it had (`security`) fails the client (`Why::Insecure`): that is no
 //! Just Works bond, and is not forgotten.
 //!
+//! **A bonded keyboard back** (bt-classic-again-1): one that paged this
+//! host opens its control channel, then its interrupt channel, itself
+//! (HID 1.1, 5.4.5: a reconnection is the device's to make). `again`
+//! starts the client for that: SDP is not asked again, and the
+//! descriptor the first pairing read is taken (the caller keeps it); with
+//! none kept, the boot protocol (`Fallback::NotKept`). The client waits
+//! `WAIT_MS` for the device's channels - the control channel, then the
+//! interrupt channel - and asks for those not open by then itself, as
+//! after a pairing. Only those two, in that order, are taken; any other
+//! channel opened is closed, as always. On a link short of
+//! `Authenticated` it is `Out::NeedsSecurity` at once.
+//!
 //! **Bounds.** Everything is the device's say. The SDP answer is the
 //! collector's (`sdp::COLLECTED_MAX` bytes, `sdp::ROUNDS_MAX` rounds),
 //! the descriptor at most `hid::report::DESCRIPTOR_MAX`; each step has
@@ -118,6 +130,8 @@ pub const BOOT_REPORT: usize = 8;
 /// What each step (SDP's channel and each answer, each HID channel, the
 /// HANDSHAKE) may take.
 pub const STEP_MS: u64 = 10_000;
+/// How long a keyboard back (`again`) has to open its own channels.
+pub const WAIT_MS: u64 = 3_000;
 /// The longest descriptor kept: the HID parser's own bound.
 pub const DESCRIPTOR_MAX: usize = hid::report::DESCRIPTOR_MAX;
 
@@ -132,6 +146,9 @@ pub enum Fallback {
     Closed,
     /// SDP's channel, or its answer, took longer than `STEP_MS`.
     TimedOut,
+    /// A keyboard back (`again`), with no descriptor kept from its
+    /// pairing.
+    NotKept,
 }
 
 /// Why the client is over.
@@ -211,6 +228,9 @@ enum Step {
     /// The control channel asked for, then the interrupt channel.
     Control,
     Interrupt,
+    /// A keyboard back: its own channels awaited (control, then
+    /// interrupt), until `WAIT_MS`.
+    Waiting,
     /// SET_PROTOCOL (boot) sent, its HANDSHAKE awaited.
     Protocol,
     Ready,
@@ -276,6 +296,43 @@ impl Client {
         }
         self.go(Step::Sdp, now);
         out(Out::Connect(PSM_SDP));
+    }
+
+    /// Starts on a bonded keyboard's link that it made (it came back):
+    /// no SDP; `descriptor`, the one its pairing read, or None (the boot
+    /// protocol). Its channels awaited.
+    pub fn again(&mut self, descriptor: Option<&[u8]>, now: u64, out: &mut dyn FnMut(Out)) {
+        if self.step != Step::Idle {
+            return;
+        }
+        match descriptor.filter(|d| !d.is_empty() && d.len() <= DESCRIPTOR_MAX) {
+            Some(d) => {
+                self.descriptor[..d.len()].copy_from_slice(d);
+                self.descriptor_length = d.len();
+            }
+            None => {
+                self.boot = true;
+                self.fallback = Some(Fallback::NotKept);
+            }
+        }
+        if self.security < Security::Authenticated {
+            self.step = Step::Over;
+            return out(Out::NeedsSecurity(Security::Authenticated));
+        }
+        self.step = Step::Waiting;
+        self.deadline = now.saturating_add(WAIT_MS);
+    }
+
+    /// The interrupt channel open: the boot protocol set, or ready.
+    fn interrupt_open(&mut self, cid: u16, now: u64, out: &mut dyn FnMut(Out)) {
+        self.interrupt = Some(cid);
+        if self.boot {
+            self.go(Step::Protocol, now);
+            let control = self.control.unwrap_or(0);
+            out(Out::Send { cid: control, payload: &[SET_PROTOCOL_BOOT] });
+        } else {
+            self.ready(out);
+        }
     }
 
     fn go(&mut self, step: Step, now: u64) {
@@ -374,16 +431,11 @@ impl Client {
                 self.go(Step::Interrupt, now);
                 out(Out::Connect(PSM_HID_INTERRUPT));
             }
-            (Step::Interrupt, PSM_HID_INTERRUPT) => {
-                self.interrupt = Some(cid);
-                if self.boot {
-                    self.go(Step::Protocol, now);
-                    let control = self.control.unwrap_or(0);
-                    out(Out::Send { cid: control, payload: &[SET_PROTOCOL_BOOT] });
-                } else {
-                    self.ready(out);
-                }
-            }
+            (Step::Interrupt, PSM_HID_INTERRUPT) => self.interrupt_open(cid, now, out),
+            // A keyboard back opens its own: control first, then
+            // interrupt.
+            (Step::Waiting, PSM_HID_CONTROL) if self.control.is_none() => self.control = Some(cid),
+            (Step::Waiting, PSM_HID_INTERRUPT) if self.control.is_some() => self.interrupt_open(cid, now, out),
             _ => {
                 self.counts.unexpected += 1;
                 out(Out::Disconnect(cid));
@@ -497,6 +549,16 @@ impl Client {
         }
         match self.step {
             Step::Sdp | Step::Asking => self.boot(Fallback::TimedOut, now, out),
+            // The keyboard back did not open its channels: asked for
+            // here, as after a pairing.
+            Step::Waiting if self.control.is_none() => {
+                self.go(Step::Control, now);
+                out(Out::Connect(PSM_HID_CONTROL));
+            }
+            Step::Waiting => {
+                self.go(Step::Interrupt, now);
+                out(Out::Connect(PSM_HID_INTERRUPT));
+            }
             Step::Control | Step::Interrupt | Step::Protocol => self.fail(Why::TimedOut, out),
             Step::Idle | Step::Ready | Step::Over => {}
         }

@@ -191,6 +191,18 @@ pub enum Note {
     ClassicTyping { device: usize },
     ClassicTyped { device: usize, reports: u32 },
     ClassicDisconnected { device: usize, reason: u8 },
+    // A classic keyboard that comes back (bt-classic-again-1).
+    /// It dropped its link itself (it went away).
+    ClassicGoesAway { device: usize, handle: u16 },
+    /// It paged the host (Connection Request); `scanning`: whether the
+    /// host page scans (else nothing hears it).
+    ClassicPages { device: usize, scanning: bool },
+    /// The host rejected its connection, for `reason`.
+    ClassicRejected { device: usize, reason: u8 },
+    /// Back, encrypted with its bond's key (it authenticated the link).
+    ClassicBack { device: usize, handle: u16 },
+    /// It asked the host for a channel to `psm` itself.
+    ClassicAsks { device: usize, psm: u16 },
 }
 
 /// What the radio says.
@@ -330,6 +342,8 @@ pub struct Radio {
     connecting: Option<Address>,
     next_handle: u16,
     scanning: bool,
+    /// The host's Write Scan Enable: page scan on (bt-classic-again-1).
+    page_scan: bool,
 }
 
 impl Default for Radio {
@@ -462,6 +476,7 @@ impl Radio {
             connecting: None,
             next_handle: FIRST_HANDLE,
             scanning: false,
+            page_scan: false,
         }
     }
 
@@ -498,6 +513,7 @@ impl Radio {
                 self.paging = None;
                 self.connecting = None;
                 self.scanning = false;
+                self.page_scan = false;
                 complete(opcode, 0, &[], out);
             }
             op::READ_LOCAL_VERSION => {
@@ -511,6 +527,12 @@ impl Radio {
             op::READ_BUFFER_SIZE => complete(opcode, 0, &[0xFD, 0x03, 0, 8, 0, 0, 0], out),
             op::LE_READ_BUFFER_SIZE => complete(opcode, 0, &[LE_ACL_LENGTH, 0, LE_ACL_PACKETS], out),
             op::DELETE_STORED_LINK_KEY => complete(opcode, 0, &[0, 0], out),
+            // Inquiry scan (bit 0) never matters here; page scan (bit 1)
+            // is what a classic keyboard that comes back needs.
+            op::WRITE_SCAN_ENABLE => {
+                self.page_scan = p.first().is_some_and(|e| e & 0x02 != 0);
+                complete(opcode, 0, &[], out);
+            }
             op::LE_SET_SCAN_ENABLE => {
                 complete(opcode, 0, &[], out);
                 let on = p.first() == Some(&1);
@@ -533,7 +555,7 @@ impl Radio {
             op::LE_ENABLE_ENCRYPTION => self.enable_encryption(p, now, out),
             op::DISCONNECT => {
                 let handle = p.get(..2).map_or(0, |h| u16::from_le_bytes([h[0], h[1]]) & 0x0FFF);
-                if self.classic_disconnect(handle, p.get(2).copied().unwrap_or(0), out) {
+                if self.classic_disconnect(handle, p.get(2).copied().unwrap_or(0), now, out) {
                     return;
                 }
                 match self.by_handle(handle) {
@@ -1059,7 +1081,7 @@ fn advertise(device: &Device, out: &mut dyn FnMut(Out)) {
 
 #[path = "sim_classic.rs"]
 mod bredr;
-pub use bredr::{hid_record, ClassicDevice, CLASSIC_ALL, CLASSIC_DEVICES, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_TYPED, CLASS_KEYBOARD, PASSKEY_TYPING_MS, SDP_PIECE};
+pub use bredr::{hid_record, ClassicDevice, CLASSIC_AGAIN_TYPED, CLASSIC_ALL, CLASSIC_AWAY_MS, CLASSIC_DEVICES, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_OWN_CHANNELS_MS, CLASSIC_PAGES_MAX, CLASSIC_PAGE_MS, CLASSIC_TYPED, CLASS_KEYBOARD, PASSKEY_TYPING_MS, SDP_PIECE};
 use bredr::ClassicKeyboard;
 
 #[cfg(test)]

@@ -24,6 +24,17 @@
 //! Each answers SDP with its HID record in pieces of `SDP_PIECE` bytes
 //! (a continuation state between them), unless it has no SDP server
 //! (`sdp: false`): then the channel is refused.
+//!
+//! **Coming back** (bt-classic-again-1): `CLASSIC_KEYBOARD` goes away
+//! `CLASSIC_AWAY_MS` after it has typed (it drops the link, as one that
+//! sleeps), and `CLASSIC_PAGE_MS` later pages the host (a Connection
+//! Request, heard only while the host page scans), trying again each
+//! `CLASSIC_PAGE_MS` while rejected or unheard, `CLASSIC_PAGES_MAX`
+//! times. Taken, it authenticates the link it made with its bond's key
+//! (the host is asked for the key), then encrypts it (AES-CCM);
+//! `CLASSIC_OWN_CHANNELS_MS` later it opens its control channel, then
+//! its interrupt channel, itself, and types `CLASSIC_AGAIN_TYPED`. It
+//! goes away only once.
 
 use super::*;
 use crate::classic::{self, io as classic_io};
@@ -44,12 +55,24 @@ pub struct ClassicDevice {
     /// link is encrypted.
     pub pushy: bool,
     pub line: &'static [u8],
+    /// It goes away after typing, comes back by paging the host, and
+    /// types this (bt-classic-again-1).
+    pub again: Option<&'static [u8]>,
 }
 
 /// The line the classic keyboard types.
 pub const CLASSIC_TYPED: &[u8] = b"echo bt-classic-ok\n";
 /// The line the Just Works one types (and must never be shown).
 pub const CLASSIC_JUST_WORKS_TYPED: &[u8] = b"echo bt-classic-justworks-typed\n";
+/// The line the classic keyboard types when it is back.
+pub const CLASSIC_AGAIN_TYPED: &[u8] = b"echo bt-classic-again-ok\n";
+/// After typing, the keyboard goes away this much later; it pages the
+/// host this much after, and again each as long, at most this many
+/// times; back, it opens its own channels this long after encryption.
+pub const CLASSIC_AWAY_MS: u64 = 500;
+pub const CLASSIC_PAGE_MS: u64 = 1000;
+pub const CLASSIC_PAGES_MAX: u32 = 10;
+pub const CLASSIC_OWN_CHANNELS_MS: u64 = 300;
 
 /// 00:54:61:61:4A:03, KeyboardOnly.
 pub const CLASSIC_KEYBOARD: ClassicDevice = ClassicDevice {
@@ -59,6 +82,7 @@ pub const CLASSIC_KEYBOARD: ClassicDevice = ClassicDevice {
     sdp: true,
     pushy: false,
     line: CLASSIC_TYPED,
+    again: Some(CLASSIC_AGAIN_TYPED),
 };
 
 /// 00:54:61:61:4A:04, NoInputNoOutput.
@@ -69,6 +93,7 @@ pub const CLASSIC_JUST_WORKS: ClassicDevice = ClassicDevice {
     sdp: true,
     pushy: true,
     line: CLASSIC_JUST_WORKS_TYPED,
+    again: None,
 };
 
 pub const CLASSIC_DEVICES: usize = 2;
@@ -146,6 +171,37 @@ pub(super) struct ClassicLink {
     typed: bool,
     /// The pushy keyboard asked for its own interrupt channel.
     pushed: bool,
+    /// The keyboard made this link (it paged the host), and when it
+    /// opens its own channels.
+    incoming: bool,
+    own_at: Option<u64>,
+}
+
+impl ClassicLink {
+    fn new(handle: u16, incoming: bool) -> ClassicLink {
+        ClassicLink {
+            handle,
+            pairing: Pairing::None,
+            host_io: classic_io::NO_INPUT_NO_OUTPUT,
+            passkey: 0,
+            passkey_at: None,
+            pending_key: [0; 16],
+            key: None,
+            encrypted: false,
+            authenticated: false,
+            reassembler: Reassembler::new(),
+            channels: [None; 4],
+            next_identifier: 1,
+            protocol: 1,
+            leds: 0,
+            typing_at: None,
+            reports: 0,
+            typed: false,
+            pushed: false,
+            incoming,
+            own_at: None,
+        }
+    }
 }
 
 pub(super) struct ClassicKeyboard {
@@ -153,11 +209,19 @@ pub(super) struct ClassicKeyboard {
     pub(super) link: Option<ClassicLink>,
     /// The key it keeps, and whether a passkey made it.
     bond: Option<([u8; 16], bool)>,
+    /// Coming back: when it goes away, when it pages the host next, how
+    /// many times it has, whether its page waits for the host's answer,
+    /// and whether it is back (it types its `again` line).
+    away_at: Option<u64>,
+    page_at: Option<u64>,
+    pages: u32,
+    paging_host: bool,
+    back: bool,
 }
 
 impl ClassicKeyboard {
     pub(super) fn new(device: ClassicDevice) -> ClassicKeyboard {
-        ClassicKeyboard { device, link: None, bond: None }
+        ClassicKeyboard { device, link: None, bond: None, away_at: None, page_at: None, pages: 0, paging_host: false, back: false }
     }
 }
 
@@ -288,6 +352,12 @@ impl Radio {
         self.classic.get(device).is_some_and(|k| k.link.is_some())
     }
 
+    /// Whether classic keyboard `device` came back (its link is the one
+    /// it made).
+    pub fn classic_back(&self, device: usize) -> bool {
+        self.classic.get(device).is_some_and(|k| k.back)
+    }
+
     /// Whether classic keyboard `device` keeps a bond.
     pub fn classic_bonded(&self, device: usize) -> bool {
         self.classic.get(device).is_some_and(|k| k.bond.is_some())
@@ -356,11 +426,29 @@ impl Radio {
                 }
                 let given = p.get(6..22);
                 match k.bond.filter(|(key, _)| given == Some(&key[..])) {
+                    // Back: the keyboard authenticated the link it made,
+                    // and encrypts it (no Authentication Complete for the
+                    // host, which did not ask).
+                    Some((key, authenticated)) if link.incoming => {
+                        link.key = Some((key, authenticated));
+                        link.authenticated = authenticated;
+                        link.pairing = Pairing::None;
+                        link.encrypted = true;
+                        link.own_at = Some(now + CLASSIC_OWN_CHANNELS_MS);
+                        event(ev::ENCRYPTION_CHANGE, &[0, h0, h1, 2], out);
+                        out(Out::Note(Note::ClassicBack { device: at, handle }));
+                    }
                     Some((key, authenticated)) => {
                         link.key = Some((key, authenticated));
                         link.authenticated = authenticated;
                         link.pairing = Pairing::None;
                         event(ev::AUTHENTICATION_COMPLETE, &[0, h0, h1], out);
+                    }
+                    // Back, and the key is not its: it asks to pair.
+                    None if link.incoming => {
+                        link.pairing = Pairing::Authenticating;
+                        out(Out::Note(Note::ClassicWrongKey { device: at }));
+                        event_to(ev::IO_CAPABILITY_REQUEST, &address, &[], out);
                     }
                     None => {
                         link.pairing = Pairing::None;
@@ -450,6 +538,7 @@ impl Radio {
                 }
             }
             op::INQUIRY => self.inquiry(out),
+            op::ACCEPT_CONNECTION_REQUEST | op::REJECT_CONNECTION_REQUEST => self.answered_page(opcode, p, now, out),
             _ => return false,
         }
         true
@@ -468,35 +557,123 @@ impl Radio {
             out(Out::Note(Note::NobodyThere { address: smp::Address { bytes: peer.0, random: false } }));
             return;
         };
+        self.classic_link_up(at, false, out);
+    }
+
+    /// A link to classic keyboard `at` up: Connection Complete.
+    fn classic_link_up(&mut self, at: usize, incoming: bool, out: &mut dyn FnMut(Out)) -> u16 {
         let handle = self.next_handle;
         self.next_handle = if self.next_handle >= 0x0EFF { FIRST_HANDLE } else { self.next_handle + 1 };
-        self.classic[at].link = Some(ClassicLink {
-            handle,
-            pairing: Pairing::None,
-            host_io: classic_io::NO_INPUT_NO_OUTPUT,
-            passkey: 0,
-            passkey_at: None,
-            pending_key: [0; 16],
-            key: None,
-            encrypted: false,
-            authenticated: false,
-            reassembler: Reassembler::new(),
-            channels: [None; 4],
-            next_identifier: 1,
-            protocol: 1,
-            leds: 0,
-            typing_at: None,
-            reports: 0,
-            typed: false,
-            pushed: false,
-        });
+        self.classic[at].link = Some(ClassicLink::new(handle, incoming));
         // Status, handle, address, ACL, not encrypted.
         let mut c = [0u8; 11];
         c[1..3].copy_from_slice(&handle.to_le_bytes());
-        c[3..9].copy_from_slice(&peer.0);
+        c[3..9].copy_from_slice(&self.classic[at].device.address.0);
         c[9] = 1;
         event(ev::CONNECTION_COMPLETE, &c, out);
         out(Out::Note(Note::ClassicConnected { device: at, handle }));
+        handle
+    }
+
+    /// The host's answer to a keyboard's page: taken, the link up and
+    /// authenticated by the keyboard (the host is asked for the key);
+    /// rejected, Connection Complete with the reason, and paged again
+    /// later.
+    fn answered_page(&mut self, opcode: u16, p: &[u8], now: u64, out: &mut dyn FnMut(Out)) {
+        let Some(at) = self.classic.iter().position(|k| k.paging_host && p.get(..6) == Some(&k.device.address.0[..])) else {
+            return status(opcode, status::UNKNOWN_CONNECTION, out);
+        };
+        status(opcode, 0, out);
+        self.classic[at].paging_host = false;
+        let address = self.classic[at].device.address;
+        if opcode == op::REJECT_CONNECTION_REQUEST {
+            let reason = p.get(6).copied().unwrap_or(0);
+            let mut c = [0u8; 11];
+            c[0] = reason;
+            c[3..9].copy_from_slice(&address.0);
+            c[9] = 1;
+            event(ev::CONNECTION_COMPLETE, &c, out);
+            out(Out::Note(Note::ClassicRejected { device: at, reason }));
+            self.classic[at].page_at = Some(now + CLASSIC_PAGE_MS);
+            return;
+        }
+        self.classic_link_up(at, true, out);
+        self.classic[at].back = true;
+        if let Some(link) = self.classic[at].link.as_mut() {
+            link.pairing = Pairing::Authenticating;
+        }
+        event_to(ev::LINK_KEY_REQUEST, &address, &[], out);
+    }
+
+    /// Coming back: away after typing, then paging the host.
+    fn classic_come_back(&mut self, at: usize, now: u64, out: &mut dyn FnMut(Out)) {
+        let k = &mut self.classic[at];
+        if k.device.again.is_none() || k.bond.is_none() {
+            return;
+        }
+        if !k.back && k.away_at.is_none() && k.link.as_ref().is_some_and(|l| l.typed) {
+            k.away_at = Some(now + CLASSIC_AWAY_MS);
+        }
+        if k.away_at.is_some_and(|t| now >= t) {
+            k.away_at = None;
+            if let Some(link) = k.link.take() {
+                let [h0, h1] = link.handle.to_le_bytes();
+                // "Remote user terminated the connection".
+                event(ev::DISCONNECTION_COMPLETE, &[0, h0, h1, 0x13], out);
+                out(Out::Note(Note::ClassicGoesAway { device: at, handle: link.handle }));
+                k.page_at = Some(now + CLASSIC_PAGE_MS);
+            }
+        }
+        if k.link.is_some() || k.paging_host || !k.page_at.is_some_and(|t| now >= t) {
+            return;
+        }
+        k.page_at = None;
+        if k.pages >= CLASSIC_PAGES_MAX {
+            return;
+        }
+        k.pages += 1;
+        out(Out::Note(Note::ClassicPages { device: at, scanning: self.page_scan }));
+        if !self.page_scan {
+            k.page_at = Some(now + CLASSIC_PAGE_MS);
+            return;
+        }
+        k.paging_host = true;
+        // Address, class of device, link type (ACL).
+        let c = CLASS_KEYBOARD.to_le_bytes();
+        let address = k.device.address;
+        event_to(ev::CONNECTION_REQUEST, &address, &[c[0], c[1], c[2], 1], out);
+    }
+
+    /// Back: its own channels asked for, control first, then interrupt
+    /// once control is open.
+    fn classic_own_channels(&mut self, at: usize, now: u64, out: &mut dyn FnMut(Out)) {
+        let Some(link) = self.classic[at].link.as_mut().filter(|l| l.own_at.is_some_and(|t| now >= t)) else { return };
+        let control = link.channels.iter().flatten().find(|c| c.psm == PSM_HID_CONTROL).copied();
+        let psm = match control {
+            None => PSM_HID_CONTROL,
+            Some(c) if c.open() => {
+                link.own_at = None;
+                if link.channels.iter().flatten().any(|c| c.psm == PSM_HID_INTERRUPT) {
+                    return;
+                }
+                PSM_HID_INTERRUPT
+            }
+            Some(_) => return,
+        };
+        Self::ask_host(at, link, psm, out);
+    }
+
+    /// The keyboard asks the host for a channel to `psm`.
+    fn ask_host(at: usize, link: &mut ClassicLink, psm: u16, out: &mut dyn FnMut(Out)) {
+        let Some(place) = link.channels.iter().position(Option::is_none) else { return };
+        let local = l2cap::CID_DYNAMIC + place as u16;
+        link.channels[place] = Some(Channel { local, remote: 0, psm, ours_done: false, theirs_done: false });
+        let identifier = link.next_identifier;
+        link.next_identifier = link.next_identifier.wrapping_add(1).max(1);
+        let mut data = [0u8; 16];
+        let n = le16(&[psm, local], &mut data);
+        signal(link.handle, code::CONNECTION_REQUEST, identifier, &data[..n], out);
+        out(Out::Note(Note::ClassicAsks { device: at, psm }));
     }
 
     /// The pairing's end, a success: Simple Pairing Complete, the key
@@ -540,12 +717,16 @@ impl Radio {
     }
 
     /// The host closed a classic link: true if it was one.
-    pub(super) fn classic_disconnect(&mut self, handle: u16, reason: u8, out: &mut dyn FnMut(Out)) -> bool {
+    pub(super) fn classic_disconnect(&mut self, handle: u16, reason: u8, now: u64, out: &mut dyn FnMut(Out)) -> bool {
         let Some(at) = self.classic_by_handle(handle) else { return false };
         status(op::DISCONNECT, 0, out);
         let [h0, h1] = handle.to_le_bytes();
         event(ev::DISCONNECTION_COMPLETE, &[0, h0, h1, status::TERMINATED_LOCALLY], out);
         self.classic[at].link = None;
+        // One that came back, closed by the host: it pages again.
+        if self.classic[at].back {
+            self.classic[at].page_at = Some(now + CLASSIC_PAGE_MS);
+        }
         out(Out::Note(Note::ClassicDisconnected { device: at, reason }));
         true
     }
@@ -557,7 +738,9 @@ impl Radio {
                 self.classic_paired(at, out);
             }
             self.classic_push(at, out);
+            self.classic_own_channels(at, now, out);
             self.classic_type(at, now, out);
+            self.classic_come_back(at, now, out);
         }
     }
 
@@ -566,14 +749,7 @@ impl Radio {
         let k = &mut self.classic[at];
         let Some(link) = k.link.as_mut().filter(|l| k.device.pushy && l.encrypted && !l.pushed) else { return };
         link.pushed = true;
-        let Some(place) = link.channels.iter().position(Option::is_none) else { return };
-        let local = l2cap::CID_DYNAMIC + place as u16;
-        link.channels[place] = Some(Channel { local, remote: 0, psm: PSM_HID_INTERRUPT, ours_done: false, theirs_done: false });
-        let identifier = link.next_identifier;
-        link.next_identifier = link.next_identifier.wrapping_add(1).max(1);
-        let mut data = [0u8; 16];
-        let n = le16(&[PSM_HID_INTERRUPT, local], &mut data);
-        signal(link.handle, code::CONNECTION_REQUEST, identifier, &data[..n], out);
+        Self::ask_host(at, link, PSM_HID_INTERRUPT, out);
     }
 
     /// The next report, if it is time: on the interrupt channel if it is
@@ -581,7 +757,10 @@ impl Radio {
     fn classic_type(&mut self, at: usize, now: u64, out: &mut dyn FnMut(Out)) {
         let k = &mut self.classic[at];
         let pushy = k.device.pushy;
-        let line = k.device.line;
+        let line = match k.device.again {
+            Some(again) if k.back => again,
+            _ => k.device.line,
+        };
         let Some(link) = k.link.as_mut() else { return };
         let Some(due) = link.typing_at.filter(|&due| now >= due) else { return };
         let interrupt = link.channels.iter().flatten().find(|c| c.psm == PSM_HID_INTERRUPT && c.open()).map(|c| c.remote);
@@ -699,6 +878,7 @@ impl Radio {
                 if result != 0 {
                     let psm = link.channels[place].map_or(0, |c| c.psm);
                     link.channels[place] = None;
+                    link.own_at = None;
                     out(Out::Note(Note::ClassicRefused { device: at, psm, result }));
                     return;
                 }

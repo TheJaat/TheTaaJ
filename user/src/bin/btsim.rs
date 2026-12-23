@@ -199,6 +199,12 @@ fn classic_note(note: Note) {
         Note::ClassicTyping { device: d } => println!("[btsim] classic keyboard {}: typing its line", device(d)),
         Note::ClassicTyped { device: d, reports } => println!("[btsim] classic keyboard {}: typed ({reports} reports)", device(d)),
         Note::ClassicDisconnected { device: d, reason } => println!("[btsim] classic keyboard {}: the host closed the link ({reason:#04x})", device(d)),
+        Note::ClassicGoesAway { device: d, handle } => println!("[btsim] classic keyboard {}: goes away (link {handle:#x} dropped, 0x13); pages the host in {} ms", device(d), sim::CLASSIC_PAGE_MS),
+        Note::ClassicPages { device: d, scanning: true } => println!("[btsim] classic keyboard {}: pages the host", device(d)),
+        Note::ClassicPages { device: d, scanning: false } => println!("[btsim] classic keyboard {}: pages the host, which does not page scan: not heard", device(d)),
+        Note::ClassicRejected { device: d, reason } => println!("[btsim] classic keyboard {}: its connection rejected by the host ({reason:#04x})", device(d)),
+        Note::ClassicBack { device: d, handle } => println!("[btsim] classic keyboard {}: back on link {handle:#x}, authenticated with its bond's key, encrypted (AES-CCM, 16 bytes)", device(d)),
+        Note::ClassicAsks { device: d, psm } => println!("[btsim] classic keyboard {}: asks the host for PSM {psm:#06x}", device(d)),
         _ => {}
     }
 }
@@ -219,7 +225,7 @@ fn main() -> i64 {
     let mut connections = [0u32; sim::DEVICES];
     let mut radio = Box::new(Radio::default());
     println!(
-        "[btsim] a simulated Bluetooth radio {} (the kernel's `btsim`): keyboards {} (shows a passkey) and {} (Just Works only); classic keyboards {} (types the passkey shown) and {} (Just Works only)",
+        "[btsim] a simulated Bluetooth radio {} (the kernel's `btsim`): keyboards {} (shows a passkey) and {} (Just Works only); classic keyboards {} (types the passkey shown; goes away after typing, and comes back) and {} (Just Works only)",
         bluetooth::Address(sim::RADIO_ADDRESS),
         address(&sim::PASSKEY_KEYBOARD.address),
         address(&sim::JUST_WORKS_KEYBOARD.address),

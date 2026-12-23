@@ -157,6 +157,7 @@ enum ClassicSaid {
     Ask,
     Compare(u32),
     Connected(u16, crate::Address),
+    Back(u16, crate::Address),
     Paired(u16, crate::Address, bool),
     Secured(u16, crate::Address, bool),
     Failed(crate::Address, classic::Why),
@@ -170,6 +171,7 @@ fn classic_owned(d: classic::Do) -> ClassicSaid {
         classic::Do::Ask => ClassicSaid::Ask,
         classic::Do::Compare(v) => ClassicSaid::Compare(v),
         classic::Do::Connected { handle, peer } => ClassicSaid::Connected(handle, peer),
+        classic::Do::Back { handle, peer } => ClassicSaid::Back(handle, peer),
         classic::Do::Paired { handle, peer, authenticated } => ClassicSaid::Paired(handle, peer, authenticated),
         classic::Do::Secured { handle, peer, authenticated } => ClassicSaid::Secured(handle, peer, authenticated),
         classic::Do::Failed { peer, why } => ClassicSaid::Failed(peer, why),
@@ -255,6 +257,15 @@ fn text(a: &Address) -> String {
     format!("{}{}", crate::Address(a.bytes), if a.random { " random" } else { "" })
 }
 
+/// btd's L2CAP policy: the HID channels served, on authenticated links
+/// only (a keyboard back opens them itself).
+fn hid_served() -> Policy {
+    let mut policy = Policy::none();
+    assert!(policy.serve(l2cap::PSM_HID_CONTROL, Security::Authenticated));
+    assert!(policy.serve(l2cap::PSM_HID_INTERRUPT, Security::Authenticated));
+    policy
+}
+
 /// The host: btd's drive, over the simulated radio.
 struct Host {
     controller: Controller<Air>,
@@ -288,6 +299,12 @@ struct Host {
     classic_boards: Vec<ClassicBoard>,
     /// What `bt pair ADDRESS classic` was answered.
     classic_answers: Vec<ClassicSaid>,
+    /// A bonded classic device back: its link (bt-classic-again-1); the
+    /// report descriptors its pairings read (btd keeps them in memory);
+    /// whether the radio page scans.
+    back: Option<u16>,
+    descriptors: Vec<(crate::Address, Vec<u8>)>,
+    page_scan: bool,
 }
 
 impl Host {
@@ -307,7 +324,7 @@ impl Host {
         let mut host = Host {
             controller,
             info,
-            engine: Engine::new(Policy::none()),
+            engine: Engine::new(hid_served()),
             central,
             boards: Vec::new(),
             queue: VecDeque::new(),
@@ -326,6 +343,9 @@ impl Host {
             classic_links: Vec::new(),
             classic_boards: Vec::new(),
             classic_answers: Vec::new(),
+            back: None,
+            descriptors: Vec::new(),
+            page_scan: false,
         };
         // btd: bonded devices reconnected when they advertise.
         let mut said = Vec::new();
@@ -426,6 +446,10 @@ impl Host {
             }
             ClassicSaid::Show(_) | ClassicSaid::Ask | ClassicSaid::Compare(_) => self.classic_answers.push(said),
             ClassicSaid::Connected(handle, peer) => self.log.push(format!("link {handle:#x} to {peer} (classic): connected, as asked; securing it")),
+            ClassicSaid::Back(handle, peer) => {
+                self.back = Some(handle);
+                self.log.push(format!("link {handle:#x} to {peer} (classic): a bonded device is back; securing it with its bond"));
+            }
             ClassicSaid::Paired(handle, peer, authenticated) | ClassicSaid::Secured(handle, peer, authenticated) => {
                 let paired = matches!(said, ClassicSaid::Paired(..));
                 self.log.push(format!("link {handle:#x}: {} {peer} classic (authenticated {authenticated})", if paired { "paired with" } else { "secured" }));
@@ -438,6 +462,7 @@ impl Host {
             }
             ClassicSaid::Failed(peer, why) => {
                 self.log.push(format!("{peer} classic: failed: {why:?}"));
+                self.back = None;
                 if self.pairing {
                     self.classic_answers.push(said);
                 }
@@ -454,6 +479,7 @@ impl Host {
         if self.needs.is_none() {
             return;
         }
+        let back = self.back.take() == Some(handle);
         self.classic_boards.push(ClassicBoard {
             handle,
             peer,
@@ -464,7 +490,13 @@ impl Host {
             decoder: Decoder::new(),
         });
         let now = self.now();
-        self.hid(handle, |c, o| c.start(now, o));
+        if back {
+            let kept = self.descriptors.iter().find(|(p, _)| *p == peer).map(|(_, d)| d.clone());
+            self.log.push(format!("link {handle:#x}: a keyboard back, its channels awaited ({})", if kept.is_some() { "its descriptor kept" } else { "no descriptor kept" }));
+            self.hid(handle, |c, o| c.again(kept.as_deref(), now, o));
+        } else {
+            self.hid(handle, |c, o| c.start(now, o));
+        }
     }
 
     /// btd's `Keyboards::classic`: the client called, what it says done
@@ -503,6 +535,9 @@ impl Host {
                     Ok(d) if d.applications().any(|a| a == hid_report::KEYBOARD) => {
                         self.log.push(format!("link {handle:#x}: a classic keyboard ({} bytes of report descriptor), typing", descriptor.len()));
                         board.map = Some(Box::new(d));
+                        let peer = board.peer;
+                        self.descriptors.retain(|(p, _)| *p != peer);
+                        self.descriptors.push((peer, descriptor));
                     }
                     _ => close = Some(classic::TERMINATED),
                 },
@@ -533,6 +568,7 @@ impl Host {
                     if self.classic.forget(&peer) {
                         self.log.push(format!("{peer} classic: its Just Works bond forgotten"));
                     }
+                    self.descriptors.retain(|(p, _)| *p != peer);
                 }
             }
             self.end_classic(handle);
@@ -551,6 +587,12 @@ impl Host {
     fn channel(&mut self, note: ChannelNote) {
         let now = self.now();
         match note {
+            // A channel the device opened on a link without a keyboard:
+            // closed (btd).
+            ChannelNote::Opened { handle, cid, .. } if !self.classic_boards.iter().any(|b| b.handle == handle) => {
+                let (queue, info) = (&mut self.queue, self.info);
+                self.engine.disconnect(handle, cid, now / 10, &mut |o| Self::put(queue, &info, o));
+            }
             ChannelNote::Opened { handle, cid, psm, mtu } => self.hid(handle, |c, o| c.opened(cid, psm, mtu, now, o)),
             ChannelNote::Closed { handle, cid, psm } => self.hid(handle, |c, o| c.closed(cid, psm, now, o)),
         }
@@ -803,10 +845,17 @@ impl Host {
                     }
                 }
                 Act::Encryption { handle, on, .. } => self.central.encryption(handle, on, &mut |d| said.push(owned(d))),
+                Act::Refused { what, address } => self.log.push(format!("refused {what} from {address:?}")),
                 _ => {}
             }
             self.acts(said);
             self.classic_acts(classic_said);
+        }
+        // Page scan while a classic bond exists (btd).
+        if self.classic.page_scan() != self.page_scan {
+            self.page_scan = !self.page_scan;
+            self.controller.send(op::WRITE_SCAN_ENABLE, &[if self.page_scan { 2 } else { 0 }]).unwrap();
+            self.log.push(format!("page scan {}", if self.page_scan { "on" } else { "off" }));
         }
         // Its ACL packets, to L2CAP.
         while let Some(packet) = self.air().acl.pop_front() {
@@ -1247,7 +1296,9 @@ const CJW: usize = 1;
 
 #[test]
 fn the_classic_keyboard_pairs_with_the_passkey_shown_and_types_in_the_report_protocol() {
-    let mut host = Host::new();
+    // One that stays (does not go away and come back).
+    let stays = ClassicDevice { again: None, ..CLASSIC_KEYBOARD };
+    let mut host = Host::with_classic(ALL, [stays, CLASSIC_JUST_WORKS]);
     host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
     assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
     // The host showed six digits; the keyboard's user typed them.
@@ -1305,7 +1356,7 @@ fn the_classic_just_works_keyboard_is_closed_its_bond_forgotten_and_its_own_chan
     assert!(host.noted(|n| matches!(n, Note::ClassicChannel { device: CJW, psm: l2cap::PSM_SDP, result: 0 })));
     assert!(!host.noted(|n| matches!(n, Note::ClassicChannel { psm: l2cap::PSM_HID_CONTROL | l2cap::PSM_HID_INTERRUPT, .. })));
     // It asked for its own interrupt channel and typed: refused, dropped.
-    assert!(host.noted(|n| matches!(n, Note::ClassicRefused { device: CJW, psm: l2cap::PSM_HID_INTERRUPT, result: l2cap::RESULT_PSM_NOT_SUPPORTED })), "{:?}", host.notes);
+    assert!(host.noted(|n| matches!(n, Note::ClassicRefused { device: CJW, psm: l2cap::PSM_HID_INTERRUPT, result: l2cap::RESULT_SECURITY_BLOCK })), "{:?}", host.notes);
     assert!(host.noted(|n| matches!(n, Note::ClassicTyping { device: CJW })));
     assert!(host.engine.counts.dropped > 0);
     host.run(10_000);
@@ -1323,8 +1374,9 @@ fn le_keyboards_then_the_classic_one_as_the_boot_test_does() {
     host.run(2_000);
     host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
     assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?} {:?}", host.log, String::from_utf8_lossy(&host.screen));
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-again-ok\n")), "{:?} {:?}", host.log, String::from_utf8_lossy(&host.screen));
     host.run(5_000);
-    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\necho bt-classic-ok\n");
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\necho bt-classic-ok\necho bt-classic-again-ok\n");
     assert_eq!(host.central.bonds().count(), 1);
     assert_eq!(host.classic.bonds().count(), 1);
 }
@@ -1350,4 +1402,90 @@ fn the_hid_record_is_read_as_a_keyboards() {
     assert!(hid.boot_device && hid.virtual_cable && hid.reconnect_initiate && hid.offers_keyboard());
     assert_eq!(hid.name, Some(&b"TaaJ classic keyboard"[..]));
     assert!(n > SDP_PIECE, "answered in more than one piece");
+}
+
+// A classic keyboard that comes back (bt-classic-again-1).
+
+#[test]
+fn the_classic_keyboard_goes_away_pages_the_host_and_types_again_with_its_bond() {
+    let mut host = Host::new();
+    assert!(!host.said("page scan on"), "no bond yet: not page scanning");
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?}", host.log);
+    assert!(host.said("page scan on"), "{:?}", host.log);
+    assert!(host.run_until(20_000, |h| h.screen.ends_with(b"echo bt-classic-again-ok\n")), "{:?} {:?}", host.log, host.notes);
+    host.run(2 * REPORT_GAP_MS);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\necho bt-classic-again-ok\n");
+    assert!(host.noted(|n| matches!(n, Note::ClassicGoesAway { device: C, .. })));
+    assert!(host.noted(|n| matches!(n, Note::ClassicPages { device: C, scanning: true })));
+    assert!(host.noted(|n| matches!(n, Note::ClassicBack { device: C, .. })));
+    assert!(host.air().radio.classic_back(C) && host.air().radio.classic_linked(C));
+    // Never paired again: one passkey, shown once.
+    assert_eq!(host.notes.iter().filter(|n| matches!(n, Note::ClassicPasskey { .. })).count(), 1);
+    assert_eq!(host.classic_answers.iter().filter(|a| matches!(a, ClassicSaid::Show(_))).count(), 1);
+    assert!(host.said("a bonded device is back; securing it with its bond"), "{:?}", host.log);
+    assert!(host.said("secured 00:54:61:61:4A:03 classic (authenticated true)"), "{:?}", host.log);
+    // SDP read once (at pairing); its channels its own, control first.
+    assert_eq!(host.notes.iter().filter(|n| matches!(n, Note::ClassicChannel { psm: l2cap::PSM_SDP, .. })).count(), 1);
+    let asks: Vec<u16> = host.notes.iter().filter_map(|n| if let Note::ClassicAsks { device: C, psm } = n { Some(*psm) } else { None }).collect();
+    assert_eq!(asks, [l2cap::PSM_HID_CONTROL, l2cap::PSM_HID_INTERRUPT]);
+    assert_eq!(host.notes.iter().filter(|n| matches!(n, Note::ClassicChannel { psm: l2cap::PSM_HID_CONTROL | l2cap::PSM_HID_INTERRUPT, .. })).count(), 2, "the host asked only at pairing");
+    assert!(!host.noted(|n| matches!(n, Note::ClassicRefused { device: C, .. })));
+    assert!(host.said("a keyboard back, its channels awaited (its descriptor kept)"), "{:?}", host.log);
+    assert!(host.said(&format!("a classic keyboard ({} bytes of report descriptor), typing", REPORT_MAP.len())));
+    assert_eq!(host.classic.wait_of(&CLASSIC_KEYBOARD.address), None);
+    assert_eq!(host.classic.bonds().count(), 1);
+}
+
+#[test]
+fn an_unbonded_classic_keyboard_paging_is_rejected_at_once_and_nothing_is_kept() {
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?}", host.log);
+    // The host forgets it (the keyboard keeps its key); another bond
+    // keeps the page scan on.
+    assert!(host.classic.forget(&CLASSIC_KEYBOARD.address));
+    assert!(host.classic.add_bond(classic::Bond { peer: crate::Address([7; 6]), key: crate::smp::Secret([1; 16]), authenticated: true }));
+    assert!(host.run_until(20_000, |h| h.notes.iter().filter(|n| matches!(n, Note::ClassicRejected { device: C, .. })).count() >= 3), "{:?}", host.notes);
+    assert!(host.noted(|n| matches!(n, Note::ClassicRejected { device: C, reason: policy::REJECT_REASON })));
+    assert!(!host.noted(|n| matches!(n, Note::ClassicRejected { device: C, reason: r } if *r != policy::REJECT_REASON)));
+    assert!(host.said("refused a connection it did not ask for"), "{:?}", host.log);
+    assert!(!host.classic.is_busy());
+    assert_eq!(host.classic.wait_of(&CLASSIC_KEYBOARD.address), None, "no state kept for it");
+    assert!(!host.noted(|n| matches!(n, Note::ClassicBack { .. })));
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
+}
+
+#[test]
+fn without_a_classic_bond_the_host_does_not_page_scan_and_nobody_gets_in() {
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?}", host.log);
+    assert!(host.classic.forget(&CLASSIC_KEYBOARD.address));
+    assert!(host.run_until(5_000, |h| h.noted(|n| matches!(n, Note::ClassicPages { device: C, scanning: false }))), "{:?}", host.notes);
+    assert!(host.said("page scan off"));
+    host.run(5_000);
+    assert!(!host.noted(|n| matches!(n, Note::ClassicPages { device: C, scanning: true } | Note::ClassicRejected { .. } | Note::ClassicBack { .. })));
+}
+
+#[test]
+fn a_classic_keyboard_back_with_the_wrong_key_is_refused_and_waits_longer_each_time() {
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?}", host.log);
+    // The host's bond now has another key: the keyboard's is not it.
+    assert!(host.classic.forget(&CLASSIC_KEYBOARD.address));
+    assert!(host.classic.add_bond(classic::Bond { peer: CLASSIC_KEYBOARD.address, key: crate::smp::Secret([0xEE; 16]), authenticated: true }));
+    assert!(host.run_until(20_000, |h| h.noted(|n| matches!(n, Note::ClassicPairingFailed { device: C, reason: 0x18 }))), "{:?} {:?}", host.log, host.notes);
+    assert!(host.said("failed: Pairing(24)"), "{:?}", host.log);
+    let (failures, _) = host.classic.wait_of(&CLASSIC_KEYBOARD.address).unwrap();
+    assert_eq!(failures, 1);
+    // Its next pages, a second later: rejected for now (0x0D), then taken
+    // after five seconds, failing again: ten seconds.
+    assert!(host.run_until(3_000, |h| h.noted(|n| matches!(n, Note::ClassicRejected { device: C, reason: classic::LIMITED_RESOURCES }))));
+    assert!(host.run_until(8_000, |h| h.classic.wait_of(&CLASSIC_KEYBOARD.address).is_some_and(|(f, _)| f == 2)), "{:?}", host.notes);
+    assert_eq!(host.classic.bonds().count(), 1, "its bond kept");
+    assert_eq!(host.notes.iter().filter(|n| matches!(n, Note::ClassicPasskey { .. })).count(), 1, "never paired again");
+    assert!(!host.noted(|n| matches!(n, Note::ClassicBack { .. })));
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
 }

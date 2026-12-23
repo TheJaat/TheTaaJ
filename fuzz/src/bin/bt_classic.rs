@@ -16,13 +16,19 @@
 //!   10 the user forgets device D
 //!   11 a bond added from before, for device D
 //!   12 Read Encryption Key Size answered: handle, status, size
+//!   13 device D pages this host (bt-classic-again-1): its class (a
+//!      keyboard's or a phone's), the link type
 //! Nothing may panic. Every command is one the pairer makes, with its
 //! parameters' length; a link key is given only as a bond's own, to its
 //! device; Paired and Secured come only just after the security they
 //! give (Authenticated exactly when they say), and only after AES-CCM
-//! was said and a whole key's size; at most `BONDS` bonds are kept.
+//! was said and a whole key's size; at most `BONDS` bonds are kept. A
+//! device's connection is taken only if it has a bond, is a peripheral,
+//! nothing else runs and its wait is over (else rejected, 0x0D, or left
+//! to the policy); a link it made is never paired (no I/O capability
+//! given to it, no Paired), and says Back, not Connected.
 #![no_main]
-use bluetooth::classic::{Bond, Do, Pairer, AES_CCM, BONDS, KEY_SIZE};
+use bluetooth::classic::{Bond, Do, Pairer, AES_CCM, BONDS, KEY_SIZE, LIMITED_RESOURCES};
 use bluetooth::l2cap::Security;
 use bluetooth::smp::Secret;
 use bluetooth::{ev, op, Address, Event};
@@ -49,6 +55,12 @@ struct Watch {
     sized: [bool; 4],
     /// The bonds' keys, as the pairer has them (for its link key replies).
     bonds: Vec<(Address, [u8; 16])>,
+    /// The device whose page may be taken now (bonded, a peripheral,
+    /// nothing running, its wait over); the device being taken back,
+    /// and the handles of links devices made.
+    may_accept: Option<Address>,
+    incoming: Option<Address>,
+    back: [bool; 4],
 }
 
 impl Watch {
@@ -57,6 +69,7 @@ impl Watch {
             Do::Command { opcode, parameters } => {
                 let length = match opcode {
                     op::CREATE_CONNECTION => 13,
+                    op::ACCEPT_CONNECTION_REQUEST | op::REJECT_CONNECTION_REQUEST => 7,
                     op::CREATE_CONNECTION_CANCEL
                     | op::LINK_KEY_REQUEST_NEGATIVE_REPLY
                     | op::USER_CONFIRMATION_REQUEST_REPLY
@@ -75,13 +88,36 @@ impl Watch {
                     let to = Address(parameters[..6].try_into().unwrap());
                     assert!(self.bonds.iter().any(|(a, k)| *a == to && k[..] == parameters[6..]), "a key given that is not that device's bond");
                 }
+                if opcode == op::ACCEPT_CONNECTION_REQUEST {
+                    let to = Address(parameters[..6].try_into().unwrap());
+                    assert_eq!(self.may_accept, Some(to), "a connection taken that may not be");
+                    assert_eq!(parameters[6], 1, "the host stays the peripheral");
+                    self.incoming = Some(to);
+                }
+                if opcode == op::REJECT_CONNECTION_REQUEST {
+                    assert_eq!(parameters[6], LIMITED_RESOURCES);
+                    assert!(self.bonds.iter().any(|(a, _)| a.0[..] == parameters[..6]), "only a bonded device's is rejected here");
+                }
+                if opcode == op::IO_CAPABILITY_REQUEST_REPLY {
+                    assert!(self.incoming.is_none_or(|a| a.0[..] != parameters[..6]), "a device back is never paired");
+                }
                 if opcode == op::USER_PASSKEY_REQUEST_REPLY {
                     assert!(u32::from_le_bytes([parameters[6], parameters[7], parameters[8], parameters[9]]) <= 999_999);
                 }
             }
             Do::Security { handle, security } => self.security[usize::from(handle & 3)] = Some(security),
+            Do::Back { handle, peer } => {
+                assert_eq!(self.incoming, Some(peer));
+                self.back[usize::from(handle & 3)] = true;
+            }
+            Do::Connected { handle, .. } => assert!(!self.back[usize::from(handle & 3)] || self.incoming.is_none()),
+            Do::Failed { peer, .. } if self.incoming == Some(peer) => self.incoming = None,
+            Do::Paired { handle, .. } if self.back[usize::from(handle & 3)] => panic!("a device back paired"),
             Do::Paired { handle, authenticated, .. } | Do::Secured { handle, authenticated, .. } => {
                 let h = usize::from(handle & 3);
+                if self.back[h] {
+                    self.incoming = None;
+                }
                 assert_eq!(self.security[h] == Some(Security::Authenticated), authenticated);
                 assert!(self.security[h].is_some_and(|s| s != Security::None));
                 assert!(self.aes[h] && self.sized[h], "secure without AES-CCM and a whole key");
@@ -122,6 +158,7 @@ fuzz::fuzz_target!(|data: &[u8]| {
                     let i = usize::from(handle);
                     watch.aes[i] = false;
                     watch.sized[i] = false;
+                    watch.back[i] = false;
                     pairer.start(handle, &device, now, &mut watch.out());
                 }
             }
@@ -184,6 +221,20 @@ fuzz::fuzz_target!(|data: &[u8]| {
             11 => {
                 let Some(&[authenticated]) = take(1) else { break };
                 pairer.add_bond(Bond { peer: device, key: Secret([step; 16]), authenticated: authenticated & 1 == 1 });
+            }
+            13 => {
+                let Some(&[class, link]) = take(2) else { break };
+                let class: u32 = if class & 1 == 0 { 0x00_2540 } else { 0x5A_020C };
+                let bonded = pairer.bonds().any(|b| b.peer == device);
+                let waiting = pairer.wait_of(&device).is_some_and(|(_, until)| now < until);
+                let link = link & 1;
+                watch.may_accept = (bonded && class == 0x00_2540 && link == 1 && !pairer.is_busy() && !waiting).then_some(device);
+                let c = class.to_le_bytes();
+                let mut p = device.0.to_vec();
+                p.extend_from_slice(&[c[0], c[1], c[2], link]);
+                let taken = pairer.on_event(&Event::parse(&event(ev::CONNECTION_REQUEST, &p)).unwrap(), now, &mut watch.out());
+                assert_eq!(taken, bonded && class == 0x00_2540 && link == 1, "taken only from a bonded peripheral");
+                watch.may_accept = None;
             }
             12 => {
                 let Some(&[h, status, size]) = take(3) else { break };

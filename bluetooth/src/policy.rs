@@ -18,6 +18,10 @@
 //! - **No connection taken that was not asked for**: one the radio
 //!   reports anyway is rejected (classic), or closed (LE: `Act::LinkUp`
 //!   says the role, and `le::Central::accepts` whether it was asked for).
+//!   The one exception (bt-classic-again-1): btd page scans while a
+//!   classic bond exists, and `classic::Pairer` takes a bonded
+//!   peripheral's Connection Request before this is asked; every other
+//!   one is rejected here, at once, with nothing kept for it.
 //!
 //! The pairing window, Secure Connections only (also on every
 //! reconnection), the rate limit per address and the bonds in the
@@ -32,8 +36,9 @@ pub enum Act {
     Nothing,
     /// A link is up (classic or LE). `random`: an LE peer's address is a
     /// random one (its address type 1). `central`: this host is the
-    /// link's central - it asked for the link (always, for classic:
-    /// connections asked of it are rejected). An LE link where this host
+    /// link's central - it asked for the link (for classic, said true
+    /// even for a bonded device's own connection, which
+    /// `classic::Pairer` took: Connection Complete says no role). An LE link where this host
     /// is the peripheral was not asked for (it never advertises): the
     /// caller closes it.
     LinkUp { handle: u16, address: Address, le: bool, random: bool, central: bool },

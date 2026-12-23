@@ -105,6 +105,8 @@ pub mod op {
     // (bt-classic-1).
     pub const CREATE_CONNECTION: u16 = opcode(0x01, 0x0005);
     pub const CREATE_CONNECTION_CANCEL: u16 = opcode(0x01, 0x0008);
+    // A bonded device's connection to this host taken (bt-classic-again-1).
+    pub const ACCEPT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x0009);
     pub const LINK_KEY_REQUEST_REPLY: u16 = opcode(0x01, 0x000B);
     pub const AUTHENTICATION_REQUESTED: u16 = opcode(0x01, 0x0011);
     pub const SET_CONNECTION_ENCRYPTION: u16 = opcode(0x01, 0x0013);
