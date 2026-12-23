@@ -31,6 +31,10 @@ fn main() -> i64 {
         return 1;
     };
     let files = Files::new(files);
+    // Its private root at the start, not at the second record (three
+    // path requests each): a handle opened later is one boot64-test's
+    // `ps` counts as left behind (`Files::open_private_root`).
+    files.open_private_root();
     let mut log = Log::new(RECORDS_MAX);
     println!("[audit] ready: keeping what is done with power in /{FILE}");
     // Room for any message the kernel carries (audit-long-1): a record

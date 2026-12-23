@@ -473,8 +473,9 @@ const ALIVE_LIMIT: u32 = 3000;
 const ALIVE_LONG: u32 = 30_000;
 
 /// Whether memory is short now: the kernel's pressure handle (K86) is
-/// ready while it is low. Made at the first look and kept; if the kernel
-/// will not give one, never short - the watchdog as before.
+/// ready while it is low. Made at init's start (`main`, before it
+/// supervises) and kept; if the kernel will not give one, asked again at
+/// the next look, and never short meanwhile - the watchdog as before.
 fn memory_short() -> bool {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static PRESSURE: AtomicU64 = AtomicU64::new(0);
@@ -3465,6 +3466,12 @@ fn main() -> i64 {
             release(held, Err("power cannot be asked"), &mut services);
         }
     }
+    // The pressure handle the watchdog looks at (`memory_short`), made
+    // now rather than at the first silent service: one handle for good,
+    // there from the start. Made then, it came after boot64-test's first
+    // `ps` - when an init started again met fs's stall - and that `ps`
+    // counted it as one handle left behind in init (m5-all-1).
+    let _ = memory_short();
     // One line, written at once: other services are already printing.
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the

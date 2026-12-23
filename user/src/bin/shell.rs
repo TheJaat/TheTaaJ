@@ -5050,6 +5050,12 @@ fn close_all(handles: impl IntoIterator<Item = Handle>) {
     }
 }
 
+/// `files` with its private root open (`Files::open_private_root`).
+fn private_root_now(files: Files) -> Files {
+    files.open_private_root();
+    files
+}
+
 fn main() -> i64 {
     // Everything the shell works with, asked for by name. Only the
     // keyboard is needed: without the others there is less it can do,
@@ -5093,10 +5099,15 @@ fn main() -> i64 {
         // /tmp`, `> /dev/null`, `echo /mnt/*.txt` here mean what they
         // mean there. (/mnt was left out, so wildcards and `cd` did not
         // reach into it.)
-        files: service("files").map(|files| taaj::with_mounts(Files::new(files), mount, false)),
+        // Their private roots (j115-13) opened now, not at the fourth
+        // path request: the shell lives as long as its window, and a
+        // twin opened part-way through boot64-test - `files`' at the
+        // first `> out` - was one channel more at its last `ps` than at
+        // its first (`Files::open_private_root`).
+        files: service("files").map(|files| private_root_now(taaj::with_mounts(Files::new(files), mount, false))),
         command_watches: RefCell::new(Vec::new()),
         disk: service("disk.look").map(Disk::new),
-        look: service("files.look").map(|look| taaj::with_mounts(Files::new(look), mount, true)),
+        look: service("files.look").map(|look| private_root_now(taaj::with_mounts(Files::new(look), mount, true))),
         signed: RefCell::new(None),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),

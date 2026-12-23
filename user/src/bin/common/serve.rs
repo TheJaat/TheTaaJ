@@ -1105,7 +1105,11 @@ pub fn serve_extra<'a, S: Store>(
     // under its new key.
     if let Some(hold) = service.hold.as_ref() {
         let (mut nodes_back, mut watches_back, mut lost) = (0, 0, 0);
-        for name in hold.list("node.") {
+        let (nodes_held, watches_held, lives_held) = (hold.list("node."), hold.list("watch."), hold.list("live."));
+        for held in [&nodes_held, &watches_held, &lives_held] {
+            ids_past(held);
+        }
+        for name in nodes_held {
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
@@ -1128,7 +1132,7 @@ pub fn serve_extra<'a, S: Store>(
                 }
             }
         }
-        for name in hold.list("watch.") {
+        for name in watches_held {
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
@@ -1151,7 +1155,7 @@ pub fn serve_extra<'a, S: Store>(
         // Live queries (J113): asked again. What changed while the
         // service was not there is not told; what changes now is.
         let mut lives_back = 0;
-        for name in hold.list("live.") {
+        for name in lives_held {
             let taken = hold.take(&name);
             hold.forget(&name);
             let Some((bytes, handles)) = taken else { continue };
@@ -2257,10 +2261,30 @@ fn take_waiter(waiters: &mut Vec<(u64, Handle)>, token: u64) -> Option<Handle> {
     Some(channel)
 }
 
+/// The next number `next_id` gives.
+static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// A number for a new stream's or open node's keys.
 fn next_id() -> u64 {
-    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF
+    NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF
+}
+
+/// `next_id` made to give only numbers past every key in `names` (the
+/// hold's "node.N", "watch.N", "live.N"): what a service started again
+/// takes back it keeps anew under a key of its own numbers, while the
+/// last one's are still being taken - and a keep under a name the hold
+/// has lets the one kept there go. From 0 again, the new numbers met
+/// the old: node.5, taken first (the hold lists in no order), was kept
+/// again as node.2 before node.2 was taken; node.2's channel was let
+/// go - a client's open file or private root ended, unseen - and
+/// node.5's was taken back again in its place, and again: 3 of 6 lost
+/// on one fs restart (boot64-test on m5-all-1, the review of its
+/// channels left behind).
+fn ids_past(names: &[String]) {
+    let highest = names.iter().filter_map(|name| name.rsplit('.').next()?.parse::<u64>().ok()).max();
+    if let Some(highest) = highest {
+        NEXT_ID.fetch_max(highest + 1, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Lets stream `index` go: its channel closed, and no longer watched.

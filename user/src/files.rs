@@ -273,6 +273,12 @@ impl PrivateRoot {
                 // (boot64-test, the review of j115-13). Retired for good
                 // then - not closed: another thread may be asking on it
                 // now; it goes with the `Files` - and `requests` used.
+                // (A twin is an open node like any other, kept in the
+                // hold and served again by the next fs. The twins found
+                // closed were ones the next fs's take-back let go - its
+                // new keys overwrote old ones not yet taken - fixed
+                // there, `ids_past` in serve.rs. This stays for a twin
+                // that is really gone.)
                 if !matches!(crate::poll(&[file.channel]), Ok(None)) {
                     let _ = self.state.compare_exchange(ROOT_OPEN, ROOT_NEVER, Ordering::AcqRel, Ordering::Relaxed);
                     return None;
@@ -505,6 +511,26 @@ impl Files {
     /// for tests and measurements.
     pub fn has_private_root(&self) -> bool {
         self.root.state.load(Ordering::Acquire) == ROOT_OPEN
+    }
+
+    /// Opens its private root now (j115-13), not at the fourth path
+    /// request. For a service that lives as long as the system and keeps
+    /// one `Files`: PRIVATE_ROOT_AFTER spares a `Files` made for one or
+    /// two requests an OPEN and a close, which such a service never is -
+    /// it pays the one OPEN either way. Opened lazily, its twin came into
+    /// being whenever the service's third request after its start did:
+    /// auditd's at the second record, packages' at its second reading of
+    /// the set - after boot64-test's first `ps`, which then counted one
+    /// handle more in each, and one channel more, at the last
+    /// (check-boot.sh's "left processes, threads or channels behind",
+    /// m5-all-1). Opened here, at the start, it is there in both. Nothing
+    /// if the root is open already, retired, or refused (the service is
+    /// one from before j115-13, or its table is full): those `Files` go
+    /// on as they would have.
+    pub fn open_private_root(&self) {
+        // Past the count, so `get` opens it at its next look - this one.
+        self.root.asked.fetch_max(PRIVATE_ROOT_AFTER, Ordering::Relaxed);
+        let _ = self.root.get(self.requests, self.patience);
     }
 
     /// How many windows this `Files` keeps for reads past a message
