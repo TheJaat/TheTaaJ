@@ -79,7 +79,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K251 | 3 | IPC as fast as seL4: a request and its reply's fast path (a direct switch to the waiting server, no queue), measured on one CPU and across. Capabilities still checked on every call (the user's condition): a table of the goals kept in each step's entry |
+| K251 | 3 | IPC as fast as seL4: a request and its reply's fast path (a direct switch to the waiting server, no queue), measured on one CPU and across. Capabilities still checked on every call (the user's condition): a table of the goals kept in each step's entry **The direct switch: built in k251-switch-1 (MaK-WSL, 2026-12-23, `NNN-k251-switch-1.md`): `threads::wake_and_wait` holds the woken thread in no queue and hands it this CPU and the rest of the slice when `pick_next` would choose it, else wakes and waits as before; `channel_call` and `channel_reply_receive` defer their wake-up to it; measured under KVM about 225 ns (19%) off a call's switch to its server, about 4% of a round trip; every rule kept (rights, charges, loans given back only after the wake-up, budgets, the sync hold's release, affinity, kills and signals).** |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
