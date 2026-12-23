@@ -208,6 +208,15 @@ pub extern "C" fn __taaj_spawn_images_hits() -> u64 {
     IMAGES.lock().hits()
 }
 
+/// How many of this process's starts were given the file service's
+/// image of the program (k212-shared-images-1), not read here: for
+/// schedbench's `images`, which measures a second spawner's first start.
+/// TheTaaJ's own, not POSIX.
+#[no_mangle]
+pub extern "C" fn __taaj_spawn_images_shared() -> u64 {
+    IMAGES.lock().shared()
+}
+
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
 }
@@ -1254,7 +1263,11 @@ fn start(
         // as the read (the times' other three columns are 0).
         times.mark(1);
         times.mark(2);
-        let image = taaj::images::image(&IMAGES, files, &from_root);
+        // TAAJ_SPAWN_SHARED=0 in the new program's environment (as
+        // TAAJ_SPAWN_TIMES): the file service's image not asked for -
+        // to measure a start without it (k212-shared-images-1).
+        let shared = !environment.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_SHARED=0");
+        let image = taaj::images::image_with(&IMAGES, files, &from_root, shared);
         times.mark(3);
         times.mark(4);
         match image {
@@ -1443,7 +1456,7 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
         Start::File => Ok(memory),
         Start::Image(image) => {
             let _ = taaj::close(memory);
-            Ok(image)
+            Ok(mine(image))
         }
         Start::Refused(why) => {
             let line = alloc::format!("posix_spawn: imaged refused /{file}: {why}\n");
@@ -1451,6 +1464,25 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
             let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
             Err(ENOEXEC)
         }
+    }
+}
+
+/// imaged's image of a program (K216), made this process's own
+/// (k212-shared-images-1): imaged composes it (MEMORY_COMPOSE), so its
+/// maker is imaged - and the kernel gives a program its image's maker's
+/// priority and memory limit (ipc.rs, `spawn_from`): a program at nice 7,
+/// or under a limit, would have started a linked program at imaged's.
+/// Composed again here, one piece, its pages shared, not copied: the
+/// maker is this process. If that cannot be done (no memory for the list
+/// of pages), imaged's is used, as before.
+fn mine(image: Handle) -> Handle {
+    let pages = taaj::memory_size(image).map(|bytes| bytes / taaj::page_size());
+    match pages.and_then(|pages| taaj::memory_compose(&[(image, 0, pages)])) {
+        Ok(composed) => {
+            let _ = taaj::close(image);
+            composed
+        }
+        Err(_) => image,
     }
 }
 
