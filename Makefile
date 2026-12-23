@@ -2981,6 +2981,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd rtl8168 && cargo test
 	cd hda && cargo test
 	cd vsound && cargo test
+	cd swapkeep && cargo test
 	cd usb && cargo test
 	cd bluetooth && cargo test
 	cd devices && cargo test

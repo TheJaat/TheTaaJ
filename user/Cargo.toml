@@ -82,6 +82,8 @@ e1000 = { path = "../e1000" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }
+# swapd's bookkeeping for pages given back on a full disk (K288).
+swapkeep = { path = "../swapkeep" }
 usb = { path = "../usb" }
 # HID report descriptors, for USB devices beyond the boot protocol.
 hid = { path = "../hid" }

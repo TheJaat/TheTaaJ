@@ -66,6 +66,11 @@ const BATCH: usize = 64;
 /// times a second only loads the file service.
 const RETRY_TICKS: u64 = abi::TICKS_PER_SECOND;
 
+/// The free room on the disk that ends a refusal of new swap when no
+/// page waits to show it by a write (K288): 1 MiB, a little more than
+/// four batches.
+const ROOM_AGAIN: u64 = 1 << 20;
+
 /// How long a read the file service may yet answer (it is restarting, or
 /// busy) is tried again before the page is given up (swapd-safe-1):
 /// 30 s, as long as init takes to start a file service again.
@@ -141,6 +146,8 @@ struct Object {
     stored: Vec<u64>,
     /// Each stored page's seal (K183).
     seals: Vec<Seal>,
+    /// Its STOREs read and its pages given back (K288).
+    counts: swapkeep::Counts,
 }
 
 impl Object {
@@ -448,6 +455,11 @@ struct Keeper {
     /// The last write failed: the pages wait in `pending`, tried again
     /// each RETRY_TICKS (swapd-safe-1).
     failing: bool,
+    /// The last write was refused for good (K288): what waits is given
+    /// back, and no new piece taken, until a write succeeds.
+    refusing: bool,
+    /// Pages the kernel would not take back yet have been said.
+    said_kept: bool,
 }
 
 impl Keeper {
@@ -478,16 +490,26 @@ impl Keeper {
                                 self.pending.push(Pending { at, from: self.data.len() });
                                 self.data.extend_from_slice(bytes);
                                 object.mark(offset / page_size, true);
+                                object.counts.stored(offset / page_size);
                             }
                         }
                         // Not while writes fail: then only `main`'s timer
                         // tries again (swapd-safe-1).
                         if self.pending.len() >= BATCH && !self.failing {
-                            self.write();
+                            self.write(objects);
                         }
                     }
                     abi::pager::FILL => {
-                        if let Some(object) = at_object.and_then(|index| objects.get_mut(index)).and_then(Option::as_mut).filter(inside) {
+                        // Not a page given back since its last STORE
+                        // (K288): that FILL was sent before, and the
+                        // give-back answered it - answered again, it
+                        // could land on the page sent once more since.
+                        if let Some(object) = at_object
+                            .and_then(|index| objects.get_mut(index))
+                            .and_then(Option::as_mut)
+                            .filter(inside)
+                            .filter(|object| object.counts.fill_wanted(offset / page_size))
+                        {
                             // Still waiting to be written: its latest bytes
                             // (a page kept twice waits twice; the later is
                             // the one written last).
@@ -506,7 +528,7 @@ impl Keeper {
             }
         }
         if !self.failing {
-            self.write();
+            self.write(objects);
         }
         true
     }
@@ -519,26 +541,114 @@ impl Keeper {
     /// swapped program's next FILL waited for ever, the shell's too, so
     /// nobody could free the room (a review of the M5 stack). Pages
     /// waiting here cost what they did as the programs' own: the kernel
-    /// freed each one's frame as it sent it. A swap that refuses pages it
-    /// cannot keep is K288.
-    fn write(&mut self) {
+    /// freed each one's frame as it sent it. A refusal that will not pass
+    /// by itself - the disk full, a disk error, read-only - gives them
+    /// back to their objects instead (K288, `give_back`), and no new
+    /// piece is taken until a write succeeds again.
+    fn write(&mut self, objects: &mut [Option<Object>]) {
         if self.pending.is_empty() {
+            self.failing = false;
+            // Nothing waits, so no write can say whether the disk takes
+            // pages again: its free room is asked instead, each second
+            // while new swap is refused (K288).
+            if self.refusing && self.files.space(FILE).is_ok_and(|space| space.flags & taaj::files::SPACE_READ_ONLY == 0 && space.available.saturating_mul(u64::from(space.block_size)) >= ROOM_AGAIN) {
+                println!("[swapd] the disk has room again: new swap taken again");
+                self.refusing = false;
+            }
             return;
         }
         match write_pending(&self.files, &mut self.pending, &mut self.data, self.page_size) {
             Ok(()) => {
-                if self.failing {
-                    println!("[swapd] the file service takes pages again: every page kept");
+                if self.failing || self.refusing {
+                    println!("[swapd] the file service takes pages again: every page kept{}", if self.refusing { ", new swap taken again" } else { "" });
                     self.failing = false;
+                    self.refusing = false;
                 }
             }
             Err(error) => {
                 if !self.failing {
-                    println!("[swapd] {} pages not written: {} - kept in swapd's memory, tried again each tick", self.pending.len(), error.describe());
+                    println!("[swapd] {} pages not written: {} - kept in swapd's memory, tried again each second", self.pending.len(), error.describe());
                     self.failing = true;
+                }
+                if !may_pass(error) {
+                    if !self.refusing {
+                        println!("[swapd] the disk will not take pages ({}): those waiting given back to their programs, no new swap taken until it does", error.describe());
+                        self.refusing = true;
+                    }
+                    self.give_back(objects);
                 }
             }
         }
+    }
+
+    /// The pages waiting, given back to their objects (K288): the write
+    /// was refused for good, so here they are only the kernel's memory
+    /// moved into swapd's. Each page's latest bytes only, and only if
+    /// the kernel finds no later STORE of it on its way
+    /// (`abi::pager::give_back_word`, `swapkeep`): what it takes is
+    /// dropped here, its page no longer in the file; what it does not
+    /// stays waiting. Pages it will not take now (the program at its
+    /// limit, no frame) are tried again at the next retry.
+    fn give_back(&mut self, objects: &mut [Option<Object>]) {
+        let size = self.page_size as usize;
+        let places: Vec<u64> = self.pending.iter().map(|page| page.at).collect();
+        let (mut taken, mut kept) = (0usize, 0usize);
+        let (pending, data, page, sealer) = (&self.pending, &self.data, &mut self.page, &self.sealer);
+        let drop = swapkeep::give_back(&places, |i| {
+            let at = pending[i].at;
+            let Some(object) = objects.iter_mut().flatten().find(|object| at >= object.at && at < object.at + object.pages * size as u64) else {
+                // Its object gone: `drop_waiting` drops it next.
+                return swapkeep::Answer::Kept;
+            };
+            let offset = at - object.at;
+            let n = offset / size as u64;
+            page.copy_from_slice(&data[pending[i].from..pending[i].from + size]);
+            // Its check failed: never given as it is - kept, for a FILL
+            // to find it so and say the page lost (K294).
+            let answer = if !object.is_stored(n) || !sealer.open(at, page, &object.seals[n as usize]) {
+                kept += 1;
+                swapkeep::Answer::Kept
+            } else {
+                match taaj::memory_give_back(object.memory, offset, page, object.counts.stores(n)) {
+                Ok(true) => {
+                    object.mark(n, false);
+                    object.counts.given_back(n);
+                    taken += 1;
+                    swapkeep::Answer::Taken
+                }
+                Ok(false) => swapkeep::Answer::Stale,
+                Err(taaj::Error::OutOfMemory | taaj::Error::Interrupted) => {
+                    kept += 1;
+                    swapkeep::Answer::Kept
+                }
+                // An object the kernel does not see as swap, or a
+                // refusal never expected: none of the rest asked. (A
+                // kernel older than K288 takes a give-back as a FILL's
+                // answer: Ok, as before K288's check.)
+                Err(_) => swapkeep::Answer::Unsupported,
+                }
+            };
+            // Not left in swapd's memory as it was in the program's.
+            crypto::ct::wipe(page);
+            answer
+        });
+        if taken == 0 {
+            if kept > 0 && !self.said_kept {
+                println!("[swapd] {kept} pages could not be given back yet (their programs at their limits, or no memory free): tried again each second");
+                self.said_kept = true;
+            }
+            return;
+        }
+        self.said_kept = false;
+        let mut pending = Vec::with_capacity(self.pending.len() - drop.iter().filter(|&&d| d).count());
+        let mut data = Vec::with_capacity(pending.capacity() * size);
+        for (page, _) in self.pending.iter().zip(&drop).filter(|(_, &d)| !d) {
+            pending.push(Pending { at: page.at, from: data.len() });
+            data.extend_from_slice(&self.data[page.from..page.from + size]);
+        }
+        self.pending = pending;
+        self.data = data;
+        println!("[swapd] {taken} pages given back to their programs ({} still waiting)", self.pending.len());
     }
 
     /// Drops the pages waiting in the file's stretch `start..start+bytes`
@@ -608,6 +718,8 @@ fn main() -> i64 {
         pending: Vec::with_capacity(BATCH),
         data: Vec::with_capacity(BATCH * page_size as usize),
         failing: false,
+        refusing: false,
+        said_kept: false,
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     // Requests are read whole, however big, with every handle they
@@ -631,11 +743,13 @@ fn main() -> i64 {
     let mut ready = [0u64; 64];
     loop {
         // While pages wait unwritten, woken each RETRY_TICKS to try again.
-        let deadline = keeper.failing.then(|| taaj::ticks() + RETRY_TICKS);
+        // And while new swap is refused, to see whether the disk has
+        // room again (K288).
+        let deadline = (keeper.failing || keeper.refusing).then(|| taaj::ticks() + RETRY_TICKS);
         let count = match taaj::port_wait(port, &mut ready, deadline) {
             Ok(Some(count)) => count,
             Ok(None) => {
-                keeper.write();
+                keeper.write(&mut objects);
                 continue;
             }
             // Never expected: said, a tick waited, and on - swapd ending
@@ -708,6 +822,10 @@ fn main() -> i64 {
                         Ok((n, count)) => {
                             let pieces_now: usize = sessions.iter().flatten().map(|session| session.pieces.len()).sum();
                             let status = match (swap::Request::decode(&message[..n]), count) {
+                                // The disk will not take pages (K288): no new
+                                // swap - the program's heap takes reserved
+                                // memory instead, as at any FULL.
+                                (Some(swap::Request::Piece(_)), 2) if keeper.refusing => FULL,
                                 (Some(swap::Request::Piece(piece)), 2) if pieces_now < PIECES_TOTAL_MAX => {
                                     add_piece(sessions[index].as_mut(), piece, handles[1], &mut objects, &mut space, page_size)
                                 }
@@ -947,7 +1065,11 @@ fn add_piece(session: Option<&mut Session>, piece: swap::Piece, memory: Handle, 
     }
     let Some(at) = space.take(bytes) else { return FULL };
     let pages = bytes / page_size;
-    let object = Object { memory, at, pages, stored: vec![0; pages.div_ceil(64) as usize], seals: vec![Seal::default(); pages as usize] };
+    let Some(counts) = swapkeep::Counts::new(pages) else {
+        space.give_back(at, bytes);
+        return FULL;
+    };
+    let object = Object { memory, at, pages, stored: vec![0; pages.div_ceil(64) as usize], seals: vec![Seal::default(); pages as usize], counts };
     let index = place(objects, object);
     session.pieces.push((piece.key, index));
     session.bytes += bytes;
