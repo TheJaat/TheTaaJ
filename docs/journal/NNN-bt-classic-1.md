@@ -1,6 +1,6 @@
 # bt-classic-1 (M7, K219): btd pairs with a classic Bluetooth device, Secure Connections only
 
-*Journal entry · TheJat-WSL, 2026-12-23. On bt-hogp-1 (ee6b0adab). TheTaaJ: bluetooth (new classic.rs and its tests; lib.rs, policy.rs and their tests), btd, bt, idl/bluetooth_admin.idl (its documentation only; the layout is unchanged), fuzz (bt_classic). No kernel change. This is K219's next step for M7's "Pair a Bluetooth keyboard": many keyboards are classic (BR/EDR) only.*
+*Journal entry · TheJat-WSL, 2026-12-23. On bt-hogp-1 (ee6b0adab), with bt-sim-1 (37046dd57, TheKernel 5d66cee) merged in; TheKernel bt-classic-1 (53047827) on bt-sim-1's. TheTaaJ: bluetooth (new classic.rs and its tests; lib.rs, policy.rs and their tests), btd, bt, idl/bluetooth_admin.idl (its documentation only; the layout is unchanged), fuzz (bt_classic). No kernel change. This is K219's next step for M7's "Pair a Bluetooth keyboard": many keyboards are classic (BR/EDR) only.*
 
 ## Why
 
@@ -58,9 +58,13 @@ Before this branch, btd paired only with LE devices. Policy refused every step o
    Each now has a case. Proof: 23 of 24 mutants are caught. The one left is equivalent: `close` clearing the key, which no step reads after Closing.
 4. **A classic link was called `Encrypted` before its key size was known.** Found in review of btd. Before this branch, any Encryption Change on a classic link set L2CAP's security to `Encrypted` straight away, so a KNOB-shortened key would have counted. No classic channel was served yet, so nothing could use it, but the HID channels (next) would have. Now only the pairer gives a classic link its security, after AES-CCM and a 16-byte key.
 
+5. **A Just Works keyboard was reconnected about 400 times a minute.** Found by bt-sim-1's host test of btd's glue, which was ignored until a fix (bt-sim-1's journal, bug 2). btd closed a Just Works keyboard ("a keyboard must be paired with a passkey") but kept its bond. Every time the keyboard advertised, the central (bt-hogp-1's reconnection) connected it and encrypted with that bond. That counted as a success, so the backoff started over, and btd closed it again. Nothing was typed, but each round cost four log lines and the radio's time. Fix: btd forgets the bond of a keyboard it closes for that reason. `Keyboards` notes the device; the drive loop forgets the bond and logs "its Just Works bond forgotten". The device is recorded, not the link, because the link may already be down when the note is read. The bond was of no use anyway: the user must pair again, with a passkey, and the log line now says so. Proof:
+   - `a_just_works_keyboard_closed_for_its_pairing_is_not_reconnected_over_and_over` is no longer ignored, and passes with 0 reconnects in a minute;
+   - bt-sim-test.sh (TheKernel 53047827) checks for the forgetting line, that `bt bonds` no longer lists the device, and that it is never reconnected.
+
 ## Tests
 
-- `cd bluetooth && cargo test --release`: 153 pass, 14 of them new in classic_tests.rs. A fake controller there runs SSP's events in the order a real one does, for each I/O capability, key type, encryption mode and key size. The tests cover:
+- `cd bluetooth && cargo test --release` (and `--features sim`): 166 pass, with bt-sim-1's tests merged in, none ignored. 14 of them are new in classic_tests.rs. A fake controller there runs SSP's events in the order a real one does, for each I/O capability, key type, encryption mode and key size. The tests cover:
   - Passkey Entry: bonded, in order;
   - a wrong passkey: closed, nothing kept;
   - comparison, yes and no;
@@ -78,7 +82,7 @@ Before this branch, btd paired only with LE devices. Policy refused every step o
   - keys not in Debug;
   - a downgrade to E0 at any step.
 - The policy tests were updated for the new start commands, `ClassicFailed` and `enabled`.
-- Mutants of classic.rs: 24, 23 caught, 1 equivalent (Bugs 2).
+- Mutants of classic.rs: 24, 23 caught, 1 equivalent (Bugs 3).
 - `tools/fuzz.sh run 300 bt_classic` (new target, with two seeds: a whole pairing, then a reconnection with the bond): after the fix in Bugs 1, coverage 2045 and no crash. Invariants:
   - every command is one the pairer makes, with its length;
   - a link key is given only as a bond's own, to its device;

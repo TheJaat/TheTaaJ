@@ -728,7 +728,7 @@ fn act<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if bond.authenticated { Security::Authenticated } else { Security::Encrypted };
-            keyboards.start(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            keyboards.start(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
         }
         Do::Secured { handle, peer, authenticated } => {
             let mut text = String::new();
@@ -741,7 +741,7 @@ fn act<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-            keyboards.start(handle, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
+            keyboards.start(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
         }
         Do::Failed { peer, why } => {
             let text = why_text(why);
@@ -845,6 +845,8 @@ struct Typing {
 /// An LE keyboard: HID over GATT's client on its link (bt-hogp-1).
 struct Board {
     handle: u16,
+    /// Its device, as paired or secured.
+    peer: smp::Address,
     client: hogp::Client,
     typing: Typing,
     /// Its link's security, as L2CAP has it.
@@ -856,6 +858,9 @@ struct Board {
 struct Keyboards {
     boards: [Option<Box<Board>>; KEYBOARDS],
     keys: Option<keys::Out>,
+    /// Devices closed for a bond too weak for a keyboard (Just Works),
+    /// whose bonds the central is to forget.
+    refused: [Option<smp::Address>; KEYBOARDS],
 }
 
 /// One key going down or up, as usbhid's: through the PS/2 decoder, out
@@ -896,9 +901,7 @@ fn board_out(
         // without a passkey (Just Works) is never raised to more, and
         // types nothing (CVE-2023-45866's keyboards).
         hogp::Out::NeedsSecurity(wanted) if security < wanted => {
-            println!(
-                "[btd] link {handle:#x}: a keyboard must be paired with a passkey; this one was not (bt forget it, then bt pair it again): closed"
-            );
+            println!("[btd] link {handle:#x}: a keyboard must be paired with a passkey; this one was not: closed, and its bond forgotten (bt pair it again, with a passkey)");
             *close = Some(le::AUTHENTICATION_FAILURE);
         }
         hogp::Out::NeedsSecurity(_) => {}
@@ -953,7 +956,17 @@ impl Keyboards {
     /// A link paired or secured: its HID service read, if it has one.
     /// `close(handle, reason)` for a link that is to be closed.
     #[allow(clippy::too_many_arguments)]
-    fn start(&mut self, handle: u16, security: Security, now: u64, engine: &mut Engine, queue: &mut Queue, info: &Info, close: &mut dyn FnMut(u16, u8)) {
+    fn start(
+        &mut self,
+        handle: u16,
+        peer: smp::Address,
+        security: Security,
+        now: u64,
+        engine: &mut Engine,
+        queue: &mut Queue,
+        info: &Info,
+        close: &mut dyn FnMut(u16, u8),
+    ) {
         if let Some(board) = self.board(handle) {
             // Secured again (a key refresh): the client goes on.
             board.security = security;
@@ -968,12 +981,13 @@ impl Keyboards {
         }
         let config = hogp::Config { mtu: bluetooth::att::MTU_MAX, needs: Security::Authenticated };
         let typing = Typing { map: None, boot: false, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new() };
-        let board = place.insert(Box::new(Board { handle, client: hogp::Client::new(config, security), typing, security }));
+        let board = place.insert(Box::new(Board { handle, peer, client: hogp::Client::new(config, security), typing, security }));
         let mut reason = None;
         let Board { client, typing, .. } = &mut **board;
         let keys = &mut self.keys;
         client.start(ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
         if let Some(reason) = reason {
+            self.note_refused(handle, reason);
             self.end(handle, engine);
             close(handle, reason);
         }
@@ -989,6 +1003,7 @@ impl Keyboards {
         let security = *security;
         client.receive(pdu, ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
         if let Some(reason) = reason {
+            self.note_refused(handle, reason);
             self.end(handle, engine);
             close(handle, reason);
         }
@@ -1004,6 +1019,7 @@ impl Keyboards {
         let Board { client, typing, .. } = &mut **board;
         client.security(security, ms(now), &mut |o| board_out(o, handle, security, typing, &mut reason, engine, queue, info, keys));
         if let Some(reason) = reason {
+            self.note_refused(handle, reason);
             self.end(handle, engine);
             close(handle, reason);
         }
@@ -1030,6 +1046,7 @@ impl Keyboards {
                 next = Some(next.map_or(at, |n| n.min(at)));
             }
             if let Some(reason) = reason {
+                self.note_refused(handle, reason);
                 self.end(handle, engine);
                 close(handle, reason);
             }
@@ -1050,6 +1067,18 @@ impl Keyboards {
             if c != Default::default() {
                 println!("[btd] link {handle:#x}: HID over GATT {c:?}");
             }
+        }
+    }
+
+    /// A link closed for a Just Works bond (Authentication Failure, said
+    /// only for that): noted for its bond to be forgotten.
+    fn note_refused(&mut self, handle: u16, reason: u8) {
+        if reason != le::AUTHENTICATION_FAILURE {
+            return;
+        }
+        let Some(peer) = self.boards.iter().flatten().find(|b| b.handle == handle).map(|b| b.peer) else { return };
+        if let Some(place) = self.refused.iter_mut().find(|r| r.is_none()) {
+            *place = Some(peer);
         }
     }
 
@@ -1317,6 +1346,14 @@ fn drive(
                 _ => {}
             }
         }
+        // Bonds too weak for the keyboards they are: forgotten, so that
+        // they are not reconnected each time they advertise.
+        for peer in keyboards.refused.iter_mut().filter_map(Option::take) {
+            if central.forget(&peer) {
+                println!("[btd] {}: its Just Works bond forgotten", address_text(&peer));
+                keep_bonds(&central, &classic, bonds);
+            }
+        }
         // Keyboards' timeouts and held keys' repeats, each turn.
         let repeat_at = keyboards.tick(now, &mut engine, &mut queue, &info, &mut |h, r| disconnect(&mut controller, h, r));
         if now >= next_tick {
@@ -1526,7 +1563,7 @@ fn main() -> i64 {
     // LE keyboards' keys (bt-hogp-1): bytes to the shell, codes to the
     // display, as every keyboard driver's.
     let keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
-    let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys };
+    let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys, refused: [None; KEYBOARDS] };
     if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
     }

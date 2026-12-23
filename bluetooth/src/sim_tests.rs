@@ -164,6 +164,7 @@ fn board_owned(o: hogp::Out) -> BoardSaid {
 /// btd's `Board` and `Typing`.
 struct Board {
     handle: u16,
+    peer: Address,
     client: hogp::Client,
     map: Option<Box<Descriptor>>,
     boot: bool,
@@ -344,7 +345,7 @@ impl Host {
                 }
                 self.pairing = false;
                 let security = if bond.authenticated { Security::Authenticated } else { Security::Encrypted };
-                self.start_board(handle, security);
+                self.start_board(handle, peer, security);
             }
             Said::Secured(handle, peer, authenticated) => {
                 self.log.push(format!("link {handle:#x}: {} connected, encrypted with its bond (authenticated {authenticated})", text(&peer)));
@@ -353,7 +354,7 @@ impl Host {
                 }
                 self.pairing = false;
                 let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-                self.start_board(handle, security);
+                self.start_board(handle, peer, security);
             }
             Said::Failed(peer, why) => {
                 self.log.push(format!("{}: failed: {why:?}", text(&peer)));
@@ -366,7 +367,7 @@ impl Host {
     }
 
     /// btd's `Keyboards::start`.
-    fn start_board(&mut self, handle: u16, security: Security) {
+    fn start_board(&mut self, handle: u16, peer: Address, security: Security) {
         if let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) {
             board.security = security;
             return self.board_security(handle, security);
@@ -378,6 +379,7 @@ impl Host {
         let config = hogp::Config { mtu: att::MTU_MAX, needs };
         self.boards.push(Board {
             handle,
+            peer,
             client: hogp::Client::new(config, security),
             map: None,
             boot: false,
@@ -415,7 +417,7 @@ impl Host {
                     self.engine.send_fixed(handle, CID_ATT, &pdu, &mut |o| Self::put(queue, &info, o));
                 }
                 BoardSaid::NeedsSecurity(wanted) if board.security < wanted => {
-                    self.log.push(format!("link {handle:#x}: a keyboard must be paired with a passkey; this one was not (bt forget it, then bt pair it again): closed"));
+                    self.log.push(format!("link {handle:#x}: a keyboard must be paired with a passkey; this one was not: closed, and its bond forgotten (bt pair it again, with a passkey)"));
                     close = Some(le::AUTHENTICATION_FAILURE);
                 }
                 BoardSaid::NeedsSecurity(_) => {}
@@ -452,6 +454,16 @@ impl Host {
             }
         }
         if let Some(reason) = close {
+            // btd's `note_refused`, then its drive loop: a Just Works
+            // keyboard's bond forgotten (bt-classic-1's fix of bt-sim-1's
+            // bug).
+            if reason == le::AUTHENTICATION_FAILURE {
+                if let Some(peer) = self.boards.iter().find(|b| b.handle == handle).map(|b| b.peer) {
+                    if self.central.forget(&peer) {
+                        self.log.push(format!("{}: its Just Works bond forgotten", text(&peer)));
+                    }
+                }
+            }
             self.end(handle);
             self.disconnect(handle, reason);
         }
@@ -501,7 +513,7 @@ impl Host {
                     self.central.link_down(handle, &mut |d| said.push(owned(d)));
                     self.log.push(format!("link {handle:#x} down ({reason:#x})"));
                 }
-                Act::Encryption { handle, on } => self.central.encryption(handle, on, &mut |d| said.push(owned(d))),
+                Act::Encryption { handle, on, .. } => self.central.encryption(handle, on, &mut |d| said.push(owned(d))),
                 _ => {}
             }
             self.acts(said);
@@ -731,34 +743,29 @@ fn the_just_works_keyboard_is_bonded_but_closed_and_never_types() {
     assert!(host.run_until(5_000, |h| h.noted(|n| matches!(n, Note::Disconnected { device: JW, reason: le::AUTHENTICATION_FAILURE }))));
     assert!(host.noted(|n| matches!(n, Note::Typing { device: JW })), "the keyboard tried to type");
     assert!(host.screen.is_empty() && host.codes.is_empty(), "{:?}", String::from_utf8_lossy(&host.screen));
-    // The bond is kept (`bt bonds` lists it as Just Works).
-    let bonds: Vec<_> = host.central.bonds().copied().collect();
-    assert_eq!(bonds.len(), 1);
-    assert_eq!(bonds[0].peer, JUST_WORKS_KEYBOARD.address);
-    assert!(!bonds[0].bond.authenticated);
+    // Its bond forgotten: of no use, and kept it would be reconnected
+    // each time it advertises (below).
+    assert!(host.said("its Just Works bond forgotten"), "{:?}", host.log);
+    assert_eq!(host.central.bonds().count(), 0);
     // What the host does with it after, for a minute: nothing typed,
     // ever - however often it comes back (below).
     host.run(60_000);
     assert!(host.screen.is_empty() && host.codes.is_empty());
 }
 
-/// Bug (bt-sim-1, in btd's glue, not fixed here): a Just Works keyboard
-/// closed for want of a passkey keeps its bond, so whenever it
-/// advertises it is reconnected, encrypted with that bond - a success
-/// for the central, whose wait starts over - read, and closed again: 400
-/// times a minute against this radio, which advertises once a scan as a
-/// controller filtering duplicates does, and the central scans again
-/// after every link lost. Ignored until btd stops it (forget the bond
-/// it refuses, or count that close as a failed reconnection).
+/// bt-sim-1's bug, fixed in bt-classic-1: a Just Works keyboard closed
+/// for want of a passkey kept its bond, so whenever it advertised it was
+/// reconnected, encrypted with that bond - a success for the central,
+/// whose wait started over - read, and closed again: 400 times a minute
+/// against this radio. Its bond is now forgotten when it is closed.
 #[test]
-#[ignore]
 fn a_just_works_keyboard_closed_for_its_pairing_is_not_reconnected_over_and_over() {
     let mut host = Host::new();
     host.pair(JUST_WORKS_KEYBOARD.address).unwrap();
     assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")));
     host.run(60_000);
     let back = host.log.iter().filter(|l| l.contains("a bonded device is back")).count();
-    assert!(back <= 4, "reconnected {back} times in a minute");
+    assert_eq!(back, 0, "reconnected {back} times in a minute");
 }
 
 #[test]
@@ -800,7 +807,8 @@ fn both_keyboards_one_after_the_other_as_the_boot_test_does() {
     assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\n", "nothing of the Just Works keyboard's");
     let mut bonds: Vec<_> = host.central.bonds().map(|b| (b.peer.bytes, b.bond.authenticated)).collect();
     bonds.sort();
-    assert_eq!(bonds, [(PASSKEY_KEYBOARD.address.bytes, true), (JUST_WORKS_KEYBOARD.address.bytes, false)]);
+    // The Just Works keyboard's bond forgotten when it was closed.
+    assert_eq!(bonds, [(PASSKEY_KEYBOARD.address.bytes, true)]);
 }
 
 /// The server alone: answers as GATT says.
