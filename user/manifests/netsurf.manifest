@@ -1,0 +1,12 @@
+# netsurf (K235): NetSurf's framebuffer browser (ports/netsurf),
+# drawing in a window of its own (k235-window-1) - the window; TCP
+# connections out for the http: and https: pages it fetches, over
+# TheTaaJ's own TLS (k235-web-1), as browse's; and the files only to
+# read: its resources in /share/netsurf, /etc/hosts and /etc/tls's
+# trusted certificates, and the file: pages it shows (docs/browser.md:
+# a page gets nothing else). Its cookies file is not written. Started
+# by `sh -c`, as netsurf64-test does it headless, it has sh's names
+# instead, and no window.
+uses windows
+uses net
+uses files from files.look

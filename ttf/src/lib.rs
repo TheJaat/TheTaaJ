@@ -24,6 +24,8 @@
 //!   so a terminal full of text rasterises each character once a size.
 //! - `embedded`: the fonts TheTaaJ carries, DejaVu Sans Mono and DejaVu
 //!   Sans (`fonts/`, with their licence).
+//! - `c` (the `c` feature, k235-fonts-1): the C names libc links in,
+//!   taaj/font.h - text measured and drawn for C programs (NetSurf).
 //!
 //! Everything here is a function of bytes: tested on the host, against
 //! the real fonts. A font file is not trusted: every read is checked,
@@ -37,6 +39,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(feature = "c")]
+pub mod c;
 pub mod embedded;
 pub mod layout;
 pub mod shape;

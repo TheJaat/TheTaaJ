@@ -26,6 +26,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod avi;
+/// The C names (taaj/image.h, k235-web-1).
+#[cfg(feature = "c")]
+pub mod c;
 pub mod deflate;
 pub mod inflate;
 pub mod jpeg;

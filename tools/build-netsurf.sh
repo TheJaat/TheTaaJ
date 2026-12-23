@@ -91,7 +91,7 @@ exec 9>&-
 echo "$SHA256  $TARBALL" | sha256sum -c --quiet - \
     || { echo "build-netsurf: $TARBALL is not NetSurf $VERSION's source (its SHA-256 differs); remove it to download again" >&2; exit 1; }
 
-stamp=$(cat "$PORT/netsurf-taaj.patch" "$PORT/Makefile.config" "$0" | sha256sum | cut -d' ' -f1)
+stamp=$(cat "$PORT/netsurf-taaj.patch" "$PORT/Makefile.config" "$PORT/taaj-input.h" "$PORT/taaj-fetch.c" "$PORT/taaj-image.c" "$PORT/taaj-font.c" "$0" | sha256sum | cut -d' ' -f1)
 if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; then
     echo "build-netsurf: making the tree in $SRC..."
     # The staged libraries were built from the old tree: built again.
@@ -100,6 +100,16 @@ if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; t
     tar -xzf "$TARBALL" -C "$SRC" --strip-components=1
     patch -p1 -s -d "$SRC" < "$PORT/netsurf-taaj.patch"
     cp "$PORT/Makefile.config" "$SRC/netsurf/Makefile.config"
+    # The window's events as libnsfb's, which the surface includes: a
+    # file of its own so that the host checks it (netsurf-input-test).
+    cp "$PORT/taaj-input.h" "$SRC/libnsfb/src/surface/taaj_input.h"
+    # TheTaaJ's http: and https: fetcher and its PNG and JPEG handler
+    # (k235-web-1), files of their own beside NetSurf's.
+    cp "$PORT/taaj-fetch.c" "$SRC/netsurf/content/fetchers/taaj_http.c"
+    cp "$PORT/taaj-image.c" "$SRC/netsurf/content/handlers/image/taaj_image.c"
+    # TheTaaJ's TrueType text (k235-fonts-1): the font back end
+    # Makefile.config's NETSURF_FB_FONTLIB := taaj builds.
+    cp "$PORT/taaj-font.c" "$SRC/netsurf/frontends/framebuffer/font_taaj.c"
     echo "$stamp" > "$SRC/.taaj-stamp"
 fi
 

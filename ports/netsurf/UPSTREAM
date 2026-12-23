@@ -20,13 +20,25 @@ with each library's own Makefile and then NetSurf's:
   netsurf-taaj.patch   TheTaaJ's change to the release (a diff of the
                        unpacked tree):
                        - libnsfb/src/surface/taaj.c, a surface "taaj"
-                         (-f taaj): ram.c's pixels in memory, but its
-                         input sleeps for the time it is given (100 ms
-                         at most a call) and says quit after
-                         NSFB_TAAJ_SECONDS (30), and it writes the screen
-                         to NSFB_TAAJ_DUMP as a binary PPM when it ends;
-                         libnsfb.h's NSFB_SURFACE_TAAJ and the line that
-                         builds it
+                         (-f taaj, and the front end's default): a
+                         TheTaaJ window (libc's taaj/window.h,
+                         k235-window-1) - the plotters draw in its
+                         pixels, its keys, pointer, wheel, resizes and
+                         close box are libnsfb's events (taaj-input.h) -
+                         or, with NSFB_TAAJ_DUMP or NSFB_TAAJ_HEADLESS
+                         set, headless as netsurf-1 made it: ram.c's
+                         pixels in memory, input that sleeps for the
+                         time it is given (100 ms at most a call) and
+                         says quit after NSFB_TAAJ_SECONDS (30), and the
+                         screen written to NSFB_TAAJ_DUMP as a binary
+                         PPM at the end; libnsfb.h's NSFB_SURFACE_TAAJ
+                         and the line that builds it
+                       - netsurf/frontends/framebuffer/gui.c: "taaj" as
+                         the surface when -f names none (the release
+                         takes the last one registered, which depends
+                         on the link's order), and a line
+                         "[netsurf] a page loaded" when a page's load
+                         ends, for the boot tests to wait on
                        - netsurf/tools/taaj-testament.h and the rule in
                          netsurf/tools/Makefile that copies it: a fixed
                          testament, as git-testament.pl's names the
@@ -34,11 +46,56 @@ with each library's own Makefile and then NetSurf's:
                        - netsurf/content/fetch.c includes the curl
                          fetcher's header only with curl, as its other
                          uses are: without curl there is no <curl/curl.h>
+                       - with WITH_TAAJ (Makefile.config): fetch.c
+                         registers TheTaaJ's http: and https: fetcher
+                         (fetch_taaj_register) and image.c its PNG and
+                         JPEG handler (nstaajimage_init); the fetchers'
+                         and images' Makefiles build them when
+                         NETSURF_USE_TAAJ is YES (k235-web-1)
+                       - with WITH_TAAJ: framebuffer.c draws text with
+                         fb_font_plot (font.h declares it), and the
+                         toolkit's text widgets (fbtk/text.c) size their
+                         font as for FreeType (k235-fonts-1)
+  taaj-input.h         a TheTaaJ window's events as libnsfb's: the
+                       Linux key codes the window gives to libnsfb's
+                       (SDL 1.2's) key codes, the buttons, the wheel, a
+                       resize, the close box. Copied into the tree as
+                       libnsfb/src/surface/taaj_input.h; a header of
+                       its own so that the host can check it
+  taaj-input-test.c    that check, on the host (make netsurf-input-test)
+  taaj-fetch.c         http: and https: (k235-web-1), copied into the tree
+                       as netsurf/content/fetchers/taaj_http.c: libc's
+                       sockets, TLS 1.3 by libc's taaj/tls.h (the tls
+                       crate; the server's certificate always checked
+                       up to /etc/tls, for the host's name) and the
+                       answer read by taaj/http.h (the http crate:
+                       chunks, lengths, gzip and deflate undone). In
+                       place of curl's fetcher; a certificate refused
+                       is NetSurf's error page, with no "proceed"
+  taaj-image.c         image/png and image/jpeg (k235-web-1), copied as
+                       netsurf/content/handlers/image/taaj_image.c:
+                       decoded by libc's taaj/image.h (the image crate),
+                       at most 8192 pixels a side and 16 megapixels; a
+                       broken or larger picture is shown as broken
+  taaj-font.c          text (k235-fonts-1), copied as
+                       netsurf/frontends/framebuffer/font_taaj.c: the
+                       front end's font back end over libc's taaj/font.h
+                       (the ttf crate's TrueType rasteriser; DejaVu Sans
+                       Mono built in, /fonts' other faces and scripts
+                       read when wanted; CSS's sans-serif and serif in
+                       DejaVu Sans and DejaVu Serif from /fonts/sans and
+                       /fonts/serif, k235-fonts-2), measured as drawn, the glyphs'
+                       coverage blended onto the page with libnsfb's
+                       nsfb_plot_glyph8 - in place of the built-in
+                       bitmap font and FreeType
   Makefile.config      NetSurf's Makefile told what TheTaaJ has (copied
                        to netsurf/Makefile.config, which NetSurf reads
-                       after its defaults): no curl or OpenSSL, BMP and
-                       GIF the only images, no JavaScript, SVG, PDF or
-                       video, the font built in, resources in
+                       after its defaults): TheTaaJ's fetcher and
+                       PNG and JPEG (NETSURF_USE_TAAJ, WITH_TAAJ), no
+                       curl, OpenSSL, libpng or libjpeg, BMP and GIF by
+                       NetSurf's own libraries, no JavaScript, SVG, PDF or
+                       video, TheTaaJ's fonts (NETSURF_FB_FONTLIB
+                       taaj), resources in
                        /share/netsurf, the fixed testament
 
 Built: buildsystem, libnslog, libwapcaplet, libparserutils, libcss,

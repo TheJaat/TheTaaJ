@@ -149,6 +149,7 @@ name = "http"
 version = "0.1.0"
 dependencies = [
  "cookies",
+ "image",
 ]
 
 [[package]]
@@ -306,6 +307,10 @@ dependencies = [
  "gfx",
  "gui",
  "heap",
+ "http",
+ "image",
+ "tls",
+ "ttf",
  "user",
 ]
 

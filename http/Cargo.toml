@@ -5,5 +5,12 @@ edition = "2021"
 description = "HTTP/1.1 for a client (K235): requests, forms, answers, redirects, and a client that keeps its connections and cookies"
 publish = false
 
+[features]
+# The C names (k235-web-1): an HTTP/1.1 answer read as it comes, for C
+# programs - libc's include/taaj/http.h - with gzip and deflate bodies
+# undone by the image crate's inflate.
+c = ["dep:image"]
+
 [dependencies]
 cookies = { path = "../cookies" }
+image = { path = "../image", optional = true }
