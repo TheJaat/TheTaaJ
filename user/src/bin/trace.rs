@@ -267,12 +267,14 @@ fn show_round_trips(events: &mut [Event], lost: u64) {
     let mut steps: [Vec<u64>; round_trip::STEPS] = core::array::from_fn(|_| Vec::new());
     let mut wholes: Vec<u64> = Vec::new();
     let mut seen = 0;
+    let mut replying = 0;
     for start in 0..events.len() {
         if !round_trip::starts(&events[start]) {
             continue;
         }
         seen += 1;
-        if let Some(times) = round_trip::take_apart(events, start) {
+        if let Some((times, way)) = round_trip::take_apart_as(events, start) {
+            replying += usize::from(way == round_trip::Way::Replying);
             for (step, time) in times.iter().enumerate() {
                 steps[step].push(*time);
             }
@@ -280,6 +282,9 @@ fn show_round_trips(events: &mut [Event], lost: u64) {
         }
     }
     println!("trace: round trips by channel_call: {seen} seen, {} taken apart ({lost} events lost)", wholes.len());
+    // (K251: a server answering with channel_reply_receive has no send's
+    // return and no receive's entry: those two steps take no time.)
+    println!("trace: of those taken apart, answered by channel_reply_receive: {replying}");
     if wholes.is_empty() {
         return;
     }
