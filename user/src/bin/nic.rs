@@ -102,7 +102,9 @@ enum Registers {
     /// are MSI-X messages, its pin (K14, nic-pin-1) - then `isr` is its
     /// interrupt status byte, where its capability says, read to let
     /// the pin down - or none.
-    Modern { notify: [*mut u16; 2], config: *mut u8, isr: Option<*mut u8> },
+    /// `status`: its device status byte, in the common structure
+    /// (virtio-reset-1).
+    Modern { notify: [*mut u16; 2], config: *mut u8, isr: Option<*mut u8>, status: *mut u8 },
 }
 
 impl Registers {
@@ -135,6 +137,39 @@ impl Registers {
             // area (checked in `start_modern`); told which queue by the
             // value.
             Registers::Modern { notify, .. } => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
+        }
+    }
+
+    /// The device's status byte (virtio-reset-1): read only while the
+    /// card has kept every transmit buffer for a second
+    /// (`nic_service::Card::gone_wrong`).
+    fn status(self) -> u8 {
+        match self {
+            // SAFETY: the status port, inside the ports given.
+            #[cfg(target_arch = "x86_64")]
+            Registers::Ports { base, .. } => unsafe { in8(base + legacy::STATUS) },
+            // SAFETY: the status register, in the mapped registers.
+            Registers::Memory(registers) => unsafe { Registers::read(registers, mmio::STATUS) as u8 },
+            // SAFETY: the status byte inside the common structure, inside
+            // the BAR (`start_modern` checked it). Volatile: a question
+            // put to the device.
+            Registers::Modern { status, .. } => unsafe { status.read_volatile() },
+        }
+    }
+
+    /// Resets the card (virtio-reset-1): it forgets its queues and reads
+    /// and writes memory no more - as this driver ends, so that no queue
+    /// of a driver that is gone stays running. The next driver resets it
+    /// again and starts over.
+    fn reset(self) {
+        match self {
+            // SAFETY: as for `status`.
+            #[cfg(target_arch = "x86_64")]
+            Registers::Ports { base, .. } => unsafe { out8(base + legacy::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Registers::Memory(registers) => unsafe { Registers::write(registers, mmio::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Registers::Modern { status, .. } => unsafe { status.write_volatile(0) },
         }
     }
 
@@ -505,7 +540,11 @@ impl Card {
             Wiring::Pin(at) => Some(unsafe { bar.add(at as usize) }),
             _ => None,
         };
-        let registers = Registers::Modern { notify, config, isr };
+        // Its status byte (virtio-reset-1): in the common structure,
+        // whose 0x38 bytes are inside the BAR (checked above).
+        // SAFETY: inside the common structure, inside the BAR.
+        let status = unsafe { bar.add((u64::from(structures.common.offset) + u64::from(modern::common::DEVICE_STATUS)) as usize) };
+        let registers = Registers::Modern { notify, config, isr, status };
         Ok(Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE_MODERN))
     }
 
@@ -719,6 +758,13 @@ impl nic_service::Card for Card {
 
     fn interrupt_seen(&mut self) {
         self.registers.interrupt_seen();
+    }
+
+    /// NEEDS_RESET (virtio-reset-1): the card found an error in what it
+    /// was given and stopped its queues; nothing it holds will come back.
+    /// A legacy card has no such bit and never sets it: it is only busy.
+    fn gone_wrong(&mut self) -> Option<&'static str> {
+        virtio::modern::needs_reset(self.registers.status()).then_some("it says it needs a reset (it found an error in what it was given, and stopped)")
     }
 }
 
@@ -985,5 +1031,12 @@ fn main() -> i64 {
         }
         None => {}
     }
-    nic_service::serve_lines(&mut card, "nic", requests, &lines[..count])
+    let code = nic_service::serve_lines(&mut card, "nic", requests, &lines[..count]);
+    // Reset before ending (virtio-reset-1, as blk's virtio-zero-1): a
+    // card left running keeps its queues in memory and looks at them
+    // when QEMU starts another device. (A driver that ends any other way
+    // is reset by the kernel on a virtio place in memory, and loses its
+    // bus mastering on PCI - K77.)
+    card.registers.reset();
+    code
 }

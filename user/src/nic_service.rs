@@ -92,7 +92,24 @@ pub trait Card {
     fn transmit_full(&mut self) -> bool;
     /// After an interrupt: tells the card it was seen.
     fn interrupt_seen(&mut self);
+    /// Why the card will send nothing more, if it will not
+    /// (virtio-reset-1): asked only once it has kept every transmit
+    /// buffer for GONE_WRONG_AFTER, and then at most that often - a
+    /// virtio card's NEEDS_RESET, which QEMU sets when a buffer it was
+    /// given is one it refuses, and after which it stops its queue for
+    /// good. The service then ends (`device::DEVICE_BROKEN`), and init
+    /// starts the driver afresh, which starts the card over. None: as
+    /// far as it can tell, it is only busy.
+    fn gone_wrong(&mut self) -> Option<&'static str> {
+        None
+    }
 }
+
+/// How long the card must have had no room to send before it is asked
+/// whether it has gone wrong (`Card::gone_wrong`), and how often after:
+/// a second. Its status is a register read - an exit to the hypervisor
+/// on a VM - not made while frames go out.
+pub const GONE_WRONG_AFTER: u64 = abi::TICKS_PER_SECOND;
 
 /// A listener's rings (K54): the frames it gets, and the frames it sends.
 struct Rings {
@@ -454,6 +471,9 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
     let address = card.address();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    // When to ask whether a card with no room to send has gone wrong
+    // (virtio-reset-1).
+    let mut stuck = virtio::Stuck::new(GONE_WRONG_AFTER);
     loop {
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
@@ -472,11 +492,21 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         // look above): the card and the clients only if they are ready
         // now, and round again.
         let full = card.transmit_full();
+        // The clock read only while full: not on every frame's turn.
+        if stuck.ask(if full { crate::ticks() } else { 0 }, full) {
+            if let Some(why) = card.gone_wrong() {
+                println!("[{name}] the card will send nothing more: {why}; ending, to be started afresh");
+                return crate::device::DEVICE_BROKEN;
+            }
+        }
         let pending = !full && !service.rings_sleep();
         let ready = match lines {
             [_, ..] if pending => crate::poll(both),
             [] if pending => crate::poll(&[requests, requests]),
-            [_, ..] if full => crate::object_wait(lines).map(Some),
+            // At most GONE_WRONG_AFTER: then the card is asked whether
+            // it has gone wrong, above (virtio-reset-1) - a card that
+            // stopped its queue raises nothing, and this waited for ever.
+            [_, ..] if full => crate::object_wait_until(lines, crate::ticks() + GONE_WRONG_AFTER),
             [_, ..] => crate::object_wait(both).map(Some),
             [] if full => {
                 crate::sleep(1);
