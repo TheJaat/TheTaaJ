@@ -98,24 +98,6 @@ keyring = { path = "../keyring", features = ["audited"] }
 # The user list, passwords and the log-in's decisions (K108, users-3).
 users = { path = "../users" }
 
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-# Small rather than fast: most of these programs are carried inside the
-# kernel image, which every boot loads and every ISO carries. (The
-# bootloader once took a kernel only if it ended below 3 MiB; since K130
-# the limit is 1 GiB - kernel/kernel64/linker.ld.) Fast would not be
-# faster where it was measured: TaajFS's work on TheTaaJ (fscpu) at 3,
-# for the file crates alone or for every program, was within its noise
-# of "s", with the file service 40% bigger (j115-7). Symbols are
-# stripped to keep it small - to turn a fault address into a function,
-# build once with `strip = false`.
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
-
-[build-dependencies]
-servicefile = { path = "../servicefile" }
+# The profiles are in .cargo/config.toml (repro-1): this crate is a
+# member of the workspace at the tree's top (../Cargo.toml says why),
+# and a member's own [profile] would be ignored.

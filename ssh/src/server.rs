@@ -8,6 +8,17 @@
 //!     first when the client only asks whether a key would do, then
 //!     again once it has signed with it - the signature already checked;
 //!   - `Question::Run`: run this command for the user who logged in?
+//!   - `Question::Terminal`: give the session a terminal of this kind
+//!     and size (pty-req, sshd-3)? Asked before the command or shell;
+//!   - `Question::Shell`: start the user's shell (the `shell` request)?
+//!     As Run, with no command - on a terminal if one was given, else
+//!     reading its input.
+//!
+//! The host key (`HostKey`) is a seed held here - sshd-2's personal
+//! sshd, its key file - or a signer that holds the key elsewhere and
+//! signs each exchange hash on request: the machine's sshd, whose key
+//! keyd keeps (K185 step 7, T3; `keyring.host`). A signer that cannot
+//! sign ends the key exchange with a disconnect (`Error::HostKeyFailed`).
 //!
 //! Nothing is decided here about who may do what: that is the caller's,
 //! who knows the users and their authorized keys. Until a question is
@@ -20,13 +31,19 @@
 //! as the client's: no more is sent than the client has room for, and
 //! the room the client has is given back as the caller takes input.
 //!
+//! A terminal's new size (window-change) is kept, the last one only, for
+//! `take_resize`. A terminal's modes (pty-req's last field) are checked
+//! for their form and otherwise not used (TheJat-WSL's T6, k185-design).
+//!
 //! What it speaks is the client's (lib.rs): the same key exchange
 //! methods, the strict one against Terrapin, ciphers and host key type;
 //! a new key exchange whenever the client asks; publickey with
 //! ssh-ed25519. What it does not: asking for a new exchange itself;
-//! other methods (password, keyboard-interactive); terminals (pty-req)
-//! and shells; subsystems (sftp); forwarding; more than one channel.
+//! other methods (password, keyboard-interactive); subsystems (sftp);
+//! forwarding; signals and breaks; the client's environment (env, as
+//! OpenSSH's default AcceptEnv); more than one channel.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -59,9 +76,58 @@ pub const AHEAD: usize = 64 * 1024;
 /// MaxAuthTries. A key only asked about and refused counts as one.
 pub const AUTH_TRIES_MAX: u32 = 6;
 
+/// What signs a key exchange for a host key kept somewhere else
+/// (sshd-k7, T3): keyd, through `keyring.host`. The key never comes
+/// here; only H goes out, and its signature comes back.
+pub trait HostSigner: Send {
+    /// The host key's Ed25519 public key. Asked at each exchange, just
+    /// before `sign`: a signer that had to reach its key again may find
+    /// another key, and the reply must name the key that signed.
+    fn public(&mut self) -> Option<[u8; 32]>;
+    /// The Ed25519 signature of `h`, the exchange hash (32 bytes for
+    /// curve25519-sha256 and mlkem768x25519-sha256), or None if it could
+    /// not be made: the exchange then ends, said to the client.
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]>;
+}
+
+/// The host key: held here, or signing elsewhere.
+pub enum HostKey {
+    /// A key held in this process (sshd-2's `-h FILE`, the tests).
+    Seed(Identity),
+    /// A key kept by another program, asked to sign (the machine's sshd).
+    Signer(Box<dyn HostSigner>),
+}
+
+impl From<Identity> for HostKey {
+    fn from(identity: Identity) -> HostKey {
+        HostKey::Seed(identity)
+    }
+}
+
+impl HostKey {
+    /// The public key: a seed's, or the signer's now.
+    fn public(&mut self) -> Option<[u8; 32]> {
+        match self {
+            HostKey::Seed(identity) => Some(identity.public),
+            HostKey::Signer(signer) => signer.public(),
+        }
+    }
+
+    /// `h` signed by the key whose public key is `public`. A signer's
+    /// signature is checked against it before it is sent: one made by
+    /// another key (reached again in between), or not a signature at
+    /// all, is None - a reply no client would take is not sent.
+    fn sign<S: Suite>(&mut self, public: &[u8; 32], h: &[u8]) -> Option<[u8; 64]> {
+        match self {
+            HostKey::Seed(identity) => Some(S::ed25519_sign(&identity.seed, h)),
+            HostKey::Signer(signer) => signer.sign(h).filter(|signature| S::ed25519_verify(public, h, signature).is_ok()),
+        }
+    }
+}
+
 pub struct ServerConfig {
     /// The host key, which signs each key exchange.
-    pub host: Identity,
+    pub host: HostKey,
     /// The seed of every random byte the connection uses.
     pub random: [u8; 32],
 }
@@ -69,14 +135,51 @@ pub struct ServerConfig {
 /// What the server waits for its caller to answer (`Server::answer`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Question {
-    /// May `user` log in with `key`? `signed`: the client signed with
-    /// it, and the signature is good; otherwise it only asks whether
-    /// the key would do, and signs next if told yes.
-    Login { user: String, key: [u8; 32], signed: bool },
+    /// May `user` log in with `key`? `proof`: the client signed with
+    /// it, and the signature is good - what it signed and the signature,
+    /// for a caller that has someone else decide (sshd-4: logind checks
+    /// them again itself); None: it only asks whether the key would do,
+    /// and signs next if told yes.
+    Login { user: String, key: [u8; 32], proof: Option<Proof> },
     /// Run `command` (bytes, as the client sent them) for the user who
     /// logged in?
     Run { command: Vec<u8> },
+    /// A terminal for the session (pty-req): its kind (TERM, as the
+    /// client sent it), its size in characters and in pixels (0: not
+    /// given), as on the wire - the caller limits them - and its modes
+    /// (RFC 4254 8), whose form was checked. No reply closes nothing: the
+    /// client may go on without one.
+    Terminal { term: String, columns: u32, rows: u32, width: u32, height: u32, modes: Vec<u8> },
+    /// Start the user's shell (the `shell` request)? No: the channel is
+    /// closed, as for a command refused.
+    Shell,
 }
+
+/// A client's proof that it holds a key and asked, over this connection,
+/// to log in with it (RFC 4252 7; TheJat-WSL's T8 b in k185-design):
+/// `signed` is exactly the bytes the client signed - string(session id),
+/// then the USERAUTH_REQUEST's payload up to its signature - and
+/// `signature` the Ed25519 signature over them, already checked here.
+/// Passed on whole so that a program that does not trust the one holding
+/// the connection (logind, against sshd) can check every field and the
+/// signature itself: `users::remote::check_proof` takes these bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub signed: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+impl Question {
+    /// Whether this is a Login whose key signed (not only asked about).
+    pub fn signed(&self) -> bool {
+        matches!(self, Question::Login { proof: Some(_), .. })
+    }
+}
+
+/// The longest TERM taken (OpenSSH's own client sends at most 64 or so).
+pub const TERM_MAX: usize = 256;
+/// The most bytes of terminal modes taken (OpenSSH sends about 250).
+pub const MODES_MAX: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -139,8 +242,15 @@ pub struct Server<S: Suite> {
     their_max: u32,
     our_window: u32,
     asked_to_run: bool,
-    /// Whether `exec` wanted a reply.
+    /// Whether `exec` or `shell` wanted a reply.
     run_reply: bool,
+    /// pty-req: asked (once, before the command or shell), whether it
+    /// wanted a reply, whether it was given.
+    terminal_asked: bool,
+    terminal_reply: bool,
+    terminal: bool,
+    /// The last window-change not yet taken: columns, rows, width, height.
+    resize: Option<(u32, u32, u32, u32)>,
     started: bool,
     input_data: Vec<u8>,
     input_closed: bool,
@@ -188,6 +298,10 @@ impl<S: Suite> Server<S> {
             our_window: WINDOW,
             asked_to_run: false,
             run_reply: false,
+            terminal_asked: false,
+            terminal_reply: false,
+            terminal: false,
+            resize: None,
             started: false,
             input_data: Vec::new(),
             input_closed: false,
@@ -233,14 +347,30 @@ impl<S: Suite> Server<S> {
         }
         let Some(question) = self.question.take() else { return Ok(()) };
         let result = match question {
-            Question::Login { key, signed, .. } => self.login(key, signed, yes),
-            Question::Run { .. } => {
+            Question::Login { key, proof, .. } => self.login(key, proof.is_some(), yes),
+            Question::Run { .. } | Question::Shell => {
                 self.run(yes);
+                Ok(())
+            }
+            Question::Terminal { .. } => {
+                self.terminal_answer(yes);
                 Ok(())
             }
         };
         let result = result.and_then(|()| self.process());
         self.after(result)
+    }
+
+    /// Whether the session was given a terminal (pty-req answered yes).
+    pub fn terminal(&self) -> bool {
+        self.terminal
+    }
+
+    /// The terminal's last new size since the last call (window-change):
+    /// columns, rows, width and height, as the client sent them. None:
+    /// no change, or no terminal.
+    pub fn take_resize(&mut self) -> Option<(u32, u32, u32, u32)> {
+        self.resize.take()
     }
 
     /// The user who logged in.
@@ -341,6 +471,7 @@ impl<S: Suite> Server<S> {
         let (reason, text) = match &error {
             Error::Forged => (MAC_ERROR, "MAC error"),
             Error::NoCommon(_) | Error::BadShare => (KEY_EXCHANGE_FAILED, "key exchange failed"),
+            Error::HostKeyFailed => (KEY_EXCHANGE_FAILED, "the host key could not sign"),
             Error::TooManyAttempts => (NO_MORE_AUTH_METHODS_AVAILABLE, "too many authentication failures"),
             Error::ServiceRefused => (SERVICE_NOT_AVAILABLE, "no such service"),
             _ => (PROTOCOL_ERROR, "protocol error"),
@@ -551,12 +682,22 @@ impl<S: Suite> Server<S> {
         ct::wipe(&mut x25519);
         ct::wipe(&mut mlkem);
         let (server_share, mut k) = shared?;
-        let host_blob = keys::blob(&self.config.host.public);
+        // H covers the host key's blob, so the key is asked for first,
+        // then H signed with it (a signer: checked to be that key's).
+        let Some(public) = self.config.host.public() else {
+            ct::wipe(&mut k);
+            return Err(Error::HostKeyFailed);
+        };
+        let host_blob = keys::blob(&public);
         let h = kex::exchange_hash::<S>(self.client_version.as_bytes(), VERSION.as_bytes(), &self.client_init, &self.server_init, &host_blob, client_share, &server_share, &k);
+        let Some(host_signature) = self.config.host.sign::<S>(&public, &h) else {
+            ct::wipe(&mut k);
+            return Err(Error::HostKeyFailed);
+        };
         let session_id = *self.session_id.get_or_insert(h);
         let mut signature = Vec::new();
         wire::string(&mut signature, keys::ED25519.as_bytes());
-        wire::string(&mut signature, &S::ed25519_sign(&self.config.host.seed, &h));
+        wire::string(&mut signature, &host_signature);
         let mut reply = alloc::vec![KEX_ECDH_REPLY];
         wire::string(&mut reply, &host_blob);
         wire::string(&mut reply, &server_share);
@@ -624,7 +765,7 @@ impl<S: Suite> Server<S> {
                 let blob = r.string()?;
                 let key = if algorithm == keys::ED25519.as_bytes() { keys::from_blob(blob) } else { None };
                 let Some(key) = key else { return self.refuse() };
-                if signed {
+                let proof = if signed {
                     // The reader started after the message's kind.
                     let before = 1 + r.position();
                     let signature = r.string()?;
@@ -635,15 +776,19 @@ impl<S: Suite> Server<S> {
                     wire::string(&mut data, &self.session_id.expect("the exchange made it"));
                     data.extend_from_slice(&payload[..before]);
                     let mut s = Reader::new(signature);
-                    let good = s.string().ok() == Some(keys::ED25519.as_bytes())
-                        && s.fixed::<64>().ok().filter(|_| s.end().is_ok()).is_some_and(|signature| S::ed25519_verify(&key, &data, &signature).is_ok());
-                    if !good {
-                        return self.refuse();
-                    }
+                    let good = (s.string().ok() == Some(keys::ED25519.as_bytes()))
+                        .then(|| s.fixed::<64>().ok())
+                        .flatten()
+                        .filter(|signature| s.end().is_ok() && S::ed25519_verify(&key, &data, signature).is_ok());
+                    let Some(signature) = good else { return self.refuse() };
+                    // Kept whole for the caller (sshd-4 hands it to
+                    // logind): the bytes as signed, not rebuilt later.
+                    Some(Proof { signed: data, signature })
                 } else {
                     r.end()?;
-                }
-                self.question = Some(Question::Login { user: String::from(user), key, signed });
+                    None
+                };
+                self.question = Some(Question::Login { user: String::from(user), key, proof });
                 Ok(())
             }
             _ => self.refuse(),
@@ -758,23 +903,62 @@ impl<S: Suite> Server<S> {
             CHANNEL_REQUEST => {
                 let name = r.string()?;
                 let want_reply = r.boolean()?;
-                if name == b"exec" && !self.asked_to_run && !self.close_sent {
+                let fresh = !self.asked_to_run && !self.close_sent;
+                if name == b"exec" && fresh {
                     let command = r.string()?.to_vec();
                     r.end()?;
                     self.asked_to_run = true;
                     self.run_reply = want_reply;
                     self.question = Some(Question::Run { command });
-                } else if want_reply {
-                    // env, pty-req, shell, subsystem, a second exec, ...
-                    let mut out = alloc::vec![CHANNEL_FAILURE];
-                    wire::u32(&mut out, self.channel);
-                    self.packet(&out);
+                } else if name == b"shell" && fresh {
+                    r.end()?;
+                    self.asked_to_run = true;
+                    self.run_reply = want_reply;
+                    self.question = Some(Question::Shell);
+                } else if name == b"pty-req" && fresh && !self.terminal_asked {
+                    self.terminal_asked = true;
+                    match terminal_request(r) {
+                        Some(question) => {
+                            self.terminal_reply = want_reply;
+                            self.question = Some(question);
+                        }
+                        // Not a terminal request's form: refused, as a
+                        // terminal not given (the client goes on).
+                        None => self.reply(want_reply, false),
+                    }
+                } else if name == b"window-change" && self.terminal && !self.close_sent {
+                    let size = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    r.end()?;
+                    self.resize = Some(size);
+                    // RFC 4254 6.7: it wants no reply; one asked is given.
+                    self.reply(want_reply, true);
+                } else {
+                    // env, signal, break, subsystem, a second exec, shell
+                    // or pty-req, window-change with no terminal, ...
+                    self.reply(want_reply, false);
                 }
             }
             // We ask nothing that wants a reply.
             _ => return Err(Error::Unexpected(kind)),
         }
         Ok(())
+    }
+
+    /// CHANNEL_SUCCESS or CHANNEL_FAILURE, if the request wanted one.
+    fn reply(&mut self, want_reply: bool, yes: bool) {
+        if want_reply && !self.close_sent && !self.close_received {
+            let mut out = alloc::vec![if yes { CHANNEL_SUCCESS } else { CHANNEL_FAILURE }];
+            wire::u32(&mut out, self.channel);
+            self.packet(&out);
+        }
+    }
+
+    /// The caller's answer about a terminal: given or not, the session
+    /// goes on (a client then runs without one, or ends itself).
+    fn terminal_answer(&mut self, yes: bool) {
+        self.terminal = yes && !self.close_sent && !self.close_received;
+        let want_reply = self.terminal_reply;
+        self.reply(want_reply, yes);
     }
 
     /// The caller's answer about the command: refused, the channel is
@@ -864,6 +1048,38 @@ impl<S: Suite> Server<S> {
             self.our_window = room;
         }
     }
+}
+
+/// pty-req's fields after want-reply (RFC 4254 6.2): TERM, the size in
+/// characters and pixels, the modes. None: not that form, a TERM not
+/// UTF-8 or too long, or modes too long or not well formed (8: an
+/// opcode and a uint32 each, 1 to 159; 0 ends them; 160 and up end what
+/// can be read, as OpenSSH's own parser stops there).
+fn terminal_request(r: &mut Reader) -> Option<Question> {
+    let term = core::str::from_utf8(r.string().ok()?).ok()?;
+    let (columns, rows, width, height) = (r.u32().ok()?, r.u32().ok()?, r.u32().ok()?, r.u32().ok()?);
+    let modes = r.string().ok()?;
+    r.end().ok()?;
+    if term.len() > TERM_MAX || modes.len() > MODES_MAX || !modes_well_formed(modes) {
+        return None;
+    }
+    Some(Question::Terminal { term: String::from(term), columns, rows, width, height, modes: modes.to_vec() })
+}
+
+/// Whether `modes` is RFC 4254 8's encoding: opcode, uint32 argument,
+/// ..., then TTY_OP_END (0) - or nothing at all, which clients send for
+/// "no modes".
+fn modes_well_formed(modes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < modes.len() {
+        match modes[at] {
+            0 => return true,
+            1..=159 if at + 5 <= modes.len() => at += 5,
+            160..=255 => return true,
+            _ => return false,
+        }
+    }
+    modes.is_empty()
 }
 
 /// An error as the server's side says it: lib.rs's `describe` speaks of

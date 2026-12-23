@@ -21,6 +21,10 @@
 
 #![cfg_attr(not(test), no_std)]
 
+// For the SSH pty (`pty`): its queues are as long as the client and the
+// shell make them, within its bounds. The crates this one uses have it.
+extern crate alloc;
+
 pub mod access;
 pub mod discipline;
 pub mod evdev;
@@ -32,6 +36,7 @@ pub mod kanji;
 pub mod keyboard;
 pub mod mousekeys;
 pub mod pointer;
+pub mod pty;
 pub mod serial;
 pub mod touch;
 pub mod usb;

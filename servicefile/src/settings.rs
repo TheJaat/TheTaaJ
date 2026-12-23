@@ -34,6 +34,57 @@ pub fn log_line(name: &str, value: &str) -> String {
     }
 }
 
+/// Guarded names (settings-guard-1): a change to one is refused on
+/// "settings.change" and taken only on "settings.admin", which only an
+/// administrator's session holds (the shell's, and the `setting`
+/// program it starts there). "settings.change" is also held by the
+/// terminal and the display (their zoom, layout, theme, screen-off time,
+/// reduce motion), which read untrusted input all the time - escape
+/// sequences, client windows: one broken by it must not be able to weaken
+/// the machine's log-in. Each prefix, and why:
+///
+/// - `ssh.`: the SSH server's policy. `ssh.admins` (U2, K185) lets
+///   administrators log in over SSH when `yes` (logind reads it); any
+///   later setting of the SSH server's goes under `ssh.` too.
+///
+/// A setting that weakens the log-in, keys, updates or the packet filter
+/// must be named under one of these, or this list given its prefix. The
+/// rest - every name in use besides `ssh.admins` (terminal.*, desktop.*,
+/// audio.volume, speech.*, power.*, test.*) - says how the machine looks,
+/// sounds or behaves for whoever is at it, and stays on settings.change.
+pub const GUARDED_PREFIXES: &[&str] = &["ssh."];
+
+/// Whether a change to `name` is taken only on "settings.admin"
+/// (GUARDED_PREFIXES).
+pub fn guarded(name: &str) -> bool {
+    GUARDED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The channel a request came on, for what it may change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// "settings": read and watch only.
+    Look,
+    /// "settings.change": any name but a guarded one.
+    Change,
+    /// "settings.admin": any name.
+    Admin,
+}
+
+/// Why a Set of `name` on `channel` is refused, or Ok if it may be made.
+/// The words are settingsd's answer, after REFUSED.
+pub fn may_set(channel: Channel, name: &str) -> Result<(), &'static str> {
+    match channel {
+        Channel::Look => Err("settings are changed on settings.change only"),
+        Channel::Change if guarded(name) => Err(GUARDED_REFUSAL),
+        Channel::Change | Channel::Admin => Ok(()),
+    }
+}
+
+/// settingsd's answer's text for a guarded name asked on settings.change:
+/// the `setting` program knows the refusal by it.
+pub const GUARDED_REFUSAL: &str = "guarded: changed in an administrator's session only (settings.admin)";
+
 /// `name=value`, split, if both are valid.
 pub fn split(text: &str) -> Option<(&str, &str)> {
     let (name, value) = text.split_once('=')?;

@@ -52,18 +52,53 @@ pub struct Stat {
     st_ctim: Time,
 }
 
-/// A number for the file at `path` (from the root): 64-bit FNV-1a of
-/// the path. A path is a file here - there are no hard links - so the
-/// same path always gives the same number, and different files
-/// different numbers unless two hashes collide. Never 0, which some
-/// programs take to mean "no file".
+/// A number for the file at `path` (from the root, every symbolic link
+/// on the way followed): FNV-1a of the path, 63 bits of it. For a file
+/// with one name the path is the file, so the same path always gives
+/// the same number, and different files different numbers unless two
+/// hashes collide. Never 0, which some programs take to mean "no file";
+/// never with the top bit, which `numbered` keeps for the service's own
+/// numbers.
 pub fn inode(path: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in path.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    hash.max(1)
+    (hash & !SERVICE_NUMBERED).max(1)
+}
+
+/// st_ino's top bit: the number is the file service's (`numbered`).
+const SERVICE_NUMBERED: u64 = 1 << 63;
+
+/// st_ino of what was found at `path` (from the root, every link on the
+/// way followed - `Files::metadata_reached`), which the service says is
+/// `file` (STAT's, k264-3; 0 for none): a file with more than one name
+/// (TaajFS's hard links, J109) by the service's number for it, the same
+/// whichever name reached it; anything else by `path`. So a symbolic
+/// link and what it leads to have one number, as on Linux - they had
+/// two, the names each was asked by, and os.path.samefile(link, target)
+/// said False. The two kinds never meet: the service's have the top bit
+/// set, the paths' never.
+pub fn numbered(path: &str, file: u64) -> u64 {
+    if file == 0 {
+        inode(path)
+    } else {
+        file | SERVICE_NUMBERED
+    }
+}
+
+/// st_dev of what was found under the mount at `mount` in the program's
+/// namespace (`Files::mount_of`; None, the root's files): 1 for the
+/// root's, as every file was before k264-3; another number for each
+/// mount - /tmp's files are another volume, of another service, and
+/// st_ino is only one volume's. Never 1, nor 2 (a shared memory object's,
+/// fstat). os.path.ismount then sees /tmp as a mount point, as on Linux.
+pub fn device(mount: Option<&str>) -> u64 {
+    match mount {
+        None => 1,
+        Some(at) => inode(&format!("dev:/{at}")).max(3),
+    }
 }
 
 /// The time a file's change stamp is told as: the stamp in seconds,
@@ -86,10 +121,10 @@ fn time_of(stamp: u64, time: u64) -> Time {
     Time { seconds: c_long::try_from(stamp.max(1)).unwrap_or(c_long::MAX), nanoseconds: 0 }
 }
 
-/// What STAT said of the file at `path` (J76: its owner, mode and
+/// What STAT said of the file found at `path` (J76: its owner, mode and
 /// times too, where the store keeps them - TaajFS version 8; else the
-/// defaults, as before).
-fn describe(path: &str, found: &Metadata) -> Stat {
+/// defaults, as before), on the device `device`.
+fn describe(path: &str, device: u64, found: &Metadata) -> Stat {
     let size = i64::try_from(found.size).unwrap_or(i64::MAX);
     let meta = found.meta;
     let modified = time_of(found.stamp, found.modified);
@@ -99,8 +134,8 @@ fn describe(path: &str, found: &Metadata) -> Stat {
         st_atim: or_modified(meta.accessed),
         st_mtim: modified,
         st_ctim: or_modified(meta.changed),
-        st_dev: 1,
-        st_ino: inode(path),
+        st_dev: device,
+        st_ino: numbered(path, found.file),
         st_nlink: u64::from(meta.links.max(1)),
         st_mode: meta.mode & 0o7777
             | match found.kind {
@@ -150,9 +185,11 @@ pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut St
         // SAFETY: the caller's promise.
         return unsafe { fstat(dirfd, out) };
     }
+    // Numbered by where it was found, links followed (k264-3): a link
+    // and what it leads to say one st_ino.
     let found = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
-        let found = place.files.metadata(&place.name, flags & AT_SYMLINK_NOFOLLOW == 0).map_err(reason)?;
-        Ok(describe(&place.shown, &found))
+        let (found, reached) = place.files.metadata_reached(&place.name, flags & AT_SYMLINK_NOFOLLOW == 0).map_err(reason)?;
+        Ok(describe(&place.whole(&reached), device(place.files.mount_of(&reached)), &found))
     });
     match found {
         Ok(status) => {
@@ -210,7 +247,9 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     // Either the answer at once, or the file to ask, once the table is
     // let go: the service may take its time.
     let found = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
-        Some(Open::File(file)) => Ok(Err(file.clone())),
+        // With the namespace, for st_dev: the file is locked only once
+        // the table is let go (a read may hold it long).
+        Some(Open::File(file)) => Ok(Err((file.clone(), state.files().cloned()))),
         Some(Open::PipeRead(_) | Open::PipeWrite(_)) => {
             Ok(Ok(Stat { st_dev: 1, st_ino: 1 + fd as u64, st_nlink: 1, st_mode: S_IFIFO | 0o600, st_blksize: 4096, ..Stat::default() }))
         }
@@ -226,10 +265,13 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     })
     .and_then(|found| match found {
         Ok(status) => Ok(status),
-        Err(file) => {
+        Err((file, namespace)) => {
             let file = file.lock();
             let found = file.file.metadata().map_err(reason)?;
-            Ok(describe(&file.path, &found))
+            // The path it was opened at, links followed (open_reached):
+            // the st_dev and st_ino stat of the same name says (k264-3).
+            let mount = namespace.as_deref().and_then(|files| files.mount_of(file.path.trim_start_matches('/')));
+            Ok(describe(&file.path, device(mount), &found))
         }
     });
     match found {
@@ -328,7 +370,15 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_in
     }
     let allowed = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
         place.files.stat(&place.name).map_err(reason)?;
-        if mode & W_OK != 0 && place.files.read_only().map_err(reason)? {
+        // Asked of the directory's own channel for a name from a
+        // directory descriptor (place.on): `place.files` is then the
+        // namespace with that channel beside it (k264-2), whose
+        // `read_only` would answer for the namespace's root.
+        let read_only = match place.on {
+            Some(channel) => taaj::files::Files::new(channel).read_only(),
+            None => place.files.read_only(),
+        };
+        if mode & W_OK != 0 && read_only.map_err(reason)? {
             return Err(EROFS);
         }
         Ok(())
@@ -431,6 +481,9 @@ pub struct Dir {
     /// for none. closedir closes it.
     fd: c_int,
     pub(crate) entries: Vec<(String, u8)>,
+    /// Each entry's file (LIST_IDS, k264-3), for d_ino: as many as
+    /// `entries`, or none (a listing, fs_query.h's: numbered by path).
+    ids: Vec<u64>,
     pub(crate) next: usize,
     pub(crate) entry: Dirent,
     /// A live query's (fs_query.h, J113): its changes, after the names
@@ -447,6 +500,7 @@ impl Dir {
             path,
             fd: -1,
             entries,
+            ids: Vec::new(),
             next: 0,
             entry: Dirent { d_ino: 0, d_off: 0, d_reclen: 0, d_type: 0, d_name: [0; 256] },
             live,
@@ -471,25 +525,37 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         // /proc/self is /proc/PID, which only this program knows (J66).
         let own = crate::at::own(&format!("/{}", files.resolve(name))).transpose()?;
         let name = own.as_deref().unwrap_or(name);
-        match files.stat(name).map_err(reason)? {
-            (Kind::Directory, _) => {}
-            (Kind::File | Kind::Symlink, _) => return Err(ENOTDIR),
+        // Where the links on the way led (k264-3): the entries' paths,
+        // which d_ino numbers them by, are as stat's of the same names.
+        let (found, reached) = files.metadata_reached(name, true).map_err(reason)?;
+        if found.kind != Kind::Directory {
+            return Err(ENOTDIR);
         }
         let mut entries = Vec::from([(String::from("."), DT_DIR), (String::from(".."), DT_DIR)]);
+        let mut ids = Vec::from([0, 0]);
+        // Listed with each file's number (LIST_IDS), where the service
+        // has one: d_ino is then what lstat's st_ino says of each name,
+        // a hard link's too (CPython's DirEntry.inode()).
         files
-            .list(name, |entry, kind, _size| {
+            .list_identified(&format!("/{reached}"), |entry, kind, _size, file| {
                 let kind = match kind {
                     Kind::Directory => DT_DIR,
                     Kind::Symlink => DT_LNK,
                     Kind::File => DT_REG,
                 };
                 entries.push((String::from(entry), kind));
+                ids.push(file);
             })
             .map_err(reason)?;
-        Ok((format!("/{}", files.resolve(name)), entries))
+        Ok((format!("/{reached}"), entries, ids))
     });
     match listed {
-        Ok((path, entries)) => Dir::listing(path, entries, None),
+        Ok((path, entries, ids)) => {
+            let dir = Dir::listing(path, entries, None);
+            // SAFETY: just made, and not yet anyone else's.
+            unsafe { (*dir).ids = ids };
+            dir
+        }
         Err(code) => fail_null(code),
     }
 }
@@ -506,6 +572,7 @@ pub unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
     let Some((name, kind)) = dir.entries.get(dir.next) else {
         return ptr::null_mut();
     };
+    let file = dir.ids.get(dir.next).copied().unwrap_or(0);
     dir.next += 1;
     let whole = match name.as_str() {
         "." => dir.path.clone(),
@@ -514,7 +581,7 @@ pub unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
         _ => format!("{}/{name}", dir.path),
     };
     let entry = &mut dir.entry;
-    entry.d_ino = inode(&whole);
+    entry.d_ino = numbered(&whole, file);
     entry.d_off = dir.next as i64;
     entry.d_reclen = core::mem::size_of::<Dirent>() as u16;
     entry.d_type = *kind;

@@ -31,6 +31,22 @@
 //! else was sealed with it. WaitUnlocked and State are answered as on
 //! keyring.admin, every other request refused.
 //!
+//! **keyring.host** (keyhost-1, K185 step 7, TheJat-WSL's T3 and T4):
+//! the machine's host keys, for the machine's sshd - which must sign with
+//! one and hold no other key, nor keyring.admin. On it a kept key of the
+//! system ring is opened or made only if it is named `host.*` and is an
+//! Ed25519 signing key (`keyring::host_key_allowed`), and the key so had
+//! answers only Sign, of at most 64 bytes, and Public. WaitUnlocked (for a
+//! host key's name, or none) and State are answered as on keyring.admin,
+//! so sshd can wait for the ring. Every message such a key signs - SSH's
+//! exchange hash H - is recorded with its tick for HOST_KEEP, and
+//! keyring.admin's `Fresh` says once whether given bytes are among them:
+//! logind's check that an SSH session id was signed by this machine's
+//! host key just now, which a proof replayed after logind's restart was
+//! not. The record is memory alone and bounded (`keyring::HostSigned`):
+//! a restarted keyd, or a record dropped when full, answers no - the
+//! check fails closed.
+//!
 //! Kept keys are sealed under a ring's master key, which nothing keeps but
 //! keyd's memory, while unlocked. Everything but the channels is the
 //! `keyring` crate, host-tested. Real secrets, through `crypto::Chosen`
@@ -122,6 +138,12 @@ const TPM_PROBE: u64 = u64::MAX - 3;
 /// keyring.volumes's (k184-rest-1). Like the others above, it has
 /// SESSION_BIT set: the loop names it before it asks for that bit.
 const VOLUMES: u64 = u64::MAX - 4;
+/// keyring.host's (keyhost-1), named before SESSION_BIT is asked for too.
+const HOST: u64 = u64::MAX - 5;
+/// How long a host key's signature is remembered for Fresh (keyhost-1,
+/// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
+/// exchange to the log-in), so a slow but real log-in is not refused.
+const HOST_KEEP: u64 = 120 * abi::TICKS_PER_SECOND;
 /// The PCRs the TPM's copy is sealed to: the firmware (0), Secure Boot's
 /// state (7), TheTaaJ's kernel as boot-4 measures it (9).
 const TPM_PCRS: [u8; 3] = [0, 7, 9];
@@ -257,6 +279,9 @@ enum Scope {
     /// keyring.volumes (k184-rest-1): the system ring's sealing keys, for
     /// a volume's master key alone.
     Volumes,
+    /// keyring.host (keyhost-1): the system ring's `host.*` signing keys,
+    /// for the machine's sshd alone.
+    Host,
 }
 
 /// A user's ring (users-4) and what keyd keeps for it: how many session
@@ -289,6 +314,14 @@ struct Key {
     /// Opened on keyring.volumes (k184-rest-1): it unseals a volume's
     /// wrapped master key and nothing else.
     volume_only: bool,
+    /// Opened or made on keyring.host (keyhost-1): it signs at most
+    /// HOST_SIGNED_MAX bytes, each recorded for Fresh, and gives its
+    /// public key; nothing else.
+    host_only: bool,
+    /// A kernel signing key (kernel-keyring-1): kept in the system ring by
+    /// a `kernel.` name (keyring::signs_memory), opened or made on
+    /// keyring.admin. Only such a key takes SignMemory.
+    memory_signer: bool,
 }
 
 /// Why the TPM's copy did not do what was asked (k182-3).
@@ -357,6 +390,8 @@ struct Keyd {
     /// Users' rings (users-4), and their session channels.
     users: Vec<UserRing>,
     sessions: Vec<Option<Session>>,
+    /// What keyring.host's keys signed lately, for Fresh (keyhost-1).
+    host_signed: keyring::HostSigned,
 }
 
 impl Keyd {
@@ -366,7 +401,7 @@ impl Keyd {
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
     /// holds as many keys as it may, or cannot listen to it.
-    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, volume_only: bool) -> Result<(), &'static str> {
+    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, volume_only: bool, host_only: bool) -> Result<(), &'static str> {
         if origin == Origin::Moment && self.keys.iter().flatten().filter(|key| key.origin == Origin::Moment).count() >= MOMENT_MAX {
             let _ = taaj::close(channel);
             return Err("keyd holds as many keys for the moment as it may");
@@ -389,7 +424,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, memory_signer: false });
         Ok(())
     }
 
@@ -624,6 +659,31 @@ impl Keyd {
             }
             return false;
         }
+        // keyring.host (keyhost-1): a host key opened or made, and the
+        // ring waited for or asked about; nothing else, and a key only by
+        // a host key's name and kind (below, and in Open and Make).
+        if scope == Scope::Host {
+            let why: Option<&[u8]> = match protocol::Request::decode(message) {
+                Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::State(_)) => None,
+                // Waiting for another key by name would say which keys
+                // are kept: keyring.admin's to know.
+                Some(protocol::Request::WaitUnlocked(protocol::WaitUnlocked { name })) if name.is_empty() || keyring::host_key_allowed(name, Kind::Sign) => None,
+                Some(protocol::Request::Open(protocol::Open { name })) if keyring::host_key_allowed(name, Kind::Sign) => None,
+                Some(protocol::Request::Make(protocol::Make { kind, name })) if Kind::from_u8(kind).is_some_and(|kind| keyring::host_key_allowed(name, kind)) => None,
+                Some(protocol::Request::WaitUnlocked(_) | protocol::Request::Open(_) | protocol::Request::Make(_)) => {
+                    Some(b"keyring.host opens, makes and waits for a host key alone: an Ed25519 signing key named host.*")
+                }
+                _ => Some(b"not a request on keyring.host: it opens or makes a host key, and waits for the ring, alone"),
+            };
+            if let Some(why) = why {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why);
+                if let Some(channel) = key_channel {
+                    let _ = taaj::close(channel);
+                }
+                return false;
+            }
+        }
         match protocol::Request::decode(message) {
             Some(protocol::Request::Ping(_)) => reply.push(OK),
             Some(protocol::Request::Version(_)) => {
@@ -642,7 +702,10 @@ impl Keyd {
                     (Some(_), None) => Err(Error::Locked),
                     (Some(kind), Some((ring, disk))) => ring.make_kept::<Chosen>(name, kind, disk, &mut TaajRandom).map(|secret| (kind, secret, origin)),
                 };
-                used_key = self.handed(made, key_channel, reply);
+                used_key = self.handed_as(made, key_channel, reply, scope);
+                if scope == Scope::Admin && reply.first() == Some(&OK) && keyring::signs_memory(name) {
+                    self.mark_memory_signer(key_channel);
+                }
                 if used_key && !name.is_empty() {
                     println!("[keyd] made {}, a {} key{}", name, Kind::from_u8(kind).map_or("?", Kind::name), Self::whose(scope));
                     woken = true;
@@ -702,9 +765,20 @@ impl Keyd {
                     None => Err(Error::Locked),
                 };
                 // keyring.volumes: a sealing key alone - a volume's slot is
-                // wrapped by one (the secret wiped by its drop).
-                let opened = opened.and_then(|(kind, secret, origin)| if volumes && kind != Kind::Seal { Err(Error::WrongKind) } else { Ok((kind, secret, origin)) });
-                used_key = self.handed_as(opened, key_channel, reply, volumes);
+                // wrapped by one (the secret wiped by its drop). keyring.host:
+                // an Ed25519 signing key alone, whatever its name says.
+                let host = scope == Scope::Host;
+                let opened = opened.and_then(|(kind, secret, origin)| {
+                    if (volumes && kind != Kind::Seal) || (host && kind != Kind::Sign) {
+                        Err(Error::WrongKind)
+                    } else {
+                        Ok((kind, secret, origin))
+                    }
+                });
+                used_key = self.handed_as(opened, key_channel, reply, scope);
+                if scope == Scope::Admin && reply.first() == Some(&OK) && keyring::signs_memory(name) {
+                    self.mark_memory_signer(key_channel);
+                }
             }
             Some(protocol::Request::List(_)) if keeps => match self.parts(scope).map(|(ring, disk)| ring.names(disk)) {
                 Some(Ok(names)) => {
@@ -765,6 +839,15 @@ impl Keyd {
                     None => reply.push(REFUSED),
                 }
             }
+            // logind-2 (K185 step 6): a log-in from another machine joins
+            // an unlocked ring; it has no password to unlock one.
+            Some(protocol::Request::Join(protocol::Join { user })) if admin => match key_channel {
+                Some(channel) => {
+                    used_key = true;
+                    self.join(user, channel, reply);
+                }
+                None => reply.push(REFUSED),
+            },
             Some(protocol::Request::TpmSeal(_)) if admin => match self.tpm_seal() {
                 Ok(()) => {
                     println!("[keyd] the ring's master key sealed to the TPM (PCRs 0, 7, 9)");
@@ -799,6 +882,17 @@ impl Keyd {
             Some(protocol::Request::Retire(protocol::Retire { user })) if admin => self.retire(user, reply),
             Some(protocol::Request::WrapVolume(protocol::WrapVolume { volume, master })) if admin => self.wrap_volume(volume, master, reply),
             Some(protocol::Request::UnwrapVolume(protocol::UnwrapVolume { volume, wrapped })) if admin || scope == Scope::Volumes => self.unwrap_volume(volume, wrapped, reply),
+            // keyhost-1 (K185 step 7, T4): logind's question - did a host
+            // key sign this SSH session id just now? Yes once.
+            Some(protocol::Request::Fresh(protocol::Fresh { h })) if admin => {
+                if h.is_empty() || h.len() > keyring::HOST_SIGNED_MAX {
+                    reply.push(status(Error::Length));
+                } else if self.host_signed.fresh(h, taaj::ticks()) {
+                    reply.push(OK);
+                } else {
+                    reply.push(NO_SUCH);
+                }
+            }
             Some(_) => {
                 reply.push(REFUSED);
                 reply.extend_from_slice(match scope {
@@ -807,6 +901,7 @@ impl Keyd {
                     Scope::User(_) => b"not a request on a session's keyring: its ring is unlocked and locked with the session",
                     // Refused above already.
                     Scope::Volumes => b"not a request on keyring.volumes",
+                    Scope::Host => b"not a request on keyring.host",
                 });
             }
             None => reply.push(REFUSED),
@@ -941,6 +1036,36 @@ impl Keyd {
         }
     }
 
+    /// Join (logind-2, K185 step 6): `channel` made one more session
+    /// channel to user `number`'s ring, only while it is unlocked - else
+    /// closed, and LOCKED (or NO_SUCH if they have no ring). No password
+    /// is asked, so nothing here unlocks: a ring is joined only while
+    /// someone who did type it still holds it, and it stays unlocked
+    /// while either channel is held (drop_session counts them).
+    fn join(&mut self, number: u32, channel: Handle, reply: &mut Vec<u8>) {
+        let unlocked = self.users.iter().any(|user| user.number == number && user.ring.is_unlocked());
+        if !unlocked {
+            let _ = taaj::close(channel);
+            match Ring::of_user(number).exists(&mut self.disk) {
+                Ok(true) => reply.push(LOCKED),
+                Ok(false) => reply.push(NO_SUCH),
+                Err(error) => reply.push(status(error)),
+            }
+            return;
+        }
+        match self.add_session(channel, number) {
+            Ok(()) => {
+                println!("[keyd] user {number}'s session: joined their unlocked ring");
+                reply.push(OK);
+            }
+            // add_session closed it.
+            Err(why) => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why.as_bytes());
+            }
+        }
+    }
+
     /// Rewrap (users-4): user `number`'s ring wrapped under `password`,
     /// while a session of theirs holds it unlocked.
     fn rewrap(&mut self, number: u32, password: &[u8], reply: &mut Vec<u8>) {
@@ -1053,18 +1178,29 @@ impl Keyd {
     /// A made, opened or derived key handed out on `channel`, and the
     /// answer said: whether the channel is now the key's.
     fn handed(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>) -> bool {
-        self.handed_as(made, channel, reply, false)
+        self.handed_as(made, channel, reply, Scope::Plain)
     }
 
-    /// As `handed`, the key marked as a volume's alone if `volume_only`
-    /// (opened on keyring.volumes).
-    fn handed_as(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>, volume_only: bool) -> bool {
+    /// The key just handed out on `channel` (kernel-keyring-1) takes
+    /// SignMemory: one of the system ring's kernel signing keys, had on
+    /// keyring.admin.
+    fn mark_memory_signer(&mut self, channel: Option<Handle>) {
+        let Some(channel) = channel else { return };
+        if let Some(key) = self.keys.iter_mut().flatten().find(|key| key.channel == channel && key.origin == Origin::System) {
+            key.memory_signer = true;
+        }
+    }
+
+    /// As `handed`, the key marked by the narrow channel it was had on:
+    /// a volume's alone on keyring.volumes, a host key's alone on
+    /// keyring.host (keyhost-1).
+    fn handed_as(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>, scope: Scope) -> bool {
         let Some(channel) = channel else {
             reply.push(REFUSED);
             return false;
         };
         match made {
-            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin, volume_only) {
+            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin, scope == Scope::Volumes, scope == Scope::Host) {
                 Ok(()) => {
                     reply.push(OK);
                     reply.push(kind as u8);
@@ -1087,7 +1223,7 @@ impl Keyd {
     /// A request on the channel of the key in slot `index`.
     fn use_key(&mut self, index: usize, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) {
         let Some(key) = self.keys[index].as_ref() else { return };
-        let (kind, origin) = (key.kind, key.origin);
+        let (kind, origin, host_only) = (key.kind, key.origin, key.host_only);
         let new_channel = handles.get(1).copied();
         // Opened on keyring.volumes (k184-rest-1): Unseal with a volume's
         // AAD, and Describe; nothing else, so mnt cannot open what else
@@ -1106,6 +1242,58 @@ impl Keyd {
                 }
                 return;
             }
+        }
+        // Had on keyring.host (keyhost-1): Sign and Public alone. Sign of
+        // at most HOST_SIGNED_MAX bytes - an exchange hash, recorded below
+        // for Fresh; a longer message is no exchange hash, so not signed
+        // (a record keyd could not keep would make Fresh lie).
+        if host_only {
+            let refused: Option<(u8, &[u8])> = match protocol::Request::decode(message) {
+                Some(protocol::Request::Sign(protocol::Sign { data })) if data.is_empty() || data.len() > keyring::HOST_SIGNED_MAX => {
+                    Some((status(Error::Length), b"a host key signs 1 to 64 bytes: an exchange hash"))
+                }
+                Some(protocol::Request::Sign(_) | protocol::Request::Public(_)) => None,
+                _ => Some((REFUSED, b"a key had on keyring.host signs an exchange hash and gives its public key alone")),
+            };
+            if let Some((code, why)) = refused {
+                reply.push(code);
+                reply.extend_from_slice(why);
+                if let Some(channel) = new_channel {
+                    let _ = taaj::close(channel);
+                }
+                return;
+            }
+        }
+        // SignMemory (kernel-keyring-1): a kernel signing key's signature of
+        // a memory object's first `length` bytes. `new_channel` is the
+        // object here, closed whatever the answer.
+        if let Some(protocol::Request::SignMemory(protocol::SignMemory { length })) = protocol::Request::decode(message) {
+            let answer = if kind != Kind::Sign {
+                Err((status(Error::WrongKind), &b""[..]))
+            } else if !key.memory_signer {
+                Err((REFUSED, &b"SignMemory is a kernel signing key's: kept in the system ring as kernel.*, had on keyring.admin"[..]))
+            } else {
+                match new_channel {
+                    Some(memory) => copied(memory, length),
+                    None => Err((REFUSED, &b"no memory object to sign"[..])),
+                }
+            };
+            if let Some(memory) = new_channel {
+                let _ = taaj::close(memory);
+            }
+            match answer {
+                Ok(copy) => {
+                    let signature = keyring::sign::<Chosen>(&key.secret, &copy);
+                    println!("[keyd] signed {} bytes with a kernel signing key", copy.len());
+                    reply.push(OK);
+                    reply.extend_from_slice(&signature);
+                }
+                Err((code, why)) => {
+                    reply.push(code);
+                    reply.extend_from_slice(why);
+                }
+            }
+            return;
         }
         let result: Result<Vec<u8>, Error> = match protocol::Request::decode(message) {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
@@ -1149,6 +1337,18 @@ impl Keyd {
         if let Some(channel) = new_channel {
             let _ = taaj::close(channel);
         }
+        // A host key's signature remembered for Fresh (keyhost-1), only
+        // once it is made: it is what sshd sends the client.
+        if host_only && result.is_ok() {
+            if let Some(protocol::Request::Sign(protocol::Sign { data })) = protocol::Request::decode(message) {
+                let dropped = self.host_signed.dropped;
+                self.host_signed.record(data, taaj::ticks());
+                // Said once: a flood of signatures must not fill the log.
+                if dropped == 0 && self.host_signed.dropped > 0 {
+                    println!("[keyd] keyring.host: {} signatures in {} s - the oldest forgotten, so its log-in will be refused", keyring::HOST_RECORDS, HOST_KEEP / abi::TICKS_PER_SECOND);
+                }
+            }
+        }
         match result {
             Ok(mut bytes) => {
                 reply.push(OK);
@@ -1172,6 +1372,39 @@ fn gone(answer: Handle) -> bool {
     matches!(taaj::poll(&[answer]), Ok(Some(_))) && taaj::receive(answer, &mut nothing, &mut []).is_err()
 }
 
+/// SignMemory's message (kernel-keyring-1): the first `length` bytes of
+/// `memory`, copied into keyd's own memory - and only the copy is
+/// signed. Never sign from the client's object itself: Ed25519 reads
+/// its message twice (the nonce r = H(prefix || M), then k = H(R || A ||
+/// M)), and a client that still holds the object writable could change
+/// M between those reads. Two signatures with the same r and different
+/// k give the secret away: a = (S1 - S2) / (k1 - k2). A read-only
+/// mapping here would not stop it - the client's own mapping is still
+/// writable. A copy is one message, whatever the client does after.
+/// LENGTH for 0 bytes, more than SIGN_MEMORY_MAX, or past the object's
+/// end; REFUSED for a handle keyd cannot read as memory, or no room.
+fn copied(memory: Handle, length: u64) -> Result<Vec<u8>, (u8, &'static [u8])> {
+    if length == 0 || length > keyring::SIGN_MEMORY_MAX {
+        return Err((status(Error::Length), b"SignMemory signs 1 byte to 64 MiB"));
+    }
+    match taaj::memory_size(memory) {
+        Ok(size) if size >= length => {}
+        Ok(_) => return Err((status(Error::Length), b"past the memory object's end")),
+        Err(_) => return Err((REFUSED, b"not a memory object keyd may read")),
+    }
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(length as usize).is_err() {
+        return Err((REFUSED, b"no room in keyd for a copy that long"));
+    }
+    copy.resize(length as usize, 0);
+    for (n, piece) in copy.chunks_mut(abi::MEMORY_COPY_MAX as usize).enumerate() {
+        if taaj::memory_read_or_map(memory, n as u64 * abi::MEMORY_COPY_MAX, piece).is_err() {
+            return Err((REFUSED, b"not a memory object keyd may read"));
+        }
+    }
+    Ok(copy)
+}
+
 fn main() -> i64 {
     let (Some(requests), Some(admin), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[keyd] started without its channels");
@@ -1193,6 +1426,7 @@ fn main() -> i64 {
         waiters: Vec::with_capacity(WAITERS_MAX),
         users: Vec::with_capacity(USERS_MAX),
         sessions: Vec::with_capacity(SESSIONS_MAX),
+        host_signed: keyring::HostSigned::new(HOST_KEEP),
     };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
@@ -1206,6 +1440,11 @@ fn main() -> i64 {
     let volumes = taaj::startup_handle(5);
     if let Some(channel) = volumes {
         keyd.bind(channel, VOLUMES);
+    }
+    // keyring.host (keyhost-1): handle 6, if keyd.service grants it.
+    let host = taaj::startup_handle(6);
+    if let Some(channel) = host {
+        keyd.bind(channel, HOST);
     }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
@@ -1262,7 +1501,7 @@ fn main() -> i64 {
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which & SESSION_BIT != 0;
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
                 REQUESTS => (requests, Scope::Plain),
                 ADMIN => (admin, Scope::Admin),
@@ -1272,6 +1511,10 @@ fn main() -> i64 {
                 },
                 VOLUMES => match volumes {
                     Some(channel) => (channel, Scope::Volumes),
+                    None => continue,
+                },
+                HOST => match host {
+                    Some(channel) => (channel, Scope::Host),
                     None => continue,
                 },
                 // A user's session channel (users-4), if still the one.
@@ -1300,14 +1543,14 @@ fn main() -> i64 {
                 // keyring.volumes: every sender gone (init's and its
                 // clients'), it is not listened to again. Any other error
                 // is the request's, retried below as the others' are.
-                Err(taaj::Error::PeerClosed) if which == VOLUMES => continue,
+                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST => continue,
                 // A session's holder let go (it ended): the user's ring
                 // locked if it was their last.
                 Err(_) if session => {
                     keyd.drop_session(slot);
                     continue;
                 }
-                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES => {
+                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST => {
                     keyd.drop_key(slot);
                     continue;
                 }
@@ -1323,6 +1566,7 @@ fn main() -> i64 {
                         let on = match which {
                             ADMIN => "keyring.admin",
                             VOLUMES => "keyring.volumes",
+                            HOST => "keyring.host",
                             _ => "keyring",
                         };
                         println!("[keyd] a request on {on} could not be received: {error:?}");
@@ -1336,7 +1580,7 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || session => {
+                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || session => {
                         // Kept to be answered later (WaitUnlocked).
                         if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
@@ -1365,7 +1609,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN | HIBERNATE | VOLUMES => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST => keyd.bind(channel, which),
                 _ if session => {
                     if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
                         keyd.bind(channel, which);

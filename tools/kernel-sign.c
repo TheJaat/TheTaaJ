@@ -15,6 +15,19 @@
  *   kernel-sign sign KEY FILE         writes FILE.sig
  *   kernel-sign check KEY.pub FILE    exit 0 if FILE.sig is FILE's, by KEY
  *
+ * On TheTaaJ, the key can instead be one keyd keeps (kernel-keyring-1,
+ * M4): made by keyd, kept in the system ring under NAME ("kernel." and
+ * more), never on a disk - the program must be given "keyring.admin",
+ * and the ring be unlocked (libc's taaj/keys.h):
+ *
+ *   kernel-sign keygen --keyring NAME [KEY.pub]
+ *                                     the key made in keyd if there is
+ *                                     none; its public key in KEY.pub
+ *   kernel-sign header --keyring NAME OUT.h
+ *   kernel-sign sign --keyring NAME FILE
+ *                                     FILE.sig, the same bytes as `sign
+ *                                     KEY FILE` writes with that key
+ *
  * FILE.sig is 72 bytes: "TAAJSIG1", then the 64-byte signature. The
  * magic lets a later format be told apart.
  *
@@ -29,6 +42,15 @@
 
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
+
+/* The keyring forms where TheTaaJ's libc is (its taaj/keys.h): not on
+ * the build machine, whose kernel-sign has the key's file alone. */
+#if defined(__has_include)
+#if __has_include(<taaj/keys.h>)
+#include <taaj/keys.h>
+#define KEYRING 1
+#endif
+#endif
 
 #define MAGIC "TAAJSIG1"
 #define MAGIC_SIZE 8
@@ -100,19 +122,17 @@ static int read_secret(const char *key, unsigned char secret[64])
     return 0;
 }
 
-static int header(const char *key, const char *out)
+/* kernel-key.h for the loader, from the public key. */
+static int write_header(const unsigned char public_key[32], const char *out)
 {
-    unsigned char secret[64];
-    if (read_secret(key, secret) != 0) return 1;
     char text[1024];
     int n = snprintf(text, sizeof text,
                      "/* The kernel's public key (K107), written by tools/kernel-sign.c from the\n"
                      " * build's key: TheTaaJBoot checks each kernel's signature with it. */\n"
                      "static const unsigned char TaajKernelKey[32] = {");
     for (int i = 0; i < 32; i++)
-        n += snprintf(text + n, sizeof text - (size_t)n, "%s0x%02x", i == 0 ? "\n    " : i % 8 ? ", " : ",\n    ", secret[32 + i]);
+        n += snprintf(text + n, sizeof text - (size_t)n, "%s0x%02x", i == 0 ? "\n    " : i % 8 ? ", " : ",\n    ", public_key[i]);
     n += snprintf(text + n, sizeof text - (size_t)n, "\n};\n");
-    crypto_wipe(secret, sizeof secret);
     /* Unchanged: not written, so the loader is not rebuilt for nothing. */
     size_t old_size;
     unsigned char *old = slurp(out, &old_size);
@@ -120,6 +140,23 @@ static int header(const char *key, const char *out)
     free(old);
     if (same) return 0;
     return spill(out, text, (size_t)n, 0) == 0 ? 0 : fail("cannot write", out);
+}
+
+static int header(const char *key, const char *out)
+{
+    unsigned char secret[64];
+    if (read_secret(key, secret) != 0) return 1;
+    int done = write_header(secret + 32, out);
+    crypto_wipe(secret, sizeof secret);
+    return done;
+}
+
+/* FILE.sig from its signature: the magic, then the 64 bytes. */
+static int write_signature(const char *file, const unsigned char signature[MAGIC_SIZE + 64])
+{
+    char sig[4096];
+    if (snprintf(sig, sizeof sig, "%s.sig", file) >= (int)sizeof sig) return fail("name too long", file);
+    return spill(sig, signature, MAGIC_SIZE + 64, 0) == 0 ? 0 : fail("cannot write", sig);
 }
 
 static int sign(const char *key, const char *file)
@@ -137,10 +174,53 @@ static int sign(const char *key, const char *file)
     crypto_wipe(secret, sizeof secret);
     free(bytes);
     if (!good) return fail("the signature made does not check", file);
-    char sig[4096];
-    if (snprintf(sig, sizeof sig, "%s.sig", file) >= (int)sizeof sig) return fail("name too long", file);
-    return spill(sig, signature, sizeof signature, 0) == 0 ? 0 : fail("cannot write", sig);
+    return write_signature(file, signature);
 }
+
+#ifdef KEYRING
+/* keyd's answer, said: errno as taaj/keys.h gives it. */
+static int keyring_fail(const char *what, const char *name)
+{
+    perror("kernel-sign: keyd");
+    return fail(what, name);
+}
+
+static int keygen_keyring(const char *name, const char *pub)
+{
+    unsigned char public_key[32];
+    if (taaj_kernel_key(name, 1, public_key) != 0) return keyring_fail("no kernel signing key in keyd by that name", name);
+    if (pub && spill(pub, public_key, sizeof public_key, 0) != 0) return fail("cannot write", pub);
+    return 0;
+}
+
+static int header_keyring(const char *name, const char *out)
+{
+    unsigned char public_key[32];
+    if (taaj_kernel_key(name, 0, public_key) != 0) return keyring_fail("no kernel signing key in keyd by that name", name);
+    return write_header(public_key, out);
+}
+
+static int sign_keyring(const char *name, const char *file)
+{
+    unsigned char public_key[32], signature[MAGIC_SIZE + 64];
+    if (taaj_kernel_key(name, 0, public_key) != 0) return keyring_fail("no kernel signing key in keyd by that name", name);
+    size_t size;
+    unsigned char *bytes = slurp(file, &size);
+    if (!bytes) return fail("cannot read", file);
+    memcpy(signature, MAGIC, MAGIC_SIZE);
+    int made = taaj_kernel_sign(name, bytes, size, signature + MAGIC_SIZE) == 0;
+    if (!made) {
+        free(bytes);
+        return keyring_fail("keyd did not sign", file);
+    }
+    /* Checked here too, with the key's public half, before it is written:
+     * what keyd signed is what this file holds. */
+    int good = crypto_ed25519_check(signature + MAGIC_SIZE, public_key, bytes, size) == 0;
+    free(bytes);
+    if (!good) return fail("the signature keyd made does not check", file);
+    return write_signature(file, signature);
+}
+#endif
 
 static int check(const char *pub, const char *file)
 {
@@ -166,6 +246,15 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "header") == 0) return header(argv[2], argv[3]);
     if (argc == 4 && strcmp(argv[1], "sign") == 0) return sign(argv[2], argv[3]);
     if (argc == 4 && strcmp(argv[1], "check") == 0) return check(argv[2], argv[3]);
+#ifdef KEYRING
+    if (argc >= 4 && argc <= 5 && strcmp(argv[1], "keygen") == 0 && strcmp(argv[2], "--keyring") == 0)
+        return keygen_keyring(argv[3], argc == 5 ? argv[4] : NULL);
+    if (argc == 5 && strcmp(argv[1], "header") == 0 && strcmp(argv[2], "--keyring") == 0) return header_keyring(argv[3], argv[4]);
+    if (argc == 5 && strcmp(argv[1], "sign") == 0 && strcmp(argv[2], "--keyring") == 0) return sign_keyring(argv[3], argv[4]);
+    fprintf(stderr, "usage: kernel-sign keygen KEY | header KEY OUT.h | sign KEY FILE | check KEY.pub FILE\n"
+                    "       kernel-sign keygen --keyring NAME [KEY.pub] | header --keyring NAME OUT.h | sign --keyring NAME FILE\n");
+#else
     fprintf(stderr, "usage: kernel-sign keygen KEY | header KEY OUT.h | sign KEY FILE | check KEY.pub FILE\n");
+#endif
     return 2;
 }

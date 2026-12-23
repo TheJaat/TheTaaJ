@@ -1,2 +1,7 @@
 # setting: it reads, changes and watches the machine's settings (K150).
 uses settings from settings.change
+# And the guarded ones (settings-guard-1: ssh.admins): settings.admin,
+# which the shell has only in an administrator's session - in a user's
+# session it is left out, as everything the session lacks is, and
+# `setting` uses "settings" alone.
+uses settings.admin

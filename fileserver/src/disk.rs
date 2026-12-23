@@ -303,6 +303,22 @@ impl<D: BlockDevice> DiskStore<D> {
         }
     }
 
+    /// Which file the inode-table number `number` is at `path` (J109,
+    /// `identity`): the number itself in the live tree; in a clone
+    /// (j114-rest-1), the number in the clone's own table with the
+    /// clone's place among those asked about above it - never a live
+    /// file's, nor another clone's. Never 0: numbers are from 1.
+    fn numbered(&mut self, path: &str, number: u32) -> u64 {
+        match place(path) {
+            Place::Clone { name, .. } => {
+                let next = self.clone_ids.len() as u64 + 1;
+                let id = *self.clone_ids.entry(String::from(name)).or_insert(next);
+                id << 32 | u64::from(number)
+            }
+            _ => u64::from(number),
+        }
+    }
+
     /// `on`, for a change: refused while the disk rests (`changed`).
     fn on_changed<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         self.changed()?;
@@ -363,6 +379,13 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         from: usize,
         each: &mut dyn FnMut(&str, Kind, u64) -> bool,
     ) -> Result<(), Status> {
+        self.list_identified(directory, from, &mut |name, kind, size, _| each(name, kind, size))
+    }
+
+    /// `list`, with each file's `identity` - its number in the inode table
+    /// where it has one (J109), read with the directory (`FileInfo`'s
+    /// `number`): no walk per name.
+    fn list_identified(&mut self, directory: &str, from: usize, each: &mut dyn FnMut(&str, Kind, u64, u64) -> bool) -> Result<(), Status> {
         // On disk, a directory is in the order things were made; the
         // protocol promises name order, so that paging is stable.
         let directory = check_directory(directory)?;
@@ -371,7 +394,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             let mut clones = self.volume.clone_times().map_err(status)?;
             clones.sort();
             for (name, _) in clones.iter().skip(from) {
-                if !each(name, Kind::Directory, 0) {
+                if !each(name, Kind::Directory, 0, 0) {
                     break;
                 }
             }
@@ -385,7 +408,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
         for file in files.iter().skip(from) {
-            if !each(&file.name, kind(file), file.size) {
+            let identity = if file.number == 0 { 0 } else { self.numbered(directory, file.number) };
+            if !each(&file.name, kind(file), file.size, identity) {
                 break;
             }
         }
@@ -434,7 +458,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<crate::StatAll, Status> {
         let path = check_directory(path)?;
         if place(path) == Place::Clones {
-            return Ok(crate::StatAll { kind: Kind::Directory, size: 0, stamp: 0, time: 0, meta: CLONES_META });
+            return Ok(crate::StatAll { kind: Kind::Directory, size: 0, stamp: 0, time: 0, meta: CLONES_META, file: 0 });
         }
         let meta = self.on(path, |v, path| v.metadata(path))?;
         let kind = kind_of(meta.kind);
@@ -442,7 +466,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Err(Status::Link);
         }
         let directory = kind == Kind::Directory;
+        // Which file, from the same walk (`Volume::metadata`'s number):
+        // what `identity` says, without walking the path again.
+        let file = if meta.number == 0 { 0 } else { self.numbered(path, meta.number) };
         Ok(crate::StatAll {
+            file,
             kind,
             size: meta.size,
             stamp: if directory { 0 } else { meta.stamp },
@@ -552,15 +580,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// file's, nor another clone's.
     fn identity(&mut self, path: &str) -> Option<u64> {
         let path = check_directory(path).ok()?;
-        let number = u64::from(self.on(path, |v, path| v.link_number(path)).ok().flatten()?);
-        match place(path) {
-            Place::Clone { name, .. } => {
-                let next = self.clone_ids.len() as u64 + 1;
-                let id = *self.clone_ids.entry(String::from(name)).or_insert(next);
-                Some(id << 32 | number)
-            }
-            _ => Some(number),
-        }
+        let number = self.on(path, |v, path| v.link_number(path)).ok().flatten()?;
+        Some(self.numbered(path, number))
     }
 
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
@@ -997,6 +1018,78 @@ pub(crate) mod tests {
         DiskStore::mount(device).unwrap()
     }
 
+    /// Each entry of `directory` as LIST_IDS lists it: name and file.
+    fn listed_ids(store: &mut DiskStore<MemDevice>, directory: &str) -> Vec<(String, u64)> {
+        let mut listed = Vec::new();
+        store
+            .list_identified(directory, 0, &mut |name, _, _, file| {
+                listed.push((String::from(name), file));
+                true
+            })
+            .unwrap();
+        listed
+    }
+
+    /// k264-3: STAT's `file` and LIST_IDS's numbers say which file a name
+    /// is - the same for each name of a file with two (J109), whatever
+    /// was done to it since; 0 for one with a single name, a directory,
+    /// a symbolic link, which their paths number - and both say the
+    /// same, so readdir's d_ino is stat's st_ino. From one walk each.
+    #[test]
+    fn each_name_of_a_file_says_the_same_file() {
+        let mut s = fresh();
+        s.make_directory("d").unwrap();
+        s.write("d/a", 0, b"one").unwrap();
+        s.write("lone", 0, b"one name").unwrap();
+        s.link("d/a", "b").unwrap();
+        s.symlink("l", b"d/a").unwrap();
+        let file = |s: &mut DiskStore<MemDevice>, path: &str| s.stat_all(path, false).unwrap().file;
+        let a = file(&mut s, "d/a");
+        assert_ne!(a, 0, "a file with two names is numbered");
+        assert_eq!(file(&mut s, "b"), a, "its other name, the same");
+        assert_eq!(s.identity("b"), Some(a), "as `identity` says (locks)");
+        assert_eq!((file(&mut s, "lone"), file(&mut s, "d"), file(&mut s, "l")), (0, 0, 0), "one name, a directory, a link");
+        assert_eq!(s.stat_all("l", true), Err(Status::Link), "followed by the client");
+        // Changed through one name: still the same file, at both.
+        s.write("b", 0, b"changed").unwrap();
+        s.set_mode("d/a", 0o600).unwrap();
+        assert_eq!((file(&mut s, "d/a"), file(&mut s, "b")), (a, a));
+        // Listed: the same numbers.
+        assert_eq!(listed_ids(&mut s, ""), [(String::from("b"), a), (String::from("d"), 0), (String::from("l"), 0), (String::from("lone"), 0)]);
+        assert_eq!(listed_ids(&mut s, "d"), [(String::from("a"), a)]);
+        // A second file with two names: another number.
+        s.link("lone", "lone2").unwrap();
+        let lone = file(&mut s, "lone");
+        assert!(lone != 0 && lone != a);
+        assert_eq!(file(&mut s, "lone2"), lone);
+        // After a remount, the same.
+        let mut s = remount(s);
+        assert_eq!((file(&mut s, "d/a"), file(&mut s, "b"), file(&mut s, "lone2")), (a, a, lone));
+        // STAT's answer carries it (version 3), and LIST with LIST_IDS.
+        let mut message = [0u8; crate::protocol::MESSAGE_MAX];
+        let mut reply = [0u8; crate::protocol::MESSAGE_MAX];
+        let length = crate::protocol::Request::new(crate::protocol::STAT, "b", 0).encode(&mut message).unwrap();
+        let n = crate::serve(&mut s, crate::Access::ReadOnly, &message[..length], &mut reply);
+        assert_eq!(n, 1 + crate::protocol::STAT_SIZE);
+        assert_eq!(crate::protocol::file(&reply[1..n]), a);
+        let request = crate::protocol::Request { op: crate::protocol::LIST, name: "", number: 0, data: &[crate::protocol::LIST_IDS] };
+        let length = request.encode(&mut message).unwrap();
+        let n = crate::serve(&mut s, crate::Access::ReadOnly, &message[..length], &mut reply);
+        assert_eq!(reply[1], 0, "LIST_IDS's layout: a 0 byte first");
+        let listed: Vec<(&str, u64)> = crate::protocol::entries_identified(&reply[1..n]).map(|(name, _, _, file)| (name, file)).collect();
+        assert_eq!(listed, [("b", a), ("d", 0), ("l", 0), ("lone", lone), ("lone2", lone)]);
+        // Without it, version 2's layout: no 0 byte, no numbers.
+        let length = crate::protocol::Request::new(crate::protocol::LIST, "", 0).encode(&mut message).unwrap();
+        let n = crate::serve(&mut s, crate::Access::ReadOnly, &message[..length], &mut reply);
+        assert_ne!(reply[1], 0);
+        assert_eq!(crate::protocol::entries_identified(&reply[1..n]).map(|(_, _, _, file)| file).collect::<Vec<_>>(), [0; 5]);
+        assert_eq!(crate::protocol::entries(&reply[1..n]).count(), 5);
+        // Past the end, with LIST_IDS: an empty payload, the end.
+        let request = crate::protocol::Request { op: crate::protocol::LIST, name: "", number: 5, data: &[crate::protocol::LIST_IDS] };
+        let length = request.encode(&mut message).unwrap();
+        assert_eq!(crate::serve(&mut s, crate::Access::ReadOnly, &message[..length], &mut reply), 1);
+    }
+
     /// As if the machine rebooted: only what reached the disk is left.
     fn remount(store: DiskStore<MemDevice>) -> DiskStore<MemDevice> {
         DiskStore::mount(store.into_device()).unwrap()
@@ -1090,7 +1183,8 @@ pub(crate) mod tests {
             return Err(Status::Link);
         }
         let (stamp, time, meta) = (store.stamp(path)?, store.time(path)?, store.metadata(path)?);
-        Ok(crate::StatAll { kind, size, stamp, time, meta })
+        let file = store.identity(path).unwrap_or(0);
+        Ok(crate::StatAll { kind, size, stamp, time, meta, file })
     }
 
     /// smallfiles-2: DiskStore's STAT from one walk of the path answers
@@ -1332,6 +1426,38 @@ pub(crate) mod tests {
         assert_eq!(s.size("gap"), Ok(0));
         s.truncate("new", 3).unwrap();
         assert_eq!(contents(&mut remount(s), "new"), b"\0\0\0");
+    }
+
+    /// A file grown by truncate is sparse (selfbuild-5): ftruncate - std's
+    /// `File::set_len` - on TheTaaJ makes holes, not blocks of zeros, so
+    /// tfstool's mkfs on TheTaaJ makes a 128 MiB run disk without taking
+    /// 128 MiB, as on the host. Here an image as big as the whole volume
+    /// (the most a file may be on version 8 and later: `max_file_size`,
+    /// holes or not - one block more is TooBig), then one block written in
+    /// its middle, as tfstool writes.
+    #[test]
+    fn a_file_grown_by_truncate_takes_no_blocks_for_its_zeros() {
+        const BLOCK_SIZE: usize = taajfs::format::BLOCK_SIZE;
+        let mut s = fresh();
+        let free = s.free_blocks();
+        let image = u64::from(BLOCKS) * BLOCK_SIZE as u64;
+        assert_eq!(s.truncate("too.img", image + 1), Err(Status::TooBig));
+        s.truncate("disk.img", image).unwrap();
+        assert_eq!(s.size("disk.img"), Ok(image));
+        let made = free - s.free_blocks();
+        assert!(made < 8, "a grown file of {BLOCKS} blocks took {made} of the {free} free");
+        let block = [0x5Au8; BLOCK_SIZE];
+        let middle = image / 2;
+        s.write("disk.img", middle, &block).unwrap();
+        let written = free - s.free_blocks();
+        assert!(written < made + 4, "one block written took {} blocks", written - made);
+        let mut s = remount(s);
+        assert_eq!(s.size("disk.img"), Ok(image));
+        let mut out = vec![0xFFu8; 3 * BLOCK_SIZE];
+        assert_eq!(s.read("disk.img", middle - BLOCK_SIZE as u64, &mut out), Ok(3 * BLOCK_SIZE));
+        assert!(out[..BLOCK_SIZE].iter().all(|&b| b == 0), "the hole before reads as zeros");
+        assert_eq!(&out[BLOCK_SIZE..2 * BLOCK_SIZE], &block[..]);
+        assert!(out[2 * BLOCK_SIZE..].iter().all(|&b| b == 0), "the hole after reads as zeros");
     }
 
     #[test]
@@ -1912,6 +2038,10 @@ pub(crate) mod tests {
         assert_eq!(s.identity("d/y"), Some(live));
         assert_ne!(live, cloned);
         assert_eq!(cloned & 0xffff_ffff, live, "the clone's table number, with the clone's id above it");
+        // STAT and LIST_IDS say the same (k264-3).
+        assert_eq!((s.stat_all(".clones/trial/z", false).unwrap().file, s.stat_all("d/y", false).unwrap().file), (cloned, live));
+        assert!(listed_ids(&mut s, ".clones/trial/d").contains(&(String::from("x"), cloned)));
+        assert!(listed_ids(&mut s, "d").contains(&(String::from("x"), live)));
         // Refused: .clones and a clone's root, as names; across trees.
         assert_eq!(s.make_directory(".clones"), Err(Status::Exists));
         assert_eq!(s.make_directory(".clones/other"), Err(Status::NotPermitted));

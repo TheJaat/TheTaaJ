@@ -428,8 +428,15 @@ impl Discipline {
             2 => echo(b"\x08\x08  \x08\x08"),
             0 => {
                 // The letter the mark was on: back over the marks before it.
+                // Only if what is left is text: bytes that are not UTF-8
+                // (a serial line's or an SSH client's - they come a byte
+                // at a time, and are not checked) have no letter to draw
+                // again, and are shown as nothing - as a mark alone at
+                // the start. Before, `unwrap_or("")` here left `start` at
+                // the line's length past the end of "": `text[start..]`
+                // panicked (pty-1's bug 1, found by its fuzz target).
+                let Ok(text) = core::str::from_utf8(&self.line[..self.length]) else { return };
                 let mut start = self.length;
-                let text = core::str::from_utf8(&self.line[..self.length]).unwrap_or("");
                 for (at, c) in text.char_indices().rev() {
                     start = at;
                     if script::cells(c) != 0 {
@@ -590,6 +597,17 @@ mod tests {
     }
 
     #[test]
+    fn rubbing_out_a_mark_after_bytes_that_are_not_text_shows_nothing() {
+        // A lone lead byte, then U+0301 (a mark, no cell of its own):
+        // the bytes a serial line or an SSH client may send. Backspace
+        // took the mark off and panicked looking for its letter (pty-1's
+        // bug 1). Now it shows nothing, and the line keeps the byte.
+        let (shown, sent) = typed(&[b"\xc3", "\u{301}".as_bytes(), b"\x7f", b"\n"]);
+        assert_eq!(shown, b"\xc3\xcc\x81\n");
+        assert_eq!(sent, [b"\xc3\n".to_vec()]);
+    }
+
+    #[test]
     fn ctrl_u_rubs_out_the_line() {
         let (shown, sent) = typed(&[b"a", b"b", b"\x15", b"c", b"\n"]);
         assert_eq!(shown, b"ab\x08 \x08\x08 \x08c\n");
@@ -657,18 +675,19 @@ mod tests {
         for piece in sent {
             let marked = piece.len() > 1 && piece[0] == 0;
             assert!(!marked || (piece.starts_with(abi::stream::LITERAL) && piece.len() == abi::stream::LITERAL.len() + 1), "a mark sent: {piece:?}");
-            assert!(abi::stream::start_in(piece).is_none() && abi::stream::pane_asked(piece).is_none() && abi::stream::launched(piece).is_none() && abi::stream::opened(piece).is_none());
+            assert!(abi::stream::start_in(piece).is_none() && abi::stream::pane_asked(piece).is_none() && abi::stream::launched(piece).is_none() && abi::stream::opened(piece).is_none() && abi::stream::resized(piece).is_none());
         }
     }
 
     #[test]
     fn no_typing_or_paste_can_make_a_mark() {
-        let marks: [&[u8]; 4] = [b"\0start-in\0/etc", b"\0pane\0/etc", b"\0launch\0x", b"\0open\0/etc"];
+        // winch-1: RESIZED too, a size of 80 by 24.
+        let marks: [&[u8]; 5] = [b"\0start-in\0/etc", b"\0pane\0/etc", b"\0launch\0x", b"\0open\0/etc", b"\0resized\0\x50\0\x18\0"];
         for mode in [0, SIGNALS, CANONICAL | ECHO | SIGNALS] {
             // As one key (an input method's text, a driver's bytes).
             let mut discipline = Discipline::new();
             discipline.set_mode(mode, &mut |_: &[u8]| {});
-            let (_, sent) = run(&mut discipline, &[marks[0], marks[1], marks[2], marks[3], b"\n"]);
+            let (_, sent) = run(&mut discipline, &[marks[0], marks[1], marks[2], marks[3], marks[4], b"\n"]);
             no_mark_in(&sent);
             // Typed a byte at a time, then Enter.
             let mut discipline = Discipline::new();

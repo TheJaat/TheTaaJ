@@ -541,3 +541,166 @@ swap 2 Piece 4 key:u64 size:u64 &answer &memory
 swap 2 LiveMemory 5 size:u64 &answer
 swap 2 HeapSession 6 &answer
 swap 2 Kept reply status:u8 &memory &channel
+login 1 Version 0 version:u16 &answer
+login 1 Check 1 user:text8 key:bytes8 &answer
+login 1 Shell 2 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 term:text8 &answer &keys &screen &session
+login 1 Exec 3 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 command:bytes &answer &input &output &errors &session
+login 1 Answer reply status:u8
+login 1 Ended reply status:i64
+keyring 7 Version 0 version:u16 &answer
+keyring 7 Ping 1 &answer
+keyring 7 Make 2 kind:u8 name:text &answer &key
+keyring 7 Open 3 name:text &answer &key
+keyring 7 List 4 &answer
+keyring 7 Forget 5 name:text &answer
+keyring 7 Unlock 6 passphrase:bytes &answer
+keyring 7 Lock 7 &answer
+keyring 7 State 8 &answer
+keyring 7 Hibernate 9 salt:bytes8 &answer
+keyring 7 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 7 WaitUser 32 user:u32 &answer
+keyring 7 Seal 16 aad:bytes8 data:bytes &answer
+keyring 7 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 7 Sign 18 data:bytes &answer
+keyring 7 Public 19 &answer
+keyring 7 Derive 20 kind:u8 context:bytes &answer &key
+keyring 7 Describe 21 &answer
+keyring 7 SignBlock 22 context:text8 digest:bytes &answer
+keyring 7 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 7 Session 25 user:u32 password:bytes &answer &ring
+keyring 7 Rewrap 26 user:u32 password:bytes &answer
+keyring 7 Retire 27 user:u32 &answer
+keyring 7 TpmSeal 28 &answer
+keyring 7 TpmForget 29 &answer
+keyring 7 TpmUnlock 30 &answer
+keyring 7 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 7 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 7 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 7 Join 36 user:u32 &answer &ring
+keyring 7 WaitUnlocked 24 name:text8 &answer
+keyring 7 Answer reply status:u8 data:bytes
+keyring 8 Version 0 version:u16 &answer
+keyring 8 Ping 1 &answer
+keyring 8 Make 2 kind:u8 name:text &answer &key
+keyring 8 Open 3 name:text &answer &key
+keyring 8 List 4 &answer
+keyring 8 Forget 5 name:text &answer
+keyring 8 Unlock 6 passphrase:bytes &answer
+keyring 8 Lock 7 &answer
+keyring 8 State 8 &answer
+keyring 8 Hibernate 9 salt:bytes8 &answer
+keyring 8 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 8 WaitUser 32 user:u32 &answer
+keyring 8 Seal 16 aad:bytes8 data:bytes &answer
+keyring 8 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 8 Sign 18 data:bytes &answer
+keyring 8 Public 19 &answer
+keyring 8 Derive 20 kind:u8 context:bytes &answer &key
+keyring 8 Describe 21 &answer
+keyring 8 SignBlock 22 context:text8 digest:bytes &answer
+keyring 8 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 8 Session 25 user:u32 password:bytes &answer &ring
+keyring 8 Rewrap 26 user:u32 password:bytes &answer
+keyring 8 Retire 27 user:u32 &answer
+keyring 8 TpmSeal 28 &answer
+keyring 8 TpmForget 29 &answer
+keyring 8 TpmUnlock 30 &answer
+keyring 8 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 8 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 8 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 8 Join 36 user:u32 &answer &ring
+keyring 8 Fresh 37 h:bytes &answer
+keyring 8 WaitUnlocked 24 name:text8 &answer
+keyring 8 Answer reply status:u8 data:bytes
+init_services 1 Enable 8 name:text &answer
+init_services 1 Disable 9 name:text &answer
+files 3 Version 0 version:u16 &answer
+files 3 List 65 name:text16 number:u64 data:bytes &answer
+files 3 Read 66 name:text16 number:u64 data:bytes &answer
+files 3 Write 67 name:text16 number:u64 data:bytes &answer
+files 3 Truncate 68 name:text16 number:u64 data:bytes &answer
+files 3 Remove 69 name:text16 number:u64 data:bytes &answer
+files 3 Stat 70 name:text16 number:u64 data:bytes &answer
+files 3 Stall 71 name:text16 number:u64 data:bytes &answer
+files 3 Access 72 name:text16 number:u64 data:bytes &answer
+files 3 Mkdir 73 name:text16 number:u64 data:bytes &answer
+files 3 Rename 74 name:text16 number:u64 data:bytes &answer
+files 3 ReadInto 75 name:text16 number:u64 data:bytes &answer &memory
+files 3 Touch 76 name:text16 number:u64 data:bytes &answer
+files 3 StreamOut 77 name:text16 number:u64 data:bytes &answer &stream
+files 3 StreamIn 78 name:text16 number:u64 data:bytes &answer &stream
+files 3 WriteFrom 79 name:text16 number:u64 data:bytes &answer &memory
+files 3 Open 80 name:text16 number:u64 data:bytes &answer &node
+files 3 Watch 81 name:text16 number:u64 data:bytes &answer &events
+files 3 Chmod 82 name:text16 number:u64 data:bytes &answer
+files 3 Chown 83 name:text16 number:u64 data:bytes &answer
+files 3 Utimes 84 name:text16 number:u64 data:bytes &answer
+files 3 Symlink 85 name:text16 number:u64 data:bytes &answer
+files 3 Readlink 86 name:text16 number:u64 data:bytes &answer
+files 3 Crash 87 name:text16 number:u64 data:bytes &answer
+files 3 Link 88 name:text16 number:u64 data:bytes &answer
+files 3 Map 89 name:text16 number:u64 data:bytes &answer
+files 3 Attrs 90 name:text16 number:u64 data:bytes &answer
+files 3 AttrRead 91 name:text16 number:u64 data:bytes &answer
+files 3 AttrWrite 92 name:text16 number:u64 data:bytes &answer
+files 3 AttrRemove 93 name:text16 number:u64 data:bytes &answer
+files 3 Query 94 name:text16 number:u64 data:bytes &answer
+files 3 Indexes 95 name:text16 number:u64 data:bytes &answer
+files 3 Mkindex 96 name:text16 number:u64 data:bytes &answer
+files 3 Rmindex 97 name:text16 number:u64 data:bytes &answer
+files 3 Live 98 name:text16 number:u64 data:bytes &answer &events
+files 3 Space 99 name:text16 number:u64 data:bytes &answer
+files 3 Scrub 100 name:text16 number:u64 data:bytes &answer
+files 3 Trim 101 name:text16 number:u64 data:bytes &answer
+files 3 QuotaGet 102 name:text16 number:u64 data:bytes &answer
+files 3 QuotaSet 103 name:text16 number:u64 data:bytes &answer
+files 3 Resize 104 name:text16 number:u64 data:bytes &answer
+files 3 Flock 105 name:text16 number:u64 data:bytes &answer
+files 3 Lock 106 name:text16 number:u64 data:bytes &answer
+files 3 WriteWhole 107 name:text16 number:u64 data:bytes &answer
+files 3 ReadIntoAt 108 name:text16 number:u64 data:bytes &answer &memory
+files 3 Snapshot 109 name:text16 number:u64 data:bytes &answer
+files 3 Clone 110 name:text16 number:u64 data:bytes &answer
+files 3 Rollback 111 name:text16 number:u64 data:bytes &answer
+files 3 UserKey 113 name:text16 number:u64 data:bytes &answer
+files 3 ShmOpen 114 name:text16 number:u64 data:bytes &answer
+files 3 ShmSize 115 name:text16 number:u64 data:bytes &answer
+files 3 ShmUnlink 116 name:text16 number:u64 data:bytes &answer
+files 3 Answer reply status:u8 payload:bytes
+files 3 Written reply status:u8 count:u64
+files 3 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32 file:u64
+files 3 Linked reply status:u8 consumed:u16 length:u16 target:bytes
+keyring 9 Version 0 version:u16 &answer
+keyring 9 Ping 1 &answer
+keyring 9 Make 2 kind:u8 name:text &answer &key
+keyring 9 Open 3 name:text &answer &key
+keyring 9 List 4 &answer
+keyring 9 Forget 5 name:text &answer
+keyring 9 Unlock 6 passphrase:bytes &answer
+keyring 9 Lock 7 &answer
+keyring 9 State 8 &answer
+keyring 9 Hibernate 9 salt:bytes8 &answer
+keyring 9 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 9 WaitUser 32 user:u32 &answer
+keyring 9 Seal 16 aad:bytes8 data:bytes &answer
+keyring 9 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 9 Sign 18 data:bytes &answer
+keyring 9 Public 19 &answer
+keyring 9 Derive 20 kind:u8 context:bytes &answer &key
+keyring 9 Describe 21 &answer
+keyring 9 SignBlock 22 context:text8 digest:bytes &answer
+keyring 9 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 9 Session 25 user:u32 password:bytes &answer &ring
+keyring 9 Rewrap 26 user:u32 password:bytes &answer
+keyring 9 Retire 27 user:u32 &answer
+keyring 9 TpmSeal 28 &answer
+keyring 9 TpmForget 29 &answer
+keyring 9 TpmUnlock 30 &answer
+keyring 9 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 9 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 9 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 9 Join 36 user:u32 &answer &ring
+keyring 9 Fresh 37 h:bytes &answer
+keyring 9 SignMemory 38 length:u64 &answer &memory
+keyring 9 WaitUnlocked 24 name:text8 &answer
+keyring 9 Answer reply status:u8 data:bytes

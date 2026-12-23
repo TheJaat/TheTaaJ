@@ -1,0 +1,38 @@
+# The machine's sshd (K185 steps 5 and 7, sshd-4 and sshd-k7;
+# docs/design/k185-terminal-and-login.md, section 4.6): the users of
+# this machine log in over SSH, each as themselves. It carries the
+# connections' bytes and decides nothing: logind ("login.remote")
+# checks each key and each signed proof, and starts the user's shell or
+# command with that user's names. So sshd has the network, logind and
+# its host key's signer, and nothing else - no files, no init, no tmp:
+# a broken sshd can start no one's session, read no one's files and no
+# key list.
+#
+# - "net.ssh": what "net" may, and a listener on TCP port 22 (sshd-k7).
+#   Not net.admin, which would let a broken sshd change the packet
+#   filter, the routes and the clock as well. (sshd starts no program
+#   itself - logind does, with the user's names - so nothing it runs
+#   would inherit either.)
+# - "keyring.host": the machine's host key, kept in the system ring by
+#   keyd (T3, keyhost-1): sshd opens it - or makes it, the first time -
+#   and has each key exchange signed there; the key never leaves keyd,
+#   and keyd remembers what it signed for logind's Fresh. Not
+#   keyring.admin, and no key file.
+#
+# Off on a fresh machine (the user's decision of 2026-12-22): a service
+# that lets people in from the network does not listen on every machine
+# at every boot. An administrator turns it on:
+#
+#   service enable sshd    started now, and at every boot from now on
+#   service disable sshd   stopped now, and not started at boot again
+#   service start sshd     started now, until the next boot only
+#
+# Kept on means listed in /etc/init/enabled, which only init writes
+# (sshd-boot-1; servicefile::enabled says why there and not in the
+# settings). "init.services" is in no ordinary user's session, so only
+# an administrator can turn it on. The run disk (`make run64`) and
+# sshusers64-test's disk are made with it on (tools/put-enabled.sh); an
+# installed system copies no /etc/init/enabled, so it starts off.
+grant names send
+uses net.ssh login.remote keyring.host
+start when-asked

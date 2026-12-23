@@ -8,16 +8,17 @@
 //!
 //! Named semaphores (`sem_open`, semopen-1): the name's checks, the
 //! flags, this process's table of open names and the creator's "ready"
-//! handshake are built (named.rs, host-tested); the memory a name stands
-//! for comes from one seam, `shm_object`, which says ENOSYS until
-//! TheJat-WSL's `/shm` (fs's SHM_OPEN, libc's shm_open and
-//! mmap(MAP_SHARED) - agreed in their mail 292) is there.
+//! handshake are named.rs's (host-tested); the memory a name stands for
+//! comes from one seam, `shm_object` (named-sem-1): TheJat-WSL's `/shm`
+//! (shm-idl-1 - the file service's SHM_OPEN, libc's shm_open and
+//! mmap(MAP_SHARED) of one), so two programs that open one name share
+//! one semaphore.
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::descriptors::fail;
-use crate::errno::{EAGAIN, EBUSY, EEXIST, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, ENOSYS, EOVERFLOW, ETIMEDOUT};
+use crate::errno::{EAGAIN, EBUSY, EEXIST, EINVAL, EMFILE, ENAMETOOLONG, ENOENT, EOVERFLOW, ETIMEDOUT};
 use crate::named::{self, NameError, TableError};
 use crate::threads::{ns_at_realtime, pthread_testcancel, Timespec};
 
@@ -188,30 +189,144 @@ fn with_names<R>(f: impl FnOnce(&mut named::Table<NAMES_MOST>) -> R) -> R {
     result
 }
 
-/// The one place a name becomes memory: `name`'s object in `/shm` (the
-/// part after its '/'), made if `create` - and only if it isn't there
-/// when `exclusive` (EEXIST) - `size` bytes, mapped shared, read and
-/// write. Ok((address, made here)). ENOENT for a name not there without
-/// `create`.
-///
-/// ENOSYS until TheJat-WSL's `/shm` is there: then this is
-/// `shm_open("/name", O_RDWR | (create ? O_CREAT : 0) | (exclusive ?
-/// O_EXCL : 0), 0600)`, `ftruncate(fd, size)` when it made it (O_EXCL
-/// tells: a creator that raced another sees EEXIST and opens again
-/// without O_CREAT), `mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED,
-/// fd, 0)`, `close(fd)` - "made here" being the O_EXCL open's success.
-fn shm_object(_name: &[u8], _create: bool, _exclusive: bool, _size: usize) -> Result<(*mut u8, bool), c_int> {
-    Err(ENOSYS)
+/// Where a semaphore's name is kept in `/shm`: "sem." before it, as
+/// Linux keeps it in /dev/shm - so a semaphore and a shared memory
+/// object (shm_open) of the same name are two things, and the longest
+/// name (named::NAME_LONGEST) is still a name /shm takes (255 bytes).
+const SHM_PREFIX: &[u8] = b"/sem.";
+
+/// "/sem.NAME" and its NUL, for shm_open and shm_unlink.
+type ShmPath = [u8; SHM_PREFIX.len() + named::NAME_LONGEST + 1];
+
+/// `name` (named::check_name's: no '/', not too long) as its path in
+/// `/shm`.
+fn shm_path(name: &[u8]) -> ShmPath {
+    let mut path = [0; SHM_PREFIX.len() + named::NAME_LONGEST + 1];
+    path[..SHM_PREFIX.len()].copy_from_slice(SHM_PREFIX);
+    path[SHM_PREFIX.len()..SHM_PREFIX.len() + name.len()].copy_from_slice(name);
+    path
 }
 
-/// A named semaphore's memory given back (`munmap(address, size)` with
-/// `/shm`); nothing to do before it, as nothing is ever mapped.
-fn shm_unmap(_address: *mut u8, _size: usize) {}
+// mmap.c's (libc/c): shm_open's objects are mapped there (map_shm).
+extern "C" {
+    fn mmap(address: *mut core::ffi::c_void, length: usize, protection: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut core::ffi::c_void;
+    fn munmap(address: *mut core::ffi::c_void, length: usize) -> c_int;
+}
 
-/// The name taken out of `/shm` (`shm_unlink`): ENOSYS until it is
-/// there.
-fn shm_unlink(_name: &[u8]) -> Result<(), c_int> {
-    Err(ENOSYS)
+/// sys/mman.h's and fcntl.h's values.
+const PROT_READ: c_int = 1;
+const PROT_WRITE: c_int = 2;
+const MAP_SHARED: c_int = 1;
+const O_RDWR: c_int = 2;
+const O_CREAT: c_int = 0o100;
+const O_EXCL: c_int = 0o200;
+
+/// How many times shm_object opens again when a name goes and comes
+/// back between its steps (another program's sem_unlink and sem_open):
+/// each round is a few requests to the file service, so a name that
+/// does that this often is being fought over - EAGAIN, try later.
+const SHM_ROUNDS: u32 = 16;
+
+/// The one place a name becomes memory (named-sem-1): `name`'s object
+/// in `/shm` (`shm_path`), made if `create` - and only if it isn't there
+/// when `exclusive` (EEXIST) - with `mode`, `size` bytes, mapped shared,
+/// read and write. Ok((address, made here)). ENOENT for a name not there
+/// without `create`.
+///
+/// "Made here" is an O_CREAT|O_EXCL open's success, so exactly one
+/// program is the creator and sets the count (named::publish); a
+/// plain O_CREAT tries that first, and on EEXIST opens what is there.
+///
+/// Creator and opener both size the object: /shm sizes an object once
+/// and the same size again is that object (fileserver::shm), and mmap
+/// refuses an object with no size (ENXIO). So an opener that comes
+/// between the creator's shm_open and its ftruncate sizes it itself and
+/// maps it at once - zeros, `ready` 0 - and named::await_ready waits for
+/// the creator's count; nobody ever sees a count not yet set.
+fn shm_object(name: &[u8], create: bool, exclusive: bool, mode: c_uint, size: usize) -> Result<(*mut u8, bool), c_int> {
+    let path = shm_path(name);
+    let path = path.as_ptr().cast::<c_char>();
+    let last = || crate::errno::errno.load(Ordering::Relaxed);
+    for _ in 0..SHM_ROUNDS {
+        let mut made = false;
+        let mut fd = -1;
+        if create {
+            // SAFETY: `path` ends in a zero byte (shm_path).
+            fd = unsafe { crate::shm::shm_open(path, O_RDWR | O_CREAT | O_EXCL, mode) };
+            made = fd >= 0;
+            if !made && (exclusive || last() != EEXIST) {
+                return Err(last());
+            }
+        }
+        if !made {
+            // SAFETY: as above.
+            fd = unsafe { crate::shm::shm_open(path, O_RDWR, 0) };
+            if fd < 0 {
+                match last() {
+                    // Unlinked since the O_EXCL open found it: make it again.
+                    ENOENT if create => continue,
+                    error => return Err(error),
+                }
+            }
+        }
+        let mapped = size_and_map(fd, size);
+        crate::descriptors::close(fd); // the mapping keeps the object (mmap.c)
+        match mapped {
+            Ok(memory) => return Ok((memory, made)),
+            // Ours, never published: the name is taken out again, or
+            // every later opener of it would wait for a count that never
+            // comes (EAGAIN) until someone unlinked it.
+            Err(error) if made => {
+                // SAFETY: as above.
+                unsafe { crate::shm::shm_unlink(path) };
+                return Err(error);
+            }
+            // Its maker gave it up (unlinked before anyone sized it):
+            // make it ourselves, or say it is not there.
+            Err(EINVAL) if create => continue,
+            Err(EINVAL) => return Err(ENOENT),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(EAGAIN)
+}
+
+/// An open /shm descriptor's object sized `size` (or found that size
+/// already) and mapped shared, read and write. EINVAL: the object was
+/// removed before anyone sized it (shm.rs's ftruncate). Another size:
+/// a shared memory object some program made under this name with
+/// shm_open, not a semaphore - EINVAL too.
+fn size_and_map(fd: c_int, size: usize) -> Result<*mut u8, c_int> {
+    if crate::status::ftruncate(fd, size as i64) != 0 {
+        return Err(match crate::errno::errno.load(Ordering::Relaxed) {
+            crate::errno::ENOTSUP => EINVAL,
+            error => error,
+        });
+    }
+    // SAFETY: a fresh mapping, at no fixed place: nothing of ours moved.
+    let memory = unsafe { mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
+    if memory as isize == -1 {
+        return Err(crate::errno::errno.load(Ordering::Relaxed));
+    }
+    Ok(memory.cast())
+}
+
+/// A named semaphore's memory given back.
+fn shm_unmap(address: *mut u8, size: usize) {
+    // SAFETY: an address shm_object mapped with `size`, mapped still:
+    // the table hands each out once to be unmapped.
+    unsafe { munmap(address.cast(), size) };
+}
+
+/// The name taken out of `/shm`: those that have it open keep it.
+fn shm_unlink(name: &[u8]) -> Result<(), c_int> {
+    let path = shm_path(name);
+    // SAFETY: `path` ends in a zero byte (shm_path).
+    if unsafe { crate::shm::shm_unlink(path.as_ptr().cast()) } == 0 {
+        Ok(())
+    } else {
+        Err(crate::errno::errno.load(Ordering::Relaxed))
+    }
 }
 
 /// A C string's bytes, without its NUL, read no further than a name may
@@ -269,12 +384,14 @@ impl named::Waits for SharedWaits {
 /// builds for (System V x86-64, AAPCS64, RISC-V and LoongArch LP64) an
 /// integer passed through `...` is in the same register a named one
 /// would be, and `mode` and `value` are read only with O_CREAT, when
-/// the caller passed them. `mode` waits for `/shm` (its permission).
+/// the caller passed them. `mode` is the `/shm` object's (shm_open's;
+/// kept, not checked there: the program's file service channel is the
+/// permission).
 ///
 /// # Safety
 /// `name` is null or a NUL-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, _mode: c_uint, value: c_uint) -> *mut Semaphore {
+pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, mode: c_uint, value: c_uint) -> *mut Semaphore {
     let failed = |error: c_int| {
         crate::errno::errno.store(error, Ordering::Relaxed);
         core::ptr::null_mut() // SEM_FAILED
@@ -308,7 +425,7 @@ pub unsafe extern "C" fn sem_open(name: *const c_char, flags: c_int, _mode: c_ui
     // 2. The object mapped, and waited for if another program made it -
     //    with the lock dropped (semopen-2): this is a call to /shm and up
     //    to 1 s of waiting.
-    let (memory, made) = match shm_object(name, asked.create, asked.exclusive, named::OBJECT_SIZE) {
+    let (memory, made) = match shm_object(name, asked.create, asked.exclusive, if asked.create { mode } else { 0 }, named::OBJECT_SIZE) {
         Ok(mapped) => mapped,
         Err(error) => return failed(error),
     };

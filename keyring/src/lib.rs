@@ -993,5 +993,123 @@ impl Ring {
     }
 }
 
+/// keyring.host (keyhost-1, K185 step 7): the machine's sshd's narrow
+/// channel. The kept keys it reaches are the system ring's signing keys
+/// whose names start with this - the host keys - and nothing else.
+pub const HOST_PREFIX: &str = "host.";
+
+/// The names of the kept keys that sign memory objects (kernel-keyring-1,
+/// M4): the kernel's signing keys, kept in the system ring. Only a key
+/// opened or made on keyring.admin by such a name takes SignMemory.
+pub const KERNEL_PREFIX: &str = "kernel.";
+
+/// The most a SignMemory signs (kernel-keyring-1): keyd copies it into
+/// its own memory first, so it is bounded. A kernel is about 12 MB.
+pub const SIGN_MEMORY_MAX: u64 = 64 << 20;
+
+/// Whether a kept key named `name`, opened or made on keyring.admin, may
+/// sign memory objects (kernel-keyring-1): a valid name after `kernel.`.
+pub fn signs_memory(name: &str) -> bool {
+    name.len() > KERNEL_PREFIX.len() && name.starts_with(KERNEL_PREFIX) && valid_name(name)
+}
+
+/// Whether keyring.host may open or make the kept key `name` of `kind`: a
+/// valid name after `host.`, and an Ed25519 signing key. A hybrid key is
+/// not one: SSH's host key signs the exchange hash itself, and a hybrid
+/// key signs only signature blocks.
+pub fn host_key_allowed(name: &str, kind: Kind) -> bool {
+    name.len() > HOST_PREFIX.len() && name.starts_with(HOST_PREFIX) && valid_name(name) && kind == Kind::Sign
+}
+
+/// The longest message a host key signs (keyhost-1): SSH's exchange hash
+/// H is a hash's output - 32 bytes for curve25519-sha256, 64 for a
+/// SHA-512 exchange. Anything longer is not an exchange hash, and is
+/// refused rather than recorded.
+pub const HOST_SIGNED_MAX: usize = 64;
+/// How many signed messages keyd remembers at once. An SSH connection's
+/// key exchange signs one H; 256 in the record's 2 minutes is far more
+/// than sshd's connection limit lets happen.
+pub const HOST_RECORDS: usize = 256;
+
+/// One message a host key signed, and when.
+#[derive(Clone, Copy)]
+struct Record {
+    at: u64,
+    length: u8,
+    bytes: [u8; HOST_SIGNED_MAX],
+}
+
+/// What host keys signed lately (keyhost-1, K185 step 7, T4): logind asks
+/// keyd whether an SSH session id - the first exchange hash H, which the
+/// host key signs - was signed just now (`Fresh`). A proof captured before
+/// a restart of logind is then refused, as its H was signed long ago.
+///
+/// Bounded and allocated at the start: HOST_RECORDS records, each kept
+/// `keep` ticks. When all are in use the oldest is dropped, and a later
+/// `fresh` for it says no - the check fails closed, never open. Nothing is
+/// kept on disk, so a restarted keyd says no to every one.
+pub struct HostSigned {
+    records: Vec<Option<Record>>,
+    keep: u64,
+    /// Live records dropped to make room, since the start: for keyd's log.
+    pub dropped: u64,
+}
+
+impl HostSigned {
+    /// The record, its room taken now; a record lives `keep` ticks.
+    pub fn new(keep: u64) -> HostSigned {
+        HostSigned { records: alloc::vec![None; HOST_RECORDS], keep, dropped: 0 }
+    }
+
+    fn live(&self, record: &Record, now: u64) -> bool {
+        now.saturating_sub(record.at) < self.keep
+    }
+
+    /// `message`, signed at tick `now`, recorded: false, and nothing
+    /// recorded, if it is empty or longer than HOST_SIGNED_MAX - keyd
+    /// refuses to sign those through a host key. A free or expired room
+    /// is taken first; with none, the oldest record goes.
+    pub fn record(&mut self, message: &[u8], now: u64) -> bool {
+        if message.is_empty() || message.len() > HOST_SIGNED_MAX {
+            return false;
+        }
+        let mut bytes = [0u8; HOST_SIGNED_MAX];
+        bytes[..message.len()].copy_from_slice(message);
+        let record = Record { at: now, length: message.len() as u8, bytes };
+        let free = self.records.iter().position(|room| room.as_ref().is_none_or(|old| !self.live(old, now)));
+        let at = match free {
+            Some(at) => at,
+            None => {
+                self.dropped += 1;
+                // Full of live records: the oldest. (`min_by_key` takes
+                // the first of equals: any of them would do.)
+                self.records.iter().enumerate().min_by_key(|(_, room)| room.map_or(0, |old| old.at)).map_or(0, |(at, _)| at)
+            }
+        };
+        self.records[at] = Some(record);
+        true
+    }
+
+    /// Whether `message` was recorded in the last `keep` ticks - and, if
+    /// so, its record used up: a second ask is no, as is one for a message
+    /// never signed, expired or dropped. Every record of those bytes goes
+    /// (a message signed twice is fresh once), and expired ones are
+    /// cleared on the way.
+    pub fn fresh(&mut self, message: &[u8], now: u64) -> bool {
+        let mut found = false;
+        let keep = self.keep;
+        for room in self.records.iter_mut() {
+            let Some(record) = room else { continue };
+            if now.saturating_sub(record.at) >= keep {
+                *room = None;
+            } else if &record.bytes[..usize::from(record.length)] == message {
+                found = true;
+                *room = None;
+            }
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests;

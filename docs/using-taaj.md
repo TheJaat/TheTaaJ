@@ -92,6 +92,8 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | `with files mine notes` | read and change files |
 | `with programs mine` | that, and start programs of its own (`make`, a compiler driver) |
 
+All three also see `/system`, the system's packages, which nothing can change: a compiler finds the C library there.
+
 `mine < notes > out` needs none of them: the shell opened those two files and handed them over. This is TheTaaJ's way all through - a program reaches only what it was given (journal entries on *capabilities*).
 
 ## Programs on the disk
@@ -182,7 +184,7 @@ with programs make
 
 `source /src/build` rebuilds the whole C library and its programs on TheTaaJ, with TCC.
 
-**Clang and LLVM** run on TheTaaJ too, but are big: they go on a disk of their own. On your machine, `make llvm-put` builds them and puts them on `build/llvm-disk.img` (the first time takes many minutes); then `make run64 RUN_DISK=build/llvm-disk.img`.
+**Clang and LLVM** run on TheTaaJ too, but are big: they go on a disk of their own. On your machine, `make llvm-put` builds them and puts them on `build/llvm-disk.img` (the first time takes many minutes); then `make run64 RUN_DISK=build/llvm-disk.img`. With the `libc` and `libc-dev` packages in use (the run disk has them), clang needs no options, and no `with`: `clang hello.c -o hello` makes a program as TheTaaJ's own build makes them ([shared libraries](shared-libraries.md), 5c). `clang`, `ld.lld` and `llvm-ar` are in `/bin` and signed, so each runs by name with what its manifest gives it (`user/manifests/clang.manifest`): the files, `/tmp`, `/dev`, `/system` (the headers and libraries), and for clang the right to start `ld.lld`. `llvm-ar rcs libmine.a a.o b.o` makes a library. `llc`, `llvm-mc` and `llvm-tblgen` are in `/bin` and signed too, and get the files, `/tmp` and `/dev` (`llc -O2 x.ll -o x.s`, `llvm-mc -filetype=obj x.s -o x.o`). In a user's session a tool gets only those of its names the session has.
 
 **Rust and cargo** run on TheTaaJ as well (rustc and cargo 1.100.0, x86_64 and AArch64), with no network: crates come from a local mirror on the disk. On your machine, `python3 tools/cargo-mirror.py MIRROR CRATE_DIR...` makes one from crates' sources (the release's `host-tools/rustc-1.100.0/vendor/NAME-VERSION`, or your own); put it on the disk, say as `/lib/crates`, and tell cargo in `/.cargo/config.toml` (cargo's home there):
 

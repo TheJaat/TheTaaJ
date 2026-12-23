@@ -198,9 +198,84 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             }));
         }
     };
+    ask_init(init, name, &path, Some(image), arguments, environment, given, None)
+}
+
+/// Starts `name`, a program built into the kernel image that init starts
+/// for anyone who asks (init's RUNNABLE: `shell`, `term`, `hello`, ...),
+/// with `arguments`, `environment` and `given`, as `start_with_environment`
+/// starts one from the disk. For a shell on ends of the starter's own
+/// (pty-2: `taaj::pty::Session`'s, for sshd): `shell` is not a file on
+/// the disk, so `start` cannot find it. Needs only the service `init`.
+/// The handles in `given` are handed over, started or not.
+pub fn start_built_in(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
+    let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else {
+        for handle in [given.output, given.input, given.error].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+        return Err(String::from("not given init"));
+    };
+    ask_init(init, name, "", None, arguments, environment, given, None)
+}
+
+/// What a program started for a user's session is given that its starter
+/// does not have itself (logind-1, K185 step 4): the session's names (a
+/// channel the registry's Give made for that user, `taaj::session::names`)
+/// and where it starts, their home. logind starts a remote user's shell
+/// or command so; the shell's log-in has its own start for the console.
+pub struct ForSession<'a> {
+    /// The init to ask: the starter's own "init" (a service is not given
+    /// the runtime's names, so `kept` cannot find one for it).
+    pub init: Handle,
+    /// The session's names, handed over whatever happens.
+    pub names: Handle,
+    /// Its directory, from the root (`/home/NAME`).
+    pub directory: &'a str,
+}
+
+/// `name` started for a user's session (ForSession): the program built
+/// in under that name (`shell`), or, if `files` is given, the file
+/// `/name` or `/bin/name` read through it (`sh`). The session's names
+/// are its names - not this program's, whatever `given.services` says -
+/// and it is not put in a group beside this program: init gives it a
+/// group of its own among the sessions (K100), as the console's. The
+/// handles in `given` and the session's names are handed over, started
+/// or not.
+pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], environment: &[&str], given: Given, session: ForSession) -> Result<Handle, String> {
+    let Some(files) = files else {
+        return ask_init(session.init, name, "", None, arguments, environment, given, Some(&session));
+    };
+    let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
+    match crate::images::image(&IMAGES, files, &path) {
+        Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session)),
+        Err(_) => {
+            for handle in [given.output, given.input, given.error, Some(session.names)].into_iter().flatten() {
+                let _ = crate::close(handle);
+            }
+            Err(String::from("no such program on the disk"))
+        }
+    }
+}
+
+/// The request to init (abi::init::Run) and its answer, for both kinds of
+/// start: from `image` - the program's file at `path`, IMAGE - or, with
+/// none, the program built in under `name` (BUILT_IN, with no file). The
+/// image and the handles in `given` are handed over whatever happens.
+#[allow(clippy::too_many_arguments)]
+fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>) -> Result<Handle, String> {
+    let close_given = || {
+        for handle in [given.output, given.input, given.error, session.map(|session| session.names)].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+    };
+    let close_image = || {
+        if let Some(image) = image {
+            let _ = crate::close(image);
+        }
+    };
     let mut encoded = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut length) = abi::arguments::encode(arguments.iter().copied(), &mut encoded) else {
-        let _ = crate::close(image);
+        close_image();
         close_given();
         return Err(String::from("arguments too long"));
     };
@@ -210,7 +285,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         let packed_length = abi::arguments::encode(environment.iter().copied(), &mut words)
             .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
         let Some(packed_length) = packed_length else {
-            let _ = crate::close(image);
+            close_image();
             close_given();
             return Err(String::from("arguments and environment too long"));
         };
@@ -220,8 +295,9 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
     let mut flags = 0u64;
     // The handles in the flags' order (STDOUT, SERVICES, STDIN, STDERR,
     // GROUP), after the image; the reply's last. SCREEN brings no
-    // handle: it says what the output is.
-    let mut handles: Vec<Handle> = alloc::vec![image];
+    // handle: it says what the output is. A built-in program has no
+    // image: the flags' handles come first.
+    let mut handles: Vec<Handle> = image.into_iter().collect();
     if let Some(output) = given.output {
         flags |= abi::startup::STDOUT;
         if given.screen {
@@ -229,7 +305,10 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
         }
         handles.push(output);
     }
-    if given.services {
+    if let Some(session) = session {
+        flags |= abi::startup::SERVICES;
+        handles.push(session.names);
+    } else if given.services {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         if let Some(registry) = crate::services().and_then(|services| crate::duplicate(services.handle(), rights).ok()) {
             flags |= abi::startup::SERVICES;
@@ -250,21 +329,25 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
     // shares its starter's share (a service's helper the service's, a
     // job's the job's), though init starts it. Without one, init would
     // put it among the sessions.
-    if let Ok(made) = crate::sched_group_create(None) {
-        handles.push(made);
-        flags |= abi::startup::GROUP;
+    // A session's program is not this program's helper: init gives it a
+    // group of its own among the sessions, as the console's shell has.
+    if session.is_none() {
+        if let Ok(made) = crate::sched_group_create(None) {
+            handles.push(made);
+            flags |= abi::startup::GROUP;
+        }
     }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
-        kind: abi::init::IMAGE
+        kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
             | abi::init::REPLY
             | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
             | if given.stopped { abi::init::STOPPED } else { 0 }
             | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
         flags: flags as u16,
         name,
-        directory: "",
-        file: &path,
+        directory: session.map_or("", |session| session.directory),
+        file: path,
         arguments: &encoded[..length],
     };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];

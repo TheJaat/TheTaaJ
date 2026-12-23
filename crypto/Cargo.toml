@@ -10,10 +10,21 @@ publish = false
 # libc to export.
 c = []
 # Monocypher and BearSSL beside ours (K177, ports/): `crypto::Audited`.
-# build.rs compiles them; it needs clang (or $CC) and llvm-ar (or ar).
+# Their C is libtaaj_audited.a, compiled before cargo runs: the Makefile
+# makes build/crypto-c/KIND (tools/crypto-c.sh's commands; `make
+# crypto-c-host` for the host's tests run by hand), and the build's
+# rustflags say where (-L native=...). No build script (buildrs-1): cargo
+# hashes the builder's name into a build script's crate, and so into
+# every program - read that journal entry before adding one back.
 audited = []
 
 [dependencies]
+
+# TheTaaJ's own system (J15's std, ports/rust): hw.rs leaves its routines
+# to libc.a there. rustc does not know the name, and says so in every
+# build without this.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("taaj"))'] }
 
 # The timing check (K179) compares both suites.
 [[example]]

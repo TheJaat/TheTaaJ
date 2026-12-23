@@ -96,14 +96,28 @@ fi
 rm -rf "$OUT/include.new"
 
 INCLUDES="-nostdinc++ -isystem $OUT/include/c++/v1 -isystem $OUT/include -isystem $ROOT/libc/include"
+# No program says where it was built (privacy-paths-1, cxx-paths-1): the
+# sources are compiled by their full paths, and libunwind's and
+# libc++abi's checks write __FILE__ into the library - 8 of this
+# machine's paths in libc++.a, and so in every C++ program, in clang and
+# ld.lld, and in every Rust program with std (its unwinder is libunwind's
+# objects). Mapped as tools/rustc-remap.sh maps Rust's: this tree to
+# ".", the home directory to "~" (the longest prefix wins, in either
+# order: a path in the tree becomes "ports/llvm/...", whatever is under
+# HOME). Only the strings change: no flag LLVM's own compiles see, so
+# LLVM is linked again with the new libc++.a, not compiled again.
+case ${HOME:-/} in
+    /) PREFIX_MAPS="-ffile-prefix-map=$ROOT=." ;;
+    *) PREFIX_MAPS="-ffile-prefix-map=$HOME=~ -ffile-prefix-map=$ROOT=." ;;
+esac
 # shellcheck disable=SC2086 # the flags are words
 compile() { # compile OUTDIR SOURCE EXTRA-FLAGS...
     dir=$1; src=$2; shift 2
     obj=$dir/$(basename "$src" | sed 's/\.[^.]*$//').o
     echo "  CXX     ports/llvm/${src#"$LLVM"/} ($ARCH)"
     case $src in
-        *.c) clang $(echo " $CXXFLAGS " | sed -e 's/ -std=[^ ]* / -std=c11 /') $INCLUDES "$@" -c "$src" -o "$obj" ;;
-        *)   clang $(echo " $CXXFLAGS " | sed -e "s/ -std=[^ ]* / -std=$STD /") $INCLUDES "$@" -c "$src" -o "$obj" ;;
+        *.c) clang $(echo " $CXXFLAGS " | sed -e 's/ -std=[^ ]* / -std=c11 /') $PREFIX_MAPS $INCLUDES "$@" -c "$src" -o "$obj" ;;
+        *)   clang $(echo " $CXXFLAGS " | sed -e "s/ -std=[^ ]* / -std=$STD /") $PREFIX_MAPS $INCLUDES "$@" -c "$src" -o "$obj" ;;
     esac || [ -n "${KEEP_GOING:-}" ]
 }
 

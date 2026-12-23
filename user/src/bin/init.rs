@@ -391,9 +391,12 @@ const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 /// Ticks in a second: restart windows are in seconds in the files.
 const TICKS_PER_SECOND: u64 = 100;
 
-// The service files, built in (user/build.rs): SERVICE_FILES, each
-// file's name and text, and INIT_CONF.
-include!(concat!(env!("OUT_DIR"), "/services.rs"));
+// init's ticks are servicefile::quick's (its pauses are in them).
+const _: () = assert!(TICKS_PER_SECOND == servicefile::quick::TICKS_PER_SECOND);
+
+// The service files, built in: SERVICE_FILES, each file's name and text,
+// and INIT_CONF - user/services/list.rs (checked: make user-files-check).
+include!("../../services/list.rs");
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
 /// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
@@ -421,9 +424,10 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// Init's own in that wait: its requests, power, init.services,
 /// init.power, the GPU's driver (desktop-8), the screens a display
-/// driver makes (K217), usbstorage's names (K78), power.watch (K159) and
-/// pkgboot's channel while it runs (J102).
-const WATCHED_OWN: usize = 9;
+/// driver makes (K217), usbstorage's names (K78), power.watch (K159),
+/// pkgboot's channel while it runs (J102), and /etc/init/enabled's
+/// reader while it reads (sshd-boot-1).
+const WATCHED_OWN: usize = 10;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -614,10 +618,23 @@ struct Service {
     absent: bool,
     /// Stopped when asked (K144): not restarted until asked again.
     stopped: bool,
+    /// For a `start when-asked` service (sshd-boot-1): whether
+    /// /etc/init/enabled lists it - kept on at boot by an administrator.
+    /// None until init has read the file (or been asked since); always
+    /// None for any other service.
+    kept_on: Option<bool>,
     /// Ended, and the machine had no memory for the next one: tried
     /// again at this tick (memory-manager-1). It has no process till
-    /// then.
+    /// then. Also a pause before a quick end's restart (`paused`).
     again_at: Option<u64>,
+    /// `again_at` is a pause after starts that each ended within
+    /// QUICK_RUN (init-giveup-1), not a wait for memory.
+    paused: bool,
+    /// The tick its present process was started at.
+    started_at: u64,
+    /// Its quick ends in a row, and whether it has worked here: the
+    /// pause before a restart (servicefile::quick, init-giveup-1).
+    starts: servicefile::quick::Starts,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -2251,6 +2268,11 @@ fn main() -> i64 {
     // too; and the audit log's (K113): records in, and reading them.
     let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
     let Ok((settings_change_in, settings_change_out)) = keeper.pair("settings.change.in") else { return 2 };
+    // And "settings.admin"'s (settings-guard-1): settings.change's, and
+    // the guarded settings too (ssh.admins) - the shell's alone, so that
+    // the terminal and the display, which hold settings.change and read
+    // untrusted input, cannot let administrators in over SSH.
+    let Ok((settings_admin_in, settings_admin_out)) = keeper.pair("settings.admin.in") else { return 2 };
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
@@ -2263,12 +2285,20 @@ fn main() -> i64 {
     // keyring.volumes (k184-rest-1): mounting's narrow channel to keyd,
     // for mnt instead of keyring.admin.
     let Ok((keyring_volumes_in, keyring_volumes_out)) = keeper.pair("keyring.volumes.in") else { return 2 };
+    // keyring.host (keyhost-1, K185 step 7): the machine's host keys, a
+    // narrow channel to keyd for the machine's sshd instead of any key of
+    // its own or keyring.admin.
+    let Ok((keyring_host_in, keyring_host_out)) = keeper.pair("keyring.host.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
     // alone holds it, and hands a copy to the one `hibernate` run it
     // starts (hibernate-key-1).
     let Ok((keyring_hibernate_in, keyring_hibernate_out)) = keeper.pair("keyring.hibernate.in") else { return 2 };
+    // Logging in from another machine (K185, logind-1): logind's requests,
+    // "login.remote", from the machine's sshd. Kept by init as the others,
+    // so a restarted logind serves the same channel.
+    let Ok((login_remote_in, login_remote_out)) = keeper.pair("login.remote.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -2348,6 +2378,9 @@ fn main() -> i64 {
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
     let Ok((net_admin_in, net_admin_out)) = keeper.pair("net.admin.in") else { return 2 };
+    // And "net.ssh"'s (sshd-k7, K185 step 7): "net"'s, and a listener on
+    // port 22 - the machine's sshd's, so it needs no net.admin.
+    let Ok((net_ssh_in, net_ssh_out)) = keeper.pair("net.ssh.in") else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
@@ -2446,7 +2479,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 179] = [
+    let named: [(&str, Handle); 187] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2466,6 +2499,8 @@ fn main() -> i64 {
         ("settings.out", settings_out),
         ("settings.change.in", settings_change_in),
         ("settings.change.out", settings_change_out),
+        ("settings.admin.in", settings_admin_in),
+        ("settings.admin.out", settings_admin_out),
         ("audit.in", audit_in),
         ("audit.out", audit_out),
         ("audit.look.in", audit_look_in),
@@ -2483,7 +2518,12 @@ fn main() -> i64 {
         ("keyring.admin.out", keyring_admin_out),
         ("keyring.volumes.in", keyring_volumes_in),
         ("keyring.volumes.out", keyring_volumes_out),
+        ("keyring.host.in", keyring_host_in),
+        ("keyring.host.out", keyring_host_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
+        // Logging in over SSH, asked of logind (K185, logind-1).
+        ("login.remote.in", login_remote_in),
+        ("login.remote.out", login_remote_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system_look),
         // And reading memory itself (DEBUG): hibernation (K245).
@@ -2536,6 +2576,8 @@ fn main() -> i64 {
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
         ("net.admin.out", net_admin_out),
+        ("net.ssh.in", net_ssh_in),
+        ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
@@ -2737,6 +2779,7 @@ fn main() -> i64 {
     if !net_runs {
         keeper.close_end("net.in", (net_in, net_out), 0);
         keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
     for name in conf.order(holds) {
@@ -2824,6 +2867,7 @@ fn main() -> i64 {
                 handle(on).map(|on| (step.finish, on))
             })
             .collect();
+        let when_asked = file.when_asked;
         services.push(Service {
             // The disk's and the card's drivers by their program's name;
             // a second card's by its file's (K57): its driver may be the
@@ -2837,10 +2881,20 @@ fn main() -> i64 {
             restarts: [0; servicefile::RESTARTS_MAX],
             renewing: false,
             restart_count: 0,
-            given_up: !present || wrong.is_some(),
+            // `start when-asked` (sshd-4): known, and "stopped" until
+            // `service start NAME` - never started with the rest at
+            // boot, nor again after an end until then. One an
+            // administrator kept on (`service enable NAME`,
+            // sshd-boot-1) is started once /etc/init/enabled is read,
+            // after all of these (`start_kept_on`).
+            given_up: !present || wrong.is_some() || when_asked,
             absent: !present,
-            stopped: false,
+            stopped: when_asked && present && wrong.is_none(),
+            kept_on: None,
             again_at: None,
+            paused: false,
+            started_at: 0,
+            starts: servicefile::quick::Starts::default(),
             watch,
             finish,
             hold,
@@ -3257,7 +3311,10 @@ fn main() -> i64 {
         }
     }
     let start = |service: &mut Service| match launch(service) {
-        Ok(process) => service.process = process,
+        Ok(process) => {
+            service.process = process;
+            service.started_at = taaj::ticks();
+        }
         // No memory now: tried again as a restart is, below.
         Err(Error::OutOfMemory) => service.again_at = Some(taaj::ticks() + TICKS_PER_SECOND),
         Err(error) => {
@@ -3271,10 +3328,13 @@ fn main() -> i64 {
     // at once until memory-manager-1: the file service, ended by its
     // watchdog while memory was gone, was never there again.)
     let restart = |service: &mut Service| {
-        let tried = service.again_at.take().is_some();
+        // A pause after quick ends (init-giveup-1) is not a wait for
+        // memory: nothing to say when it is over.
+        let tried = service.again_at.take().is_some() && !core::mem::take(&mut service.paused);
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
                 if tried {
                     println!("[init] started {} again: there is memory for it now", service.name);
                 }
@@ -3301,7 +3361,7 @@ fn main() -> i64 {
         tell_route(&held, route);
         match held.driver {
             HeldDriver::Service(name) => {
-                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0) {
+                for service in services.iter_mut().filter(|s| s.name == name && !s.given_up && s.process == 0 && s.again_at.is_none()) {
                     start(service);
                 }
             }
@@ -3316,13 +3376,21 @@ fn main() -> i64 {
     if !recovering {
         start_pkg_boot(launcher, pkg_boot_names_tx);
     }
-    for service in services.iter_mut().filter(|s| !s.given_up) {
+    // A service started only when asked (sshd-4) is adopted too if the
+    // init before had been asked: it is running, and must stay watched -
+    // not left alone while `service start` started a second one.
+    for service in services.iter_mut().filter(|s| !s.given_up || (recovering && s.stopped)) {
         if recovering {
             if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
                 service.process = process;
+                service.given_up = false;
+                service.stopped = false;
                 adopted.push(service.name);
                 continue;
             }
+        }
+        if service.stopped {
+            continue;
         }
         if routes.held.iter().any(|held| matches!(held.driver, HeldDriver::Service(name) if name == service.name)) {
             continue;
@@ -3380,6 +3448,19 @@ fn main() -> i64 {
         CAME_UP.store(true, core::sync::atomic::Ordering::Relaxed);
         pkg_boot_up();
     }
+
+    // The `start when-asked` services an administrator kept on at boot
+    // (sshd-boot-1): /etc/init/enabled, read on a thread of its own so
+    // that this loop goes on supervising while the file service mounts
+    // the disk - or answers Locked until a log-in opens an encrypted
+    // one. The answer comes to the loop below, so a service kept on is
+    // started after every service in init.conf has been: never before
+    // its place there (sshd after keyd, logind and net, whose names it
+    // uses), and never holding up the boot. An init started again reads
+    // it too, and starts one kept on that it did not adopt.
+    let when_asked = services.iter().any(|s| s.file.when_asked && !s.absent);
+    let file_service = services.iter().any(|s| s.name == "fs" && !s.absent);
+    let mut kept_read = if when_asked && file_service { read_enabled(files_out) } else { None };
 
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
@@ -3494,6 +3575,15 @@ fn main() -> i64 {
             count
         } else {
             usize::MAX
+        };
+        // And /etc/init/enabled's reader while it reads (sshd-boot-1).
+        let kept_index = match &kept_read {
+            Some((told, _)) => {
+                count += 1;
+                watched[count] = *told;
+                count
+            }
+            None => usize::MAX,
         };
         // And each service's hold (K146).
         let holds_from = count + 1;
@@ -3657,9 +3747,21 @@ fn main() -> i64 {
             }
             continue;
         }
+        if index == kept_index {
+            if let Some((told, thread)) = kept_read.take() {
+                let mut said = alloc::vec![0u8; servicefile::enabled::SIZE_MAX + 128];
+                let got = taaj::receive(told, &mut said, &mut []);
+                let _ = taaj::close(told);
+                // It has sent its one message: it ends now, if it has
+                // not already.
+                thread.join();
+                start_kept_on(&mut services, got.map_or(&[][..], |(n, _)| &said[..n]), &launch);
+            }
+            continue;
+        }
         if index == services_index {
             alive_at = 0;
-            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process));
+            serve_services(&mut services, services_in, &launch, &keeper, gpu_driver.as_ref().map(|driver| driver.process), files_out);
             continue;
         }
         if index == gpu_index {
@@ -3804,6 +3906,19 @@ fn main() -> i64 {
         service.restart_count += 1;
 
         println!("[init] {} ended with code {code} - restarting it", service.name);
+        // A service that worked here and now ends at once, twice and
+        // more in a row, is started again after a pause, so a moment's
+        // trouble - vconsole after a wake, its device not back yet -
+        // does not use up its restarts in milliseconds (init-giveup-1;
+        // the rule and its tests in servicefile::quick).
+        let ran = now.saturating_sub(service.started_at);
+        if let Some(pause) = service.starts.ended(ran, most, seconds) {
+            println!("[init] {} ran {} ms, as the start before it: started again in {} ms", service.name, ran * 1000 / TICKS_PER_SECOND, pause * 1000 / TICKS_PER_SECOND);
+            service.process = 0;
+            service.paused = true;
+            service.again_at = Some(now + pause);
+            continue;
+        }
         restart(service);
     }
 }
@@ -4019,7 +4134,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
             DIRECTORY => directory.map(|rx| (rx, RECEIVE)),
             // An input that is the keyboard is also sent on: the
             // program asks for each line (abi::stream::WANT).
-            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND)),
+            STDIN if flags & flag != 0 && flags & KEYBOARD != 0 => passed.next().map(|handle| (handle, RECEIVE | SEND | DELEGABLE)),
             // Any other input may be handed on, as the outputs are: a
             // program reading a pipe or a file can give it to one it
             // starts (spawn.rs in libc).
@@ -4038,7 +4153,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     // Its group (K100): the asker's, or one of its own among the
     // sessions' - a program asked for is a session's, not a service.
-    if let Some(group) = asked_group.or_else(|| group_for(run.name, true)) {
+    if let Some(group) = asked_group.or_else(|| if run.is_exec() { None } else { group_for(run.name, true) }) {
         given[length] = (group, DUPLICATE | TRANSFER);
         length += 1;
         flags |= abi::startup::GROUP;
@@ -4105,6 +4220,12 @@ fn serve_request(launcher: Handle, requests: Handle) {
                 error => write!(text, "error: {error:?}"),
             };
             reply(text.as_bytes(), &[]);
+            // Said here too, after the reply (init-giveup-1): a start
+            // the kernel refused reached the asker only as an error code
+            // - libc's EIO for spawn-stdin-1's stdin opened read-write,
+            // with nothing in the log to say what was refused, or why.
+            let asker = if run.for_shell() { "the shell" } else { "a program" };
+            println!("[init] did not start {} for {asker}: {error:?}", run.name);
         }
     }
 }
@@ -4217,6 +4338,7 @@ fn state(service: &Service) -> &'static str {
         Service { absent: true, .. } => "absent",
         Service { stopped: true, .. } => "stopped",
         Service { given_up: true, .. } => "given-up",
+        Service { again_at: Some(_), paused: true, .. } => "restarting",
         Service { again_at: Some(_), .. } => "waiting-for-memory",
         _ => "running",
     }
@@ -4238,14 +4360,219 @@ fn describe(service: &Service, out: &mut alloc::string::String) {
     if service.watch.is_some() && !service.given_up {
         out.push_str(", watched");
     }
+    // Only a `start when-asked` service is kept on or off at boot
+    // (sshd-boot-1); every other starts at each boot anyway.
+    if service.file.when_asked {
+        out.push_str(match service.kept_on {
+            Some(true) => ", on at boot",
+            Some(false) => ", off at boot",
+            None => ", at boot: not known yet (/etc/init/enabled not read)",
+        });
+    }
     out.push('\n');
+}
+
+/// How long each of the file service's answers is waited for while
+/// /etc/init/enabled is changed (sshd-boot-1). init's loop stands still
+/// meanwhile - as it does for a service's stop - so a file service that
+/// does not answer costs a few seconds and a refusal, never a hang.
+const KEEP_PATIENCE: u64 = 2 * TICKS_PER_SECOND;
+
+/// /etc/init/enabled with `name` turned on or off (sshd-boot-1): read,
+/// changed (servicefile::enabled::with keeps every other line), written
+/// to a new file and renamed over the old - whole or not at all, as
+/// settingsd's settings. Why it could not be, if it could not.
+fn keep_enabled(files: Handle, name: &str, on: bool) -> Result<(), alloc::string::String> {
+    use servicefile::enabled::{with, DIRECTORY, FILE, NEW_FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, KEEP_PATIENCE);
+    let mut text = Vec::new();
+    let mut long = false;
+    let read = files.read(FILE, |piece| {
+        if text.len() + piece.len() > SIZE_MAX {
+            long = true;
+        } else {
+            text.extend_from_slice(piece);
+        }
+    });
+    match read {
+        Ok(_) if long => return Err(alloc::format!("/{FILE} is longer than {SIZE_MAX} bytes: not changed")),
+        Ok(_) | Err(FileError::Refused(Status::NotFound)) => {}
+        Err(error) => return Err(alloc::format!("/{FILE} could not be read: {}", error.describe())),
+    }
+    let text = core::str::from_utf8(&text).map_err(|_| alloc::format!("/{FILE} is not text: not changed"))?;
+    let new = with(text, name, on).ok_or_else(|| alloc::format!("{name} is not a name /{FILE} can hold"))?;
+    // /etc is there on any disk made by the tools; etc/init perhaps not.
+    let _ = files.make_directory("etc");
+    let _ = files.make_directory(DIRECTORY);
+    match files.write(NEW_FILE, new.as_bytes()) {
+        Ok(written) if written == new.len() as u64 => {}
+        Ok(_) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} was not written whole"));
+        }
+        Err(error) => {
+            let _ = files.remove(NEW_FILE);
+            return Err(alloc::format!("/{NEW_FILE} could not be written: {}", error.describe()));
+        }
+    }
+    files.rename(NEW_FILE, FILE).map_err(|error| {
+        let _ = files.remove(NEW_FILE);
+        alloc::format!("/{FILE} could not be replaced: {}", error.describe())
+    })
+}
+
+/// What /etc/init/enabled's reader says, first byte (sshd-boot-1).
+const ENABLED_READ: u8 = 0;
+const ENABLED_NONE: u8 = 1;
+const ENABLED_NOT_READ: u8 = 2;
+/// How many times in a row the reader tries again after the file
+/// service ended under its request (started again by init), a second
+/// apart, before it gives up.
+const ENABLED_TRIES: u32 = 60;
+// The reader's one message holds the whole file.
+const _: () = assert!(1 + servicefile::enabled::SIZE_MAX <= abi::MESSAGE_MAX as usize);
+
+/// Starts /etc/init/enabled's reader (sshd-boot-1): a thread that asks
+/// the file service, waits as long as it takes for the answer, and
+/// sends what it found on the channel returned - one message, then it
+/// ends. None if no thread could be started: then no service is kept
+/// on at this boot, and that is said.
+fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
+    let Ok((tell, told)) = taaj::channel_create() else {
+        println!("[init] /etc/init/enabled not read: no channel - no when-asked service started at boot");
+        return None;
+    };
+    match taaj::thread::spawn_with(64 * 1024, move || {
+        let said = enabled_text(files);
+        let _ = taaj::send(tell, &said, &[]);
+        let _ = taaj::close(tell);
+    }) {
+        Ok(thread) => Some((told, thread)),
+        Err(error) => {
+            let _ = taaj::close(tell);
+            let _ = taaj::close(told);
+            println!("[init] /etc/init/enabled not read: no thread ({error:?}) - no when-asked service started at boot");
+            None
+        }
+    }
+}
+
+/// The reader's work (sshd-boot-1): ENABLED_READ and the file's text,
+/// ENABLED_NONE if there is no file, or ENABLED_NOT_READ and why.
+///
+/// One request at a time, waited for without end: the file service
+/// answers once it has mounted the disk, and a request given up on
+/// would stay in its queue. While the disk is locked (an encrypted
+/// system disk, K109: every request answered Locked until a log-in
+/// opens it) it asks again each second for two minutes, then every
+/// five - a machine may wait for its first log-in for hours.
+fn enabled_text(files: Handle) -> Vec<u8> {
+    use servicefile::enabled::{FILE, SIZE_MAX};
+    use taaj::files::{FileError, Files, Status};
+    let files = Files::with_patience(files, u64::MAX);
+    let (mut locked, mut lost) = (0u32, 0u32);
+    loop {
+        let mut text = alloc::vec![ENABLED_READ];
+        let mut long = false;
+        let read = files.read(FILE, |piece| {
+            if text.len() + piece.len() > 1 + SIZE_MAX {
+                long = true;
+            } else {
+                text.extend_from_slice(piece);
+            }
+        });
+        let why = match read {
+            Ok(_) if long => alloc::format!("longer than {SIZE_MAX} bytes"),
+            Ok(_) => return text,
+            Err(FileError::Refused(Status::NotFound)) => return alloc::vec![ENABLED_NONE],
+            Err(FileError::Refused(Status::Locked)) => {
+                locked += 1;
+                taaj::sleep(if locked <= 120 { TICKS_PER_SECOND } else { 5 * TICKS_PER_SECOND });
+                continue;
+            }
+            Err(FileError::Unreachable(_)) if lost < ENABLED_TRIES => {
+                lost += 1;
+                taaj::sleep(TICKS_PER_SECOND);
+                continue;
+            }
+            Err(error) => alloc::string::String::from(error.describe()),
+        };
+        let mut said = alloc::vec![ENABLED_NOT_READ];
+        said.extend_from_slice(why.as_bytes());
+        return said;
+    }
+}
+
+/// /etc/init/enabled's answer, acted on (sshd-boot-1): each `start
+/// when-asked` service learns whether it is kept on, and one kept on is
+/// started - unless it runs already (adopted by an init started again,
+/// or started when asked), or an administrator started or stopped it
+/// before the file was read: what they asked then stands. Every other
+/// name the file may list changes nothing (it is read untrusted).
+fn start_kept_on(services: &mut [Service], said: &[u8], launch: &dyn Fn(&Service) -> Result<Handle, Error>) {
+    use servicefile::enabled::{lists, summary};
+    let text = match said.split_first() {
+        Some((&ENABLED_READ, text)) => core::str::from_utf8(text).ok(),
+        Some((&ENABLED_NONE, _)) => Some(""),
+        Some((&ENABLED_NOT_READ, why)) => {
+            println!("[init] /etc/init/enabled not read: {} - no when-asked service started at boot", core::str::from_utf8(why).unwrap_or("?"));
+            return;
+        }
+        _ => {
+            println!("[init] /etc/init/enabled not read: its reader said nothing - no when-asked service started at boot");
+            return;
+        }
+    };
+    let Some(text) = text else {
+        println!("[init] /etc/init/enabled is not text - no when-asked service started at boot");
+        return;
+    };
+    println!("[init] kept on at boot (/etc/init/enabled): {}", summary(text));
+    for service in services.iter_mut().filter(|s| s.file.when_asked && s.kept_on.is_none()) {
+        let on = lists(text, service.file.name);
+        service.kept_on = Some(on);
+        // Never started in this init's life (started_at 0), and not
+        // running: neither adopted, nor started and stopped when asked.
+        if on && !service.absent && service.stopped && service.process == 0 && service.started_at == 0 {
+            if let Err(error) = start_asked(service, launch, "kept on at boot") {
+                println!("[init] could not start {}: {error:?}", service.name);
+            }
+        }
+    }
+}
+
+/// Starts a service init was asked to start - `service start`, `service
+/// enable`, or kept on at boot (sshd-boot-1) - with its restarts and
+/// quick ends forgotten, watched from now. `why` goes in the log and the
+/// audit record: "when asked", "kept on at boot".
+fn start_asked(service: &mut Service, launch: &dyn Fn(&Service) -> Result<Handle, Error>, why: &str) -> Result<(), Error> {
+    let process = launch(service)?;
+    service.process = process;
+    service.started_at = taaj::ticks();
+    service.starts.quick_ends = 0;
+    service.given_up = false;
+    service.stopped = false;
+    service.restart_count = 0;
+    if let Some(watch) = service.watch.as_mut() {
+        watch.restarted(taaj::ticks());
+    }
+    println!("[init] started {}, {why}", service.name);
+    audit(&alloc::format!("init: started {}, {why}", service.name));
+    Ok(())
 }
 
 /// Stops a running service: ended, its handle closed. Whether it ended
 /// within 2 s of SIGKILL, if it came to that.
 fn stop_service(service: &mut Service) -> bool {
+    // Stopped after a long run (a resume stops the drivers so): it works
+    // here (init-giveup-1).
+    if service.process != 0 {
+        service.starts.stopped(taaj::ticks().saturating_sub(service.started_at));
+    }
     // Between two processes, for want of memory: nothing to end.
     if service.again_at.take().is_some() {
+        service.paused = false;
         service.given_up = true;
         return true;
     }
@@ -4316,9 +4643,13 @@ fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Han
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>) {
+///
+/// enable and disable (sshd-boot-1) change /etc/init/enabled through
+/// `files`, the root's: a `start when-asked` service kept on at boot or
+/// not.
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, keeper: &Keeper, gpu: Option<Handle>, files: Handle) {
     let kept = keeper.channel.is_some();
-    use abi::init::services::{KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
+    use abi::init::services::{DISABLE, ENABLE, KILL, LIST, NO_SUCH, OK, REFUSED, RESTART, STALL, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
@@ -4360,7 +4691,9 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         return;
     }
-    if matches!(message.first(), Some(&(STOP | RESTART))) {
+    // enable and disable too: a write of /etc/init/enabled, and perhaps
+    // a stop, stand init still for seconds at worst.
+    if matches!(message.first(), Some(&(STOP | RESTART | ENABLE | DISABLE))) {
         keeper.alive(ALIVE_LONG);
     }
     // The GPU's driver (desktop-8): not a service, but watched - "restart"
@@ -4428,8 +4761,10 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
         }
         (Some(op @ (STOP | START | RESTART)), Some(at)) => {
             let service = &mut services[at];
-            // One waiting for memory is on its way: it can be stopped.
-            let running = matches!(state(service), "running" | "waiting-for-memory");
+            // One waiting for memory, or paused after quick ends
+            // (init-giveup-1), is on its way: it can be stopped - and
+            // is not started beside the one on its way.
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
             if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
                 let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
                 REFUSED
@@ -4453,17 +4788,8 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     let _ = write!(text, "{} stopped", service.name);
                     OK
                 } else {
-                    match launch(service) {
-                        Ok(process) => {
-                            service.process = process;
-                            service.given_up = false;
-                            service.stopped = false;
-                            service.restart_count = 0;
-                            if let Some(watch) = service.watch.as_mut() {
-                                watch.restarted(taaj::ticks());
-                            }
-                            println!("[init] started {}, when asked", service.name);
-                            audit(&alloc::format!("init: started {}, when asked", service.name));
+                    match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
                             let _ = write!(text, "{} started", service.name);
                             OK
                         }
@@ -4471,6 +4797,73 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                             let _ = write!(text, "{} could not be started: {error:?}", service.name);
                             REFUSED
                         }
+                    }
+                }
+            }
+        }
+        (Some(ENABLE | DISABLE), None) => {
+            let _ = write!(text, "no service is called {name}");
+            NO_SUCH
+        }
+        // Kept on or off at boot (sshd-boot-1): only a `start
+        // when-asked` service - every other starts at each boot, and a
+        // service that must not run is `service stop`ped. Kept first;
+        // started or stopped now only once it is, so what runs and what
+        // the next boot does never disagree.
+        //
+        // Who can ask: whoever holds "init.services" - the programs
+        // whose manifest names it (`service`, and `hibernate`), given it
+        // by the shell in an administrator's session (or before the
+        // first user is made). No ordinary user's session
+        // has it: it is in neither the console's USER_NAMES
+        // (shell/login.rs) nor SSH's REMOTE_NAMES (logind.rs), and such
+        // a session has no /etc to write the file in either.
+        (Some(op @ (ENABLE | DISABLE)), Some(at)) => {
+            let service = &mut services[at];
+            let on = op == ENABLE;
+            let running = matches!(state(service), "running" | "waiting-for-memory" | "restarting");
+            if !service.file.when_asked {
+                let _ = write!(text, "{} starts at every boot already: enable and disable are for services whose file says `start when-asked`", service.name);
+                REFUSED
+            } else if on && service.absent {
+                let _ = write!(text, "{} is not on this machine", service.name);
+                REFUSED
+            } else if let Err(why) = keep_enabled(files, service.file.name, on) {
+                println!("[init] {} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                let _ = write!(text, "{} not {}: {why}", service.name, if on { "enabled" } else { "disabled" });
+                REFUSED
+            } else {
+                service.kept_on = Some(on);
+                println!("[init] {} {} at boot, when asked", service.name, if on { "on" } else { "off" });
+                audit(&alloc::format!("init: {} kept {} at boot, when asked", service.name, if on { "on" } else { "off" }));
+                let _ = write!(text, "{} {} at every boot; ", service.name, if on { "on" } else { "off" });
+                match (on, running) {
+                    (true, true) => {
+                        text.push_str("already running");
+                        OK
+                    }
+                    (true, false) => match start_asked(service, launch, "when asked") {
+                        Ok(()) => {
+                            text.push_str("started now");
+                            OK
+                        }
+                        // Kept on, all the same: the next boot tries.
+                        Err(error) => {
+                            let _ = write!(text, "it could not be started now: {error:?}");
+                            REFUSED
+                        }
+                    },
+                    (false, true) => {
+                        let ended = stop_service(service);
+                        service.stopped = true;
+                        println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+                        audit(&alloc::format!("init: stopped {}, when asked", service.name));
+                        text.push_str("stopped now");
+                        OK
+                    }
+                    (false, false) => {
+                        text.push_str("it was not running");
+                        OK
                     }
                 }
             }
@@ -4538,6 +4931,8 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                service.started_at = taaj::ticks();
+                service.starts.quick_ends = 0;
                 service.restart_count = 0;
                 if let Some(watch) = service.watch.as_mut() {
                     watch.restarted(taaj::ticks());

@@ -51,6 +51,13 @@
 //! - `stop after SECONDS`: when it is stopped, the time it has between
 //!   SIGTERM and SIGKILL to save what it holds (stop-1); 0 to 30, 3 if
 //!   not said. 0 is SIGKILL at once.
+//! - `start when-asked`: not started at boot - it is "stopped" until
+//!   someone with `init.services` asks (`service start NAME`), then
+//!   supervised as any other (sshd-4: the machine's sshd, which lets
+//!   people in from the network, runs only once an administrator says).
+//!   An administrator may keep one on at boot (`service enable NAME`,
+//!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
+//!   starts it at each boot until `service disable NAME`.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -76,7 +83,9 @@ pub mod audit;
 pub mod config;
 pub mod alive;
 pub mod crashes;
+pub mod enabled;
 pub mod memory;
+pub mod quick;
 pub mod settings;
 pub mod stop;
 
@@ -253,6 +262,8 @@ pub struct Service<'a> {
     pub stays: bool,
     /// Seconds between SIGTERM and SIGKILL when it is stopped (stop-1).
     pub stop_grace: u64,
+    /// Started only when asked, never at boot (`start when-asked`).
+    pub when_asked: bool,
     /// Its `config-window` lines (K14, device-config-1): windows on PCI
     /// functions' configuration space, sent on `config.windows`.
     pub config_windows: Vec<config::Window<'a>>,
@@ -395,6 +406,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         finish: Vec::new(),
         stays: false,
         stop_grace: STOP_GRACE_DEFAULT,
+        when_asked: false,
         config_windows: Vec::new(),
         swap: true,
     };
@@ -489,11 +501,21 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 }
                 _ => return Err(fail("stop never, or stop after SECONDS")),
             },
+            "start" => match words[..] {
+                [_, "when-asked"] => service.when_asked = true,
+                _ => return Err(fail("start when-asked")),
+            },
             _ => return Err(fail("not a line a service file has")),
         }
     }
     // Whatever holds, the grants must fit: at most GRANTS_MAX lines of
     // them (abi::SPAWN_HANDLES_MAX, 16 since K204).
+    // One that stays running at shutdown and is never started at boot
+    // would be stopped by nobody but asked for by someone: not a service
+    // that makes sense.
+    if service.stays && service.when_asked {
+        return Err(Error { line: 0, what: "stop never and start when-asked" });
+    }
     if service.grants.len() > GRANTS_MAX {
         return Err(Error { line: 0, what: "more than 16 grants" });
     }

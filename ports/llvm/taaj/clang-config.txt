@@ -12,12 +12,16 @@ CLANG_VERSION_PATCHLEVEL=5
 MAX_CLANG_ABI_COMPAT_VERSION=23
 BUG_REPORT_URL=https://github.com/llvm/llvm-project/issues/
 
-# Where clang finds its own headers (stddef.h, stdarg.h, ...), from the
-# directory clang is in. Unset, it is ../lib/clang/23, for a clang in
-# bin/. On TheTaaJ clang is /clang - commands are the files in the root
-# - and the root has nothing above it, so: lib/clang/23, which makes
-# /lib/clang/23/include.
-CLANG_RESOURCE_DIR=lib/clang/23
+# Where clang finds its own headers (stddef.h, stdarg.h, ...). Unset,
+# it is ../lib/clang/23 from the directory clang is in, for a clang in
+# bin/. On TheTaaJ the headers are always /lib/clang/23/include, and
+# clang is in the root (/clang: the self-build's disks, sign- and
+# libc-build-test, cmake-cxx-test) or in /bin (/bin/clang: clang-test,
+# run by name with its manifest since clang-manifest-1). A directory
+# relative to clang's own fits only one of the two - "lib/clang/23"
+# made /bin/lib/clang/23 for /bin/clang (m4-all-1's first test64:
+# "'stddef.h' file not found") - so the place itself: absolute.
+CLANG_RESOURCE_DIR=/lib/clang/23
 CLANG_INSTALL_LIBDIR_BASENAME=lib
 
 # No compiler-wide defaults: no system include directories, no

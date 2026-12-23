@@ -19,6 +19,10 @@ all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
 
 # Build directory
 BUILD_DIR = build
+# crypto's audited C, for each kind of code (the rule, below user64):
+# here, before any target names it as a prerequisite.
+CRYPTO_C_DIR    = $(BUILD_DIR)/crypto-c
+CRYPTO_C_INPUTS := tools/crypto-c.sh $(shell find ports/monocypher ports/bearssl ports/mlkem-native ports/mldsa-native ports/hacl-blake2s crypto/c libc/include -type f 2>/dev/null)
 
 # ISO-related variables
 ISO_DIR = iso
@@ -45,8 +49,23 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 # Build the bootloader
+# revision.h's count (m4-all-1): with SOURCE_DATE_EPOCH (always set, the
+# commit's time) the revision tool keeps the count it finds in the
+# working tree's revision.h. A tree that built the loaders before repro-1
+# counted it up there (429 where the commit says 427), so its stage2.bin
+# differed from a fresh checkout's and from TheTaaJ's own build of the
+# same commit (self-build-plan-test: revision.h, stage2.bin and the ISO
+# apart). The committed count is put back first - the count line alone,
+# so an unchanged file stays unchanged for make. Not in a tree without
+# git (TheTaaJ's self-build), whose revision.h is the commit's.
 build-bootloader: $(BUILD_DIR)
 	@echo "Building bootloader..."
+	@want=$$(git -C $(BOOTLOADER_DIR) show HEAD:headers/revision.h 2>/dev/null | sed -n 's/^#define REVISION_BUILD //p'); \
+	file=$(BOOTLOADER_DIR)/headers/revision.h; \
+	if [ -n "$$want" ] && [ -n "$(SOURCE_DATE_EPOCH)" ] && [ -f $$file ] && ! grep -qx "#define REVISION_BUILD $$want" $$file; then \
+	    sed -i "s/^#define REVISION_BUILD .*/#define REVISION_BUILD $$want/" $$file; \
+	    echo "build-bootloader: revision.h's count put back to the committed $$want (counted up by a build from before repro-1)"; \
+	fi
 	$(MAKE) -C $(BOOTLOADER_DIR)
 
 # Build the kernel
@@ -134,11 +153,24 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso
+.PHONY: mkiso esptool rustc-remap
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
-tfstool-rs:
+# TheTaaJ's own EFI partitions (selfbuild-6): mkfs.fat, mmd and mcopy's
+# image, byte for byte, made with TheTaaJ's FAT code - for the host's
+# check (image-build-host-test); TheTaaJ's is built by disktools64.
+ESPTOOL = tools/esptool/target/release/esptool
+esptool:
+	cd tools/esptool && cargo build --release -q
+
+# The rustc wrapper of TheTaaJ's build of itself (selfbuild-7), for the
+# host's run of it (self-build-plan-test); TheTaaJ's by disktools64.
+RUSTC_REMAP = tools/rustc-remap/target/release/rustc-remap
+rustc-remap:
+	cd tools/rustc-remap && cargo build --release -q
+
+tfstool-rs: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	@echo "Building the Rust tfstool..."
 	cd tools/tfstool-rs && cargo build --release
 	@# pkgtool (J98, J100): every test disk is made of packages, signed
@@ -225,6 +257,18 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # byte-for-byte checks the same release on both sides.
 HOST_LLVM_VERSION = 23.1.5
 HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# The kernel on an image keeps its symbols and loses its debug lines
+# (image-strip-1): by LLVM 23.1.5's llvm-objcopy, the release TheTaaJ
+# runs itself (llvm64), not the host's GNU strip - a self-build on
+# TheTaaJ (J97/J25) has only LLVM's, and GNU strip writes the same
+# sections in another order (.rela.dyn and .dynsym, .shstrtab's place):
+# the same size, a different file, so a different signature and ISO.
+# The loaders read program headers only; the order of sections is
+# nothing to them.
+# Its flags by themselves: the self-build's PC driver runs the same
+# (selfbuild-7; make self-build-scripts writes them into it).
+KERNEL_STRIP_FLAGS = --strip-debug
+KERNEL_STRIP = $(HOST_LLVM)/bin/llvm-objcopy $(KERNEL_STRIP_FLAGS)
 # The PATH before LLVM 23 is put first: the host's own tests (tools-check,
 # libc-test) build programs for the host with ASan and UBSan, checked
 # against glibc and GNU's tools, and are built by the system's clang -
@@ -331,6 +375,16 @@ LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 
                wmemmove wmemset \
                regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb
 LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+# The options each file of libc/c is compiled with, after TAAJ_CFLAGS
+# (or the other CPUs'): LIBC_PART_FLAGS for all (the reasons are below,
+# at LIBM), LIBC_MUSL_FLAGS for musl's (libc/c/musl, as upstream writes
+# them), LIBC_LD128_FLAGS for AArch64's and RISC-V's 128-bit long
+# double (libc/c/libm/ld128). Named here, not only in the recipes, for
+# tools/selfbuild-libc.py, which writes the same compiles out for
+# TheTaaJ's own clang (selfbuild-2).
+LIBC_PART_FLAGS  = -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses
+LIBC_MUSL_FLAGS  = -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int
+LIBC_LD128_FLAGS = -Wno-missing-braces -Wno-unused-variable
 LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
 # and floats.c, TheTaaJ's float versions of them. Each its own file, as
@@ -425,7 +479,13 @@ TAAJ_STACK_FLAGS = -fstack-protector-strong -Xclang -fstack-clash-protection
 # at 4 MiB for now; they link libc.a, position-independent too, which
 # works either way.
 TAAJ_PIE_LDFLAGS = -pie --no-dynamic-linker -z text
-TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+# -fno-ident: no ".comment" naming the compiler. TheTaaJ's own clang
+# says "TheTaaJ clang version 23.1.5", the host's "clang version
+# 23.1.5": the same code in objects of different bytes, so libc.a and
+# the C programs built on TheTaaJ (J97, selfbuild-2) could never equal
+# make's. The bootloader's GCC_FLAGS have it since selfbuild-3. The
+# section is never loaded: no program behaves differently.
+TAAJ_CFLAGS  = --target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                $(TAAJ_STACK_FLAGS) -fPIE -mno-red-zone \
                -nostdlibinc -isystem $(LIBC_DIR)/include
 # A program linked at user.ld's fixed address instead, ET_EXEC with an
@@ -441,11 +501,17 @@ TAAJ_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) $(TAAJ_PIE_LDFLAGS)
 # test is still typing, and the typed echo then comes first in the line -
 # as on any terminal. Under KVM this happens every time.
 ifeq ($(HAVE_CC),yes)
-C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib cexec ccrypto ctty less sh $(C_TOOLS)
+C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib cexec ccrypto ckeys ctty less sh $(C_TOOLS)
 # The exec that keeps the pid (J57): cexec tries an exec that fails, then
 # execs itself, and the new program checks the pid, the close-on-exec
 # end closed, the other end open, the mask and the ignored signal kept
 # ("cexec: N checks, all passed" in EXPECT_C; its manifest gives it init).
+# Then standard input across the exec (J57's last part, j57-7): `cexec
+# typed` execs itself, and the next self reads the line typed next
+# ("hello keys") - the keyboard handed on; with 0 closed or close-on-exec
+# it has none, and after a pipe it reads the pipe, not as a terminal -
+# or nothing, when 0 is close-on-exec. And `echo piped | cexec`: the
+# pipe, the descriptors channel and the ticket in one exec request.
 # df (K227): each volume's size and room, through statvfs - not among
 # C_TOOLS, which are held to GNU's output byte for byte.
 C_PROGRAMS  += df
@@ -468,14 +534,21 @@ LESS_KEYS    = l e s s spc l o n g ret see:less:,long:,lines,1- slash 1 5 0 ret 
 #   sh -c 'echo a > j1 & j=$!; false & wait $j; echo waited $?; wait $!;
 #     echo bgstatus $?; wait 99999; echo unknown $?; wait; jobs;
 #     echo jobs $(cat j1)'
+# And `.` in the sh program (J82, dot-sh-1): a script read into the
+# shell from the current directory sets its variable; a missing one is
+# said, and fails:
+#   echo x=dotted > dotf; sh -c '. ./dotf; echo dot $x'
+#   sh -c '. ./nodot' || echo nodot failed
 SH_KEYS      = e c h o spc p i p e d spc shift-backslash spc w h i l e spc r e a d spc w semicolon spc d o spc e c h o spc shift-apostrophe g o t spc shift-4 w shift-apostrophe semicolon spc d o n e ret \
                e c h o spc b g e c h o spc shift-dot spc b g h i spc shift-7 spc w a i t semicolon spc c a t spc b g h i ret \
-               s h spc minus c spc apostrophe e c h o spc a spc shift-dot spc j 1 spc shift-7 spc j equal shift-4 shift-1 semicolon spc f a l s e spc shift-7 spc w a i t spc shift-4 j semicolon spc e c h o spc w a i t e d spc shift-4 shift-slash semicolon spc w a i t spc shift-4 shift-1 semicolon spc e c h o spc b g s t a t u s spc shift-4 shift-slash semicolon spc w a i t spc 9 9 9 9 9 semicolon spc e c h o spc u n k n o w n spc shift-4 shift-slash semicolon spc w a i t semicolon spc j o b s semicolon spc e c h o spc j o b s spc shift-4 shift-9 c a t spc j 1 shift-0 apostrophe ret
+               s h spc minus c spc apostrophe e c h o spc a spc shift-dot spc j 1 spc shift-7 spc j equal shift-4 shift-1 semicolon spc f a l s e spc shift-7 spc w a i t spc shift-4 j semicolon spc e c h o spc w a i t e d spc shift-4 shift-slash semicolon spc w a i t spc shift-4 shift-1 semicolon spc e c h o spc b g s t a t u s spc shift-4 shift-slash semicolon spc w a i t spc 9 9 9 9 9 semicolon spc e c h o spc u n k n o w n spc shift-4 shift-slash semicolon spc w a i t semicolon spc j o b s semicolon spc e c h o spc j o b s spc shift-4 shift-9 c a t spc j 1 shift-0 apostrophe ret \
+               e c h o spc x equal d o t t e d spc shift-dot spc d o t f semicolon spc s h spc minus c spc apostrophe dot spc dot slash d o t f semicolon spc e c h o spc d o t spc shift-4 x apostrophe ret \
+               s h spc minus c spc apostrophe dot spc dot slash n o d o t apostrophe spc shift-backslash shift-backslash spc e c h o spc n o d o t spc f a i l e d ret
 # The everyday tools (J47), in C against this C library: on every disk.
 C_TOOLS      = head tail sort grep find diff xargs sed tar awk patch
 ROOT_FILES   = 4
-C_KEYS       = $(SH_KEYS) $(CTTY_KEYS) $(LESS_KEYS) c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret ~~ c l i b spc a s s e r t ret c l i b spc s m a s h ret c e x e c ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
-EXPECT_C     = ;^got piped\s*$$;^bgecho\s*$$;^waited 0\s*$$;^bgstatus 1\s*$$;^unknown 127\s*$$;^jobs a\s*$$;^ctty: a terminal: in 1 out 1 err 1\s*$$;^ctty: size [0-9]+ [0-9]+\s*$$;^ctty: found: canonical echo signals\s*$$;^ctty: keys 61 03 09\s*$$;^ctty: back: canonical echo signals\s*$$;less: long: lines 1-[0-9]+ of 300;less: long: lines 150-[0-9]+ of 300;less: long: lines [0-9]+-300 of 300 \(END\);^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 49 checks, all passed;^cfile: welcome: this program was not given that;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given that;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given that;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;^library: this program.s code was put at random;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
+C_KEYS       = $(SH_KEYS) $(CTTY_KEYS) $(LESS_KEYS) c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret ~~ c l i b spc a s s e r t ret c l i b spc s m a s h ret c e x e c ret e c h o spc p i p e d spc shift-backslash spc c e x e c ret c e x e c spc t y p e d ret h e l l o spc k e y s ret c e x e c spc t y p e d spc c l o s e ret c e x e c spc t y p e d spc c l o e x e c ret e c h o spc p i p e d spc shift-backslash spc c e x e c spc t y p e d ret e c h o spc p i p e d spc shift-backslash spc c e x e c spc t y p e d spc c l o e x e c ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
+EXPECT_C     = ;^got piped\s*$$;^bgecho\s*$$;^waited 0\s*$$;^bgstatus 1\s*$$;^unknown 127\s*$$;^jobs a\s*$$;^dot dotted\s*$$;\.: \./nodot: ;^nodot failed\s*$$;^ctty: a terminal: in 1 out 1 err 1\s*$$;^ctty: size [0-9]+ [0-9]+\s*$$;^ctty: found: canonical echo signals\s*$$;^ctty: keys 61 03 09\s*$$;^ctty: back: canonical echo signals\s*$$;less: long: lines 1-[0-9]+ of 300;less: long: lines 150-[0-9]+ of 300;less: long: lines [0-9]+-300 of 300 \(END\);^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 49 checks, all passed;^cfile: welcome: this program was not given that;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given that;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given that;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;^library: this program.s code was put at random;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed, after a pipe\s*$$;^cexec typed \(kept\): a terminal 1, read: hello keys\s*$$;^cexec typed \(close\): a terminal 0, no input\s*$$;^cexec typed \(cloexec\): a terminal 0, no input\s*$$;^cexec typed \(kept after a pipe\): a terminal 0, read: piped\s*$$;^cexec typed \(cloexec after a pipe\): a terminal 0, no input\s*$$;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
 else
 C_PROGRAMS   =
 ROOT_FILES   = 4
@@ -661,6 +734,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                s e t t i n g spc s e t spc t i m e dot z o n e spc u t c ret s e t t i n g spc g e t spc t i m e dot z o n e ret \
                s e t t i n g spc l i s t spc t i m e ret a u d i t ret \
                w i t h spc p r o g r a m s spc l o g c h e c k ret \
+               w i t h spc p r o g r a m s spc p t y t e s t ret ~~ \
                w i t h spc p r o g r a m s spc a s k o f f ret \
                s e r v i c e spc r e s t a r t spc i n i t ret see:adopted s e r v i c e spc s t a t u s spc s h e l l ret \
                c a t spc w e l c o m e ret \
@@ -688,8 +762,9 @@ TEST_TYPED   = Hi there
 # What those commands must print (grep patterns, separated by ";").
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
-EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^11 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+EXPECT_SHELL = \[logind\] ready: logging in over SSH;unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
+# (12 directories since users-system-1: /system, the packages in use, which ls is given - m4-all-1's first test64.)
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  system/;^ +dir  tmp/;^ +dir  var/;^12 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
@@ -702,7 +777,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin keyring.volumes packages screen.mode tpm.check bluetooth power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -720,13 +795,19 @@ EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[
 EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
-EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change
+EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin\s*$$
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
-# What the shell gives a program: its manifest's names, and "swap" with
-# them (swap-default-1: its heap in swap) - the whole list, to the end.
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc swap\s*$$;^given: it may ask for: files tmp dev proc swap\s*$$
+# The SSH session's terminal without SSH (K185, pty-2): ptytest is the
+# client of a taaj::pty::Session with a real shell on its other end -
+# typing, echo, CRLF, stty size before and after a resize, Ctrl+C, exit.
+EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
+# The names a program is given (J62): ls and write by their manifests;
+# given with files and with readonly - /system's packages too, for a
+# compiler there (libc-dev-1, users-system-1) - and "swap" with them
+# (swap-default-1: its heap in swap), the whole list, to the end.
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -791,7 +872,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1);$(EXPECT_SH1_DRAWN)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_PTY);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1);$(EXPECT_SH1_DRAWN)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -847,8 +928,11 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 # Packages (J98, J100): the tool, the key this tree signs its packages
 # with (build/signing.seed and .pub, made by the first build here,
 # docs/signatures.md), and the version every package of the build has.
+# SIGNING_KEY names another key (NAME.seed and NAME.pub), as KERNEL_KEY
+# does the kernel's: a build that is to give the same disks as another
+# (repro-2) is given that one's key, since a key made here is new bytes.
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
-SIGNING_KEY     = $(BUILD_DIR)/signing
+SIGNING_KEY    ?= $(BUILD_DIR)/signing
 PACKAGE_VERSION = 0.1.0
 # What `sysinfo` and the settings window's About page say they were
 # built from (K227): the commits of TheTaaJ and TheKernel, and the day.
@@ -857,10 +941,46 @@ PACKAGE_VERSION = 0.1.0
 # The day is TheTaaJ's commit's (UTC), not the day of the build: the same
 # source makes the same image whenever it is built (reproducible builds,
 # sysinfo-1b) - and a build day would relink both programs every midnight.
-# Outside git, the day of the build.
+# Outside git: SOURCE_DATE_EPOCH's day if one is given, else "unknown" -
+# never the day of the build (repro-1: a tree copied without .git, as a
+# build on TheTaaJ may be, must give the same bytes on any day).
+#
+# The same rule for every other date a build writes (repro-1, J25: the
+# same commit gives the same image, from any directory, at any time):
+# SOURCE_DATE_EPOCH, the reproducible-builds convention, is TheTaaJ's
+# commit's time. mkiso takes it for the ISO's dates and its disk
+# signature (from the image's bytes, not random); mkfs.fat for the ESP's
+# volume id and dates, mtools for its files' dates (run with TZ=UTC0:
+# mtools writes local time, so a builder east or west of Greenwich made
+# other bytes - selfbuild-6; mkfs.fat writes UTC); the bootloader's
+# revision tool for revision.h (no count-up then); clang for __DATE__.
+# Given from outside, it is kept; outside git, there is none.
+ifeq ($(origin SOURCE_DATE_EPOCH),undefined)
+SOURCE_DATE_EPOCH := $(shell git log -1 --format=%ct 2>/dev/null)
+endif
+ifneq ($(SOURCE_DATE_EPOCH),)
+export SOURCE_DATE_EPOCH
+endif
+# The disks (TaajFS) the same bytes too (repro-2): REPRO_DISKS=yes asks
+# tfstool and pkgtool for their reproducible mode (TAAJ_REPRODUCIBLE=1,
+# tools/tfstool-rs/src/repro.rs) - every time they write
+# SOURCE_DATE_EPOCH's, a new volume's id made from the disk's file name,
+# a GPT disk's GUIDs from its contents, ML-DSA's deterministic signing -
+# and SIGNING_KEY gives the key. Not the default, unlike the image's
+# dates: a kept run disk would get a source put from a changed tree
+# stamped older than the objects built from the last one (make on TheTaaJ
+# would not build it again), and two disks made apart would share a
+# volume id, which TheTaaJ tells disks apart by (volid-1).
+REPRO_DISKS ?= no
+ifeq ($(REPRO_DISKS),yes)
+ifeq ($(SOURCE_DATE_EPOCH),)
+$(error REPRO_DISKS=yes needs SOURCE_DATE_EPOCH: the commit's time (git), or given)
+endif
+export TAAJ_REPRODUCIBLE := 1
+endif
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
-export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(shell date -u +%Y-%m-%d))
+export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(if $(SOURCE_DATE_EPOCH),$(shell date -u -d @$(SOURCE_DATE_EPOCH) +%Y-%m-%d 2>/dev/null)),unknown)
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -898,6 +1018,8 @@ DISK_PROGRAMS += temp energy
 DISK_PROGRAMS += hibernate
 # The volume (K237), on a line of its own.
 DISK_PROGRAMS += volume
+# The SSH session's terminal, tested without SSH (K185, pty-2).
+DISK_PROGRAMS += ptytest
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
@@ -1113,7 +1235,10 @@ define make-test-disk-from
 	@rm -rf $(1).packages
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS) $(5)
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
-	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
+	@# Installed in the order make lists them (byte order, $$(sort)), not
+	@# a glob's: a shell may sort a glob by the locale's collation, and the
+	@# order is where each file lands (repro-2).
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(addprefix $(1).packages/,$(addsuffix .pkg,$(sort $(DISK_PROGRAMS) $(5) $(C_PROGRAMS)))) > /dev/null
 	@rm -rf $(1).packages
 	@# Signed programs (K106): the key the machine trusts - this tree's,
 	@# which signed the packages above - and /bin/signed, every program
@@ -1131,6 +1256,8 @@ define make-test-disk-from
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(1)
+	$(if $(filter yes,$(TEST_LIBC_PACKAGE) $(TEST_LIBC_DEV_PACKAGE)),$(call put-libc-package,$(1),$(3)/libc-$(PACKAGE_VERSION).pkg))
+	$(if $(filter yes,$(TEST_LIBC_DEV_PACKAGE)),$(call put-libc-dev-package,$(1),$(3)/libc-dev-$(PACKAGE_VERSION).pkg))
 	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
 # put-boot DISK (K12, K134): the UEFI loader and the kernel in /boot on
@@ -1213,9 +1340,12 @@ endif
 # HTTPS trust.
 ROOTS_PEM = tls/roots/mozilla.pem
 ROOTS_DIR = $(BUILD_DIR)/roots
+# Current at the commit's time (SOURCE_DATE_EPOCH; repro-2), not the
+# day of the build: one commit, one set of roots. A root that expires
+# after the commit stays in the set, and TLS refuses it then by its dates.
 $(ROOTS_DIR)/.made: $(ROOTS_PEM) tls/examples/roots.rs tls/src/x509.rs
 	@rm -rf $(ROOTS_DIR) && mkdir -p $(ROOTS_DIR)
-	@cd tls && cargo run -q --release --example roots -- $(CURDIR)/$(ROOTS_PEM) $(CURDIR)/$(ROOTS_DIR)
+	@cd tls && cargo run -q --release --example roots -- $(CURDIR)/$(ROOTS_PEM) $(CURDIR)/$(ROOTS_DIR) $(SOURCE_DATE_EPOCH)
 	@touch $@
 roots: $(ROOTS_DIR)/.made
 .PHONY: roots
@@ -1223,7 +1353,22 @@ roots: $(ROOTS_DIR)/.made
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+# The base libc package (K216 step 6, shlib-12; LIBC_PKG_X86 below):
+# which disks have it: the run disk, yes (dynamic programs run on the
+# machine one uses); the tests' disks only when asked, since 2 MB more
+# on every one of them needs room checked first (TEST_DISK_MIN_FREE) -
+# the imaged tests put it on their own.
+RUN_LIBC_PACKAGE  ?= yes
+TEST_LIBC_PACKAGE ?= no
+# The libc-dev package (libc-dev-1; LIBC_DEV_PKG_X86 below), what clang
+# with no flags compiles and links with: on the run disk with libc (a
+# developer works on the machine one uses: M4); on the tests' disks
+# only when asked, a switch of its own - 4 MB more (libc.a, 3.5 MB, and
+# the headers), which only a test that compiles on TheTaaJ needs. It
+# brings libc with it, which it needs.
+TEST_LIBC_DEV_PACKAGE ?= no
+
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1235,6 +1380,14 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs r
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_DISK)
+	@# The developer's disk has the machine's sshd on at boot (sshd-boot-1,
+	@# the user's decision of 2026-12-22): /etc/init/enabled, put once - a
+	@# `service disable sshd` on it is kept. Not on a stick (RUN_DISK_BOOT=yes):
+	@# it is booted on other machines and installed from, and an installed
+	@# machine starts with sshd off (install leaves the file out as well).
+ifneq ($(RUN_DISK_BOOT),yes)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_DISK) sshd
+endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
@@ -1290,6 +1443,10 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),proctest,$(C_BIN)/proctest)
 	@clang $(TAAJ_CFLAGS) -c $(PAGES_C) -o $(C_BIN)/pages.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/pages.o $(LIBC_A) -o $(C_BIN)/pages
 	@$(call put-signed-program,$(RUN_DISK),pages,$(C_BIN)/pages)
+ifeq ($(RUN_LIBC_PACKAGE),yes)
+	$(call put-libc-package,$(RUN_DISK),$(LIBC_PKG_X86))
+	$(call put-libc-dev-package,$(RUN_DISK),$(LIBC_DEV_PKG_X86))
+endif
 endif
 	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
 	$(call sign-run-disk,$(RUN_DISK))
@@ -1317,8 +1474,49 @@ MKFS_FAT     = /usr/sbin/mkfs.fat
 # QEMU's UEFI firmware, from the ovmf package.
 OVMF         = /usr/share/ovmf/OVMF.fd
 
+# crypto's audited C (K177), as libtaaj_audited.a for each kind of code:
+# x86_64, aarch64 and riscv64 (TheTaaJ's programs, libc, std programs)
+# and host (the host's tests and tools) - tools/crypto-c.sh's commands,
+# in build/crypto-c/KIND, made before cargo runs. crypto names the archive
+# (src/audited.rs) and the builds' rustflags say where it is (-L
+# native=build/crypto-c/KIND: user/ and libc/.cargo/config.toml, the
+# host's in .cargo/config.toml, the std programs' RUSTFLAGS). Until
+# buildrs-1 crypto/build.rs compiled it; no build script any more
+# because cargo hashes the builder's name into a build script's crate
+# and from there into every program (TheTaaJ, building its own, made 159
+# of 200 other than make's: the buildrs-1 journal entry). Cargo does not
+# see a library it only links change, as it saw the build script's
+# rerun-if-changed: when the archive's bytes change, src/audited.rs is
+# touched, so that every crate built with it is built again. Not when
+# it is first made: each kind's first archive would build every other
+# kind's crates again (and a crypto built before it was built with the
+# same C, the archive's inputs being in the tree). RISC-V's is
+# compiled under user-riscv64's PATH (the system's clang: below).
+# (CRYPTO_C_DIR and CRYPTO_C_INPUTS are set at the top: tfstool-rs,
+# before here, names the archive as a prerequisite.)
+$(CRYPTO_C_DIR)/%/libtaaj_audited.a: $(CRYPTO_C_INPUTS)
+	@mkdir -p $(@D)
+	@echo "  CC AR   crypto's audited C ($*): $@"
+	@sh tools/crypto-c.sh $* $(CURDIR) $(abspath $(@D)) > $(@D)/crypto-c.sh
+	@old=$$(cksum < $@ 2>/dev/null || true); \
+	AR=$$(command -v llvm-ar || echo ar) sh $(@D)/crypto-c.sh > $(@D)/crypto-c.log 2>&1 || { cat $(@D)/crypto-c.log; exit 1; }; \
+	[ -z "$$old" ] || [ "$$old" = "$$(cksum < $@)" ] || touch crypto/src/audited.rs
+.PHONY: crypto-c-host
+crypto-c-host: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
+
+# The service files and manifests built into init and the shell
+# (user/services/list.rs, user/manifests/list.rs), read as init and the
+# shell will (servicefile/tests/user_files.rs) and their lists checked
+# against their directories, before every build of user/: a file they
+# would refuse stops the build, not the boot (user/build.rs did this
+# until buildrs-1).
+.PHONY: user-files-check
+user-files-check:
+	@cd servicefile && cargo test --release -q --test user_files > /dev/null 2> $(CURDIR)/$(BUILD_DIR)/user-files-check.log \
+	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cd servicefile && cargo test --release -q --test user_files; exit 1; }
+
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
-user64:
+user64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a user-files-check
 	@echo "Building the user programs..."
 	cd user && $(USER_CARGO) build --release
 
@@ -1337,7 +1535,7 @@ replace-if-changed = if cmp -s $(1).new $(1); then rm -f $(1).new; else mv -f $(
 # compiled and linked with libc.a. To build one of your own:
 #   make cprogs64 C_PROGRAMS=name      (with libc/programs/name.c)
 # and copy build/c/name to the disk with tfstool put.
-libc64:
+libc64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
 	@echo "Building the C library..."
 	cd $(LIBC_DIR) && $(USER_CARGO) build --release
 ifeq ($(HAVE_CC),yes)
@@ -1345,7 +1543,7 @@ ifeq ($(HAVE_CC),yes)
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
 	    for part in $(LIBC_C_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
@@ -1441,9 +1639,25 @@ endif
 # looks for on a disk. hybrid64 OUT EXTRA: EXTRA, more mkiso options (the
 # stick's TaajFS partition). mkiso is TheTaaJ's own (J24, tools/mkiso):
 # xorriso is no longer needed to make an image.
+HYBRID64_OPTIONS = --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(ESP64_IMG)
 define hybrid64
-	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
-		--append 2 0xef $(ESP64_IMG) $(2) -o $(1) $(ISO64_DIR)
+	$(MKISO) $(HYBRID64_OPTIONS) $(2) -o $(1) $(ISO64_DIR)
+endef
+
+# The EFI partitions' contents: the directories (mmd), then the files
+# (mcopy), as FILE=PATH - one list for make's recipes (iso64,
+# aarch64-esp) and for the script TheTaaJ makes them by (selfbuild-6,
+# selfbuild-image-scripts). esp-files IMAGE FILE=PATH...
+ESP_LABEL     = TAAJESP
+ESP_DIRS      = EFI EFI/BOOT kernel
+ESP64_KIB     = 16384
+ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
+A64_ESP_KIB   = 32768
+A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
+define esp-files
+	TZ=UTC0 mmd -i $(1) $(addprefix ::/,$(ESP_DIRS))
+	$(foreach f,$(2),TZ=UTC0 mcopy -i $(1) $(word 1,$(subst =, ,$(f))) ::/$(word 2,$(subst =, ,$(f)))
+	)
 endef
 
 iso64: build-bootloader kernel64 uefi-loader mkiso
@@ -1451,7 +1665,7 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	rm -rf $(ISO64_DIR)
 	mkdir -p $(ISO64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(ISO64_DIR)/
-	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
+	$(KERNEL_STRIP) $(KERNEL64_ELF) $(ISO64_DIR)/kernel/kernel.elf
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
@@ -1461,11 +1675,8 @@ ifeq ($(HAVE_CLANG),yes)
 # past 4 MiB when the programs became position-independent, K25), and was
 # 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
 # El Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
-	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 16384 >/dev/null
-	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(ESP64_IMG) $(KERNEL64_SIG) ::/kernel/kernel.elf.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(ESP64_IMG) $(ESP64_KIB) >/dev/null
+	$(call esp-files,$(ESP64_IMG),$(ESP64_FILES))
 	$(call hybrid64,$(ISO64_IMG),)
 else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
@@ -1514,7 +1725,7 @@ run-iso64: iso64
 	@rm -rf $(RUN64_DIR) && mkdir -p $(RUN64_DIR) && cp -r $(ISO64_DIR) $(RUN64_DIR)/iso
 	$(call use-menu,$(RUN64_DIR)/iso/kernel/menu.cfg)
 ifeq ($(HAVE_CLANG),yes)
-	@mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(RUN64_DIR)/iso/efiboot.img $(RUN64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(RUN64_DIR)/iso/efiboot.img -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
 else
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(RUN64_IMG) $(RUN64_DIR)/iso > /dev/null
@@ -1624,7 +1835,7 @@ endif
 define quick-iso64
 	@rm -rf $(1) && mkdir -p $(1)/iso && cp -r $(ISO64_DIR)/. $(1)/iso/
 	@printf '# a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(1)/menu.cfg
-	@mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(1)/iso/efiboot.img $(1)/menu.cfg ::/kernel/menu.cfg
 	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(1)/iso/efiboot.img -o $(1)/quick.iso $(1)/iso > /dev/null
 endef
 
@@ -2088,6 +2299,24 @@ signcheck64-test: iso64 cprogs64 tfstool-rs
 	    $(SIGNING_KEY).pub $(USER_BIN)/ls
 	@echo "signcheck64-test passed"
 
+# /system read-only for an ordinary user (users-system-1, the user's
+# decision of 2026-12-22): DISK gets a package of one file,
+# share/probe ("probe: the system, read only"), signed by the build's
+# key (which the test disks trust) and in use - users64-test's bob and
+# sshusers64-test's ann read it in /system, and bob cannot write it.
+# Any other package in use on DISK is replaced: test disks have none.
+define put-probe-package
+	@rm -rf $(1).probe && mkdir -p $(1).probe
+	@echo "probe: the system, read only" > $(1).probe/probe
+	@$(PKGTOOL) pack $(1).probe/probe-1.0.0.pkg --key $(SIGNING_KEY).seed --name probe --version 1.0.0 \
+	    --summary "the tests' /system probe" --dir share --file share/probe=$(1).probe/probe > /dev/null
+	@echo "probe 1.0.0" > $(1).probe/active
+	@$(TFSTOOL_RS) put $(1) packages/probe-1.0.0.pkg $(1).probe/probe-1.0.0.pkg > /dev/null
+	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/active $(1).probe/active > /dev/null
+	@rm -rf $(1).probe
+endef
+
 # Users and the log-in (K108, users-1 to 3): a user list made in the
 # shell, a log-in at the next start, an administrator's session and a
 # user's with only their view of the disk, no password logged, and a
@@ -2096,6 +2325,7 @@ signcheck64-test: iso64 cprogs64 tfstool-rs
 USERS64_LOG = $(BUILD_DIR)/users64.log
 users64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(USERS64_LOG).disk)
+	$(call put-probe-package,$(USERS64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/users-test.sh $(ISO64_IMG) $(USERS64_LOG).disk $(USERS64_LOG)
 	@echo "users64-test passed"
 
@@ -2349,15 +2579,21 @@ endif
 # machine's debugserver on 127.0.0.1. lldb (lldb64, 86 MB) and the
 # program on a disk of 256 MiB, both signed; lldb's manifest is
 # user/manifests/lldb.manifest. Needs lldb64 built (not in test64: an
-# hour of compiling the first time).
+# hour of compiling the first time). Then (k262-3) lldb at the prompt
+# breaks into debugloop (tools/debugloop.c, built as debugee is) while it
+# runs: `process interrupt`, and Ctrl+C typed at the terminal.
+DEBUGLOOP_C = tools/debugloop.c
 LLDB64_NATIVE_LOG = $(BUILD_DIR)/lldb64-native.log
 lldb64-native-test: iso64 cprogs64 tfstool-rs lldb64
 	$(call make-test-disk,$(LLDB64_NATIVE_LOG).disk,65536)
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugloop.o $(LIBC_A) -o $(C_BIN)/debugloop
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugee,$(C_BIN)/debugee)
+	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugloop,$(C_BIN)/debugloop)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,lldb,$(LLVM_X86_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee lldb=$(LLVM_X86_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop lldb=$(LLVM_X86_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh x86_64 $(ISO64_IMG) $(LLDB64_NATIVE_LOG).disk $(LLDB64_NATIVE_LOG) $(C_BIN)/debugee
 	@echo "lldb64-native-test passed"
 
@@ -2537,7 +2773,7 @@ ifeq ($(HAVE_CLANG),yes)
 endif
 	@echo "la57-64-test passed"
 
-# A kernel made too big on purpose: 3 MiB of ballast (kernel64/build.rs)
+# A kernel made too big on purpose: 3 MiB of ballast (kernel64's main.rs)
 # put its end near 7 MiB - well above 2 MiB, where the BIOS loader used
 # to refuse it, and below 8 MiB, where OVMF keeps memory the UEFI loader
 # cannot place it in. Booted both
@@ -2557,16 +2793,16 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	rm -rf $(BIG64_DIR)
 	mkdir -p $(BIG64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(BIG64_DIR)/
-	strip --strip-debug -o $(BIG64_DIR)/kernel/kernel.elf $(BIG64_ELF)
+	$(KERNEL_STRIP) $(BIG64_ELF) $(BIG64_DIR)/kernel/kernel.elf
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(BIG64_DIR)/kernel/kernel.elf
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
 	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
-	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
+	TZ=UTC0 mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
+	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
 	$(MKISO) -b stage1.bin -e efiboot.img -o $(BIG64_ISO) $(BIG64_DIR)
 else
 	$(MKISO) -b stage1.bin -o $(BIG64_ISO) $(BIG64_DIR)
@@ -2621,15 +2857,17 @@ idl:
 # home directory and this tree's place are in none of the kernel, the
 # Rust programs, libc.a, libc.so or the C programs built with them
 # (tools/rustc-remap.sh takes them out; tools/paths-check.sh checks).
+# Nor libc++.a and the C++ programs linked with it (cxx-paths-1:
+# tools/build-cxx.sh maps its sources' paths as rustc-remap.sh does).
 .PHONY: paths-check
-paths-check: kernel64 user64 libc64 libc-shared64 cprogs64
-	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello
+paths-check: kernel64 user64 libc64 libc-shared64 cprogs64 cxx64
+	@tools/paths-check.sh $(KERNEL64_ELF) $(USER_BIN) $(LIBC_A) $(C_BIN)/libc.so $(C_BIN)/chello $(CXX_X86_DIR)/libc++.a $(CXX_X86_DIR)/bin
 
 # The same on AArch64's (K168): its kernel, Rust programs, libc.a and a
 # C program built with it.
 .PHONY: aarch64-paths-check
-aarch64-paths-check: kernel-aarch64 user-aarch64 cprogs-aarch64
-	@tools/paths-check.sh $(KERNEL_A64_ELF) $(A64_USER_BIN) $(C_A64_BIN)/libc.a $(C_A64_BIN)/chello
+aarch64-paths-check: kernel-aarch64 user-aarch64 cprogs-aarch64 cxx-aarch64
+	@tools/paths-check.sh $(KERNEL_A64_ELF) $(A64_USER_BIN) $(C_A64_BIN)/libc.a $(C_A64_BIN)/chello $(CXX_A64_DIR)/libc++.a $(CXX_A64_DIR)/bin
 
 # tools/on-aarch64.sh, which runs a PC boot test's script unchanged on
 # AArch64 (K168), checked without a boot.
@@ -2721,7 +2959,7 @@ $(BIGENDIAN_PARTS):
 	@true
 endif
 
-kernel64-test:
+kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
 	cd input && cargo test
@@ -2814,7 +3052,7 @@ crypto-ct-test:
 # The timing half, dudect's method: statistical and slow, so not part of
 # test64. CT_SECONDS for each function (default 2).
 CT_SECONDS ?= 2
-crypto-timing:
+crypto-timing: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd crypto && cargo run --release --quiet --features audited --example constant_time -- $(CT_SECONDS)
 
 # The C library's string functions, compiled for this machine and
@@ -3142,6 +3380,9 @@ KERNEL_A64_TARGET = aarch64-unknown-none-softfloat
 USER_A64_TARGET   = aarch64-unknown-none
 KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image
+# How the Image is made from the ELF (kernel-aarch64), said once: the
+# self-build's AArch64 driver runs the same (selfbuild-a64-1).
+KERNEL_A64_IMAGE_FLAGS = -O binary
 # llvm-objcopy, or the newest llvm-objcopy-NN: some systems install it
 # only under a name with its version.
 LLVM_OBJCOPY := $(shell command -v llvm-objcopy || ls /usr/bin/llvm-objcopy-* 2>/dev/null | sort -V | tail -1)
@@ -3154,7 +3395,7 @@ HAVE_A64     := $(shell command -v qemu-system-aarch64 >/dev/null && [ -n "$(LLV
 # only (they use I/O ports) and would not compile.
 USER_A64_BINS := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
 
-user-aarch64:
+user-aarch64: $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a user-files-check
 	cd user && $(USER_CARGO) build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS))
 
 # The C library and four C programs, for AArch64: the same sources and
@@ -3168,7 +3409,8 @@ LIBC_A64_RUST  = $(LIBC_DIR)/target/$(USER_A64_TARGET)/release/libc.a
 C_A64_PROGRAMS = $(C_PROGRAMS)
 # As TAAJ_CFLAGS. There is no red zone to switch off on this CPU; the
 # floating-point and vector registers are saved per thread here too.
-TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+# -fno-ident: as TAAJ_CFLAGS (selfbuild-2-fix).
+TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                    $(TAAJ_STACK_FLAGS) -fPIE \
                    -nostdlibinc -isystem $(LIBC_DIR)/include
 # The linker would otherwise line segments up for 64 KiB pages, which
@@ -3178,13 +3420,13 @@ TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra 
 # them (K205).
 TAAJ_A64_SEGMENTS = --defsym=TAAJ_SEGMENT_SPACING=0x10000
 TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
-cprogs-aarch64:
+cprogs-aarch64: $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
-	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_A64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \
@@ -3215,7 +3457,7 @@ kernel-aarch64: user-aarch64 cprogs-aarch64
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(LLVM_OBJCOPY) -O binary $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
+	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
 
 # The disk the AArch64 boot test attaches: as the PC's, with the
 # programs compiled for the other CPU.
@@ -3244,6 +3486,8 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_A64_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(RUN_A64_DISK)
+	@# The machine's sshd on at boot, as on the PC's run disk (sshd-boot-1).
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_A64_DISK) sshd
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-site,$(RUN_A64_DISK))
 	$(call put-complete,$(RUN_A64_DISK))
@@ -3338,7 +3582,7 @@ HAVE_RV64          := $(shell command -v qemu-system-riscv64 >/dev/null && [ -n 
 # check of the C library's thread-locals.
 # RISC-V and LoongArch C is compiled by the system's clang (LLVM 18 here),
 # not host-tools' LLVM 23: tools/build-host-llvm.sh builds 23 for X86 and
-# AArch64 only, and with it first on PATH crypto's build script stopped:
+# AArch64 only, and with it first on PATH crypto's C (then its build script, now tools/crypto-c.sh) stopped:
 # 'No available targets are compatible with triple "riscv64-unknown-unknown-elf"'
 # (night-b2's night test, 2026-12-12 - a tree without host-tools built them
 # with the system's clang, so the branches' own runs passed).
@@ -3463,9 +3707,10 @@ USER_RV64_BINS  := $(USER_A64_BINS)
 # libc/): before crypto/build.rs knew RISC-V (user-riscv64-1), a build
 # for it compiled crypto's C for the host, and cargo - which does not
 # see a build script's output go wrong - would take that again. Nothing
-# made before the arm is in these directories.
+# made before the arm is in these directories. (The build script went in
+# buildrs-1: crypto's C is build/crypto-c/riscv64 now.)
 RV64_CARGO     = CARGO_TARGET_DIR=target/riscv64-cc $(USER_CARGO)
-user-riscv64:
+user-riscv64: $(CRYPTO_C_DIR)/riscv64/libtaaj_audited.a user-files-check
 	cd user && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET) $(addprefix --bin ,$(USER_RV64_BINS))
 
 C_RV64_BIN      = $(BUILD_DIR)/c-riscv64
@@ -3491,13 +3736,13 @@ cprogs-riscv64:
 	@mkdir -p $(C_RV64_BIN)
 	@flock $(C_RV64_BIN)/.lock $(MAKE) --no-print-directory cprogs-riscv64-locked C_RV64_PROGRAMS="$(C_RV64_PROGRAMS)"
 
-cprogs-riscv64-locked:
+cprogs-riscv64-locked: $(CRYPTO_C_DIR)/riscv64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && $(RV64_CARGO) build --release --target $(USER_RV64_TARGET)
 	@if $(call libc-stale,$(C_RV64_BIN)/libc.a,$(LIBC_RV64_RUST)); then \
 	    mkdir -p $(C_RV64_BIN)/lib/libm/ld128 $(C_RV64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_RV64); do \
-	        clang $(TAAJ_RV64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_RV64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RV64_RUST) $(C_RV64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV64_BIN)/libc.a.new && \
@@ -3591,11 +3836,8 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	@rm -f $(A64_ESP_IMG)
 	@# 32 MiB, as the installer's: the kernel is 8.4 MB, and crashrec-test
 	@# puts a second one beside it - 16 no longer held two (m1-fixes-1).
-	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 32768 >/dev/null
-	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
-	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
-	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE).sig ::/kernel/Image.sig
+	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
+	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else
 	@echo "NOTE: no UEFI boot of AArch64 - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
@@ -3904,6 +4146,15 @@ STD_A64_LOG   = $(BUILD_DIR)/aarch64/std.log
 rust-std:
 	@sh tools/build-std.sh
 
+# rust-std-libs ARCH LIBC_DIR CXX_DIR: the libraries a std program for
+# ARCH links with, in RUST_STD_DIR/ARCH (below; rust-hello's, and the disk
+# tools' since selfbuild-5).
+define rust-std-libs
+	@mkdir -p $(RUST_STD_DIR)/$(1)
+	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
+	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
+	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+endef
 # rust-hello ARCH LIBC_DIR CXX_DIR: rusthello for ARCH, linked as a C++
 # program is (user/cxx.ld, which keeps the unwind tables), with LIBC_DIR's
 # libc.a (its -lm, -lrt and -lpthread empty: all of it is in libc.a) and
@@ -3911,10 +4162,7 @@ rust-std:
 # and panics use - one, the same as C++ programs': a stand-in in libc
 # clashed with it).
 define rust-hello
-	@mkdir -p $(RUST_STD_DIR)/$(1)
-	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
-	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
-	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
+	$(call rust-std-libs,$(1),$(2),$(3))
 	@# cargo does not see libc.a change (it is only -L'd): a libc.a newer than
 	@# the program, and cargo's copy of the program goes, so it is linked
 	@# again - never left linked with an older C library (hardfloat-1).
@@ -4287,6 +4535,74 @@ ifeq ($(HAVE_A64),yes)
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
+
+# A terminal and a shell over SSH (K185 step 2, sshd-3;
+# tools/sshpty-test.sh): OpenSSH's ssh -tt from this host, on a terminal
+# of this host's, gets the machine's shell on a terminal sshd makes
+# (pty-2's Session): its size and a resize, the client's TERM, Ctrl+C,
+# exit; and ssh -T with a script runs sh on it.
+SSHPTY64_LOG   = $(BUILD_DIR)/sshpty64.log
+SSHPTY_A64_LOG = $(BUILD_DIR)/aarch64/sshpty.log
+.PHONY: sshpty64-test aarch64-sshpty-test
+sshpty64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHPTY64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh x86_64 $(ISO64_IMG) $(SSHPTY64_LOG).disk $(SSHPTY64_LOG)
+	@echo "sshpty64-test passed"
+
+aarch64-sshpty-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SSHPTY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),sshd)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) tools/sshpty-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SSHPTY_A64_LOG).disk $(SSHPTY_A64_LOG)
+	@echo "aarch64-sshpty-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The machine's users log in over SSH, each as themselves (K185 steps 5
+# and 7, sshd-4 and sshd-k7; tools/sshusers-test.sh): ada, ann and bob
+# made with useradd, a key each added with sshkey, the system key ring
+# made; the machine's sshd (net.ssh, login.remote and keyring.host
+# only) - kept on at boot by the disk's /etc/init/enabled, put here on
+# the host (sshd-boot-1) - waits for the ring, then listens on port 22.
+# bob over SSH cannot turn it on or off (no init.services, no /etc).
+# OpenSSH's ssh from
+# this host logs in through logind - ann's command in her home and view,
+# an exit status, ann's key as bob, a stranger and an administrator
+# refused, bob as himself, ssh -tt's shell, ssh -T's sh, a session ended
+# when sshd is killed, and the same host key (keyd's) once init started
+# it again. PC only, as every log-in test: AArch64's serial typer has no
+# long wait for a log-in's prompts.
+SSHUSERS64_LOG = $(BUILD_DIR)/sshusers64.log
+.PHONY: sshusers64-test
+sshusers64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SSHUSERS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
+	$(call put-probe-package,$(SSHUSERS64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(SSHUSERS64_LOG).disk sshd
+	@sh tools/sshusers-test.sh $(ISO64_IMG) $(SSHUSERS64_LOG).disk $(SSHUSERS64_LOG)
+	@echo "sshusers64-test passed"
+
+# A user's sealed home over SSH (K185 steps 6 and 7, logind-2 and
+# sshd-k7; the design's row 6; tools/sshkeys-test.sh): a disk with
+# per-user keys made as ann's, as user-keys64-test's - and without
+# /etc/init/enabled, as a fresh machine (sshd-boot-1): the first boot
+# has no sshd; `service enable sshd` there, and the second boot starts
+# it with no `service start`; `service disable sshd` in the second, and
+# the third has none again. sshd started while
+# the system ring is locked waits, then listens on port 22; ann at the
+# PC, then `ssh ann@ cat x` reads her sealed file; ann logged out, the
+# same command is refused LOCKED (status 1); `ssh -tt ann@` asks her
+# password - a wrong one, then hers - and her file is read.
+SSHKEYS64_LOG = $(BUILD_DIR)/sshkeys64.log
+.PHONY: sshkeys64-test
+sshkeys64-test: export TFSTOOL_USER = ann
+sshkeys64-test: export TFSTOOL_PASSWORD_FILE = $(SSHKEYS64_LOG).pw
+sshkeys64-test: iso64 cprogs64 tfstool-rs
+	@printf 'sesame-ann-7\n' > $(SSHKEYS64_LOG).pw
+	$(call make-test-disk,$(SSHKEYS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),,--encrypt=users --user-keys)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) sh tools/sshkeys-test.sh $(ISO64_IMG) $(SSHKEYS64_LOG).disk $(SSHKEYS64_LOG)
+	@rm -f $(SSHKEYS64_LOG).pw
+	@echo "sshkeys64-test passed"
 
 # The CPU's cryptographic instructions against the portable code on
 # TheTaaJ itself (K181, k181-a64-1): hwcrypto on x86_64's max, and on
@@ -4967,14 +5283,17 @@ endif
 .PHONY: python64-suite aarch64-python-suite
 PYTHON_SUITE ?= test_json test_re test_tempfile test_os
 PYTHON_SUITE_WAITS ?= 6
+# Test cases left out of every module (regrtest's -i, k264-2): a
+# test that hangs here would take its module's whole time limit.
+PYTHON_SUITE_IGNORE ?=
 PYTHON_SUITE64_LOG   = $(BUILD_DIR)/python-suite64.log
 PYTHON_SUITE_A64_LOG = $(BUILD_DIR)/aarch64/python-suite.log
 python64-suite: iso64 python64 cprogs64 tfstool-rs
-	@WAITS=$(PYTHON_SUITE_WAITS) TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh x86_64 $(ISO64_IMG) $(PYTHON_SUITE64_LOG).disk $(PYTHON_SUITE64_LOG) $(PYTHON_X86_DIR)/root $(PYTHON_SUITE)
+	@WAITS=$(PYTHON_SUITE_WAITS) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh x86_64 $(ISO64_IMG) $(PYTHON_SUITE64_LOG).disk $(PYTHON_SUITE64_LOG) $(PYTHON_X86_DIR)/root $(PYTHON_SUITE)
 
 aarch64-python-suite: kernel-aarch64 python-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@WAITS=$(PYTHON_SUITE_WAITS) TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_SUITE_A64_LOG).disk $(PYTHON_SUITE_A64_LOG) $(PYTHON_A64_DIR)/root $(PYTHON_SUITE)
+	@WAITS=$(PYTHON_SUITE_WAITS) IGNORE='$(PYTHON_SUITE_IGNORE)' TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-suite.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_SUITE_A64_LOG).disk $(PYTHON_SUITE_A64_LOG) $(PYTHON_A64_DIR)/root $(PYTHON_SUITE)
 
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);
@@ -5160,6 +5479,175 @@ cargo64-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-test passed"
 
+# The disks the same bytes (repro-2, J25/J97): TaajFS disks made twice
+# from this tree's programs, in two places (build/repro-disk/one and
+# .../two/a/longer/place), at two times, with REPRO_DISKS=yes and one
+# signing key made for the test, then compared byte for byte
+# (tools/repro-disk-compare.sh: the first offset apart, its block, and
+# the bytes on each side). The disks: a test disk (make-test-disk: the
+# packages, /bin/signed, the time zones), a run disk's own files
+# (put-zoneinfo's whole database, roots, fonts, site, /bin/signed), and a
+# GPT disk around the test disk's volume. Host only, about 80 s,
+# about 150 MB while it runs (removed after a pass). Each place's disks
+# are made by a make of their own, so nothing of the first is reused.
+REPRO_DISK_DIR = $(BUILD_DIR)/repro-disk
+.PHONY: repro-disk-test repro-disks
+repro-disk-test: user64 cprogs64 tfstool-rs roots
+ifeq ($(SOURCE_DATE_EPOCH),)
+	@echo "FAIL: repro-disk-test needs SOURCE_DATE_EPOCH (a git checkout, or given)"; exit 1
+endif
+	@rm -rf $(REPRO_DISK_DIR) && mkdir -p $(REPRO_DISK_DIR)
+	@$(PKGTOOL) key $(REPRO_DISK_DIR)/signing > /dev/null
+	@$(MAKE) --no-print-directory repro-disks REPRO_DISKS=yes SIGNING_KEY=$(REPRO_DISK_DIR)/signing REPRO_DISK_AT=$(REPRO_DISK_DIR)/one
+	@sleep 1.1
+	@$(MAKE) --no-print-directory repro-disks REPRO_DISKS=yes SIGNING_KEY=$(REPRO_DISK_DIR)/signing REPRO_DISK_AT=$(REPRO_DISK_DIR)/two/a/longer/place
+	@for disk in test.disk run.disk gpt.disk; do \
+	    tools/repro-disk-compare.sh $(REPRO_DISK_DIR)/one/$$disk $(REPRO_DISK_DIR)/two/a/longer/place/$$disk || exit 1; \
+	done
+	@rm -rf $(REPRO_DISK_DIR)
+	@echo "repro-disk-test passed"
+
+# The disks of one place (repro-disk-test; REPRO_DISK_AT, a directory).
+# repro-test-disk: its test.disk alone (diskbuild-test's reference).
+define repro-test-disk
+	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make $@ REPRO_DISK_AT=DIR (repro-disk-test and diskbuild-test run it)"; exit 2; }
+	@mkdir -p $(REPRO_DISK_AT)
+	$(call make-test-disk,$(REPRO_DISK_AT)/test.disk)
+	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
+endef
+.PHONY: repro-test-disk repro-a64-test-disk
+repro-test-disk:
+	$(repro-test-disk)
+# AArch64's test disk (aarch64-test-disk's recipe: its programs, its
+# size) in the same mode, as test.disk (a volume's id is made from its
+# file's name): the reference of the self-build's AArch64 driver
+# (selfbuild-a64-1, tools/self-build-reference.sh).
+repro-a64-test-disk:
+	@[ -n "$(REPRO_DISK_AT)" ] || { echo "usage: make $@ REPRO_DISK_AT=DIR REPRO_DISKS=yes (aarch64-self-build-plan-test runs it)"; exit 2; }
+	@mkdir -p $(REPRO_DISK_AT)
+	$(call make-test-disk-from,$(REPRO_DISK_AT)/test.disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	@rm -f $(REPRO_DISK_AT)/test.disk.tosign $(REPRO_DISK_AT)/test.disk.welcome $(REPRO_DISK_AT)/test.disk.broken $(REPRO_DISK_AT)/test.disk.long $(REPRO_DISK_AT)/test.disk.readme
+repro-disks:
+	$(repro-test-disk)
+	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
+	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
+	@for program in $(DISK_PROGRAMS); do \
+	    $(call put-signed-program,$(REPRO_DISK_AT)/run.disk,$$program,$(USER_BIN)/$$program) || exit 1; \
+	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(REPRO_DISK_AT)/run.disk > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-hosts.sh $(REPRO_DISK_AT)/run.disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(REPRO_DISK_AT)/run.disk $(ROOTS_DIR) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(REPRO_DISK_AT)/run.disk > /dev/null
+	$(call put-site,$(REPRO_DISK_AT)/run.disk)
+	$(call put-complete,$(REPRO_DISK_AT)/run.disk)
+	$(call sign-run-disk,$(REPRO_DISK_AT)/run.disk)
+	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
+	@$(TFSTOOL_RS) gpt $(REPRO_DISK_AT)/gpt.disk $(REPRO_DISK_AT)/test.disk
+
+# tfstool and pkgtool for TheTaaJ (selfbuild-5, J97/J25 step 5): both
+# built with Rust's std for TheTaaJ (J15, rust-std), as rusthello is - the
+# same libraries (rust-std-libs), the same target - and through
+# tools/rustc-remap.sh, so that neither says where it was built. In a
+# target directory of their own, under the std's stamp, beside
+# rusthello's. Each is then RUST_STD_DIR/NAME-ARCH, checked by
+# tools/disktools-check.sh: a static TheTaaJ program, with TheTaaJ's libc,
+# none of this machine's paths in it.
+# crypto's audited C is build/crypto-c/ARCH (buildrs-1; the same code as
+# the programs'): RUSTFLAGS replaces every configuration's rustflags, so
+# its place is said here (-L native=...).
+DISKTOOLS_DIR = $(RUST_STD_DIR)/tools
+# DIR/NAME: tools/DIR's crate, its program NAME. mkiso and esptool
+# (selfbuild-6): TheTaaJ makes its own ISO and the EFI partition in it.
+# rustc-remap (selfbuild-7): the rustc wrapper of TheTaaJ's build of
+# itself, tools/rustc-remap.sh's mappings as a program.
+DISK_TOOLS = tfstool-rs/tfstool pkgtool/pkgtool mkiso/mkiso esptool/esptool rustc-remap/rustc-remap
+.PHONY: disktools64 disktools-aarch64
+define disk-tools
+	$(call rust-std-libs,$(1),$(2),$(3))
+	@stamp=$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp) && for tool in $(DISK_TOOLS); do \
+	    name=$${tool#*/}; built=$(abspath $(DISKTOOLS_DIR))/$$stamp/$(1)-unknown-taaj/release/$$name; \
+	    [ $(RUST_STD_DIR)/$$name-$(1) -nt $(2)/libc.a ] || rm -f $$built; \
+	    echo "  CARGO   $$name for $(1)-unknown-taaj"; \
+	    (cd tools/$${tool%/*} && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc RUSTC_WRAPPER=$(abspath tools/rustc-remap.sh) \
+	        RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind -L native=$(abspath $(CRYPTO_C_DIR))/$(1)" \
+	        $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	        --target $(abspath ports/rust/$(1)-unknown-taaj.json) --target-dir $(abspath $(DISKTOOLS_DIR))/$$stamp) || exit 1; \
+	    cp $$built $(RUST_STD_DIR)/$$name-$(1) || exit 1; \
+	done
+	@tools/disktools-check.sh $(1) $(foreach t,$(DISK_TOOLS),$(RUST_STD_DIR)/$(notdir $(t))-$(1))
+endef
+
+disktools64: rust-std libc64 cxx64 $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
+	$(call disk-tools,x86_64,$(C_BIN),$(CXX_X86_DIR))
+
+disktools-aarch64: rust-std cprogs-aarch64 cxx-aarch64 $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a
+	$(call disk-tools,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
+
+# TheTaaJ makes a disk the host made, byte for byte (selfbuild-5): the
+# test disk of repro-disks (make-test-disk in the reproducible mode, with
+# one signing key) made on TheTaaJ by its own tfstool and pkgtool.
+# tools/diskbuild-plan.sh writes the recipe's inputs and its tfstool and
+# pkgtool commands out as a script (make-disk.sh) in DISKBUILD_DIR/plan;
+# diskbuild-plan-test runs that script on the host with the host's tools
+# and compares its disk with repro-test-disk's (host only, about a
+# minute: the plan must be the recipe, or the boot test means nothing).
+# diskbuild-test (x86_64, a boot) does that first, then puts the plan, the
+# two tools for TheTaaJ and the key on a test disk; TheTaaJ runs
+# make-disk.sh there in the mode (tools/diskbuild-test.sh), and its
+# test.disk is compared with the host's (tools/repro-disk-compare.sh).
+# The boot disk: 256 MiB - the plan (the programs and their manifests),
+# the two tools, the 32 MiB disk made, its packages' directory, and room
+# for copy-on-write while tfstool writes the disk made a block at a
+# time. Not in test64: a night's test.
+DISKBUILD_DIR    = $(BUILD_DIR)/diskbuild
+DISKBUILD_LOG    = $(BUILD_DIR)/diskbuild.log
+DISKBUILD_BLOCKS = 65536
+.PHONY: diskbuild-plan diskbuild-plan-test diskbuild-test
+diskbuild-plan:
+	@[ -n "$(SOURCE_DATE_EPOCH)" ] || { echo "FAIL: $@ needs SOURCE_DATE_EPOCH (a git checkout, or given)"; exit 1; }
+	@rm -rf $(DISKBUILD_DIR) && mkdir -p $(DISKBUILD_DIR)
+	@$(PKGTOOL) key $(DISKBUILD_DIR)/signing > /dev/null
+	@$(MAKE) --no-print-directory repro-test-disk REPRO_DISKS=yes SIGNING_KEY=$(DISKBUILD_DIR)/signing REPRO_DISK_AT=$(DISKBUILD_DIR)/host
+	@sh tools/diskbuild-plan.sh $(DISKBUILD_DIR)/plan $(USER_BIN) $(C_BIN) $(DISKBUILD_DIR)/signing $(TEST_DISK_BLOCKS) $(PACKAGE_VERSION) \
+	    "$(DISK_PROGRAMS)" "$(C_PROGRAMS)" "$(TZ_TEST_ZONES)"
+
+# The plan run on the host, in a copy (the plan itself goes to TheTaaJ
+# as it was written), its disk compared with repro-test-disk's.
+define diskbuild-plan-on-host
+	@rm -rf $(DISKBUILD_DIR)/on-host && cp -r $(DISKBUILD_DIR)/plan $(DISKBUILD_DIR)/on-host
+	@cd $(DISKBUILD_DIR)/on-host && TAAJ_REPRODUCIBLE=1 TFSTOOL=$(abspath $(TFSTOOL_RS)) PKGTOOL=$(abspath $(PKGTOOL)) sh make-disk.sh
+	@tools/repro-disk-compare.sh $(DISKBUILD_DIR)/host/test.disk $(DISKBUILD_DIR)/on-host/test.disk
+	@rm -rf $(DISKBUILD_DIR)/on-host
+endef
+
+diskbuild-plan-test: user64 cprogs64 tfstool-rs
+	@$(MAKE) --no-print-directory diskbuild-plan
+	$(diskbuild-plan-on-host)
+	@echo "diskbuild-plan-test passed"
+
+diskbuild-test: iso64 user64 cprogs64 tfstool-rs disktools64
+	@$(MAKE) --no-print-directory diskbuild-plan
+	$(diskbuild-plan-on-host)
+	$(call make-test-disk,$(DISKBUILD_LOG).disk,$(DISKBUILD_BLOCKS))
+	$(call sign-disk-for,$(DISKBUILD_LOG).disk,tfstool=$(RUST_STD_DIR)/tfstool-x86_64 pkgtool=$(RUST_STD_DIR)/pkgtool-x86_64)
+	@TFSTOOL=$(TFSTOOL_RS) tools/diskbuild-test.sh $(ISO64_IMG) $(DISKBUILD_LOG).disk $(DISKBUILD_LOG) \
+	    $(RUST_STD_DIR)/tfstool-x86_64 $(RUST_STD_DIR)/pkgtool-x86_64 $(DISKBUILD_DIR)/plan $(DISKBUILD_DIR)/host/test.disk
+	@echo "diskbuild-test passed"
+
+# The same bytes from any checkout (repro-1, J25/J97's host half): the
+# tree copied to two places and built twice there from nothing, every
+# output compared, byte for byte - the PC's ISOs (the tests' and make
+# run64's), the kernels, the loaders, the C programs, AArch64's Image
+# and ESP (kernel/kernel64/scripts/repro-test.sh says how and why).
+# About 10 minutes and 2 GB on the host, no boot; REPRO_TARGETS chooses
+# other make targets to build and compare.
+REPRO64_LOG = $(BUILD_DIR)/repro-64
+REPRO_TARGETS ?= iso64 run-iso64 cprogs64 kernel-aarch64 aarch64-esp
+.PHONY: repro64-test
+repro64-test:
+	@HOST_LLVM=$(HOST_LLVM) $(KERNEL64_DIR)/scripts/repro-test.sh $(CURDIR) $(REPRO64_LOG) $(REPRO_TARGETS)
+	@echo "repro64-test passed"
+
 # TheTaaJ builds its own kernel with cargo (J22 step 1, kernel-build-1;
 # tools/kernel-build-test.sh): TheKernel's kernel64 for x86_64-unknown-none
 # by cargo and rustc on TheTaaJ, offline, from the same tree at the same
@@ -5179,7 +5667,11 @@ kernel-build-test: iso64 user64 cprogs64 tfstool-rs cargo64
 # TheTaaJ builds its own programs with cargo (J22 step 2, user-build-1;
 # tools/user-build-test.sh): every program of user/ by cargo and rustc on
 # TheTaaJ, offline, core and alloc from Rust's sources, crypto's C by
-# TheTaaJ's clang and llvm-ar - each the host cargo's, byte for byte. Needs
+# TheTaaJ's clang and llvm-ar, every path mapped as make's build maps it
+# (selfbuild-1). Built here the way TheTaaJ builds them, told TheTaaJ's
+# host, the programs are make's own bytes (step 1 of the test, before the
+# boot); TheTaaJ's must be make's own bytes too, all of them (buildrs-1:
+# no build scripts, so the builder's name is in no crate's hashes). Needs
 # cargo64, rustc64 and llvm64; not in the night test, as cargo64-test is not.
 USER_BUILD_LOG = $(BUILD_DIR)/user-build.log
 .PHONY: user-build-test
@@ -5190,6 +5682,673 @@ user-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib
 	@echo "user-build-test passed"
+
+# The same on AArch64 (selfbuild-a64-1; tools/user-build-test.sh with
+# ARCH=aarch64, tools/selfbuild-arch.sh): user-aarch64's programs
+# (USER_A64_BINS, by name: a few are the PC's alone) by cargo-aarch64
+# and rustc-aarch64 on an AArch64 TheTaaJ, under TCG - every one make's.
+# The disk as the PC's: 1.5 GiB (the host's AArch64 build of user/
+# measured 264 MB of target/, the PC's 273 MB). The limit: 25200 s (7
+# hours) - the host built crypto's C and user/ for AArch64 in 110 s, and
+# AArch64 TheTaaJ under TCG takes about 45 times the host's time, five
+# times that (tools/selfbuild-arch.sh). Not in test64.
+# aarch64-user-build-host-test is its first step alone, no boot: the
+# copy built here as TheTaaJ builds it, told aarch64-unknown-taaj, every
+# program make's (about as long as make user-aarch64 from nothing).
+USER_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/user-build.log
+.PHONY: aarch64-user-build-test aarch64-user-build-host-test
+aarch64-user-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64 llvm-aarch64
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(USER_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),393216)
+	$(call sign-disk-for,$(USER_BUILD_A64_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@ARCH=aarch64 BINS="$(USER_A64_BINS)" TFSTOOL=$(TFSTOOL_RS) tools/user-build-test.sh $(KERNEL_A64_IMAGE) \
+	    $(USER_BUILD_A64_LOG).disk $(USER_BUILD_A64_LOG) $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) \
+	    $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib $(LLVM_A64_DIR)/bin $(CARGO_A64_DIR)/lib
+	@echo "aarch64-user-build-test passed"
+aarch64-user-build-host-test: user-aarch64
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@HOST_ONLY=1 ARCH=aarch64 BINS="$(USER_A64_BINS)" tools/user-build-test.sh none none $(BUILD_DIR)/aarch64/user-build-host.log \
+	    none none none none none
+	@echo "aarch64-user-build-host-test passed"
+
+# The same, on this machine only (selfbuild-1; no boot, about as long as
+# make user64): the copy of the tree TheTaaJ gets (tools/user-build-tree.sh)
+# built at another place the way TheTaaJ builds it (tools/user-build-sim.sh:
+# the path mappings as rustflags, tools/rustc-remap-flags.sh; Rust's
+# library in a sysroot of its own; told TheTaaJ's host and linked by LLVM
+# 23.1.5's ld.lld, as on TheTaaJ, since buildrs-1 made that possible) -
+# every program make's own bytes. Needs rustc64's vendored crates
+# (host-tools/rustc-1.100.0/vendor).
+USER_BUILD_SIM = $(BUILD_DIR)/user-build-sim
+.PHONY: user-build-sim-test
+user-build-sim-test: user64
+	@rm -rf $(USER_BUILD_SIM) && mkdir -p $(USER_BUILD_SIM)
+	@tools/user-build-tree.sh $(CURDIR)/$(USER_BUILD_SIM)/copy
+	@COMPARE=$(CURDIR)/$(USER_BIN) LINKER=$(HOST_LLVM)/bin/ld.lld tools/user-build-sim.sh $(CURDIR)/$(USER_BUILD_SIM)/copy $(CURDIR)/$(USER_BUILD_SIM)/place $(CURDIR)/$(USER_BUILD_SIM)/out as-taaj
+	@rm -rf $(USER_BUILD_SIM)
+	@echo "user-build-sim-test passed"
+
+# TheTaaJ builds its own C library (selfbuild-2, J97 step 2): libc.a and
+# the C programs by clang, llvm-objcopy, llvm-nm, llvm-ar and ld.lld on
+# TheTaaJ (llvm64's), the Rust half by cargo there - each the host's,
+# byte for byte. TheTaaJ's make is pdpmake, and this Makefile is GNU
+# make's: so the host writes libc64's and cprogs64's commands out as a
+# script for TheTaaJ's sh (tools/selfbuild-libc.py), from the variables
+# below - each word as the recipes' shell sees it - so the script is
+# the Makefile's build and cannot drift from it. One for each CPU:
+#   build/selfbuild/libc-build-x86_64.sh, libc-build-aarch64.sh
+SELFBUILD_DIR = $(BUILD_DIR)/selfbuild
+# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS
+define selfbuild-spec
+	@{ echo '== arch'; echo $(1); echo '== out'; echo $(2); echo '== rust-archive'; echo $(3); \
+	   echo '== cargo-args'; printf '%s\n' $(4); echo '== cflags'; printf '%s\n' $(5); \
+	   echo '== part-flags'; printf '%s\n' $(LIBC_PART_FLAGS); echo '== musl-flags'; printf '%s\n' $(LIBC_MUSL_FLAGS); \
+	   echo '== ld128-flags'; printf '%s\n' $(6); echo '== parts'; printf '%s\n' $(7); \
+	   echo '== objcopy'; printf '%s\n' $(LIBC_RUST_PRIVATE); echo '== ldflags'; printf '%s\n' $(8); \
+	   echo '== programs'; printf '%s\n' $(9); } > $(SELFBUILD_DIR)/libc-$(1).spec
+	@python3 -I tools/selfbuild-libc.py $(SELFBUILD_DIR)/libc-$(1).spec $(SELFBUILD_DIR)/libc-build-$(1).sh \
+	    $(SELFBUILD_DIR)/libc-build-$(1).outputs
+endef
+# x86_64's recipe has no case for libm/ld128 (it has no such parts):
+# its LD128_FLAGS are none.
+.PHONY: selfbuild-libc-scripts
+selfbuild-libc-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS))
+	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS))
+
+# The script run on the host, before any boot (tools/libc-build-host-
+# test.sh): the tree's sources copied to another directory, the script
+# run there by TheTaaJ's own shell language (libc/src/sh.rs, built for
+# the host as tools/taaj-sh-host.rs) with the host's LLVM 23.1.5 and
+# cargo, and every object, libc.a and every program compared with what
+# libc64 and cprogs64 made here; thin-archive.awk's members with
+# thin-archive.py's. Twice: with libc/'s rustc wrapper (rustc-remap.sh,
+# as make builds), and without it at one fixed place, as the boot test
+# builds on both sides. A few minutes; host only.
+LIBC_BUILD_HOST_DIR = /var/tmp/taaj-libc-host-test
+.PHONY: libc-build-host-test aarch64-libc-build-host-test
+libc-build-host-test: cprogs64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh x86_64 \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_BIN) $(LIBC_BUILD_HOST_DIR)
+	@echo "libc-build-host-test passed"
+
+# The same for AArch64's script, against cprogs-aarch64's build.
+aarch64-libc-build-host-test: cprogs-aarch64 selfbuild-libc-scripts
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) LLVM_AR=$(LLVM_AR) tools/libc-build-host-test.sh aarch64 \
+	    $(SELFBUILD_DIR)/libc-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(SELFBUILD_DIR)/taaj-awk $(C_A64_BIN) $(LIBC_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-libc-build-host-test passed"
+
+# The boot (tools/libc-build-test.sh): the tree, the script, cargo and
+# rustc, LLVM's tools on a disk; TheTaaJ runs the script, under `time
+# with programs sh`; the host runs the same script on the same tree at
+# the same place (/var/tmp/taaj-libc-build: cargo hashes path crates
+# outside a workspace by their absolute paths), and every C object, the
+# Rust half, the archive before and after thinning, libc.a, and every
+# program and its object are compared byte for byte - a mismatch says
+# the first member or offset that differs. The C objects are compared
+# with libc64's own too. Both sides build without libc/'s rustc wrapper
+# (rustc-remap.sh, a shell script cargo would have to start: a step of
+# its own on TheTaaJ), as user-build-test does. Needs cargo64, rustc64
+# and llvm64 (with llvm-objcopy and llvm-nm); long, not in test64.
+LIBC_BUILD_LOG = $(BUILD_DIR)/libc-build.log
+.PHONY: libc-build-test
+libc-build-test: iso64 user64 cprogs64 tfstool-rs cargo64 llvm64 selfbuild-libc-scripts
+	$(call make-test-disk,$(LIBC_BUILD_LOG).disk,393216)
+	$(call sign-disk-for,$(LIBC_BUILD_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
+	@TFSTOOL=$(TFSTOOL_RS) tools/libc-build-test.sh $(ISO64_IMG) $(LIBC_BUILD_LOG).disk $(LIBC_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/libc-build-x86_64.sh $(CARGO_DIR)/cargo $(CARGO_RUSTC) \
+	    $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib $(LLVM_X86_DIR)/bin $(CARGO_DIR)/lib $(C_BIN)
+	@echo "libc-build-test passed"
+
+# The same on AArch64 (selfbuild-a64-1; ARCH=aarch64, tools/selfbuild-
+# arch.sh): libc-build-aarch64.sh by cargo-aarch64, rustc-aarch64 and
+# llvm-aarch64 on an AArch64 TheTaaJ, under TCG, against the host's run
+# and cprogs-aarch64's C objects. The disk as the PC's (libc/'s target
+# 229 MB in the host's AArch64 run); the limit 9600 s (the host's 42 s
+# times 45, times five: selfbuild-arch.sh). Not in test64. Its host half alone, no boot:
+# aarch64-libc-build-host-test (above).
+LIBC_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/libc-build.log
+.PHONY: aarch64-libc-build-test
+aarch64-libc-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64 llvm-aarch64 selfbuild-libc-scripts
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LIBC_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),393216)
+	$(call sign-disk-for,$(LIBC_BUILD_A64_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/libc-build-test.sh $(KERNEL_A64_IMAGE) $(LIBC_BUILD_A64_LOG).disk $(LIBC_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/libc-build-aarch64.sh $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) \
+	    $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib $(LLVM_A64_DIR)/bin $(CARGO_A64_DIR)/lib $(C_A64_BIN)
+	@echo "aarch64-libc-build-test passed"
+
+# TheTaaJ builds its own loaders (selfbuild-3, J97 step 3): stage 1, the
+# MBR, the disk boot sector and stage 2 by NASM, clang and ld.lld,
+# BOOTX64.EFI and BOOTAA64.EFI by clang and lld-link, revision.h by the
+# revision tool built for TheTaaJ - the commands TheBootloader's
+# Makefiles run, as a script for TheTaaJ's sh, written from their own
+# variables (tools/selfbuild-loader-vars.mk prints them; tools/selfbuild-
+# loaders.py writes the script): build/selfbuild/loaders-build-ARCH.sh,
+# ARCH the CPU that runs it (its revision tool's). TheTaaJ has no .git:
+# the stamps a build asks git for come in build/selfbuild/stamps
+# (selfbuild-stamps), copied into the script.
+.PHONY: selfbuild-stamps selfbuild-loader-scripts loaders-build-host-test loaders-build-test
+selfbuild-stamps:
+	@mkdir -p $(SELFBUILD_DIR)
+	@[ -n "$(SOURCE_DATE_EPOCH)" ] || { echo "selfbuild-stamps: no SOURCE_DATE_EPOCH: the commit's time (git), or given"; exit 1; }
+	@printf '%s\n' '# The stamps of the tree (make selfbuild-stamps): what a build on the' \
+	    '# host asks git for, which TheTaaJ, with no .git, is told: copied into' \
+	    '# the scripts of the self-build.' \
+	    'export SOURCE_DATE_EPOCH=$(SOURCE_DATE_EPOCH)' 'export TAAJ_COMMIT=$(TAAJ_COMMIT)' \
+	    'export TAAJ_KERNEL_COMMIT=$(TAAJ_KERNEL_COMMIT)' 'export TAAJ_BUILD_DATE=$(TAAJ_BUILD_DATE)' > $(SELFBUILD_DIR)/stamps.tmp
+	@mv $(SELFBUILD_DIR)/stamps.tmp $(SELFBUILD_DIR)/stamps
+# loader-spec ARCH CFLAGS LDFLAGS LIBC: TheBootloader's Makefiles'
+# variables (one file per directory first: a sub-make that fails stops
+# here, not in a pipe), then the C programs' flags for ARCH.
+define loader-spec
+	@for d in stage1 stage2 uefi; do \
+	    $(MAKE) -s --no-print-directory -C $(BOOTLOADER_DIR)/src/boot/$$d ROOT_DIR=$(abspath $(BOOTLOADER_DIR)) \
+	        MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) \
+	        -f Makefile -f $(abspath tools/selfbuild-loader-vars.mk) selfbuild-vars > $(SELFBUILD_DIR)/loader-vars-$$d || exit 1; \
+	done
+	@{ for d in stage1 stage2 uefi; do sed "s/^== /== $$d:/" $(SELFBUILD_DIR)/loader-vars-$$d; done; \
+	   echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); \
+	   echo '== libc'; echo $(4); echo '== bootloader'; echo $(abspath $(BOOTLOADER_DIR)); \
+	   echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; } > $(SELFBUILD_DIR)/loaders-$(1).spec
+	@python3 -I tools/selfbuild-loaders.py $(SELFBUILD_DIR)/loaders-$(1).spec $(SELFBUILD_DIR)/loaders-build-$(1).sh \
+	    $(SELFBUILD_DIR)/loaders-build-$(1).outputs
+endef
+selfbuild-loader-scripts: selfbuild-stamps
+	$(call loader-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call loader-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+	@# AArch64's image's loader alone (selfbuild-a64-1): BOOTAA64.EFI, as
+	@# aarch64-esp builds it - no BIOS loader, no revision tool.
+	@{ cat $(SELFBUILD_DIR)/loaders-aarch64.spec; echo '== loaders'; echo BOOTAA64.EFI; } > $(SELFBUILD_DIR)/loaders-bootaa64.spec
+	@python3 -I tools/selfbuild-loaders.py $(SELFBUILD_DIR)/loaders-bootaa64.spec $(SELFBUILD_DIR)/loaders-build-bootaa64.sh \
+	    $(SELFBUILD_DIR)/loaders-build-bootaa64.outputs
+
+# The script on the host, before any boot (tools/loaders-build-host-
+# test.sh): the tree's sources copied elsewhere, revision.h as
+# committed, the script run there by TheTaaJ's sh language (taaj-sh-host)
+# with the tools TheTaaJ has, built for the host from the same sources -
+# LLVM 23.1.5 and NASM 3.01 (nasm-host) - and every file compared with
+# make's here: revision.h, the boot sectors, stage 2's objects and
+# stage2.bin, both UEFI loaders and their objects. The AArch64 loader
+# is made as aarch64-esp makes it. A minute; host only.
+LOADERS_BUILD_HOST_DIR = /var/tmp/taaj-loaders-host-test
+UEFI_LOADER_A64 = $(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) \
+                  KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
+loaders-build-host-test: build-bootloader uefi-loader cprogs64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/loaders-build-host-test.sh $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision $(LOADERS_BUILD_HOST_DIR)
+	@echo "loaders-build-host-test passed"
+
+# The boot (tools/loaders-build-test.sh): the host test first, then its
+# tree on a disk with TheTaaJ's clang, lld (as ld.lld and lld-link) and
+# nasm; TheTaaJ runs the script under `time with programs sh`, and every
+# file is compared with the host's run and with make's. Needs llvm64
+# (its lld with the COFF linker: selfbuild-3) and nasm64; not in test64.
+LOADERS_BUILD_LOG = $(BUILD_DIR)/loaders-build.log
+loaders-build-test: iso64 user64 cprogs64 tfstool-rs llvm64 nasm64 nasm-host selfbuild-loader-scripts
+	@$(UEFI_LOADER_A64)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(LOADERS_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/loaders-build-test.sh $(ISO64_IMG) $(LOADERS_BUILD_LOG).disk $(LOADERS_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(SELFBUILD_DIR)/taaj-sh-host \
+	    $(NASM_HOST_DIR)/nasm $(BOOTLOADER_BUILD_DIR)/tools/revision/revision
+	@echo "loaders-build-test passed"
+
+# AArch64's image's loader (selfbuild-a64-1): loaders-build-bootaa64.sh,
+# BOOTAA64.EFI alone (no BIOS loader, no revision tool, no NASM). The
+# host's run against aarch64-esp's loader (seconds), then the boot: on
+# an AArch64 TheTaaJ by llvm-aarch64's clang and lld-link, under TCG.
+# The disk as the PC's (512 MiB: clang and lld, clang's headers and a
+# few MB of sources); the limit an hour, AArch64's least (1.1 s on the
+# host: selfbuild-arch.sh). Not in test64.
+LOADERS_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/loaders-build.log
+.PHONY: aarch64-loaders-build-host-test aarch64-loaders-build-test
+aarch64-loaders-build-host-test: aarch64-esp selfbuild-loader-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/loaders-build-host-test.sh $(SELFBUILD_DIR)/loaders-build-bootaa64.sh $(SELFBUILD_DIR)/taaj-sh-host none none \
+	    $(LOADERS_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-loaders-build-host-test passed"
+aarch64-loaders-build-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs llvm-aarch64 aarch64-esp selfbuild-loader-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOADERS_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/loaders-build-test.sh $(KERNEL_A64_IMAGE) $(LOADERS_BUILD_A64_LOG).disk \
+	    $(LOADERS_BUILD_A64_LOG) $(SELFBUILD_DIR)/loaders-build-bootaa64.sh $(LLVM_A64_DIR)/bin none \
+	    $(SELFBUILD_DIR)/taaj-sh-host none none
+	@echo "aarch64-loaders-build-test passed"
+
+# TheTaaJ signs its own kernels (selfbuild-4, J97 step 4): kernel-sign
+# (tools/kernel-sign.c, Monocypher's Ed25519) built for TheTaaJ by its
+# clang and ld.lld, then run there as make runs it - kernel-key.h for the
+# loaders, the PC's kernel and AArch64's image signed with the key it is
+# given. A script for TheTaaJ's sh written from the Makefile's variables
+# (tools/selfbuild-sign.py): build/selfbuild/sign-build-ARCH.sh, ARCH
+# the CPU that runs it.
+.PHONY: selfbuild-sign-scripts sign-build-host-test sign-build-test
+# sign-spec ARCH CFLAGS LDFLAGS LIBC
+define sign-spec
+	@{ echo '== taaj-cflags'; printf '%s\n' $(2); echo '== taaj-ldflags'; printf '%s\n' $(3); echo '== libc'; echo $(4); \
+	   echo '== monocypher'; echo $(MONOCYPHER_DIR); echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; \
+	   echo '== kernel-sig'; echo $(KERNEL64_SIG); echo '== kernel-aarch64'; echo $(KERNEL_A64_IMAGE); } > $(SELFBUILD_DIR)/sign-$(1).spec
+	@python3 -I tools/selfbuild-sign.py $(SELFBUILD_DIR)/sign-$(1).spec $(SELFBUILD_DIR)/sign-build-$(1).sh $(SELFBUILD_DIR)/sign-build-$(1).outputs
+endef
+selfbuild-sign-scripts:
+	@mkdir -p $(SELFBUILD_DIR)
+	$(call sign-spec,x86_64,$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(LIBC_A))
+	$(call sign-spec,aarch64,$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN)/libc.a)
+
+# The script on the host (tools/sign-build-host-test.sh): in a copy of
+# the tree, by TheTaaJ's sh language, with LLVM 23.1.5 and make's own
+# kernel-sign (a program for TheTaaJ does not run here) given this
+# tree's KERNEL_KEY, which stays where it is: kernel-key.h and both
+# signatures compared with make's. Needs iso64 and aarch64-esp (the
+# kernels make signed); seconds once they are built. Host only.
+SIGN_BUILD_HOST_DIR = /var/tmp/taaj-sign-host-test
+sign-build-host-test: iso64 aarch64-esp cprogs64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/sign-build-host-test.sh $(SELFBUILD_DIR)/sign-build-x86_64.sh $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) \
+	    $(KERNEL_KEY) $(SIGN_BUILD_HOST_DIR)
+	@echo "sign-build-host-test passed"
+
+# The boot (tools/sign-build-test.sh): the host test first; then a test
+# key made for the boot, the tree with it on a disk with TheTaaJ's clang
+# and ld.lld; TheTaaJ builds kernel-sign and runs the script; its
+# kernel-sign, kernel-key.h and signatures are the host's run's with
+# that key, byte for byte, and the signatures check. Needs llvm64; not
+# in test64.
+SIGN_BUILD_LOG = $(BUILD_DIR)/sign-build.log
+sign-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs llvm64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(SIGN_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(ISO64_IMG) $(SIGN_BUILD_LOG).disk $(SIGN_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/sign-build-x86_64.sh $(LLVM_X86_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
+	@echo "sign-build-test passed"
+
+# The same on AArch64 (selfbuild-a64-1): sign-build-aarch64.sh -
+# kernel-sign built for AArch64 by llvm-aarch64's clang and ld.lld, then
+# both kernels signed with a test key - its host run against make's
+# (seconds), then the boot, under TCG. The disk as the PC's; the limit
+# an hour, AArch64's least (selfbuild-arch.sh). Not in test64.
+SIGN_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/sign-build.log
+.PHONY: aarch64-sign-build-host-test aarch64-sign-build-test
+aarch64-sign-build-host-test: iso64 aarch64-esp cprogs-aarch64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/sign-build-host-test.sh $(SELFBUILD_DIR)/sign-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) \
+	    $(KERNEL_KEY) $(SIGN_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-sign-build-host-test passed"
+aarch64-sign-build-test: iso64 kernel-aarch64 aarch64-esp user-aarch64 cprogs-aarch64 tfstool-rs llvm-aarch64 $(KERNEL_SIGN) selfbuild-sign-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SIGN_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/sign-build-test.sh $(KERNEL_A64_IMAGE) $(SIGN_BUILD_A64_LOG).disk $(SIGN_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/sign-build-aarch64.sh $(LLVM_A64_DIR)/bin $(SELFBUILD_DIR)/taaj-sh-host $(KERNEL_SIGN) $(KERNEL_KEY)
+	@echo "aarch64-sign-build-test passed"
+
+# TheTaaJ makes its own images (selfbuild-6, J97 step 6): the EFI
+# partitions by tools/esptool (TheTaaJ's FAT code, mkfs.fat and mtools'
+# bytes) and the PC's ISO by tools/mkiso, both built for TheTaaJ by
+# disktools64, from the loaders and the signed kernels. The script for
+# TheTaaJ's sh (tools/selfbuild-image.py): build/selfbuild/image-build.sh,
+# from the same lists as iso64's and aarch64-esp's recipes.
+.PHONY: selfbuild-image-scripts image-build-host-test image-build-test
+selfbuild-image-scripts: selfbuild-stamps
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELFBUILD_DIR)/image.spec
+	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image.spec $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/image-build.outputs
+	@# AArch64's image alone (selfbuild-a64-1): its EFI partition, no ISO.
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; } > $(SELFBUILD_DIR)/image-aarch64.spec
+	@python3 -I tools/selfbuild-image.py $(SELFBUILD_DIR)/image-aarch64.spec $(SELFBUILD_DIR)/image-build-aarch64.sh \
+	    $(SELFBUILD_DIR)/image-build-aarch64.outputs
+
+# The script on the host (tools/image-build-host-test.sh): in a copy of
+# the loaders and kernels make built, by TheTaaJ's sh language, with the
+# host's esptool and mkiso: both EFI partitions and the ISO the same
+# bytes as make's (mkfs.fat, mtools, mkiso). iso64 and aarch64-esp are
+# made again first (with this commit's SOURCE_DATE_EPOCH). Host only,
+# seconds once they are built.
+IMAGE_BUILD_HOST_DIR = /var/tmp/taaj-image-host-test
+image-build-host-test: iso64 aarch64-esp mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/image-build-host-test.sh $(SELFBUILD_DIR)/image-build.sh $(SELFBUILD_DIR)/taaj-sh-host $(ESPTOOL) $(MKISO) \
+	    $(IMAGE_BUILD_HOST_DIR)
+	@echo "image-build-host-test passed"
+
+# The boot (tools/image-build-test.sh): the host test first; then the
+# same tree on a disk with esptool and mkiso for TheTaaJ (disktools64);
+# TheTaaJ runs the script, and its two EFI partitions and ISO are the
+# host's, byte for byte. Not in test64.
+IMAGE_BUILD_LOG = $(BUILD_DIR)/image-build.log
+image-build-test: iso64 aarch64-esp user64 cprogs64 tfstool-rs disktools64 mkiso esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	$(call make-test-disk,$(IMAGE_BUILD_LOG).disk,131072)
+	@TFSTOOL=$(TFSTOOL_RS) tools/image-build-test.sh $(ISO64_IMG) $(IMAGE_BUILD_LOG).disk $(IMAGE_BUILD_LOG) \
+	    $(SELFBUILD_DIR)/image-build.sh $(RUST_STD_DIR)/esptool-x86_64 $(RUST_STD_DIR)/mkiso-x86_64 \
+	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) $(MKISO)
+	@echo "image-build-test passed"
+
+# AArch64's image (selfbuild-a64-1): image-build-aarch64.sh - its EFI
+# partition alone, by esptool for AArch64 (disktools-aarch64): the host's
+# run against aarch64-esp's (seconds), then the boot, under TCG. The disk
+# as the PC's; the limit an hour, AArch64's least (selfbuild-arch.sh).
+# Not in test64.
+IMAGE_BUILD_A64_LOG = $(BUILD_DIR)/aarch64/image-build.log
+.PHONY: aarch64-image-build-host-test aarch64-image-build-test
+aarch64-image-build-host-test: aarch64-esp esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@tools/image-build-host-test.sh $(SELFBUILD_DIR)/image-build-aarch64.sh $(SELFBUILD_DIR)/taaj-sh-host $(ESPTOOL) none \
+	    $(IMAGE_BUILD_HOST_DIR)-aarch64
+	@echo "aarch64-image-build-host-test passed"
+aarch64-image-build-test: kernel-aarch64 aarch64-esp user-aarch64 cprogs-aarch64 tfstool-rs disktools-aarch64 esptool selfbuild-image-scripts
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IMAGE_BUILD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),131072)
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/image-build-test.sh $(KERNEL_A64_IMAGE) $(IMAGE_BUILD_A64_LOG).disk $(IMAGE_BUILD_A64_LOG) \
+	    $(SELFBUILD_DIR)/image-build-aarch64.sh $(RUST_STD_DIR)/esptool-aarch64 none \
+	    $(SELFBUILD_DIR)/taaj-sh-host $(abspath $(ESPTOOL)) none
+	@echo "aarch64-image-build-test passed"
+
+# TheTaaJ builds itself (selfbuild-7, J97/J25 step 7; docs/design/
+# self-build.md): one script for TheTaaJ's sh, the driver, that builds
+# from a copy of the tree everything make builds for the PC's image and
+# a test disk - crypto's C, user/'s programs, libc.a and the C programs,
+# the kernel, its stripped and signed copy, the loaders, the EFI
+# partition and the ISO, a test disk - by running the steps' own
+# generated scripts in make's order, and gathers every product under
+# out/ with make's names. Generated, not written by hand
+# (tools/selfbuild-driver.py, from this Makefile's variables), so a flag
+# changed here changes it. make self-build-scripts writes, in
+# SELF_BUILD_SCRIPTS (what goes into the copy as build/selfbuild/
+# self-build): the drivers self-build-x86_64.sh (the PC's image) and
+# self-build-aarch64.sh (AArch64's: selfbuild-a64-1) and their .outputs,
+# the steps' scripts for each (libc, loaders, sign, image, crypto's C for
+# the place: NAME-ARCH.sh), each CPU's test disk's plan (disk/ and
+# disk-aarch64/: make-disk.sh and its inputs but the programs, which the
+# driver copies from its own build), the stamps, CARGO_HOME's
+# config.toml (cargo-config.toml) and the path mappings tools/rustc-remap
+# reads there (remap-flags).
+# For a copy at SELF_BUILD_PLACE (TheTaaJ's: /var/tmp/taaj-self-build;
+# its tree at PLACE/tree), Rust's sources at SELF_BUILD_RUST_SRC and
+# linked by SELF_BUILD_LINKER on the PC, SELF_BUILD_A64_LINKER on
+# AArch64 (TheTaaJ's own: its sysroot is "/"). The test disks are signed
+# with SIGNING_KEY and the kernels with the tree's build/keys/kernel.key:
+# the tests give keys made for them.
+SELF_BUILD_PLACE    ?= /var/tmp/taaj-self-build
+SELF_BUILD_SCRIPTS  ?= $(SELFBUILD_DIR)/self-build
+SELF_BUILD_RUST_SRC ?= /lib/rustlib/src/rust
+SELF_BUILD_LINKER   ?= /lib/rustlib/x86_64-unknown-taaj/bin/rust-lld
+SELF_BUILD_A64_LINKER ?= /lib/rustlib/aarch64-unknown-taaj/bin/rust-lld
+# Where the scripts are in the copy (the driver names them so).
+SELF_BUILD_IN_TREE   = $(SELFBUILD_DIR)/self-build
+# self-build-driver-spec ARCH KERNEL_OBJCOPY USER_CARGO USER_BIN USER_PROGRAMS KERNEL_CARGO KERNEL_ELF CFLAGS LDFLAGS
+#                        C_BIN KERNEL_IMAGE ISO_DIR ISO_FILES DISK_DIR C_PROGRAMS
+# The driver's spec for one CPU (tools/selfbuild-driver.py reads it): the
+# Makefile's variables for that CPU's image, a word a line, and the
+# scripts written for it (NAME-ARCH). ISO_DIR and ISO_FILES empty: no
+# ISO (AArch64).
+define self-build-driver-spec
+	@{ echo '== arch'; echo $(1); echo '== kernel-objcopy'; printf '%s\n' $(2); \
+	   echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== place'; echo $(SELF_BUILD_PLACE)/tree; \
+	   echo '== cargo-home'; echo $(SELF_BUILD_PLACE)/home; echo '== remap-file'; echo $(SELF_BUILD_PLACE)/home/remap-flags; \
+	   echo '== user-cargo'; printf '%s\n' $(3); \
+	   echo '== user-bin'; echo $(4); echo '== user-programs'; printf '%s\n' $(5); \
+	   echo '== kernel-dir'; echo $(KERNEL64_DIR); echo '== kernel-cargo'; printf '%s\n' $(6); \
+	   echo '== kernel-elf'; echo $(7); \
+	   echo '== taaj-cflags'; printf '%s\n' $(8); echo '== taaj-ldflags'; printf '%s\n' $(9); \
+	   echo '== libc'; echo $(10)/libc.a; echo '== c-bin'; echo $(10); \
+	   echo '== crypto-script'; echo $(SELF_BUILD_IN_TREE)/crypto-c-$(1).sh; \
+	   echo '== crypto-archive'; echo $(CRYPTO_C_DIR)/$(1)/libtaaj_audited.a; \
+	   for s in libc:libc-build-$(1) sign:sign-$(1) loaders:loaders-$(1) image:image-$(1); do \
+	       echo "== $${s%%:*}-script"; echo $(SELF_BUILD_IN_TREE)/$${s#*:}.sh; \
+	       echo "== $${s%%:*}-outputs"; echo $(SELF_BUILD_SCRIPTS)/$${s#*:}.outputs; done; \
+	   echo '== iso-dir'; $(if $(12),echo $(12);) echo '== iso-files'; $(if $(13),printf '%s\n' $(13);) \
+	   echo '== kernel-image'; echo $(11); \
+	   echo '== disk-dir'; echo $(SELF_BUILD_IN_TREE)/$(14); \
+	   echo '== disk-programs'; printf '%s\n' $(DISK_PROGRAMS); echo '== disk-c-programs'; printf '%s\n' $(15); \
+	 } > $(SELF_BUILD_SCRIPTS)/driver-$(1).spec
+	@python3 -I tools/selfbuild-driver.py $(SELF_BUILD_SCRIPTS)/driver-$(1).spec $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh \
+	    $(SELF_BUILD_SCRIPTS)/self-build-$(1).outputs
+	@echo "self-build-scripts: $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh ($$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-$(1).sh) lines, $$(wc -l < $(SELF_BUILD_SCRIPTS)/self-build-$(1).outputs) products) for a copy at $(SELF_BUILD_PLACE)"
+endef
+.PHONY: self-build-scripts self-build-plan-test self-build-test self-build-again-test aarch64-self-build-plan-test
+self-build-scripts: user64 cprogs64 user-aarch64 cprogs-aarch64 selfbuild-libc-scripts selfbuild-loader-scripts selfbuild-stamps
+	@rm -rf $(SELF_BUILD_SCRIPTS) && mkdir -p $(SELF_BUILD_SCRIPTS)
+	@cp $(SELFBUILD_DIR)/stamps $(SELF_BUILD_SCRIPTS)/stamps
+	@for a in x86_64 aarch64; do \
+	    cp $(SELFBUILD_DIR)/libc-build-$$a.sh $(SELFBUILD_DIR)/libc-build-$$a.outputs $(SELF_BUILD_SCRIPTS)/ || exit 1; done
+	@# The loaders: the PC's script builds every loader, as make's iso64
+	@# and the AArch64 UEFI loader (selfbuild-3); AArch64's image needs
+	@# BOOTAA64.EFI alone (aarch64-esp), so its script builds only that.
+	@cp $(SELFBUILD_DIR)/loaders-build-x86_64.sh $(SELF_BUILD_SCRIPTS)/loaders-x86_64.sh
+	@cp $(SELFBUILD_DIR)/loaders-build-x86_64.outputs $(SELF_BUILD_SCRIPTS)/loaders-x86_64.outputs
+	@{ cat $(SELFBUILD_DIR)/loaders-aarch64.spec; echo '== loaders'; echo BOOTAA64.EFI; } > $(SELF_BUILD_SCRIPTS)/loaders-aarch64.spec
+	@python3 -I tools/selfbuild-loaders.py $(SELF_BUILD_SCRIPTS)/loaders-aarch64.spec $(SELF_BUILD_SCRIPTS)/loaders-aarch64.sh \
+	    $(SELF_BUILD_SCRIPTS)/loaders-aarch64.outputs
+	@# kernel-sign's and the images' scripts, one CPU's kernel and image
+	@# each: TheTaaJ on a CPU builds that CPU's image.
+	@{ echo '== taaj-cflags'; printf '%s\n' $(TAAJ_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_LDFLAGS); \
+	   echo '== libc'; echo $(LIBC_A); echo '== monocypher'; echo $(MONOCYPHER_DIR); \
+	   echo '== kernel'; echo $(ISO64_DIR)/kernel/kernel.elf; echo '== kernel-sig'; echo $(KERNEL64_SIG); \
+	   echo '== kernel-aarch64'; } > $(SELF_BUILD_SCRIPTS)/sign-x86_64.spec
+	@{ echo '== taaj-cflags'; printf '%s\n' $(TAAJ_A64_CFLAGS); echo '== taaj-ldflags'; printf '%s\n' $(TAAJ_A64_LDFLAGS); \
+	   echo '== libc'; echo $(C_A64_BIN)/libc.a; echo '== monocypher'; echo $(MONOCYPHER_DIR); \
+	   echo '== kernel'; echo '== kernel-sig'; echo '== kernel-aarch64'; echo $(KERNEL_A64_IMAGE); } > $(SELF_BUILD_SCRIPTS)/sign-aarch64.spec
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(ESP64_IMG) $(ESP64_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(ESP64_FILES); \
+	   echo '== iso'; echo $(HYBRID64_OPTIONS) -o $(ISO64_IMG) $(ISO64_DIR); } > $(SELF_BUILD_SCRIPTS)/image-x86_64.spec
+	@{ echo '== stamps'; cat $(SELFBUILD_DIR)/stamps; echo '== esp'; \
+	   echo $(A64_ESP_IMG) $(A64_ESP_KIB) $(ESP_LABEL) $(addsuffix /,$(ESP_DIRS)) $(A64_ESP_FILES); \
+	   echo '== iso'; } > $(SELF_BUILD_SCRIPTS)/image-aarch64.spec
+	@for a in x86_64 aarch64; do \
+	    python3 -I tools/selfbuild-sign.py $(SELF_BUILD_SCRIPTS)/sign-$$a.spec $(SELF_BUILD_SCRIPTS)/sign-$$a.sh \
+	        $(SELF_BUILD_SCRIPTS)/sign-$$a.outputs || exit 1; \
+	    python3 -I tools/selfbuild-image.py $(SELF_BUILD_SCRIPTS)/image-$$a.spec $(SELF_BUILD_SCRIPTS)/image-$$a.sh \
+	        $(SELF_BUILD_SCRIPTS)/image-$$a.outputs || exit 1; \
+	    tools/crypto-c.sh $$a $(SELF_BUILD_PLACE)/tree $(SELF_BUILD_PLACE)/tree/$(CRYPTO_C_DIR)/$$a \
+	        > $(SELF_BUILD_SCRIPTS)/crypto-c-$$a.sh || exit 1; \
+	done
+	@tools/self-build-config.sh $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_LINKER) $(SELF_BUILD_SCRIPTS)/remap-flags \
+	    $(SELF_BUILD_A64_LINKER) > $(SELF_BUILD_SCRIPTS)/cargo-config.toml
+	@# The test disks' plans (make-test-disk's for the PC, aarch64-test-
+	@# disk's for AArch64), their programs (and `broken`, made of primes)
+	@# left for the driver to make from its own build.
+	@sh tools/diskbuild-plan.sh $(SELF_BUILD_SCRIPTS)/disk $(USER_BIN) $(C_BIN) $(SIGNING_KEY) $(TEST_DISK_BLOCKS) $(PACKAGE_VERSION) \
+	    "$(DISK_PROGRAMS)" "$(C_PROGRAMS)" "$(TZ_TEST_ZONES)" > /dev/null
+	@sh tools/diskbuild-plan.sh $(SELF_BUILD_SCRIPTS)/disk-aarch64 $(A64_USER_BIN) $(C_A64_BIN) $(SIGNING_KEY) $(BOOT_TEST_DISK_BLOCKS) \
+	    $(PACKAGE_VERSION) "$(DISK_PROGRAMS)" "$(C_A64_PROGRAMS)" "$(TZ_TEST_ZONES)" > /dev/null
+	@for d in disk disk-aarch64; do rm -rf $(SELF_BUILD_SCRIPTS)/$$d/user $(SELF_BUILD_SCRIPTS)/$$d/c $(SELF_BUILD_SCRIPTS)/$$d/broken; done
+	@# The drivers. The PC's user/ programs are make's list (every
+	@# program cargo built in USER_BIN: user64 builds them all);
+	@# AArch64's, user-aarch64's --bin list (USER_A64_BINS).
+	@for f in $(USER_BIN)/*; do case $${f##*/} in *.*) ;; *) if [ -f "$$f" ] && [ -x "$$f" ]; then echo $${f##*/}; fi;; esac; done \
+	    > $(SELF_BUILD_SCRIPTS)/user-programs-x86_64
+	$(call self-build-driver-spec,x86_64,$(KERNEL_STRIP_FLAGS),build --release,$(USER_BIN),$$(cat $(SELF_BUILD_SCRIPTS)/user-programs-x86_64),build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES)),$(KERNEL64_ELF),$(TAAJ_CFLAGS),$(TAAJ_LDFLAGS),$(C_BIN),$(ISO64_DIR)/kernel/kernel.elf,$(ISO64_DIR),$(STAGE1_BIN) $(STAGE2_BIN),disk,$(C_PROGRAMS))
+	$(call self-build-driver-spec,aarch64,$(KERNEL_A64_IMAGE_FLAGS),build --release --target $(USER_A64_TARGET) $(addprefix --bin ,$(USER_A64_BINS)),$(A64_USER_BIN),$(USER_A64_BINS),build --release --target $(KERNEL_A64_TARGET),$(KERNEL_A64_ELF),$(TAAJ_A64_CFLAGS),$(TAAJ_A64_LDFLAGS),$(C_A64_BIN),$(KERNEL_A64_IMAGE),,,disk-aarch64,$(C_A64_PROGRAMS))
+
+# The driver run on the host first (tools/self-build-plan-test.sh): keys
+# made for the run; make's build with them (self-build-reference: iso64,
+# cprogs64, the AArch64 UEFI loader; repro-test-disk in the reproducible
+# mode); the scripts for a copy at a place of the run's own under
+# /var/tmp; the copy (tools/self-build-tree.sh); the driver run there by
+# TheTaaJ's sh language (taaj-sh-host) with the tools TheTaaJ runs, built
+# for the host - and every product in its out/ compared with make's. The
+# tree must be committed (the copy is HEAD's). Host only; long (cargo
+# builds user/, libc and the kernel again: about 15 minutes here).
+.PHONY: self-build-reference self-build-reference-aarch64
+self-build-reference: iso64 cprogs64
+	@$(UEFI_LOADER_A64)
+# AArch64's (selfbuild-a64-1): its Image, signed, and its EFI partition.
+self-build-reference-aarch64: kernel-aarch64 aarch64-esp cprogs-aarch64
+self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootloader $(KERNEL_SIGN)
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@MAKE=$(MAKE) SH_HOST=$(SELFBUILD_DIR)/taaj-sh-host AWK=$(SELFBUILD_DIR)/taaj-awk NASM=$(NASM_HOST_DIR)/nasm \
+	    REVISION=$(BOOTLOADER_BUILD_DIR)/tools/revision/revision KERNEL_SIGN=$(KERNEL_SIGN) TFSTOOL=$(TFSTOOL_RS) \
+	    PKGTOOL=$(PKGTOOL) ESPTOOL=$(ESPTOOL) MKISO=$(MKISO) RUSTC_REMAP=$(RUSTC_REMAP) HOST_LLVM=$(HOST_LLVM)/bin HOST_CC=$(HOST_CC) \
+	    tools/self-build-plan-test.sh
+	@echo "self-build-plan-test passed"
+
+# The same for AArch64's image (selfbuild-a64-1): self-build-aarch64.sh
+# on the host - the user/ programs for AArch64, its libc and C programs,
+# its kernel and Image, signed, BOOTAA64.EFI, its EFI partition and its
+# test disk - against make's kernel-aarch64, aarch64-esp, cprogs-aarch64
+# and aarch64-test-disk's recipe (repro-a64-test-disk), with the same
+# stamps and keys. The tools are the host's, as for the PC's: only what
+# the build is for differs. Host only; about as long as make's AArch64
+# build from nothing.
+aarch64-self-build-plan-test: tfstool-rs mkiso esptool rustc-remap nasm-host build-bootloader $(KERNEL_SIGN)
+	@mkdir -p $(SELFBUILD_DIR)
+	@rustc --edition 2021 -O tools/taaj-sh-host.rs -o $(SELFBUILD_DIR)/taaj-sh-host
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror $(LIBC_DIR)/programs/awk.c -o $(SELFBUILD_DIR)/taaj-awk -lm
+	@ARCH=aarch64 MAKE=$(MAKE) SH_HOST=$(SELFBUILD_DIR)/taaj-sh-host AWK=$(SELFBUILD_DIR)/taaj-awk NASM=$(NASM_HOST_DIR)/nasm \
+	    REVISION=$(BOOTLOADER_BUILD_DIR)/tools/revision/revision KERNEL_SIGN=$(KERNEL_SIGN) TFSTOOL=$(TFSTOOL_RS) \
+	    PKGTOOL=$(PKGTOOL) ESPTOOL=$(ESPTOOL) MKISO=$(MKISO) RUSTC_REMAP=$(RUSTC_REMAP) HOST_LLVM=$(HOST_LLVM)/bin HOST_CC=$(HOST_CC) \
+	    tools/self-build-plan-test.sh
+	@echo "aarch64-self-build-plan-test passed"
+
+# The boot (tools/self-build-test.sh): TheTaaJ runs the driver. make's
+# side first (tools/self-build-reference.sh: keys made for the test,
+# make's build with them - so the ISO booted is make's, its loaders with
+# the test key - and the scripts for TheTaaJ's place); a test disk of
+# SELF_BUILD_BLOCKS with cargo, rustc and the disk tools signed in; on it the copy
+# (self-build-tree.sh), Rust's library and the kernel's rlibs, TheTaaJ's
+# LLVM (llvm64), nasm64, cargo64 and rustc64, and the disk tools
+# (disktools64). The host takes out/ back with tfstool and compares every
+# product with make's. Long - its limit is 5 hours (self-build-test.sh
+# says why) - so not in test64: a night's test alone. Its run is kept in
+# SELF_BUILD_LOG.run (out/ for self-build-again-test) and the keys and
+# scripts in SELF_BUILD_LOG.work.
+# The disk: 3 GiB. The host's run of the driver (self-build-plan-test,
+# 2026-12-22, du) measured at the place: the tree 335 MB before the build
+# and 1.3 GB after it (cargo's targets: user/ 273 MB, libc/ 232 MB, the
+# kernel's 64 MB; build/ 162 MB; out/ 173 MB), Rust's library with the
+# kernel's rlibs 169 MB, the vendored crates 21 MB. The tools add about
+# 0.5 GB (clang 89 MB, lld 53 MB, llvm-ar, -objcopy and -nm, cargo,
+# rustc, nasm, the disk tools, clang's headers). About 2 GB in all:
+# 786432 blocks (3 GiB) leaves a third for cargo's temporary files, the
+# file system's copy-on-write and a compiler that writes more on
+# TheTaaJ; the file is sparse, so the host pays only what is written.
+SELF_BUILD_LOG    = $(BUILD_DIR)/self-build.log
+SELF_BUILD_WORK   = $(SELF_BUILD_LOG).work
+SELF_BUILD_BLOCKS = 786432
+SELF_BUILD_TOOLS  = tfstool-rs cargo64 llvm64 nasm64 disktools64 $(KERNEL_SIGN)
+# The programs the test puts in /bin, signed into /bin/signed with the
+# disk's own (k106-rest-1: a program the list does not name starts with
+# no names from its manifest, and the log says so each time).
+SELF_BUILD_SIGNED = cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC) \
+    $(foreach t,$(DISK_TOOLS),$(notdir $(t))=$(RUST_STD_DIR)/$(notdir $(t))-x86_64)
+.PHONY: self-build-disk self-build-again-disk
+self-build-test: $(SELF_BUILD_TOOLS)
+	@rm -rf $(SELF_BUILD_WORK)
+	@MAKE=$(MAKE) KERNEL_SIGN=$(KERNEL_SIGN) PKGTOOL=$(PKGTOOL) tools/self-build-reference.sh $(SELF_BUILD_WORK) \
+	    $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_LINKER)
+	@$(MAKE) --no-print-directory self-build-disk SIGNING_KEY=$(SELF_BUILD_WORK)/keys/signing SELF_BUILD_DISK=$(SELF_BUILD_LOG).disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(ISO64_IMG) $(SELF_BUILD_LOG).disk $(SELF_BUILD_LOG) $(SELF_BUILD_WORK) \
+	    $(SELF_BUILD_WORK)/make $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(RUST_STD_DIR)
+	@echo "self-build-test passed"
+self-build-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make self-build-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY (self-build-test runs it)"; exit 2; }
+	$(call make-test-disk,$(SELF_BUILD_DISK),$(SELF_BUILD_BLOCKS))
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_SIGNED))
+
+# Step 8 (J25; tools/self-build-test.sh again): what TheTaaJ built builds
+# itself. The ISO self-build-test's run made is booted with the test disk
+# it made - grown to SELF_BUILD_BLOCKS, its programs (the first build's),
+# cargo, rustc and the disk tools signed into its /bin/signed with the test's signing
+# key - and the same driver, the same copy of the same commit, runs there;
+# its out/ must be the first build's, byte for byte. A compiler that
+# changed what it compiles, by being built by TheTaaJ, would show here.
+# Needs self-build-test's run (SELF_BUILD_LOG.run/out) and the same HEAD.
+SELF_BUILD_AGAIN_LOG = $(BUILD_DIR)/self-build-again.log
+SELF_BUILD_FIRST     = $(SELF_BUILD_LOG).run/out
+self-build-again-test: $(SELF_BUILD_TOOLS)
+	@[ -f $(SELF_BUILD_FIRST)/$(ISO64_IMG) ] && [ -f $(SELF_BUILD_FIRST)/$(SELF_BUILD_IN_TREE)/disk/test.disk ] \
+	    || { echo "FAIL: self-build-again-test needs self-build-test's run ($(SELF_BUILD_FIRST)): make self-build-test first"; exit 1; }
+	@$(MAKE) --no-print-directory self-build-again-disk SIGNING_KEY=$(SELF_BUILD_WORK)/keys/signing SELF_BUILD_DISK=$(SELF_BUILD_AGAIN_LOG).disk
+	@TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(SELF_BUILD_FIRST)/$(ISO64_IMG) $(SELF_BUILD_AGAIN_LOG).disk $(SELF_BUILD_AGAIN_LOG) \
+	    $(SELF_BUILD_WORK) $(SELF_BUILD_FIRST) $(LLVM_X86_DIR)/bin $(NASM_X86_DIR)/nasm $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(RUST_STD_DIR)
+	@echo "self-build-again-test passed"
+self-build-again-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make self-build-again-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY"; exit 2; }
+	@rm -f $(SELF_BUILD_DISK) && cp $(SELF_BUILD_FIRST)/$(SELF_BUILD_IN_TREE)/disk/test.disk $(SELF_BUILD_DISK)
+	@$(TFSTOOL_RS) grow $(SELF_BUILD_DISK) $(SELF_BUILD_BLOCKS) > /dev/null && truncate -s $$(( $(SELF_BUILD_BLOCKS) * 4096 )) $(SELF_BUILD_DISK)
+	@# Its /bin/signed again, with cargo and rustc: the first build's
+	@# programs, by the names make-test-disk lists them.
+	@printf '%s\n' $(addprefix $(SELF_BUILD_FIRST)/$(USER_BIN)/,$(DISK_PROGRAMS)) $(addprefix $(SELF_BUILD_FIRST)/$(C_BIN)/,$(C_PROGRAMS)) \
+	    > $(SELF_BUILD_DISK).tosign
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_SIGNED))
+
+# The same two for AArch64 (selfbuild-a64-1; tools/self-build-test.sh with
+# ARCH=aarch64): an AArch64 TheTaaJ, under TCG, runs self-build-aarch64.sh
+# - user/'s programs for AArch64, its libc and C programs, its kernel and
+# Image, signed, BOOTAA64.EFI, its EFI partition and its test disk - with
+# llvm-, cargo- and rustc-aarch64 and the disk tools for AArch64
+# (disktools-aarch64), every product compared with make's (make's side:
+# tools/self-build-reference.sh with ARCH=aarch64, keys made for the
+# test). Booted by QEMU's UEFI firmware from make's EFI partition (with
+# the test key's loader and Image); step 8 from the one the first run
+# made - TheTaaJ's own loader and Image. The disk: 3 GiB, as the PC's
+# (the host's AArch64 run measured the tree 1.2 GB after the build -
+# user/'s target 264 MB, libc/'s 229 MB, the kernel's 56 MB, build/
+# 127 MB, out/ 130 MB - Rust's library with the kernel's rlibs 167 MB,
+# the vendored crates 21 MB; with the tools about 1.9 GB). The limit:
+# 36300 s, ten hours - the host ran the driver from nothing in 160 s,
+# about two hours on AArch64 under TCG, five times that (tools/self-
+# build-test.sh, selfbuild-arch.sh). Long: a night's test alone, not in
+# test64.
+SELF_BUILD_A64_LOG    = $(BUILD_DIR)/aarch64/self-build.log
+SELF_BUILD_A64_WORK   = $(SELF_BUILD_A64_LOG).work
+SELF_BUILD_A64_TOOLS  = tfstool-rs cargo-aarch64 llvm-aarch64 disktools-aarch64 $(KERNEL_SIGN)
+SELF_BUILD_A64_SIGNED = cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64) \
+    $(foreach t,$(DISK_TOOLS),$(notdir $(t))=$(RUST_STD_DIR)/$(notdir $(t))-aarch64)
+SELF_BUILD_A64_AGAIN_LOG = $(BUILD_DIR)/aarch64/self-build-again.log
+SELF_BUILD_A64_FIRST     = $(SELF_BUILD_A64_LOG).run/out
+.PHONY: aarch64-self-build-test aarch64-self-build-again-test aarch64-self-build-disk aarch64-self-build-again-disk
+aarch64-self-build-test: $(SELF_BUILD_A64_TOOLS)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@rm -rf $(SELF_BUILD_A64_WORK)
+	@ARCH=aarch64 MAKE=$(MAKE) KERNEL_SIGN=$(KERNEL_SIGN) PKGTOOL=$(PKGTOOL) tools/self-build-reference.sh $(SELF_BUILD_A64_WORK) \
+	    $(SELF_BUILD_PLACE) $(SELF_BUILD_RUST_SRC) $(SELF_BUILD_A64_LINKER)
+	@$(MAKE) --no-print-directory aarch64-self-build-disk SIGNING_KEY=$(SELF_BUILD_A64_WORK)/keys/signing \
+	    SELF_BUILD_DISK=$(SELF_BUILD_A64_LOG).disk
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(A64_ESP_IMG) $(SELF_BUILD_A64_LOG).disk $(SELF_BUILD_A64_LOG) \
+	    $(SELF_BUILD_A64_WORK) $(SELF_BUILD_A64_WORK)/make $(LLVM_A64_DIR)/bin none $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(RUST_STD_DIR)
+	@echo "aarch64-self-build-test passed"
+aarch64-self-build-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make aarch64-self-build-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY (aarch64-self-build-test runs it)"; exit 2; }
+	$(call make-test-disk-from,$(SELF_BUILD_DISK),$(A64_USER_BIN),$(C_A64_BIN),$(SELF_BUILD_BLOCKS))
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_A64_SIGNED))
+aarch64-self-build-again-test: $(SELF_BUILD_A64_TOOLS)
+	@[ -f $(SELF_BUILD_A64_FIRST)/$(A64_ESP_IMG) ] && [ -f $(SELF_BUILD_A64_FIRST)/$(SELF_BUILD_IN_TREE)/disk-aarch64/test.disk ] \
+	    || { echo "FAIL: aarch64-self-build-again-test needs aarch64-self-build-test's run ($(SELF_BUILD_A64_FIRST)): make aarch64-self-build-test first"; exit 1; }
+	@$(MAKE) --no-print-directory aarch64-self-build-again-disk SIGNING_KEY=$(SELF_BUILD_A64_WORK)/keys/signing \
+	    SELF_BUILD_DISK=$(SELF_BUILD_A64_AGAIN_LOG).disk
+	@ARCH=aarch64 TFSTOOL=$(TFSTOOL_RS) tools/self-build-test.sh $(SELF_BUILD_A64_FIRST)/$(A64_ESP_IMG) $(SELF_BUILD_A64_AGAIN_LOG).disk \
+	    $(SELF_BUILD_A64_AGAIN_LOG) $(SELF_BUILD_A64_WORK) $(SELF_BUILD_A64_FIRST) $(LLVM_A64_DIR)/bin none $(CARGO_A64_DIR)/cargo \
+	    $(RUSTC_TAAJ_A64) $(RUST_STD_DIR)
+	@echo "aarch64-self-build-again-test passed"
+aarch64-self-build-again-disk:
+	@[ -n "$(SELF_BUILD_DISK)" ] || { echo "usage: make aarch64-self-build-again-disk SELF_BUILD_DISK=FILE SIGNING_KEY=KEY"; exit 2; }
+	@rm -f $(SELF_BUILD_DISK) && cp $(SELF_BUILD_A64_FIRST)/$(SELF_BUILD_IN_TREE)/disk-aarch64/test.disk $(SELF_BUILD_DISK)
+	@$(TFSTOOL_RS) grow $(SELF_BUILD_DISK) $(SELF_BUILD_BLOCKS) > /dev/null && truncate -s $$(( $(SELF_BUILD_BLOCKS) * 4096 )) $(SELF_BUILD_DISK)
+	@# Its /bin/signed again, with cargo and rustc: the first build's
+	@# programs, by the names make-test-disk lists them.
+	@printf '%s\n' $(addprefix $(SELF_BUILD_A64_FIRST)/$(A64_USER_BIN)/,$(DISK_PROGRAMS)) \
+	    $(addprefix $(SELF_BUILD_A64_FIRST)/$(C_A64_BIN)/,$(C_A64_PROGRAMS)) > $(SELF_BUILD_DISK).tosign
+	$(call sign-disk-for,$(SELF_BUILD_DISK),$(SELF_BUILD_A64_SIGNED))
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
@@ -5351,7 +6510,7 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program.
 export LIBC_SO_LIBRARIES = tls latedep late latetls
@@ -5365,19 +6524,126 @@ ifeq ($(HAVE_CC),yes)
 	@USER_A64_TARGET=$(USER_A64_TARGET) LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh aarch64 $(C_A64_BIN) "$(TAAJ_A64_CFLAGS)" "$(LIBC_C_A64)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
 endif
 
-imaged64-test: iso64 user64 cprogs64 libc-shared64 tfstool-rs
+# The base libc package (K216 step 6, shlib-12; agreed with TheJat-WSL,
+# their mail 302): what a dynamic program needs, signed by this tree's
+# key, so any disk that has it in its package store runs one - libc.so
+# at /system/lib/libc.so, where imaged links it ahead of time. It also
+# holds what links one: libc_nonshared.a (a dynamic program's own start
+# and the compiler's helpers) and library_note.o (the float-ABI note a
+# library must carry, or imaged refuses it) - clang's driver takes both
+# from <sysroot>/system/lib (ports/llvm, TaajLinker). A file has one
+# owner (pkgtool's rule): no other package may carry these, and one
+# that links against them says `--needs libc`.
+LIBC_PKG_X86 = $(C_BIN)/libc-$(PACKAGE_VERSION).pkg
+LIBC_PKG_A64 = $(C_A64_BIN)/libc-$(PACKAGE_VERSION).pkg
+# libc-package DIR: the package from DIR's libc.so build.
+define libc-package
+	@[ -f $(1)/libc.so ] && [ -f $(1)/libc_nonshared.a ] && [ -f $(1)/pic/library_note.o ] || { echo "FAIL: no libc.so build in $(1) (make libc-shared64 or libc-shared-aarch64)" >&2; exit 1; }
+	@$(PKGTOOL) pack $(1)/libc-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name libc --version $(PACKAGE_VERSION) \
+	    --summary "the C library for dynamic programs: libc.so, and what links one" --dir lib \
+	    --file lib/libc.so=$(1)/libc.so --file lib/libc_nonshared.a=$(1)/libc_nonshared.a \
+	    --file lib/library_note.o=$(1)/pic/library_note.o > /dev/null
+endef
+libc-package64: libc-shared64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-package,$(C_BIN))
+endif
+libc-package-aarch64: libc-shared-aarch64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-package,$(C_A64_BIN))
+endif
+# The libc-dev package (K216, libc-dev-1): what compiles and links a
+# static program on TheTaaJ with clang and no flags at all - the C
+# library's headers at /system/include, libc.a and the linker script
+# user.ld at /system/lib, where clang's driver looks for them on
+# TheTaaJ's own triple (ports/llvm, Gnu.cpp: TaajLinker,
+# Generic_GCC::AddClangSystemIncludeArgs). It needs libc (the files
+# beside them a dynamic program links with); no file is in both
+# (pkgtool's one-owner rule: libc has lib/libc.so, libc_nonshared.a and
+# library_note.o, libc-dev lib/libc.a, lib/user.ld and include/).
+LIBC_DEV_PKG_X86 = $(C_BIN)/libc-dev-$(PACKAGE_VERSION).pkg
+LIBC_DEV_PKG_A64 = $(C_A64_BIN)/libc-dev-$(PACKAGE_VERSION).pkg
+# libc-dev-package DIR: the package from DIR's libc.a, libc/include
+# (every file under it, as it is in the tree) and user/user.ld.
+define libc-dev-package
+	@[ -f $(1)/libc.a ] || { echo "FAIL: no $(1)/libc.a (make libc64 or cprogs-aarch64)" >&2; exit 1; }
+	@$(PKGTOOL) pack $(1)/libc-dev-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name libc-dev --version $(PACKAGE_VERSION) \
+	    --summary "the C library for building programs: its headers, libc.a and user.ld" --needs libc --dir include --dir lib \
+	    $$(cd $(LIBC_DIR)/include && find . -type f | LC_ALL=C sort | sed 's|^\./\(.*\)|--file include/\1=$(LIBC_DIR)/include/\1|') \
+	    --file lib/libc.a=$(1)/libc.a --file lib/user.ld=user/user.ld > /dev/null
+endef
+libc-dev-package64: libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-dev-package,$(C_BIN))
+endif
+libc-dev-package-aarch64: cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call libc-dev-package,$(C_A64_BIN))
+endif
+# put-store-package DISK PKG NAME: PKG, the package NAME, in DISK's
+# package store, in use. The disk's packages/active keeps every other
+# line (the run disk is the user's, rebuilt in place): only NAME's line
+# is replaced, and the file of the version it named goes. The build's
+# key, which signed it, is trusted there already (sign-run-disk).
+define put-store-package
+	@[ -f $(2) ] || { echo "FAIL: no $(2) for $(1) (make $(3)-package64 or $(3)-package-aarch64)" >&2; exit 1; }
+	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; true
+	@rm -f $(1).active && { $(TFSTOOL_RS) get $(1) packages/active > $(1).active 2> /dev/null || : > $(1).active; } \
+	    && for old in $$(awk '$$1 == "$(3)" { print $$2 }' $(1).active); do $(TFSTOOL_RS) rm $(1) packages/$(3)-$$old.pkg > /dev/null 2>&1; true; done \
+	    && { awk '$$1 != "$(3)"' $(1).active; echo "$(3) $(PACKAGE_VERSION)"; } > $(1).active.new
+	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/$(3)-$(PACKAGE_VERSION).pkg > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/$(3)-$(PACKAGE_VERSION).pkg $(2) > /dev/null && $(TFSTOOL_RS) put $(1) packages/active $(1).active.new > /dev/null \
+	    && rm -f $(1).active $(1).active.new
+endef
+# put-libc-package DISK PKG: the base libc package (shlib-12).
+put-libc-package = $(call put-store-package,$(1),$(2),libc)
+# put-libc-dev-package DISK PKG: the libc-dev package; the disk must
+# have libc too, or the package service does not use it (needs libc).
+put-libc-dev-package = $(call put-store-package,$(1),$(2),libc-dev)
+imaged64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 	@ld.lld $(TAAJ_FIXED_LDFLAGS) $(C_BIN)/chello.o $(LIBC_A) -o $(C_BIN)/chello-fixed
-	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed
+	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed
 	@echo "imaged64-test passed"
 
-aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-shared-aarch64 tfstool-rs
+aarch64-imaged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@ld.lld $(TAAJ_FIXED_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS) $(C_A64_BIN)/chello.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/chello-fixed
-	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask MAPLATE=$(A64_USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello-fixed
+	@SH=$(C_A64_BIN)/sh IMAGEDASK=$(A64_USER_BIN)/imagedask MAPLATE=$(A64_USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub $(KERNEL64_DIR)/scripts/imaged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_A64_LOG).disk $(IMAGED_A64_LOG) $(C_A64_BIN)/chello-fixed
 	@echo "aarch64-imaged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged boot is not run"
+endif
+
+# imaged's restart and the libraries' upgrade (K216 step 7, shlib-13;
+# scripts/imaged-restart-test.sh): imaged restarted and stopped - a
+# static program never needs it, a dynamic one is refused rather than
+# left waiting, and the new imaged makes every image again; libc's
+# package upgraded by `pkg add` under a running dynamic program
+# (dynwait), which finishes on the old pages while dchello is linked with
+# the new libc.so; and the kept images let go when memory runs low
+# (memuser hold), made again on demand. A test disk with the base libc
+# package (TEST_LIBC_PACKAGE) and pkg; 256 MiB of memory. Not in test64
+# until it has passed a night on both CPUs.
+IMAGED_RESTART64_LOG   = $(BUILD_DIR)/imaged-restart64.log
+IMAGED_RESTART_A64_LOG = $(BUILD_DIR)/aarch64/imaged-restart.log
+.PHONY: imaged-restart64-test aarch64-imaged-restart-test
+imaged-restart64-test aarch64-imaged-restart-test: TEST_LIBC_PACKAGE = yes
+imaged-restart64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
+	$(call make-test-disk,$(IMAGED_RESTART64_LOG).disk,8192,pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) \
+	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh x86_64 $(ISO64_IMG) $(IMAGED_RESTART64_LOG).disk $(IMAGED_RESTART64_LOG)
+	@echo "imaged-restart64-test passed"
+
+aarch64-imaged-restart-test: kernel-aarch64 user-aarch64 cprogs-aarch64 libc-package-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IMAGED_RESTART_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),8192,pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_A64_BIN) SIGNING=$(CURDIR)/$(SIGNING_KEY) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) \
+	    $(KERNEL64_DIR)/scripts/imaged-restart-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IMAGED_RESTART_A64_LOG).disk $(IMAGED_RESTART_A64_LOG)
+	@echo "aarch64-imaged-restart-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 imaged-restart boot is not run"
 endif
 
 # A script's & and its jobs (J84: shell-4b, sh-jobs-2): sh runs
@@ -5728,6 +6994,26 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-race-test passed"
 else
 	@echo "NOTE: aarch64-race-test skipped - it needs qemu-system-aarch64"
+endif
+
+# Ports closed while their channels tell them they are ready
+# (deadlock-1): a port whose last reference was the kernel's own, taken
+# for the telling, was dropped under the channel's lock, and its Drop
+# took that lock again - one CPU stopped with interrupts off, the others
+# behind it (aarch64-keys-test, 2026-12-20). Four CPUs.
+PORTRACE64_LOG   = $(BUILD_DIR)/portrace64.log
+PORTRACE_A64_LOG = $(BUILD_DIR)/aarch64/portrace.log
+portrace64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/portrace-test.sh x86_64 $(ISO64_IMG) $(PORTRACE64_LOG).disk $(PORTRACE64_LOG) $(USER_BIN)/portrace
+	@echo "portrace64-test passed"
+
+aarch64-portrace-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/portrace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PORTRACE_A64_LOG).disk $(PORTRACE_A64_LOG) $(A64_USER_BIN)/portrace
+	@echo "aarch64-portrace-test passed"
+else
+	@echo "NOTE: aarch64-portrace-test skipped - it needs qemu-system-aarch64"
 endif
 
 # The race step of the escape fuzzer (K248, raceescape-1): a program
@@ -6357,7 +7643,8 @@ endif
 endif
 
 # LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
-# lldb64-native-test, with lldb-aarch64's lldb.
+# lldb64-native-test, with lldb-aarch64's lldb - and debugloop broken
+# into there too (k262-3).
 LLDB_A64_NATIVE_LOG = $(BUILD_DIR)/aarch64/lldb-native.log
 aarch64-lldb-native-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs lldb-aarch64
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
@@ -6365,9 +7652,12 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	$(call make-test-disk-from,$(LLDB_A64_NATIVE_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),65536)
 	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_A64_BIN)/debugee.o
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_A64_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugloop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugloop
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugee,$(C_A64_BIN)/debugee)
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugloop,$(C_A64_BIN)/debugloop)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldb,$(LLVM_A64_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee lldb=$(LLVM_A64_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop lldb=$(LLVM_A64_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_NATIVE_LOG).disk $(LLDB_A64_NATIVE_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-native-test passed"
 else
@@ -6482,7 +7772,9 @@ endif
 # built everywhere; and -w, since the warnings are upstream's to mind.
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
-LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llc clang lld
+# lld is ld.lld and, since selfbuild-3, lld-link (lld's COFF linker: the
+# same program under that name), for the UEFI loaders built on TheTaaJ.
+LLVM_TOOLS    = llvm-tblgen llvm-mc llvm-ar llvm-objcopy llvm-nm llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
 # override: the night runner (tools/night-test.py) and the old way of
 # building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's
@@ -6561,25 +7853,37 @@ endif
 #   make run-aarch64 RUN_A64_DISK=build/aarch64/llvm-disk.img
 # Not part of run-disk: the first LLVM build takes many minutes.
 LLVM_DISK     = $(BUILD_DIR)/llvm-disk.img
+# The C toolchain by name (clang-manifest-1): put-llvm.sh puts the tools
+# in /bin, and they are signed into /bin/signed with the run disk's
+# programs (run-disk's DISK.tosign), so `clang x.c -o x` gets
+# user/manifests/clang.manifest's names - ld.lld, llvm-ar, and since
+# llvm-manifests-1 llc, llvm-mc and llvm-tblgen theirs - and no `with
+# files` is needed.
+LLVM_SIGNED_X86 = clang=$(LLVM_X86_DIR)/bin/clang ld.lld=$(LLVM_X86_DIR)/bin/lld llvm-ar=$(LLVM_X86_DIR)/bin/llvm-ar \
+                  llc=$(LLVM_X86_DIR)/bin/llc llvm-mc=$(LLVM_X86_DIR)/bin/llvm-mc llvm-tblgen=$(LLVM_X86_DIR)/bin/llvm-tblgen
+LLVM_SIGNED_A64 = clang=$(LLVM_A64_DIR)/bin/clang ld.lld=$(LLVM_A64_DIR)/bin/lld llvm-ar=$(LLVM_A64_DIR)/bin/llvm-ar \
+                  llc=$(LLVM_A64_DIR)/bin/llc llvm-mc=$(LLVM_A64_DIR)/bin/llvm-mc llvm-tblgen=$(LLVM_A64_DIR)/bin/llvm-tblgen
 LLVM_A64_DISK = $(BUILD_DIR)/aarch64/llvm-disk.img
 llvm-put: llvm64 cprogs64 zlib64
 	@[ ! -f $(LLVM_DISK) ] || [ $$(stat -c %s $(LLVM_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_DISK) && echo "$(LLVM_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(LLVM_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_DISK) $(LLVM_X86_DIR)/bin $(C_BIN)
+	$(call sign-disk-for,$(LLVM_DISK),$(LLVM_SIGNED_X86))
 
 llvm-put-aarch64: llvm-aarch64 cprogs-aarch64 zlib-aarch64
 	@[ ! -f $(LLVM_A64_DISK) ] || [ $$(stat -c %s $(LLVM_A64_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_A64_DISK) && echo "$(LLVM_A64_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-aarch64-disk RUN_A64_DISK=$(LLVM_A64_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_A64_DISK) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
+	$(call sign-disk-for,$(LLVM_A64_DISK),$(LLVM_SIGNED_A64))
 
 # llvm-tblgen on TheTaaJ, writing what LLVM's own build writes first -
 # the value types and the intrinsics - compared byte for byte with the
 # host's llvm-tblgen.
 llvm64-test: iso64 llvm64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/llvm-test.sh x86_64 $(ISO64_IMG) $(LLVM64_LOG).disk $(LLVM64_LOG) $(LLVM_X86_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) SIGNING=$(SIGNING_KEY) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/llvm-test.sh x86_64 $(ISO64_IMG) $(LLVM64_LOG).disk $(LLVM64_LOG) $(LLVM_X86_DIR)/bin
 	@echo "llvm64-test passed"
 else
 	@echo "FAIL: LLVM needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -6588,7 +7892,7 @@ endif
 aarch64-llvm-test: kernel-aarch64 llvm-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/llvm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLVM_A64_LOG).disk $(LLVM_A64_LOG) $(LLVM_A64_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) SIGNING=$(SIGNING_KEY) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/llvm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLVM_A64_LOG).disk $(LLVM_A64_LOG) $(LLVM_A64_DIR)/bin
 	@echo "aarch64-llvm-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 LLVM boot is not run"
@@ -6598,21 +7902,24 @@ endif
 # programs, with the options the build gives them, and writes the same
 # objects, assembly and preprocessed C as the host's clang 18.1.3. And
 # lld (entry 076) links them there into the very programs the build
-# links here (C_BIN), one of which then runs.
+# links here (C_BIN), one of which then runs. With the libc and
+# libc-dev packages in use (shlib-12, libc-dev-1), clang links a dynamic
+# program (-pie), and with no flags at all a static PIE from
+# /system/include's headers and /system/lib's libc.a and user.ld.
 CLANG64_LOG   = $(BUILD_DIR)/clang64.log
 CLANG_A64_LOG = $(BUILD_DIR)/aarch64/clang.log
-clang64-test: iso64 llvm64 cprogs64 tfstool-rs
+clang64-test: iso64 llvm64 cprogs64 libc-package64 libc-dev-package64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/clang-test.sh x86_64 $(ISO64_IMG) $(CLANG64_LOG).disk $(CLANG64_LOG) $(LLVM_X86_DIR)/bin $(C_BIN)
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_X86) LIBC_DEV_PKG=$(LIBC_DEV_PKG_X86) SIGNING=$(SIGNING_KEY) SH=$(C_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh x86_64 $(ISO64_IMG) $(CLANG64_LOG).disk $(CLANG64_LOG) $(LLVM_X86_DIR)/bin $(C_BIN)
 	@echo "clang64-test passed"
 else
 	@echo "FAIL: clang needs clang and lld on the host (sudo apt install clang lld)"; exit 1
 endif
 
-aarch64-clang-test: kernel-aarch64 llvm-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-clang-test: kernel-aarch64 llvm-aarch64 cprogs-aarch64 libc-package-aarch64 libc-dev-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) $(KERNEL64_DIR)/scripts/clang-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CLANG_A64_LOG).disk $(CLANG_A64_LOG) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
+	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) LIBC_PKG=$(LIBC_PKG_A64) LIBC_DEV_PKG=$(LIBC_DEV_PKG_A64) SIGNING=$(SIGNING_KEY) SH=$(C_A64_BIN)/sh PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/clang-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CLANG_A64_LOG).disk $(CLANG_A64_LOG) $(LLVM_A64_DIR)/bin $(C_A64_BIN)
 	@echo "aarch64-clang-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 clang boot is not run"
@@ -6795,6 +8102,8 @@ TEST64_PARTS = \
 	aarch64-escape-test \
 	race64-test \
 	aarch64-race-test \
+	portrace64-test \
+	aarch64-portrace-test \
 	raceescape64-test \
 	aarch64-raceescape-test \
 	viewescape64-test \

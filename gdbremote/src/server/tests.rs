@@ -119,6 +119,8 @@ impl Debugee for Pretend {
     fn resume(&mut self) -> bool {
         self.running = true;
         self.resumed += 1;
+        // Each ^C stops one run: going on again, it runs until the next.
+        self.interrupted = false;
         true
     }
     fn interrupt(&mut self) -> bool {
@@ -518,6 +520,9 @@ fn interrupts_resends_kills_and_hangups() {
     server.debugee.forever = true;
     assert_eq!(server.serve(&mut wire), Outcome::Killed);
     assert!(String::from_utf8_lossy(&wire.output).contains("$T02thread:1;#"), "{}", String::from_utf8_lossy(&wire.output));
+    // `k` answered as lldb-server answers it - LLDB's `process kill`
+    // waits for W or X (k262-3).
+    assert!(String::from_utf8_lossy(&wire.output).ends_with("$X09#c1"), "{}", String::from_utf8_lossy(&wire.output));
     assert!(server.debugee.killed);
     // A bad checksum is answered "-"; a "-" gets the last packet again.
     let mut wire = Wire { input: VecDeque::from([b"$?#00".to_vec(), b"$?#3f".to_vec(), b"-".to_vec()]), output: Vec::new(), close: true };
@@ -594,6 +599,103 @@ fn the_hosts_gdb_against_a_pretend_program() {
     assert_eq!(outcome, Outcome::Killed, "{said}");
     assert_eq!(rax, 0x1234, "gdb's register write reached the program");
     assert_eq!(byte, 0x90, "no breakpoint left in the code");
+}
+
+/// The host's own LLDB breaking into a pretend program that runs until
+/// it is interrupted (k262-3, M4's "break into a running program"):
+/// `continue`, `process interrupt` - ^C on the wire, answered T02, which
+/// LLDB takes for the stop it asked for (SIGINT) - `continue` again,
+/// interrupt again, `process kill` - answered X09, so that LLDB says the
+/// program was killed and not "failed to send k packet". LLDB reads its
+/// commands one at a time from a pipe, not a command file: a command
+/// file runs synchronously (lldb's Driver.cpp), and its `continue` would
+/// wait for a stop that only an interrupt brings. Passed over where
+/// there is no lldb.
+#[test]
+fn the_hosts_lldb_breaks_into_a_running_program() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    if std::process::Command::new("lldb").arg("--version").output().is_err() {
+        std::eprintln!("no lldb on this host: passed over");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut lldb = std::process::Command::new("lldb")
+        .args(["--no-lldbinit", "--no-use-colors"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // What lldb says, both streams, as it says it.
+    let said = Arc::new(Mutex::new(String::new()));
+    let readers: Vec<_> = [Box::new(lldb.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(lldb.stderr.take().unwrap())]
+        .into_iter()
+        .map(|mut stream| {
+            let said = Arc::clone(&said);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(count @ 1..) = stream.read(&mut buffer) {
+                    said.lock().unwrap().push_str(&String::from_utf8_lossy(&buffer[..count]));
+                }
+            })
+        })
+        .collect();
+    let mut commands = lldb.stdin.take().unwrap();
+    // Until lldb has said `wanted` `times` times (30 s at most), and a
+    // moment more for lldb's own threads to take it in (a `process
+    // interrupt` read before lldb holds the program for running is
+    // refused, "Process is not running").
+    let wait = |wanted: &str, times: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while said.lock().unwrap().matches(wanted).count() < times && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    // A command, and then what it makes happen, as a person at the
+    // prompt waits for it.
+    let mut say = |line: &str, wanted: &str, times: usize| {
+        commands.write_all(line.as_bytes()).unwrap();
+        commands.write_all(b"\n").unwrap();
+        commands.flush().unwrap();
+        wait(wanted, times);
+    };
+    say("settings set auto-confirm true", "", 0);
+    say(&alloc::format!("gdb-remote 127.0.0.1:{port}"), "", 0);
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+    let mut server = Server::new(Pretend::new(Arch::X86_64));
+    server.debugee.forever = true;
+    let handle = std::thread::spawn(move || {
+        let outcome = server.serve(&mut Socket(stream));
+        (outcome, server.debugee.resumed, server.debugee.killed)
+    });
+    wait(" stopped", 1);
+    say("continue", " resuming", 1);
+    say("process interrupt", "signal SIGINT", 1);
+    say("continue", " resuming", 2);
+    say("process interrupt", "signal SIGINT", 2);
+    say("process kill", "exited with status", 1);
+    say("quit", "", 0);
+    drop(say);
+    drop(commands);
+    let _ = lldb.wait();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    let said = said.lock().unwrap().clone();
+    let (outcome, resumed, killed) = handle.join().unwrap();
+    assert_eq!(said.matches(" resuming").count(), 2, "two continues:\n{said}");
+    assert!(said.matches("stop reason = signal SIGINT").count() >= 2, "each interrupt a stop, SIGINT:\n{said}");
+    assert!(said.contains("exited with status = 9 (0x00000009) killed"), "process kill:\n{said}");
+    assert!(!said.contains("failed to send k packet"), "{said}");
+    // Two continues at least: LLDB also interrupts a running program to
+    // ask something while it runs (its event thread reading memory for
+    // the stop it is still showing) and goes on with `c` - each such
+    // ^C answered T02 as well.
+    assert!(outcome == Outcome::Killed && resumed >= 2 && killed, "{outcome:?}, {resumed} resumes, killed {killed}:\n{said}");
 }
 
 #[test]

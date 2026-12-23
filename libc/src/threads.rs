@@ -167,6 +167,12 @@ pub struct Thread {
     /// Its slot in signal.c's table of threads' signals - its mask, and
     /// what is pending for it (sigmask-thread-1). 0 for the main thread.
     signal_slot: c_int,
+    /// The thread as signal.c names it (`__taaj_signal_target`): its
+    /// slot and that slot's generation, so that pthread_kill after its
+    /// end does not signal a new thread given the slot (sigqueue-1, the
+    /// second review, finding 10). 0 for the main thread (slot 0, never
+    /// given before).
+    signal_target: i64,
     /// How deep it is in parts where no signal handler may run on it
     /// (`signals_wait`): the descriptor table's lock (descriptors.rs).
     /// A signal that comes then waits in signal.c's `pending` until the
@@ -225,6 +231,7 @@ impl Thread {
             cache: heap::pieces::Cache::new(),
             locale: LC_GLOBAL_LOCALE,
             signal_slot: 0,
+            signal_target: 0,
             signals_wait: AtomicU32::new(0),
             gate: AtomicU32::new(0),
             creator: AtomicU32::new(0),
@@ -619,8 +626,12 @@ extern "C" {
     fn __taaj_signal_thread_free(slot: c_int);
     /// signal.c: the running thread's slot given back as it ends.
     fn __taaj_signal_thread_end();
-    /// signal.c: `signal` to the thread in `slot`; 0 or EINVAL.
-    fn __taaj_signal_thread(slot: c_int, signal: c_int) -> c_int;
+    /// signal.c: `signal` to the thread `target` names; 0, EINVAL,
+    /// ESRCH (it has ended) or EAGAIN.
+    fn __taaj_signal_thread(target: i64, signal: c_int) -> c_int;
+    /// signal.c: the thread in `slot` now, as `__taaj_signal_thread`
+    /// names it.
+    fn __taaj_signal_target(slot: c_int) -> i64;
 }
 
 /// `__taaj_signal_slot()`: the running thread's slot in signal.c's
@@ -687,6 +698,26 @@ pub(crate) fn signals_go() -> bool {
 pub extern "C" fn __taaj_signals_must_wait() -> core::ffi::c_int {
     // SAFETY: as above.
     (unsafe { (*current()).signals_wait.load(Ordering::SeqCst) } != 0) as core::ffi::c_int
+}
+
+/// `__taaj_signals_wait_test(on)`, for clib's checks only (sigqueue-1,
+/// TheJat-WSL's review, mail 350): 1 puts the running thread where no
+/// handler may run, as `descriptors::with` does around the table's lock
+/// (`signals_wait`) - a signal that comes meanwhile waits, deferred; 0
+/// ends that, and what came is seen to, as `with` does. No descriptor
+/// operation holds the lock long enough for a test to send a thread
+/// signals while it is there.
+#[no_mangle]
+pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
+    if on != 0 {
+        signals_wait();
+    } else if signals_go() {
+        extern "C" {
+            fn __taaj_signal_run_waiting();
+        }
+        // SAFETY: signal.c's; delivers what came meanwhile.
+        unsafe { __taaj_signal_run_waiting() };
+    }
 }
 
 /// The running thread's malloc cache (memory.rs): its own, so used
@@ -1141,6 +1172,8 @@ pub unsafe extern "C" fn pthread_create(
     }
     let mut record = Box::new(Thread::new(0));
     record.signal_slot = slot;
+    // SAFETY: a C function of libc's; `slot` is the one just given.
+    record.signal_target = unsafe { __taaj_signal_target(slot) };
     record.start = start;
     record.argument = argument;
     record.stack = stack;
@@ -1485,7 +1518,7 @@ pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
         return 0;
     }
     // SAFETY: as above; a C function of libc's.
-    unsafe { __taaj_signal_thread((*thread).signal_slot, signal) }
+    unsafe { __taaj_signal_thread((*thread).signal_target, signal) }
 }
 
 #[no_mangle]

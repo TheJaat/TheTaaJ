@@ -7,6 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "Gnu.h"
+#if defined(__TAAJ__)
+#include "BareMetal.h"
+#endif
 #include "Arch/ARM.h"
 #include "Arch/CSKY.h"
 #include "Arch/LoongArch.h"
@@ -3072,15 +3075,191 @@ Tool *Generic_GCC::buildAssembler() const {
 }
 
 #if defined(__TAAJ__)
+// TheTaaJ's own triple - {x86_64,aarch64}-unknown-taaj, clang's default
+// there (tools/build-llvm.py), or any other with no OS that the
+// bare-metal toolchain does not take - is Generic_ELF's, and gets the
+// defaults of a compiler for a system (K216, libc-dev-1): the C library
+// from the package store, position-independent code linked as a static
+// PIE, the stack protector and stack-clash protection - what TheTaaJ's
+// own build gives its C programs (the Makefile's TAAJ_CFLAGS and
+// TAAJ_LDFLAGS). *-none-elf, which TheTaaJ's tests and build name, is
+// the bare-metal toolchain's on both CPUs (LLVM 23's isX86BareMetal and
+// isAArch64BareMetal) and keeps that toolchain's defaults, so that what
+// clang writes for it is still the host's clang's, byte for byte.
+bool tools::taaj::hasDefaults(const llvm::Triple &Triple) {
+  return (Triple.getArch() == llvm::Triple::x86_64 ||
+          Triple.getArch() == llvm::Triple::aarch64) &&
+         Triple.getOS() == llvm::Triple::UnknownOS &&
+         !toolchains::BareMetal::handlesTarget(Triple);
+}
+
+bool tools::taaj::isDynamicLink(const llvm::opt::ArgList &Args) {
+  return (Args.hasArg(options::OPT_shared) ||
+          Args.hasFlag(options::OPT_pie, options::OPT_no_pie, false)) &&
+         !Args.hasArg(options::OPT_static);
+}
+
+// Whether the caller gave the linker something itself, as -Wl, or
+// -Xlinker: a value containing Text.
+static bool linkerArgsHave(const llvm::opt::ArgList &Args, StringRef Text) {
+  for (const Arg *A :
+       Args.filtered(options::OPT_Wl_COMMA, options::OPT_Xlinker))
+    for (StringRef Value : A->getValues())
+      if (Value.contains(Text))
+        return true;
+  return false;
+}
+
+// Whether the caller gave a linker script: -T, or -Wl,-T / --script
+// (not -Tbss, -Tdata, -Ttext, which place a section).
+static bool givesLinkerScript(const llvm::opt::ArgList &Args) {
+  if (Args.hasArg(options::OPT_T))
+    return true;
+  for (const Arg *A :
+       Args.filtered(options::OPT_Wl_COMMA, options::OPT_Xlinker))
+    for (StringRef Value : A->getValues())
+      if (Value.starts_with("--script") || Value.starts_with("-script") ||
+          (Value.starts_with("-T") && !Value.starts_with("-Tbss") &&
+           !Value.starts_with("-Tdata") && !Value.starts_with("-Ttext")))
+        return true;
+  return false;
+}
+
+void tools::taaj::constructLinkJob(const Tool &Linker, Compilation &C,
+                                   const JobAction &JA,
+                                   const InputInfo &Output,
+                                   const InputInfoList &Inputs,
+                                   const llvm::opt::ArgList &Args) {
+  // What it links, and why: TaajLinker's comment, below.
+  const ToolChain &TC = Linker.getToolChain();
+  const std::string &SysRoot = TC.getDriver().SysRoot;
+  ArgStringList CmdArgs;
+  const bool Defaults = hasDefaults(TC.getTriple());
+  const bool Static = Args.hasArg(options::OPT_static);
+  const bool Shared = Args.hasArg(options::OPT_shared);
+  const bool Relocatable = Args.hasArg(options::OPT_r);
+  const bool Dynamic = isDynamicLink(Args);
+  // TheTaaJ's own triple: a program is a static PIE unless -static or
+  // -no-pie asks for one at a fixed address; -static-pie says it too,
+  // and so does -static -pie (as GCC takes it).
+  const bool StaticPIE =
+      Defaults && !Dynamic && !Relocatable &&
+      (Args.hasArg(options::OPT_static_pie) ||
+       Args.hasFlag(options::OPT_pie, options::OPT_no_pie, !Static));
+  const bool Program = !Shared && !Relocatable;
+  if (Dynamic) {
+    CmdArgs.push_back(Shared ? "-shared" : "-pie");
+    CmdArgs.push_back("-z");
+    CmdArgs.push_back("now");
+  } else if (StaticPIE) {
+    // The Makefile's TAAJ_PIE_LDFLAGS: the program carries its own
+    // R_*_RELATIVE relocations, applied by the kernel's loader as it
+    // puts the program at a random place; none in its code (-z text).
+    CmdArgs.push_back("-pie");
+    CmdArgs.push_back("--no-dynamic-linker");
+    CmdArgs.push_back("-z");
+    CmdArgs.push_back("text");
+  }
+  // TheTaaJ's own triple, a static link: every library from its .a, as
+  // the Makefile's -static gives - a libNAME.so in /system/lib is never
+  // taken for -lNAME, the C library's own included.
+  const bool StaticFirst = Defaults && !Dynamic && !Relocatable;
+  if (StaticFirst)
+    CmdArgs.push_back("-Bstatic");
+  if (Args.hasArg(options::OPT_rdynamic) && !Shared)
+    CmdArgs.push_back("--export-dynamic");
+  // AArch64: 4 KiB pages in the file, the segments 64 KiB apart
+  // (user.ld, K205) - the Makefile's TAAJ_A64_LDFLAGS - unless given.
+  if (Defaults && Program && TC.getArch() == llvm::Triple::aarch64) {
+    if (!linkerArgsHave(Args, "max-page-size")) {
+      CmdArgs.push_back("-z");
+      CmdArgs.push_back("max-page-size=4096");
+    }
+    if (!linkerArgsHave(Args, "TAAJ_SEGMENT_SPACING"))
+      CmdArgs.push_back("--defsym=TAAJ_SEGMENT_SPACING=0x10000");
+  }
+  tools::AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+  if (Static && !StaticFirst)
+    CmdArgs.push_back("-Bstatic");
+  Args.addAllArgs(CmdArgs, {options::OPT_L, options::OPT_T_Group,
+                            options::OPT_s, options::OPT_t, options::OPT_r});
+  // A program's layout: the libc-dev package's user.ld, unless the
+  // caller gave a script. Not for a library (tools/build-libc-so.sh
+  // links libc.so with none) nor for -r.
+  if (Defaults && Program && !givesLinkerScript(Args)) {
+    CmdArgs.push_back("-T");
+    CmdArgs.push_back(Args.MakeArgString(SysRoot + "/system/lib/user.ld"));
+  }
+  if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs) &&
+      !(Defaults && Relocatable)) {
+    if (Dynamic) {
+      const std::string Lib = SysRoot + "/system/lib";
+      CmdArgs.push_back(Args.MakeArgString(
+          Lib + (Shared ? "/library_note.o" : "/libc_nonshared.a")));
+      CmdArgs.push_back(Args.MakeArgString("-L" + Lib));
+    } else {
+      // libc.a: the libc-dev package's, else a disk's loose /lib/libc.a
+      // (disks made before libc-dev).
+      if (Defaults)
+        CmdArgs.push_back(Args.MakeArgString("-L" + SysRoot + "/system/lib"));
+      CmdArgs.push_back(Args.MakeArgString("-L" + SysRoot + "/lib"));
+      if (!StaticFirst)
+        CmdArgs.push_back("-Bstatic");
+    }
+    CmdArgs.push_back("-lc");
+  }
+  CmdArgs.push_back("-o");
+  CmdArgs.push_back(Output.getFilename());
+  C.addCommand(std::make_unique<Command>(
+      JA, Linker, ResponseFileSupport::AtFileCurCP(),
+      Args.MakeArgString(TC.GetLinkerPath()), CmdArgs, Inputs, Output));
+}
+
 namespace {
 // TheTaaJ: a program for a machine with no operating system in its
-// triple (x86_64-unknown-none-elf, TheTaaJ's own x86_64-unknown-taaj) is
-// linked by running the linker itself - ld.lld - not gcc, which TheTaaJ
-// does not have. The same as the bare-metal toolchain's linker
-// (BareMetal.cpp), which the AArch64 triple gets: the inputs, -static,
-// -L, -T, -s; and, unless -nostdlib or -nodefaultlibs, the C library
-// from <sysroot>/lib. This toolchain still compiles as it does on the
-// host, so the objects are the host's.
+// triple that the bare-metal toolchain does not take - TheTaaJ's own
+// {x86_64,aarch64}-unknown-taaj, clang's default on TheTaaJ - is linked
+// by running the linker itself, ld.lld, not gcc, which TheTaaJ does not
+// have. *-none-elf goes to the bare-metal toolchain on both CPUs
+// (BareMetal.cpp), whose static links stay its own; a dynamic one comes
+// here too (tools::taaj::constructLinkJob). This toolchain still
+// compiles as it does on the host, apart from TheTaaJ's defaults
+// (tools::taaj::hasDefaults).
+//
+// The links (K216: shlib-12, libc-dev-1). On TheTaaJ's own triple:
+//
+//   given            ld.lld gets                         the C library
+//   (nothing),       -pie --no-dynamic-linker -z text    libc.a: -L/system/lib
+//   -static-pie      -Bstatic (a static PIE, randomised  -L/lib -lc
+//                    by the kernel's loader, as make's)
+//   -static -pie     the same as (nothing)
+//   -static,         -Bstatic (a fixed address,          the same
+//   -no-pie          ET_EXEC)
+//   -pie             -pie -z now                         libc_nonshared.a,
+//                                                        -L/system/lib -lc
+//                                                        (libc.so; imaged links it)
+//   -shared          -shared -z now                      library_note.o,
+//                                                        -L/system/lib -lc
+//   -r               -r                                  none
+//
+// and, for a program (not -shared, not -r), -T /system/lib/user.ld
+// unless a script is given; on AArch64 -z max-page-size=4096
+// --defsym=TAAJ_SEGMENT_SPACING=0x10000 unless given. /system is the
+// package store's (packagefs): libc.so, libc_nonshared.a and
+// library_note.o are the libc package's, libc.a and user.ld libc-dev's.
+// /lib is for disks made before libc-dev, with a loose libc.a. Each
+// path is under --sysroot, if given.
+//
+// For *-none-elf's dynamic links, and other triples with no OS, the
+// links are shlib-12's: no static PIE, no script, no page flags; a
+// static link is -Bstatic -lc from <sysroot>/lib.
+//
+// Static stays the default: a link is dynamic only when -shared or -pie
+// asks (and -static does not), unlike GCC, whose default is dynamic.
+// -z now: imaged links every program with its libraries before it
+// starts, so nothing is bound later. -rdynamic exports a program's
+// symbols (for a library loaded later, dlopen). A static link takes
+// -lc with -Bstatic, so that a libc.so beside libc.a is never chosen.
 class TaajLinker final : public Tool {
 public:
   TaajLinker(const ToolChain &TC) : Tool("taaj::Linker", "ld.lld", TC) {}
@@ -3090,23 +3269,7 @@ public:
                     const InputInfo &Output, const InputInfoList &Inputs,
                     const llvm::opt::ArgList &Args,
                     const char *LinkingOutput) const override {
-    const ToolChain &TC = getToolChain();
-    ArgStringList CmdArgs;
-    tools::AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
-    if (Args.hasArg(options::OPT_static))
-      CmdArgs.push_back("-Bstatic");
-    Args.addAllArgs(CmdArgs, {options::OPT_L, options::OPT_T_Group,
-                              options::OPT_s, options::OPT_t, options::OPT_r});
-    if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
-      CmdArgs.push_back(
-          Args.MakeArgString("-L" + TC.getDriver().SysRoot + "/lib"));
-      CmdArgs.push_back("-lc");
-    }
-    CmdArgs.push_back("-o");
-    CmdArgs.push_back(Output.getFilename());
-    C.addCommand(std::make_unique<Command>(
-        JA, *this, ResponseFileSupport::AtFileCurCP(),
-        Args.MakeArgString(TC.GetLinkerPath()), CmdArgs, Inputs, Output));
+    tools::taaj::constructLinkJob(*this, C, JA, Output, Inputs, Args);
   }
 };
 } // namespace
@@ -3162,8 +3325,43 @@ bool Generic_GCC::isPICDefault() const {
 }
 
 bool Generic_GCC::isPIEDefault(const llvm::opt::ArgList &Args) const {
+#if defined(__TAAJ__)
+  // TheTaaJ's own triple: -fPIE, as TheTaaJ's build compiles every C
+  // program, for the static PIE its link makes (TaajLinker). -fno-pie
+  // still turns it off.
+  if (tools::taaj::hasDefaults(getTriple()))
+    return true;
+#endif
   return false;
 }
+
+#if defined(__TAAJ__)
+// TheTaaJ's own triple: the C library's headers from the libc-dev
+// package (/system/include), then a disk's loose /include, made before
+// libc-dev - in the place TheTaaJ's build gives libc/include (-isystem,
+// before clang's own headers, which cc1 adds itself for a triple with
+// no OS). Not with -nostdinc or -nostdlibinc.
+void Generic_GCC::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
+                                            ArgStringList &CC1Args) const {
+  if (!tools::taaj::hasDefaults(getTriple()) ||
+      DriverArgs.hasArg(options::OPT_nostdinc, options::OPT_nostdlibinc))
+    return;
+  const std::string &SysRoot = getDriver().SysRoot;
+  addSystemInclude(DriverArgs, CC1Args, SysRoot + "/system/include");
+  addSystemInclude(DriverArgs, CC1Args, SysRoot + "/include");
+}
+
+// TheTaaJ's own triple: -fstack-protector-strong, as TheTaaJ's build
+// gives every C program (the Makefile's TAAJ_STACK_FLAGS; libc's
+// __stack_chk_guard and __stack_chk_fail). -fno-stack-protector still
+// wins.
+LangOptions::StackProtectorMode
+Generic_GCC::GetDefaultStackProtectorLevel(bool KernelOrKext) const {
+  if (tools::taaj::hasDefaults(getTriple()))
+    return LangOptions::SSPStrong;
+  return ToolChain::GetDefaultStackProtectorLevel(KernelOrKext);
+}
+#endif
 
 bool Generic_GCC::isPICDefaultForced() const {
   return getArch() == llvm::Triple::x86_64 && getTriple().isOSWindows();

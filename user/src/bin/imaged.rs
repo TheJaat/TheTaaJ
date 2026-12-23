@@ -26,6 +26,22 @@
 //! position-independent program the kernel places and relocates as any
 //! other. What cannot be linked is REFUSED, and why.
 //!
+//! Restart and upgrade (K216 step 7, docs/shared-libraries.md §7):
+//!   - it is a service like the others: init starts it again when it
+//!     ends, on the same "imaged" channel, so requests sent meanwhile
+//!     wait there for the next imaged; libc asks once more if its own
+//!     request went down with the old one (libc/src/imaged.rs, `Gone`),
+//!     and a static program never asks at all;
+//!   - an image is kept under its libraries' signed hashes, so a library
+//!     upgraded is never in an image started after it, and the images
+//!     of the old one are put out when their program is next started
+//!     (cache.rs, `stale`); a program running keeps the old pages, which
+//!     the kernel holds, until it ends;
+//!   - what it keeps is a cache: when the machine's memory runs low (the
+//!     kernel's pressure handle, K86) it lets every kept image and
+//!     library go, and keeps nothing new while it stays low - each made
+//!     again on demand.
+//!
 //! It holds its requests, and /system to read: no other files, no other
 //! service. What it reads is what it is handed, mapped read-only, and
 //! the signed packages' libraries; what it hands back is sealed before
@@ -221,6 +237,10 @@ struct State {
     /// The kernel's linker handle (shlib-8): None if init gave none, and
     /// then nothing is loaded later.
     linker: Option<Handle>,
+    /// The kernel's memory-pressure signal (K86; K216 step 7): ready
+    /// while the machine's memory runs low. None if the kernel gave none:
+    /// then the cache is only bounded, as before.
+    pressure: Option<Handle>,
 }
 
 /// /system, where the libraries are; None if init gave none.
@@ -232,6 +252,11 @@ struct System {
     /// host). Oldest out first past LIBRARY_BYTES. Each in a sealed
     /// object, which images share (Kept).
     checked: Vec<Rc<Kept>>,
+    /// Whether a library read now may be kept in `checked`: not while
+    /// memory runs low (set before each request). The one read is still
+    /// sealed and shared by the image made of it - its pages are then
+    /// the image's alone, not a copy - only not kept after.
+    keep: bool,
 }
 
 impl System {
@@ -278,7 +303,9 @@ impl System {
                 }
                 if let Some((object, at)) = sealed_and_mapped(&bytes) {
                     let kept = Rc::new(Kept { hash, object, at, length: bytes.len() });
-                    self.checked.push(Rc::clone(&kept));
+                    if self.keep {
+                        self.checked.push(Rc::clone(&kept));
+                    }
                     return Ok(Library { name: String::from(name), bytes: Vec::new(), kept: Some(kept), signed });
                 }
             }
@@ -329,6 +356,40 @@ impl System {
 }
 
 impl State {
+    /// Whether the machine's memory runs low now (the kernel's signal,
+    /// looked at without waiting).
+    fn short(&self) -> bool {
+        self.pressure.is_some_and(|pressure| matches!(taaj::poll(&[pressure]), Ok(Some(_))))
+    }
+
+    /// Whether anything is kept that could be given back.
+    fn keeps(&self) -> bool {
+        self.images.held().0 > 0 || !self.system.checked.is_empty() || self.zero.is_some()
+    }
+
+    /// Memory runs low: every image and library kept let go (K216 step
+    /// 7). Each is a cache: made again on demand. What programs started
+    /// from them map stays theirs - the kernel holds those pages - so
+    /// only what nobody else holds goes back to the machine.
+    fn give_back(&mut self) {
+        let (images, image_bytes) = self.images.held();
+        let libraries = self.system.checked.len();
+        let library_bytes: usize = self.system.checked.iter().map(|kept| kept.length).sum();
+        close(&self.images.clear());
+        // Each Kept unmaps and closes its object when the last holder
+        // lets it go: here, as no request is being served.
+        self.system.checked.clear();
+        if let Some(zero) = self.zero.take() {
+            close(&[zero]);
+        }
+        println!(
+            "[imaged] memory runs low: {images} kept images ({} KiB) and {libraries} libraries ({} KiB) let go, made again when next asked for ({} images let go so far)",
+            image_bytes >> 10,
+            library_bytes >> 10,
+            self.images.dropped
+        );
+    }
+
     /// The image of the program in `bytes`: one kept from an earlier
     /// start, if the program and every library it was linked with are
     /// what they were; else linked now, sealed, and kept if every
@@ -336,6 +397,11 @@ impl State {
     /// and what to say on the log.
     fn image(&mut self, path: &str, bytes: &[u8]) -> Result<(Handle, String), String> {
         let started = taaj::monotonic_ns();
+        // Memory running low: nothing made now is kept (K216 step 7) -
+        // neither the image nor a library read for it. The image is
+        // still made, and composed of the library's pages, as always.
+        let keep = !self.short();
+        self.system.keep = keep;
         // The program's key: hashed only when there is something kept to
         // look for, or something to keep - never for nothing.
         let key = || sha256(&[link::VERSION.as_bytes(), bytes]);
@@ -358,6 +424,15 @@ impl State {
                     ),
                 ));
             }
+            // Not found: any image of this program kept is of a library
+            // since upgraded or removed, and can never be taken again -
+            // put out now, not left to the least recently used (cache.rs).
+            let system = &self.system;
+            let stale = self.images.stale(&hash, |name| system.signed_hash(name));
+            if !stale.is_empty() {
+                println!("[imaged] /{path}: {} kept image(s) of it put out - a library in it was upgraded or removed", stale.len());
+            }
+            close(&stale);
         }
         let found = self.system.libraries(path, bytes)?;
         let image = link::link(
@@ -384,6 +459,10 @@ impl State {
             if signed.is_some() { ", kept" } else { "" }
         );
         let Some(signed) = signed else { return Ok((handle, line)) };
+        // Memory runs low: the image is the asker's alone, not kept.
+        if !keep {
+            return Ok((handle, alloc::format!("{line} (not kept: memory runs low)")));
+        }
         // The asker gets a handle of its own; without one, the image
         // goes to it and is not kept.
         let Ok(mine) = taaj::duplicate(handle, IMAGE_RIGHTS) else {
@@ -448,6 +527,13 @@ impl State {
         // needed any more.
         if let Some(own_object) = own_object {
             close(&[own_object]);
+        }
+        // Memory runs low: the zeroes are not kept either (K216 step 7) -
+        // kept, they would wake imaged at once to give them back.
+        if !self.system.keep {
+            if let Some(zero) = self.zero.take() {
+                close(&[zero]);
+            }
         }
         let handle = composed.ok()?;
         let line = alloc::format!(", {from_libraries} of {} pages the libraries' own, {own} its own", pages.len());
@@ -637,6 +723,7 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         Ok(held) => link::Images(held),
         Err(why) => return refuse(to, &what, &why),
     };
+    state.system.keep = !state.short();
     let found = match state.system.late_libraries(name, |library| link::Process::has(&held, library)) {
         Ok(found) => found,
         Err(why) => return refuse(to, &what, &why),
@@ -686,11 +773,40 @@ fn main() -> i64 {
         if packages.is_some() { "" } else { " - but there is no /system: they are refused" }
     );
     let linker = taaj::startup_handle(2);
-    let mut state = State { system: System { packages, checked: Vec::new() }, images: Cache::new(CACHE_IMAGES, CACHE_BYTES), zero: None, linker };
+    // Any program may wait on the pressure signal (K86): no grant.
+    let pressure = taaj::memory_pressure().ok();
+    let mut state = State {
+        system: System { packages, checked: Vec::new(), keep: true },
+        images: Cache::new(CACHE_IMAGES, CACHE_BYTES),
+        zero: None,
+        linker,
+        pressure,
+    };
     // Not dynamic, imaged, refused.
     let mut counts = [0u64; 3];
     let mut message = alloc::vec![0u8; MESSAGE_MAX];
     loop {
+        // While something is kept, the machine running short of memory
+        // wakes imaged as a request does, and it gives back (K216 step
+        // 7). With nothing kept it waits for requests alone: the signal
+        // stays ready while memory is low, and waiting on it then would
+        // wake at once, again and again, with nothing to give.
+        if let Some(pressure) = state.pressure.filter(|_| state.keeps()) {
+            match taaj::object_wait(&[requests, pressure]) {
+                Ok(1) => {
+                    state.give_back();
+                    continue;
+                }
+                Ok(_) => {
+                    // A request: memory may have run low meanwhile too,
+                    // and a stream of requests must not keep it waiting.
+                    if state.short() {
+                        state.give_back();
+                    }
+                }
+                Err(_) => return 2,
+            }
+        }
         let mut handles = [0 as Handle; HANDLES_MAX];
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return 2 };
         let given = &handles[..count];

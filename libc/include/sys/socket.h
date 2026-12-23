@@ -67,6 +67,9 @@ struct sockaddr_storage {
 
 /* send's and recv's flag: this call does not wait (EAGAIN). */
 #define MSG_DONTWAIT 0x40
+/* send's flag: a connection found ended is EPIPE alone, without
+ * SIGPIPE (k264-2), as on Linux. */
+#define MSG_NOSIGNAL 0x4000
 /* recv's flag: look without taking. Named, as Rust's std (J15) and
  * POSIX programs ask for it, and refused (EOPNOTSUPP) until the sockets
  * keep what they have read. */
@@ -127,7 +130,7 @@ int listen(int socket, int backlog);
  * it. If `address` is not NULL, who connected is written there. */
 int accept(int socket, struct sockaddr *address, socklen_t *length);
 
-/* read and write, with flags: 0 or MSG_DONTWAIT. */
+/* read and write, with flags: 0, MSG_DONTWAIT, and for send MSG_NOSIGNAL. */
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
 

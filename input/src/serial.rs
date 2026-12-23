@@ -64,6 +64,53 @@ impl Bytes {
 
 const ESCAPE: u8 = 0x1B;
 
+/// The function keys `Decoder::feed` takes out (`Input::Function`), as
+/// the bytes they came as: for a terminal whose far end is a person's
+/// own (the SSH pty, `crate::pty`), where they are only keys.
+pub fn function_key(number: u8) -> Option<&'static [u8]> {
+    match number {
+        11 => Some(b"\x1b[23~"),
+        12 => Some(b"\x1b[24~"),
+        _ => None,
+    }
+}
+
+/// How long a lone ESC is held for the rest of its sequence before
+/// `Decoder::flush` gives it up as the Escape key, in ticks (10 ms):
+/// a terminal sends a sequence's bytes together, a person cannot type
+/// ESC and the next key 30 ms apart. The serial driver's timer, and the
+/// SSH pty's (`taaj::pty::Session::deadline`, pty-2) - one wait for both.
+pub const SEQUENCE_WAIT: u64 = 3;
+
+/// The size of a terminal at the far end of a line that does not say
+/// its own: 80 by 24, as a Unix system says for a serial terminal it
+/// knows nothing of (the serial driver's answer to SIZE, K44; the SSH
+/// pty's when the client says 0).
+pub const COLUMNS_UNKNOWN: u16 = 80;
+pub const ROWS_UNKNOWN: u16 = 24;
+
+/// What clears a terminal at the far end of a byte line (VT100's: erase
+/// the screen, cursor home).
+pub const CLEAR: &[u8] = b"\x1b[2J\x1b[H";
+
+/// Screen text (abi::display::TEXT) for a terminal at the far end of a
+/// byte line: as it is, but a form feed - which clears the PC's screen
+/// (the shell's `clear`) and only moves a real terminal's cursor down -
+/// as `CLEAR`. `out` is given the pieces in order. Shared by the serial
+/// port's driver and the SSH pty (`crate::pty`), which write them to
+/// the far end in their own ways.
+pub fn form_feeds_cleared(text: &[u8], out: &mut impl FnMut(&[u8])) {
+    for piece in text.split_inclusive(|&byte| byte == 0x0C) {
+        match piece.split_last() {
+            Some((0x0C, before)) => {
+                out(before);
+                out(CLEAR);
+            }
+            _ => out(piece),
+        }
+    }
+}
+
 /// The state between bytes: the part of an escape sequence that has
 /// arrived.
 #[derive(Debug, Default)]
@@ -184,6 +231,35 @@ mod tests {
         assert_eq!(fed(&mut decoder, b"\x1b[23~"), b"<F11>");
         // F10 is nobody's: passed on.
         assert_eq!(fed(&mut decoder, b"\x1b[21~"), b"\x1b[21~");
+    }
+
+    #[test]
+    fn the_test_keys_bytes_are_kept_for_whoever_passes_them_on() {
+        // What `function_key` gives back is what the decoder took out:
+        // the pty (crate::pty) passes F11 and F12 on as these.
+        for n in [11, 12] {
+            let mut decoder = Decoder::new();
+            let bytes = function_key(n).unwrap();
+            let (last, first) = bytes.split_last().unwrap();
+            assert_eq!(fed(&mut decoder, first), b"");
+            assert_eq!(decoder.feed(*last), Input::Function(n));
+        }
+        assert_eq!(function_key(10), None);
+    }
+
+    #[test]
+    fn a_form_feed_clears_a_terminal_on_a_line() {
+        let cleared = |text: &[u8]| {
+            let mut out = Vec::new();
+            form_feeds_cleared(text, &mut |piece: &[u8]| out.push(piece.to_vec()));
+            out
+        };
+        assert_eq!(cleared(b"ls\n"), [b"ls\n".to_vec()]);
+        // The text before it, then the clear - each as the serial
+        // driver wrote it before this was shared (an empty piece too).
+        assert_eq!(cleared(b"\x0c"), [b"".to_vec(), CLEAR.to_vec()]);
+        assert_eq!(cleared(b"a\x0cb\x0c"), [b"a".to_vec(), CLEAR.to_vec(), b"b".to_vec(), CLEAR.to_vec()]);
+        assert!(cleared(b"").is_empty());
     }
 
     #[test]

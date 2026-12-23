@@ -5,11 +5,10 @@
 //!
 //! Only the deciding is here, with no system calls, so that it is tested
 //! on the host (`make libc-test` compiles this file alone); semaphores.rs
-//! does the asking. The memory a name stands for will come from
-//! TheJat-WSL's `/shm` (fs's SHM_OPEN, libc's shm_open and
-//! mmap(MAP_SHARED) - agreed in their mail 292); until then
-//! semaphores.rs's one seam, `shm_object`, says ENOSYS, and nothing a
-//! program sees changes but the checks made before it.
+//! does the asking. The memory a name stands for comes from
+//! TheJat-WSL's `/shm` (shm-idl-1: the file service's SHM_OPEN, libc's
+//! shm_open and mmap(MAP_SHARED)), through semaphores.rs's one seam,
+//! `shm_object` (named-sem-1).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -35,7 +34,8 @@ pub enum NameError {
 
 /// `name` (without its NUL) if it is a semaphore's name: one leading
 /// '/', at least one byte after it, no other '/', not too long. What
-/// comes back is the part after the '/', the name `/shm` keeps.
+/// comes back is the part after the '/': semaphores.rs keeps it in
+/// `/shm` as "sem." and it, as Linux does in /dev/shm.
 pub fn check_name(name: &[u8]) -> Result<&[u8], NameError> {
     let rest = match name.split_first() {
         Some((b'/', rest)) => rest,

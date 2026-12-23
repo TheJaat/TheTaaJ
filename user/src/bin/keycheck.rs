@@ -18,7 +18,7 @@ extern crate alloc;
 use alloc::vec;
 use crypto::{Chosen, Suite};
 use pkg::signature::{BLOCK, BLOCK_HYBRID, PUBLIC_HYBRID};
-use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, LENGTH, LOCKED, NO_SUCH, REFUSED, WRONG_KIND};
+use taaj::keyring::{Key, KeyError, Keyring, Kind, BAD_NAME, DATA_MAX, EXISTS, FORGED, HOST_SIGNED_MAX, LENGTH, LOCKED, NO_SUCH, REFUSED, SIGN_MEMORY_MAX, WRONG_KIND};
 use taaj::println;
 
 taaj::program!(main);
@@ -198,6 +198,8 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     checks.check(kept_hybrid.public_key().ok().is_some_and(|key| key.len() == 1984) && kept_hybrid.public_key().ok() == hybrid_again.public_key().ok(), "and opened again it is the same key");
     volume_checks(checks, &kept, &kept_seal);
     let slot = keyd_volume_checks(checks, admin);
+    host_checks(checks, ring, admin);
+    kernel_key_checks(checks, ring, admin);
     admin.forget("keycheck-hybrid").expect("forgotten");
     drop((kept_hybrid, hybrid_again));
 
@@ -266,6 +268,181 @@ const VOLUME_MASTER: &[u8; 32] = b"keyd-volume's master key, 32 b.!";
 /// keyd-volume slots (k184-rest-2): WrapVolume on keyring.admin, and
 /// UnwrapVolume there and on keyring.volumes - the same master key back,
 /// for this volume alone. The slot made, for the checks after `lock`.
+/// SignMemory (kernel-keyring-1, M4): a kernel signing key - kept in the
+/// system ring as `kernel.*`, had on keyring.admin - signs a memory
+/// object's bytes, plain Ed25519, the same as Sign of the same bytes; no
+/// other key does; and keyd signs a copy, so a client that changes the
+/// object while it asks never gets a signature of two messages at once.
+fn kernel_key_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
+    const SIZE: usize = 256 * 1024;
+    let key = admin.make_kept(Kind::Sign, "kernel.keycheck").expect("a kernel signing key made");
+    let public = key.public().expect("its public key");
+    let data: alloc::vec::Vec<u8> = (0..SIZE).map(|i| (i * 7 % 251) as u8).collect();
+    let memory = taaj::memory_create(SIZE as u64).expect("a memory object");
+    taaj::memory_write_or_map(memory, 0, &data[..SIZE / 2]).expect("its first half written");
+    taaj::memory_write_or_map(memory, (SIZE / 2) as u64, &data[SIZE / 2..]).expect("and its second");
+    let signature = key.sign_memory(memory, SIZE as u64).expect("256 KiB signed");
+    checks.check(Chosen::ed25519_verify(&public, &data, &signature).is_ok(), "SignMemory: a kernel key signs 256 KiB, and it verifies");
+    checks.check(key.sign_memory(memory, 1000).ok() == key.sign(&data[..1000]).ok(), "the first 1000 bytes the same as Sign signs them: plain Ed25519");
+    checks.check(refused(key.sign_memory(memory, 0), LENGTH), "0 bytes: LENGTH");
+    checks.check(refused(key.sign_memory(memory, SIGN_MEMORY_MAX + 1), LENGTH), "over 64 MiB: LENGTH");
+    let end = taaj::memory_size(memory).unwrap_or(SIZE as u64);
+    checks.check(refused(key.sign_memory(memory, end + 1), LENGTH), "past the object's end: LENGTH");
+    let plain = admin.make_kept(Kind::Sign, "keycheck-not-kernel").expect("a kept signing key not named kernel.");
+    checks.check(refused(plain.sign_memory(memory, 1000), REFUSED), "a kept key not named kernel. signs no memory");
+    let moment = ring.make(Kind::Sign).expect("a signing key for the moment");
+    checks.check(refused(moment.sign_memory(memory, 1000), REFUSED), "nor a key for the moment");
+    let seal = admin.make_kept(Kind::Seal, "kernel.keycheck-seal").expect("a sealing key named kernel.");
+    checks.check(refused(seal.sign_memory(memory, 1000), WRONG_KIND), "a kernel. key that does not sign: WRONG_KIND");
+    let again = admin.open("kernel.keycheck").expect("the kernel key opened again");
+    checks.check(again.sign_memory(memory, SIZE as u64).ok() == Some(signature), "opened again on keyring.admin, it signs the same");
+
+    // The object changed while keyd is asked: one byte flipped between
+    // two values, again and again, by another thread. A signature must
+    // verify for one of the two messages - never for neither, which a
+    // keyd signing from the object itself (Ed25519 reads it twice) could
+    // give, and two of those give the key away.
+    const AT: usize = 200_000;
+    let (one, two) = (data[AT], data[AT] ^ 0xff);
+    let mut second = data.clone();
+    second[AT] = two;
+    let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let flips = alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(0));
+    // A writer on each CPU, or the check proves nothing. keyd signs on
+    // whichever CPU it is given, and is not preempted for the few
+    // milliseconds a signature takes; a writer sharing that CPU waits
+    // until it is done, and every signature then sees one steady message.
+    // So kernel-keyring-1's mutation boot (keyd signing from the caller's
+    // mapping) passed twice: unpinned, then with one writer pinned to the
+    // CPU keyd was not on. With one writer pinned to each CPU, whichever
+    // keyd signs on, the other flips the byte while it reads.
+    // The CPUs this thread may run on (its affinity: every CPU there),
+    // at most 8, one writer each.
+    let mut cpus = [0u8; 32];
+    let cpus_here = match taaj::sched_affinity_get(abi::sched::THREAD, 0, &mut cpus) {
+        Ok(n) => cpus[..n].iter().map(|byte| byte.count_ones()).sum::<u32>().min(8),
+        Err(_) => 0,
+    };
+    let mut writers = alloc::vec::Vec::new();
+    let mut pinned = true;
+    for cpu in 0..cpus_here {
+        let (stop, flips) = (stop.clone(), flips.clone());
+        let pin = [1u8 << cpu];
+        let told = alloc::sync::Arc::new(core::sync::atomic::AtomicU8::new(0));
+        let told_here = told.clone();
+        writers.push((
+            taaj::thread::spawn(move || {
+                let ok = taaj::sched_affinity_set(abi::sched::THREAD, 0, &pin).is_ok();
+                told_here.store(if ok { 1 } else { 2 }, core::sync::atomic::Ordering::Release);
+                while !stop.load(core::sync::atomic::Ordering::Relaxed) {
+                    for byte in [two, one] {
+                        let _ = taaj::memory_write_or_map(memory, AT as u64, &[byte]);
+                    }
+                    flips.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .expect("a writer thread"),
+            told,
+        ));
+    }
+    for (_, told) in &writers {
+        while told.load(core::sync::atomic::Ordering::Acquire) == 0 {
+            taaj::yield_now();
+        }
+        pinned &= told.load(core::sync::atomic::Ordering::Acquire) == 1;
+    }
+    let (mut first_seen, mut second_seen, mut neither, mut raced) = (0, 0, 0, 0);
+    for _ in 0..30 {
+        let before = flips.load(core::sync::atomic::Ordering::Relaxed);
+        let signed = key.sign_memory(memory, SIZE as u64);
+        if flips.load(core::sync::atomic::Ordering::Relaxed) > before + 1 {
+            raced += 1;
+        }
+        match signed {
+            Ok(signature) if Chosen::ed25519_verify(&public, &data, &signature).is_ok() => first_seen += 1,
+            Ok(signature) if Chosen::ed25519_verify(&public, &second, &signature).is_ok() => second_seen += 1,
+            _ => neither += 1,
+        }
+    }
+    stop.store(true, core::sync::atomic::Ordering::Relaxed);
+    for (writer, _) in writers {
+        writer.join();
+    }
+    println!(
+        "keycheck: SignMemory while another thread flipped a byte {} times ({raced} of 30 calls with flips during them; a writer pinned to each of {cpus_here} CPUs: {pinned}): {first_seen} signatures of the one message, {second_seen} of the other, {neither} of neither",
+        flips.load(core::sync::atomic::Ordering::Relaxed)
+    );
+    checks.check(pinned && cpus_here >= 2 && raced >= 20, "the race was run: a writer on every CPU, the byte flipped during most calls");
+    checks.check(neither == 0, "signed while changed: each signature is of one whole message, never of two");
+    let _ = taaj::close(memory);
+    drop((key, again, plain, moment, seal));
+    for name in ["kernel.keycheck", "kernel.keycheck-seal", "keycheck-not-kernel"] {
+        admin.forget(name).expect("the kernel checks' keys forgotten");
+    }
+}
+
+
+/// keyring.host (keyhost-1, K185 step 7), on the machine: what the
+/// machine's sshd may do with it, what it may not, and keyring.admin's
+/// Fresh, which logind asks. keyd's own tests check the record
+/// (keyring::HostSigned) on the host; these check keyd's answers.
+fn host_checks(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
+    let Some(host) = Keyring::host() else {
+        checks.check(false, "given keyring.host");
+        return;
+    };
+    checks.check(matches!(host.unlocked(), Ok(true)), "keyring.host says the ring is unlocked");
+    checks.check(refused(host.list(), REFUSED), "list is not keyring.host's");
+    checks.check(refused(host.make(Kind::Sign), REFUSED), "no key for the moment is made there");
+    checks.check(refused(host.make_kept(Kind::Sign, "keycheck-host"), REFUSED), "nor a kept key not named host.");
+    checks.check(refused(host.make_kept(Kind::Seal, "host.keycheck-seal"), REFUSED), "nor a host. key that does not sign");
+    checks.check(refused(host.make_kept(Kind::SignHybrid, "host.keycheck-hybrid"), REFUSED), "nor a hybrid one");
+    checks.check(refused(host.forget("host.keycheck"), REFUSED), "forget is not keyring.host's");
+    checks.check(refused(host.lock(), REFUSED), "nor lock");
+    checks.check(refused(host.unlock(PASSPHRASE), REFUSED), "nor unlock");
+    checks.check(refused(host.open("keycheck"), REFUSED), "a kept key not named host. is not opened there");
+    checks.check(refused(host.open("host."), REFUSED), "nor host. alone");
+    admin.make_kept(Kind::Seal, "host.keycheck-sealing").expect("a sealing key named host., made on keyring.admin");
+    checks.check(refused(host.open("host.keycheck-sealing"), WRONG_KIND), "a host. key that does not sign is not opened there");
+    admin.forget("host.keycheck-sealing").expect("forgotten");
+    let key = host.host_key("host.keycheck").expect("the host key, made on keyring.host");
+    checks.check(admin.list().is_ok_and(|names| names.iter().any(|name| name == "host.keycheck")), "made in the system ring, by its name");
+    let public = key.public().expect("its public key");
+    let again = host.host_key("host.keycheck").expect("had again");
+    checks.check(again.public().ok() == Some(public), "had again, the same key: it is kept");
+    // What an SSH server has it sign: an exchange hash.
+    let hash = [0x48u8; 32];
+    let signature = key.sign(&hash).expect("it signs");
+    checks.check(Chosen::ed25519_verify(&public, &hash, &signature).is_ok(), "and the signature verifies with its public key");
+    checks.check(again.sign(&[0x47u8; HOST_SIGNED_MAX]).is_ok(), "it signs 64 bytes");
+    checks.check(refused(key.sign(&[0x47u8; HOST_SIGNED_MAX + 1]), LENGTH), "but not 65: no exchange hash");
+    checks.check(refused(key.sign(&[]), LENGTH), "nor nothing");
+    checks.check(refused(key.seal(b"x", b"y"), REFUSED), "it seals nothing");
+    checks.check(refused(key.sign_block("taaj", &[0u8; 32]), REFUSED), "signs no package blocks");
+    checks.check(refused(key.derive(Kind::Seal, b"context"), REFUSED), "derives nothing");
+    checks.check(refused(key.describe(), REFUSED), "and does not describe itself");
+    // Fresh: once, for what a key had on keyring.host signed.
+    checks.check(matches!(admin.fresh(&hash), Ok(true)), "Fresh: what the host key signed is fresh");
+    checks.check(matches!(admin.fresh(&hash), Ok(false)), "once: not twice");
+    checks.check(matches!(admin.fresh(&[0x47u8; HOST_SIGNED_MAX]), Ok(true)), "64 bytes signed, by the second channel, are fresh too");
+    checks.check(matches!(admin.fresh(&[0x49u8; 32]), Ok(false)), "what it never signed is not");
+    checks.check(matches!(admin.fresh(&hash[..31]), Ok(false)), "nor the first 31 bytes of what it signed");
+    let other = ring.make(Kind::Sign).expect("a signing key for the moment");
+    let other_hash = [0x4Au8; 32];
+    other.sign(&other_hash).expect("it signs");
+    checks.check(matches!(admin.fresh(&other_hash), Ok(false)), "nor what a key not had on keyring.host signed");
+    let opened = admin.open("host.keycheck").expect("the host key opened on keyring.admin");
+    let admin_hash = [0x4Bu8; 32];
+    opened.sign(&admin_hash).expect("it signs there too");
+    checks.check(matches!(admin.fresh(&admin_hash), Ok(false)), "nor what the host key signed when opened on keyring.admin");
+    checks.check(refused(admin.fresh(&[]), LENGTH), "an empty hash: LENGTH");
+    checks.check(refused(admin.fresh(&[1u8; HOST_SIGNED_MAX + 1]), LENGTH), "one over 64 bytes: LENGTH");
+    checks.check(refused(host.fresh(&hash), REFUSED), "Fresh is keyring.admin's: not keyring.host's");
+    checks.check(refused(ring.fresh(&hash), REFUSED), "nor keyring's");
+    drop((key, again, opened, other));
+    admin.forget("host.keycheck").expect("the host key forgotten");
+}
+
 fn keyd_volume_checks(checks: &mut Checks, admin: &Keyring) -> Option<([u8; 16], [u8; taaj::keyring::WRAPPED])> {
     let id = [0x6B; 16];
     let Ok(wrapped) = admin.wrap_volume(&id, VOLUME_MASTER) else {

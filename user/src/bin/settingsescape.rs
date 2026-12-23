@@ -23,6 +23,13 @@
 //!   a watch asked on settings.change is kept and told of the change -
 //!   however many watches the child holds and whatever it sends.
 //!
+//! And the guard (settings-guard-1): the parent holds settings.change,
+//! as the terminal and the display do, and not settings.admin. Before
+//! any child, it asks to set `ssh.admins=yes` there - the setting that
+//! lets administrators log in over SSH - which must be refused with
+//! settingsd's GUARDED_REFUSAL and leave ssh.admins as it was, while its
+//! own marker (an unguarded name) is set on the same channel.
+//!
 //! Each of CHILDREN (6) children is started by init with nothing but
 //! "settings" and a channel to report on. For ROUNDS (20) rounds, from a
 //! generator seeded with SEED plus its number, it gets, lists, watches
@@ -436,6 +443,29 @@ impl Parent {
         }
     }
 
+    /// settings-guard-1: `ssh.admins=yes` asked on settings.change - the
+    /// terminal's and the display's channel - refused, and ssh.admins
+    /// what it was. Accepted is an escape; anything else odd.
+    fn guard(&mut self) {
+        const GUARDED: &str = "ssh.admins";
+        let before = self.get(GUARDED).map(|got| (got.status, got.text));
+        let mut message = [0u8; 128];
+        let text = format!("{GUARDED}=yes");
+        let set = (protocol::Set { text: &text }).encode(&mut message).and_then(|length| ask(self.change, &message[..length], &[]));
+        match set {
+            Some(got) if got.status == Some(OK) => self.escape(0, "ssh.admins (guarded) was set on settings.change"),
+            Some(got) if got.status == Some(REFUSED) && got.text == servicefile::settings::GUARDED_REFUSAL.as_bytes() => {}
+            other => self.odd.push(format!("the guard: ssh.admins on settings.change was answered {:?}, not REFUSED as guarded", other.map(|got| (got.status, String::from_utf8_lossy(&got.text).into_owned())))),
+        }
+        let after = self.get(GUARDED).map(|got| (got.status, got.text));
+        if after != before {
+            self.escape(0, "ssh.admins (guarded) changed while asked on settings.change");
+        }
+        if self.escapes == 0 && self.odd.is_empty() {
+            println!("settingsescape: the guard: ssh.admins=yes refused on settings.change, the marker set there");
+        }
+    }
+
     fn get(&self, name: &str) -> Option<Got> {
         let mut message = [0u8; 128];
         let length = (protocol::Get { name }).encode(&mut message)?;
@@ -601,6 +631,7 @@ fn parent(arguments: &[String], own_file: Option<String>) -> i64 {
         return 2;
     }
     p.value = String::from("b0");
+    p.guard();
     if !p.bystand(0) || !p.odd.is_empty() || p.escapes != 0 {
         println!("settingsescape: the parent's own checks fail before any child: {:?}", p.odd);
         return 2;

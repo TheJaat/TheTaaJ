@@ -1882,7 +1882,7 @@ impl Settings {
 
     /// The watch, and both settings as they are now. False without
     /// settingsd: the defaults (and `lid ACTION`) only.
-    fn watch(&mut self, firmware: Option<&mut Firmware>) -> bool {
+    fn watch(&mut self, firmware: Option<&mut Firmware>, say: bool) -> bool {
         // The names channel is power.service's fourth grant (a service's
         // handles come in its grants' order, not flagged like a program's).
         let Some(registry) = taaj::startup_handle(3) else { return false };
@@ -1911,8 +1911,14 @@ impl Settings {
         for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
-                // Said once by the caller, as it then is.
-                self.take(&line, firmware.as_deref_mut(), false);
+                // At the start said once by the caller, as it then is
+                // (`say` false). Later - settingsd back after it did not
+                // answer in time - said here, each as it is taken: the
+                // start's lines were the defaults, and a kept value that
+                // came late was used but never said (m4-all-1's first
+                // test64: thermal64's slow boot 7, power.lid=nothing kept
+                // and applied, no line).
+                self.take(&line, firmware.as_deref_mut(), say);
             }
         }
         let _ = taaj::close(settings);
@@ -2005,7 +2011,7 @@ impl Settings {
     /// Time to look again: done, and the gap doubled if it failed.
     fn retry(&mut self, firmware: Option<&mut Firmware>) {
         if self.retry.due(taaj::ticks()) {
-            if self.watch(firmware) {
+            if self.watch(firmware, true) {
                 println!("[power] settingsd is back: {}* watched again", acpi_lid::PREFIX);
             } else {
                 self.retry.failed(taaj::ticks());
@@ -2350,7 +2356,7 @@ fn main() -> i64 {
     // Watched also where the machine can only suspend (suspend-wait-1):
     // the holders' wait is a setting too.
     if button.is_some() || sleep.is_some() || firmware.as_ref().is_some_and(|f| !f.lids.is_empty() || !f.batteries.is_empty()) {
-        if !settings.watch(firmware.as_mut()) && !settings.retry.waiting() {
+        if !settings.watch(firmware.as_mut(), false) && !settings.retry.waiting() {
             println!("[power] no settings service: the defaults");
         }
         if let Some(f) = firmware.as_ref().filter(|f| !f.lids.is_empty()) {
@@ -2497,7 +2503,7 @@ fn main() -> i64 {
                         // power.button said hibernate (full-1218-mak-fix-1,
                         // k245-user-1's bug 6's sibling). Still unanswered:
                         // the default, as before - the button must work.
-                        if settings.events.is_none() && settings.watch(firmware.as_mut()) {
+                        if settings.events.is_none() && settings.watch(firmware.as_mut(), true) {
                             println!("[power] settingsd is back (looked at the press): {}* watched again", acpi_lid::PREFIX);
                         }
                         on_press(settings.button, firmware.as_mut(), woke_at, &mut told, &mut watchers, requests);

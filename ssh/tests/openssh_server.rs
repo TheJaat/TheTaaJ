@@ -131,7 +131,7 @@ fn serve<S: Suite>(listener: TcpListener, host: Identity, user: String, key: [u8
     stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let mut seed = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut seed).unwrap();
-    let mut server = Server::<S>::new(ServerConfig { host, random: seed });
+    let mut server = Server::<S>::new(ServerConfig { host: host.into(), random: seed });
     let mut seen = Seen::default();
     let mut command: Option<Command_> = None;
     let mut buffer = vec![0u8; 65536];
@@ -165,6 +165,9 @@ fn serve<S: Suite>(listener: TcpListener, host: Identity, user: String, key: [u8
                     command = Some(Command_ { words: words.clone(), written: 0, input: Vec::new(), exited: false });
                     true
                 }
+                // These tests run commands; a terminal or a shell is
+                // refused (sshd-3's own tests ask for them).
+                Question::Terminal { .. } | Question::Shell => false,
             };
             if let Err(error) = server.answer(yes) {
                 seen.error = Some(ssh::server::describe(&error));

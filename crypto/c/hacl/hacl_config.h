@@ -1,5 +1,5 @@
 /* hacl_config.h - included before each of HACL*'s files
- * (ports/hacl-blake2s) by crypto/build.rs (-include), k180-2.
+ * (ports/hacl-blake2s) by tools/crypto-c.sh (-include), k180-2.
  *
  * KaRaMeL's host macros (include/krml/internal/target.h defines each only
  * if it is not defined yet), made inert: only BLAKE2s's streaming API
@@ -11,7 +11,7 @@
  * streaming code handles; its "can't happen" exits trap.
  *
  * Lib_Memzero0.c wipes with explicit_bzero where it believes it is on
- * Linux, which TheTaaJ's libc has not - and on x86_64 build.rs compiles
+ * Linux, which TheTaaJ's libc has not - and on x86_64 crypto-c.sh compiles
  * this C as for the host (the target is x86_64-unknown-none-hardfloat,
  * which its match does not name), so __linux__ is defined there.
  * LINUX_NO_EXPLICIT_BZERO is Lib_Memzero0.c's own switch: its portable

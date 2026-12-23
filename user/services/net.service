@@ -13,12 +13,18 @@ grant system write
 # again (K59).
 grant crashes read write
 grant hold send receive
+# "net.ssh"'s requests (sshd-k7, K185 step 7): "net"'s, and a listener on
+# TCP port 22 - for the machine's sshd (sshd.service) instead of
+# net.admin, which would let it change the filter, the routes and the
+# clock too. The 7th grant: net looks for it at startup handle 6.
+grant net.ssh.in receive
 # The cards: the first, a second (K57), a USB adapter (net-usb-1); and
 # the files, read-only, for /etc/hosts (hosts-1): HOSTS answers programs
 # given the network and not the files.
 uses nic nic.2 nic.usb files.look
 serves net net.out send
 serves net.admin net.admin.out send
+serves net.ssh net.ssh.out send
 # The longer patience, as for fs: it waits on the card's driver.
 watch net.out net-info 400
 priority watched

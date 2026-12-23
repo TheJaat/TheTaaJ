@@ -20,7 +20,7 @@ fuzz::fuzz_target!(|data: &[u8]| {
     let _ = ssh::kex::negotiate_server(data);
     for start in [&b""[..], b"SSH-2.0-fuzz\r\n"] {
         let host = ssh::keys::Identity { seed: [7; 32], public: crypto::Ours::ed25519_public(&[7; 32]), comment: String::new() };
-        let mut server = ssh::Server::<crypto::Ours>::new(ssh::ServerConfig { host, random: [8; 32] });
+        let mut server = ssh::Server::<crypto::Ours>::new(ssh::ServerConfig { host: host.into(), random: [8; 32] });
         let _ = server.receive(start);
         for piece in data.chunks(89) {
             if server.receive(piece).is_err() || server.question().is_some() {

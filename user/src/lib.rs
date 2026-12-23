@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod allocator;
 pub mod block_service;
+pub mod caught;
 pub mod device;
 pub mod disk;
 pub mod audio;
@@ -23,6 +24,7 @@ pub mod net;
 pub mod nic;
 pub mod nic_service;
 pub mod services;
+pub mod session;
 pub mod settings;
 pub mod settings_retry;
 // One write out at a time, only the latest value (settings-sound-2).
@@ -40,6 +42,8 @@ pub mod signed;
 pub mod stop;
 pub mod sync;
 pub mod pool;
+// The SSH session's terminal (K185, pty-2): input::pty on channels.
+pub mod pty;
 pub mod thread;
 pub mod window;
 pub mod wav;
@@ -246,19 +250,30 @@ pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
 /// (Stepping aside is a wait until there is room: the kernel wakes the
 /// writer when the reader takes a message, K64.)
 pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
+    write_to_stream_counted(channel, bytes).map_err(|(_, error)| error)
+}
+
+/// `write_to_stream`, saying how many bytes went if it ended early: the
+/// messages the channel took before the error, whole (a message is
+/// taken all or not at all). C's write of a pipe whose reader goes part
+/// way through one large write returns that count, as Linux's does
+/// (k264-3); it said EPIPE, as if nothing had gone.
+pub fn write_to_stream_counted(channel: Handle, bytes: &[u8]) -> Result<(), (usize, Error)> {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
+    let mut went = 0;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
         message[1..=chunk.len()].copy_from_slice(chunk);
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Ok(()) => break,
                 Err(Error::QueueFull) => {
-                    wait_writable(channel, None)?;
+                    wait_writable(channel, None).map_err(|error| (went, error))?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err((went, error)),
             }
         }
+        went += chunk.len();
     }
     Ok(())
 }
@@ -1407,7 +1422,14 @@ pub fn sched_context_leave() -> Result<(), Error> {
 
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
-    abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
+    process_notify_as(process, signal, 0)
+}
+
+/// `process_notify`, its news (the signal's `abi::signal::Info`) saying
+/// it is of `id` - the caller's own number for the process (libc's for
+/// a child, sigqueue-1) - not of the process's pid.
+pub fn process_notify_as(process: Handle, signal: u64, id: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, id)).map(|_| ())
 }
 
 /// SIGALRM to this process `nanoseconds` from now, in place of any alarm
@@ -1431,6 +1453,30 @@ pub fn alarm_left() -> u64 {
 /// abi::signal::SELF).
 pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
+}
+
+/// Sends `info`'s signal to `process` with `info` (SIGNAL_QUEUE,
+/// sigqueue-1): to another process, its pid and uid are the kernel's to
+/// fill, and only a code `abi::signal::may_send` allows goes.
+/// QueueFull: a real-time signal with abi::signal::QUEUE_MAX waiting.
+pub fn signal_queue(process: Handle, info: &abi::signal::Info) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_QUEUE, process, info as *const abi::signal::Info as u64, 0)).map(|_| ())
+}
+
+/// The real-time signals the kernel keeps pending for this process,
+/// undelivered (SIGNAL_HOLD, sigqueue-1): those every thread blocks.
+pub fn signal_hold(mask: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNAL_HOLD, mask, 0, 0)).map(|_| ())
+}
+
+/// SIGNAL_TAKE (sigqueue-1): the lowest signal of `set` held pending,
+/// taken, its info in `info`; Ok(0) if none. With `wait`, and none
+/// pending, a futex wait on it (while it holds `expected`, until the
+/// monotonic `deadline`, 0 for none) that a held signal of `set` also
+/// ends: Ok(0) or the wait's error, and the caller takes again.
+pub fn signal_take(set: u64, info: &mut abi::signal::Info, wait: Option<(&AtomicU32, u32, u64)>) -> Result<u64, Error> {
+    let (word, expected, deadline) = wait.map_or((0, 0, 0), |(word, expected, deadline)| (word as *const AtomicU32 as u64, u64::from(expected), deadline));
+    abi::decode(syscall5(call::SIGNAL_TAKE, set, info as *mut abi::signal::Info as u64, word, expected, deadline))
 }
 
 /// The memory manager's handle (K86, MEMORY_MANAGER): ready, for
@@ -2205,3 +2251,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     eprintln!("panic: {info}");
     exit(-2)
 }
+
+// user.ld, every program's linker script, is given to the linker by
+// rustflags (.cargo/config.toml: -C link-arg=-Tuser/user.ld), which cargo
+// does not watch. Read here, it is in this crate's dep-info, so a change
+// to it builds this crate and links every program again - as the build
+// script's rerun-if-changed did until buildrs-1. (A const nothing uses:
+// none of its bytes are in any program.) No build script: cargo hashes
+// the builder's name into its crate, and so into every program (the
+// buildrs-1 journal entry).
+const _: &[u8] = include_bytes!("../user.ld");

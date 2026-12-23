@@ -147,6 +147,18 @@ fn what_is_wrong_is_said_with_its_line() {
     assert_eq!(service("x", &sixteen).map(|s| s.grants.len()).ok(), Some(16), "16 grants fit");
 }
 
+/// `start when-asked` (sshd-4): a service init knows but starts only when
+/// asked; anything else after `start` is refused.
+#[test]
+fn a_service_may_wait_to_be_asked() {
+    let read = service("sshd", "grant names send\nuses net login.remote\nstart when-asked\n").unwrap();
+    assert!(read.when_asked);
+    assert!(!service("net", "grant names send\nuses nic\n").unwrap().when_asked);
+    assert_eq!(service("x", "start").unwrap_err(), Error { line: 1, what: "start when-asked" });
+    assert_eq!(service("x", "start at-boot").unwrap_err(), Error { line: 1, what: "start when-asked" });
+    assert_eq!(service("x", "stop never\nstart when-asked").unwrap_err(), Error { line: 0, what: "stop never and start when-asked" });
+}
+
 #[test]
 fn init_conf_says_the_order_and_its_own_names() {
     let read = init("start a\nstart b if usb\nstart c\nstart b\n# b once\nserves init requests send receive\n").unwrap();
@@ -199,6 +211,31 @@ fn the_files_init_is_built_with_are_right() {
     for (start, _) in &conf.start {
         assert!(names.iter().any(|name| name == start), "init.conf starts {start}, which has no file");
     }
+    // The machine's sshd (sshd-4) faces the network: its names are the
+    // network's narrow net.ssh (port 22, never net.admin), logind's, and
+    // keyd's narrow keyring.host (sshd-k7: the host key signs, never
+    // keyring.admin) - nothing that starts or reads anything; it starts
+    // only when an administrator asks; and nobody else is given
+    // login.remote, net.ssh or keyring.host.
+    let sshd = names.iter().position(|name| name == "sshd").expect("sshd.service");
+    let sshd = service("sshd", &texts[sshd]).unwrap();
+    assert_eq!(sshd.uses, vec!["net.ssh", "login.remote", "keyring.host"]);
+    assert!(sshd.when_asked, "the machine's sshd must not listen until asked");
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        for only_sshd in ["login.remote", "net.ssh"] {
+            assert!(*name == "sshd" || !read.uses.contains(&only_sshd), "{name} uses {only_sshd}: only sshd may");
+        }
+        // keyring.host: sshd, and the machine's shell for keycheck's checks
+        // (keycheck-host-1). The shell holds keyring.admin, which opens every
+        // kept key, so it gains nothing; a user's or SSH session is never
+        // given it (taaj::session::ADMIN_ONLY, from settings-guard-1 up).
+        assert!(
+            ["sshd", "shell"].contains(&name.as_str()) || !read.uses.contains(&"keyring.host"),
+            "{name} uses keyring.host: only sshd and the machine's shell may"
+        );
+        assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
+    }
     for serve in &conf.serves {
         all_names.push(serve.name);
     }
@@ -211,6 +248,22 @@ fn the_files_init_is_built_with_are_right() {
         assert!(*used == "registry.give" || all_names.contains(used), "the shell uses {used}, which nobody serves");
     }
     assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
+    // settings.admin (settings-guard-1) changes the guarded settings -
+    // ssh.admins among them: settingsd serves it, only the shell uses
+    // it (and gives it on only in an administrator's session), and
+    // neither the terminal nor the display, which read untrusted input,
+    // is given it.
+    let settingsd = names.iter().position(|name| name == "settingsd").expect("settingsd.service");
+    let settingsd = service("settingsd", &texts[settingsd]).unwrap();
+    assert!(settingsd.serves.iter().any(|serve| serve.name == "settings.admin"), "settingsd does not serve settings.admin");
+    assert!(shell.uses.contains(&"settings.admin"), "the shell does not use settings.admin");
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap();
+        assert!(*name == "shell" || !read.uses.contains(&"settings.admin"), "{name} uses settings.admin: only the shell may");
+    }
+    for used in &sshd.uses {
+        assert!(all_names.contains(used), "sshd uses {used}, which nobody serves");
+    }
     // A PC with a disk, a card and a screen: the disk's driver before
     // the file service, the shell before the keyboard, power last.
     let pc = |fact: &str| ["framebuffer", "terminal", "disk", "card", "ps2", "power", "log"].contains(&fact);
@@ -345,13 +398,25 @@ fn the_manifests_the_shell_is_built_with_are_right() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/manifests");
     let mut count = 0;
     for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("manifest"), "{path:?}: only manifests here");
+        let path = entry.unwrap().path(); if path.file_name().is_some_and(|n| n == "list.rs") { continue } // the list (buildrs-1)
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("manifest"), "{path:?}: only manifests here, and list.rs");
         let text = fs::read_to_string(&path).unwrap();
         let uses = manifest(&text).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         assert!(!uses.is_empty(), "{path:?} gives nothing: then it needs no manifest");
-        for (_, given) in uses {
+        for &(_, given) in &uses {
             assert!(shell.uses.contains(&given), "{path:?}: the shell cannot give {given}");
+        }
+        // The guarded settings (settings-guard-1): only `setting` is given
+        // settings.admin, and under its own name - never as "settings",
+        // where a program would take it for the ordinary channel.
+        let program = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+        for &(mine, given) in &uses {
+            if given == "settings.admin" {
+                assert_eq!((program, mine), ("setting", "settings.admin"), "{path:?}: only `setting` is given settings.admin, by that name");
+            }
+        }
+        if program == "setting" {
+            assert_eq!(uses, vec![("settings", "settings.change"), ("settings.admin", "settings.admin")]);
         }
         count += 1;
     }
@@ -370,6 +435,48 @@ fn private_settings_are_logged_without_their_values() {
     assert_eq!(log_line("terminal.directory", "/x"), "[settings] terminal.directory=/x");
     assert_eq!(log_line("terminal.directoryx.1", "/x"), "[settings] terminal.directoryx.1=/x");
     assert_eq!(log_line("terminal.font", "mono"), "[settings] terminal.font=mono");
+}
+
+#[test]
+fn guarded_settings_are_changed_on_settings_admin_only() {
+    use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
+    // ssh.admins (U2) and anything else of the SSH server's.
+    assert_eq!(GUARDED_PREFIXES, &["ssh."]);
+    for name in ["ssh.admins", "ssh.port", "ssh."] {
+        assert!(guarded(name), "{name}");
+        assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");
+        assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");
+        assert!(may_set(Channel::Look, name).is_err(), "{name} on settings");
+    }
+    // The terminal's and the display's own names, and every other name
+    // in use: changed on settings.change as before. Names that only
+    // start alike are not guarded (logind reads `ssh.admins` exactly).
+    for name in [
+        "terminal.zoom",
+        "terminal.layout",
+        "terminal.clipboard-write",
+        "terminal.directory.0",
+        "desktop.theme",
+        "desktop.screen-off",
+        "desktop.reduce-motion",
+        "audio.volume",
+        "speech.rate",
+        "power.lid",
+        "power.button",
+        "power.critical",
+        "power.suspend-wait",
+        "time.zone",
+        "test.settingsescape.marker",
+        "ssh",
+        "sshd.x",
+        "SSH.admins",
+        "x.ssh.admins",
+    ] {
+        assert!(!guarded(name), "{name}");
+        assert_eq!(may_set(Channel::Change, name), Ok(()), "{name} on settings.change");
+        assert_eq!(may_set(Channel::Admin, name), Ok(()), "{name} on settings.admin");
+        assert_eq!(may_set(Channel::Look, name), Err("settings are changed on settings.change only"), "{name} on settings");
+    }
 }
 
 #[test]
@@ -403,7 +510,14 @@ fn the_audit_log_numbers_cleans_and_keeps_the_newest() {
     assert_eq!(log.from(0).collect::<std::vec::Vec<_>>(), vec!["1 20 power off asked", "2 30 third"]);
     assert_eq!(log.from(2).count(), 1);
     assert_eq!(log.from(9).count(), 0);
-    assert_eq!(clean(&"\u{e9}".repeat(150)).len(), 200);
+    // Cut at a character, and marked as cut (audit-long-1).
+    let cut = clean(&"\u{e9}".repeat(150));
+    assert_eq!(cut, std::format!("{}...", "\u{e9}".repeat(98)));
+    assert!(cut.len() <= 200);
+    let cut = clean(&"x".repeat(201));
+    assert_eq!(cut, std::format!("{}...", "x".repeat(197)));
+    // At LINE_MAX, nothing is cut, and nothing marked.
+    assert_eq!(clean(&"x".repeat(200)), "x".repeat(200));
     assert_eq!(Log::new(0).add(1, "one at least"), 0);
 }
 

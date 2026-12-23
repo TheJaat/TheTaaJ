@@ -21,6 +21,11 @@
 # (cargo runs it as `rustc-remap.sh RUSTC ARGS...`), not as rustflags:
 # those are set per target there, and RUSTFLAGS from outside would
 # replace them rather than add to them.
+#
+# A copy of this tree built somewhere else - on TheTaaJ, which runs no
+# shell script as a program (selfbuild-1) - gets the same names from
+# tools/rustc-remap-flags.sh, as rustflags in a cargo configuration of
+# its own. It reads these rules: a change here is a change there.
 rustc=$1
 shift
 ROOT=$(cd "$(dirname "$0")/.." && pwd)

@@ -1,11 +1,11 @@
-/* The `files` protocol, version 2. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+/* The `files` protocol, version 3. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
  * Written by tools/idl from idl/files.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_FILES_H
 #define TAAJ_PROTOCOL_FILES_H
 
 #include <taaj/wire.h>
 
-#define FILES_VERSION 2
+#define FILES_VERSION 3
 #define FILES_OP_VERSION 0
 #define FILES_OP_LIST 65
 #define FILES_OP_READ 66
@@ -70,7 +70,7 @@ static inline size_t files_version_encode(unsigned char *out, size_t room, uint1
     return at;
 }
 
-/* The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. Handles: answer. Its length, or 0 if it does not fit. */
+/* The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. With `data` the one byte 1 (LIST_IDS, version 3) each entry is followed by its file (u64, as Described's) and the payload starts with a 0 byte - no name is empty, so an older service's answer, which ignores `data`, is told apart. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_list_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -295,7 +295,7 @@ static inline size_t files_write_from_encode(unsigned char *out, size_t room, co
     return at;
 }
 
-/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Handles: answer, node. Its length, or 0 if it does not fit. */
+/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Handles: answer, node. Its length, or 0 if it does not fit. */
 static inline size_t files_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -835,7 +835,7 @@ static inline size_t files_shm_unlink_encode(unsigned char *out, size_t room, co
     return at;
 }
 
-/* What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+/* What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
 {
     size_t at = 0;
@@ -857,8 +857,8 @@ static inline size_t files_written_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
-/* What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count. An older service sends the first 26 bytes. Handles: none. Its length, or 0 if it does not fit. */
-static inline size_t files_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t size, uint8_t kind, uint64_t stamp, uint64_t modified, uint32_t owner, uint32_t group, uint32_t mode, uint64_t changed, uint64_t accessed, uint32_t links)
+/* What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t files_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t size, uint8_t kind, uint64_t stamp, uint64_t modified, uint32_t owner, uint32_t group, uint32_t mode, uint64_t changed, uint64_t accessed, uint32_t links, uint64_t file)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, status))
@@ -882,6 +882,8 @@ static inline size_t files_described_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u64(out, room, &at, accessed))
         return 0;
     if (!taaj_put_u32(out, room, &at, links))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, file))
         return 0;
     return at;
 }

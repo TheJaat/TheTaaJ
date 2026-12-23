@@ -22,7 +22,8 @@
 //!     start reads into the new program's table, descriptors.rs). And
 //!     this program's standard input, if it is a pipe or a file - not
 //!     if it is the keyboard, which is read by whoever asked for the
-//!     line: a keyboard is handed on only by a file action. (Until
+//!     line: a started program gets no keyboard, and an exec's next
+//!     self gets this program's (`Exec::hand_down`, J57). (Until
 //!     k260-1 no standard input was handed on at all, and git's remote
 //!     helper, started by `git remote-http` with the pipe git gave it,
 //!     read nothing.) Bytes this program has read from it and not yet
@@ -702,10 +703,11 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
 /// A child just started: numbered, listed for waitpid, and watched, so
 /// that its end sends this program SIGCHLD (which does nothing unless
 /// caught - signal.c). init started it, so it is not the kernel's idea
-/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY).
+/// of this program's child: the kernel is asked to tell (PROCESS_NOTIFY)
+/// - its SIGCHLD's si_pid this number, not the kernel's pid (sigqueue-1).
 pub(crate) fn adopt(process: Handle) -> c_int {
-    let _ = taaj::process_notify(process, abi::signal::SIGCHLD);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = taaj::process_notify_as(process, abi::signal::SIGCHLD, id as u64);
     children(|list| list.push((id, process)));
     id
 }
@@ -779,6 +781,10 @@ pub(crate) struct Standard {
     error: Option<Handle>,
     /// Its output is this program's, and that is the screen.
     screen: bool,
+    /// Its input is this program's keyboard (abi::startup::KEYBOARD): a
+    /// channel to the shell, read a line at a time once asked for. Only
+    /// an exec hands it on (`Exec::hand_down`, J57); never a spawn.
+    keyboard: bool,
     /// Its descriptors from 3 on.
     rest: Vec<(u8, Given)>,
 }
@@ -871,8 +877,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
                     let flags = flags & !crate::pipes::O_CLOEXEC;
-                    let file = files.open(path, crate::descriptors::open_flags(flags)).map_err(reason)?;
-                    let from_root = alloc::format!("/{}", files.resolve(path));
+                    // As open: O_NOFOLLOW to the service with the rest
+                    // (k264-3: it was not looked at here), and the path
+                    // it was opened at, links followed, for its fstat.
+                    let (file, reached) = crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags)).map_err(reason)?;
+                    let from_root = alloc::format!("/{reached}");
                     let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
@@ -886,6 +895,13 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         O_RDWR => *descriptor == 0,
                         _ => false,
                     };
+                    // O_NOFOLLOW (k264-3): a stream has no such flag in
+                    // the file protocol (STREAM_IN, STREAM_OUT), so the
+                    // name is looked at first: a link put there between
+                    // the look and the stream is followed - only here.
+                    if flags & crate::descriptors::O_NOFOLLOW != 0 && matches!(files.lstat(path), Ok((taaj::files::Kind::Symlink, _))) {
+                        return Err(crate::errno::ELOOP);
+                    }
                     if reads && flags & O_CREAT != 0 && files.stat(path).is_err() {
                         files.append(path, &[]).map_err(reason)?;
                     }
@@ -907,9 +923,26 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // A file as 0, 1 or 2 must be a stream: written to its end, or
         // read from where the descriptor had got to.
         let mut streams = Vec::new();
-        for (fd, source, _) in &mut table {
+        for (fd, source, dropped) in &mut table {
             if let (0..=2, Source::File { file, offset, flags }) = (*fd, &*source) {
-                let reads = flags & O_ACCMODE == O_RDONLY;
+                // Which way, as for an Open action above: a file opened
+                // to read and write is read as standard input, written
+                // as the others. (spawn-stdin-1: an O_RDWR file - Python's
+                // stdin=DEVNULL, its TemporaryFile - was made an output
+                // stream as 0, which init could not give as an input:
+                // the start failed, EIO.)
+                let reads = match flags & O_ACCMODE {
+                    O_RDONLY => true,
+                    O_RDWR => *fd == 0,
+                    _ => false,
+                };
+                // The wrong way round - a file only written as standard
+                // input, one only read as standard output - is not handed
+                // down (`wrong_way`): no stream opened for it.
+                if wrong_way(*fd, reads) {
+                    *dropped = true;
+                    continue;
+                }
                 // The file's lock let go before `source` is replaced.
                 let stream = {
                     let file = file.lock();
@@ -921,6 +954,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
             }
         }
         opened.extend(streams);
+        table.retain(|(_, _, dropped)| !dropped);
         Ok(table)
     });
     let made = result.and_then(|table| {
@@ -928,6 +962,16 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let screen = matches!(find(1), Some(Source::Output)) && taaj::output_is_screen();
         // A handle of the new program's own for what `source` is.
         let copy = |fd: c_int, source: &Source| -> Result<Option<(Handle, bool)>, c_int> {
+            // This program's keyboard is never handed on from here, even
+            // when an action asks for descriptor 0 by number: a copy
+            // would go without abi::startup::KEYBOARD, so the program
+            // would wait for lines the shell sends only when asked
+            // (stream::WANT) - for ever. An exec hands it on itself,
+            // with the flag (`Exec::hand_down`). (Before j57-7 init's
+            // keyboard could not be copied at all, which hid this.)
+            if matches!(source, Source::Input) && taaj::input_is_keyboard() {
+                return Ok(None);
+            }
             let (handle, reads) = match source {
                 // This program's own input, begun and not read whole: its
                 // held bytes first, as for a pipe below (git-ssh-1: sshd's
@@ -967,7 +1011,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Err(_) => Err(EPERM),
             }
         };
-        let mut standard = Standard { input: None, output: None, error: None, screen, rest: Vec::new() };
+        let mut standard = Standard { input: None, output: None, error: None, screen, keyboard: false, rest: Vec::new() };
         for (fd, source, _) in &table {
             let made = match copy(*fd, source) {
                 Ok(made) => made,
@@ -977,6 +1021,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 }
             };
             match (*fd, made, source) {
+                // A pipe's write end as standard input, this program's
+                // input as standard output, and the like: not handed
+                // down (`wrong_way`).
+                (fd @ (0 | 1), Some((handle, reads)), _) if wrong_way(fd, reads) => {
+                    let _ = taaj::close(handle);
+                }
                 (0, made, _) => standard.input = made.map(|(handle, _)| handle),
                 (1, made, _) => standard.output = made.map(|(handle, _)| handle),
                 // Standard error: this program's own (the screen), or its
@@ -984,8 +1034,10 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // as descriptor 2 in the descriptors channel, as 3 and up
                 // do: the taaj crate's stderr is the screen only, so a
                 // pipe given there would never be written as a stream
-                // (K261: cargo reads rustc's warnings from a pipe).
-                (2, made, Source::Error | Source::Output | Source::Input) => standard.error = made.map(|(handle, _)| handle),
+                // (K261: cargo reads rustc's warnings from a pipe). So
+                // does this program's input as 2 (2<&0), a handle to read
+                // (spawn-stdin-1: as stderr init could not give it, EIO).
+                (2, made, Source::Error | Source::Output) => standard.error = made.map(|(handle, _)| handle),
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1011,6 +1063,24 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         let _ = taaj::close(handle);
     }
     made
+}
+
+/// Whether a stream as the new program's descriptor `fd` goes the wrong
+/// way: standard input one only to write (a pipe's write end, a file
+/// opened O_WRONLY), standard output one only to read. init hands the
+/// standard handles on with the rights their place needs (RECEIVE for
+/// the input, SEND for the output: init.rs's `serve_request`), which a
+/// handle the other way has not - the kernel refuses the start, and
+/// posix_spawn said EIO. Unix starts the child, whose read or write
+/// there fails (EBADF); here the child starts without it - its input at
+/// end of file, its output nowhere. Descriptor 2 and up carry either
+/// (the descriptors channel's Read and Write).
+fn wrong_way(fd: c_int, reads: bool) -> bool {
+    match fd {
+        0 => !reads,
+        1 => reads,
+        _ => false,
+    }
 }
 
 /// A pipe's read end for a new program's standard input when this
@@ -1336,12 +1406,16 @@ fn prepared(file: &str, memory: Handle, size: u64) -> Result<Handle, c_int> {
             let mut message = [0u8; 4 + REASON_MAX];
             let mut handles = [0 as Handle; 1];
             let got = match taaj::object_wait_until(&[ours], deadline) {
-                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles).ok(),
-                _ => None,
+                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                _ => Err(taaj::Error::TimedOut),
             };
             close(&[ours]);
-            let Some((n, count)) = got else {
-                return Answer::None;
+            let (n, count) = match got {
+                Ok(got) => got,
+                // imaged ended holding the request: its end of the
+                // answer's channel went with it (K216 step 7).
+                Err(taaj::Error::PeerClosed) => return Answer::Gone,
+                Err(_) => return Answer::None,
             };
             let image = (count > 0).then_some(handles[0]);
             match crate::imaged::prepared(&message[..n]) {
@@ -1527,7 +1601,7 @@ fn ask_init(
     exec: bool,
     stopped: bool,
 ) -> Result<Handle, c_int> {
-    use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
     let close_given = |given: &[Handle]| {
         for &handle in given {
@@ -1562,7 +1636,7 @@ fn ask_init(
             }
         },
     };
-    let Standard { input, output, error, screen, rest } = standard;
+    let Standard { input, output, error, screen, keyboard, rest } = standard;
     let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
@@ -1573,6 +1647,12 @@ fn ask_init(
     }
     if output.is_some() && screen {
         flags |= SCREEN as u16;
+    }
+    // The keyboard (an exec's, J57): the new program is told its input
+    // is a person typing, so that it asks for each line (stream::WANT)
+    // as this one did - init then gives it the right to (RECEIVE | SEND).
+    if input.is_some() && keyboard {
+        flags |= KEYBOARD as u16;
     }
     // This program's mounts, each directory's channel shared: the child
     // sees the same names (J62). A mount whose channel can't be copied
@@ -1614,7 +1694,7 @@ fn ask_init(
     // the last it passes on. Sent, it is the child's (the send moves it);
     // not sent, `close_given` closes it with the rest. Without one - no
     // group could be made - init puts the program among the sessions.
-    if let Ok(group) = taaj::sched_group_create(None) {
+    if let Some(group) = (!exec).then(|| taaj::sched_group_create(None).ok()).flatten() {
         given.push(group);
         flags |= abi::startup::GROUP as u16;
     }
@@ -1776,6 +1856,28 @@ extern "C" {
     fn __taaj_signal_kept() -> u64;
 }
 
+/// Whether descriptor 0 is this program's own standard input, still
+/// there for an exec (not closed, not moved, not marked close-on-exec),
+/// and that input is the keyboard. A program whose 0 is anything else -
+/// or that was never given the keyboard - hands no keyboard on: the
+/// right is the handle, and only one who holds it can copy it.
+fn keyboard_on_0() -> bool {
+    use crate::descriptors::Open;
+    taaj::input_is_keyboard() && with(|state| matches!(state.table.first(), Some(Some(Open::Input))) && !state.is_cloexec(0))
+}
+
+/// A copy of the keyboard's channel for an exec's next self: to read
+/// the lines (RECEIVE) and to ask for them (SEND, stream::WANT), and to
+/// be handed on again by it (DUPLICATE, TRANSFER) - init cuts it down to
+/// what it gave this program, never more (init.rs, `serve_request`).
+/// None if this program may not copy it. Bytes of a line this program
+/// has taken and not yet read (taaj::Input's) are not handed on: they
+/// are lost with this program, as a stdio buffer's are on Unix.
+fn keyboard_copy() -> Option<Handle> {
+    use taaj::rights::{DUPLICATE, RECEIVE, SEND, TRANSFER};
+    taaj::duplicate(taaj::stdin()?, RECEIVE | SEND | DUPLICATE | TRANSFER).ok()
+}
+
 /// One exec's steps (abi::exec::Steps), with the real calls.
 struct Exec<'a> {
     path: &'a str,
@@ -1789,11 +1891,44 @@ impl abi::exec::Steps for Exec<'_> {
     type Prepared = Handle;
 
     fn hand_down(&mut self) -> Result<Standard, c_int> {
-        // Standard input, as exec leaves it. If this program has none (0
-        // closed: EBADF), the new one has none either; nor if it is a
-        // keyboard, which cannot be handed on (EPERM: typed lines go to
-        // whoever asked for them) - the new program then starts with no
-        // input, as one started by posix_spawn does.
+        // The keyboard as standard input (J57's last part): handed on as
+        // Unix's exec leaves the terminal on descriptor 0. Here it is not
+        // shared - typed lines go to whoever asked for them - and an exec
+        // shares it with nobody: the copy goes to this process's next
+        // self, and the kernel closes this program's own at the swap. The
+        // shell's end stays where it was, on the same pid's job, so the
+        // new program asks the same shell for its lines.
+        if keyboard_on_0() {
+            let Some(copy) = keyboard_copy() else {
+                // Not this program's to hand on (an init that gives the
+                // keyboard without DUPLICATE and TRANSFER - j57-7's
+                // journal): the new program starts with no input, as one
+                // started by posix_spawn does - and the lines typed stay
+                // the shell's.
+                return standard_for(&[]);
+            };
+            return match standard_for(&[]) {
+                Ok(mut standard) => {
+                    standard.input = Some(copy);
+                    standard.keyboard = true;
+                    Ok(standard)
+                }
+                Err(code) => {
+                    let _ = taaj::close(copy);
+                    Err(code)
+                }
+            };
+        }
+        // Descriptor 0 marked close-on-exec: not handed on, whatever it
+        // is. (The dup2 below names it, and a dup2 clears the mark - as
+        // POSIX's does for posix_spawn's file action; so until j57-7 a
+        // close-on-exec standard input went to the next self anyway.)
+        if with(|state| state.is_cloexec(0)) {
+            return standard_for(&[]);
+        }
+        // Any other standard input, as exec leaves it: a pipe or a file.
+        // If this program has none (0 closed: EBADF), the new one has
+        // none either; nor if it cannot be handed on (EPERM).
         match standard_for(&[Action::Dup2 { from: 0, to: 0 }]) {
             Err(EBADF | EPERM) => standard_for(&[]),
             other => other,
@@ -1988,6 +2123,8 @@ pub struct SigInfo {
     si_addr: *mut u8,
     si_uid: u32,
     si_status: c_int,
+    /// sigqueue's value (sigqueue-1): none for a child's news.
+    si_value: usize,
 }
 
 const P_ALL: c_int = 0;
@@ -2030,7 +2167,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     }
     // SAFETY: the caller's promise.
     let info = unsafe { &mut *info };
-    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0 };
+    *info = SigInfo { si_signo: 0, si_errno: 0, si_code: 0, si_pid: 0, si_addr: core::ptr::null_mut(), si_uid: 0, si_status: 0, si_value: 0 };
     let ends = options & WEXITED != 0;
     let no_hang = options & WNOHANG != 0;
     let (child, handle, change) = loop {
@@ -2073,20 +2210,44 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
 
 /// `__taaj_signal_child(id, signal)` (for signal.c's kill): `signal` to
 /// the child numbered `id` - 0 only asks whether there is one. 0, or an
-/// error number: EPERM if this program started no such child (it may
-/// be anyone's; TheTaaJ gives a program no way to reach a process it
-/// was not handed, and so no way to know).
+/// error number: ESRCH if this program has no such child - it never
+/// started one with that number, or it ended and was waited for. The
+/// numbers are this program's own (`adopt`), and TheTaaJ gives it no way
+/// to reach a process it was not handed: such a number is no process it
+/// could signal, which POSIX calls ESRCH. (It was EPERM, as if the
+/// process were there and someone else's; TheJat-WSL's review of
+/// sigqueue-1, finding 6.) The kernel's refusal: `send_errno`.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_child(id: c_int, signal: c_int) -> c_int {
     let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
-        return EPERM;
+        return crate::errno::ESRCH;
     };
     if signal == 0 {
         return 0;
     }
     match taaj::signal_send(handle, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::errno::EINVAL,
+        Err(error) => crate::signals::send_errno(error),
+    }
+}
+
+/// `__taaj_signal_queue_child(id, info)` (for signal.c's sigqueue,
+/// sigqueue-1): `info`'s signal to the child numbered `id`, with its
+/// code and value - the kernel says who sent it. 0, or an error number:
+/// ESRCH as `__taaj_signal_child`; EPERM for a code no program may send;
+/// EAGAIN for a real-time signal the child has too many of waiting.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_child(id: c_int, info: *const abi::signal::Info) -> c_int {
+    let Some(handle) = children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle)) else {
+        return crate::errno::ESRCH;
+    };
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(handle, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => crate::signals::send_errno(error),
     }
 }
 

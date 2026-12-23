@@ -67,13 +67,16 @@ static unsigned inTestVerbosity() {
 }
 
 #if defined(__TAAJ__)
-// TheTaaJ: only the linker for ELF files, the one kind TheTaaJ has, is
-// built (ports/llvm/UPSTREAM). Asked for another flavor, lld says it
-// does not have it.
+// TheTaaJ: the linker for ELF files, the one kind TheTaaJ runs, and the
+// one for COFF (lld-link, or "lld -flavor link"): the UEFI loaders
+// TheTaaJ builds for itself are PE/COFF files (selfbuild-3). Not MinGW's,
+// Mach-O's or WebAssembly's (ports/llvm/UPSTREAM). Asked for another
+// flavor, lld says it does not have it.
+LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(elf)
 #undef LLD_ALL_DRIVERS
 #define LLD_ALL_DRIVERS                                                        \
-  { {lld::Gnu, &lld::elf::link} }
+  { {lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link} }
 #else
 LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(elf)

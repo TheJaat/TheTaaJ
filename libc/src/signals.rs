@@ -147,12 +147,77 @@ pub unsafe extern "C" fn sigaltstack(new: *const StackT, old: *mut StackT) -> c_
 /// `__taaj_signal_self(signal)`: sends `signal` to this program, through
 /// the kernel - which delivers it, if it is caught, before this
 /// returns; ends the program, if that is what it does. 0, or -1 with
-/// EINVAL for a number that is no signal.
+/// errno: EINVAL for a number that is no signal. A real-time signal
+/// with abi::signal::QUEUE_MAX waiting is not refused - kill's SI_USER
+/// merges, as on Linux (the kernel's `Queue::put`; sigqueue-1, the
+/// second review, finding 8): kill(getpid(), SIGRTMIN) was EINVAL then.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_self(signal: c_int) -> c_int {
     match taaj::signal_send(abi::signal::SELF, signal as u64) {
         Ok(()) => 0,
-        Err(_) => crate::descriptors::fail(EINVAL),
+        Err(error) => crate::descriptors::fail(send_errno(error)),
+    }
+}
+
+/// An error of a send as errno's number: EAGAIN for a real-time signal
+/// the target has abi::signal::QUEUE_MAX of waiting (sigqueue), EPERM
+/// for a code it may not be sent or a handle without the right to
+/// signal it, ESRCH for a handle that names no process (TheJat-WSL's
+/// review of sigqueue-1, finding 6: it was EINVAL), EINVAL for the rest
+/// (a signal out of range). A child that has ended but not been waited
+/// for is still there: the kernel takes the send, and drops it, as
+/// Linux does for a zombie.
+pub(crate) fn send_errno(error: abi::Error) -> c_int {
+    match error {
+        abi::Error::QueueFull => crate::errno::EAGAIN,
+        abi::Error::AccessDenied => EPERM,
+        abi::Error::InvalidHandle | abi::Error::WrongType | abi::Error::NotFound => crate::errno::ESRCH,
+        _ => EINVAL,
+    }
+}
+
+/// `__taaj_signal_queue_self(info)` (sigqueue-1): `info`'s signal to
+/// this program with `info` - what the handler is told, as it is: a
+/// program's word to itself (abi::call::SIGNAL_QUEUE). 0, or an error
+/// number.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_queue_self(info: *const abi::signal::Info) -> c_int {
+    // SAFETY: the caller's promise.
+    match taaj::signal_queue(abi::signal::SELF, unsafe { &*info }) {
+        Ok(()) => 0,
+        Err(error) => send_errno(error),
+    }
+}
+
+/// `__taaj_signal_hold(mask)` (sigqueue-1): the real-time signals every
+/// thread blocks, kept pending by the kernel (abi::call::SIGNAL_HOLD).
+#[no_mangle]
+pub extern "C" fn __taaj_signal_hold(mask: u64) {
+    let _ = taaj::signal_hold(mask & abi::signal::REALTIME);
+}
+
+/// `__taaj_signal_take(set, info, word, seen, ns)` (sigqueue-1, for
+/// sigtimedwait): a signal of `set` the kernel holds (SIGNAL_HOLD),
+/// taken, its info at `info`: its number, or 0. With `word` not null
+/// and none held, waits first - while `*word` is `seen`, at most `ns`
+/// nanoseconds, or until a signal of `set` is held - and returns 0: the
+/// caller looks again.
+///
+/// # Safety
+/// `info` must point to an abi::signal::Info; `word`, if not null, to
+/// a live, 4-byte-aligned word.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_signal_take(set: u64, info: *mut abi::signal::Info, word: *const u32, seen: u32, ns: u64) -> c_int {
+    // SAFETY: the caller's promise; an AtomicU32 has a u32's layout.
+    let wait = unsafe { (word as *const core::sync::atomic::AtomicU32).as_ref() }
+        .map(|word| (word, seen, taaj::monotonic_ns().saturating_add(ns)));
+    // SAFETY: the caller's promise.
+    match taaj::signal_take(set, unsafe { &mut *info }, wait) {
+        Ok(signal) => signal as c_int,
+        Err(_) => 0,
     }
 }
 

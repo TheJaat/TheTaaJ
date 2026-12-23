@@ -14,6 +14,8 @@
 #define INIT_SERVICES_OP_RESTART 5
 #define INIT_SERVICES_OP_STALL 6
 #define INIT_SERVICES_OP_KILL 7
+#define INIT_SERVICES_OP_ENABLE 8
+#define INIT_SERVICES_OP_DISABLE 9
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t init_services_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -95,6 +97,28 @@ static inline size_t init_services_kill_encode(unsigned char *out, size_t room, 
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* A `start when-asked` service kept on at every boot (sshd-boot-1): init lists it in /etc/init/enabled, which it writes whole, then starts it now if it is not running. Any other service, or one not on this machine, is REFUSED; so is the request if the file could not be written - nothing is changed then. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t init_services_enable_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* The service taken out of /etc/init/enabled - not started at boot any more - and stopped now if it runs (sshd-boot-1). Only `start when-asked` services (REFUSED otherwise). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t init_services_disable_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
         return 0;
     if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;

@@ -52,8 +52,10 @@ const NEVER: [u64; 2] = [abi::call::EXIT, abi::call::THREAD_EXIT];
 /// in nine of 3000 calls (at one time in 64, `signal_return` alone killed
 /// 32 children of 40) - so that most children make all their calls. They
 /// are made, not left out: their checks are fuzzed too.
-const RARE: [u64; 12] = [
+const RARE: [u64; 13] = [
     abi::call::SIGNAL_SEND,
+    // The same with an info (sigqueue-1).
+    abi::call::SIGNAL_QUEUE,
     abi::call::SIGNAL_STACK,
     abi::call::PROCESS_NOTIFY,
     abi::call::MEMORY_LIMIT,
@@ -71,7 +73,7 @@ const RARE: [u64; 12] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 19] = [
+const WAITING: [u64; 20] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -105,6 +107,8 @@ const WAITING: [u64; 19] = [
     abi::call::OBJECT_WAIT_UNLESS,
     // An answer, then the wait for the next request (K251).
     abi::call::CHANNEL_REPLY_RECEIVE,
+    // sigwaitinfo's take, which may wait on a futex (sigqueue-1).
+    abi::call::SIGNAL_TAKE,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
 /// are not (the kernel must refuse an unknown number too). It was 80 from
@@ -113,8 +117,8 @@ const WAITING: [u64; 19] = [
 /// each new call. The check below names `abi::call::LAST`, which abi's
 /// own test keeps at the highest call number: it named the newest call
 /// (97) itself, and could not see one added after it (TheJat-WSL's
-/// review, mail 250).
-const NUMBERS: u64 = 108;
+/// review, mail 250). 112 since sigqueue-1's three (103 to 105).
+const NUMBERS: u64 = 112;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {

@@ -57,9 +57,42 @@ pub fn display(resolved: &str) -> String {
     shown
 }
 
+/// Whether `onward` taken from `directory` (a resolved path, "" the
+/// top) goes above the top: an absolute path, or more ".." than there
+/// are names to go up through - where `resolve` stops at the top
+/// instead. A symbolic link's target, with the rest of the path after
+/// it, met by a client given one directory and no root: it is refused
+/// then, not followed inside the directory (user's `Files::confined`,
+/// k264-3).
+pub fn leads_out(directory: &str, onward: &str) -> bool {
+    if onward.starts_with('/') {
+        return true;
+    }
+    let mut depth = directory.split('/').filter(|name| !name.is_empty()).count();
+    for name in onward.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if depth == 0 => return true,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_that_goes_above_the_top_leads_out() {
+        for (directory, onward) in [("", "/etc/x"), ("a", "/"), ("", ".."), ("a", "../.."), ("a/b", "c/../../../../x"), ("", "x/../..")] {
+            assert!(leads_out(directory, onward), "{directory:?} {onward:?}");
+        }
+        for (directory, onward) in [("", "x"), ("a", ".."), ("a/b", "../c/./d"), ("a", "x/../../y"), ("a/b", "c/../../../x"), ("", "x/.."), ("", "")] {
+            assert!(!leads_out(directory, onward), "{directory:?} {onward:?}");
+        }
+    }
 
     #[test]
     fn a_plain_name_is_in_the_directory() {

@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/settings.idl`.*
 
-The machine's settings (K150), kept by settingsd: "settings" to read and watch, "settings.change" to change them too. A setting is a name and a one-line value.
+The machine's settings (K150), kept by settingsd: "settings" to read and watch, "settings.change" to change them too - all but the guarded ones - and "settings.admin" to change the guarded ones too (settings-guard-1: names under servicefile::settings::GUARDED_PREFIXES, `ssh.` - ssh.admins lets administrators log in over SSH; only an administrator's session holds settings.admin). A setting is a name and a one-line value.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -40,7 +40,7 @@ Handles, in order: answer.
 
 ## Set (request 3)
 
-`name=value`: the setting changed, kept and told to its watchers. Only on settings.change.
+`name=value`: the setting changed, kept and told to its watchers. Only on settings.change or settings.admin; a guarded name only on settings.admin - on settings.change it is REFUSED with the text `guarded: changed in an administrator's session only (settings.admin)`, and nothing changes.
 
 | Byte | Field | Type |
 |---|---|---|

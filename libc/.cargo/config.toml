@@ -1,4 +1,7 @@
 [build]
+# Its build stays here, not in the workspace's target/ at the top
+# (repro-1: ../Cargo.toml). Relative to this file's directory's parent.
+target-dir = "target"
 # The machine's paths out of what rustc writes - panic places, debug
 # information (privacy-paths-1): tools/rustc-remap.sh says why.
 rustc-wrapper = "../tools/rustc-remap.sh"
@@ -29,15 +32,57 @@ json-target-spec = true
 # PIEs, put at a random place (K25), and code that names absolute
 # addresses cannot be linked into one with -z text. A program linked at
 # a fixed address (C++, LLVM) takes this code as it is.
+#
+# `-L native=build/crypto-c/CPU` on each: where crypto's audited C is,
+# libtaaj_audited.a, made by the Makefile (tools/crypto-c.sh) before
+# cargo runs - relative to the workspace's root, the tree's top, where
+# cargo runs rustc. crypto/build.rs compiled it until buildrs-1 (why no
+# more: user/.cargo/config.toml).
 [target.x86_64-unknown-none-hardfloat]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/x86_64"]
+
+# compiler_builtins (Rust's own, built by build-std above) has a build
+# script, `links = "compiler-rt"`; it was the last host unit in the
+# build once user/'s and crypto's build scripts went (buildrs-1), and so
+# still put the builder's `rustc -vV` host line into alloc's hashes and
+# every program's (158 of 200 programs apart, told TheTaaJ's host). Its
+# `links` key lets the configuration say the script's output instead:
+# cargo then neither builds nor runs it (an overridden build script has
+# no dependencies). What it said, for 1.100.0's library on each CPU
+# (target/.../build/compiler_builtins/*/run/stdout, read before the
+# override): the --cfg lines below, the same in a dev build
+# (optimizations_enabled, by opt-level, is read nowhere in its code).
+# Not said: its rustc-check-cfg lines (its warnings are capped: Rust's
+# library is not ours) and `compiler-rt=PATH` (no crate reads it).
+# A new Rust: compare its stdout again (the buildrs-1 journal entry).
+[target.x86_64-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
 # The AArch64 build is asked for by name (the Makefile's cprogs-aarch64);
 # aarch64-unknown-none, hard float, as user/'s.
 [target.aarch64-unknown-none]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/aarch64"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.aarch64-unknown-none.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
 # RISC-V 64 (K169): hard float as the other two (lp64d: "gc" has F and
 # D); position-independent, as theirs (aslr-c-1).
 [target.riscv64gc-unknown-none-elf]
-rustflags = ["-C", "relocation-model=pie"]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv64"]
+
+# compiler_builtins's build script's output, as x86_64's above.
+[target.riscv64gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
+# The release and dev profiles: in this crate's Cargo.toml until
+# repro-1, which made it a member of the top workspace (../Cargo.toml).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = true
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

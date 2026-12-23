@@ -1074,3 +1074,65 @@ fn words_are_deleted_by_the_same_rule_as_edit() {
     t.keys(b"\x01\x1b\x7f");
     assert_eq!(t.line(), "echo ");
 }
+
+/// The terminal made `width` wide (winch-1): what the editor draws again,
+/// written on a screen of the new width.
+fn resized(t: &mut Typing, width: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    t.editor.resize(width, &mut out);
+    t.screen.width = width;
+    t.screen.write(&out);
+    out
+}
+
+#[test]
+fn a_resize_leaves_a_line_that_fits_either_way_alone() {
+    let mut t = Typing::new(80);
+    t.keys(b"echo hi\x1b[D\x1b[D");
+    assert!(resized(&mut t, 40).is_empty());
+    assert!(resized(&mut t, 120).is_empty());
+    assert!(resized(&mut t, 120).is_empty(), "the same width again");
+    // Still edited where the cursor is.
+    t.keys(b"X");
+    assert_eq!(t.line(), "echo Xhi");
+    assert_eq!(t.shows(), ("taaj:/> echo Xhi".to_string(), 6));
+}
+
+#[test]
+fn a_resize_draws_a_line_again_when_it_wraps_at_either_width() {
+    // Narrower, the cursor in the middle: the line no longer fits on a
+    // row, so it is drawn again whole, and edited at its end.
+    let mut t = Typing::new(80);
+    let long = "echo 0123456789012345678901234567890123456789";
+    t.keys(long.as_bytes());
+    t.keys(b"\x1b[D\x1b[D\x1b[D");
+    let out = resized(&mut t, 30);
+    assert!(out.starts_with(b"\n") && out.ends_with(long.as_bytes()), "{:?}", String::from_utf8_lossy(&out));
+    t.keys(b"Y");
+    assert_eq!(t.line(), alloc::format!("{long}Y"));
+    // Wider again: on one row, after the prompt, the cursor at the
+    // editor's place - and edited there.
+    let out = resized(&mut t, 100);
+    assert!(out.starts_with(b"\n"), "{:?}", String::from_utf8_lossy(&out));
+    assert_eq!(t.shows(), (alloc::format!("{PROMPT}{long}Y"), long.len() + 1));
+    t.keys(b"\x1b[D\x1b[DZ");
+    assert_eq!(t.line(), alloc::format!("{}Z9Y", &long[..long.len() - 1]));
+    assert_eq!(t.shows(), (alloc::format!("{PROMPT}{}", t.line()), long.len()));
+}
+
+#[test]
+fn a_resize_mid_search_shows_the_search_again() {
+    let mut t = Typing::new(30);
+    t.keys(b"echo a line that is long enough to wrap\n");
+    t.keys(b"\x12echo");
+    let out = resized(&mut t, 100);
+    assert!(String::from_utf8_lossy(&out).contains("(search) echo: echo a line that is long enough to wrap"), "{:?}", String::from_utf8_lossy(&out));
+}
+
+#[test]
+fn a_resize_to_0_is_80() {
+    let mut t = Typing::new(40);
+    t.keys(b"echo 0123456789012345678901234567890123456789");
+    assert!(!resized(&mut t, 0).is_empty());
+    assert_eq!(t.editor.columns, 80);
+}

@@ -159,8 +159,8 @@ const RAW_KEYS_MAX: usize = 16;
 
 // What each program on the disk is given when run by name (K105): its
 // manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
-// program's name and its text. A program without one is given nothing.
-include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+// program's name and its text (user/manifests/list.rs). Without one, none.
+include!("../../manifests/list.rs");
 
 /// The names `name`'s manifest gives it: each as (its name for it, the
 /// registry's). None if it has none, or one the shell cannot read. With
@@ -435,8 +435,14 @@ struct Shell {
     /// Borrowed only while keys are taken, and to save the history:
     /// never while a line runs, which may save it (`poweroff`).
     editor: RefCell<lineedit::Editor>,
-    /// The terminal's width, as it last said (0: not known yet).
+    /// The terminal's width, as it last said (0: not known yet) - or as
+    /// its RESIZED told (winch-1).
     columns: Cell<usize>,
+    /// The line editor is waiting for a key at the prompt (winch-1): a
+    /// RESIZED then draws its line again if the new width needs it. Not
+    /// while `read`, `stty raw` or the log-in take keys: no line of the
+    /// editor's is on the screen then.
+    at_prompt: Cell<bool>,
     /// The lines typed so far of a command not finished on them (K266):
     /// an `if` with no `fi`, a quote not closed, a `|` or `\` at the end.
     /// The next line goes after them, at PS2's prompt.
@@ -1417,7 +1423,7 @@ impl Shell {
             "battery" => self.battery(),
             "terminal" => self.open_terminal(),
             // K108's users (users-3): only where the whole disk is held.
-            "useradd" | "userdel" | "passwd" | "users" => self.user_command(command, arguments),
+            "useradd" | "userdel" | "passwd" | "users" | "sshkey" => self.user_command(command, arguments),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {
@@ -1930,6 +1936,36 @@ impl Shell {
 
     fn set_mode(&self, mode: u8) -> bool {
         self.screen.is_some_and(|screen| taaj::send(screen, &[abi::display::MODE, mode], &[]).is_ok())
+    }
+
+    /// The terminal's size changed (winch-1, its stream::RESIZED): the
+    /// width kept for the line editor, and then
+    ///   - with a job in the foreground, SIGWINCH to its running
+    ///     programs - as Ctrl+C's SIGINT goes, the terminal's foreground
+    ///     process group of Unix. SIGWINCH is ignored unless caught
+    ///     (abi::signal::IGNORED_BY_DEFAULT), so only a program that
+    ///     cares wakes; it asks SIZE again (TIOCGWINSZ), which the
+    ///     terminal answers with the new size already;
+    ///   - at the prompt, the line drawn again if the new width needs it
+    ///     (`Editor::resize`);
+    ///   - else (`read`, `stty raw`, the log-in, a script running) only
+    ///     kept: the next prompt asks the size anyway.
+    /// A background job is not told: it has no terminal to draw on.
+    fn resized(&self, (columns, rows): (u16, u16), foreground: Option<&Job>) {
+        self.columns.set(usize::from(columns));
+        let targets = lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice()));
+        if let Some(job) = foreground {
+            for &n in &targets {
+                let _ = taaj::signal_send(job.processes[n], abi::signal::SIGWINCH);
+            }
+        }
+        if !targets.is_empty() {
+            println!("[shell] the terminal is {columns}x{rows} now: SIGWINCH to {} program(s)", targets.len());
+        } else if self.at_prompt.get() {
+            let mut out = Vec::new();
+            self.editor.borrow_mut().resize(usize::from(columns), &mut out);
+            self.screen_only(&out);
+        }
     }
 
     /// `stty size` (K44): the terminal's rows and columns, as Unix's
@@ -2800,9 +2836,16 @@ impl Shell {
         // the same name.)
         // Only for a program that is signed (K106): one whose image is
         // not as the signed list says runs with no names but its own.
+        // Looked at only when the manifest decides (Grant::Usual): a
+        // program started `with files`, `with programs` or `with
+        // readonly` gets that grant's names whatever its manifest says,
+        // and checking its signature then hashed the whole file for
+        // nothing - 89 MB for clang in /bin at every `with files clang`
+        // (clang-manifest-1) - and said "started with no names" of a
+        // program started with names.
         let from_manifest = match image {
-            Some(image) => self.signed_manifest(name, image),
-            None => Vec::new(),
+            Some(image) if matches!(grant, Grant::Usual) => self.signed_manifest(name, image),
+            _ => Vec::new(),
         };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
@@ -2823,11 +2866,15 @@ impl Shell {
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
-            // nothing, and nothing in /proc can be written.
+            // nothing, and nothing in /proc can be written. And /system
+            // (J99, libc-dev-1), the packages in use, which nobody can
+            // change: a compiler given the files finds the C library's
+            // headers, libc.a and libc.so there (the libc and libc-dev
+            // packages), as clang's driver looks for them.
             // Each with "swap", for its heap (swap-default-1).
-            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), servicefile::SWAP_NAME],
-            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init"), ("imaged", "imaged"), servicefile::SWAP_NAME],
-            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), servicefile::SWAP_NAME],
+            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), servicefile::SWAP_NAME],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), ("init", "init"), ("imaged", "imaged"), servicefile::SWAP_NAME],
+            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc"), ("packages", "packages"), servicefile::SWAP_NAME],
             // A program run by name, from the disk: what its manifest says.
             Grant::Usual => &from_manifest,
         };
@@ -3358,6 +3405,15 @@ impl Shell {
                     }
                 }
                 Some(Source::Keys) => match taaj::receive(self.keys, input, &mut []) {
+                    // The terminal's size changed (winch-1): SIGWINCH to
+                    // the foreground job, or the line at the prompt
+                    // drawn again. Never a key, never kept for a program:
+                    // whoever waited for keys goes on waiting.
+                    Ok((n, _)) if abi::stream::resized(&input[..n]).is_some() => {
+                        if let Some(size) = abi::stream::resized(&input[..n]) {
+                            self.resized(size, jobs.iter().find(|job| job.number == 0));
+                        }
+                    }
                     // The panel's menu (K119), through the terminal: the
                     // program's command line, as if typed - run at the
                     // prompt, or after the program running now.
@@ -4314,8 +4370,10 @@ impl sh::System for Keyboard<'_> {
 mod signals {
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    /// Bit n: signal n came and its trap has not run yet.
-    pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
+    /// Bit n: signal n came and its trap has not run yet - set by
+    /// taaj's flag-setting entry (`taaj::caught`, winch-1: this module's
+    /// own until then, moved there unchanged for other programs).
+    pub use taaj::caught::CAUGHT;
     /// What `trap` chose: caught, ignored. The kernel is told these, and
     /// ALWAYS.
     static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -4328,65 +4386,6 @@ mod signals {
     /// SIGTERM came, trapped or not (stop-2): whatever its trap does,
     /// the shell's end is its session's.
     static TERM_CAME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-    #[cfg(target_arch = "x86_64")]
-    core::arch::global_asm!(
-        ".global taaj_shell_signal_entry",
-        "taaj_shell_signal_entry:",
-        // rdi the signal, rsi the context (kernel64 signals.rs).
-        "lock bts qword ptr [rip + {caught}], rdi",
-        "mov rdi, rsi",
-        "mov eax, {back}",
-        "syscall",
-        "ud2",
-        caught = sym CAUGHT,
-        back = const abi::call::SIGNAL_RETURN,
-    );
-
-    #[cfg(target_arch = "aarch64")]
-    core::arch::global_asm!(
-        ".global taaj_shell_signal_entry",
-        "taaj_shell_signal_entry:",
-        // x0 the signal, x1 the context; x9-x12 are free - the context
-        // has every register, and signal_return puts them all back.
-        "mov x9, #1",
-        "lsl x9, x9, x0",
-        "adrp x10, {caught}",
-        "add x10, x10, :lo12:{caught}",
-        "2: ldxr x11, [x10]",
-        "orr x11, x11, x9",
-        "stxr w12, x11, [x10]",
-        "cbnz w12, 2b",
-        "mov x0, x1",
-        "mov x8, #{back}",
-        "svc #0",
-        "brk #0",
-        caught = sym CAUGHT,
-        back = const abi::call::SIGNAL_RETURN,
-    );
-
-    #[cfg(target_arch = "riscv64")]
-    core::arch::global_asm!(
-        ".global taaj_shell_signal_entry",
-        "taaj_shell_signal_entry:",
-        // a0 the signal, a1 the context; the t registers are free - the
-        // context has every register, and signal_return puts them all
-        // back. The call: its number in a7, the context in a0.
-        "li t0, 1",
-        "sll t0, t0, a0",
-        "lla t1, {caught}",
-        "amoor.d.aqrl zero, t0, (t1)",
-        "mv a0, a1",
-        "li a7, {back}",
-        "ecall",
-        "unimp",
-        caught = sym CAUGHT,
-        back = const abi::call::SIGNAL_RETURN,
-    );
-
-    extern "C" {
-        fn taaj_shell_signal_entry();
-    }
 
     /// `trap`'s choice for `signal`, told to the kernel. False for one
     /// that cannot be caught or ignored (KILL, STOP), or out of range.
@@ -4403,7 +4402,7 @@ mod signals {
             crate::sh::Disposition::Default => {}
         }
         let told = caught | (ALWAYS & !ignored);
-        let entry = if told != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
+        let entry = if told != 0 { taaj::caught::entry().unwrap_or(0) } else { 0 };
         if taaj::signal_setup(entry, told, ignored, 0).is_err() {
             return false;
         }
@@ -4869,6 +4868,14 @@ impl Shell {
                     self.typed_ahead.borrow_mut().clear();
                     return true;
                 }
+                // A size (winch-1), while the language runs with no
+                // program started: only kept - there is no job to tell,
+                // and no line of the editor's on the screen.
+                Ok((n, _)) if abi::stream::resized(&input[..n]).is_some() => {
+                    if let Some(size) = abi::stream::resized(&input[..n]) {
+                        self.resized(size, None);
+                    }
+                }
                 Ok((n, _)) => {
                     // The panel's menu (K119): a command line, as attend
                     // makes it.
@@ -5110,6 +5117,7 @@ fn main() -> i64 {
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),
         columns: Cell::new(0),
+        at_prompt: Cell::new(false),
         continued: RefCell::new(String::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,
@@ -5121,7 +5129,29 @@ fn main() -> i64 {
     // variable or puts `NAME=value` before a command (shell-env-1);
     // $HOME not set, so `cd` alone goes to the root, as it always has
     // here.
-    let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
+    // One exception (winch-1): TERM, when whoever started the shell gave
+    // one - an SSH session's pty, from the client's pty-req - stays, and
+    // exported, as sshd's are on Unix: the far end's terminal reads what
+    // is sent, so its name is the right one, and a program there may ask.
+    // Only a name terminfo could have (`input::pty::term_name`).
+    // And who and where (m4-all-1): HOME, USER and LOGNAME, which logind
+    // gives a log-in's shell (K185) as login(1) does - without them
+    // `echo $USER` said nothing over SSH (sshkeys64). The console's
+    // shell is given none, so its `cd` alone still goes to the root. The
+    // rest of the environment is not read, as before.
+    let given_environment = taaj::command_line().environment;
+    let term_given: Option<String> = given_environment
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("TERM="))
+        .find_map(|name| input::pty::term_name(name.as_bytes()).map(String::from));
+    let mut environment: Vec<String> = term_given.iter().map(|name| alloc::format!("TERM={name}")).collect();
+    for name in ["HOME", "USER", "LOGNAME"] {
+        let prefix = alloc::format!("{name}=");
+        if let Some(entry) = given_environment.iter().find(|entry| entry.starts_with(&prefix) && entry.len() > prefix.len()) {
+            environment.push(entry.clone());
+        }
+    }
+    let mut language = sh::Shell::new(Keyboard { shell: &shell }, &environment, String::from("shell"), Vec::new());
     language.set_interactive(true);
     // SIGTERM caught from the start (stop-2): the session's end, passed on
     // to what the shell starts before the shell ends.
@@ -5133,8 +5163,13 @@ fn main() -> i64 {
     // here, and some change what they print for a terminal they know of
     // (colours): exporting it is its own step, with the tests that read
     // programs' output looked at first. Scripts, and the copies `sh -c`
-    // makes, read it as $TERM.
-    language.run("TERM=xterm-256color");
+    // makes, read it as $TERM. Unless the environment gave one (above).
+    match &term_given {
+        Some(name) => println!("[shell] TERM={name}, as the terminal said"),
+        None => {
+            language.run("TERM=xterm-256color");
+        }
+    }
     // The greeting and the prompt first, then "ready" in the log: the
     // tests start typing when they see "ready", and the terminal shows
     // what is typed at once. Said the other way round, a key could reach
@@ -5190,7 +5225,10 @@ fn main() -> i64 {
     // - shown already, and run as it is.
     let mut input = [0u8; PIECE_MAX];
     loop {
-        let n = match shell.next_key(&mut input) {
+        shell.at_prompt.set(true);
+        let next = shell.next_key(&mut input);
+        shell.at_prompt.set(false);
+        let n = match next {
             Ok(n) => n,
             Err(Error::PeerClosed) => {
                 println!("[shell] the keyboard driver is gone");

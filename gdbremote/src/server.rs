@@ -10,7 +10,7 @@
 //! | `m`, `M`, `X` | memory - read with breakpoints' original bytes in their place |
 //! | `Z0`, `z0` | software breakpoints (`int3`, `brk #0`) |
 //! | `c`, `s`, `vCont` | go on; one instruction (stepped in software) |
-//! | `k`, `vKill`, `D` | kill; detach (breakpoints removed, the program goes on) |
+//! | `k`, `vKill`, `D` | kill (`k` answered X09, `vKill` OK); detach (breakpoints removed, the program goes on) |
 //! | `qXfer:features:read` | target.xml: the architecture |
 //! | `qXfer:exec-file:read` | the program's name |
 //! | `qC`, `qfThreadInfo`, `qsThreadInfo`, `qAttached`, `H`, `T` | one thread |
@@ -949,9 +949,16 @@ impl<D: Debugee> Server<D> {
                 }
                 empty()
             }
+            // Killed, and said so as lldb-server does: "X09", ended by
+            // SIGKILL. LLDB's `process kill` (and `quit` with the program
+            // alive) sends `k` and waits for W or X; with no answer it
+            // met the closed connection and said "exited with status = 6
+            // ... failed to send k packet" for a kill that had worked
+            // (k262-3). gdb sends vKill when it is answered, as it is
+            // here, and reads nothing after a `k`.
             b'k' => {
                 self.debugee.kill();
-                Reply::End(None, Outcome::Killed)
+                Reply::End(Some(b"X09".to_vec()), Outcome::Killed)
             }
             b'D' => {
                 for used in core::mem::take(&mut self.hardware) {

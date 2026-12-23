@@ -2973,6 +2973,15 @@ fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
             pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
             if pane.grid.size() != (pane.place.columns, pane.place.rows) {
                 pane.resize_keeping_selection();
+                // Its shell told (winch-1): it sends SIGWINCH to what
+                // runs, which asks SIZE and gets the grid's new size.
+                // After the keys typed before it, as LAUNCH goes; held
+                // with them if the shell's queue is full. Every change
+                // of a pane's cells comes here: the window resized, a
+                // split, a pane closed, a line moved, zoom.
+                let (columns, rows) = pane.grid.size();
+                let told = abi::stream::resized_message(columns as u16, rows as u16);
+                Pane::send_keys(&mut pane.keys, pane.shell_keys, &told);
             }
         }
     }

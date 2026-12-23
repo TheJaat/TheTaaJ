@@ -194,6 +194,11 @@ nsmake() {
         || { tail -30 "$OUT/build.log" >&2; echo "build-netsurf: $what did not build (all of it: $OUT/build.log)" >&2; exit 1; }
 }
 
+# The host tools the libraries' builds run: said at once, not as make's
+# "Error 127" deep in libhubbub (m4-all-1's first test64: no gperf).
+for tool in gperf perl; do
+    command -v "$tool" > /dev/null || { echo "build-netsurf: no $tool on this host (libhubbub runs gperf; libcss, libdom and libparserutils perl): install it" >&2; exit 1; }
+done
 : > "$OUT/build.log"
 echo "  NETSURF libraries ($ARCH)"
 what=buildsystem

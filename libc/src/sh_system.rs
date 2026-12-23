@@ -843,6 +843,33 @@ impl System for TheTaaJ {
             .unwrap_or_else(|| String::from("/"))
     }
 
+    /// `. FILE` and `source FILE` (J82's `.` in the sh program): the
+    /// script read whole, as `<` would open it - from the current
+    /// directory, through the program's namespace - and taken as the
+    /// sh program's own script is (`text_from_bytes`), up to SCRIPT_MAX.
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        // The caller says the name (".: FILE: why"): only why, here.
+        let fd = open(path, O_RDONLY).map_err(|_| String::from(why()))?;
+        let mut bytes = Vec::new();
+        let mut piece = [0u8; 4096];
+        let read = loop {
+            // SAFETY: `piece` is writable for its length.
+            let got = unsafe { crate::descriptors::read(fd, piece.as_mut_ptr().cast(), piece.len()) };
+            if got < 0 {
+                break Err(String::from(why()));
+            }
+            if got == 0 {
+                break Ok(());
+            }
+            bytes.extend_from_slice(&piece[..got as usize]);
+            if bytes.len() > SCRIPT_MAX {
+                break Err(format!("longer than a script may be ({SCRIPT_MAX} bytes)"));
+            }
+        };
+        crate::descriptors::close(fd);
+        read.map(|()| crate::sh::text_from_bytes(&bytes))
+    }
+
     fn kind(&mut self, path: &str) -> Option<Kind> {
         crate::descriptors::with(|state| match state.files()?.stat(&crate::sh::outside(path)).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),
@@ -896,6 +923,9 @@ extern "C" {
     static environ: *const *const c_char;
 }
 
+/// The longest script `sh` reads from its standard input (16 MiB).
+const SCRIPT_MAX: usize = 16 << 20;
+
 /// The shell program: its arguments as main has them; its status.
 ///
 /// # Safety
@@ -926,7 +956,7 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         }
     };
     let mut system = TheTaaJ::new(myself, true);
-    let usage = "usage: sh [-eux] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-eux] FILE [ARGUMENT...]\n";
+    let usage = "usage: sh [-eux] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-eux] FILE [ARGUMENT...]\n       sh [-eux] < SCRIPT\n";
     let (mut errexit, mut nounset, mut xtrace, mut command) = (false, false, false, false);
     while let Some(first) = arguments.first() {
         let on = match first.as_bytes() {
@@ -962,8 +992,29 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         (script, zero)
     } else {
         let Some(file) = (!arguments.is_empty()).then(|| arguments.remove(0)) else {
-            system.write(2, usage);
-            return 2;
+            // No file: the commands are its standard input (POSIX's sh
+            // with no operand), read to its end and then run - as
+            // `ssh -T HOST < SCRIPT` gives them (sshd-3, K185's T7).
+            // Read whole first, as a file is: not a command at a time.
+            let mut text = Vec::new();
+            let mut piece = [0u8; 4096];
+            loop {
+                // SAFETY: our own buffer, its length.
+                let got = unsafe { crate::descriptors::read(0, piece.as_mut_ptr().cast(), piece.len()) };
+                if got <= 0 {
+                    break;
+                }
+                text.extend_from_slice(&piece[..got as usize]);
+                if text.len() > SCRIPT_MAX {
+                    system.write(2, "sh: the script on standard input is too long\n");
+                    return 2;
+                }
+            }
+            let mut shell = Shell::new(system, &environment, name, arguments);
+            shell.set_errexit(errexit);
+            shell.set_nounset(nounset);
+            shell.set_xtrace(xtrace);
+            return shell.run(&crate::sh::text_from_bytes(&text));
         };
         let mut text = Vec::new();
         let read = crate::descriptors::with(|state| {

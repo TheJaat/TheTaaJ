@@ -9,3 +9,7 @@ uses tmp
 uses dev
 uses proc
 uses init
+# /system (users-system-1): what sh starts gets its names from sh's,
+# and `sh -c` over SSH (logind's Exec) ran cat with no /system
+# (sshusers64, m4-all-1's night test).
+uses packages

@@ -35,7 +35,6 @@ fn meta_text(meta: &Meta) -> String {
 /// bytes will do.
 pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result<bool> {
     let mut block = empty_block();
-    let mut live: Option<(char, Superblock)> = None;
 
     writeln!(out, "superblocks:")?;
     for (slot, letter) in [(SUPER_A, 'A'), (SUPER_B, 'B')] {
@@ -64,17 +63,28 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
                 binding.generation
             )?;
         }
-
-        if valid && live.is_none_or(|(_, current)| sb.generation > current.generation) {
-            live = Some((letter, sb));
-        }
     }
 
-    let Some((letter, live)) = live else {
+    // The live slot as a mount takes it, as fsck does (taajfs::check::
+    // slots): the newer valid one only if its commit's record holds
+    // (version 22, j115-3), the older one if not. Not the newer by
+    // generation alone: a power cut in the middle of a commit leaves its
+    // superblock on the disk before its tree (one flush, written in block
+    // order), and that volume is whole - mounted from the slot before.
+    let Ok((slots, live_index)) = taajfs::check::slots(device) else {
         writeln!(out, "\nno valid superblock - the volume is unmountable")?;
         return Ok(false);
     };
+    let (letter, live) = (slots[live_index].letter, slots[live_index].sb.expect("the live slot is valid"));
     writeln!(out, "\nlive: slot {letter}, generation {}", live.generation)?;
+    let other = &slots[1 - live_index];
+    if let Some(sb) = other.sb.filter(|sb| sb.generation > live.generation) {
+        writeln!(
+            out,
+            "passed over: slot {}, generation {}: its commit's record does not hold (cut short by a power cut, or a block it wrote damaged since)",
+            other.letter, sb.generation
+        )?;
+    }
 
     if live.version != VERSION {
         let holds = match live.version {
@@ -119,6 +129,12 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             }
             if live.features() & taajfs::format::FEATURE_USER_SLOTS != 0 {
                 said.push("user slots (K109: users' passwords open the key)");
+            }
+            if live.features() & taajfs::format::FEATURE_USER_KEYS != 0 {
+                said.push("users' own keys (K184: a file sealed with its owner's key)");
+            }
+            if live.features() & taajfs::format::FEATURE_RECORD != 0 {
+                said.push("a commit record (j115-3: a slot is taken only if its commit landed whole)");
             }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;
@@ -363,6 +379,37 @@ tree:
         let mut out = Vec::new();
         assert!(!dump(&mut device, &mut out).unwrap(), "not healthy");
         assert!(String::from_utf8(out).unwrap().contains("is reached twice"));
+    }
+
+    /// A commit cut short by a power cut (MaK-WSL's 473-474): the newer
+    /// slot's superblock on the disk, a block its record lists not. The
+    /// volume is whole from the slot before - dump takes that one, as a
+    /// mount and fsck do, says which it passed over, and finds the tree
+    /// whole; it took the newer by generation alone and said "damaged".
+    #[test]
+    fn a_slot_whose_record_does_not_hold_is_passed_over() {
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_free_map().unwrap();
+        v.allow_checksums().unwrap();
+        v.allow_records().unwrap();
+        v.put("second", b"2").unwrap();
+        v.put("third", b"3").unwrap();
+        let newest = v.superblock().generation;
+        let record = v.superblock().record().unwrap().0;
+        let mut device = v.into_device();
+        let (victim, _) = crate::format::CommitRecord::parse(&device.blocks[record as usize]).unwrap().blocks[0];
+        device.blocks[victim as usize][100] ^= 1;
+
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap(), "dump says the volume is damaged");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("generation {}\n", newest - 1)) && text.contains("\nlive: slot "), "{text}");
+        assert!(!text.contains(&format!("generation {newest}\n")), "the newer slot taken: {text}");
+        assert!(text.contains(&format!("generation {newest}: its commit's record does not hold")), "{text}");
+        assert!(text.contains("a commit record"), "{text}");
+        assert!(text.contains("second") && !text.contains("third"), "{text}");
     }
 
     #[test]

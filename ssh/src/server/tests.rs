@@ -21,7 +21,7 @@ fn identity(seed: [u8; 32]) -> Identity {
 }
 
 fn server() -> Server<Ours> {
-    Server::new(ServerConfig { host: identity(HOST_SEED), random: [9; 32] })
+    Server::new(ServerConfig { host: identity(HOST_SEED).into(), random: [9; 32] })
 }
 
 /// A server past the key exchange, at `state`: no exchange made keys,
@@ -123,7 +123,25 @@ fn disconnect_reason(payload: &[u8]) -> u32 {
 fn a_signed_key_is_asked_about_then_let_in() {
     let mut server = at(State::Auth);
     feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
-    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), signed: true }));
+    // The proof (sshd-4): exactly what the client signed - the session
+    // id as a string, then the request up to its signature - and the
+    // signature, which is the key's over those bytes.
+    let request = publickey("bob", USER_SEED, Some((USER_SEED, SESSION)));
+    let mut signed = Vec::new();
+    wire::string(&mut signed, &SESSION);
+    let mut r = Reader::new(&request[1..]);
+    for _ in 0..3 {
+        r.string().unwrap();
+    }
+    r.boolean().unwrap();
+    r.string().unwrap();
+    r.string().unwrap();
+    signed.extend_from_slice(&request[..1 + r.position()]);
+    let signature = Ours::ed25519_sign(&USER_SEED, &signed);
+    let proof = Proof { signed: signed.clone(), signature };
+    assert_eq!(server.question(), Some(&Question::Login { user: String::from("bob"), key: Ours::ed25519_public(&USER_SEED), proof: Some(proof) }));
+    assert!(server.question().unwrap().signed());
+    assert!(Ours::ed25519_verify(&Ours::ed25519_public(&USER_SEED), &signed, &signature).is_ok());
     assert!(sent(&mut server).is_empty());
     assert_eq!(server.user(), None);
     server.answer(true).unwrap();
@@ -136,7 +154,8 @@ fn a_signed_key_is_asked_about_then_let_in() {
 fn a_key_only_asked_about_gets_pk_ok_then_is_asked_about_signed() {
     let mut server = at(State::Auth);
     feed(&mut server, &publickey("bob", USER_SEED, None)).unwrap();
-    assert!(matches!(server.question(), Some(Question::Login { signed: false, .. })));
+    assert!(matches!(server.question(), Some(Question::Login { proof: None, .. })));
+    assert!(!server.question().unwrap().signed());
     server.answer(true).unwrap();
     let ok = message(USERAUTH_PK_OK, |out| {
         wire::string(out, keys::ED25519.as_bytes());
@@ -145,7 +164,7 @@ fn a_key_only_asked_about_gets_pk_ok_then_is_asked_about_signed() {
     assert_eq!(sent(&mut server), vec![ok]);
     assert_eq!(server.user(), None);
     feed(&mut server, &publickey("bob", USER_SEED, Some((USER_SEED, SESSION)))).unwrap();
-    assert!(matches!(server.question(), Some(Question::Login { signed: true, .. })));
+    assert!(matches!(server.question(), Some(Question::Login { proof: Some(_), .. })));
 }
 
 #[test]
@@ -341,8 +360,12 @@ fn only_exec_once_and_the_rest_refused() {
     feed(&mut server, &request("env", false, &env)).unwrap();
     assert!(sent(&mut server).is_empty());
     feed(&mut server, &request("env", true, &env)).unwrap();
+    // A pty-req not in its form (sshd-3: refused, nothing asked).
     feed(&mut server, &request("pty-req", true, b"")).unwrap();
-    feed(&mut server, &request("shell", true, b"")).unwrap();
+    let mut sftp = Vec::new();
+    wire::string(&mut sftp, b"sftp");
+    feed(&mut server, &request("subsystem", true, &sftp)).unwrap();
+    assert_eq!(server.question(), None);
     assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {}); 3]);
     feed(&mut server, &exec("date")).unwrap();
     server.answer(true).unwrap();
@@ -620,9 +643,14 @@ fn a_new_exchange_the_client_asks_for_holds_our_output_until_newkeys() {
 /// This crate's client against this server, in memory, until the
 /// client is done: the server lets in `USER_SEED`'s key and runs what
 /// `run` does with the command and the input so far.
-fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
+    talk_with(identity(HOST_SEED).into(), user, command, input, run)
+}
+
+/// `talk`, with the host key given: a seed or a signer (sshd-k7).
+fn talk_with<C: Suite, S: Suite>(host: HostKey, user: [u8; 32], command: &str, input: &[u8], mut run: impl FnMut(&mut Server<S>, &[u8])) -> (Client<C>, Server<S>, Vec<u8>) {
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from(command), identity: identity(user), random: [0x61; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x62; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host, random: [0x62; 32] });
     client.write(input);
     client.close_input();
     let mut stdout = Vec::new();
@@ -640,13 +668,24 @@ fn talk<C: Suite, S: Suite>(user: [u8; 32], command: &str, input: &[u8], mut run
         }
         let _ = server.receive(&client.take_output());
         match server.question().cloned() {
-            Some(Question::Login { key, user, .. }) => {
+            Some(Question::Login { key, user, proof }) => {
+                // A real client's proof begins with this connection's
+                // session id, and its signature is the key's (sshd-4).
+                if let Some(proof) = &proof {
+                    let mut id = Vec::new();
+                    wire::string(&mut id, &server.session_id.unwrap());
+                    assert!(proof.signed.starts_with(&id));
+                    assert_eq!(proof.signed[id.len()], USERAUTH_REQUEST);
+                    assert!(S::ed25519_verify(&key, &proof.signed, &proof.signature).is_ok());
+                }
                 let _ = server.answer(user == "bob" && key == Ours::ed25519_public(&USER_SEED));
             }
             Some(Question::Run { command: asked }) => {
                 assert_eq!(asked, command.as_bytes());
                 let _ = server.answer(command != "refused");
             }
+            // Our client asks for a command only.
+            Some(other @ (Question::Terminal { .. } | Question::Shell)) => panic!("our client asked {other:?}"),
             None => {}
         }
         if server.user().is_some() && server.question().is_none() && !server.is_closed() {
@@ -707,7 +746,7 @@ fn session<C: Suite, S: Suite>() {
     let mut liar = identity(OTHER_SEED);
     liar.public = Ours::ed25519_public(&USER_SEED);
     let mut client = Client::<C>::new(Config { user: String::from("bob"), command: String::from("x"), identity: liar, random: [0x63; 32] });
-    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED), random: [0x64; 32] });
+    let mut server = Server::<S>::new(ServerConfig { host: identity(HOST_SEED).into(), random: [0x64; 32] });
     for _ in 0..20 {
         let _ = client.receive(&server.take_output());
         if client.host_key().is_some() {
@@ -729,4 +768,210 @@ fn our_client_and_server() {
 fn our_client_and_server_with_the_audited_suite_on_either_side() {
     session::<crypto::Audited, Ours>();
     session::<Ours, crypto::Audited>();
+}
+
+/// pty-req's fields after want-reply: TERM, the size, the modes.
+fn pty_fields(term: &str, columns: u32, rows: u32, modes: &[u8]) -> Vec<u8> {
+    let mut more = Vec::new();
+    wire::string(&mut more, term.as_bytes());
+    for n in [columns, rows, 640, 480] {
+        wire::u32(&mut more, n);
+    }
+    wire::string(&mut more, modes);
+    more
+}
+
+/// OpenSSH's kind of modes: VINTR 3, ECHO 1, the end.
+const MODES: [u8; 11] = [1, 0, 0, 0, 3, 53, 0, 0, 0, 1, 0];
+
+fn window_change(columns: u32, rows: u32, want_reply: bool) -> Vec<u8> {
+    let mut more = Vec::new();
+    for n in [columns, rows, 0, 0] {
+        wire::u32(&mut more, n);
+    }
+    request("window-change", want_reply, &more)
+}
+
+/// `ssh -t host`: a terminal, then the shell; its size changed twice
+/// and only the last kept; output as a command's.
+#[test]
+fn a_terminal_then_a_shell() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", true, &pty_fields("xterm-256color", 100, 30, &MODES))).unwrap();
+    assert_eq!(
+        server.question(),
+        Some(&Question::Terminal { term: String::from("xterm-256color"), columns: 100, rows: 30, width: 640, height: 480, modes: MODES.to_vec() })
+    );
+    // Nothing more is read until it is answered.
+    feed(&mut server, &request("shell", true, b"")).unwrap();
+    assert!(!server.terminal());
+    server.answer(true).unwrap();
+    assert!(server.terminal());
+    assert_eq!(server.question(), Some(&Question::Shell));
+    server.answer(true).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {}); 2]);
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &window_change(120, 40, false)).unwrap();
+    feed(&mut server, &window_change(132, 43, false)).unwrap();
+    assert!(sent(&mut server).is_empty(), "window-change wants no reply");
+    assert_eq!(server.take_resize(), Some((132, 43, 0, 0)));
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &window_change(80, 24, true)).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {})]);
+    assert_eq!(server.take_resize(), Some((80, 24, 0, 0)));
+    server.write(b"taaj:/> ");
+    assert_eq!(sent(&mut server), vec![data(7, b"taaj:/> ")]);
+    server.exit(0);
+    let sent = sent(&mut server);
+    assert_eq!(sent.first().unwrap(), &to_them(CHANNEL_EOF, 7, |_| {}));
+    assert_eq!(sent.last().unwrap(), &to_them(CHANNEL_CLOSE, 7, |_| {}));
+}
+
+/// A terminal refused: the client is told, nothing is closed, and a
+/// command still runs; its size changes are then refused, not kept.
+#[test]
+fn a_terminal_refused_and_the_session_goes_on() {
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &[]))).unwrap();
+    assert!(matches!(server.question(), Some(Question::Terminal { .. })));
+    server.answer(false).unwrap();
+    assert!(!server.terminal());
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    feed(&mut server, &window_change(100, 30, true)).unwrap();
+    feed(&mut server, &window_change(100, 30, false)).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    assert_eq!(server.take_resize(), None);
+    feed(&mut server, &exec("date")).unwrap();
+    server.answer(true).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_SUCCESS, 7, |_| {})]);
+}
+
+/// pty-req refused without asking: a second one, one after the shell or
+/// a command, a TERM too long or not UTF-8, modes too long or not in
+/// their form. And `shell` refused closes the channel, as `exec` does.
+#[test]
+fn terminal_requests_out_of_place_or_form_and_a_shell_refused() {
+    let refused = |more: Vec<u8>| {
+        let mut server = at(State::Connected);
+        feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+        sent(&mut server);
+        feed(&mut server, &request("pty-req", true, &more)).unwrap();
+        assert_eq!(server.question(), None, "{more:?}");
+        assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {})]);
+    };
+    refused(pty_fields(&"x".repeat(TERM_MAX + 1), 80, 24, &MODES));
+    refused(pty_fields("vt100", 80, 24, &[1, 0, 0]));
+    refused(pty_fields("vt100", 80, 24, &[1, 0, 0, 0, 1]));
+    refused(pty_fields("vt100", 80, 24, &vec![0; MODES_MAX + 1]));
+    let mut bad = Vec::new();
+    wire::string(&mut bad, &[0xff, 0xfe]);
+    bad.extend_from_slice(&pty_fields("", 80, 24, &MODES)[4..]);
+    refused(bad);
+
+    let mut server = at(State::Connected);
+    feed(&mut server, &open("session", 7, 1000, 100)).unwrap();
+    sent(&mut server);
+    feed(&mut server, &request("pty-req", false, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    server.answer(true).unwrap();
+    assert!(sent(&mut server).is_empty(), "no reply wanted");
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    assert_eq!(server.question(), None, "a second pty-req");
+    feed(&mut server, &request("shell", true, b"")).unwrap();
+    server.answer(false).unwrap();
+    assert_eq!(sent(&mut server), vec![to_them(CHANNEL_FAILURE, 7, |_| {}), to_them(CHANNEL_FAILURE, 7, |_| {}), to_them(CHANNEL_CLOSE, 7, |_| {})]);
+    feed(&mut server, &request("pty-req", true, &pty_fields("vt100", 80, 24, &MODES))).unwrap();
+    assert_eq!(server.question(), None, "a pty-req after the shell");
+}
+
+#[test]
+fn modes_and_their_form() {
+    assert!(modes_well_formed(&[]));
+    assert!(modes_well_formed(&[0]));
+    assert!(modes_well_formed(&MODES));
+    assert!(modes_well_formed(&[1, 0, 0, 0, 3, 160, 9]), "160 and up end what can be read");
+    assert!(!modes_well_formed(&[1, 0, 0, 0, 3]), "no end");
+    assert!(!modes_well_formed(&[53, 0, 0]), "an argument cut short");
+}
+
+/// A host key kept elsewhere, as keyd keeps the machine's (sshd-k7): it
+/// signs with `seed`, says `public`, and writes down every message it
+/// was asked to sign. `works` false: it signs nothing (keyd stopped).
+struct Keeper {
+    seed: [u8; 32],
+    public: Option<[u8; 32]>,
+    works: bool,
+    signed: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl HostSigner for Keeper {
+    fn public(&mut self) -> Option<[u8; 32]> {
+        self.public
+    }
+
+    fn sign(&mut self, h: &[u8]) -> Option<[u8; 64]> {
+        self.signed.lock().unwrap().push(h.to_vec());
+        self.works.then(|| Ours::ed25519_sign(&self.seed, h))
+    }
+}
+
+fn keeper(seed: [u8; 32], public: Option<[u8; 32]>, works: bool) -> (HostKey, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+    let signed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keeper = Keeper { seed, public, works, signed: std::sync::Arc::clone(&signed) };
+    (HostKey::Signer(Box::new(keeper)), signed)
+}
+
+/// A signer in place of the seed: the client logs in and runs its
+/// command as with a seed, trusting the signer's key; the signer was
+/// asked to sign exactly once, exactly the exchange hash - which is the
+/// session id, what logind asks keyd about (keyhost-1's Fresh).
+#[test]
+fn a_signer_signs_the_exchange_hash_and_nothing_else() {
+    let (host, signed) = keeper(HOST_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true);
+    let mut done = false;
+    let (client, server, stdout) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |server, _| {
+        if !done {
+            server.write(b"signed elsewhere\n");
+            server.exit(0);
+            done = true;
+        }
+    });
+    assert_eq!(client.error(), None);
+    assert_eq!(client.exit(), Some(&Exit::Status(0)));
+    assert_eq!(stdout, b"signed elsewhere\n");
+    assert_eq!(*signed.lock().unwrap(), vec![server.session_id.unwrap().to_vec()]);
+}
+
+/// A signer that cannot sign, says no key, or signs with another key
+/// than the one it named: the exchange ends with a DISCONNECT the
+/// client reads ("key exchange failed"), never a panic, and the server
+/// has no session id - nothing for logind to find fresh.
+#[test]
+fn a_signer_that_cannot_sign_ends_the_exchange() {
+    let cases = [
+        // keyd stopped: no signature.
+        (HOST_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true, false),
+        // No public key: not even asked to sign.
+        (HOST_SEED, None, false, true),
+        // Signed by another key than the one named.
+        (OTHER_SEED, Some(Ours::ed25519_public(&HOST_SEED)), true, true),
+    ];
+    for (seed, public, asked, works) in cases {
+        let (host, signed) = keeper(seed, public, works);
+        let (client, server, _) = talk_with::<Ours, Ours>(host, USER_SEED, "greet", b"", |_, _| panic!("no session"));
+        assert_eq!(server.error(), Some(&Error::HostKeyFailed));
+        assert_eq!(server.session_id, None);
+        assert!(server.is_closed());
+        match client.error() {
+            Some(Error::Disconnected { reason, text }) => {
+                assert_eq!(*reason, KEY_EXCHANGE_FAILED);
+                assert_eq!(text, "the host key could not sign");
+            }
+            other => panic!("the client saw {other:?}"),
+        }
+        assert_eq!(signed.lock().unwrap().len(), usize::from(asked));
+    }
 }

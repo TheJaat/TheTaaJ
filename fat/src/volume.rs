@@ -132,7 +132,7 @@ pub(crate) fn fat_to_unix(date: u16, time: u16) -> u64 {
 
 /// Seconds since 1970 as a FAT date and time: from 1980 to 2107, the
 /// years FAT has.
-pub(crate) fn unix_to_fat(seconds: u64) -> (u16, u16) {
+pub fn unix_to_fat(seconds: u64) -> (u16, u16) {
     let days = (seconds / 86_400) as i64;
     let rest = seconds % 86_400;
     let z = days + 719_468;
@@ -176,6 +176,9 @@ pub struct Volume<D: Sectors> {
     /// The last chain walked: (first cluster, index, cluster), so reading
     /// a file from start to end does not walk its chain again each time.
     walked: Option<(u32, u32, u32)>,
+    /// New names in small letters get a short name with NT's case flags,
+    /// not a long name (`set_case_flags`).
+    case_flags: bool,
 }
 
 impl<D: Sectors> Volume<D> {
@@ -192,6 +195,7 @@ impl<D: Sectors> Volume<D> {
             keep_fsinfo: false,
             clock: no_clock,
             walked: None,
+            case_flags: false,
         };
         if let Some(at) = layout.fsinfo {
             let mut info = vec![0u8; layout.sector_size as usize];
@@ -214,6 +218,17 @@ impl<D: Sectors> Volume<D> {
     /// Where the time comes from: nanoseconds since 1970.
     pub fn set_clock(&mut self, clock: fn() -> u64) {
         self.clock = clock;
+    }
+
+    /// Names that are short names but for small letters ("kernel.elf")
+    /// written as mtools and Windows write them: the short name, with
+    /// byte 12's case flags, and no long name. Off by default: then such
+    /// a name gets a long name, which every reader understands (the case
+    /// flags are Windows NT's, read by Linux and by this crate too). On
+    /// for tools/esptool (selfbuild-6), whose EFI partitions must be the
+    /// host's mkfs.fat and mcopy's, byte for byte.
+    pub fn set_case_flags(&mut self, on: bool) {
+        self.case_flags = on;
     }
 
     pub fn kind(&self) -> Kind {
@@ -686,17 +701,19 @@ impl<D: Sectors> Volume<D> {
         }
         let existing = self.entries(dir)?;
         let taken = |short: &[u8; 11]| existing.iter().any(|e| &e.short == short);
-        let (short, long) = match name::exact_short(wanted) {
-            Some(short) if !taken(&short) => (short, false),
+        let cased = if self.case_flags { name::cased_short(wanted) } else { None };
+        let (short, long, flags) = match (name::exact_short(wanted), cased) {
+            (Some(short), _) if !taken(&short) => (short, false, 0),
+            (_, Some((short, flags))) if !taken(&short) => (short, false, flags),
             // A short name with nothing lost (fat-short-1): no "~1".
-            _ if name::lossless_short(wanted).is_some_and(|short| !taken(&short)) => (name::lossless_short(wanted).expect("just made"), true),
+            _ if name::lossless_short(wanted).is_some_and(|short| !taken(&short)) => (name::lossless_short(wanted).expect("just made"), true, 0),
             _ => {
                 let (base, ext) = name::short_basis(wanted);
                 let short = (1..1_000_000)
                     .map(|n| name::numbered(&base, &ext, n))
                     .find(|short| !taken(short))
                     .ok_or(Error::Full)?;
-                (short, true)
+                (short, true, 0)
             }
         };
         let mut bytes = Vec::new();
@@ -727,7 +744,9 @@ impl<D: Sectors> Volume<D> {
         if e[0] == DELETED {
             e[0] = 0x05;
         }
-        e[12] = 0; // no NT case flags: the long name says the case
+        // NT's case flags only when asked for and no long name says the
+        // case (set_case_flags); else none.
+        e[12] = flags;
         bytes.extend_from_slice(&e);
         Ok(bytes)
     }
@@ -1520,6 +1539,31 @@ mod tests {
         v.touch("t").unwrap();
         assert_eq!(v.find("t").unwrap().modified(), 1_709_300_000);
         assert_eq!(v.touch("nothing"), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn case_flags_when_asked_for_and_long_names_otherwise() {
+        for flags in [false, true] {
+            let mut v = volume(40_000, Kind::Fat16);
+            v.set_case_flags(flags);
+            v.make_directory("kernel").unwrap();
+            v.write("kernel/kernel.elf", 0, b"elf").unwrap();
+            v.write("kernel/kernel.elf.sig", 0, b"sig").unwrap();
+            v.write("kernel/Mixed.txt", 0, b"mixed").unwrap();
+            assert_eq!(names(&mut v, "kernel"), ["Mixed.txt", "kernel.elf", "kernel.elf.sig"]);
+            assert_eq!(contents(&mut v, "KERNEL/KERNEL.ELF"), b"elf");
+            let elf = v.find("kernel/kernel.elf").unwrap();
+            // A long name takes the slot before the short one.
+            assert_eq!(elf.first_slot == elf.slot, flags, "case flags {flags}");
+            assert_eq!(elf.raw[12], if flags { 0x18 } else { 0 });
+            assert_eq!(v.find("kernel").unwrap().raw[12], if flags { 0x08 } else { 0 });
+            let sig = v.find("kernel/kernel.elf.sig").unwrap();
+            assert!(sig.first_slot < sig.slot, "kernel.elf.sig is no short name either way");
+            // A rename to a name in capitals drops the flags.
+            v.rename("kernel/kernel.elf", "kernel/KERNEL.ELF").unwrap();
+            assert_eq!(v.find("kernel/kernel.elf").unwrap().raw[12], 0);
+            assert_eq!(names(&mut v, "kernel"), ["KERNEL.ELF", "Mixed.txt", "kernel.elf.sig"]);
+        }
     }
 
     #[test]

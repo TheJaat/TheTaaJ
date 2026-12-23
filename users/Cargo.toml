@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 crypto = { path = "../crypto" }
+# The SSH wire reader and key blobs, for logind's proofs and key lists
+# (K185 step 4, logind-1).
+ssh = { path = "../ssh" }

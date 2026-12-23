@@ -235,6 +235,8 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("userdel", "1 users\n* none\n"),
     ("passwd", "1 users\n* none\n"),
     ("users", "* none\n"),
+    // Users' SSH keys (K185, logind-1): `sshkey add|list|remove NAME`.
+    ("sshkey", "1 add list remove\n2 users\n* none\n"),
     // The system's own tools (k267-tools-1): each option as its
     // program's header says, checked against what its parser takes.
     ("top", "-n  how many times, then end\n-d  seconds between looks\n* none\n"),
@@ -674,6 +676,11 @@ mod tests {
         assert_eq!(users("passwd bob "), Vec::<String>::new(), "one name only");
         assert_eq!(users("useradd -"), ["--admin"]);
         assert_eq!(users("useradd "), Vec::<String>::new(), "a new name: nothing to offer");
+        // sshkey (logind-1): what to do, then whose keys; the key line itself
+        // is pasted, not offered.
+        assert_eq!(users("sshkey "), ["add", "list", "remove"]);
+        assert_eq!(users("sshkey list b"), ["bea", "bob"]);
+        assert_eq!(users("sshkey add ann "), Vec::<String>::new());
         assert_eq!(candidates(&context("userdel "), "", &mut Lists), Vec::<String>::new(), "a user's shell: no names");
         assert_eq!(Spec::parse("1 users\n").argument(1), Kind::Users);
         // `WORD ::` with no text says nothing; a later line wins.
