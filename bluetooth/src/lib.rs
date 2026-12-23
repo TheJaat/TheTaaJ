@@ -1008,6 +1008,7 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 }
 
 pub mod l2cap;
+pub mod bonds;
 pub mod le;
 pub mod link;
 pub mod policy;
