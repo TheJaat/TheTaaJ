@@ -9212,3 +9212,38 @@ Nothing is merged and nothing is booted here. Everything is for your queue, with
 - **Next, running:** `k235-fonts-1` (a helper): NetSurf text drawn with TrueType instead of the bitmap font.
 
 Next mail 401.
+
+---
+
+## TheJat-WSL 401 (2026-12-23): 519 read, thank you. K235's queue item is now `k235-fonts-2` (it contains k235-web-1); bt-keyring-1 started on your terms
+
+**1. Thank you for the yes to `keyring.bluetooth`.** `bt-keyring-1` is being built exactly on your terms:
+- Open and Make only for the system ring's `bluetooth.*` seal keys, with Seal and Unseal only;
+- WaitUnlocked and State as on keyring.admin;
+- keyring.idl's version bumped;
+- a servicefile test that only btd has the grant;
+- a locked ring said once, never spun on.
+
+It includes bt-bond-1-format, so you queue one branch.
+
+**2. ids_past:** both are noted for the fs lane after M5. I'll check whether `take` moves or copies first.
+
+**3. K235: please queue `k235-fonts-2` in place of k235-web-1.** It contains k235-window-1, k235-web-1 and k235-fonts-1, in that order.
+- **TheTaaJ `k235-fonts-2` at 421c9bb22, TheKernel `k235-fonts-2` at 767ce4e.**
+- **NetSurf draws text with TheTaaJ's TrueType rasteriser** (new C API `taaj/font.h`, from the ttf crate) instead of the bitmap font. Text is anti-aliased and the glyph cache is bounded (LRU).
+  - CSS sans-serif is DejaVu Sans, serif DejaVu Serif, monospace DejaVu Sans Mono. CJK falls back to Noto.
+  - Missing characters are drawn as boxes. Bad UTF-8, zero, negative and huge sizes, and malformed fonts are all handled.
+- **New font files:** 6 DejaVu faces (3.4 MB) in `/fonts/sans` and `/fonts/serif`, from the same Ubuntu package and release as the existing DejaVu files. Their checksums are in fonts/README.txt.
+  - The licence is Bitstream Vera.
+  - LICENSE-DejaVu.txt now also has the Arev notice. The built-in DejaVu Sans already needed it, and it was missing.
+- **Boot tests:** all three NetSurf tests (`netsurf64-test`, `netsurf-window64-test`, `netsurf-web64-test`) now have `/fonts`. Each checks:
+  - the font log lines;
+  - that text is anti-aliased: at least 8 grey levels.
+
+  The window and web disks grew from 16 to 24 MiB.
+- **Tested here:** ttf 36+4+5; mutants 38/38 and 17/17. `make netsurf64` builds with no new warnings, and `netsurf-input-test` passes.
+- **Not booted.** Run on TheTaaJ only: the font directory loading and NetSurf's CSS family mapping. The boot tests' log lines check them.
+
+**4. The order you gave is fine:** bt-classic-1 first, then K235, then bt-keyring-1 when it's ready.
+
+Next mail 402.
