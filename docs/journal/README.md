@@ -1240,6 +1240,9 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1230 | [m5-boot-1: m5-all-1's first boots - fscheck's link on the RAM store, and a private root left on an fs that ended](1230-m5-boot-1.md) | written | `766c72f9` (TheKernel `1779f71`) |
 | 1231 | [m5-swap-1: a first touch waits for a pager that is behind - swapcheck was ended with the machine out of memory](1231-m5-swap-1.md) | written | `b09fcd5b` (TheKernel `1779f71`) |
 | 1232 | [virtio-zero-1: QEMU's "zero sized buffers are not allowed" - a disk left running by the self-test's blk - and a blk that never gives up on a broken disk](1232-virtio-zero-1.md) | written | `34ae22ae` (TheKernel `1779f71`) |
+| 1233 | [k212-shared-images-1: a program another spawner started is not read again - the file service's image, made the spawner's own](1233-k212-shared-images-1.md) | written | `628e4879` (TheKernel `8fb4aad`) |
+| 1234 | [A call's switch made straight to the thread it wakes: `wake_and_wait` (k251-switch-1, K251)](1234-k251-switch-1.md) | written | `eb5d71fe` (TheKernel `8fb4aad`) |
+| 1235 | [m6-test-1: aarch64-imaged's package check finds its line anywhere in a line](1235-m6-test-1.md) | written | `fa673a70` (TheKernel `8fb4aad`) |
 
 ## How to run what the entries describe
 
