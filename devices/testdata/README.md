@@ -44,3 +44,10 @@ registers Intel's fixed hardware, the MSRs), `_PSS` at 2400, 1800 and
 800 MHz, and a `_PPC` method returning 1:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-pstates.aml --pss 1
+
+For `acpi_pstate`'s T-states (tstates-apply-1): the same processor with
+`_PTC` (both registers the MSRs), `_TSS` at 100, 75, 50 and 25 % of the
+clock (IA32_CLOCK_MODULATION 0, 0x1C, 0x18, 0x14) and a `_TPC` method
+returning 1:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-tstates.aml --tss 1

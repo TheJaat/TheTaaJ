@@ -118,6 +118,17 @@ wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
         ;;
+    throttle_table)
+        # tstates-apply-1: fake-ssdt's _TSS (100, 75, 50, 25 % in
+        # eighths) on an Intel CPU with clock modulation, _TPC 1; and
+        # sixteenths with the extended duty cycle, _TPC 2.
+        python3 -I -c '
+import struct, sys
+def table(first, states):
+    return bytes([first]) + b"".join(struct.pack("<IIII", p, c, 5, 1000) for p, c in states)
+open(sys.argv[1] + "/eighths", "wb").write(table(0x13, [(100, 0), (75, 0x1C), (50, 0x18), (25, 0x14)]))
+open(sys.argv[1] + "/sixteenths", "wb").write(table(0x27, [(100, 0), (93, 0x1F), (50, 0x18), (6, 0x11)]))' "$2"
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1

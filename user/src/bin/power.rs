@@ -183,6 +183,15 @@ struct Firmware {
     /// The speed cap `_TPC` asks for (energy-cap-1): the lowest share
     /// of the processors' limits, in percent - 100 none.
     tstates_cap: u64,
+    /// The T-states' table for the kernel (tstates-apply-1): None with
+    /// no `_TSS`, or why there is none to hand over; the one last
+    /// handed over (or decided on), so each change is told once; and
+    /// whether the kernel holds a table - then it modulates the clock
+    /// to `_TPC`'s state itself, and `_TPC` is no longer part of the
+    /// speed cap (`apply_cap`).
+    tstates_table: Option<KernelTable>,
+    tstates_told: Option<Option<KernelTable>>,
+    tstates_taken: bool,
     /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
     /// none - so a change is told and said once (`apply_cap`).
     cap_told: u64,
@@ -456,6 +465,9 @@ impl Firmware {
             tstates_read: None,
             tstates_due: None,
             tstates_cap: 100,
+            tstates_table: None,
+            tstates_told: None,
+            tstates_taken: false,
             cap_told: 100,
             batteries,
             adapters,
@@ -774,9 +786,12 @@ impl Firmware {
     /// The saver profile is still held for passive cooling as before
     /// (THERMAL_SLOW); the cap is on top of it, a finer ceiling.
     fn apply_cap(&mut self, system: Option<Handle>) {
+        self.apply_throttle(system);
         let zones = self.zones.iter().filter_map(|z| z.cap_said);
         let passive = zones.min();
-        let cap = passive.unwrap_or(100).min(self.tstates_cap).clamp(1, 100);
+        // `_TPC`'s share, unless the kernel modulates the clock to it.
+        let tpc = if self.tstates_taken { 100 } else { self.tstates_cap };
+        let cap = passive.unwrap_or(100).min(tpc).clamp(1, 100);
         if cap == self.cap_told {
             return;
         }
@@ -796,7 +811,7 @@ impl Firmware {
                 } else {
                     // Why: whichever asks for this cap (at least one
                     // does, as it is under 100) - or both alike.
-                    let why = match (passive == Some(cap), self.tstates_cap == cap) {
+                    let why = match (passive == Some(cap), tpc == cap) {
                         (true, true) => "passive cooling and the firmware's throttling limit",
                         (true, false) => "passive cooling",
                         _ => "the firmware's throttling limit (_TPC)",
@@ -811,6 +826,52 @@ impl Firmware {
                 println!("[power] thermal: the kernel did not take the CPU's speed cap of {cap} % ({error:?})");
                 self.cap_told = cap;
             }
+        }
+    }
+
+    /// The T-states handed to the kernel (tstates-apply-1, K157): the
+    /// table and `_TPC` (THROTTLE_STATES), which every CPU then applies
+    /// to its IA32_CLOCK_MODULATION - once per change of what was read
+    /// (a Notify 0x82's new `_TPC` is handed over again). Where there is
+    /// no table to hand over, or the kernel refuses it (no clock
+    /// modulation, a virtual machine), `_TPC` stays a speed cap
+    /// (energy-cap-1), as before; a table the kernel held is taken back
+    /// (an empty one: the full clock).
+    fn apply_throttle(&mut self, system: Option<Handle>) {
+        if self.tstates_told.as_ref() == Some(&self.tstates_table) {
+            return;
+        }
+        let Some(system) = system else { return };
+        self.tstates_told = Some(self.tstates_table.clone());
+        let table = match &self.tstates_table {
+            None => None,
+            Some(Err(why)) => {
+                println!("[power] T-states: not handed to the kernel - {why}; _TPC kept as the CPU's speed cap");
+                None
+            }
+            Some(Ok(t)) => Some(t),
+        };
+        let Some((table, limit)) = table else {
+            if self.tstates_taken {
+                self.tstates_taken = false;
+                if let Err(error) = taaj::throttle_states(system, &[], 0) {
+                    println!("[power] T-states: the kernel did not take its table back ({error:?})");
+                }
+            }
+            return;
+        };
+        let was = self.tstates_taken;
+        self.tstates_taken = false;
+        match taaj::throttle_states(system, table, *limit) {
+            Ok(n) => {
+                self.tstates_taken = true;
+                if !was {
+                    println!("[power] T-states: the kernel took {n} states for every CPU (clock modulation), _TPC {limit} in force - no longer a speed cap");
+                }
+            }
+            Err(taaj::Error::NotFound) => println!("[power] T-states: not handed over - the kernel cannot modulate this CPU's clock (not Intel's clock modulation, or a virtual machine); _TPC kept as the CPU's speed cap"),
+            Err(taaj::Error::AccessDenied) => println!("[power] T-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
+            Err(error) => println!("[power] T-states: the kernel refused them ({error:?}); _TPC kept as the CPU's speed cap"),
         }
     }
 
@@ -2147,9 +2208,10 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
 /// changed says nothing. `why`, when given, goes before it (the
 /// Notify's line).
 fn say_tstates(f: &mut Firmware, why: Option<&str>) {
-    let (text, cap) = tstates_text(f);
+    let (text, cap, table) = tstates_text(f);
     // Kept whether or not the text changed: `apply_cap` hands it over.
     f.tstates_cap = cap;
+    f.tstates_table = table;
     f.tstates_read = Some(taaj::ticks());
     if f.tstates_said.as_deref() == Some(text.as_str()) {
         return;
@@ -2163,20 +2225,28 @@ fn say_tstates(f: &mut Firmware, why: Option<&str>) {
     f.tstates_said = Some(text);
 }
 
-/// What `say_tstates` says, as lines; and the speed cap `_TPC` asks
-/// for (energy-cap-1) - the lowest of the processors', 100 none.
-fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
+/// What `say_tstates` says, as lines; the speed cap `_TPC` asks for
+/// (energy-cap-1) - the lowest of the processors', 100 none; and the
+/// table for the kernel (tstates-apply-1): one for every CPU, so only
+/// where every processor with a `_TSS` has the same one, read whole,
+/// coordinated by the hardware (a software `_TSD` domain needs one
+/// request per domain - a later step, as `_PSD`'s).
+fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelTable>) {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut with = 0;
     let mut cap = 100;
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
+    let mut tables: alloc::vec::Vec<KernelTable> = alloc::vec::Vec::new();
+    let mut unread = false;
+    let mut software = false;
     for path in &cpus {
         match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
                 with += 1;
                 cap = cap.min(states.cap_percent());
+                tables.push(acpi_pstate::throttle_table(&states));
                 if !said.contains(&states) {
                     let _ = writeln!(out, "[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
                     said.push(states);
@@ -2185,15 +2255,18 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
                     None => {}
                     Some(Ok(d)) if d.per_cpu() => {}
                     Some(Ok(d)) => {
+                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
                     }
                     Some(Err(why)) => {
+                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: {why}");
                     }
                 }
             }
             Some(Err(why)) => {
                 with += 1;
+                unread = true;
                 let _ = writeln!(out, "[power] T-states of {path}: could not be read ({why})");
             }
             None => {}
@@ -2202,8 +2275,29 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
     if with > 0 && with < cpus.len() {
         let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
-    (out, cap)
+    (out, cap, kernel_tstates(&tables, unread, software))
 }
+
+/// The one table for every CPU (tstates-apply-1), from the processors'
+/// own: None without any `_TSS`; why not, where one could not be read,
+/// two differ, a domain is coordinated by software, or the first is
+/// not the kernel's to write.
+fn kernel_tstates(tables: &[KernelTable], unread: bool, software: bool) -> Option<KernelTable> {
+    let first = tables.first()?;
+    Some(if unread {
+        Err(alloc::string::String::from("a processor's T-states could not be read"))
+    } else if tables.iter().any(|t| t != first) {
+        Err(alloc::string::String::from("the processors' _TSS differ (one table per CPU is a later step)"))
+    } else if software {
+        Err(alloc::string::String::from("software-coordinated domains (_TSD) - a later step"))
+    } else {
+        first.clone()
+    })
+}
+
+/// A table for the kernel (abi::throttle's entries and the state in
+/// force), or why there is none (tstates-apply-1).
+type KernelTable = Result<(alloc::vec::Vec<u8>, u64), alloc::string::String>;
 
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);

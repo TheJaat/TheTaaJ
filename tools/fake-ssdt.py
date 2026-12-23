@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--pts 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -30,6 +30,12 @@ chooses them by making the table:
               Intel's fixed hardware: the MSRs), _PSS with 2400, 1800 and
               800 MHz (35, 20 and 6 W, 10 us), and _PPC a method returning
               1 (the top state not allowed).
+  \\_SB.CPX0   with --tss 1 (tstates-apply-1, K157) too: _PTC (both
+              registers Intel's fixed hardware), _TSS with 100, 75, 50
+              and 25 % of the clock (IA32_CLOCK_MODULATION 0, 0x1C,
+              0x18, 0x14: bit 4 and the duty cycle in eighths; 4000,
+              3000, 2000 and 1000 mW, 5 us), and _TPC a method returning
+              1 (at most 75 %).
   \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
               stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
               none, so the power test gives it one to see power run it
@@ -222,6 +228,15 @@ def pss_states():
                     for f, p, l, b in states])
 
 
+def tss_states():
+    # tstates-apply-1 (K157's T-states): four throttling states, each
+    # (percent, power mW, latency us, control, status) - the control
+    # IA32_CLOCK_MODULATION's value: bit 4 on, the duty cycle in
+    # eighths in bits 3:1 (0 for the full clock).
+    states = [(100, 4000, 0), (75, 3000, 0x1C), (50, 2000, 0x18), (25, 1000, 0x14)]
+    return package([package([integer(t), integer(p), integer(5), integer(c), integer(c)]) for t, p, c in states])
+
+
 def pct():
     # _PCT: the control and status registers, both Intel's fixed hardware
     # (the MSRs): Register(FFixedHW, 0, 0, 0).
@@ -237,9 +252,9 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, pts=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None):
     sb = b""
-    if cst or pss:
+    if cst or pss or tss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
         if cst:
             cpu += name("_CST", cst_states())
@@ -253,6 +268,10 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             # processor's _PPC (0x80) or _CST (0x81) changed; the host
             # test runs it.
             cpu += method("NTFY", 1, b"\x86" + namestring("\\_SB.CPX0") + ARG0)
+        if tss:
+            # tstates-apply-1: _PTC (the MSRs, as _PCT), _TSS, and _TPC
+            # a method saying 1 - the full clock not allowed.
+            cpu += name("_PTC", pct()) + name("_TSS", tss_states()) + method("_TPC", 0, ret(integer(1)))
         sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
@@ -351,6 +370,8 @@ def main(argv):
             kw["cst"] = int(v)
         elif k == "--pss":
             kw["pss"] = int(v)
+        elif k == "--tss":
+            kw["tss"] = int(v)
         elif k == "--pts":
             kw["pts"] = int(v)
         elif k == "--lid-closes-after":
