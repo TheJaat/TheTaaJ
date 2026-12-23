@@ -467,12 +467,33 @@ struct TimeQuery {
 /// Where the question to a time server goes from: NTP's own port.
 const NTP_FROM: u16 = ntp::PORT;
 
+/// How often the time server that answered is asked again (ntp-slew-1):
+/// a PC's clock drifts some seconds a day; asked each hour, it is a few
+/// hundred ms off at most, which the kernel slews in.
+const TIME_AGAIN: u64 = 3600 * abi::TICKS_PER_SECOND;
+/// After a time server did not answer an ask of its own: tried again
+/// after this, the gap doubling up to TIME_AGAIN.
+const TIME_RETRY_FIRST: u64 = 60 * abi::TICKS_PER_SECOND;
+
+/// The time server kept (ntp-slew-1): the last that answered - DHCP's,
+/// or one `timesync` named - asked again when `next` comes.
+#[derive(Clone, Copy)]
+struct TimeKeep {
+    server: Ipv4,
+    port: u16,
+    next: u64,
+    /// The wait after a failed ask; TIME_RETRY_FIRST again after an answer.
+    gap: u64,
+}
+
 struct Service {
     stack: Stack,
     /// The system with WRITE, to set the clock with (K156); None if init
     /// gave none.
     system: Option<Handle>,
     time: Option<TimeQuery>,
+    /// The time server asked again each hour (ntp-slew-1).
+    time_keep: Option<TimeKeep>,
     /// The name server DHCP named (K30, for K31's lookups); NONE if none.
     dns: Ipv4,
     sockets: [Option<Socket>; SOCKETS],
@@ -887,15 +908,21 @@ impl Service {
                 let Some(said) = ntp::answer(payload, query.sent) else { return };
                 let back = taaj::realtime_ns();
                 let offset = said.offset(query.sent, back);
-                let now_is = (back as i64).saturating_add(offset).max(0) as u64;
-                let set = self.system.map(|system| taaj::clock_set(system, now_is));
+                // Moved, not set (ntp-slew-1): a small offset is slewed by
+                // the kernel - the clock never goes back under a program -
+                // and a large one (the first ask after boot, as a rule)
+                // stepped.
+                let set = self.system.map(|system| taaj::clock_adjust(system, offset));
                 self.time = None;
+                // Kept, and asked again in an hour.
+                self.time_keep = Some(TimeKeep { server: query.server, port: query.port, next: now + TIME_AGAIN, gap: TIME_RETRY_FIRST });
                 let mut message = [0u8; protocol::TIME_SYNC_REPLY];
-                message[0] = if matches!(set, Some(Ok(()))) { protocol::OK } else { protocol::NOT_ALLOWED };
+                message[0] = if matches!(set, Some(Ok(_))) { protocol::OK } else { protocol::NOT_ALLOWED };
                 message[1..9].copy_from_slice(&taaj::realtime_ns().to_le_bytes());
                 message[9..17].copy_from_slice(&offset.to_le_bytes());
                 message[17] = said.stratum;
-                println!("[net] the time from {}:{} (stratum {}): the clock moved {} ms", query.server, query.port, said.stratum, offset / 1_000_000);
+                let how = if matches!(set, Some(Ok(true))) { "slewed" } else { "stepped" };
+                println!("[net] the time from {}:{} (stratum {}): the clock moved {} ms ({how})", query.server, query.port, said.stratum, offset / 1_000_000);
                 if let Some(reply) = query.reply {
                     answer(reply, &message);
                 }
@@ -1003,7 +1030,7 @@ impl Service {
     fn next_timer(&self) -> u64 {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
-        let time = self.time.map(|query| query.deadline);
+        let time = self.time.map(|query| query.deadline).or(self.time_keep.map(|keep| keep.next));
         stack.into_iter().chain(pings).chain(self.retry).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
@@ -1196,6 +1223,20 @@ impl Service {
     /// No answer from the time server in time: asked again, once, then
     /// given up on.
     fn time_tick(&mut self, card: &mut [Nic], now: u64) {
+        // The kept server's hourly ask (ntp-slew-1), when nothing else is
+        // being asked. Refused (a program holds NTP's port): tried again
+        // after the gap.
+        if self.time.is_none() {
+            if let Some(keep) = self.time_keep.filter(|keep| now >= keep.next) {
+                if self.system.is_some() && !self.sockets.iter().flatten().any(|socket| socket.port == NTP_FROM) {
+                    self.time_sync(keep.server, keep.port, None, card, now);
+                }
+                if let Some(keep) = self.time_keep.as_mut() {
+                    keep.next = now + keep.gap;
+                    keep.gap = (keep.gap * 2).min(TIME_AGAIN);
+                }
+            }
+        }
         let Some(query) = self.time else { return };
         if now < query.deadline {
             return;
@@ -2022,6 +2063,7 @@ fn main() -> i64 {
         stuck: false,
         system: taaj::startup_handle(3),
         time: None,
+        time_keep: None,
         link_up: [described.is_some_and(|described| described.link_up), false, false],
         frames_in: [0; CARDS_MAX],
         loss: 0,
