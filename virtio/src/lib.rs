@@ -891,6 +891,12 @@ impl Queue {
         if buffers.is_empty() || buffers.len() > self.free_count as usize {
             return None;
         }
+        // A buffer of length 0 breaks the device for good: QEMU stops
+        // the queue ("zero sized buffers are not allowed") until a reset
+        // (virtio-zero-1). Refused here, whatever the driver.
+        if buffers.iter().any(|buffer| buffer.length == 0) {
+            return None;
+        }
         // Take descriptors off the free list, and fill them.
         let head = self.free_head;
         let mut index = head;
@@ -1025,6 +1031,21 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_of_length_0_is_never_offered() {
+        let layout = Layout::legacy(8);
+        let memory = Memory::new(layout.total);
+        // SAFETY: the test's own memory, as big as the layout.
+        let mut queue = unsafe { Queue::new(memory.0, layout) };
+        let header = Buffer { physical: 0x1000, length: 16, device_writes: false };
+        let empty = Buffer { physical: 0x2000, length: 0, device_writes: true };
+        assert!(queue.submit(&[header, empty]).is_none());
+        // Nothing taken, nothing offered: the ring as it was.
+        assert_eq!(queue.free(), 8);
+        assert_eq!(queue.read16(queue.layout.available + 2), 0);
+        assert!(queue.submit(&[header, Buffer { length: 1, ..empty }]).is_some());
+    }
 
     #[test]
     fn console_slots_are_free_until_the_device_gives_them_back() {

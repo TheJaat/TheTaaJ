@@ -85,8 +85,9 @@ enum Transport {
     /// A modern device on a PCI bus (K81): its queue's notify register,
     /// in the mapped BAR. Its interrupts are MSI-X messages, its pin
     /// (K14, blk-pin-1) - then `isr` is its interrupt status byte, where
-    /// its capability says, read to let the pin down - or none.
-    Notify { notify: *mut u16, isr: Option<*mut u8> },
+    /// its capability says, read to let the pin down - or none. `status`:
+    /// its device status byte, in the common structure (virtio-zero-1).
+    Notify { notify: *mut u16, isr: Option<*mut u8>, status: *mut u8 },
 }
 
 impl Transport {
@@ -120,6 +121,36 @@ impl Transport {
             // area (checked in `start_modern`). A modern device is told
             // which queue by the value: 0.
             Transport::Notify { notify, .. } => unsafe { notify.write_volatile(0u16.to_le()) },
+        }
+    }
+
+    /// The device's status byte (virtio-zero-1): read only when a
+    /// request is late, to see whether the device has given up on it
+    /// (`Disk::give_up_if_dead`).
+    fn status(self) -> u8 {
+        match self {
+            // SAFETY: the device's status port, inside the ports given.
+            Transport::Ports(ports) => unsafe { taaj::port::in8(ports + legacy::STATUS) },
+            // SAFETY: the status register, in the mapped registers.
+            Transport::Memory(registers) => unsafe { Transport::read(registers, mmio::STATUS) as u8 },
+            // SAFETY: the status byte inside the common structure,
+            // inside the BAR (checked in `start_modern`). Volatile: a
+            // question put to the device.
+            Transport::Notify { status, .. } => unsafe { status.read_volatile() },
+        }
+    }
+
+    /// Resets the device: it forgets its queue, and reads and writes
+    /// memory no more (virtio-zero-1: before a driver that gives up on it
+    /// ends - the next one resets it again, and starts over).
+    fn reset(self) {
+        match self {
+            // SAFETY: as for `status`.
+            Transport::Ports(ports) => unsafe { out8(ports + legacy::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Transport::Memory(registers) => unsafe { Transport::write(registers, mmio::STATUS, 0) },
+            // SAFETY: as for `status`.
+            Transport::Notify { status, .. } => unsafe { status.write_volatile(0) },
         }
     }
 
@@ -186,6 +217,9 @@ struct Disk {
     /// while it is in flight.
     depth: usize,
     heads: [Option<u16>; DEPTH_MAX],
+    /// When each slot's request was given to the device, in ticks
+    /// (virtio-zero-1: how late it is, `give_up_if_dead`).
+    started: [u64; DEPTH_MAX],
     /// The device's handle, for clients' memory to be mapped for it
     /// (K80); None if its DMA does not see the caches - its transfers
     /// are then copied through the slots, which are synced.
@@ -257,6 +291,7 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                started: [0; DEPTH_MAX],
                 direct: None,
             })
         }
@@ -324,6 +359,7 @@ impl Disk {
                         modern: true,
                         depth: 1,
                         heads: [None; DEPTH_MAX],
+                        started: [0; DEPTH_MAX],
                         direct: None,
                     });
                 }
@@ -372,6 +408,7 @@ impl Disk {
                 modern: false,
                 depth: 1,
                 heads: [None; DEPTH_MAX],
+                started: [0; DEPTH_MAX],
                 direct: None,
             })
         }
@@ -439,6 +476,14 @@ impl Disk {
         // SAFETY: inside the BAR (just checked), and 2-aligned: the
         // multiplier and offsets the spec allows are even.
         let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
+        // Its status byte, for `give_up_if_dead`: in the common
+        // structure (its length checked here), which `region` found
+        // inside the BAR.
+        if structures.common.length <= modern::common::DEVICE_STATUS {
+            return Err("its common structure has no status byte");
+        }
+        // SAFETY: inside the common structure, inside the BAR (checked).
+        let status = unsafe { bar.add((structures.common.offset + modern::common::DEVICE_STATUS) as usize) };
         // SAFETY: as in `start` - the start of the DMA memory; the device
         // sees the same rings, zeroed, at the addresses it was given.
         let mut queue = unsafe { Queue::modern(memory, given[0].layout) };
@@ -451,7 +496,7 @@ impl Disk {
             .then(|| virtio::block::discard_limits(config.read32(base), config.read32(base + 4), config.read32(base + 8)))
             .flatten();
         Ok(Disk {
-            transport: Transport::Notify { notify, isr },
+            transport: Transport::Notify { notify, isr, status },
             queue,
             memory,
             physical: info.dma_physical,
@@ -464,6 +509,7 @@ impl Disk {
             modern: true,
             depth: 1,
             heads: [None; DEPTH_MAX],
+            started: [0; DEPTH_MAX],
             direct: None,
         })
     }
@@ -501,6 +547,7 @@ impl Disk {
             return block::IO_ERROR; // cannot be: `depth_for` left room
         };
         self.heads[slot] = Some(head);
+        self.started[slot] = taaj::ticks();
         // With EVENT_IDX, only if the device asked (doorbell-1).
         if self.queue.should_notify() {
             self.transport.notify();
@@ -551,6 +598,11 @@ impl Queued for Disk {
     fn finished(&mut self) -> Option<(usize, u8)> {
         let Some((head, _)) = self.queue.take_used() else {
             taaj::device::check_queue("blk", "request", &self.queue);
+            // Nothing back: is the oldest request in flight merely slow,
+            // or will it never come (virtio-zero-1)? The service looks
+            // here at least once a second while any is in flight.
+            let oldest = self.heads.iter().zip(&self.started).filter(|(head, _)| head.is_some()).map(|(_, &at)| at).min();
+            self.give_up_if_dead(oldest);
             return None;
         };
         let Some(slot) = self.heads.iter().position(|&h| h == Some(head)) else {
@@ -623,7 +675,47 @@ fn depth_for(dma_size: u64, queue_size: u16) -> usize {
     data.min(usize::from(queue_size / PER_REQUEST)).clamp(1, DEPTH_MAX)
 }
 
+/// How long a request may be with the device before it is taken to be
+/// lost (virtio-zero-1): 30 s, as Linux's block layer waits by default.
+/// A disk on a busy host can take seconds over a FLUSH (journal entry
+/// 117: over 2 s); none takes this long and still answers.
+const REQUEST_LIMIT: u64 = 30 * abi::TICKS_PER_SECOND;
+/// How late a request must be before the device's status is read: a
+/// read of its registers is an exit to the hypervisor, not made while
+/// requests come back in time.
+const LATE: u64 = abi::TICKS_PER_SECOND;
+
 impl Disk {
+    /// The device will finish nothing more if it says it needs a reset
+    /// (NEEDS_RESET: it found an error in what it was given - QEMU's
+    /// "zero sized buffers are not allowed" is one - and stopped its
+    /// queue), or if a request has been with it for REQUEST_LIMIT.
+    /// Until virtio-zero-1 this driver then waited for ever: a FLUSH
+    /// hung, and with it every client of the disk (tfscrypt's mkvol
+    /// boot). Now it says why, resets the device and ends: what was in
+    /// flight is failed - each client's answer channel closes, "the
+    /// driver stopped" - and init starts the system disk's driver
+    /// afresh, which starts the device over. `oldest`: when the oldest
+    /// request in flight was given to the device, if one is.
+    fn give_up_if_dead(&self, oldest: Option<u64>) {
+        let Some(since) = oldest else { return };
+        let waited = taaj::ticks().saturating_sub(since);
+        if waited < LATE {
+            return;
+        }
+        let status = self.transport.status();
+        let why = if self.modern && virtio::modern::needs_reset(status) {
+            "it says it needs a reset (it found an error in what it was given, and stopped)"
+        } else if waited >= REQUEST_LIMIT {
+            "a request has not come back in 30 s"
+        } else {
+            return;
+        };
+        println!("[blk] the disk will finish nothing more: {why} - status {status:#04x}; the device reset, ending, to be started afresh");
+        self.transport.reset();
+        taaj::exit(taaj::device::DEVICE_BROKEN);
+    }
+
     /// One request to the device, start to finish: the header, the data
     /// buffer if there is one, the status byte - in slot 0's header and
     /// status. Returns a block status. Only with nothing in flight (a
@@ -655,15 +747,26 @@ impl Disk {
 
         // Wait for it to come back. The interrupt count is what makes
         // this safe: one that fires before the wait begins is not lost.
+        // Never for ever (virtio-zero-1): woken at least once a second
+        // to see whether the device has given up (`give_up_if_dead`).
+        let since = taaj::ticks();
         while self.queue.take_used().is_none() {
             taaj::device::check_queue("blk", "request", &self.queue);
+            self.give_up_if_dead(Some(since));
             match self.interrupt {
                 Some(line) => {
-                    if taaj::interrupt_wait(line).is_err() {
-                        return block::IO_ERROR;
+                    match taaj::object_wait_until(&[line], taaj::ticks() + LATE) {
+                        // Pending: taken at once.
+                        Ok(Some(_)) => {
+                            if taaj::interrupt_wait(line).is_err() {
+                                return block::IO_ERROR;
+                            }
+                            // Before the loop looks at the queue again.
+                            self.transport.interrupt_seen();
+                        }
+                        Ok(None) => {}
+                        Err(_) => return block::IO_ERROR,
                     }
-                    // Before the loop looks at the queue again.
-                    self.transport.interrupt_seen();
                 }
                 None => taaj::yield_now(),
             }
@@ -895,5 +998,14 @@ fn main() -> i64 {
     if let Some((granularity, most)) = disk.discard {
         println!("[blk] takes discards: up to {most} sectors each, aligned to {granularity}");
     }
-    block_service::serve_queued(&mut disk, "blk", writers, readers)
+    let code = block_service::serve_queued(&mut disk, "blk", writers, readers);
+    // Reset before ending (virtio-zero-1): a device left running keeps
+    // its queue in the DMA memory, which this driver's end can free (the
+    // kernel's self-test drops it at once). QEMU looks at a running
+    // device's queue when another device starts, not only when told to:
+    // the system disk, left so by the self-test's blk, read a ring that
+    // was no longer one - "zero sized buffers are not allowed" - in most
+    // AArch64 boots, until init's blk reset it again.
+    disk.transport.reset();
+    code
 }

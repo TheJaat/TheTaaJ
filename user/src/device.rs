@@ -207,6 +207,10 @@ pub fn sync_through(memory: Handle, physical: u64, size: u64) {
 
 /// The exit code of a driver whose device broke a virtio queue.
 pub const QUEUE_BROKEN: i64 = 9;
+/// The exit code of a driver whose device will finish nothing more: it
+/// says it needs a reset (virtio's NEEDS_RESET), or a request it was
+/// given has not come back within the driver's limit (virtio-zero-1).
+pub const DEVICE_BROKEN: i64 = 10;
 
 /// Whether this driver has said that its device lied (once a driver).
 static LIES_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
