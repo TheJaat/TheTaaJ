@@ -286,6 +286,20 @@ back = bytes([0x03, 0, 0x00, 0x01, 0, 0x05, 0, 0, 0x05, 8, 3, 0, 0, 0, 0x04, 0, 
 open(sys.argv[1] + "/pair", "wb").write(pair)
 open(sys.argv[1] + "/back", "wb").write(pair + back)' "$2"
         ;;
+    bt_hidp)
+        # bt-classic-hid-1: a keyboard with a descriptor on an
+        # authenticated link, its SDP answer in pieces of 32, every ask
+        # answered (zeros), then two reports; the boot protocol (no
+        # descriptor); Just Works; a virtual cable unplugged.
+        python3 -I -c '
+import sys
+answered = bytes(16)
+reports = bytes([6, 4, 6, 0])
+open(sys.argv[1] + "/report", "wb").write(bytes([0x2 | 0x4 | 0x10]) + answered + reports)
+open(sys.argv[1] + "/boot", "wb").write(bytes([0x2 | 0x10]) + answered + reports)
+open(sys.argv[1] + "/justworks", "wb").write(bytes([0x1 | 0x4]) + answered)
+open(sys.argv[1] + "/unplug", "wb").write(bytes([0x2 | 0x4 | 0x8]) + answered + bytes([6, 4, 0x41, 1, 0x15]) + reports)' "$2"
+        ;;
     bt_le)
         # bt-le-1: the user asks to pair with device 1 (0, its top bits
         # 01), its link up as central (1), a bond from before for device

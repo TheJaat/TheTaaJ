@@ -6,8 +6,14 @@
 //! decoder, terminal bytes. `Host` follows btd's `drive` and `act` step
 //! by step; what it cannot share with btd (a program's loop, its
 //! channels, the ACL credits) it leaves out.
+//!
+//! The classic keyboards' path too (bt-classic-hid-1): `classic::Pairer`
+//! pairing with Secure Simple Pairing, then `hidp::Client` on the link's
+//! channels, as btd's `act_classic`, `classic_out` and `Keyboards`.
 
 use super::*;
+use crate::classic::{self, Pairer};
+use crate::hidp;
 use crate::hogp;
 use crate::l2cap::{Engine, Out as L2Out, Policy};
 use crate::le::{self, Central, Do, Why};
@@ -142,6 +148,77 @@ fn owned(d: Do) -> Said {
     }
 }
 
+/// What the classic pairer asked, owned.
+#[derive(Clone, Debug, PartialEq)]
+enum ClassicSaid {
+    Command(u16, Vec<u8>),
+    Security(u16, Security),
+    Show(u32),
+    Ask,
+    Compare(u32),
+    Connected(u16, crate::Address),
+    Paired(u16, crate::Address, bool),
+    Secured(u16, crate::Address, bool),
+    Failed(crate::Address, classic::Why),
+}
+
+fn classic_owned(d: classic::Do) -> ClassicSaid {
+    match d {
+        classic::Do::Command { opcode, parameters } => ClassicSaid::Command(opcode, parameters.to_vec()),
+        classic::Do::Security { handle, security } => ClassicSaid::Security(handle, security),
+        classic::Do::Show(v) => ClassicSaid::Show(v),
+        classic::Do::Ask => ClassicSaid::Ask,
+        classic::Do::Compare(v) => ClassicSaid::Compare(v),
+        classic::Do::Connected { handle, peer } => ClassicSaid::Connected(handle, peer),
+        classic::Do::Paired { handle, peer, authenticated } => ClassicSaid::Paired(handle, peer, authenticated),
+        classic::Do::Secured { handle, peer, authenticated } => ClassicSaid::Secured(handle, peer, authenticated),
+        classic::Do::Failed { peer, why } => ClassicSaid::Failed(peer, why),
+    }
+}
+
+/// What a classic keyboard's HID profile asked, owned.
+#[derive(Debug)]
+enum HidSaid {
+    Connect(u16),
+    Send(u16, Vec<u8>),
+    Disconnect(u16),
+    NeedsSecurity,
+    Ready { boot: bool, descriptor: Vec<u8>, fallback: Option<hidp::Fallback> },
+    Report(Vec<u8>),
+    Unplugged,
+    Failed(hidp::Why),
+}
+
+fn hid_owned(o: hidp::Out) -> HidSaid {
+    match o {
+        hidp::Out::Connect(psm) => HidSaid::Connect(psm),
+        hidp::Out::Send { cid, payload } => HidSaid::Send(cid, payload.to_vec()),
+        hidp::Out::Disconnect(cid) => HidSaid::Disconnect(cid),
+        hidp::Out::NeedsSecurity(_) => HidSaid::NeedsSecurity,
+        hidp::Out::Ready(k) => HidSaid::Ready { boot: k.boot, descriptor: k.descriptor.to_vec(), fallback: k.fallback },
+        hidp::Out::Report(r) => HidSaid::Report(r.to_vec()),
+        hidp::Out::Unplugged => HidSaid::Unplugged,
+        hidp::Out::Failed(why) => HidSaid::Failed(why),
+    }
+}
+
+/// btd's classic `Board`.
+struct ClassicBoard {
+    handle: u16,
+    peer: crate::Address,
+    client: Box<hidp::Client>,
+    map: Option<Box<Descriptor>>,
+    boot: bool,
+    keyboard: BootKeyboard,
+    decoder: Decoder,
+}
+
+/// A classic link's channel opened or closed (btd's `ChannelNote`).
+enum ChannelNote {
+    Opened { handle: u16, cid: u16, psm: u16, mtu: u16 },
+    Closed { handle: u16, cid: u16, psm: u16 },
+}
+
 /// What a keyboard's client asked, owned.
 enum BoardSaid {
     Send(Vec<u8>),
@@ -205,6 +282,12 @@ struct Host {
     /// What the host's HID client asks of a link (btd: Authenticated);
     /// None: no client is started.
     needs: Option<Security>,
+    /// Classic links, their pairing and keyboards (bt-classic-hid-1).
+    classic: Pairer,
+    classic_links: Vec<u16>,
+    classic_boards: Vec<ClassicBoard>,
+    /// What `bt pair ADDRESS classic` was answered.
+    classic_answers: Vec<ClassicSaid>,
 }
 
 impl Host {
@@ -213,7 +296,11 @@ impl Host {
     }
 
     fn with(devices: [Device; DEVICES]) -> Host {
-        let mut controller = Controller::start(Air::new(Radio::new(devices))).expect("the simulated radio starts");
+        Host::with_classic(devices, CLASSIC_ALL)
+    }
+
+    fn with_classic(devices: [Device; DEVICES], classic: [ClassicDevice; CLASSIC_DEVICES]) -> Host {
+        let mut controller = Controller::start(Air::new(Radio::with_classic(devices, classic))).expect("the simulated radio starts");
         policy::start(&mut controller).expect("its defaults are taken");
         let info = controller.info;
         let central = Central::new(Address { bytes: info.address.0, random: false }, Central::host_config());
@@ -235,6 +322,10 @@ impl Host {
             codes: Vec::new(),
             next_tick: 0,
             needs: Some(Security::Authenticated),
+            classic: Pairer::new(),
+            classic_links: Vec::new(),
+            classic_boards: Vec::new(),
+            classic_answers: Vec::new(),
         };
         // btd: bonded devices reconnected when they advertise.
         let mut said = Vec::new();
@@ -294,6 +385,174 @@ impl Host {
     fn acts(&mut self, said: Vec<Said>) {
         for s in said {
             self.act(s);
+        }
+    }
+
+    /// `bt pair ADDRESS classic`.
+    fn pair_classic(&mut self, peer: crate::Address) -> Result<(), classic::Why> {
+        if self.pairing || self.classic.is_busy() {
+            return Err(classic::Why::Busy);
+        }
+        let now = self.now();
+        let mut said = Vec::new();
+        let result = self.classic.connect(peer, now, &mut |d| said.push(classic_owned(d)));
+        if result.is_ok() {
+            self.pairing = true;
+        }
+        self.classic_acts(said);
+        result
+    }
+
+    fn classic_acts(&mut self, said: Vec<ClassicSaid>) {
+        for s in said {
+            self.act_classic(s);
+        }
+    }
+
+    /// btd's `act_classic`.
+    fn act_classic(&mut self, said: ClassicSaid) {
+        let now = self.now();
+        let info = self.info;
+        match said {
+            ClassicSaid::Command(opcode, p) => self.controller.send(opcode, &p).unwrap(),
+            ClassicSaid::Security(handle, security) => {
+                let queue = &mut self.queue;
+                self.engine.set_security(handle, security, now / 10, &mut |o| Self::put(queue, &info, o));
+                if security == Security::None {
+                    self.end_classic(handle);
+                } else {
+                    self.hid(handle, |c, o| c.security(security, o));
+                }
+            }
+            ClassicSaid::Show(_) | ClassicSaid::Ask | ClassicSaid::Compare(_) => self.classic_answers.push(said),
+            ClassicSaid::Connected(handle, peer) => self.log.push(format!("link {handle:#x} to {peer} (classic): connected, as asked; securing it")),
+            ClassicSaid::Paired(handle, peer, authenticated) | ClassicSaid::Secured(handle, peer, authenticated) => {
+                let paired = matches!(said, ClassicSaid::Paired(..));
+                self.log.push(format!("link {handle:#x}: {} {peer} classic (authenticated {authenticated})", if paired { "paired with" } else { "secured" }));
+                if self.pairing {
+                    self.classic_answers.push(said);
+                }
+                self.pairing = false;
+                let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
+                self.start_classic(handle, peer, security);
+            }
+            ClassicSaid::Failed(peer, why) => {
+                self.log.push(format!("{peer} classic: failed: {why:?}"));
+                if self.pairing {
+                    self.classic_answers.push(said);
+                }
+                self.pairing = false;
+            }
+        }
+    }
+
+    /// btd's `Keyboards::start_classic`.
+    fn start_classic(&mut self, handle: u16, peer: crate::Address, security: Security) {
+        if self.classic_boards.iter().any(|b| b.handle == handle) {
+            return self.hid(handle, |c, o| c.security(security, o));
+        }
+        if self.needs.is_none() {
+            return;
+        }
+        self.classic_boards.push(ClassicBoard {
+            handle,
+            peer,
+            client: Box::new(hidp::Client::new(security)),
+            map: None,
+            boot: false,
+            keyboard: BootKeyboard::new(),
+            decoder: Decoder::new(),
+        });
+        let now = self.now();
+        self.hid(handle, |c, o| c.start(now, o));
+    }
+
+    /// btd's `Keyboards::classic`: the client called, what it says done
+    /// (`classic_out`); a channel L2CAP would not ask for told to it as
+    /// refused; the link closed if it is to be.
+    fn hid(&mut self, handle: u16, call: impl FnOnce(&mut hidp::Client, &mut dyn FnMut(hidp::Out))) {
+        let Some(board) = self.classic_boards.iter_mut().find(|b| b.handle == handle) else { return };
+        let mut said = VecDeque::new();
+        call(&mut board.client, &mut |o| said.push_back(hid_owned(o)));
+        let mut close = None;
+        let info = self.info;
+        let now = self.now();
+        while let Some(s) = said.pop_front() {
+            let Some(board) = self.classic_boards.iter_mut().find(|b| b.handle == handle) else { return };
+            let queue = &mut self.queue;
+            match s {
+                HidSaid::Connect(psm) => {
+                    if self.engine.connect(handle, psm, now / 10, &mut |o| Self::put(queue, &info, o)).is_err() {
+                        self.log.push(format!("link {handle:#x}: a channel to PSM {psm:#x} not asked for"));
+                        board.client.closed(0, psm, now, &mut |o| said.push_back(hid_owned(o)));
+                    }
+                }
+                HidSaid::Send(cid, payload) => {
+                    self.engine.send(handle, cid, &payload, &mut |o| Self::put(queue, &info, o)).unwrap();
+                }
+                HidSaid::Disconnect(cid) => self.engine.disconnect(handle, cid, now / 10, &mut |o| Self::put(queue, &info, o)),
+                HidSaid::NeedsSecurity => {
+                    self.log.push(format!("link {handle:#x}: a keyboard must be paired with a passkey; this one was not: closed, and its bond forgotten (bt pair it again, with a passkey)"));
+                    close = Some(classic::AUTHENTICATION_FAILURE);
+                }
+                HidSaid::Ready { boot: true, fallback, .. } => {
+                    board.boot = true;
+                    self.log.push(format!("link {handle:#x}: a classic keyboard (the boot protocol: {fallback:?}), typing"));
+                }
+                HidSaid::Ready { descriptor, .. } => match Descriptor::parse(&descriptor) {
+                    Ok(d) if d.applications().any(|a| a == hid_report::KEYBOARD) => {
+                        self.log.push(format!("link {handle:#x}: a classic keyboard ({} bytes of report descriptor), typing", descriptor.len()));
+                        board.map = Some(Box::new(d));
+                    }
+                    _ => close = Some(classic::TERMINATED),
+                },
+                HidSaid::Report(report) => {
+                    let boot = if board.boot {
+                        report.get(..8).map(|r| r.try_into().unwrap())
+                    } else {
+                        board.map.as_deref().and_then(|d| hid_report::keyboard(d, &report))
+                    };
+                    let Some(boot) = boot else { continue };
+                    let (screen, codes) = (&mut self.screen, &mut self.codes);
+                    let ClassicBoard { keyboard, decoder, .. } = board;
+                    keyboard.feed(&boot, |code, pressed| press(decoder, screen, codes, true, code, pressed));
+                }
+                HidSaid::Unplugged => {
+                    self.log.push(format!("link {handle:#x}: the device unplugged its virtual cable: closed"));
+                    close = Some(classic::TERMINATED);
+                }
+                HidSaid::Failed(why) => {
+                    self.log.push(format!("link {handle:#x}: the HID profile failed ({why:?}): closed"));
+                    close = Some(classic::TERMINATED);
+                }
+            }
+        }
+        if let Some(reason) = close {
+            if reason == classic::AUTHENTICATION_FAILURE {
+                if let Some(peer) = self.classic_boards.iter().find(|b| b.handle == handle).map(|b| b.peer) {
+                    if self.classic.forget(&peer) {
+                        self.log.push(format!("{peer} classic: its Just Works bond forgotten"));
+                    }
+                }
+            }
+            self.end_classic(handle);
+            self.disconnect(handle, reason);
+        }
+    }
+
+    fn end_classic(&mut self, handle: u16) {
+        let Some(at) = self.classic_boards.iter().position(|b| b.handle == handle) else { return };
+        let mut board = self.classic_boards.remove(at);
+        let (screen, codes) = (&mut self.screen, &mut self.codes);
+        let ClassicBoard { keyboard, decoder, .. } = &mut board;
+        keyboard.let_go(|code, pressed| press(decoder, screen, codes, true, code, pressed));
+    }
+
+    fn channel(&mut self, note: ChannelNote) {
+        let now = self.now();
+        match note {
+            ChannelNote::Opened { handle, cid, psm, mtu } => self.hid(handle, |c, o| c.opened(cid, psm, mtu, now, o)),
+            ChannelNote::Closed { handle, cid, psm } => self.hid(handle, |c, o| c.closed(cid, psm, now, o)),
         }
     }
 
@@ -495,10 +754,26 @@ impl Host {
                     }
                 }
             }
+            let mut classic_said = Vec::new();
+            if self.classic.on_event(&event, now, &mut |d| classic_said.push(classic_owned(d))) {
+                self.acts(said);
+                self.classic_acts(classic_said);
+                continue;
+            }
             match policy::on_event(&mut self.controller, &event) {
                 Act::LinkUp { handle, address, le: true, random, central: is_central } if !self.central.accepts(&address, random, is_central) => {
                     self.log.push(format!("link {handle:#x} to {address}: not asked for, closed"));
                     self.disconnect(handle, le::TERMINATED);
+                }
+                Act::LinkUp { handle, address, le: false, .. } if !self.classic.accepts(&address) => {
+                    self.log.push(format!("link {handle:#x} to {address} (classic): not asked for, closed"));
+                    self.disconnect(handle, classic::TERMINATED);
+                }
+                Act::LinkUp { handle, address, le: false, .. } => {
+                    assert!(self.engine.link_up(handle, false));
+                    self.classic_links.push(handle);
+                    self.log.push(format!("link {handle:#x} to {address} up"));
+                    self.classic.start(handle, &address, now, &mut |d| classic_said.push(classic_owned(d)));
                 }
                 Act::LinkUp { handle, address, le, random, .. } => {
                     assert!(le && self.engine.link_up(handle, le));
@@ -506,26 +781,52 @@ impl Host {
                     self.central.start(handle, &address, random, now, &mut |d| said.push(owned(d)));
                 }
                 Act::ConnectFailed { status } => self.central.connect_failed(status, &mut |d| said.push(owned(d))),
+                Act::ClassicFailed { address, status } => self.classic.connect_failed(&address, status, &mut |d| classic_said.push(classic_owned(d))),
                 Act::LinkDown { handle, reason } => {
                     self.end(handle);
+                    self.end_classic(handle);
+                    self.classic_links.retain(|&h| h != handle);
                     let (queue, info) = (&mut self.queue, self.info);
                     self.engine.link_down(handle, &mut |o| Self::put(queue, &info, o));
                     self.central.link_down(handle, &mut |d| said.push(owned(d)));
+                    self.classic.link_down(handle, &mut |d| classic_said.push(classic_owned(d)));
                     self.log.push(format!("link {handle:#x} down ({reason:#x})"));
+                }
+                Act::Encryption { handle, on, enabled } if self.classic_links.contains(&handle) => {
+                    if enabled != policy::REFRESHED {
+                        self.classic.encryption(handle, if on { 0 } else { 1 }, enabled, &mut |d| classic_said.push(classic_owned(d)));
+                    }
+                    if !on || (enabled != classic::AES_CCM && enabled != policy::REFRESHED) {
+                        let (queue, info) = (&mut self.queue, self.info);
+                        self.engine.set_security(handle, Security::None, now / 10, &mut |o| Self::put(queue, &info, o));
+                        self.end_classic(handle);
+                    }
                 }
                 Act::Encryption { handle, on, .. } => self.central.encryption(handle, on, &mut |d| said.push(owned(d))),
                 _ => {}
             }
             self.acts(said);
+            self.classic_acts(classic_said);
         }
         // Its ACL packets, to L2CAP.
         while let Some(packet) = self.air().acl.pop_front() {
             let mut mine = None;
+            let mut data = None;
+            let mut notes = Vec::new();
             let (queue, info) = (&mut self.queue, self.info);
             self.engine.receive(&packet, now / 10, &mut |o| match o {
                 L2Out::Fixed { handle, cid, payload } => mine = Some((handle, cid, payload.to_vec())),
+                L2Out::Data { handle, cid, payload } => data = Some((handle, cid, payload.to_vec())),
+                L2Out::Opened { handle, cid, psm, mtu } => notes.push(ChannelNote::Opened { handle, cid, psm, mtu }),
+                L2Out::Closed { handle, cid, psm } => notes.push(ChannelNote::Closed { handle, cid, psm }),
                 o => Self::put(queue, &info, o),
             });
+            for note in notes {
+                self.channel(note);
+            }
+            if let Some((handle, cid, payload)) = data {
+                self.hid(handle, |c, o| c.data(cid, &payload, now, o));
+            }
             match mine {
                 Some((handle, CID_SMP, pdu)) => {
                     let mut said = Vec::new();
@@ -552,12 +853,27 @@ impl Host {
             }
             self.board_said(handle, said);
         }
+        for handle in self.classic_boards.iter().map(|b| b.handle).collect::<Vec<_>>() {
+            self.hid(handle, |c, o| c.tick(now, o));
+        }
         if now >= self.next_tick {
             let mut said = Vec::new();
+            let mut classic_said = Vec::new();
+            let mut notes = Vec::new();
             self.central.tick(now, &mut |d| said.push(owned(d)));
+            self.classic.tick(now, &mut |d| classic_said.push(classic_owned(d)));
             let (queue, info) = (&mut self.queue, self.info);
-            self.engine.tick(now / 10, &mut |o| Self::put(queue, &info, o));
+            self.engine.tick(now / 10, &mut |o| {
+                if let L2Out::Closed { handle, cid, psm } = o {
+                    notes.push(ChannelNote::Closed { handle, cid, psm });
+                }
+                Self::put(queue, &info, o)
+            });
             self.acts(said);
+            self.classic_acts(classic_said);
+            for note in notes {
+                self.channel(note);
+            }
             self.next_tick = now + 500;
         }
         // The user, reading what the keyboard shows (a person: once the
@@ -629,11 +945,18 @@ fn the_radio_starts_as_a_controller_and_finds_its_keyboards() {
     let mut names: Vec<_> =
         found.iter().flatten().map(|f| (f.address.0, f.random, f.connectable, f.kind(), String::from_utf8_lossy(f.name()).into_owned())).collect();
     names.sort();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 4, "{names:?}");
     assert_eq!(names[0].0, PASSKEY_KEYBOARD.address.bytes);
     assert_eq!(names[0].4, "TaaJ sim keyboard");
     assert_eq!(names[1].4, "TaaJ JW keyboard");
-    assert!(names.iter().all(|n| n.1 && n.2 && n.3 == Some("keyboard")), "{names:?}");
+    assert!(names[..2].iter().all(|n| n.1 && n.2 && n.3 == Some("keyboard")), "{names:?}");
+    // The classic ones, by inquiry (bt-classic-hid-1): public addresses,
+    // their class a keyboard's, their names in the extended response.
+    assert_eq!(names[2].0, CLASSIC_KEYBOARD.address.0);
+    assert_eq!(names[2].4, "TaaJ classic keyboard");
+    assert_eq!(names[3].4, "TaaJ classic JW keyboard");
+    assert!(names[2..].iter().all(|n| !n.1 && n.3 == Some("keyboard")), "{names:?}");
+    assert!(found.iter().flatten().filter(|f| !f.le).all(|f| f.class == Some(CLASS_KEYBOARD)));
     host.controller.stop_scan().unwrap();
 }
 
@@ -908,6 +1231,123 @@ fn every_character_the_keyboards_type_has_a_key() {
         // new press, but this keyboard sends no key between them.
         assert!(line.windows(2).all(|w| w[0] != w[1]));
     }
+    // The classic lines' "ss" is typed (every key up between: a new
+    // press), as the classic tests' screens show.
+    for line in [CLASSIC_TYPED, CLASSIC_JUST_WORKS_TYPED] {
+        assert!(line.iter().all(|&c| usage(c).is_some()), "{:?}", String::from_utf8_lossy(line));
+    }
     assert_eq!(report(TYPED, 0), [0, 0, 0x08, 0, 0, 0, 0, 0]);
     assert_eq!(report(TYPED, 1), [0; 8]);
+}
+
+// The classic keyboards (bt-classic-hid-1).
+
+const C: usize = 0;
+const CJW: usize = 1;
+
+#[test]
+fn the_classic_keyboard_pairs_with_the_passkey_shown_and_types_in_the_report_protocol() {
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
+    // The host showed six digits; the keyboard's user typed them.
+    let [ClassicSaid::Show(shown), ClassicSaid::Paired(_, peer, true)] = host.classic_answers[..] else { panic!("{:?}", host.classic_answers) };
+    assert_eq!(peer, CLASSIC_KEYBOARD.address);
+    assert!(host.noted(|n| matches!(n, Note::ClassicPasskey { device: C, value } if *value == shown)));
+    assert!(host.noted(|n| matches!(n, Note::ClassicPaired { device: C, authenticated: true })));
+    assert!(host.noted(|n| matches!(n, Note::ClassicEncrypted { device: C })));
+    let bond = *host.classic.bonds().next().unwrap();
+    assert!(bond.authenticated && bond.peer == CLASSIC_KEYBOARD.address);
+    // SDP in pieces; the HID channels after it, both granted.
+    assert!(host.run_until(10_000, |h| h.screen.ends_with(b"\n")), "{:?}", host.log);
+    host.run(2 * REPORT_GAP_MS);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
+    assert!(host.noted(|n| matches!(n, Note::ClassicSdp { device: C, offset: SDP_PIECE })), "{:?}", host.notes);
+    for psm in [l2cap::PSM_SDP, l2cap::PSM_HID_CONTROL, l2cap::PSM_HID_INTERRUPT] {
+        assert!(host.noted(|n| matches!(n, Note::ClassicChannel { device: C, psm: p, result: 0 } if *p == psm)), "{psm:#x}");
+    }
+    assert!(host.noted(|n| matches!(n, Note::ClassicClosed { device: C, psm: l2cap::PSM_SDP })), "SDP's channel closed after");
+    assert!(host.said(&format!("a classic keyboard ({} bytes of report descriptor), typing", REPORT_MAP.len())), "{:?}", host.log);
+    assert!(!host.noted(|n| matches!(n, Note::ClassicProtocol { .. })), "the report protocol: nothing set");
+    assert_eq!(host.codes.len(), 2 * CLASSIC_TYPED.len());
+    assert!(host.codes.chunks(2).all(|c| c[0].1 && !c[1].1 && c[0].0 == c[1].0));
+    // It stays, typing nothing more.
+    host.run(10_000);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
+    assert!(host.air().radio.classic_linked(C));
+    let air = host.air();
+    assert_eq!(air.completed, air.sent);
+}
+
+#[test]
+fn a_classic_keyboard_without_sdp_types_in_the_boot_protocol() {
+    let mute = ClassicDevice { sdp: false, ..CLASSIC_KEYBOARD };
+    let mut host = Host::with_classic(ALL, [mute, CLASSIC_JUST_WORKS]);
+    host.pair_classic(mute.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"\n")), "{:?}", host.log);
+    host.run(2 * REPORT_GAP_MS);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
+    assert!(host.noted(|n| matches!(n, Note::ClassicChannel { device: C, psm: l2cap::PSM_SDP, result: 2 })));
+    assert!(host.said("a classic keyboard (the boot protocol: Some(Closed)), typing"), "{:?}", host.log);
+    assert!(host.noted(|n| matches!(n, Note::ClassicProtocol { device: C, boot: true })));
+}
+
+#[test]
+fn the_classic_just_works_keyboard_is_closed_its_bond_forgotten_and_its_own_channel_refused() {
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_JUST_WORKS.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")), "{:?}", host.log);
+    assert!(matches!(host.classic_answers[..], [ClassicSaid::Paired(_, _, false)]), "nothing shown or asked: {:?}", host.classic_answers);
+    assert!(host.said("its Just Works bond forgotten"), "{:?}", host.log);
+    assert_eq!(host.classic.bonds().count(), 0);
+    assert!(host.run_until(5_000, |h| h.noted(|n| matches!(n, Note::ClassicDisconnected { device: CJW, reason: classic::AUTHENTICATION_FAILURE }))));
+    // SDP was read; no HID channel was asked for.
+    assert!(host.noted(|n| matches!(n, Note::ClassicChannel { device: CJW, psm: l2cap::PSM_SDP, result: 0 })));
+    assert!(!host.noted(|n| matches!(n, Note::ClassicChannel { psm: l2cap::PSM_HID_CONTROL | l2cap::PSM_HID_INTERRUPT, .. })));
+    // It asked for its own interrupt channel and typed: refused, dropped.
+    assert!(host.noted(|n| matches!(n, Note::ClassicRefused { device: CJW, psm: l2cap::PSM_HID_INTERRUPT, result: l2cap::RESULT_PSM_NOT_SUPPORTED })), "{:?}", host.notes);
+    assert!(host.noted(|n| matches!(n, Note::ClassicTyping { device: CJW })));
+    assert!(host.engine.counts.dropped > 0);
+    host.run(10_000);
+    assert!(host.screen.is_empty() && host.codes.is_empty(), "{:?}", String::from_utf8_lossy(&host.screen));
+}
+
+#[test]
+fn le_keyboards_then_the_classic_one_as_the_boot_test_does() {
+    let mut host = Host::new();
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.screen.ends_with(b"\n")));
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-again-ok\n")), "{:?}", host.log);
+    host.pair(JUST_WORKS_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("its Just Works bond forgotten")), "{:?}", host.log);
+    host.run(2_000);
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?} {:?}", host.log, String::from_utf8_lossy(&host.screen));
+    host.run(5_000);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\necho bt-classic-ok\n");
+    assert_eq!(host.central.bonds().count(), 1);
+    assert_eq!(host.classic.bonds().count(), 1);
+}
+
+#[test]
+fn a_classic_address_nobody_has_is_paged_until_the_pairer_gives_up() {
+    let mut host = Host::new();
+    let nobody = crate::Address([9, 9, 9, 9, 9, 9]);
+    host.pair_classic(nobody).unwrap();
+    assert!(host.run_until(classic::TIMEOUT_MS + 2_000, |h| h.said("failed")), "{:?}", host.log);
+    assert!(matches!(host.classic_answers.last(), Some(ClassicSaid::Failed(_, classic::Why::TimedOut))), "{:?}", host.classic_answers);
+    host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
+}
+
+#[test]
+fn the_hid_record_is_read_as_a_keyboards() {
+    let mut record = [0u8; 256];
+    let n = hid_record(&CLASSIC_KEYBOARD, &mut record);
+    let hid = crate::sdp::HidRecord::find(&record[..n]).unwrap().unwrap();
+    assert_eq!((hid.control, hid.interrupt), (Some(l2cap::PSM_HID_CONTROL), Some(l2cap::PSM_HID_INTERRUPT)));
+    assert_eq!(hid.descriptor, Some(REPORT_MAP));
+    assert!(hid.boot_device && hid.virtual_cable && hid.reconnect_initiate && hid.offers_keyboard());
+    assert_eq!(hid.name, Some(&b"TaaJ classic keyboard"[..]));
+    assert!(n > SDP_PIECE, "answered in more than one piece");
 }

@@ -168,6 +168,29 @@ pub enum Note {
     Dropped { device: usize, handle: u16 },
     /// Reported to a host that scans.
     Advertised { device: usize },
+    // A classic keyboard's (bt-classic-hid-1); `device` is its place in
+    // `CLASSIC_ALL`.
+    ClassicConnected { device: usize, handle: u16 },
+    /// The host was given these digits to show; the keyboard's user
+    /// types them.
+    ClassicPasskey { device: usize, value: u32 },
+    ClassicPaired { device: usize, authenticated: bool },
+    ClassicPairingFailed { device: usize, reason: u8 },
+    /// The host gave a key it does not have.
+    ClassicWrongKey { device: usize },
+    ClassicEncrypted { device: usize },
+    /// The host asked for a channel to `psm`: the result it was given.
+    ClassicChannel { device: usize, psm: u16, result: u16 },
+    ClassicOpen { device: usize, psm: u16 },
+    ClassicClosed { device: usize, psm: u16 },
+    /// The host refused the channel the keyboard asked for.
+    ClassicRefused { device: usize, psm: u16, result: u16 },
+    /// A piece of its SDP record sent, from `offset`.
+    ClassicSdp { device: usize, offset: usize },
+    ClassicProtocol { device: usize, boot: bool },
+    ClassicTyping { device: usize },
+    ClassicTyped { device: usize, reports: u32 },
+    ClassicDisconnected { device: usize, reason: u8 },
 }
 
 /// What the radio says.
@@ -300,6 +323,9 @@ struct Keyboard {
 /// The radio and its keyboards.
 pub struct Radio {
     keyboards: [Keyboard; DEVICES],
+    classic: [ClassicKeyboard; CLASSIC_DEVICES],
+    /// A Create Connection paging an address nobody here has.
+    paging: Option<crate::Address>,
     /// An LE Create Connection waiting for a device that is not there.
     connecting: Option<Address>,
     next_handle: u16,
@@ -424,8 +450,15 @@ fn report(line: &[u8], n: u32) -> [u8; 8] {
 
 impl Radio {
     pub fn new(devices: [Device; DEVICES]) -> Radio {
+        Self::with_classic(devices, CLASSIC_ALL)
+    }
+
+    /// With these classic keyboards (bt-classic-hid-1).
+    pub fn with_classic(devices: [Device; DEVICES], classic: [ClassicDevice; CLASSIC_DEVICES]) -> Radio {
         Radio {
             keyboards: devices.map(|device| Keyboard { device, link: None, bond: None, went: false, advertise_at: 0, reported: false }),
+            classic: classic.map(ClassicKeyboard::new),
+            paging: None,
             connecting: None,
             next_handle: FIRST_HANDLE,
             scanning: false,
@@ -449,7 +482,6 @@ impl Radio {
 
     /// One HCI command from the host: its opcode, length, parameters.
     pub fn command(&mut self, bytes: &[u8], now: u64, random: &mut dyn FnMut(&mut [u8]), out: &mut dyn FnMut(Out)) {
-        let _ = random;
         if bytes.len() < 3 || usize::from(bytes[2]) != bytes.len() - 3 {
             return; // no command: a controller drops it
         }
@@ -460,6 +492,10 @@ impl Radio {
                 for k in self.keyboards.iter_mut() {
                     k.link = None;
                 }
+                for k in self.classic.iter_mut() {
+                    k.link = None;
+                }
+                self.paging = None;
                 self.connecting = None;
                 self.scanning = false;
                 complete(opcode, 0, &[], out);
@@ -468,8 +504,9 @@ impl Radio {
                 let [m0, m1] = MANUFACTURER.to_le_bytes();
                 complete(opcode, 0, &[HCI_VERSION, 0x01, 0x00, HCI_VERSION, m0, m1, 0x01, 0x00], out);
             }
-            // LE (byte 4 bit 6), no BR/EDR (bit 5).
-            op::READ_LOCAL_FEATURES => complete(opcode, 0, &[0, 0, 0, 0, 0x60, 0, 0, 0], out),
+            // LE (byte 4 bit 6), BR/EDR too (bit 5 clear), Secure Simple
+            // Pairing (byte 6 bit 3).
+            op::READ_LOCAL_FEATURES => complete(opcode, 0, &[0, 0, 0, 0, 0x40, 0, 0x08, 0], out),
             op::READ_BD_ADDR => complete(opcode, 0, &RADIO_ADDRESS, out),
             op::READ_BUFFER_SIZE => complete(opcode, 0, &[0xFD, 0x03, 0, 8, 0, 0, 0], out),
             op::LE_READ_BUFFER_SIZE => complete(opcode, 0, &[LE_ACL_LENGTH, 0, LE_ACL_PACKETS], out),
@@ -485,11 +522,6 @@ impl Radio {
                 self.scanning = on;
                 self.advertise(now, out);
             }
-            // Classic inquiry: nobody here is classic.
-            op::INQUIRY => {
-                status(opcode, 0, out);
-                event(ev::INQUIRY_COMPLETE, &[0], out);
-            }
             op::LE_CREATE_CONNECTION => self.create_connection(p, now, out),
             op::LE_CREATE_CONNECTION_CANCEL => match self.connecting.take() {
                 Some(peer) => {
@@ -501,6 +533,9 @@ impl Radio {
             op::LE_ENABLE_ENCRYPTION => self.enable_encryption(p, now, out),
             op::DISCONNECT => {
                 let handle = p.get(..2).map_or(0, |h| u16::from_le_bytes([h[0], h[1]]) & 0x0FFF);
+                if self.classic_disconnect(handle, p.get(2).copied().unwrap_or(0), out) {
+                    return;
+                }
                 match self.by_handle(handle) {
                     Some(at) => {
                         status(opcode, 0, out);
@@ -515,6 +550,8 @@ impl Radio {
                 }
             }
             op::LE_LONG_TERM_KEY_REQUEST_NEGATIVE_REPLY => complete(opcode, 0, p.get(..2).unwrap_or(&[0, 0]), out),
+            // Classic links and their pairing, inquiry (bt-classic-hid-1).
+            _ if self.classic_command(opcode, p, now, random, out) => {}
             // Everything else (the event masks, scan parameters, LE host
             // support, scan enable): done.
             _ => complete(opcode, 0, &[], out),
@@ -640,7 +677,12 @@ impl Radio {
         // Every packet the host sends is taken off its hands.
         let [h0, h1] = handle.to_le_bytes();
         event(ev::NUMBER_OF_COMPLETED_PACKETS, &[1, h0, h1, 1, 0], out);
-        let Some(at) = self.by_handle(handle) else { return };
+        let Some(at) = self.by_handle(handle) else {
+            if let Some(at) = self.classic_by_handle(handle) {
+                self.classic_acl(at, bytes, now, out);
+            }
+            return;
+        };
         let mut frame = [0u8; 4 + l2cap::FRAME_MAX];
         let length = {
             let Some(link) = self.keyboards[at].link.as_mut() else { return };
@@ -687,6 +729,7 @@ impl Radio {
             self.type_on(at, now, out);
             self.go_away(at, now, out);
         }
+        self.classic_tick(now, out);
         self.advertise(now, out);
     }
 
@@ -1013,6 +1056,11 @@ fn advertise(device: &Device, out: &mut dyn FnMut(Out)) {
     p[11 + n] = (-48i8) as u8;
     event(ev::LE_META, &p[..12 + n], out);
 }
+
+#[path = "sim_classic.rs"]
+mod bredr;
+pub use bredr::{hid_record, ClassicDevice, CLASSIC_ALL, CLASSIC_DEVICES, CLASSIC_JUST_WORKS, CLASSIC_JUST_WORKS_TYPED, CLASSIC_KEYBOARD, CLASSIC_TYPED, CLASS_KEYBOARD, PASSKEY_TYPING_MS, SDP_PIECE};
+use bredr::ClassicKeyboard;
 
 #[cfg(test)]
 #[path = "sim_tests.rs"]

@@ -11,6 +11,10 @@
 //! C2:54:61:61:4A:01, which shows a passkey and types once paired, goes
 //! away and comes back; and C2:54:61:61:4A:02, Just Works only, which
 //! types as soon as it is encrypted (and must never be listened to).
+//! Behind it too, two classic keyboards (bt-classic-hid-1): 00:54:61:61:4A:03,
+//! which types the passkey the host shows and then its line over the HID
+//! profile, and 00:54:61:61:4A:04, Just Works only, which opens its own
+//! interrupt channel to the host and types (and must be refused).
 //! What a keyboard does is said on the log: `[btsim] passkey NNNNNN` is
 //! the six digits it "shows", for the test to type at `bt pair`'s prompt.
 //! The lines it types are not said: the test looks for the shell's.
@@ -164,7 +168,38 @@ impl Said<'_> {
             }
             Note::Advertised { device: d } if quiet(self.connections, d) => {}
             Note::Advertised { device: d } => println!("[btsim] keyboard {}: advertising", device(d)),
+            note => classic_note(note),
         }
+    }
+}
+
+/// A classic keyboard's note, said (bt-classic-hid-1).
+fn classic_note(note: Note) {
+    let device = |d: usize| sim::CLASSIC_ALL[d].address;
+    match note {
+        Note::ClassicConnected { device: d, handle } => println!("[btsim] classic keyboard {}: connected, link {handle:#x}", device(d)),
+        Note::ClassicPasskey { device: d, value } => println!("[btsim] classic keyboard {}: types the passkey {value:06} the host shows", device(d)),
+        Note::ClassicPaired { device: d, authenticated } => println!(
+            "[btsim] classic keyboard {}: paired ({}), bonded",
+            device(d),
+            if authenticated { "passkey entry, key type 8" } else { "Just Works, key type 7" }
+        ),
+        Note::ClassicPairingFailed { device: d, reason } => println!("[btsim] classic keyboard {}: its pairing failed ({reason:#04x})", device(d)),
+        Note::ClassicWrongKey { device: d } => println!("[btsim] classic keyboard {}: given a key it does not have: refused", device(d)),
+        Note::ClassicEncrypted { device: d } => println!("[btsim] classic keyboard {}: encrypted (AES-CCM, 16 bytes)", device(d)),
+        Note::ClassicChannel { device: d, psm, result: 0 } => println!("[btsim] classic keyboard {}: the host asked for PSM {psm:#06x}: granted", device(d)),
+        Note::ClassicChannel { device: d, psm, result } => println!("[btsim] classic keyboard {}: the host asked for PSM {psm:#06x}: refused ({result})", device(d)),
+        Note::ClassicOpen { device: d, psm } => println!("[btsim] classic keyboard {}: channel to PSM {psm:#06x} open", device(d)),
+        Note::ClassicClosed { device: d, psm } => println!("[btsim] classic keyboard {}: channel to PSM {psm:#06x} closed by the host", device(d)),
+        Note::ClassicRefused { device: d, psm, result } => {
+            println!("[btsim] classic keyboard {}: its own channel to PSM {psm:#06x} refused by the host ({result})", device(d))
+        }
+        Note::ClassicSdp { device: d, offset } => println!("[btsim] classic keyboard {}: its SDP record sent from byte {offset}", device(d)),
+        Note::ClassicProtocol { device: d, boot } => println!("[btsim] classic keyboard {}: the {} protocol set", device(d), if boot { "boot" } else { "report" }),
+        Note::ClassicTyping { device: d } => println!("[btsim] classic keyboard {}: typing its line", device(d)),
+        Note::ClassicTyped { device: d, reports } => println!("[btsim] classic keyboard {}: typed ({reports} reports)", device(d)),
+        Note::ClassicDisconnected { device: d, reason } => println!("[btsim] classic keyboard {}: the host closed the link ({reason:#04x})", device(d)),
+        _ => {}
     }
 }
 
@@ -184,10 +219,12 @@ fn main() -> i64 {
     let mut connections = [0u32; sim::DEVICES];
     let mut radio = Box::new(Radio::default());
     println!(
-        "[btsim] a simulated Bluetooth radio {} (the kernel's `btsim`): keyboards {} (shows a passkey) and {} (Just Works only)",
+        "[btsim] a simulated Bluetooth radio {} (the kernel's `btsim`): keyboards {} (shows a passkey) and {} (Just Works only); classic keyboards {} (types the passkey shown) and {} (Just Works only)",
         bluetooth::Address(sim::RADIO_ADDRESS),
         address(&sim::PASSKEY_KEYBOARD.address),
-        address(&sim::JUST_WORKS_KEYBOARD.address)
+        address(&sim::JUST_WORKS_KEYBOARD.address),
+        sim::CLASSIC_KEYBOARD.address,
+        sim::CLASSIC_JUST_WORKS.address
     );
     let nonce = (taaj::ticks() as u32) | 1;
     btd.send(&link::Message::Hello { nonce });

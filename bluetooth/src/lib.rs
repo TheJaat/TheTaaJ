@@ -1038,6 +1038,7 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
 }
 
 pub mod att;
+pub mod hidp;
 pub mod hogp;
 pub mod l2cap;
 pub mod classic;
