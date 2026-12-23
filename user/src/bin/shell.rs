@@ -2053,7 +2053,10 @@ impl Shell {
 
     fn mem(&self) {
         let Some(info) = self.system_info() else { return };
-        let mib = |frames: u64| frames * 4096 / (1024 * 1024);
+        // A frame is a page, whatever its size on this CPU (K161: 16 or
+        // 64 KiB on some AArch64 kernels, K205).
+        let page = taaj::page_size();
+        let mib = |frames: u64| frames * page / (1024 * 1024);
         let used = info.frames_total - info.frames_free;
         say!(
             self,
@@ -2449,8 +2452,14 @@ impl Shell {
         let alone = taaj::monotonic_ns().saturating_sub(started);
 
         // 3-7. Requests the driver must refuse without touching memory.
-        let small = memory(4096, READ | WRITE).ok_or("no memory")?;
-        check(refused(disk.raw(&request(READ_MANY, 0, 16), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
+        // One page, and one sector more than it holds (K161): a memory
+        // object is made in whole pages, so with 16 or 64 KiB pages
+        // (K205) the 4 KiB asked for before held the 16 sectors asked,
+        // and the driver was right to take it.
+        let page = taaj::page_size();
+        let small = memory(page, READ | WRITE).ok_or("no memory")?;
+        let past_it = (page / SECTOR as u64 + 1).min(u64::from(SECTORS_MAX)) as u32;
+        check(refused(disk.raw(&request(READ_MANY, 0, past_it), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
         let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
         check(refused(disk.raw(&request(READ_MANY, 0, 8), Some(theirs)), BAD_REQUEST), "a channel was accepted as memory")?;
         let _ = taaj::close(ours);
