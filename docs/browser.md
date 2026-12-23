@@ -142,7 +142,16 @@ Two follow-ups, each waiting on a TheJat-WSL branch (mailbox 17). Neither is bui
 1. `libnsfb` on a TheTaaJ window (pixels, keys, pointer); NetSurf's
    libraries built with TheTaaJ's libc - host first, then on TheTaaJ.
 2. `file:` pages: the engine laid out and drawn, scrolling, links.
-3. `https:` through TheTaaJ's TLS; images through `image`.
+3. `https:` through TheTaaJ's TLS; images through `image`. Done by
+   k235-web-1: three C shims in libc over the crates, each host-tested -
+   `taaj/tls.h` (the `tls` crate's client; the chain always checked up
+   to `/etc/tls`'s certificates, for the host's name, with no call that
+   skips it), `taaj/http.h` (the `http` crate's answer reader: chunks,
+   lengths, gzip and deflate) and `taaj/image.h` (the `image` crate's
+   PNG and JPEG, at most 8192 pixels a side and 16 megapixels) - and
+   NetSurf's http/https fetcher and image/png, image/jpeg handler over
+   them (`ports/netsurf/taaj-fetch.c`, `taaj-image.c`). A certificate
+   refused is NetSurf's error page, never its "proceed anyway".
 4. Fonts through `ttf`; text beyond ASCII.
 5. A boot test: a local page loaded, a link followed, the screen's
    pixels checked (as the GUI tests do).

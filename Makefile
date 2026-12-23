@@ -2995,13 +2995,13 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
-	cd http && cargo test
+	cd http && cargo test --features c
 	cd cookies && cargo test
 	cd gitwire && cargo test
 	cd mail && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
-	cd tls && cargo test --features audited
+	cd tls && cargo test --features audited,c
 	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
@@ -3013,7 +3013,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd crypto && TAAJ_CRYPTO_HW=portable cargo test --release --features c,audited --test vectors --test differential
 	cd gfx && cargo test
 	cd ttf && cargo test
-	cd image && cargo test --release
+	cd image && cargo test --release --features c
 	cd gui && cargo test
 	cd racecheck && cargo test
 	cd speech && cargo test --release
@@ -5183,6 +5183,27 @@ netsurf-window64-test: iso64 netsurf64 netsurf-input-test tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/netsurf-window-test.sh $(ISO64_IMG) $(NETSURF_WINDOW64_LOG).disk $(NETSURF_WINDOW64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
 	@echo "netsurf-window64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf on the web (k235-web-1, K235 step 3): http: and https: fetched
+# over TheTaaJ's own TCP and TLS 1.3 (ports/netsurf/taaj-fetch.c, over
+# libc's taaj/tls.h and taaj/http.h), PNG and JPEG drawn by the image
+# crate (taaj-image.c, over taaj/image.h). netsurf-web64-test boots to
+# it: a page with a PNG and a JPEG from a server on this host, over http
+# and over https with a test CA the test makes and puts only on its own
+# disk; their pixels checked on QEMU's screen; two bad pictures refused;
+# and a certificate for another name refused, NetSurf's error page shown
+# (kernel64/scripts/netsurf-web-test.sh, netsurf-web-host.py,
+# netsurf-web-check.py). The shims' own tests are host tests: tls's
+# tests/c.rs, image's and http's src/c.rs (kernel64-test runs them).
+NETSURF_WEB64_LOG = $(BUILD_DIR)/netsurf-web64.log
+.PHONY: netsurf-web64-test
+netsurf-web64-test: iso64 netsurf64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/netsurf-web-test.sh $(ISO64_IMG) $(NETSURF_WEB64_LOG).disk $(NETSURF_WEB64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf-web64-test passed"
 else
 	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
@@ -8117,6 +8138,7 @@ TEST64_PARTS = \
 	cwindow64-test \
 	netsurf64-test \
 	netsurf-window64-test \
+	netsurf-web64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

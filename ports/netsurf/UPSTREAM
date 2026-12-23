@@ -46,6 +46,12 @@ with each library's own Makefile and then NetSurf's:
                        - netsurf/content/fetch.c includes the curl
                          fetcher's header only with curl, as its other
                          uses are: without curl there is no <curl/curl.h>
+                       - with WITH_TAAJ (Makefile.config): fetch.c
+                         registers TheTaaJ's http: and https: fetcher
+                         (fetch_taaj_register) and image.c its PNG and
+                         JPEG handler (nstaajimage_init); the fetchers'
+                         and images' Makefiles build them when
+                         NETSURF_USE_TAAJ is YES (k235-web-1)
   taaj-input.h         a TheTaaJ window's events as libnsfb's: the
                        Linux key codes the window gives to libnsfb's
                        (SDL 1.2's) key codes, the buttons, the wheel, a
@@ -53,10 +59,26 @@ with each library's own Makefile and then NetSurf's:
                        libnsfb/src/surface/taaj_input.h; a header of
                        its own so that the host can check it
   taaj-input-test.c    that check, on the host (make netsurf-input-test)
+  taaj-fetch.c         http: and https: (k235-web-1), copied into the tree
+                       as netsurf/content/fetchers/taaj_http.c: libc's
+                       sockets, TLS 1.3 by libc's taaj/tls.h (the tls
+                       crate; the server's certificate always checked
+                       up to /etc/tls, for the host's name) and the
+                       answer read by taaj/http.h (the http crate:
+                       chunks, lengths, gzip and deflate undone). In
+                       place of curl's fetcher; a certificate refused
+                       is NetSurf's error page, with no "proceed"
+  taaj-image.c         image/png and image/jpeg (k235-web-1), copied as
+                       netsurf/content/handlers/image/taaj_image.c:
+                       decoded by libc's taaj/image.h (the image crate),
+                       at most 8192 pixels a side and 16 megapixels; a
+                       broken or larger picture is shown as broken
   Makefile.config      NetSurf's Makefile told what TheTaaJ has (copied
                        to netsurf/Makefile.config, which NetSurf reads
-                       after its defaults): no curl or OpenSSL, BMP and
-                       GIF the only images, no JavaScript, SVG, PDF or
+                       after its defaults): TheTaaJ's fetcher and
+                       PNG and JPEG (NETSURF_USE_TAAJ, WITH_TAAJ), no
+                       curl, OpenSSL, libpng or libjpeg, BMP and GIF by
+                       NetSurf's own libraries, no JavaScript, SVG, PDF or
                        video, the font built in, resources in
                        /share/netsurf, the fixed testament
 

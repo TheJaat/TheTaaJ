@@ -59,6 +59,11 @@ lint user --target "$USER_A64" $(for bin in ${USER_A64_BINS:?run it as make unsa
 unset RUSTC_BOOTSTRAP
 # The crypto crate with its C names (K176) and the audited libraries (K177): their pointers are its unsafe.
 lint crypto --features c,audited
+# The C names of tls, image and http (k235-web-1: taaj/tls.h, taaj/image.h,
+# taaj/http.h in libc): their pointers are their unsafe.
+lint tls --lib --features c
+lint image --lib --features c
+lint http --lib --features c
 for dir in kernel/abi heap virtio taajfs fileserver net tls pkg gui gfx input lineedit console ahci nvme usb e1000 rtl8168 registry acpi; do
     [ -f "$dir/Cargo.toml" ] && lint "$dir" --lib
 done

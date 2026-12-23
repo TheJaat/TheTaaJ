@@ -13,6 +13,9 @@
 
 extern crate alloc;
 
+/// The C names (taaj/http.h, k235-web-1).
+#[cfg(feature = "c")]
+pub mod c;
 pub mod client;
 pub mod form;
 pub mod redirect;

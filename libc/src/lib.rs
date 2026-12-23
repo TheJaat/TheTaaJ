@@ -101,6 +101,9 @@ extern crate alloc;
 // TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
 // rest, include/taaj/crypto.h) are in libc.a with it.
 extern crate crypto as _;
+// k235-web-1: the C names of taaj/tls.h, taaj/image.h and taaj/http.h.
+extern crate http as _;
+extern crate image as _;
 
 pub mod descriptors;
 pub mod dynamic;
@@ -139,6 +142,10 @@ pub mod fsquery;
 pub mod xattr;
 /// taaj/window.h: windows for C programs (c-window-1).
 pub mod window;
+/// taaj/tls.h's two calls that need the machine: the trust's loading
+/// from a directory, and a client with the clock's time and the
+/// kernel's random bytes (k235-web-1; the rest are the tls crate's).
+pub mod tls_trust;
 /// taaj/keys.h: the kernel's signing key, kept by keyd, for C programs
 /// (kernel-keyring-1).
 pub mod keys;

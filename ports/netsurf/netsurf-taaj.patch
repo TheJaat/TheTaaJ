@@ -586,7 +586,7 @@ diff -ruN a/libnsfb/src/surface/taaj.c b/libnsfb/src/surface/taaj.c
 diff -ruN a/netsurf/content/fetch.c b/netsurf/content/fetch.c
 --- a/netsurf/content/fetch.c
 +++ b/netsurf/content/fetch.c
-@@ -54,7 +54,12 @@
+@@ -54,9 +54,19 @@
  #include "content/fetchers.h"
  #include "content/fetchers/resource.h"
  #include "content/fetchers/about/about.h"
@@ -598,7 +598,80 @@ diff -ruN a/netsurf/content/fetch.c b/netsurf/content/fetch.c
 +#endif
  #include "content/fetchers/data.h"
  #include "content/fetchers/file/file.h"
++#ifdef WITH_TAAJ
++/* TheTaaJ (ports/netsurf/taaj-fetch.c, copied as fetchers/taaj_http.c):
++ * http: and https: over TheTaaJ's own TCP and TLS, in curl's place. */
++nserror fetch_taaj_register(void);
++#endif
  #include "javascript/fetcher.h"
+ #include "content/urldb.h"
+ 
+@@ -291,6 +301,12 @@
+ 	if (ret != NSERROR_OK) {
+ 		return ret;
+ 	}
++#endif
++#ifdef WITH_TAAJ
++	ret = fetch_taaj_register();
++	if (ret != NSERROR_OK) {
++		return ret;
++	}
+ #endif
+ 
+ 	ret = fetch_data_register();
+diff -ruN a/netsurf/content/fetchers/Makefile b/netsurf/content/fetchers/Makefile
+--- a/netsurf/content/fetchers/Makefile
++++ b/netsurf/content/fetchers/Makefile
+@@ -3,6 +3,8 @@
+ S_FETCHERS_YES := data.c resource.c
+ S_FETCHERS_NO :=
+ S_FETCHERS_$(NETSURF_USE_CURL) += curl.c
++# TheTaaJ's http: and https: (ports/netsurf/taaj-fetch.c)
++S_FETCHERS_$(NETSURF_USE_TAAJ) += taaj_http.c
+ 
+ S_FETCHERS := $(addprefix fetchers/,$(S_FETCHERS_YES))
+ 
+diff -ruN a/netsurf/content/handlers/image/Makefile b/netsurf/content/handlers/image/Makefile
+--- a/netsurf/content/handlers/image/Makefile
++++ b/netsurf/content/handlers/image/Makefile
+@@ -10,6 +10,8 @@
+ S_IMAGE_$(NETSURF_USE_JPEGXL) += jpegxl.c
+ S_IMAGE_$(NETSURF_USE_ROSPRITE) += nssprite.c
+ S_IMAGE_$(NETSURF_USE_PNG) += png.c
++# TheTaaJ's PNG and JPEG (ports/netsurf/taaj-image.c)
++S_IMAGE_$(NETSURF_USE_TAAJ) += taaj_image.c
+ S_IMAGE_$(NETSURF_USE_NSSVG) += svg.c
+ S_IMAGE_$(NETSURF_USE_RSVG) += rsvg$(RSVG_API).c
+ S_IMAGE_$(NETSURF_USE_VIDEO) += video.c
+diff -ruN a/netsurf/content/handlers/image/image.c b/netsurf/content/handlers/image/image.c
+--- a/netsurf/content/handlers/image/image.c
++++ b/netsurf/content/handlers/image/image.c
+@@ -40,6 +40,11 @@
+ #include "image/webp.h"
+ #include "image/image.h"
+ 
++#ifdef WITH_TAAJ
++/* TheTaaJ (ports/netsurf/taaj-image.c, copied as taaj_image.c). */
++nserror nstaajimage_init(void);
++#endif
++
+ /**
+  * Initialise image content handlers
+  *
+@@ -78,6 +83,13 @@
+ 	if (error != NSERROR_OK)
+ 		return error;
+ #endif
++
++#ifdef WITH_TAAJ
++	/* TheTaaJ's PNG and JPEG (ports/netsurf/taaj-image.c). */
++	error = nstaajimage_init();
++	if (error != NSERROR_OK)
++		return error;
++#endif
+ 
+ #ifdef WITH_PNG
+ 	error = nspng_init();
 diff -ruN a/netsurf/frontends/framebuffer/gui.c b/netsurf/frontends/framebuffer/gui.c
 --- a/netsurf/frontends/framebuffer/gui.c
 +++ b/netsurf/frontends/framebuffer/gui.c
