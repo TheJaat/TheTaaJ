@@ -166,7 +166,13 @@ struct Service {
     crash_in: u64,
     /// The groups whose frames are taken (K36).
     groups: alloc::vec::Vec<[u8; nic::ADDRESS]>,
+    /// The longest frame the card hands over: FRAME_MAX, or JOINED_MAX
+    /// for a card that joins segments (K228 step 3, OFFLOAD_JOINED).
+    longest: usize,
 }
+
+// A joined frame fits one record of a listener's ring (K228 step 3).
+const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::JOINED_MAX);
 
 /// Sends one whole frame a client gave, from its pieces or its ring.
 /// True if it was the frame the driver is to die in (K82, CRASH): it is
@@ -206,7 +212,7 @@ impl Service {
     fn arrived(&mut self, frame: Option<&[u8]>, checked: bool, address: &[u8; nic::ADDRESS]) {
         self.stats.received += 1;
         match frame {
-            Some(frame) if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) => {
+            Some(frame) if (nic::FRAME_MIN..=self.longest).contains(&frame.len()) => {
                 if nic::for_us(frame, address) || frame.get(..nic::ADDRESS).is_some_and(|to| self.groups.iter().any(|group| to == group)) {
                     self.pass_on(frame, checked);
                 } else {
@@ -226,7 +232,14 @@ impl Service {
             return;
         };
         let to = listener.who;
-        if let Some(rings) = self.rings.iter_mut().flatten().find(|r| r.who == to) {
+        let rings = self.rings.iter_mut().flatten().find(|r| r.who == to);
+        // A joined segment (K228 step 3) goes only through the rings: in
+        // messages a frame is FRAME_MAX at most.
+        if rings.is_none() && frame.len() > nic::FRAME_MAX {
+            self.stats.dropped += 1;
+            return;
+        }
+        if let Some(rings) = rings {
             let tag = if checked { nic::RING_CHECKED } else { 0 };
             let outcome = match rings.frames_in.push(tag, &[frame]) {
                 Ok(()) if rings.frames_in.wake_needed() => match crate::send(to, &[nic::RING_READY], &[]) {
@@ -236,8 +249,9 @@ impl Service {
                 },
                 Ok(()) => Ok(()),
                 Err(ring::Error::Full) => Err(Error::QueueFull),
-                // Too long cannot be (FRAME_MAX here); broken: the
-                // listener's mistake, and the end of it.
+                // Too long cannot be (JOINED_MAX at most here, which a
+                // record holds); broken: the listener's mistake, and the
+                // end of it.
                 Err(_) => Err(Error::PeerClosed),
             };
             match outcome {
@@ -454,6 +468,7 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         from_ring: alloc::vec![0; Hint::SIZE + if card.offloads() & nic::OFFLOAD_SEGMENT_LARGE != 0 { nic::SEGMENTED_LARGE } else { nic::SEGMENTED_MAX }],
         crash_in: 0,
         groups: alloc::vec::Vec::new(),
+        longest: if card.offloads() & nic::OFFLOAD_JOINED != 0 { nic::JOINED_MAX } else { nic::FRAME_MAX },
     };
     let address = card.address();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];

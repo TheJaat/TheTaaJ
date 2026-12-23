@@ -3191,7 +3191,9 @@ mod tests {
     /// A sends to B through a card that cuts segments (K58) - large ones
     /// if `large` (K228 step 2): what A hands it is cut here as a card
     /// would, and B gets every byte. The longest frame A handed the card.
-    fn through_a_card_that_cuts(large: bool) -> usize {
+    /// With `joined` (K228 step 3), B's card hands B each segment whole
+    /// and checked, as a host that joins what it passes on (GRO) does.
+    fn through_a_card_that_cuts(large: bool, joined: bool) -> usize {
         let config = |mac, address| Config { mac, address, prefix: 24, gateway: Ipv4::NONE };
         let (mut a, mut b) = (Stack::new(config(OUR_MAC, OURS)), Stack::new(config(PEER_MAC, PEER)));
         a.set_offloads(Offloads { checksum: true, segment: true, large });
@@ -3212,6 +3214,11 @@ mod tests {
                     assert_eq!(usize::from(u16::from_be_bytes([frame[IP_AT + 2], frame[IP_AT + 3]])), frame.len() - IP_AT);
                 }
                 let frames = match hint {
+                    Some(hint) if hint.segment != 0 && joined => {
+                        cut += 1;
+                        assert!(matches!(b.receive_checked(&frame, true, now, &mut to_a), Received::Handled));
+                        std::vec![]
+                    }
                     Some(hint) if hint.segment != 0 => {
                         cut += 1;
                         assert_eq!(usize::from(hint.segment), 1448, "cut at the other side's MSS, less the timestamps (K35)");
@@ -3256,15 +3263,25 @@ mod tests {
 
     #[test]
     fn segments_the_card_cuts_up_carry_the_same_bytes() {
-        let longest = through_a_card_that_cuts(false);
+        let longest = through_a_card_that_cuts(false, false);
         assert!(longest <= SEGMENTED_MAX, "{longest}");
     }
 
     #[test]
     fn large_segments_for_a_card_that_takes_them_carry_the_same_bytes() {
         // K228 step 2: longer than SEGMENTED_MAX, never past SEGMENTED_LARGE.
-        let longest = through_a_card_that_cuts(true);
+        let longest = through_a_card_that_cuts(true, false);
         assert!(longest > SEGMENTED_MAX && longest <= SEGMENTED_LARGE, "{longest}");
+    }
+
+    #[test]
+    fn segments_joined_by_the_card_are_taken_whole() {
+        // K228 step 3: the receiving card hands over each 16 KiB segment
+        // whole, and each 64 KiB one - longer than a frame, checked.
+        for large in [false, true] {
+            let longest = through_a_card_that_cuts(large, true);
+            assert!(longest > FRAME_MAX, "{longest}");
+        }
     }
 
     #[test]

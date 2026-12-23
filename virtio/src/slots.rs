@@ -323,10 +323,10 @@ mod tests {
                         let mut total = 0;
                         for run in &runs[..found] {
                             assert!(run.count >= 1 && run.first + run.count <= count);
-                            for slot in run.first..run.first + run.count {
-                                assert!(model[slot], "slot {slot} taken twice");
+                            for (slot, free) in model.iter_mut().enumerate().skip(run.first).take(run.count) {
+                                assert!(*free, "slot {slot} taken twice");
                                 assert!(mask.has(slot));
-                                model[slot] = false;
+                                *free = false;
                             }
                             total += run.count;
                         }

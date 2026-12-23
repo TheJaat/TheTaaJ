@@ -824,7 +824,8 @@ impl Service {
             Err(_) => (taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]),
         };
         let mut out = [0u8; dhcp::MESSAGE_MAX];
-        let mut frame = [0u8; abi::nic::FRAME_MAX];
+        // Room for a joined segment (K228 step 3), on the heap.
+        let mut frame = alloc::vec![0u8; abi::nic::JOINED_MAX];
         let mut offered: Option<(Ipv4, Ipv4)> = None;
         let mut discovers = 0;
         for _ in 0..6 {
@@ -2077,11 +2078,16 @@ fn main() -> i64 {
         service.stack.set_offloads(offloads_of(first, offloads));
     }
     if offloads != 0 {
-        let does = [(abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"), (abi::nic::OFFLOAD_CHECKED, "checks them"), (abi::nic::OFFLOAD_SEGMENT, "cuts segments")];
-        let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();
         // (Of up to 64 KiB through the rings, K228 step 2.)
         let large = service.stack.offloads_on(0).large;
-        println!("[net] the card {}{}", said.join(", "), if large { " of up to 64 KiB" } else { "" });
+        let does = [
+            (abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"),
+            (abi::nic::OFFLOAD_CHECKED, "checks them"),
+            (abi::nic::OFFLOAD_SEGMENT, if large { "cuts segments of up to 64 KiB" } else { "cuts segments" }),
+            (abi::nic::OFFLOAD_JOINED, "joins segments coming in"),
+        ];
+        let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();
+        println!("[net] the card {}", said.join(", "));
     }
 
     // An address (K30): the network's, or the fixed one - once there is
@@ -2166,7 +2172,9 @@ fn main() -> i64 {
         service.stack.enable_ipv6(on, taaj::ticks() * MS_PER_TICK);
     }
 
-    let mut frame = [0u8; abi::nic::FRAME_MAX];
+    // A frame from a card: up to JOINED_MAX from one that joins
+    // segments (K228 step 3) - on the heap, not the stack.
+    let mut frame = alloc::vec![0u8; abi::nic::JOINED_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Ok(port) = taaj::port_create() else {
         println!("[net] no port to wait on");

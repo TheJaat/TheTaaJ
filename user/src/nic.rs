@@ -456,8 +456,11 @@ impl Frames {
     }
 
     /// As `next_until`, and whether the card checked the frame's
-    /// checksums and found them right (K58: CHECKED).
-    pub fn next_checked_until(&mut self, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
+    /// checksums and found them right (K58: CHECKED). Into `frame`, of
+    /// any length: through the rings a frame as long as it holds - up to
+    /// JOINED_MAX from a card that joins segments (K228 step 3), longer
+    /// ones skipped; through messages FRAME_MAX at most.
+    pub fn next_checked_until(&mut self, frame: &mut [u8], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let assembler = match &mut self.way {
             Way::Messages(assembler) => assembler,
@@ -472,8 +475,10 @@ impl Frames {
             // (A frame too long is the driver's mistake, not a frame.)
             if let (Fed::Frame(whole), _, checked) = assembler.feed_with(&message[..n]) {
                 if whole.len() <= nic::FRAME_MAX {
-                    frame[..whole.len()].copy_from_slice(whole);
-                    return Ok(Some((whole.len(), checked)));
+                    if let Some(room) = frame.get_mut(..whole.len()) {
+                        room.copy_from_slice(whole);
+                        return Ok(Some((whole.len(), checked)));
+                    }
                 }
             }
         }
@@ -483,13 +488,14 @@ impl Frames {
 /// The next frame from the ring (K54), waiting until `deadline` for the
 /// doorbell if there is none. PeerClosed: the driver has gone - or its
 /// ring is not to be trusted, which comes to the same: listen again.
-fn next_from_ring(frames_in: &mut Consumer, channel: Handle, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
+fn next_from_ring(frames_in: &mut Consumer, channel: Handle, frame: &mut [u8], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
     let mut doorbell = [0u8; 8];
     loop {
         match frames_in.next(frame) {
             Ok(Some((tag, length))) => return Ok(Some((length, tag & nic::RING_CHECKED != 0))),
             Ok(None) => {}
-            // (Longer than a frame: the driver's mistake, skipped.)
+            // (Longer than the room: the driver's mistake, or a joined
+            // segment for a listener with a frame's room - skipped.)
             Err(ring::Error::TooLong) => continue,
             Err(_) => return Err(Error::PeerClosed),
         }

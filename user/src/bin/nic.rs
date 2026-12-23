@@ -29,11 +29,14 @@
 //!
 //!   0x00000  the receive queue: descriptors and rings
 //!   0x08000  the transmit queue
-//!   0x10000  32 receive buffers of 2048 bytes
-//!   0x20000  256 transmit buffers of 2048 bytes, side by side
+//!   0x10000  256 receive buffers of 2048 bytes
+//!   0x90000  256 transmit buffers of 2048 bytes, side by side
 //!
 //! Each receive buffer is one frame, with virtio's ten-byte note in
-//! front of it (`virtio::net::HEADER_SIZE`). A frame to send, with its
+//! front of it (`virtio::net::HEADER_SIZE`) - or, with merged buffers
+//! (MRG_RXBUF, K228 step 3), part of one: a TCP segment the host joined
+//! from many (GUEST_TSO4) takes up to 33, and is joined here into one
+//! frame of up to JOINED_MAX bytes (`virtio::merge`). A frame to send, with its
 //! note, takes as many transmit buffers as it needs - up to 33 for a
 //! 64 KiB segment the card cuts up (K228 step 2) - and goes to the card
 //! as one descriptor when they are side by side (`virtio::slots`).
@@ -50,6 +53,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::nic;
 use abi::{MmioDeviceInfo, PciDeviceInfo};
 #[cfg(target_arch = "x86_64")]
@@ -58,6 +63,7 @@ use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
 use virtio::modern::{self, Given, Mapped, Registers as _, Structures, Wanted, Wiring};
 use virtio::net::{self, HEADER_SIZE, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
+use virtio::merge::{Joiner, Step};
 use virtio::slots::{self, Mask, Run, Slots};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
@@ -68,7 +74,12 @@ const QUEUE_AREA: usize = 0x8000;
 const RECEIVE_QUEUE: usize = 0;
 const TRANSMIT_QUEUE: usize = QUEUE_AREA;
 const BUFFER: usize = 2048;
-const RECEIVE_BUFFERS: usize = 32;
+/// 256 (K228 step 3; 32 before): with merged buffers a joined segment
+/// takes up to 33, and the card waits for buffers enough before it hands
+/// one over - so several, and the small frames between them, fit. The
+/// card's queue holds 256 (QEMU's least); a smaller one is offered what
+/// it holds.
+const RECEIVE_BUFFERS: usize = 256;
 /// 256 (K228 step 2; 64 in step 1, 16 since K58): a segment the card
 /// cuts up (TSO) of up to SEGMENTED_LARGE bytes takes 33 of them, so
 /// seven such are in the card at once - as step 1's 64 held seven of
@@ -198,12 +209,12 @@ impl Registers {
 /// Which descriptor carries which buffer: descriptors are given out by
 /// the queue as it pleases, and the card names a finished buffer by its
 /// descriptor.
-struct Carried([u8; DESCRIPTORS_MAX]);
+struct Carried([u16; DESCRIPTORS_MAX]);
 
 impl Carried {
     fn set(&mut self, descriptor: u16, buffer: usize) {
         if let Some(slot) = self.0.get_mut(descriptor as usize) {
-            *slot = buffer as u8;
+            *slot = buffer as u16;
         }
     }
 
@@ -234,8 +245,13 @@ struct Card {
     address: [u8; nic::ADDRESS],
     link_up: bool,
     /// The bytes before each frame: HEADER_SIZE on a legacy card,
-    /// HEADER_SIZE_MODERN on a modern one.
+    /// HEADER_SIZE_MODERN on a modern one - or with merged buffers.
     header: usize,
+    /// A frame received in several buffers (K228 step 3), as they come
+    /// back, and the room it is joined in (JOINED_MAX bytes, on the heap:
+    /// not on a stack, nor moved with the card).
+    joiner: Joiner,
+    joined: alloc::boxed::Box<[u8]>,
 }
 
 impl Card {
@@ -257,6 +273,10 @@ impl Card {
             }
         }
         let status = u16::from(registers.config(net::CONFIG_STATUS)) | u16::from(registers.config(net::CONFIG_STATUS + 1)) << 8;
+        // Merged buffers (K228 step 3) put `num_buffers` in the header on
+        // the legacy interface too.
+        let merged = accepted & net::FEATURE_MRG_RXBUF != 0;
+        let header = if merged { HEADER_SIZE_MODERN } else { header };
         let mut card = Card {
             registers,
             receive,
@@ -270,6 +290,8 @@ impl Card {
             address,
             link_up: net::link_up(accepted, status),
             header,
+            joiner: Joiner::new(header, merged, RECEIVE_BUFFERS as u16),
+            joined: alloc::vec![0u8; nic::JOINED_MAX].into_boxed_slice(),
         };
         // Sent frames are looked for when a buffer is wanted, not when
         // the card says so: no interrupt needed for them.
@@ -526,8 +548,9 @@ impl Card {
         }
     }
 
-    /// Every frame the card has handed over, to `pass`; its buffer
-    /// offered again.
+    /// Every frame the card has handed over, to `pass` - a frame in
+    /// merged buffers (K228 step 3) joined first; each buffer offered
+    /// again once its bytes are passed on or kept.
     fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         let mut offered = false;
         while let Some((descriptor, length)) = self.receive.take_used() {
@@ -537,18 +560,27 @@ impl Card {
             // handed it back and does not touch it until it is offered
             // again, below.
             let filled = unsafe { core::slice::from_raw_parts_mut(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
-            // The note's flags (K58): checked by the card, or - from
-            // another guest of the same host - its checksum still to be
-            // finished, here, which makes it checked too.
-            let flags = filled.first().copied().unwrap_or(0);
-            let mut checked = self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_DATA_VALID != 0;
-            if self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_NEEDS_CSUM != 0 && length >= self.header {
-                let field = |at: usize| u16::from_le_bytes([filled[at], filled[at + 1]]);
-                let hint = nic::Hint { checksum_start: field(net::HEADER_CSUM_START), checksum_offset: field(net::HEADER_CSUM_OFFSET), segment: 0 };
-                checked = hint.finish(&mut filled[self.header..]);
+            match self.joiner.feed(filled, &mut self.joined) {
+                // One buffer, one frame: as it is, after virtio's note
+                // (`feed` saw that it is at least that long).
+                Step::Single => {
+                    let (note, frame) = filled.split_at_mut(self.header);
+                    let checked = checked(self.accepted, note, frame);
+                    pass(Some(frame), checked);
+                }
+                // Joined: its first buffer's note says what it is.
+                Step::Joined(length) => {
+                    let mut note = [0u8; HEADER_SIZE_MODERN];
+                    note[..self.joiner.note().len()].copy_from_slice(self.joiner.note());
+                    let frame = &mut self.joined[..length];
+                    let checked = checked(self.accepted, &note[..self.header], frame);
+                    pass(Some(frame), checked);
+                }
+                Step::More => {}
+                // Shorter than the note, too long, or more buffers than
+                // there are: no frame.
+                Step::Dropped => pass(None, false),
             }
-            // After virtio's note; shorter than the note is no frame.
-            pass(filled.get(self.header..).map(|frame| &*frame), checked);
             self.offer(buffer);
             offered = true;
         }
@@ -673,6 +705,24 @@ impl Card {
     }
 }
 
+/// Whether a frame received was checked (K58), from its note's flags:
+/// by the card, or - from another guest of the same host, or a segment
+/// the host joined - its checksum still to be finished, here, which
+/// makes it checked too.
+fn checked(accepted: u32, note: &[u8], frame: &mut [u8]) -> bool {
+    if accepted & net::FEATURE_GUEST_CSUM == 0 {
+        return false;
+    }
+    let flags = note.first().copied().unwrap_or(0);
+    match note.get(net::HEADER_CSUM_START..net::HEADER_CSUM_OFFSET + 2) {
+        Some(&[a, b, c, d]) if flags & net::FLAG_NEEDS_CSUM != 0 => {
+            let hint = nic::Hint { checksum_start: u16::from_le_bytes([a, b]), checksum_offset: u16::from_le_bytes([c, d]), segment: 0 };
+            hint.finish(frame)
+        }
+        _ => flags & net::FLAG_DATA_VALID != 0,
+    }
+}
+
 impl nic_service::Card for Card {
     fn address(&self) -> [u8; nic::ADDRESS] {
         self.address
@@ -707,6 +757,10 @@ impl nic_service::Card for Card {
             // Segments of up to SEGMENTED_LARGE through the rings (K228
             // step 2): BUFFERS_PER_FRAME holds one.
             offloads |= nic::OFFLOAD_SEGMENT | nic::OFFLOAD_SEGMENT_LARGE;
+        }
+        // Segments the host joined, up to JOINED_MAX (K228 step 3).
+        if self.accepted & net::FEATURE_GUEST_TSO4 != 0 {
+            offloads |= nic::OFFLOAD_JOINED;
         }
         offloads
     }
