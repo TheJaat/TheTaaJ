@@ -211,14 +211,14 @@ fn may_pass(error: FileError) -> bool {
 }
 
 /// Answers a FILL: the page from the file if it was kept there, else
-/// zeros. `waiting`: its bytes, sealed, if they are still waiting to be
+/// zeros (a page never stored - asked only by a kernel without ZERO). `waiting`: its bytes, sealed, if they are still waiting to be
 /// written - given from memory, never read before the write (swapd-safe-1:
 /// FILLs waited for a write the file service refused, and every swapped
 /// program with them). A read that fails is tried again each tick while
 /// the file service may yet answer (swapd-keep-1), for READ_PATIENCE_TICKS
 /// at most; then, or at once for a lasting error, the page is not given:
-/// the one program that touches it waits, and can be ended, where zeros
-/// would be its memory changed without a word - and swapd goes on serving
+/// the one program that touches it is ended, said why (`lose`, K294),
+/// where zeros would be its memory changed without a word - and swapd goes on serving
 /// every other (a review of the M5 stack: one bad block stopped swapd).
 fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8], waiting: Option<&[u8]>) {
     page.fill(0);
@@ -226,8 +226,10 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
     if let Some(bytes) = waiting.filter(|_| object.is_stored(n)) {
         page.copy_from_slice(bytes);
         if !sealer.open(object.at + offset, page, &object.seals[n as usize]) {
-            println!("[swapd] a page waiting to be written is not as it was kept: its check failed - zeros");
-            page.fill(0);
+            // Lost, said (K294) - not zeros, as for one read back from
+            // the file (the review of k294-1: this path still gave zeros).
+            lose(object, offset, "is not as it was kept, waiting to be written (its check failed)");
+            return;
         }
     } else if object.is_stored(n) {
         let mut at = 0;

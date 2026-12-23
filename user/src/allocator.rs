@@ -106,6 +106,21 @@ struct SwapSession {
     /// The wait before the next ask, doubled at each failure from
     /// AGAIN_FIRST up to AGAIN_MOST; back to the first when one works.
     again_wait: u64,
+    /// A piece swapd did not answer for in time: still mapped, its answer
+    /// channel still open, the answer taken when it comes (`late_piece`).
+    /// Before, it was unmapped and forgotten - but swapd reads the Piece
+    /// later all the same and keeps it, its file stretch and a slot of
+    /// the machine's 256 (the review of k293-1): each slow time leaked
+    /// one, and with K293's asking again, again and again. No other piece
+    /// is asked for while one is late: at most one at a time.
+    late: Option<Late>,
+}
+
+/// A piece asked for, not yet answered (see `SwapSession::late`).
+struct Late {
+    answer: crate::Handle,
+    start: *mut u8,
+    size: u64,
 }
 
 /// The first wait before swapd is asked again after it could not be had
@@ -175,7 +190,7 @@ unsafe impl Sync for UserHeap {}
 static HEAP: UserHeap = UserHeap {
     locked: Lock::new(),
     heap: core::cell::UnsafeCell::new(Heap::empty()),
-    swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false, again_at: 0, again_wait: AGAIN_FIRST }),
+    swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false, again_at: 0, again_wait: AGAIN_FIRST, late: None }),
     pieces: core::cell::UnsafeCell::new(Pieces::new()),
     small: core::cell::UnsafeCell::new(Small { in_use: 0, pieces: 0 }),
 };
@@ -245,7 +260,16 @@ impl UserHeap {
 fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
     let Some(rounded) = bytes.checked_next_multiple_of(crate::page_size()) else { return false };
     let size = rounded.max(heap.total() as u64).clamp(REGION_MIN, REGION_MAX).max(rounded);
-    if SWAP_WANTED.load(Ordering::Relaxed) && rounded <= abi::MEMORY_MAX {
+    if let Some((start, piece)) = late_piece(swap) {
+        SWAP_PIECES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: mapped when it was asked for, writable, `piece` bytes,
+        // untouched since (not registered until now); kept for good.
+        unsafe { heap.add_region(start as usize, piece as usize) };
+        if piece >= rounded {
+            return true;
+        }
+    }
+    if SWAP_WANTED.load(Ordering::Relaxed) && rounded <= abi::MEMORY_MAX && swap.late.is_none() {
         let piece = size.min(PIECE_MAX).max(rounded);
         if let Some(start) = swap_piece(swap, piece) {
             SWAP_PIECES.fetch_add(1, Ordering::Relaxed);
@@ -342,14 +366,19 @@ fn swap_piece(swap: &mut SwapSession, size: u64) -> Option<*mut u8> {
 /// The answer on `answer`: OK, Err(OutOfMemory) for FULL, or the error.
 /// One handle with it, if one came.
 pub(crate) fn given(answer: crate::Handle) -> Result<Option<crate::Handle>, crate::Error> {
-    let mut reply = [0u8; 8];
-    let mut handles = [0u64; 1];
     // Not for ever: this waits under the heap's lock, and every thread
     // that allocates would wait with it (k208-1 review, 6). A swapd that
-    // does not answer in ANSWER_WAIT is TimedOut, and the switch goes off.
-    let received = crate::receive_until(answer, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT);
+    // does not answer in ANSWER_WAIT is TimedOut.
+    let result = answer_within(answer, crate::ticks() + crate::ANSWER_WAIT);
     let _ = crate::close(answer);
-    let (n, count) = received?;
+    result
+}
+
+/// As `given`, waiting until `deadline`, and `answer` left open.
+fn answer_within(answer: crate::Handle, deadline: u64) -> Result<Option<crate::Handle>, crate::Error> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 1];
+    let (n, count) = crate::receive_until(answer, &mut reply, &mut handles, deadline)?;
     let handle = (count == 1).then_some(handles[0]);
     match protocols::swap::Given::decode(&reply[..n]) {
         Some(protocols::swap::Given { status: 0 }) => Ok(handle),
@@ -450,16 +479,52 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
             }
             return Err(error);
         }
-        given(answer).map(|_| ())
+        // No answer in time: late, kept to be answered (`late_piece`).
+        match answer_within(answer, crate::ticks() + crate::ANSWER_WAIT) {
+            Err(crate::Error::TimedOut) => Err(crate::Error::TimedOut).inspect_err(|_| swap.late = Some(Late { answer, start, size })),
+            done => {
+                let _ = crate::close(answer);
+                done.map(|_| ())
+            }
+        }
     });
     // The mapping holds the piece (and swapd its copy): the handle is not
-    // needed again. Not registered: not used either.
+    // needed again. Not registered: not used either - unless late, then
+    // kept mapped until swapd says.
     let _ = crate::close(memory);
     match registered {
-        Ok(()) => Ok(start),
+        Ok(()) => {
+            swap.again_wait = AGAIN_FIRST;
+            Ok(start)
+        }
         Err(error) => {
-            let _ = crate::memory_unmap(start);
+            if swap.late.is_none() {
+                let _ = crate::memory_unmap(start);
+            }
             Err(error)
+        }
+    }
+}
+
+/// The late piece's answer, if it has come (k293 review): Some((start,
+/// size)) if swapd took it - the heap's now; else, if swapd refused it or
+/// is gone, unmapped and forgotten. While no answer: None, and it waits.
+fn late_piece(swap: &mut SwapSession) -> Option<(*mut u8, u64)> {
+    let late = swap.late.as_ref()?;
+    if !matches!(crate::poll(&[late.answer]), Ok(Some(_))) {
+        return None;
+    }
+    let late = swap.late.take()?;
+    let answer = answer_within(late.answer, crate::ticks());
+    let _ = crate::close(late.answer);
+    match answer {
+        Ok(_) => {
+            swap.again_wait = AGAIN_FIRST;
+            Some((late.start, late.size))
+        }
+        Err(_) => {
+            let _ = crate::memory_unmap(late.start);
+            None
         }
     }
 }
