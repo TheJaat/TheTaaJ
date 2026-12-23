@@ -724,7 +724,9 @@ EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.z
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
+# What the shell gives a program: its manifest's names, and "swap" with
+# them (swap-default-1: its heap in swap) - the whole list, to the end.
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc swap\s*$$;^given: it may ask for: files tmp dev proc swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
