@@ -156,6 +156,8 @@ The first `make test64` on 9b3588535 (TheKernel 40be3f0) took 10684 s and failed
 
 **All ten of the outside tests pass now** (sshkeys64, sshusers64, imaged-restart64, aarch64-imaged-restart, lldb64-native, aarch64-lldb-native, repro64, libc-build, loaders-build, user-build).
 
+35. **The full test64 (2026-12-23): aarch64-settingsescape-test, "2 escapes".** Both were `a watch on settings.change was not kept while the child ran: None None`: the parent's own WATCH, asked while a child flooded settingsd with probes, had no answer in ANSWER_TICKS (2 s). Nothing got past: the guarded `ssh.admins` was refused, the marker never changed, and the next set and its watch notice worked. The same test passed in the earlier full run; this time emulated AArch64 shared the host with the whole suite and with builds (mine, at the time not yet niced). The test counted "slow" as "escaped", where every other unanswered request of the parent is counted odd. **Fix (`user/src/bin/settingsescape.rs`):** the parent's own requests while a child runs (its GET, WATCH, SET and the watch's notice) wait PATIENT_TICKS, 10 s, not a probe's 2 s; a watch with no answer even then is odd, said ("settingsd did not answer the parent's watch ... in 10 s"), and still fails the test; a watch *refused* stays an escape - a child must never be able to make settingsd deny others. Host check: `cargo check --release` of settingsescape for x86-64 and AArch64, no warnings. **Still to prove (not yet run when this was written):** aarch64-settingsescape-test and settingsescape64-test with the fix.
+
 ## Tests (host only - a development day)
 
 | Check | Result |
