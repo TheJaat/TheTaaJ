@@ -127,7 +127,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | K291 | 3 | MEMORY_DISCARD of a page Asked or Evicting; swapd's copy of a discarded page freed **First half built in k291-1 (MaK-WSL, 2026-12-23): a discard waits out Asked and Evicting pages; its boots to run. Left: swapd's copy of a discarded page freed (a kernel-to-pager message).** |
 | K292 | 3 | `swap no` for the services K286 gives swap (tmp, usb, dev, auditd, tpmd, mnt, sshd, logind) |
 | K293 | 3 | swapd: ask again after a missed ANSWER_WAIT; end a session whose watch fails **Built in k293-1 (MaK-WSL, 2026-12-23): both, its boots to run.** |
-| K294 | 3 | MEMORY_SUPPLY's LOST: a page that cannot be had ends its toucher at once |
+| K294 | 3 | MEMORY_SUPPLY's LOST: a page that cannot be had ends its toucher at once **Built in k294-1 (MaK-WSL, 2026-12-23): MEMORY_SUPPLY of page 0, Page::Lost, the toucher ended; swapd answers it for a lasting read error, a missing page and a failed seal (which gave zeros before); its boots to run.** |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 

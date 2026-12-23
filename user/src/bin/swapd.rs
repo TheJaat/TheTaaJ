@@ -246,10 +246,11 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
             match read {
                 Ok(_) if got > 0 => at += got,
                 // Not there (the file shorter): no read again will find
-                // it. Zeros, and said.
+                // it. Lost, and said (K294) - not zeros: the program's
+                // memory is never changed without a word.
                 Ok(_) => {
-                    println!("[swapd] a page kept in /{FILE} is not there: zeros");
-                    break;
+                    lose(object, offset, "is not there");
+                    return;
                 }
                 Err(error) if may_pass(error) && taaj::ticks().saturating_sub(since) < READ_PATIENCE_TICKS => {
                     if !said {
@@ -259,7 +260,7 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
                     taaj::sleep(1);
                 }
                 Err(error) => {
-                    println!("[swapd] a page kept in /{FILE} cannot be read: {} - not given: the program that touches it waits until it is ended", error.describe());
+                    lose(object, offset, &alloc::format!("cannot be read ({})", error.describe()));
                     return;
                 }
             }
@@ -267,9 +268,10 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
         if at == page.len() && !sealer.open(object.at + offset, page, &object.seals[n as usize]) {
             // Changed in the file since it was written: not given as it
             // is. The program's page is lost, as a page a disk cannot
-            // read is, and said so.
-            println!("[swapd] a page in /{FILE} is not as it was written: its check failed - zeros");
-            page.fill(0);
+            // read is, and said so - its toucher ended (K294), where
+            // before it was given zeros and ran on with them.
+            lose(object, offset, "is not as it was written (its check failed)");
+            return;
         }
     }
     // Once. Refused for want of memory (the program's limit, or no
@@ -282,6 +284,17 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
     match taaj::memory_supply(object.memory, offset, page) {
         Ok(()) | Err(taaj::Error::OutOfMemory) => {}
         Err(error) => println!("[swapd] a page not given: {error:?}"),
+    }
+}
+
+/// A page kept in the file that cannot be had: the kernel told (K294),
+/// and the program touching it ended with "a page of its memory was
+/// lost". A kernel older than K294 refuses the answer: the toucher then
+/// waits until it is ended, as before. Said either way.
+fn lose(object: &Object, offset: u64, why: &str) {
+    match taaj::memory_lose(object.memory, offset) {
+        Ok(()) => println!("[swapd] a page kept in /{FILE} {why}: lost - the program touching it is ended"),
+        Err(_) => println!("[swapd] a page kept in /{FILE} {why}: not given - the program touching it waits until it is ended"),
     }
 }
 

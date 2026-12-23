@@ -1596,6 +1596,14 @@ pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Err
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
 }
 
+/// The pager's answer that page `offset` of a paged object cannot be had
+/// (K294: MEMORY_SUPPLY of no page): whoever waits for it is ended and
+/// told so, rather than left waiting. InvalidArgument from a kernel older
+/// than K294, which knows no such answer.
+pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)
