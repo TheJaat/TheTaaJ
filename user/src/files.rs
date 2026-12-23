@@ -1975,8 +1975,11 @@ fn exchange_for<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, mo
 /// - Not sent (the service gone, its queue full): nothing will come,
 ///   the line is free again, and `more` is still ours - closed, as
 ///   `send_request` closes it.
-/// - Sent, and the wait cut short by a signal: the answer still comes,
-///   and is waited for, until the same deadline.
+/// - Sent, and the wait cut short by a signal, or longer than
+///   HERE_PROBE_AFTER: the answer is waited for until the same
+///   deadline, unless it is found never to come - its request taken by
+///   a service process that ended (`wait_here`): PeerClosed, as the old
+///   way's answer channel says it.
 /// - Sent, and the wait failed - timed out, the answer too big, the
 ///   service gone: an answer may yet come, or lie there, that nobody
 ///   asked for. The line is lost (`Line::lose`): this file's requests
@@ -1991,9 +1994,13 @@ fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, 
     };
     protocol::mark_here(&mut message[..length]);
     let deadline = crate::ticks().saturating_add(patience);
-    let called = match crate::call_reply(channel, &message[..length], more, channel, reply, received, Some(deadline)) {
-        Err(CallReplyError { error: Error::Interrupted, sent: true }) => {
-            crate::receive_until(channel, reply, received, deadline).map_err(|error| CallReplyError { error, sent: true })
+    // The call waits HERE_PROBE_AFTER at most; a longer wait goes on in
+    // `wait_here`, which can tell an answer that is slow from one that
+    // will never come (m5-boot-1, bug 7).
+    let first = deadline.min(crate::ticks().saturating_add(HERE_PROBE_AFTER));
+    let called = match crate::call_reply(channel, &message[..length], more, channel, reply, received, Some(first)) {
+        Err(CallReplyError { error: Error::Interrupted | Error::TimedOut, sent: true }) => {
+            wait_here(channel, deadline, reply, received).map_err(|error| CallReplyError { error, sent: true })
         }
         called => called,
     };
@@ -2010,6 +2017,87 @@ fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, 
         Err(CallReplyError { error, sent: true }) => {
             line.lose();
             Err(FileError::Unreachable(error))
+        }
+    }
+}
+
+/// How long an answer in place is waited for before `wait_here` asks
+/// whether it is still coming: half a second. Longer than almost every
+/// request takes; well under the 2 s init's watchdog gives a service
+/// that is itself waiting on a file (auditd, settingsd, packages).
+const HERE_PROBE_AFTER: u64 = abi::TICKS_PER_SECOND / 2;
+
+/// The rest of an exchange in place whose answer has not come in
+/// HERE_PROBE_AFTER (m5-boot-1, bug 7): its answer, waited for until
+/// `deadline`, or PeerClosed once it is known never to come.
+///
+/// The old way's answer channel had its far end in the service's own
+/// handle table: a service that died serving the request closed it, and
+/// the client heard PeerClosed at once. An answer in place has no such
+/// end. The open file's channel outlives the process - init's hold
+/// keeps it for the next one (K146) - and a request the dead one had
+/// taken is gone with it: the client waited all of its patience (10 s)
+/// for nothing. auditd did, when boot64-test's `with files poisoned`
+/// crashed fs, and init's watchdog, which waits 2 s, stopped it.
+///
+/// So the service is asked, the old way and on the same channel, for
+/// the node's STAT. Every service answers that, and answers each
+/// channel's requests in order: what it serves is received in turn,
+/// and a group's answers go in the order their requests were served -
+/// an answer in place before the STAT's. So once the STAT's answer has
+/// come, the answer in place is either here already or never coming:
+/// its request was taken by a process that ended. The STAT's channel
+/// closed without an answer (the process that took it ended) proves
+/// nothing yet about a service that may have answered it so: the
+/// answer is waited for again, and asked about again after another
+/// HERE_PROBE_AFTER. A service that is only slow (a stall, a long
+/// commit) answers the STAT after the request, and the wait goes on to
+/// `deadline` as before. A STAT that cannot be sent (the queue full,
+/// the channel closed) leaves a plain wait.
+fn wait_here(channel: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), Error> {
+    let mut asked = [0u8; MESSAGE_MAX];
+    let mut brought = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
+    loop {
+        // Here already (the call was interrupted, or it came just now).
+        if let Ok(Some(_)) = crate::poll(&[channel]) {
+            return crate::receive(channel, reply, received);
+        }
+        // Its patience used up (a patience under HERE_PROBE_AFTER): not
+        // asked about.
+        if crate::ticks() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let Ok(probe) = send_request(channel, Request::new(protocol::STAT, "", 0), &[]) else {
+            return crate::receive_until(channel, reply, received, deadline);
+        };
+        let next = deadline.min(crate::ticks().saturating_add(HERE_PROBE_AFTER));
+        let ready = crate::object_wait_until(&[channel, probe], deadline);
+        let outcome = match ready {
+            Ok(Some(0)) => Some(crate::receive(channel, reply, received)),
+            Ok(Some(_)) => match crate::receive(probe, &mut asked, &mut brought) {
+                // Answered: anything in place came before it.
+                Ok((_, count)) => {
+                    close_all(&brought[..count]);
+                    Some(match crate::poll(&[channel]) {
+                        Ok(Some(_)) => crate::receive(channel, reply, received),
+                        _ => Err(Error::PeerClosed),
+                    })
+                }
+                // Closed unanswered: asked again, after a while.
+                Err(_) => None,
+            },
+            Ok(None) => Some(Err(Error::TimedOut)),
+            Err(error) => Some(Err(error)),
+        };
+        let _ = crate::close(probe);
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
+        match crate::object_wait_until(&[channel], next) {
+            Ok(Some(_)) => return crate::receive(channel, reply, received),
+            Ok(None) if crate::ticks() >= deadline => return Err(Error::TimedOut),
+            Ok(None) => {}
+            Err(error) => return Err(error),
         }
     }
 }
