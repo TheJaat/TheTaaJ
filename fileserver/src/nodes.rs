@@ -1267,6 +1267,27 @@ mod tests {
     }
 
     #[test]
+    fn open_here_is_refused_unless_taken_off_first() {
+        // j115-13: the file table does not know open::HERE, so anything
+        // that serves OPEN with it and does not answer in place refuses
+        // it - and makes nothing first - which is how a client learns to
+        // open the old way. The request loop that answers in place takes
+        // the flag off first (protocol::take_open_here).
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        let flags = open::READ | open::WRITE | open::CREATE;
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "new", flags | open::HERE), Err(Status::BadRequest));
+        assert_eq!(store.stat("new"), Err(Status::NotFound), "nothing made");
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "new", flags | open::HERE).encode(&mut message).unwrap();
+        assert!(protocol::take_open_here(&mut message[..length]));
+        let mut reply = [0u8; MESSAGE_MAX];
+        let (_, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        assert!(node.is_some());
+        assert_eq!(store.stat("new"), Ok((Kind::File, 0)));
+    }
+
+    #[test]
     fn open_files_follow_their_file_in_memory() {
         open_files_follow_their_file(&mut RamStore::new());
     }

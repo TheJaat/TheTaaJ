@@ -284,9 +284,21 @@ fn main() -> i64 {
     //    (K?-fscheck-under-load, journal entry 250). A second is well
     //    inside init's watchdog (4 s), which would replace a silent fs.
     let hasty = Files::with_patience(requests, 5);
+    // An open file asked in place (j115-13) gives up as well; its answer
+    // comes after, on its own channel, and must not be taken for the
+    // next request's: the file goes the old way from then on. Its
+    // patience, 30 ticks, ends well inside the stall, yet is enough for
+    // its requests after it on a busy host.
+    let Ok(hasty_file) = Files::with_patience(requests, 30).open("guarded", fileserver::protocol::open::READ) else { return line!() as i64 };
+    check!(hasty_file.answered_in_place(), "an open file is asked in place");
     check!(files.stall(100) == Ok(()), "the stall itself is answered");
     check!(hasty.size("guarded") == Err(FileError::Unreachable(Error::TimedOut)), "silent while stalled");
+    check!(hasty_file.size() == Err(FileError::Unreachable(Error::TimedOut)), "silent in place too");
+    check!(!hasty_file.answered_in_place(), "a late answer may come: not in place any more");
     check!(files.size("guarded") == Ok(3000), "and back afterwards");
+    let mut late = [0u8; 4];
+    check!(hasty_file.size() == Ok(3000) && hasty_file.read_at(0, &mut late) == Ok(4) && late[..] == data[..4], "the late answer let go, not taken as one");
+    drop(hasty_file);
     check!(files.stall(1_000_000) == refused(Status::BadRequest), "a stall has a limit");
 
     // 10. Directories: files in them, by path; what a directory is not;
@@ -405,6 +417,53 @@ fn main() -> i64 {
     drop(held);
     check!(files.remove("many") == Ok(()), "removed");
 
+    // 13c. Answers in place (j115-13): an open file's requests answered
+    //      on its own channel; never on the shared one; never once the
+    //      handle has gone elsewhere; and requests whose answer may wait
+    //      refused in place.
+    {
+        use fileserver::protocol::{self, open, Request};
+        let Ok(file) = files.open("placed", open::READ | open::WRITE | open::CREATE) else { return line!() as i64 };
+        check!(file.answered_in_place(), "opened in place");
+        check!(file.write_at(0, b"in place") == Ok(8), "written in place");
+        let mut back = [0u8; 8];
+        check!(file.read_at(0, &mut back) == Ok(8) && &back == b"in place", "read in place");
+        check!(file.stat() == Ok((Kind::File, 8)) && file.answered_in_place(), "still in place");
+        // A marked request on the shared channel: no answer anywhere,
+        // its handle closed, the service up.
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::STAT, "big", 0).encode(&mut message).unwrap_or(0);
+        protocol::mark_here(&mut message[..length]);
+        let Ok((mine, theirs)) = taaj::channel_create() else { return 100 };
+        check!(taaj::send(requests, &message[..length], &[theirs]) == Ok(()), "a marked request on the shared channel");
+        let mut reply = [0u8; MESSAGE_MAX];
+        check!(taaj::receive_until(mine, &mut reply, &mut [], taaj::ticks() + 1000) == Err(Error::PeerClosed), "never answered there, its handle closed");
+        let _ = taaj::close(mine);
+        check!(files.size("placed") == Ok(8), "the service is still up");
+        // Raw requests on a second open file's channel (handed out, so
+        // its own requests go the old way from then on).
+        let Ok(raw) = files.open("placed", open::READ | open::WRITE) else { return line!() as i64 };
+        let channel = raw.channel();
+        check!(!raw.answered_in_place(), "a handle handed out: the old way");
+        check!(raw.stat() == Ok((Kind::File, 8)), "which still works");
+        let length = Request::new(protocol::STAT, "", 0).encode(&mut message).unwrap_or(0);
+        protocol::mark_here(&mut message[..length]);
+        check!(taaj::send(channel, &message[..length], &[]) == Ok(()), "a marked STAT");
+        let answer = taaj::receive_until(channel, &mut reply, &mut [], taaj::ticks() + 1000);
+        check!(answer.is_ok_and(|(n, count)| n > 1 && count == 0) && reply[0] == Status::Ok as u8, "answered on the file's own channel");
+        let length = Request::new(protocol::FLOCK, "", protocol::flock::EXCLUSIVE).encode(&mut message).unwrap_or(0);
+        protocol::mark_here(&mut message[..length]);
+        check!(taaj::send(channel, &message[..length], &[]) == Ok(()), "a marked lock");
+        let answer = taaj::receive_until(channel, &mut reply, &mut [], taaj::ticks() + 1000);
+        check!(answer == Ok((1, 0)) && reply[0] == Status::BadRequest as u8, "a lock that may wait is refused in place");
+        check!(file.flock(protocol::flock::EXCLUSIVE | protocol::flock::NOWAIT) == Ok(()) && file.flock(protocol::flock::UNLOCK) == Ok(()), "and asked the old way it is had");
+        // Shared: in place no more, and both ends still served.
+        check!(file.share().map(taaj::close).is_ok() && !file.answered_in_place(), "shared: the old way");
+        check!(file.stat() == Ok((Kind::File, 8)) && raw.stat() == Ok((Kind::File, 8)), "both still served");
+        drop((file, raw));
+        check!(files.remove("placed") == Ok(()), "removed");
+    }
+
     // 14. Clean up: an empty file system.
     let mut names = [[0u8; COMPONENT_MAX]; 4];
     let mut lengths = [0usize; 4];
@@ -427,6 +486,6 @@ fn main() -> i64 {
     }
     check!(files.list("", |_, _, _| {}) == Ok(0), "nothing left");
 
-    println!("[fscheck] long files, boundaries, reads through the kept window, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed");
+    println!("[fscheck] long files, boundaries, reads through the kept window, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once, answers in place: all passed");
     0
 }

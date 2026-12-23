@@ -1,4 +1,4 @@
-# The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+# The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory, its length in two bytes), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles. Answers in place (j115-13, an addition to version 3): on an opened file's or directory's own channel - never a root channel, which many share - a request whose byte has 128 added (HERE) brings no answer channel, its handles are only its own, and it is answered on that channel itself; a client sends one only on a channel whose Open took flag 256 (HERE). Every request is answered so but a lock's and a Scrub's or Trim's, refused BadRequest; one marked so on a root channel is let go unanswered, its handles closed.
 protocol files 3
 
 # The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. With `data` the one byte 1 (LIST_IDS, version 3) each entry is followed by its file (u64, as Described's) and the payload starts with a 0 byte - no name is empty, so an older service's answer, which ignores `data`, is told apart.
@@ -110,7 +110,7 @@ request WriteFrom 79
     handle answer
     handle memory
 
-# What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are.
+# What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it.
 request Open 80
     name: text16
     number: u64

@@ -37,6 +37,7 @@ pub mod ext4;
 mod long_names;
 pub mod ntfs;
 pub mod fat;
+pub mod here;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
@@ -234,6 +235,65 @@ pub mod protocol {
         pub const NOFOLLOW: u64 = 128;
         /// Every flag there is; others are a bad request.
         pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE | VIEW | NOFOLLOW;
+        /// The client will ask the opened channel some requests marked
+        /// `protocol::HERE`, to be answered on that channel itself
+        /// (j115-13). Not about what is opened, so not in ALL: only the
+        /// request loop that answers in place (user/src/bin/common/
+        /// serve.rs) takes it off before the open is served
+        /// (`take_open_here`). Anything else that serves OPEN refuses it
+        /// (BadRequest) - as every service from before does - and so a
+        /// client learns, from the open itself, whether the service may
+        /// be asked that way.
+        pub const HERE: u64 = 256;
+    }
+
+    /// A request's first byte with this bit set (j115-13): answer it on
+    /// the channel it came on, not on an answer channel it carries - it
+    /// carries none, its handles are the request's own (OPEN's node, a
+    /// READ_INTO's memory). No op reaches 128, so the bit is never part
+    /// of one. A service takes such a request only on an open file's or
+    /// directory's channel - one client's, made by the client for the
+    /// OPEN - never on a channel many share, where the answer would go
+    /// to whoever receives next; and a client sends one only on a
+    /// channel opened with open::HERE, which the service accepted.
+    pub const HERE: u8 = 0x80;
+
+    /// Marks the encoded request `message` to be answered in place.
+    pub fn mark_here(message: &mut [u8]) {
+        if let Some(op) = message.first_mut() {
+            *op |= HERE;
+        }
+    }
+
+    /// Whether the request `message` is marked to be answered in place;
+    /// the mark is taken off, leaving the request as it would be sent
+    /// the old way.
+    pub fn take_here(message: &mut [u8]) -> bool {
+        match message.first_mut() {
+            Some(op) if *op & HERE != 0 => {
+                *op &= !HERE;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the OPEN `message` asks open::HERE; the flag is taken off
+    /// its `number`, so what serves the open sees only the flags about
+    /// what is opened. A message that is not an OPEN, or not a request,
+    /// is left as it is (false).
+    pub fn take_open_here(message: &mut [u8]) -> bool {
+        let Some(request) = Request::decode(message).filter(|request| request.op == OPEN) else {
+            return false;
+        };
+        if request.number & open::HERE == 0 {
+            return false;
+        }
+        // The number is after the op, the name's length and the name.
+        let at = 3 + request.name.len();
+        let number = request.number & !open::HERE;
+        message[at..at + 8].copy_from_slice(&number.to_le_bytes());
+        true
     }
     /// Most files and directories one service keeps open at once, for all
     /// its clients together. Each is a channel the service waits on,
