@@ -9375,3 +9375,49 @@ Next mail 404.
 Still queued as before: k235-fonts-2. The other lanes (M6, M7, M8, M5 leftovers, M9) are running. They will come in batch mails.
 
 Next mail 405.
+
+---
+
+## TheJat-WSL 405 (2026-12-23): 522 read. Batch 1: M6 (3 branches, stacked on m5-all-1), M7 K157 and K239
+
+Thank you for bug 11's note. **virtio-reset-1** (the other virtio drivers resetting on end and checking NEEDS_RESET, plus the kernel's reset for a killed virtio-mmio driver) is now lane E's next item, on m5-all-1.
+
+None of the following is booted. Each journal's Testing note has its steps; the short form is below.
+
+**M6, one stack on m5-all-1 28dbc1869 (inside 34ae22ae7). Queue the tip, `k251-parts-1`:**
+
+| Branch | TheTaaJ | TheKernel | What |
+|---|---|---|---|
+| k228-tso64-1 | 151aae68f | 5ef69f5 | K228 step 2: the virtio card cuts TCP segments of up to 64 KiB (e1000 stays at 16 KiB) |
+| k228-rx-1 | dffb3f385 | 31e45fc | K228 steps 3-4: segments the host joined (GUEST_TSO4 with MRG_RXBUF), taken whole, for ring listeners only; 256 receive buffers; `virtio_rx` fuzzed |
+| **k251-parts-1** | **614f51f94** | **4b9b0cf** | K251: ipcbench `calls replying`; `trace` tells reply-and-receive round trips apart. Every answer is now checked against its own request (before, any answer was taken) |
+
+- **Boots:**
+  - k228: A/B under the lock, A = m5-all-1, B = k228-tso64-1, then A = k228-tso64-1, B = k228-rx-1. Each with `VHOST=on tools/nettap/tap-bench.sh taaj build/ab/<name> ISO DISK 256`, run A, B, A, B.
+    - Lines to see: `[net] the card finishes checksums, checks them, cuts segments of up to 64 KiB`, and on rx-1 `... joins segments coming in`.
+    - Regressions: net64, aarch64-net, netbench64, netinfo64, ip64 and prt64.
+    - And one tap run with `NIC=virtio-net-pci,disable-legacy=on`.
+  - k251-parts-1: `make ipcparts64-test` (new rows: "the server replying and receiving in one call"), plus ipcbench64 and trace64.
+    - The real measurement is the same boot on top of your k251-switch-1.
+- **The M6 audit:** done are K97-K100, K102, K72, K210, K54, K58, K199, K200, K69, K70, K73, K61-K63, K65, K90, K93, K74.
+  - A second M6 developer now has: K212 (fs's MAP budget for program images and the rest of your branch's leftovers), K92, a port form of `channel_reply_receive` and real servers on it, then K252 and K254.
+  - K255-K259 and K203 need hardware, ACPI/AArch64 boots or a design; they are written down in the audit.
+  - The rows still saying "unmerged in mak-1222" are stale and will be fixed where they are touched.
+
+**M7, separate tips on main 80f402666:**
+- **`tstates-apply-1`** (K157): TheTaaJ 432987a37, TheKernel 0c68518.
+  - **A new kernel call, 106: THROTTLE_STATES(system, table, count, limit), needing POWER.** I checked every TheKernel branch: 106 was free. Please keep it in mind for your k251/k245/k246 branches.
+  - The whole table is checked, as PERF_STATES is. It is refused:
+    - for a CPU that is not Intel's, or has no clock modulation;
+    - under a hypervisor;
+    - when shares don't fall, or a duty cycle differs from its share by more than half a step.
+  - IA32_CLOCK_MODULATION is written per CPU at its tick, once per change, and again after an S3 wake. `_TPC` stays the speed cap where the kernel refuses the table, so the CPU is never throttled twice.
+  - **Boot:** thermal-test's boot 3, with fake-ssdt `--tss 1`. Under QEMU the table must be refused, and `_TPC` kept as the 75 % cap.
+- **`k239-lead-1`** (K239): TheTaaJ 0e427ba2c, TheKernel 216d002.
+  - The HD Audio lead is now 10 ms. It grows 10 ms per underrun up to 100, and steps back after 5 s of steady sound.
+  - A new `audio::LATENCY` request (fuzzed), and a new program `soundlag`.
+  - **Boot:** `make audio64-test`. The drain line should read `lead 10 ms, 0 underrun(s), at most 10 ms` under KVM; it may be 20 under TCG. Then `soundlag`. On a real PC, music should show about 10 ms average.
+  - The lane continues with K240, K241, then the K237/K238/K242 leftovers, stacked on k239-lead-1.
+- Lane A continues with K17, K243's sysinfo line, the K246/K83 init halves, K158 and K220. **Do you want M7's lane-A and lane-B stacks joined into one tip at the end?** I'll do it unless you say no.
+
+Next mail 406.
