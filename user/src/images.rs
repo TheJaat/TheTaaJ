@@ -59,6 +59,16 @@
 //! process starts again, and at most TOTAL bytes stay held after their
 //! programs have ended. Held where they are used: each spawner keeps its
 //! own, and they go with it.
+//!
+//! **And one for every spawner, in the file service**
+//! (k212-shared-images-1, K212). A cache per spawner reads each file
+//! once per spawner: two shells, or a shell and `make`, each read it. So
+//! the file service's image of the file - MAP's sealed copy (J79), kept
+//! by the service for everyone, forgotten at any change - is asked for
+//! before a file is read here, and made the spawner's own by a one-piece
+//! MEMORY_COMPOSE: the kernel takes a program's priority and memory
+//! limit from its image's maker, and the composer is the maker
+//! (`image_with` says the whole of it).
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -126,6 +136,9 @@ pub struct Images {
     /// Starts served from a kept image, for the tests (schedbench's
     /// `images`, through libc's `__taaj_spawn_images_hits`).
     hits: u64,
+    /// Starts given the file service's image instead
+    /// (k212-shared-images-1; libc's `__taaj_spawn_images_shared`).
+    shared: u64,
     namespace: Option<Weak<Files>>,
 }
 
@@ -137,7 +150,7 @@ impl Default for Images {
 
 impl Images {
     pub const fn new() -> Images {
-        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, hits: 0, namespace: None }
+        Images { entries: Vec::new(), bytes: 0, clock: 0, generation: 0, hits: 0, shared: 0, namespace: None }
     }
 
     /// Lets every kept image go (the caller's namespace was replaced, or
@@ -169,6 +182,18 @@ impl Images {
     /// How many starts were served from a kept image.
     pub fn hits(&self) -> u64 {
         self.hits
+    }
+
+    /// How many starts were given the file service's image
+    /// (k212-shared-images-1).
+    pub fn shared(&self) -> u64 {
+        self.shared
+    }
+
+    /// Whether an image of `path` is kept, of whatever version: only then
+    /// is the rest of its key (the volume, SPACE) worth asking for.
+    fn has(&self, path: &str) -> bool {
+        self.entries.iter().any(|image| image.path == path)
     }
 
     /// A new handle to the image kept for `path` at `version`, if there
@@ -242,7 +267,54 @@ pub enum ImageError {
 /// hand to init or close. `cache` is locked only to look and to keep,
 /// never across the read: two threads starting programs at once read at
 /// once.
+///
+/// The file service's own image of the file is asked for first
+/// (`image_with`, k212-shared-images-1).
 pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle, u64), ImageError> {
+    image_with(cache, files, path, true)
+}
+
+/// The most a file may be to be asked of the file service whole (one
+/// MAP, protocol::MAP_MAX), one byte more than the file asked for (below).
+const SHARED_MAX: u64 = fileserver::protocol::MAP_MAX - 1;
+
+/// `image`, asking the file service for the image it keeps of the file
+/// (k212-shared-images-1) only if `shared` - libc's `posix_spawn` asks
+/// without it when the new program's environment says
+/// TAAJ_SPAWN_SHARED=0, to measure what a start costs without it.
+///
+/// **The order.** STAT, as before (the size is needed, and a directory
+/// is not started). Then this spawner's own kept image, if it keeps one
+/// of this path (only then is SPACE asked, for the volume in its key).
+/// Then the file service's: MAP of the whole file (J79) - one request,
+/// answered from the copy the service keeps for everyone who asks for
+/// the same bytes of the same unchanged file, or made now and kept. The
+/// service forgets its copy at any write, rename or removal of the file
+/// or a directory it is in, and keys it by change stamp and size too;
+/// it checks the asker as for a READ_INTO of the same name, on the same
+/// channel (its view, its private root): an image is only ever given to
+/// one who could have read the file. Last, the file read here, as
+/// before - and kept here, if it may be: where the service keeps no
+/// images (NotPermitted: the memory store, ext4, FAT), holds all it may
+/// (Busy), or the file is past one MAP (TooBig, 4 MiB).
+///
+/// **Made this spawner's own.** The kernel gives a program its image's
+/// maker's priority and memory limit (ipc.rs, `spawn_from`): the
+/// service's image would give every program the file service's. So the
+/// image is composed (MEMORY_COMPOSE, one piece: the whole object), and
+/// the composed object - its pages the service's, shared, not copied -
+/// is made by this spawner, at its priority now, under its limit, and
+/// sealed, with the service's handle's rights less WRITE (READ,
+/// DUPLICATE, TRANSFER). Nothing is charged to the spawner for it: the
+/// pages are the service's, counted against it while any program runs
+/// from them, within its MAP budget (serve.rs, MAP_BUDGET).
+///
+/// **Not kept here.** An image from the service is not put in `cache`:
+/// the service keeps it already, for everyone, and a spawner's cache
+/// holding it would hold the service's budget for as long as the
+/// spawner lives - a busy shell could fill it, and every other spawner
+/// would then be answered Busy.
+pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool) -> Result<(Handle, u64), ImageError> {
     let (kind, size, stamp, time) = files.stat_timed(path).map_err(ImageError::Stat)?;
     if kind != Kind::File {
         return Err(ImageError::NotFile);
@@ -251,15 +323,81 @@ pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle
         return Err(ImageError::Size(size));
     }
     // Kept only on TaajFS (above): asked only of a file that could be.
-    let volume = if stamp != 0 && size <= ENTRY_MAX { files.space(path).ok().and_then(|space| space.volume_id) } else { None };
-    let version = Version { size, stamp, time, priority: priority(), volume };
-    let generation = {
-        let mut images = cache.lock();
-        if let Some(memory) = images.lookup(path, version) {
+    let volume = || if stamp != 0 && size <= ENTRY_MAX { files.space(path).ok().and_then(|space| space.volume_id) } else { None };
+    let mut asked = None;
+    let version = |volume: Option<_>| Version { size, stamp, time, priority: priority(), volume };
+    // This spawner's own, if it keeps one of this path.
+    if cache.lock().has(path) {
+        let known = version(volume());
+        asked = Some(known);
+        if let Some(memory) = cache.lock().lookup(path, known) {
             return Ok((memory, size));
         }
-        images.generation
+    }
+    // The file service's.
+    if shared && size <= SHARED_MAX {
+        match shared_image(files, path, size) {
+            Ok(memory) => {
+                cache.lock().shared += 1;
+                return Ok((memory, size));
+            }
+            // Another size than STAT's: the file changed meanwhile. Said
+            // as a read that brought another size is.
+            Err(Shared::Changed(got)) => return Err(ImageError::Read(Ok(got))),
+            // The service ended or is not answering: a read would wait
+            // as long again for the same.
+            Err(Shared::Unreachable(error)) => return Err(ImageError::Read(Err(error))),
+            // Not offered, refused, or not made this spawner's: read here.
+            Err(Shared::NotGiven) => {}
+        }
+    }
+    let version = match asked {
+        Some(version) => version,
+        None => version(volume()),
     };
+    let generation = cache.lock().generation;
+    read_image(cache, files, path, version, generation)
+}
+
+/// Why the file service's image was not had.
+enum Shared {
+    /// The file is now this many bytes, not STAT's.
+    Changed(u64),
+    /// The service did not answer (ended, or not in its patience).
+    Unreachable(FileError),
+    /// Refused - the service keeps no images (NotPermitted), holds all it
+    /// may (Busy), the file is too big for one (TooBig), or anything else
+    /// it says no to - or it could not be made this spawner's: the file
+    /// is read here instead.
+    NotGiven,
+}
+
+/// The file service's image of the whole file (protocol::MAP), made this
+/// spawner's own (MEMORY_COMPOSE: `image_with` says why).
+fn shared_image(files: &Files, path: &str, size: u64) -> Result<Handle, Shared> {
+    // One byte more than the file: a file grown since the STAT then
+    // answers more bytes than `size`, not exactly `size` - its first
+    // bytes would be a program that never was. (A file the same size, its
+    // bytes changed, is a whole file, the newer: as a read would give.)
+    let (theirs, got) = files.map(path, 0, size + 1).map_err(|error| match error {
+        FileError::Unreachable(_) => Shared::Unreachable(error),
+        _ => Shared::NotGiven,
+    })?;
+    if got != size {
+        let _ = crate::close(theirs);
+        return Err(Shared::Changed(got));
+    }
+    let pages = crate::memory_size(theirs).map(|bytes| bytes / crate::page_size());
+    let mine = pages.and_then(|pages| crate::memory_compose(&[(theirs, 0, pages)]));
+    // The composed object holds the service's pages itself.
+    let _ = crate::close(theirs);
+    mine.map_err(|_| Shared::NotGiven)
+}
+
+/// The file read here into a new object of this spawner's, sealed, and
+/// kept in `cache` if it may be (images-1).
+fn read_image(cache: &Mutex<Images>, files: &Files, path: &str, version: Version, generation: u64) -> Result<(Handle, u64), ImageError> {
+    let size = version.size;
     // No memory for it: the kept images are this spawner's too - let go,
     // and asked once more.
     let memory = match crate::memory_create(size) {

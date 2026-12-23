@@ -944,6 +944,39 @@ impl Files {
         }
     }
 
+    /// `length` bytes of the file `name` from `offset`, as the sealed
+    /// memory object the file service keeps for them (protocol::MAP,
+    /// J79) - `File::map` by name, with no file opened (K212,
+    /// k212-shared-images-1: a program's image, one request). Asked
+    /// where a READ_INTO of the same name would be, so the service checks
+    /// it as it checks that read (its view, its private root). A link on
+    /// the way is followed, as for any request by name. Returns the
+    /// object - READ, DUPLICATE and TRANSFER, never WRITE - and how many
+    /// of its bytes are the file's. NotPermitted where the service keeps
+    /// no such objects, Busy when it holds all it may, TooBig past
+    /// protocol::MAP_MAX: the caller reads the file itself.
+    pub fn map(&self, name: &str, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (way, sent, _) = self.route_for(protocol::MAP, offset, &name);
+            let mut reply = [0u8; MESSAGE_MAX];
+            let mut object = [0 as Handle; 1];
+            let request = Request { op: protocol::MAP, name: &sent, number: offset, data: &length.to_le_bytes() };
+            match exchange_for(way, self.patience, request, &[], &mut reply, &mut object) {
+                Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
+                Err(error) => return Err(error),
+                Ok((n, count)) => {
+                    if count != 1 || n < 8 {
+                        close_all(&object[..count]);
+                        return Err(FileError::Refused(Status::BadRequest));
+                    }
+                    return Ok((object[0], u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"))));
+                }
+            }
+        }
+        Err(FileError::Refused(Status::Link))
+    }
+
     /// One piece of the file, from `offset`: up to protocol::READ_MAX
     /// bytes, given to `piece`. Returns how many; fewer than READ_MAX
     /// means the file ends there. For reading a file a little at a
