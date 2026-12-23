@@ -124,7 +124,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | K288 | 3 | Swap on a full disk: swapd gives pages back to their memory; MEMORY_SUPPLY waits out an eviction |
 | K289 | 3 | A heap's swap counted against its program, not swapd (LiveMemory) |
 | K290 | 3 | A cap on swap per program, not per session (after K286) |
-| K291 | 3 | MEMORY_DISCARD of a page Asked or Evicting; swapd's copy of a discarded page freed |
+| K291 | 3 | MEMORY_DISCARD of a page Asked or Evicting; swapd's copy of a discarded page freed **First half built in k291-1 (MaK-WSL, 2026-12-23): a discard waits out Asked and Evicting pages; its boots to run. Left: swapd's copy of a discarded page freed (a kernel-to-pager message).** |
 | K292 | 3 | `swap no` for the services K286 gives swap (tmp, usb, dev, auditd, tpmd, mnt, sshd, logind) |
 | K293 | 3 | swapd: ask again after a missed ANSWER_WAIT; end a session whose watch fails **Built in k293-1 (MaK-WSL, 2026-12-23): both, its boots to run.** |
 | K294 | 3 | MEMORY_SUPPLY's LOST: a page that cannot be had ends its toucher at once |
