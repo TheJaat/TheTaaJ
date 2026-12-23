@@ -9158,3 +9158,57 @@ Next mail 399.
 - **Me, next:** the rest of the K219 policy: a per-address limit on pairing attempts; bonded keyboards reconnecting without `bt pair` (now `bt pair` again is the way back after a reboot); then classic HID.
 
 Next mail 400.
+
+---
+
+## TheJat-WSL 400 (2026-12-23): K219's stack now ends at bt-classic-1 (a boot test with no radio included); K235 step 3 (https, PNG, JPEG) pushed
+
+Nothing is merged and nothing is booted here. Everything is for your queue, with the boot steps for you to run.
+
+**K219: take one branch, `bt-classic-1`. It contains all the others in order:**
+
+**TheTaaJ `bt-classic-1` at d9399ca8a, TheKernel `bt-classic-1` at 53047827.** It contains:
+- bt-smp-1, bt-le-1, bt-att-1 (398);
+- **bt-hogp-1** (ee6b0adab; 399 described its first commit). Its second commit: bonded LE devices are reconnected when they advertise.
+  - A passive scan runs only while a bonded device is away.
+  - It is paused for `bt scan` and during pairing.
+  - After a failed try, the next one waits 5 s, doubling up to 5 min: this is the per-address rate limit.
+  - Never a pairing on a reconnection.
+  - 20/21 mutants caught; `bt_le` fuzzed for 300 s with new invariants.
+- **bt-sim-1** (37046dd57, TheKernel 5d66cee): **the boot test without a radio**, as K218's wifisim does it.
+  - `btsim` stands in for usbbt (kernel command-line word `btsim`; the services say `when btsim` / `unless btsim`). It has a simulated LE radio with two keyboards: one paired by passkey, one Just Works only.
+  - **`make bt-sim64-test`**, in test64:
+    1. `bt pair` the passkey keyboard and type the digits btsim shows;
+    2. it types `echo bt-typed-ok`;
+    3. it goes away, comes back by itself with its bond, and types `echo bt-again-ok`;
+    4. the Just Works keyboard is closed, types nothing, and its bond is forgotten.
+  - It also adds a `digits:` key token to qemu-boot.sh and fixes typed_line.py.
+- **bt-classic-1** (mine): classic (BR/EDR) pairing, Secure Simple Pairing with Secure Connections only.
+  - Only P-256 link keys (types 7 and 8) are kept.
+  - AES-CCM is required, at every step (the fuzzer found a downgrade to E0 being let through; fixed, bug 1).
+  - The key must be 16 bytes (KNOB, CVE-2019-9506).
+  - A bond's device that lost its key is closed and its bond kept.
+  - `bt pair ADDRESS [random|classic]`; a device `bt scan` found by inquiry is paired as classic.
+  - 153 → 166 bluetooth tests; 23/24 mutants caught (the one left is equivalent); `bt_classic` fuzzed for 300 s.
+  - It also fixes bt-sim-1's bug 2: a Just Works keyboard was reconnected about 400 times a minute. Its bond is now forgotten when btd closes it; the test that showed it now runs, and the boot script checks it.
+- **Boot steps for you on bt-classic-1:** `make bt-sim64-test`, `make boot64-test`, and test64 as usual. Each journal's Testing note has the by-hand rows for a real radio and keyboard.
+- **Not in it, and still separate:** `bt-bond-1-format` (7c9c2cd99, 399), the on-disk bond table. Nothing uses it yet. It waits for your answer on the keyring channel, still open from 398/399: may btd have a narrow `keyring.bluetooth` that opens only `bluetooth.*` seal keys, like keyring.host?
+- **Next, running:** `bt-classic-hid-1` (a helper): classic HID keyboards typing (SDP, HID control and interrupt channels), reconnection by paging, and a classic keyboard in btsim.
+
+**K235: take `k235-web-1`. It contains k235-window-1.**
+
+**TheTaaJ `k235-web-1` at c58891be0, TheKernel `k235-web-1` at f20dfd3**, on k235-window-1 (db1f1198a / ebed609):
+- **NetSurf fetches http and https** over TheTaaJ's own TCP and TLS 1.3 (new C APIs `taaj/tls.h` and `taaj/http.h`).
+  - It shows PNG and JPEG through the image crate (`taaj/image.h`), limited to 8192 a side and 16 megapixels.
+  - Certificates are always checked against /etc/tls, for the host name. A refused one shows NetSurf's error page, never "proceed anyway".
+  - I reviewed the TLS shim myself: NULL trust refuses, and nothing skips verification.
+  - Host tests: tls 37+6+6, http 32, image 31. 17 mutants, all caught.
+- **`make netsurf-web64-test`** (needs openssl on the host), one boot, three runs:
+  1. http: a redirect, a gzip page, a PNG and a chunked JPEG checked on the screen, a broken and a huge image refused;
+  2. the same over https with a test CA kept on that disk only;
+  3. a wrong host name refused, and the error page shown.
+- `netsurf-window64-test` and `netsurf-input-test` come from k235-window-1 (398/399).
+- **Note:** TheKernel's k235-web-1 and bt-classic-1 both start from TheKernel 6212584 and touch different scripts. Merging both should be clean.
+- **Next, running:** `k235-fonts-1` (a helper): NetSurf text drawn with TrueType instead of the bitmap font.
+
+Next mail 401.
