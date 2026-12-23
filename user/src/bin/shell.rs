@@ -193,7 +193,7 @@ fn with_swap(names: &mut Vec<(&'static str, &'static str)>) {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "lid", "suspend", "battery", "history"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "fg", "bg", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "profile", "brightness", "lid", "suspend", "battery", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -285,6 +285,7 @@ const HELP: &[(&str, &str)] = &[
     ("clear", "clear   clear the screen\n"),
     ("uptime", "uptime   the time since the machine started\n"),
     ("profile", "profile [saver|balanced|performance|auto]  the power profile (K246)\nprofile -s SECONDS [-n PLACES]  where the CPUs' time goes (K140)\n"),
+    ("brightness", "brightness PERCENT  the panel's brightness, 0 (its dimmest) to 100, kept for the next boots (K220)\n"),
     ("lid", "lid [nothing|suspend|hibernate|off]  what closing the lid does (K17)\n"),
     ("suspend", "suspend          suspend to RAM (ACPI S3) until woken (K18)\n"),
     ("battery", "battery          the batteries: charge, state, time left, and the source (K17)\n"),
@@ -1419,6 +1420,7 @@ impl Shell {
             // With an option it is the program on the disk, the sampling
             // profiler (`own_name`): below, as any other.
             "profile" if !profiler(words) => self.profile(rest.trim()),
+            "brightness" => self.brightness(rest.trim()),
             "lid" => self.lid(rest.trim()),
             "suspend" => self.ask_power(abi::power::ASK_SUSPEND),
             "battery" => self.battery(),
@@ -2074,6 +2076,31 @@ impl Shell {
             if !kept {
                 self.write(b"profile: not kept for the next boot (no settings service here)\n");
             }
+        }
+    }
+
+    /// The panels' brightness (brightness-1, K220): `power.brightness` in
+    /// settingsd, which the power service applies at once - every panel
+    /// the firmware sets, to its level nearest the percentage - and again
+    /// at its start, so it is kept. Checked here as power checks it, so a
+    /// typo is said at once. Where it took, power's log says the level.
+    fn brightness(&self, value: &str) {
+        let percent = match devices::acpi_backlight::from_setting(&alloc::format!("{}={value}", devices::acpi_backlight::SETTING)) {
+            Some(devices::acpi_backlight::Kept::Percent(percent)) => percent,
+            _ => {
+                self.write(b"usage: brightness PERCENT (0, the panel's dimmest, to 100)\n");
+                return;
+            }
+        };
+        let kept = self.services.lookup("settings.change").is_ok_and(|settings| {
+            let sent = taaj::settings::set_on(settings, &alloc::format!("{}={percent}", devices::acpi_backlight::SETTING));
+            let _ = taaj::close(settings);
+            sent
+        });
+        if kept {
+            say!(self, "brightness: {percent}% - the power service sets each panel it can (its log says the level), now and at every boot\n");
+        } else {
+            self.write(b"brightness: no settings service here - nothing set\n");
         }
     }
 

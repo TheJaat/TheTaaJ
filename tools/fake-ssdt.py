@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--pts 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--pts 1] [--backlight 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -41,6 +41,11 @@ chooses them by making the table:
               I/O) - latencies 1, 50 and 100 us, powers 1000, 500 and
               100 mW. QEMU's own processors have no _CST.
 
+  \\_SB.GFX0.LCD0 with --backlight 1 (brightness-1, K220): a panel whose
+              brightness the firmware sets - _BCL (100 on mains, 40 on
+              battery; levels 10, 20, 40, 70, 100), _BCM storing its
+              argument in BLVL (70 at the start), _BQC returning BLVL.
+              QEMU's display has no ACPI backlight.
 Hand-assembled AML (no iasl on these machines): the encodings are
 ACPI 6.5's section 20.2. Also used to make the host tests' tables
 (devices/testdata).
@@ -237,8 +242,17 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, pts=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, pts=None, backlight=None):
     sb = b""
+    if backlight:
+        # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
+        # Name (_ADR, 0x400) Name (BLVL, 70) Name (_BCL, Package {...})
+        # Method (_BCM, 1) { Store (Arg0, BLVL) }
+        # Method (_BQC) { Return (BLVL) } } }
+        bcl = package([integer(v) for v in (100, 40, 10, 20, 40, 70, 100)])
+        lcd = (name("_ADR", integer(0x400)) + name("BLVL", integer(70)) + name("_BCL", bcl)
+               + method("_BCM", 1, store(ARG0, "BLVL")) + method("_BQC", 0, ret(namestring("BLVL"))))
+        sb += device("GFX0", name("_ADR", integer(0x00020000)) + device("LCD0", lcd))
     if cst or pss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
         if cst:
@@ -353,6 +367,8 @@ def main(argv):
             kw["pss"] = int(v)
         elif k == "--pts":
             kw["pts"] = int(v)
+        elif k == "--backlight":
+            kw["backlight"] = int(v)
         elif k == "--lid-closes-after":
             kw["lid_closes_after"] = int(v)
         else:

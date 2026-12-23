@@ -598,6 +598,27 @@ impl Firmware {
         }
     }
 
+    /// The kept brightness (brightness-1, `power.brightness`): every
+    /// panel the firmware sets brought to its level nearest `percent`,
+    /// and the level the user's from now on (a change of power source no
+    /// longer sets `_BCL`'s default on it, as after a key).
+    fn kept_brightness(&mut self, percent: u64) {
+        for (output, levels) in self.backlights.clone() {
+            let Some(level) = levels.nearest(percent) else { continue };
+            if !self.brightness_moved.iter().any(|o| *o == output) {
+                self.brightness_moved.push(output.clone());
+            }
+            let (result, refused) = self.set_brightness(&output, &levels, level);
+            match result {
+                Ok(()) => println!("[power] backlight: {output}: {} {percent}% - level {level}", acpi_backlight::SETTING),
+                Err(error) => {
+                    println!("[power] backlight: {output}: {} {percent}% - level {level} failed ({error:?})", acpi_backlight::SETTING);
+                    self.say_refused(&output, &refused);
+                }
+            }
+        }
+    }
+
     /// A brightness key (backlight-1): the panel's level now read
     /// (`_BQC` - a firmware may have moved it itself), the next level in
     /// the key's direction set by `_BCM`, and said. At an end, nothing.
@@ -1911,7 +1932,7 @@ impl Settings {
             return false;
         }
         let mut firmware = firmware;
-        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING, devices::power::PROFILE_SETTING] {
+        for name in [acpi_lid::SETTING, acpi_lid::BUTTON_SETTING, acpi_battery::CRITICAL_SETTING, suspend_hold::WAIT_SETTING, devices::power::PROFILE_SETTING, acpi_backlight::SETTING] {
             if let Some(value) = ask_settings(settings, abi::settings::GET, name, None) {
                 let line = alloc::format!("{name}={}", core::str::from_utf8(&value).unwrap_or(""));
                 // At the start said once by the caller, as it then is
@@ -1973,6 +1994,20 @@ impl Settings {
                     suspend_hold::WAIT_MAX_MS,
                     self.suspend_wait
                 ),
+            }
+        } else if let Some(kept) = acpi_backlight::from_setting(line) {
+            // The panels' brightness kept (brightness-1): where the
+            // firmware sets a panel's - read on every machine, used where
+            // there is one, as the lid's.
+            let Some(f) = firmware.filter(|f| !f.backlights.is_empty()) else { return };
+            match kept {
+                acpi_backlight::Kept::Percent(percent) => f.kept_brightness(percent),
+                acpi_backlight::Kept::Removed => {
+                    if say {
+                        println!("[power] backlight: {} taken away - the level left as it is", acpi_backlight::SETTING);
+                    }
+                }
+                acpi_backlight::Kept::Bad => println!("[power] backlight: {line:?} is no percentage (0 to 100): the level left as it is"),
             }
         } else if let Some(profile) = devices::power::profile_from_setting(line) {
             // The profile kept (k246-kept-1): the kernel's (the CPU's

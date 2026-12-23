@@ -149,6 +149,15 @@ impl Levels {
         self.levels.iter().copied().min_by_key(|&l| (l.abs_diff(wanted), u64::MAX - l))
     }
 
+    /// The listed level nearest `percent` (`_BCL`'s levels are
+    /// percentages, ACPI 6.5 B.6.2): for `power.brightness`
+    /// (brightness-1); the brighter of two as near, as `default_for`.
+    /// Never below the lowest level the panel lists - a 0 is its dimmest,
+    /// not black.
+    pub fn nearest(&self, percent: u64) -> Option<u64> {
+        self.levels.iter().copied().min_by_key(|&l| (l.abs_diff(percent), u64::MAX - l))
+    }
+
     /// Whether `level` is one `_BCM` may be given.
     pub fn has(&self, level: u64) -> bool {
         self.levels.binary_search(&level).is_ok()
@@ -161,6 +170,37 @@ impl Levels {
             _ => String::from("none"),
         }
     }
+}
+
+/// The panels' brightness kept in settingsd (brightness-1, K220): a
+/// percentage, set by the shell's `brightness N` (or `setting set
+/// power.brightness N`), applied by `power` at its start and on each
+/// change - every panel whose brightness the firmware sets, each to its
+/// nearest level.
+pub const SETTING: &str = "power.brightness";
+
+/// What a setting's `name=value` line says of the brightness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// A percentage, 0 to 100 (a `%` after it allowed).
+    Percent(u64),
+    /// The setting taken away (empty): the level is left as it is.
+    Removed,
+    /// No percentage: kept as it was, and said.
+    Bad,
+}
+
+/// None if the line is another setting.
+pub fn from_setting(line: &str) -> Option<Kept> {
+    let value = line.strip_prefix(SETTING)?.strip_prefix('=')?.trim();
+    if value.is_empty() {
+        return Some(Kept::Removed);
+    }
+    let digits = value.strip_suffix('%').unwrap_or(value).trim();
+    Some(match digits.parse::<u64>() {
+        Ok(percent) if percent <= 100 && !digits.starts_with('+') => Kept::Percent(percent),
+        _ => Kept::Bad,
+    })
 }
 
 /// The level to set at a change of power source (backlight-2): `now`
@@ -263,6 +303,27 @@ pub fn take(notified: &mut Vec<(String, u64)>, outputs: &[String]) -> Vec<(Strin
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn the_kept_brightness_is_read_and_mapped_to_a_level() {
+        assert_eq!(from_setting("power.brightness=60"), Some(Kept::Percent(60)));
+        assert_eq!(from_setting("power.brightness= 35% "), Some(Kept::Percent(35)));
+        assert_eq!(from_setting("power.brightness=0"), Some(Kept::Percent(0)));
+        assert_eq!(from_setting("power.brightness=100"), Some(Kept::Percent(100)));
+        assert_eq!(from_setting("power.brightness="), Some(Kept::Removed));
+        for bad in ["power.brightness=101", "power.brightness=-5", "power.brightness=+5", "power.brightness=half", "power.brightness=50%%"] {
+            assert_eq!(from_setting(bad), Some(Kept::Bad), "{bad}");
+        }
+        assert_eq!(from_setting("power.lid=suspend"), None);
+        assert_eq!(from_setting("power.brightnesses=5"), None, "a longer name is another setting");
+        let levels = Levels { on_mains: 100, on_battery: 50, levels: alloc::vec![10, 20, 40, 70, 100] };
+        assert_eq!(levels.nearest(0), Some(10), "the dimmest level, never black");
+        assert_eq!(levels.nearest(30), Some(40), "as near as 20 and 40: the brighter");
+        assert_eq!(levels.nearest(55), Some(70), "55 is 15 from 40 and 70: the brighter");
+        assert_eq!(levels.nearest(50), Some(40));
+        assert_eq!(levels.nearest(100), Some(100));
+        assert_eq!(Levels { on_mains: 0, on_battery: 0, levels: alloc::vec![] }.nearest(50), None);
+    }
     use alloc::vec;
 
     /// Each brightness key's Notify value read as its press, and said
@@ -277,6 +338,26 @@ mod tests {
         }
         assert_eq!(Press::from_notify(0x88), None, "0x88, a display's 'zero brightness': no press here");
         assert_eq!(Press::from_notify(0x80), None);
+    }
+
+    /// thermal64-test's panel (tools/fake-ssdt.py --backlight 1): found,
+    /// its levels read, and `power.brightness`'s percentages set through
+    /// `_BCM` to the nearest level and read back by `_BQC`.
+    #[test]
+    fn the_test_tables_panel_takes_the_kept_brightness() {
+        let mut aml = Interpreter::new();
+        aml.load(include_bytes!("../testdata/ssdt-backlight.aml"), &mut Nothing).expect("the test table loads");
+        let found = outputs(&aml);
+        assert_eq!(found, alloc::vec![String::from("\\_SB_.GFX0.LCD0")]);
+        let levels = levels(&mut aml, &found[0], &mut Nothing).expect("_BCL read");
+        assert_eq!(levels.describe(), "10-100 (5 levels; 100 on mains, 40 on battery)");
+        assert_eq!(current(&mut aml, &found[0], &mut Nothing), Some(70), "70 at the start");
+        for (percent, level) in [(40, 40), (0, 10), (85, 100), (55, 70)] {
+            let to = levels.nearest(percent).expect("a level");
+            assert_eq!(to, level, "{percent}%");
+            set(&mut aml, &found[0], &levels, to, &mut Nothing).expect("_BCM");
+            assert_eq!(current(&mut aml, &found[0], &mut Nothing), Some(level));
+        }
     }
 
     /// No machine: the made tables keep their level in a Name.
