@@ -186,6 +186,8 @@ impl<D: BlockDevice> DiskStore<D> {
         // the superblock goes with the tree, one flush a commit, not two.
         // From the first change, as above.
         volume.set_record_raise(true);
+        // A commit's blocks side by side, one run on the disk (J115).
+        volume.set_meta_runs(true);
         // A key file's removal whose wipe a crash cut short (k184-rest-4,
         // `Volume::delete_wiped`'s record): begun now, from where its
         // record says it reached, and stepped between requests
