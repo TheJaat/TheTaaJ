@@ -1,0 +1,11 @@
+# A simulated Bluetooth radio with two LE keyboards behind it (bt-sim-1),
+# in usbbt's place: btd drives it over usbbt's link as it would a USB
+# dongle. QEMU has no Bluetooth device, so a boot test pairs and types
+# through this. Started only when the kernel's command line says
+# `btsim` (then usbbt is not); never by default. Holds no device.
+when btsim
+unless recovery
+grant usbbt.hci send receive
+grant usbbt.ping.rx receive
+watch usbbt.ping.tx ping 200
+priority watched

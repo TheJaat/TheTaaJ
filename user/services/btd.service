@@ -1,8 +1,9 @@
 # The Bluetooth host (K219, bt-3): HCI to each radio over usbbt's link;
 # where connections, pairing (Secure Connections only) and the profiles
 # live. Holds no hardware: a bug here costs no USB device. Started with
-# usb, as usbbt is; it waits for radios.
-when usb
+# usb, as usbbt is; it waits for radios. Or with the kernel's `btsim`
+# (bt-sim-1), for btsim's simulated radio - a machine with no USB too.
+when usb btsim
 unless recovery
 grant btd.hci send receive
 grant btd.ping.rx receive

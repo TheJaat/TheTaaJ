@@ -137,6 +137,10 @@ pub const FACTS: &[&str] = &[
     // The audio service runs: a sound card, or a USB controller for a
     // speaker (K237: volumed keeps its volume).
     "audio",
+    // The kernel's command line says `btsim` (bt-sim-1): btsim, a
+    // simulated Bluetooth radio with two LE keyboards, is btd's in
+    // usbbt's place. A test's word: QEMU has no Bluetooth device.
+    "btsim",
 ];
 
 /// Rights a copy can be passed on with: whoever holds it may give it

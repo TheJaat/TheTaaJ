@@ -1,0 +1,905 @@
+//! The simulated radio, and through it the host's whole LE keyboard
+//! path as btd runs it (bt-sim-1): the controller started over it,
+//! `policy`, `l2cap::Engine`, `le::Central` pairing and reconnecting,
+//! `hogp::Client`, and its reports made keys as btd makes them - the
+//! Report Map's `hid::report::keyboard`, `BootKeyboard`, the PS/2
+//! decoder, terminal bytes. `Host` follows btd's `drive` and `act` step
+//! by step; what it cannot share with btd (a program's loop, its
+//! channels, the ACL credits) it leaves out.
+
+use super::*;
+use crate::hogp;
+use crate::l2cap::{Engine, Out as L2Out, Policy};
+use crate::le::{self, Central, Do, Why};
+use crate::policy::{self, Act};
+use crate::{found_in, Controller, Event, Info, Transport};
+use hid::report::{self as hid_report, Descriptor};
+use input::usb::{BootKeyboard, Repeat};
+use input::{evdev, terminal_bytes, Decoder};
+use std::boxed::Box;
+use std::collections::VecDeque;
+use std::format;
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+struct Random(u64);
+
+impl Random {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        for byte in bytes {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *byte = (self.0 >> 32) as u8;
+        }
+    }
+}
+
+/// The air between host and radio: what the radio said, in order, not
+/// yet read (true: an event); its ACL packets read while looking for
+/// events, kept (as `link::Host` keeps them); what its keyboards did;
+/// the time (ms).
+struct Air {
+    radio: Radio,
+    incoming: VecDeque<(bool, Vec<u8>)>,
+    acl: VecDeque<Vec<u8>>,
+    notes: Vec<Note>,
+    now: u64,
+    random: Random,
+    /// ACL packets the host sent, and those Number of Completed Packets
+    /// gave back.
+    sent: u32,
+    completed: u32,
+}
+
+impl Air {
+    fn new(radio: Radio) -> Air {
+        Air { radio, incoming: VecDeque::new(), acl: VecDeque::new(), notes: Vec::new(), now: 0, random: Random(0x5EED_0000_B751_0001), sent: 0, completed: 0 }
+    }
+
+    fn with(&mut self, f: impl FnOnce(&mut Radio, u64, &mut dyn FnMut(&mut [u8]), &mut dyn FnMut(Out))) {
+        let Air { radio, incoming, notes, now, random, completed, .. } = self;
+        let mut fill = |b: &mut [u8]| random.fill(b);
+        f(radio, *now, &mut fill, &mut |o| match o {
+            Out::Event(e) => {
+                assert!(e.len() >= 2 && usize::from(e[1]) == e.len() - 2, "an event's length");
+                if e[0] == ev::NUMBER_OF_COMPLETED_PACKETS {
+                    *completed += u32::from(u16::from_le_bytes([e[5], e[6]]));
+                }
+                incoming.push_back((true, e.to_vec()));
+            }
+            Out::Acl(p) => {
+                assert!(p.len() <= 4 + FRAGMENT, "an ACL packet longer than the radio sends");
+                incoming.push_back((false, p.to_vec()));
+            }
+            Out::Note(n) => notes.push(n),
+        });
+    }
+
+    /// The host's ACL packet to the radio.
+    fn send_acl(&mut self, packet: &[u8]) {
+        let packet = packet.to_vec();
+        self.sent += 1;
+        self.with(|r, now, random, out| r.acl(&packet, now, random, out));
+    }
+}
+
+impl Transport for Air {
+    fn command(&mut self, bytes: &[u8]) -> bool {
+        let bytes = bytes.to_vec();
+        self.with(|r, now, random, out| r.command(&bytes, now, random, out));
+        true
+    }
+    fn event(&mut self, into: &mut [u8; EVENT_MAX]) -> Option<usize> {
+        while let Some((is_event, bytes)) = self.incoming.pop_front() {
+            if is_event {
+                into[..bytes.len()].copy_from_slice(&bytes);
+                return Some(bytes.len());
+            }
+            self.acl.push_back(bytes);
+        }
+        None
+    }
+    fn pause(&mut self) {
+        self.now += 10;
+        self.with(|r, now, _, out| r.tick(now, out));
+    }
+    fn ticks(&mut self) -> u64 {
+        self.now / 10
+    }
+}
+
+/// What the central asked, owned (it lends its slices).
+#[derive(Clone, Debug, PartialEq)]
+enum Said {
+    Command(u16, Vec<u8>),
+    Smp(u16, Vec<u8>),
+    Allow(u16, bool),
+    Security(u16, Security),
+    Show(u32),
+    Ask,
+    Compare(u32),
+    Connected(u16, Address),
+    Paired(u16, Address, smp::Bond),
+    Secured(u16, Address, bool),
+    Failed(Address, Why),
+}
+
+fn owned(d: Do) -> Said {
+    match d {
+        Do::Command { opcode, parameters } => Said::Command(opcode, parameters.to_vec()),
+        Do::Smp { handle, pdu } => Said::Smp(handle, pdu.to_vec()),
+        Do::AllowPairing { handle, on } => Said::Allow(handle, on),
+        Do::Security { handle, security } => Said::Security(handle, security),
+        Do::Show(v) => Said::Show(v),
+        Do::Ask => Said::Ask,
+        Do::Compare(v) => Said::Compare(v),
+        Do::Connected { handle, peer } => Said::Connected(handle, peer),
+        Do::Paired { handle, peer, bond } => Said::Paired(handle, peer, bond),
+        Do::Secured { handle, peer, authenticated } => Said::Secured(handle, peer, authenticated),
+        Do::Failed { peer, why } => Said::Failed(peer, why),
+    }
+}
+
+/// What a keyboard's client asked, owned.
+enum BoardSaid {
+    Send(Vec<u8>),
+    NeedsSecurity(Security),
+    Ready { boot: bool, map: Vec<u8> },
+    Report(Vec<u8>),
+    Failed(att::Failure),
+}
+
+fn board_owned(o: hogp::Out) -> BoardSaid {
+    match o {
+        hogp::Out::Send(pdu) => BoardSaid::Send(pdu.to_vec()),
+        hogp::Out::NeedsSecurity(s) => BoardSaid::NeedsSecurity(s),
+        hogp::Out::Ready(k) => BoardSaid::Ready { boot: k.boot, map: k.report_map.to_vec() },
+        hogp::Out::Report(r) => BoardSaid::Report(r.to_vec()),
+        hogp::Out::Failed(why) => BoardSaid::Failed(why),
+    }
+}
+
+/// btd's `Board` and `Typing`.
+struct Board {
+    handle: u16,
+    client: hogp::Client,
+    map: Option<Box<Descriptor>>,
+    boot: bool,
+    keyboard: BootKeyboard,
+    decoder: Decoder,
+    repeat: Repeat,
+    security: Security,
+}
+
+fn text(a: &Address) -> String {
+    format!("{}{}", crate::Address(a.bytes), if a.random { " random" } else { "" })
+}
+
+/// The host: btd's drive, over the simulated radio.
+struct Host {
+    controller: Controller<Air>,
+    info: Info,
+    engine: Engine,
+    central: Central,
+    boards: Vec<Board>,
+    queue: VecDeque<Vec<u8>>,
+    random: Random,
+    /// btd's log lines (those this test reads), and the radio's notes.
+    log: Vec<String>,
+    notes: Vec<Note>,
+    /// What `bt pair` was answered.
+    answers: Vec<Said>,
+    /// A Pair request open (btd's `pairing`).
+    pairing: bool,
+    /// The user was asked for the passkey and has not answered.
+    asked: bool,
+    /// What the user types when asked: None, what the keyboard shows.
+    types: Option<u32>,
+    /// The keys' bytes, as the shell reads them, and their codes.
+    screen: Vec<u8>,
+    codes: Vec<(u16, bool)>,
+    next_tick: u64,
+    /// What the host's HID client asks of a link (btd: Authenticated);
+    /// None: no client is started.
+    needs: Option<Security>,
+}
+
+impl Host {
+    fn new() -> Host {
+        Host::with(ALL)
+    }
+
+    fn with(devices: [Device; DEVICES]) -> Host {
+        let mut controller = Controller::start(Air::new(Radio::new(devices))).expect("the simulated radio starts");
+        policy::start(&mut controller).expect("its defaults are taken");
+        let info = controller.info;
+        let central = Central::new(Address { bytes: info.address.0, random: false }, Central::host_config());
+        let mut host = Host {
+            controller,
+            info,
+            engine: Engine::new(Policy::none()),
+            central,
+            boards: Vec::new(),
+            queue: VecDeque::new(),
+            random: Random(0x0123_4567_89AB_CDEF),
+            log: Vec::new(),
+            notes: Vec::new(),
+            answers: Vec::new(),
+            pairing: false,
+            asked: false,
+            types: None,
+            screen: Vec::new(),
+            codes: Vec::new(),
+            next_tick: 0,
+            needs: Some(Security::Authenticated),
+        };
+        // btd: bonded devices reconnected when they advertise.
+        let mut said = Vec::new();
+        host.central.watch(true, &mut |d| said.push(owned(d)));
+        host.acts(said);
+        host
+    }
+
+    fn now(&mut self) -> u64 {
+        self.controller.transport().now
+    }
+
+    fn air(&mut self) -> &mut Air {
+        self.controller.transport()
+    }
+
+    fn said(&self, text: &str) -> bool {
+        self.log.iter().any(|l| l.contains(text))
+    }
+
+    fn noted(&self, f: impl Fn(&Note) -> bool) -> bool {
+        self.notes.iter().any(f)
+    }
+
+    fn passkey(&self, device: usize) -> Option<u32> {
+        self.notes.iter().rev().find_map(|n| match n {
+            Note::Passkey { device: d, value } if *d == device => Some(*value),
+            _ => None,
+        })
+    }
+
+    fn passkeys(&self) -> usize {
+        self.notes.iter().filter(|n| matches!(n, Note::Passkey { .. })).count()
+    }
+
+    /// The radio's notes, read.
+    fn take_notes(&mut self) {
+        let notes = core::mem::take(&mut self.air().notes);
+        self.notes.extend(notes);
+    }
+
+    /// `bt pair ADDRESS random`: btd's admin Pair.
+    fn pair(&mut self, peer: Address) -> Result<(), Why> {
+        if self.pairing || self.central.is_busy() {
+            return Err(Why::Busy);
+        }
+        let now = self.now();
+        let mut said = Vec::new();
+        let result = self.central.connect(peer, now, &mut |d| said.push(owned(d)));
+        if result.is_ok() {
+            self.pairing = true;
+        }
+        self.acts(said);
+        result
+    }
+
+    fn acts(&mut self, said: Vec<Said>) {
+        for s in said {
+            self.act(s);
+        }
+    }
+
+    /// L2CAP's frames, cut to the radio's LE ACL size (btd's `put`).
+    fn put(queue: &mut VecDeque<Vec<u8>>, info: &Info, o: L2Out) {
+        if let L2Out::Frame { handle, frame } = o {
+            let size = if info.le_acl_length > 0 { info.le_acl_length } else { info.acl_length };
+            l2cap::fragment(handle, frame, usize::from(size.max(1)), |p| queue.push_back(p.to_vec()));
+        }
+    }
+
+    fn disconnect(&mut self, handle: u16, reason: u8) {
+        let [h0, h1] = handle.to_le_bytes();
+        self.controller.send(op::DISCONNECT, &[h0, h1, reason]).unwrap();
+    }
+
+    /// btd's `act`.
+    fn act(&mut self, said: Said) {
+        let now = self.now();
+        let info = self.info;
+        match said {
+            Said::Command(opcode, p) => self.controller.send(opcode, &p).unwrap(),
+            Said::Smp(handle, pdu) => {
+                let queue = &mut self.queue;
+                self.engine.send_fixed(handle, CID_SMP, &pdu, &mut |o| Self::put(queue, &info, o));
+            }
+            Said::Allow(handle, on) => {
+                self.engine.allow_pairing(handle, on);
+            }
+            Said::Security(handle, security) => {
+                let queue = &mut self.queue;
+                self.engine.set_security(handle, security, now / 10, &mut |o| Self::put(queue, &info, o));
+                if security == Security::None {
+                    self.end(handle);
+                } else {
+                    self.board_security(handle, security);
+                }
+            }
+            Said::Show(_) | Said::Compare(_) => self.answers.push(said),
+            Said::Ask => {
+                self.answers.push(said);
+                self.asked = true;
+            }
+            Said::Connected(handle, peer) => self.log.push(format!("link {handle:#x} to {}: connected, as asked; securing it", text(&peer))),
+            Said::Paired(handle, peer, bond) => {
+                self.log.push(format!("link {handle:#x}: paired with {} ({:?}){}", text(&peer), bond.method, if bond.bonding { "; bonded" } else { "" }));
+                if self.pairing {
+                    self.answers.push(said);
+                }
+                self.pairing = false;
+                let security = if bond.authenticated { Security::Authenticated } else { Security::Encrypted };
+                self.start_board(handle, security);
+            }
+            Said::Secured(handle, peer, authenticated) => {
+                self.log.push(format!("link {handle:#x}: {} connected, encrypted with its bond (authenticated {authenticated})", text(&peer)));
+                if self.pairing {
+                    self.answers.push(said);
+                }
+                self.pairing = false;
+                let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
+                self.start_board(handle, security);
+            }
+            Said::Failed(peer, why) => {
+                self.log.push(format!("{}: failed: {why:?}", text(&peer)));
+                if self.pairing {
+                    self.answers.push(said);
+                }
+                self.pairing = false;
+            }
+        }
+    }
+
+    /// btd's `Keyboards::start`.
+    fn start_board(&mut self, handle: u16, security: Security) {
+        if let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) {
+            board.security = security;
+            return self.board_security(handle, security);
+        }
+        let Some(needs) = self.needs else { return };
+        if !self.engine.att_client(handle, true) {
+            return;
+        }
+        let config = hogp::Config { mtu: att::MTU_MAX, needs };
+        self.boards.push(Board {
+            handle,
+            client: hogp::Client::new(config, security),
+            map: None,
+            boot: false,
+            keyboard: BootKeyboard::new(),
+            decoder: Decoder::new(),
+            repeat: Repeat::new(),
+            security,
+        });
+        let now = self.now();
+        let mut said = Vec::new();
+        self.boards.last_mut().unwrap().client.start(now, &mut |o| said.push(board_owned(o)));
+        self.board_said(handle, said);
+    }
+
+    fn board_security(&mut self, handle: u16, security: Security) {
+        let now = self.now();
+        let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) else { return };
+        board.security = security;
+        let mut said = Vec::new();
+        board.client.security(security, now, &mut |o| said.push(board_owned(o)));
+        self.board_said(handle, said);
+    }
+
+    /// btd's `board_out`, for each thing said; then the link closed if
+    /// one of them said so.
+    fn board_said(&mut self, handle: u16, said: Vec<BoardSaid>) {
+        let mut close = None;
+        let info = self.info;
+        let now = self.controller.transport().now;
+        for s in said {
+            let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) else { return };
+            match s {
+                BoardSaid::Send(pdu) => {
+                    let queue = &mut self.queue;
+                    self.engine.send_fixed(handle, CID_ATT, &pdu, &mut |o| Self::put(queue, &info, o));
+                }
+                BoardSaid::NeedsSecurity(wanted) if board.security < wanted => {
+                    self.log.push(format!("link {handle:#x}: a keyboard must be paired with a passkey; this one was not (bt forget it, then bt pair it again): closed"));
+                    close = Some(le::AUTHENTICATION_FAILURE);
+                }
+                BoardSaid::NeedsSecurity(_) => {}
+                BoardSaid::Ready { boot: true, .. } => {
+                    board.boot = true;
+                    self.log.push(format!("link {handle:#x}: a keyboard (the boot protocol), typing"));
+                }
+                BoardSaid::Ready { map, .. } => match Descriptor::parse(&map) {
+                    Ok(d) if d.applications().any(|a| a == hid_report::KEYBOARD) => {
+                        self.log.push(format!("link {handle:#x}: a keyboard ({} bytes of Report Map), typing", map.len()));
+                        board.map = Some(Box::new(d));
+                    }
+                    other => {
+                        self.log.push(format!("link {handle:#x}: not a keyboard ({}): closed", other.is_ok()));
+                        close = Some(le::TERMINATED);
+                    }
+                },
+                BoardSaid::Report(report) => {
+                    let boot = if board.boot {
+                        report.get(..8).map(|r| r.try_into().unwrap())
+                    } else {
+                        board.map.as_deref().and_then(|d| hid_report::keyboard(d, &report))
+                    };
+                    let Some(boot) = boot else { continue };
+                    let (screen, codes) = (&mut self.screen, &mut self.codes);
+                    let Board { keyboard, decoder, repeat, .. } = board;
+                    keyboard.feed(&boot, |code, pressed| press(decoder, screen, codes, true, code, pressed));
+                    repeat.held(keyboard.held(), now / 10);
+                }
+                BoardSaid::Failed(why) => {
+                    self.log.push(format!("link {handle:#x}: HID over GATT failed ({why:?}): closed"));
+                    close = Some(le::TERMINATED);
+                }
+            }
+        }
+        if let Some(reason) = close {
+            self.end(handle);
+            self.disconnect(handle, reason);
+        }
+    }
+
+    /// btd's `Keyboards::end`.
+    fn end(&mut self, handle: u16) {
+        let Some(at) = self.boards.iter().position(|b| b.handle == handle) else { return };
+        let mut board = self.boards.remove(at);
+        let (screen, codes) = (&mut self.screen, &mut self.codes);
+        let Board { keyboard, decoder, .. } = &mut board;
+        keyboard.let_go(|code, pressed| press(decoder, screen, codes, true, code, pressed));
+        self.engine.att_client(handle, false);
+    }
+
+    /// One turn of btd's drive loop, then 10 ms.
+    fn step(&mut self) {
+        self.take_notes();
+        let now = self.now();
+        let mut bytes = [0u8; EVENT_MAX];
+        while let Some(n) = self.controller.next_event(&mut bytes) {
+            let Some(event) = Event::parse(&bytes[..n]) else { continue };
+            let mut said = Vec::new();
+            if self.central.is_scanning() && event.code == ev::LE_META {
+                for report in found_in(&event).into_iter().flatten().filter(|r| r.le) {
+                    let address = Address { bytes: report.address.0, random: report.random };
+                    if self.central.advertised(address, report.connectable, now, &mut |d| said.push(owned(d))) {
+                        self.log.push(format!("a bonded device is back, at {}: reconnecting", text(&address)));
+                    }
+                }
+            }
+            match policy::on_event(&mut self.controller, &event) {
+                Act::LinkUp { handle, address, le: true, random, central: is_central } if !self.central.accepts(&address, random, is_central) => {
+                    self.log.push(format!("link {handle:#x} to {address}: not asked for, closed"));
+                    self.disconnect(handle, le::TERMINATED);
+                }
+                Act::LinkUp { handle, address, le, random, .. } => {
+                    assert!(le && self.engine.link_up(handle, le));
+                    self.log.push(format!("link {handle:#x} to {address} up"));
+                    self.central.start(handle, &address, random, now, &mut |d| said.push(owned(d)));
+                }
+                Act::ConnectFailed { status } => self.central.connect_failed(status, &mut |d| said.push(owned(d))),
+                Act::LinkDown { handle, reason } => {
+                    self.end(handle);
+                    let (queue, info) = (&mut self.queue, self.info);
+                    self.engine.link_down(handle, &mut |o| Self::put(queue, &info, o));
+                    self.central.link_down(handle, &mut |d| said.push(owned(d)));
+                    self.log.push(format!("link {handle:#x} down ({reason:#x})"));
+                }
+                Act::Encryption { handle, on } => self.central.encryption(handle, on, &mut |d| said.push(owned(d))),
+                _ => {}
+            }
+            self.acts(said);
+        }
+        // Its ACL packets, to L2CAP.
+        while let Some(packet) = self.air().acl.pop_front() {
+            let mut mine = None;
+            let (queue, info) = (&mut self.queue, self.info);
+            self.engine.receive(&packet, now / 10, &mut |o| match o {
+                L2Out::Fixed { handle, cid, payload } => mine = Some((handle, cid, payload.to_vec())),
+                o => Self::put(queue, &info, o),
+            });
+            match mine {
+                Some((handle, CID_SMP, pdu)) => {
+                    let mut said = Vec::new();
+                    let random = &mut self.random;
+                    self.central.smp(handle, &pdu, now, &mut |b| random.fill(b), &mut |d| said.push(owned(d)));
+                    self.acts(said);
+                }
+                Some((handle, CID_ATT, pdu)) => {
+                    let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) else { continue };
+                    let mut said = Vec::new();
+                    board.client.receive(&pdu, now, &mut |o| said.push(board_owned(o)));
+                    self.board_said(handle, said);
+                }
+                _ => {}
+            }
+        }
+        // Keyboards' timeouts and repeats.
+        for handle in self.boards.iter().map(|b| b.handle).collect::<Vec<_>>() {
+            let Some(board) = self.boards.iter_mut().find(|b| b.handle == handle) else { continue };
+            let mut said = Vec::new();
+            board.client.tick(now, &mut |o| said.push(board_owned(o)));
+            if let Some(code) = board.repeat.due(now / 10) {
+                press(&mut board.decoder, &mut self.screen, &mut self.codes, false, code, true);
+            }
+            self.board_said(handle, said);
+        }
+        if now >= self.next_tick {
+            let mut said = Vec::new();
+            self.central.tick(now, &mut |d| said.push(owned(d)));
+            let (queue, info) = (&mut self.queue, self.info);
+            self.engine.tick(now / 10, &mut |o| Self::put(queue, &info, o));
+            self.acts(said);
+            self.next_tick = now + 500;
+        }
+        // The user, reading what the keyboard shows (a person: once the
+        // digits are there, and ASK has come).
+        self.take_notes();
+        if self.asked {
+            let shown = self.passkey(A).or(self.passkey(JW));
+            if let Some(value) = self.types.or(shown) {
+                self.asked = false;
+                let mut said = Vec::new();
+                let random = &mut self.random;
+                assert!(self.central.passkey(Some(value), &mut |b| random.fill(b), &mut |d| said.push(owned(d))));
+                self.acts(said);
+            }
+        }
+        while let Some(packet) = self.queue.pop_front() {
+            self.air().send_acl(&packet);
+        }
+        self.controller.transport().pause();
+        self.take_notes();
+    }
+
+    /// Steps until `done`, for at most `ms`.
+    fn run_until(&mut self, ms: u64, mut done: impl FnMut(&Host) -> bool) -> bool {
+        let end = self.now() + ms;
+        while self.now() < end {
+            if done(self) {
+                return true;
+            }
+            self.step();
+        }
+        done(self)
+    }
+
+    fn run(&mut self, ms: u64) {
+        self.run_until(ms, |_| false);
+    }
+}
+
+/// btd's `press`: one key down or up, through the PS/2 decoder, out as
+/// terminal bytes and (not a repeat) its code.
+fn press(decoder: &mut Decoder, screen: &mut Vec<u8>, codes: &mut Vec<(u16, bool)>, events: bool, code: u16, pressed: bool) {
+    let Some((bytes, length)) = evdev::scancode(code, pressed) else { return };
+    for &byte in &bytes[..length] {
+        let Some(event) = decoder.feed(byte) else { continue };
+        if events {
+            codes.push((code, event.pressed));
+        }
+        if let Some(text) = terminal_bytes(event, decoder.control_held(), decoder.alt_held()) {
+            screen.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+const A: usize = 0;
+const JW: usize = 1;
+
+#[test]
+fn the_radio_starts_as_a_controller_and_finds_its_keyboards() {
+    let mut host = Host::new();
+    assert_eq!(host.info.address.0, RADIO_ADDRESS);
+    assert!(host.info.le);
+    assert_eq!((host.info.le_acl_length, host.info.le_acl_packets), (u16::from(LE_ACL_LENGTH), LE_ACL_PACKETS));
+    assert_eq!((host.info.hci_version, host.info.manufacturer), (HCI_VERSION, MANUFACTURER));
+    // A search: both keyboards, named, connectable, keyboards.
+    host.controller.scan(1).unwrap();
+    let mut found = [None; 4];
+    while host.controller.next_found(&mut found).is_some() {}
+    let mut names: Vec<_> =
+        found.iter().flatten().map(|f| (f.address.0, f.random, f.connectable, f.kind(), String::from_utf8_lossy(f.name()).into_owned())).collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0].0, PASSKEY_KEYBOARD.address.bytes);
+    assert_eq!(names[0].4, "TaaJ sim keyboard");
+    assert_eq!(names[1].4, "TaaJ JW keyboard");
+    assert!(names.iter().all(|n| n.1 && n.2 && n.3 == Some("keyboard")), "{names:?}");
+    host.controller.stop_scan().unwrap();
+}
+
+#[test]
+fn the_passkey_keyboard_pairs_types_goes_away_comes_back_and_types_again() {
+    let mut host = Host::new();
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
+    // The keyboard showed six digits, the host asked for them.
+    let shown = host.passkey(A).expect("the keyboard shows a passkey");
+    assert!(shown <= smp::PASSKEY_MAX);
+    assert_eq!(host.answers[0], Said::Ask, "the host's user types: the keyboard only shows");
+    assert!(matches!(host.answers[1], Said::Paired(_, _, b) if b.authenticated && b.bonding), "{:?}", host.answers);
+    assert!(host.said("paired with C2:54:61:61:4A:01 random (Passkey"), "{:?}", host.log);
+    assert!(host.run_until(10_000, |h| h.screen.ends_with(b"\n")), "{:?}", host.log);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\n");
+    // (Enter's up comes a report later.)
+    host.run(2 * REPORT_GAP_MS);
+    assert!(host.said(&format!("a keyboard ({} bytes of Report Map), typing", REPORT_MAP.len())), "{:?}", host.log);
+    // Each key down then up, in order; nothing repeated.
+    assert_eq!(host.codes.len(), 2 * TYPED.len());
+    assert!(host.codes.chunks(2).all(|c| c[0].1 && !c[1].1 && c[0].0 == c[1].0));
+    assert!(host.noted(|n| matches!(n, Note::Notifications { device: A, on: true })));
+    assert!(!host.noted(|n| matches!(n, Note::Insecure { .. })), "nothing refused for want of security");
+    // It goes away; the host scans for it, and it comes back without a
+    // pairing.
+    let passkeys = host.passkeys();
+    assert!(host.run_until(10_000, |h| h.said("a bonded device is back, at C2:54:61:61:4A:01 random: reconnecting")), "{:?}", host.log);
+    assert!(host.said(&format!("down ({DROP_REASON:#x})")));
+    assert!(host.run_until(10_000, |h| h.said("encrypted with its bond (authenticated true)")), "{:?}", host.log);
+    assert!(host.run_until(10_000, |h| h.screen.ends_with(b"echo bt-again-ok\n")), "{:?} {:?}", host.log, String::from_utf8_lossy(&host.screen));
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\n");
+    assert_eq!(host.passkeys(), passkeys, "no pairing on the way back");
+    assert!(host.noted(|n| matches!(n, Note::Encrypted { device: A, bonded: true })));
+    // And it stays.
+    host.run(10_000);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\n");
+    assert!(host.air().radio.linked(A));
+    assert_eq!(host.central.bonds().count(), 1);
+    // Every packet the host sent was given back.
+    let air = host.air();
+    assert!(air.sent > 50);
+    assert_eq!(air.completed, air.sent);
+}
+
+#[test]
+fn the_passkey_keyboard_types_only_once_asked_for_its_reports() {
+    // A host that pairs and never reads the HID service.
+    let mut host = Host::new();
+    host.needs = None;
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("paired with")));
+    host.run(10_000);
+    assert!(!host.noted(|n| matches!(n, Note::Typing { .. })), "{:?}", host.notes);
+}
+
+#[test]
+fn a_keyboard_that_is_not_pushy_types_nothing_on_a_just_works_link() {
+    // Just Works, and a host that takes an encrypted link: notifications
+    // on, and still the keyboard waits for a passkey's link.
+    let polite = Device { io: smp::io::NO_INPUT_NO_OUTPUT, mitm: false, needs: Security::Encrypted, ..PASSKEY_KEYBOARD };
+    let mut host = Host::with([polite, JUST_WORKS_KEYBOARD]);
+    host.needs = Some(Security::Encrypted);
+    host.pair(polite.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.noted(|n| matches!(n, Note::Notifications { device: A, on: true }))), "{:?}", host.log);
+    host.run(10_000);
+    assert!(!host.noted(|n| matches!(n, Note::Typing { .. })), "{:?}", host.notes);
+    assert!(host.screen.is_empty());
+}
+
+#[test]
+fn each_keyboard_without_a_link_is_reported_once_a_scan() {
+    let mut radio = Radio::default();
+    let mut reported = Vec::new();
+    let scan = |radio: &mut Radio, on: u8, now: u64, reported: &mut Vec<usize>| {
+        radio.command(&[0x0C, 0x20, 2, on, 1], now, &mut |_| {}, &mut |o| {
+            if let Out::Note(Note::Advertised { device }) = o {
+                reported.push(device);
+            }
+        });
+    };
+    scan(&mut radio, 1, 0, &mut reported);
+    assert_eq!(reported, [A, JW]);
+    for now in [10, 1000, 60_000] {
+        radio.tick(now, &mut |o| assert!(!matches!(o, Out::Note(Note::Advertised { .. }))));
+    }
+    // A, connected: not reported by the next scan.
+    let mut p = [0u8; 25];
+    p[5] = 1;
+    p[6..12].copy_from_slice(&PASSKEY_KEYBOARD.address.bytes);
+    radio.command(&[&[0x0D, 0x20, 25][..], &p].concat(), 0, &mut |_| {}, &mut |_| {});
+    assert!(radio.linked(A));
+    reported.clear();
+    scan(&mut radio, 0, 70_000, &mut reported);
+    scan(&mut radio, 1, 70_000, &mut reported);
+    assert_eq!(reported, [JW]);
+}
+
+#[test]
+fn the_just_works_keyboard_is_bonded_but_closed_and_never_types() {
+    let mut host = Host::new();
+    host.pair(JUST_WORKS_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")), "{:?}", host.log);
+    assert!(matches!(host.answers[..], [Said::Paired(_, _, b)] if !b.authenticated), "no passkey asked or shown: {:?}", host.answers);
+    assert!(host.said("(JustWorks); bonded"), "{:?}", host.log);
+    // It typed (pushy), and none of it was taken.
+    assert!(host.run_until(5_000, |h| h.noted(|n| matches!(n, Note::Disconnected { device: JW, reason: le::AUTHENTICATION_FAILURE }))));
+    assert!(host.noted(|n| matches!(n, Note::Typing { device: JW })), "the keyboard tried to type");
+    assert!(host.screen.is_empty() && host.codes.is_empty(), "{:?}", String::from_utf8_lossy(&host.screen));
+    // The bond is kept (`bt bonds` lists it as Just Works).
+    let bonds: Vec<_> = host.central.bonds().copied().collect();
+    assert_eq!(bonds.len(), 1);
+    assert_eq!(bonds[0].peer, JUST_WORKS_KEYBOARD.address);
+    assert!(!bonds[0].bond.authenticated);
+    // What the host does with it after, for a minute: nothing typed,
+    // ever - however often it comes back (below).
+    host.run(60_000);
+    assert!(host.screen.is_empty() && host.codes.is_empty());
+}
+
+/// Bug (bt-sim-1, in btd's glue, not fixed here): a Just Works keyboard
+/// closed for want of a passkey keeps its bond, so whenever it
+/// advertises it is reconnected, encrypted with that bond - a success
+/// for the central, whose wait starts over - read, and closed again: 400
+/// times a minute against this radio, which advertises once a scan as a
+/// controller filtering duplicates does, and the central scans again
+/// after every link lost. Ignored until btd stops it (forget the bond
+/// it refuses, or count that close as a failed reconnection).
+#[test]
+#[ignore]
+fn a_just_works_keyboard_closed_for_its_pairing_is_not_reconnected_over_and_over() {
+    let mut host = Host::new();
+    host.pair(JUST_WORKS_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")));
+    host.run(60_000);
+    let back = host.log.iter().filter(|l| l.contains("a bonded device is back")).count();
+    assert!(back <= 4, "reconnected {back} times in a minute");
+}
+
+#[test]
+fn a_wrong_passkey_fails_and_nothing_is_typed_or_kept() {
+    let mut host = Host::new();
+    host.types = Some(999_999);
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("failed")), "{:?}", host.log);
+    assert!(matches!(host.answers.last(), Some(Said::Failed(_, Why::Pairing { .. }))), "{:?}", host.answers);
+    host.run(5_000);
+    assert!(host.noted(|n| matches!(n, Note::PairingFailed { device: A, .. })));
+    assert!(!host.air().radio.bonded(A));
+    assert_eq!(host.central.bonds().count(), 0);
+    assert!(host.screen.is_empty());
+}
+
+#[test]
+fn an_address_nobody_has_waits_until_the_connection_times_out() {
+    let mut host = Host::new();
+    let nobody = Address { bytes: [9, 9, 9, 9, 9, 0xC9], random: true };
+    host.pair(nobody).unwrap();
+    assert!(host.run_until(le::CONNECT_TIMEOUT_MS + 2_000, |h| h.said("failed")), "{:?}", host.log);
+    assert!(matches!(host.answers.last(), Some(Said::Failed(_, Why::TimedOut))), "{:?}", host.answers);
+    assert!(host.noted(|n| matches!(n, Note::NobodyThere { address } if *address == nobody)));
+    // The radio takes the next connection.
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
+}
+
+#[test]
+fn both_keyboards_one_after_the_other_as_the_boot_test_does() {
+    let mut host = Host::new();
+    host.pair(PASSKEY_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.screen.ends_with(b"\n")));
+    host.pair(JUST_WORKS_KEYBOARD.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")), "{:?}", host.log);
+    assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-again-ok\n")), "{:?}", host.log);
+    host.run(5_000);
+    assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-typed-ok\necho bt-again-ok\n", "nothing of the Just Works keyboard's");
+    let mut bonds: Vec<_> = host.central.bonds().map(|b| (b.peer.bytes, b.bond.authenticated)).collect();
+    bonds.sort();
+    assert_eq!(bonds, [(PASSKEY_KEYBOARD.address.bytes, true), (JUST_WORKS_KEYBOARD.address.bytes, false)]);
+}
+
+/// The server alone: answers as GATT says.
+fn ask(radio: &mut Radio, handle: u16, pdu: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::from(l2cap::header(pdu.len() as u16, CID_ATT));
+    frame.extend_from_slice(pdu);
+    let mut packet = Vec::from(crate::acl_header(handle, 2, frame.len() as u16));
+    packet.extend_from_slice(&frame);
+    let mut acl = Vec::new();
+    radio.acl(&packet, 0, &mut |_| {}, &mut |o| {
+        if let Out::Acl(p) = o {
+            acl.push(p.to_vec());
+        }
+    });
+    let mut reassembler = Reassembler::new();
+    for p in acl {
+        if let Some((_, whole)) = reassembler.push(&p) {
+            let (cid, payload) = l2cap::parse(whole).unwrap();
+            assert_eq!(cid, CID_ATT);
+            return payload.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+fn connected(device: Address) -> (Radio, u16) {
+    let mut radio = Radio::default();
+    let mut p = [0u8; 25];
+    p[5] = 1;
+    p[6..12].copy_from_slice(&device.bytes);
+    let mut command = vec![0x0D, 0x20, 25];
+    command.extend_from_slice(&p);
+    let mut handle = None;
+    radio.command(&command, 0, &mut |_| {}, &mut |o| {
+        if let Out::Note(Note::Connected { handle: h, .. }) = o {
+            handle = Some(h);
+        }
+    });
+    (radio, handle.expect("connected"))
+}
+
+#[test]
+fn the_hid_service_is_closed_to_an_unencrypted_link_and_the_rest_open() {
+    let (mut radio, h) = connected(PASSKEY_KEYBOARD.address);
+    // The services, all three, in one answer at 23 bytes.
+    assert_eq!(
+        ask(&mut radio, h, &att::read_by_group_type_request(1, 0xFFFF, uuid::PRIMARY_SERVICE)),
+        [0x11, 6, 1, 0, 3, 0, 0x00, 0x18, 4, 0, 19, 0, 0x12, 0x18, 20, 0, 22, 0, 0x0F, 0x18]
+    );
+    assert_eq!(ask(&mut radio, h, &att::read_by_group_type_request(23, 0xFFFF, uuid::PRIMARY_SERVICE)), [0x01, 0x10, 23, 0, att_error::ATTRIBUTE_NOT_FOUND]);
+    // Characteristics: three at a time.
+    let characteristics = ask(&mut radio, h, &att::read_by_type_request(4, 19, uuid::CHARACTERISTIC));
+    assert_eq!(characteristics[..2], [0x09, 7]);
+    assert_eq!(characteristics.len(), 2 + 3 * 7);
+    // The name is anyone's; the Report Map, the CCCD are not.
+    assert_eq!(ask(&mut radio, h, &att::read_request(3)), [&[0x0B][..], b"TaaJ sim keyboard"].concat());
+    assert_eq!(ask(&mut radio, h, &att::read_request(8)), [0x01, 0x0A, 8, 0, att_error::INSUFFICIENT_AUTHENTICATION]);
+    let mut write = [0u8; 8];
+    let n = att::write(att_op::WRITE_REQUEST, 15, &[1, 0], &mut write).unwrap();
+    assert_eq!(ask(&mut radio, h, &write[..n]), [0x01, 0x12, 15, 0, att_error::INSUFFICIENT_AUTHENTICATION]);
+    // Descriptors.
+    assert_eq!(ask(&mut radio, h, &att::find_information_request(15, 16)), [0x05, 1, 15, 0, 0x02, 0x29, 16, 0, 0x08, 0x29]);
+    // All of them: as many as 23 bytes hold, five.
+    assert_eq!(ask(&mut radio, h, &att::find_information_request(1, 0xFFFF)).len(), 2 + 5 * 4);
+    assert_eq!(ask(&mut radio, h, &att::find_information_request(23, 30)), [0x01, 0x04, 23, 0, att_error::ATTRIBUTE_NOT_FOUND]);
+    // Not served: errors, never silence.
+    assert_eq!(ask(&mut radio, h, &[0x0E, 1, 0, 3, 0]), [0x01, 0x0E, 0, 0, att_error::REQUEST_NOT_SUPPORTED]);
+    assert_eq!(ask(&mut radio, h, &att::read_request(99)), [0x01, 0x0A, 99, 0, att_error::INVALID_HANDLE]);
+    assert_eq!(ask(&mut radio, h, &att::read_blob_request(3, 200)), [0x01, 0x0C, 3, 0, att_error::INVALID_OFFSET]);
+    assert_eq!(ask(&mut radio, h, &att::read_by_type_request(5, 3, uuid::CHARACTERISTIC)), [0x01, 0x08, 5, 0, att_error::INVALID_HANDLE]);
+}
+
+#[test]
+fn encryption_with_a_key_the_keyboard_does_not_have_is_refused() {
+    let (mut radio, h) = connected(PASSKEY_KEYBOARD.address);
+    let mut command = vec![0x19, 0x20, 28];
+    command.extend_from_slice(&h.to_le_bytes());
+    command.extend_from_slice(&[0; 10]);
+    command.extend_from_slice(&[0xAB; 16]);
+    let mut events = Vec::new();
+    let mut notes = Vec::new();
+    radio.command(&command, 0, &mut |_| {}, &mut |o| match o {
+        Out::Event(e) => events.push(e.to_vec()),
+        Out::Note(n) => notes.push(n),
+        _ => {}
+    });
+    let [h0, h1] = h.to_le_bytes();
+    assert_eq!(events, [vec![ev::COMMAND_STATUS, 4, 0, 1, 0x19, 0x20], vec![ev::ENCRYPTION_CHANGE, 4, 0x06, h0, h1, 0]]);
+    assert_eq!(notes, [Note::WrongKey { device: A }]);
+}
+
+#[test]
+fn every_character_the_keyboards_type_has_a_key() {
+    for line in [TYPED, AGAIN, JUST_WORKS_TYPED] {
+        assert!(line.iter().all(|&c| usage(c).is_some()), "{:?}", String::from_utf8_lossy(line));
+        // No key twice in a row: the same key's up then down again is a
+        // new press, but this keyboard sends no key between them.
+        assert!(line.windows(2).all(|w| w[0] != w[1]));
+    }
+    assert_eq!(report(TYPED, 0), [0, 0, 0x08, 0, 0, 0, 0, 0]);
+    assert_eq!(report(TYPED, 1), [0; 8]);
+}
