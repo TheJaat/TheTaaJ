@@ -3933,13 +3933,15 @@ net-usb64-test: iso64 cprogs64 tfstool-rs
 # keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
 # shows, its keys typed into the shell; the keyboard away and back,
 # reconnected with its bond; a Just Works keyboard bonded but closed,
-# nothing it types taken; `bt bonds` (kernel64/scripts/bt-sim-test.sh).
+# nothing it types taken; `bt bonds`; the bond kept sealed once the ring
+# is unlocked, and read back by a restarted btd (bt-keyring-1)
+# (kernel64/scripts/bt-sim-test.sh).
 # Normal boots never start btsim.
 BT_SIM64_LOG = $(BUILD_DIR)/bt-sim64.log
 .PHONY: bt-sim64-test
 bt-sim64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(BT_SIM64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/bt-sim-test.sh $(ISO64_DIR) $(BT_SIM64_LOG).disk $(BT_SIM64_LOG)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bt-sim-test.sh $(ISO64_DIR) $(BT_SIM64_LOG).disk $(BT_SIM64_LOG)
 	@echo "bt-sim64-test passed"
 
 # More PCI functions than a channel holds (32): VMware's 32 root ports

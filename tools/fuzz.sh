@@ -309,6 +309,30 @@ own = bytes([0x03, 1, 0, 0x03, 2, 1])
 open(sys.argv[1] + "/again", "wb").write(bytes([0x2 | 0x4 | 0x40]) + own + reports)
 open(sys.argv[1] + "/again-boot", "wb").write(bytes([0x2 | 0x40]) + own + bytes([0]) + reports)' "$2"
         ;;
+    bt_bonds)
+        # bt-bond-1: tables as bonds.rs writes them - none; one Just
+        # Works bond; three (Numeric Comparison with an IRK and a random
+        # static identity, Passkey Entry with a public identity, Passkey
+        # typed by both); and (bt-keyring-1, version 2) two classic bonds
+        # beside one LE bond.
+        python3 -I -c '
+import sys
+def entry(peer, kind, flags, method, bits, ltk, irk=bytes(16), identity=bytes(7)):
+    return bytes(peer) + bytes([kind, flags, method, bits]) + bytes([ltk]) * 16 + irk + identity + bytes(7)
+def table(*entries, classic=()):
+    return b"TBB\x02" + bytes([len(entries), len(classic), 0, 0]) + b"".join(entries) + b"".join(classic)
+def classic_entry(peer, authenticated, key):
+    return bytes(peer) + bytes([authenticated, 0]) + bytes([key]) * 16
+open(sys.argv[1] + "/empty", "wb").write(table())
+one = entry([1, 2, 3, 4, 5, 0xC6], 1, 0x02, 0, 0, 0x11)
+open(sys.argv[1] + "/one", "wb").write(table(one))
+nc = entry([7, 7, 7, 7, 7, 0x47], 1, 0x0F, 1, 0, 0x22, bytes([0xA5]) * 16, bytes([9, 9, 9, 9, 9, 0xC9, 1]))
+pk = entry([8, 8, 8, 8, 8, 8], 0, 0x0B, 2, 1, 0x33, identity=bytes([5, 5, 5, 5, 5, 5, 0]))
+both = entry([6, 6, 6, 6, 6, 6], 0, 0x03, 2, 2, 0x44)
+open(sys.argv[1] + "/three", "wb").write(table(nc, pk, both))
+classic = (classic_entry([1, 1, 1, 1, 0x05, 0], 1, 0x4C), classic_entry([2, 2, 2, 2, 0x05, 0], 0, 0x5D))
+open(sys.argv[1] + "/classic", "wb").write(table(one, classic=classic))' "$2"
+        ;;
     bt_le)
         # bt-le-1: the user asks to pair with device 1 (0, its top bits
         # 01), its link up as central (1), a bond from before for device

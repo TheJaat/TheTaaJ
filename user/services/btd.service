@@ -17,5 +17,10 @@ serves bluetooth.admin bluetooth.admin.out send
 # codes to the display.
 grant keys.out send
 grant display.tx send
+# The bonds across boots (bt-keyring-1): its names (handle 6) - the files,
+# for /var/bluetooth/bonds, and keyd's narrow keyring.bluetooth, whose
+# one key, bluetooth.bonds, seals the table. Never keyring.admin.
+grant names send
+uses files keyring.bluetooth
 watch btd.ping.tx ping 200
 priority watched

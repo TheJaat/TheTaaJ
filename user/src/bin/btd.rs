@@ -24,8 +24,11 @@
 //!   - requests on "bluetooth.admin" (idl/bluetooth_admin.idl, bt-le-1):
 //!     pairing with an LE device (`bluetooth::le::Central`: LE Secure
 //!     Connections only), the user shown or asked what the pairing needs
-//!     through the Pair request's answers; the bonds, kept for the run
-//!     (across boots: bt-bond-1). The passkey is never written to the log:
+//!     through the Pair request's answers; the bonds, kept across boots
+//!     (bt-keyring-1: `taaj::bonds_kept`, sealed by keyring.bluetooth's
+//!     `bluetooth.bonds` in /var/bluetooth/bonds; while the ring is locked
+//!     btd works unbonded and reads them once it is unlocked; a bad file
+//!     is set aside as bonds.bad). The passkey is never written to the log:
 //!     only to the one who asked to pair;
 //!   - an LE device paired or secured with its bond: HID over GATT read
 //!     on it (`bluetooth::hogp`, bt-hogp-1). A keyboard's reports become
@@ -68,12 +71,14 @@ use bluetooth::le::{self, Central, Do, Stored, Why};
 use bluetooth::classic::{self, Pairer};
 use bluetooth::hidp;
 use bluetooth::hogp;
+use bluetooth::keep;
 use bluetooth::smp;
 use hid::report::{self as hid_report, Descriptor};
 use input::usb::{BootKeyboard, Repeat};
 use input::{evdev, terminal_bytes, Decoder};
 use protocols::bluetooth as proto;
 use protocols::bluetooth_admin as admin;
+use taaj::bonds_kept::Kept;
 use taaj::{keys, println, Error, Handle};
 use usb::class::Place;
 
@@ -440,6 +445,8 @@ fn address_text(address: &smp::Address) -> String {
 struct Bonds {
     le: [Option<Stored>; le::BONDS],
     classic: [Option<classic::Bond>; classic::BONDS],
+    /// Across boots (bt-keyring-1): sealed by the keyring, in a file.
+    kept: Kept,
 }
 
 fn bonds_text(bonds: &Bonds) -> String {
@@ -1373,6 +1380,27 @@ fn keep_bonds(central: &Central, pairer: &Pairer, bonds: &mut Bonds) {
     for (place, bond) in bonds.classic.iter_mut().zip(pairer.bonds()) {
         *place = Some(*bond);
     }
+    bonds.kept.store(&bonds.le, &bonds.classic, taaj::ticks());
+}
+
+/// The kept bonds read (bt-keyring-1), if a read is due: added to the
+/// run's - a device bonded meanwhile keeps its newer bond - and written
+/// back with them. True if a read was done.
+fn take_kept(bonds: &mut Bonds, now: u64) -> bool {
+    let mut le = [None; le::BONDS];
+    let mut classic = [None; classic::BONDS];
+    if !bonds.kept.load(&mut le, &mut classic, now) {
+        return false;
+    }
+    keep::merge(&le, &classic, &mut bonds.le, &mut bonds.classic);
+    for stored in le.iter_mut().flatten() {
+        crypto::ct::wipe(&mut stored.bond.ltk.0);
+    }
+    for bond in classic.iter_mut().flatten() {
+        crypto::ct::wipe(&mut bond.key.0);
+    }
+    bonds.kept.store(&bonds.le, &bonds.classic, now);
+    true
 }
 
 fn failure_text(why: impl core::fmt::Display) -> String {
@@ -1468,6 +1496,25 @@ fn drive(
     let ending = 'drive: loop {
         let now = taaj::ticks();
         let mut busy = false;
+        // The kept bonds, once the ring is unlocked (bt-keyring-1): into
+        // the radio's central and pairer, and reconnected when they
+        // advertise.
+        if bonds.kept.due(now) {
+            keep_bonds(&central, &classic, bonds);
+            if take_kept(bonds, now) {
+                for stored in bonds.le.iter().flatten() {
+                    if keep::new_le(stored, central.bonds()) {
+                        central.add_bond(*stored);
+                    }
+                }
+                for bond in bonds.classic.iter().flatten() {
+                    if keep::new_classic(bond, classic.bonds()) {
+                        classic.add_bond(*bond);
+                    }
+                }
+                central.watch(true, out!(now));
+            }
+        }
         // Keys a lagging reader did not take, first.
         keyboards.flush();
         // Events: devices found, links, what the defaults answer.
@@ -1900,9 +1947,11 @@ fn main() -> i64 {
     if requests.admin.is_none() {
         println!("[btd] started without \"bluetooth.admin\": no pairing is taken");
     }
-    // The bonds, kept for the run across radios' drives (bt-bond-1 keeps
-    // them across boots).
-    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS] };
+    // The bonds, kept for the run across radios' drives, and across
+    // boots (bt-keyring-1): read now if the ring is unlocked, else once
+    // it is.
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Kept::new() };
+    take_kept(&mut bonds, taaj::ticks());
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
     if !link.send(&link::Message::Hello { nonce }) {
@@ -1945,16 +1994,41 @@ fn main() -> i64 {
         while let Some((request, answer)) = next_admin(requests.admin) {
             busy = true;
             answer_admin_idle(request, answer, &mut bonds);
+            bonds.kept.store(&bonds.le, &bonds.classic, taaj::ticks());
+        }
+        if bonds.kept.due(taaj::ticks()) {
+            busy = take_kept(&mut bonds, taaj::ticks()) || busy;
         }
         if busy {
             continue;
         }
-        let (waiting, length, pings_at) = link.waiting(requests);
-        match taaj::object_wait(&waiting[..length]) {
-            Ok(n) if Some(n) == pings_at => link.answer_pings(),
+        // Also keyd's answer to the bonds' wait (bt-keyring-1), and the
+        // time a failed read of them is tried again.
+        let (some, length, pings_at) = link.waiting(requests);
+        let mut waiting = [some[0]; 5];
+        waiting[..length].copy_from_slice(&some[..length]);
+        let length = match bonds.kept.waiting_on() {
+            Some(answer) => {
+                waiting[length] = answer;
+                length + 1
+            }
+            None => length,
+        };
+        match taaj::object_wait_until(&waiting[..length], bonds.kept.again_at().unwrap_or(u64::MAX)) {
+            Ok(Some(n)) if Some(n) == pings_at => link.answer_pings(),
             Ok(_) => {}
-            Err(Error::PeerClosed) => return 0,
-            Err(_) => return 3,
+            Err(error) => {
+                // keyd's answer to the bonds' wait, or keyd gone with it:
+                // not btd's end (`due` says which, and asks again later).
+                let had = bonds.kept.waiting_on().is_some();
+                let now = taaj::ticks();
+                let ready = had && bonds.kept.due(now);
+                if ready {
+                    take_kept(&mut bonds, now);
+                } else if !had || bonds.kept.waiting_on().is_some() {
+                    return if error == Error::PeerClosed { 0 } else { 3 };
+                }
+            }
         }
     }
 }

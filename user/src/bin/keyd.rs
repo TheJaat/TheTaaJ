@@ -47,6 +47,15 @@
 //! a restarted keyd, or a record dropped when full, answers no - the
 //! check fails closed.
 //!
+//! **keyring.bluetooth** (bt-keyring-1, K219): btd's bond table kept
+//! across boots, sealed - btd holds no other key, nor keyring.admin. On
+//! it a kept key of the system ring is opened or made only if it is named
+//! `bluetooth.*` and is a sealing key (`keyring::bluetooth_refuses`, and
+//! WRONG_KIND for a key of that name of another kind), and the key so had
+//! answers only Seal, Unseal and Describe - its kind alone
+//! (`keyring::bluetooth_key_refuses`). WaitUnlocked (for the ring, or a
+//! Bluetooth key's name) and State are answered as on keyring.admin.
+//!
 //! Kept keys are sealed under a ring's master key, which nothing keeps but
 //! keyd's memory, while unlocked. Everything but the channels is the
 //! `keyring` crate, host-tested. Real secrets, through `crypto::Chosen`
@@ -140,6 +149,8 @@ const TPM_PROBE: u64 = u64::MAX - 3;
 const VOLUMES: u64 = u64::MAX - 4;
 /// keyring.host's (keyhost-1), named before SESSION_BIT is asked for too.
 const HOST: u64 = u64::MAX - 5;
+/// keyring.bluetooth's (bt-keyring-1), likewise.
+const BLUETOOTH: u64 = u64::MAX - 6;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
@@ -282,6 +293,9 @@ enum Scope {
     /// keyring.host (keyhost-1): the system ring's `host.*` signing keys,
     /// for the machine's sshd alone.
     Host,
+    /// keyring.bluetooth (bt-keyring-1): the system ring's `bluetooth.*`
+    /// sealing keys, for btd's bond table alone.
+    Bluetooth,
 }
 
 /// A user's ring (users-4) and what keyd keeps for it: how many session
@@ -318,6 +332,10 @@ struct Key {
     /// HOST_SIGNED_MAX bytes, each recorded for Fresh, and gives its
     /// public key; nothing else.
     host_only: bool,
+    /// Opened or made on keyring.bluetooth (bt-keyring-1): it seals and
+    /// unseals, and says its kind; nothing else (keyring's
+    /// `bluetooth_key_refuses`).
+    bluetooth_only: bool,
     /// A kernel signing key (kernel-keyring-1): kept in the system ring by
     /// a `kernel.` name (keyring::signs_memory), opened or made on
     /// keyring.admin. Only such a key takes SignMemory.
@@ -401,7 +419,10 @@ impl Keyd {
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
     /// holds as many keys as it may, or cannot listen to it.
-    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, volume_only: bool, host_only: bool) -> Result<(), &'static str> {
+    /// `scope` marks it: a key had on a narrow channel does there alone
+    /// what that channel's keys do.
+    fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, origin: Origin, scope: Scope) -> Result<(), &'static str> {
+        let (volume_only, host_only, bluetooth_only) = (scope == Scope::Volumes, scope == Scope::Host, scope == Scope::Bluetooth);
         if origin == Origin::Moment && self.keys.iter().flatten().filter(|key| key.origin == Origin::Moment).count() >= MOMENT_MAX {
             let _ = taaj::close(channel);
             return Err("keyd holds as many keys for the moment as it may");
@@ -424,7 +445,7 @@ impl Keyd {
             let _ = taaj::close(channel);
             return Err("keyd cannot listen to another key's channel");
         }
-        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, memory_signer: false });
+        self.keys[index] = Some(Key { channel, kind, secret, origin, generation, volume_only, host_only, bluetooth_only, memory_signer: false });
         Ok(())
     }
 
@@ -684,6 +705,18 @@ impl Keyd {
                 return false;
             }
         }
+        // keyring.bluetooth (bt-keyring-1): the same, for a Bluetooth key -
+        // a sealing key named bluetooth.* (keyring's `bluetooth_refuses`).
+        if scope == Scope::Bluetooth {
+            if let Some(why) = keyring::bluetooth_refuses(message) {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why);
+                if let Some(channel) = key_channel {
+                    let _ = taaj::close(channel);
+                }
+                return false;
+            }
+        }
         match protocol::Request::decode(message) {
             Some(protocol::Request::Ping(_)) => reply.push(OK),
             Some(protocol::Request::Version(_)) => {
@@ -766,10 +799,12 @@ impl Keyd {
                 };
                 // keyring.volumes: a sealing key alone - a volume's slot is
                 // wrapped by one (the secret wiped by its drop). keyring.host:
-                // an Ed25519 signing key alone, whatever its name says.
+                // an Ed25519 signing key alone, whatever its name says;
+                // keyring.bluetooth: a sealing key alone.
                 let host = scope == Scope::Host;
+                let bluetooth = scope == Scope::Bluetooth;
                 let opened = opened.and_then(|(kind, secret, origin)| {
-                    if (volumes && kind != Kind::Seal) || (host && kind != Kind::Sign) {
+                    if ((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign) {
                         Err(Error::WrongKind)
                     } else {
                         Ok((kind, secret, origin))
@@ -902,6 +937,7 @@ impl Keyd {
                     // Refused above already.
                     Scope::Volumes => b"not a request on keyring.volumes",
                     Scope::Host => b"not a request on keyring.host",
+                    Scope::Bluetooth => b"not a request on keyring.bluetooth",
                 });
             }
             None => reply.push(REFUSED),
@@ -1193,14 +1229,15 @@ impl Keyd {
 
     /// As `handed`, the key marked by the narrow channel it was had on:
     /// a volume's alone on keyring.volumes, a host key's alone on
-    /// keyring.host (keyhost-1).
+    /// keyring.host (keyhost-1), a Bluetooth key's alone on
+    /// keyring.bluetooth (bt-keyring-1).
     fn handed_as(&mut self, made: Result<(Kind, Secret, Origin), Error>, channel: Option<Handle>, reply: &mut Vec<u8>, scope: Scope) -> bool {
         let Some(channel) = channel else {
             reply.push(REFUSED);
             return false;
         };
         match made {
-            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin, scope == Scope::Volumes, scope == Scope::Host) {
+            Ok((kind, secret, origin)) => match self.add(channel, kind, secret, origin, scope) {
                 Ok(()) => {
                     reply.push(OK);
                     reply.push(kind as u8);
@@ -1223,7 +1260,7 @@ impl Keyd {
     /// A request on the channel of the key in slot `index`.
     fn use_key(&mut self, index: usize, message: &[u8], handles: &[Handle], reply: &mut Vec<u8>) {
         let Some(key) = self.keys[index].as_ref() else { return };
-        let (kind, origin, host_only) = (key.kind, key.origin, key.host_only);
+        let (kind, origin, host_only, bluetooth_only) = (key.kind, key.origin, key.host_only, key.bluetooth_only);
         let new_channel = handles.get(1).copied();
         // Opened on keyring.volumes (k184-rest-1): Unseal with a volume's
         // AAD, and Describe; nothing else, so mnt cannot open what else
@@ -1237,6 +1274,18 @@ impl Keyd {
             if !allowed {
                 reply.push(REFUSED);
                 reply.extend_from_slice(b"a key opened on keyring.volumes unseals a volume's master key alone");
+                if let Some(channel) = new_channel {
+                    let _ = taaj::close(channel);
+                }
+                return;
+            }
+        }
+        // Had on keyring.bluetooth (bt-keyring-1): Seal, Unseal, and
+        // Describe - its kind alone, below.
+        if bluetooth_only {
+            if let Some(why) = keyring::bluetooth_key_refuses(message) {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why);
                 if let Some(channel) = new_channel {
                     let _ = taaj::close(channel);
                 }
@@ -1305,6 +1354,7 @@ impl Keyd {
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
                 keyring::sign_block::<Chosen>(&key.secret, kind, context.as_bytes(), digest, &mut TaajRandom)
             }
+            Some(protocol::Request::Describe(_)) if bluetooth_only => Ok([kind as u8].to_vec()),
             Some(protocol::Request::Describe(_)) => Ok([kind as u8, (origin != Origin::Moment) as u8].to_vec()),
             Some(protocol::Request::Derive(protocol::Derive { kind: wanted, context })) if kind == Kind::Derive && new_channel.is_some() => {
                 let derived = Kind::from_u8(wanted)
@@ -1446,6 +1496,11 @@ fn main() -> i64 {
     if let Some(channel) = host {
         keyd.bind(channel, HOST);
     }
+    // keyring.bluetooth (bt-keyring-1): handle 7, if keyd.service grants it.
+    let bluetooth = taaj::startup_handle(7);
+    if let Some(channel) = bluetooth {
+        keyd.bind(channel, BLUETOOTH);
+    }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
     // waited for - with no TPM nothing ever answers - and the copy
@@ -1501,7 +1556,7 @@ fn main() -> i64 {
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which & SESSION_BIT != 0;
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which != BLUETOOTH && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
                 REQUESTS => (requests, Scope::Plain),
                 ADMIN => (admin, Scope::Admin),
@@ -1515,6 +1570,10 @@ fn main() -> i64 {
                 },
                 HOST => match host {
                     Some(channel) => (channel, Scope::Host),
+                    None => continue,
+                },
+                BLUETOOTH => match bluetooth {
+                    Some(channel) => (channel, Scope::Bluetooth),
                     None => continue,
                 },
                 // A user's session channel (users-4), if still the one.
@@ -1543,14 +1602,14 @@ fn main() -> i64 {
                 // keyring.volumes: every sender gone (init's and its
                 // clients'), it is not listened to again. Any other error
                 // is the request's, retried below as the others' are.
-                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST => continue,
+                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST || which == BLUETOOTH => continue,
                 // A session's holder let go (it ended): the user's ring
                 // locked if it was their last.
                 Err(_) if session => {
                     keyd.drop_session(slot);
                     continue;
                 }
-                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST => {
+                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST && which != BLUETOOTH => {
                     keyd.drop_key(slot);
                     continue;
                 }
@@ -1567,6 +1626,7 @@ fn main() -> i64 {
                             ADMIN => "keyring.admin",
                             VOLUMES => "keyring.volumes",
                             HOST => "keyring.host",
+                            BLUETOOTH => "keyring.bluetooth",
                             _ => "keyring",
                         };
                         println!("[keyd] a request on {on} could not be received: {error:?}");
@@ -1580,7 +1640,7 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || session => {
+                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || which == BLUETOOTH || session => {
                         // Kept to be answered later (WaitUnlocked).
                         if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
@@ -1609,7 +1669,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH => keyd.bind(channel, which),
                 _ if session => {
                     if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
                         keyd.bind(channel, which);

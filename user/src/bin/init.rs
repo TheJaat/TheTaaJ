@@ -2285,6 +2285,9 @@ fn main() -> i64 {
     // narrow channel to keyd for the machine's sshd instead of any key of
     // its own or keyring.admin.
     let Ok((keyring_host_in, keyring_host_out)) = keeper.pair("keyring.host.in") else { return 2 };
+    // keyring.bluetooth (bt-keyring-1, K219): btd's bond table's sealing
+    // key, a narrow channel to keyd instead of keyring.admin.
+    let Ok((keyring_bluetooth_in, keyring_bluetooth_out)) = keeper.pair("keyring.bluetooth.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -2478,7 +2481,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 189] = [
+    let named: [(&str, Handle); 191] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2519,6 +2522,8 @@ fn main() -> i64 {
         ("keyring.volumes.out", keyring_volumes_out),
         ("keyring.host.in", keyring_host_in),
         ("keyring.host.out", keyring_host_out),
+        ("keyring.bluetooth.in", keyring_bluetooth_in),
+        ("keyring.bluetooth.out", keyring_bluetooth_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Logging in over SSH, asked of logind (K185, logind-1).
         ("login.remote.in", login_remote_in),

@@ -1044,6 +1044,8 @@ pub mod hidp;
 pub mod hogp;
 pub mod l2cap;
 pub mod classic;
+pub mod bonds;
+pub mod keep;
 pub mod le;
 pub mod link;
 pub mod policy;
