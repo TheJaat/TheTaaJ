@@ -1162,6 +1162,62 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1152 | [k262-2 (K262 step 2): LLDB runs on TheTaaJ](1152-k262-2.md) | written | `34d3a604` (TheKernel `56c36fa`) |
 | 1153 | [j110-1 (J110): AArch64's LLVM and rustc tests back in test64](1153-j110-1.md) | written | `4c0844ec` (TheKernel `56c36fa`) |
 | 1154 | [stall64-test's stall in the middle of the writing again: stall-test.sh writes 3000 files on x86_64 (400 on AArch64), killcheck takes up to 10000 - faster small-file writes had finished all 400 before the stall took hold (full-m4a's one failure)](1154-stall-1.md) | written | `e5739ca2` (TheKernel `dd10c87`) |
+| 1155 | [k185-design-1 (K185): a terminal for SSH sessions, and logging in as another user - a design note before any code](1155-k185-design-1.md) | written | `23c90a65` (TheKernel `6212584`) |
+| 1156 | [pty-1 (K185): the SSH session's terminal, its pure part - `input::pty`](1156-pty-1.md) | written | `f96b181e` (TheKernel `6212584`) |
+| 1157 | [pty-2 (K185): the SSH session's terminal on channels - `taaj::pty::Session`](1157-pty-2.md) | written | `866cef04` (TheKernel `6212584`) |
+| 1158 | [winch-1 (K185): a terminal's new size told to the shell - `stream::RESIZED`, SIGWINCH, TERM from the environment](1158-winch-1.md) | written | `e46c0e48` (TheKernel `6212584`) |
+| 1159 | [sshd-3 (K185 step 2): a terminal and a shell over SSH](1159-sshd-3.md) | written | `7771ba38` (TheKernel `6212584`) |
+| 1160 | [logind-1 (K185): logging in as another user over SSH - logind, its proof, the users' key lists, `sshkey`](1160-logind-1.md) | written | `a9a817f2` (TheKernel `6212584`) |
+| 1161 | [The wake's log lines kept: vconsole sets up its reset device again and finishes its batch when stopped, and the kernel writes PCI back before the other CPUs run (suspend-lines-1)](1161-suspend-lines-1.md) | written | `8452b34b` (TheKernel `6212584`) |
+| 1162 | [A file opened to read and write as a new program's standard input (spawn-stdin-1)](1162-spawn-stdin-1.md) | written | `2e34d309` (TheKernel `6212584`) |
+| 1163 | [open-dir-1: a directory opened only to read opens, as on Linux](1163-open-dir-1.md) | written | `e5e59217` (TheKernel `6212584`) |
+| 1164 | [named-sem-1: named semaphores working, over `/shm`](1164-named-sem-1.md) | written | `4a95ecec` (TheKernel `6212584`) |
+| 1165 | [sigqueue-1: a signal's info, sigqueue, and queued real-time signals](1165-sigqueue-1.md) | written | `102f2b00` (TheKernel `6212584`) |
+| 1166 | [Exec that keeps the pid, step 7: the keyboard handed on by an exec (j57-7)](1166-j57-7.md) | written | `92506188` (TheKernel `6212584`) |
+| 1167 | [repro-1 (J25, J97): the same bytes from any checkout](1167-repro-1.md) | written | `d8dbad6a` (TheKernel `6212584`) |
+| 1168 | [A port dropped under its channel's lock: one CPU spinning on a lock it held (deadlock-1)](1168-deadlock-1.md) | written | `d3fa320d` (TheKernel `6212584`) |
+| 1169 | [dump-slot-1: `tfstool dump` takes the live slot as a mount does](1169-dump-slot-1.md) | written | `7093fbbe` (TheKernel `6212584`) |
+| 1170 | [init-giveup-1: quick ends paused before a restart, and a refused start said](1170-init-giveup-1.md) | written | `4f811d36` (TheKernel `6212584`) |
+| 1171 | [K265: big tools' start measured again - clang 13 s to 0.73 s on AArch64 (big-tools-1, measured, no code)](1171-big-tools-1.md) | written | `29f96a60` (TheKernel `6212584`) |
+| 1172 | [logind-2 (K185 step 6): a remote session's key ring and files' key - keyd's Join, the password on the session's terminal, LOCKED for a command](1172-logind-2.md) | written | `a74873ab` (TheKernel `6212584`) |
+| 1173 | [keyhost-1 (K185 step 7): the machine's host key in keyd - keyring.host, and Fresh: logind refuses a session id keyd did not sign just now](1173-keyhost-1.md) | written | `7910d2b0` (TheKernel `6212584`) |
+| 1174 | [sshd-4 (K185 step 5): the machine's sshd - every user as themselves, through logind](1174-sshd-4.md) | written | `ac3fff51` (TheKernel `6212584`) |
+| 1175 | [sshd-k7 (K185 step 7, sshd's half): the machine's sshd signs with a host key kept by keyd, and listens on port 22](1175-sshd-k7.md) | written | `aad5d7a2` (TheKernel `6212584`) |
+| 1176 | [users-system-1 (K108, M4): ordinary users see /system, read-only](1176-users-system-1.md) | written | `11d9dcd3` (TheKernel `6212584`) |
+| 1177 | [sshd-boot-1 (K185, M4): the machine's sshd off by default, kept on at boot by an administrator](1177-sshd-boot-1.md) | written | `8b11979b` (TheKernel `6212584`) |
+| 1178 | [settings-guard-1 (K185 U2, K150): guarded settings - `ssh.admins` changed only on `settings.admin`](1178-settings-guard-1.md) | written | `fc173549` (TheKernel `6212584`) |
+| 1179 | [user-settings-1 (K108): ordinary users change the ordinary settings](1179-user-settings-1.md) | written | `55120a5f` (TheKernel `6212584`) |
+| 1180 | [audit-long-1: a long audit record stopped the audit log for good](1180-audit-long-1.md) | written | `0f326c18` (TheKernel `6212584`) |
+| 1181 | [keycheck-host-1: keyring.host and Fresh checked on the machine](1181-keycheck-host-1.md) | written | `be135708` (TheKernel `6212584`) |
+| 1182 | [sigqueue-check-1: finding 1's check misses a hand-off under load](1182-sigqueue-check-1.md) | written | `08213f34` (TheKernel `6212584`) |
+| 1183 | [dot-sh-1: `.` and `source` in the sh program](1183-dot-sh-1.md) | written | `e8eb0084` (TheKernel `6212584`) |
+| 1184 | [shlib-12 (K216 step 6): the base libc package, and clang on TheTaaJ making dynamic programs and libraries](1184-shlib-12.md) | written | `06a681ec` (TheKernel `6212584`) |
+| 1185 | [libc-dev-1 (K216): the libc-dev package, and clang on TheTaaJ with no flags](1185-libc-dev-1.md) | written | `18dd9781` (TheKernel `6212584`) |
+| 1186 | [shlib-13 (K216 step 7): imaged restarted, libraries upgraded, images let go when memory runs low](1186-shlib-13.md) | written | `1a18583c` (TheKernel `6212584`) |
+| 1187 | [clang-manifest-1 (M4): clang, ld.lld and llvm-ar by name - manifests, /bin, signed](1187-clang-manifest-1.md) | written | `e5cd2eb5` (TheKernel `6212584`) |
+| 1188 | [cxx-paths-1: no build-machine paths in the C++ runtime, its programs, or LLVM for TheTaaJ](1188-cxx-paths-1.md) | written | `be3bf47e` (TheKernel `6212584`) |
+| 1189 | [k262-3 (K262 step 3): breaking into a running program with lldb on TheTaaJ - `process interrupt`, Ctrl+C, `bt`, `continue`, `process kill`](1189-k262-3.md) | written | `7e91357a` (TheKernel `6212584`) |
+| 1190 | [repro-2 (J25, J97): the disks the same bytes](1190-repro-2.md) | written | `4ce3d802` (TheKernel `6212584`) |
+| 1191 | [selfbuild-1 (J97, J25): TheTaaJ's build of its programs, make's way](1191-selfbuild-1.md) | written | `a8a09745` (TheKernel `6212584`) |
+| 1192 | [selfbuild-5 (J97, J25 step 5): tfstool and pkgtool for TheTaaJ, and a boot test of TheTaaJ making the host's disk](1192-selfbuild-5.md) | written | `c88e50da` (TheKernel `6212584`) |
+| 1193 | [buildrs-1 (J97, J25): no build scripts - TheTaaJ's programs are make's own bytes](1193-buildrs-1.md) | written | `91504ee8` (TheKernel `6212584`) |
+| 1194 | [selfbuild-2 (J97, J25 step 2): TheTaaJ builds its C library with the Makefile's commands](1194-selfbuild-2.md) | written | `96bceaf0` (TheKernel `6212584`) |
+| 1195 | [selfbuild-3 (J97, J25 step 3): TheTaaJ builds its own loaders - stage 1, the MBR, stage 2 and both UEFI loaders, the same bytes as make's](1195-selfbuild-3.md) | written | `99ab828f` (TheKernel `6212584`) |
+| 1196 | [selfbuild-4 (J97, J25 step 4): TheTaaJ signs its own kernels - kernel-sign built for TheTaaJ, kernel-key.h and both signatures the same bytes as make's](1196-selfbuild-4.md) | written | `6f507e75` (TheKernel `6212584`) |
+| 1197 | [selfbuild-6 (J97, J25 step 6): TheTaaJ makes its own images - esptool (TheTaaJ's FAT code, mkfs.fat and mtools' bytes) and mkiso for TheTaaJ, both EFI partitions and the ISO the same as make's](1197-selfbuild-6.md) | written | `fee499ab` (TheKernel `6212584`) |
+| 1198 | [image-strip-1 (J97/J25): the image's kernel stripped by LLVM's tool, not GNU's](1198-image-strip-1.md) | written | `8e35e900` (TheKernel `6212584`) |
+| 1199 | [selfbuild-7 (J97, J25 steps 7 and 8): TheTaaJ builds itself - one generated script for its sh builds the PC's whole image and a test disk from a copy of the tree, and on the host, by TheTaaJ's sh language, it is make's build, 246 files of 246, byte for byte](1199-selfbuild-7.md) | written | `14900eb5` (TheKernel `6212584`) |
+| 1200 | [selfbuild-a64-1 (J97, J25): TheTaaJ builds itself on AArch64 - the self-build's driver for AArch64's image, 236 files of 236 make's on the host, and the steps' boot tests for AArch64, with limits from the host's measured run](1200-selfbuild-a64-1.md) | written | `4452711d` (TheKernel `6212584`) |
+| 1201 | [k264-2: a link from a directory descriptor leads where it should, O_NOFOLLOW, SIGPIPE on every stream, and the next CPython modules (K264)](1201-k264-2.md) | written | `1ceb2696` (TheKernel `6212584`) |
+| 1202 | [k264-3: a file is numbered as itself, not by its name; O_NOFOLLOW in the file protocol; a partial count where a stream ends part way (K264)](1202-k264-3.md) | written | `127c5fb4` (TheKernel `6212584`) |
+| 1203 | [llvm-manifests-1: llc, llvm-mc and llvm-tblgen run by name](1203-llvm-manifests-1.md) | written | `69f9a57d` (TheKernel `6212584`) |
+| 1204 | [K212: where a start's time goes on full-1218 - the read first, then init's answer (spawn-8, measured, no code)](1204-spawn-8.md) | written | `6b4c300b` (TheKernel `6212584`) |
+| 1205 | [K?-cpu2-idle closed: 40 four-CPU AArch64 boots, every CPU ran a spinner (cpu2-idle-close)](1205-cpu2-idle-close.md) | written | `da87b585` (TheKernel `6212584`) |
+| 1206 | [m4-all-1: every M4 branch in one tree for the night test - and three bugs that only the combination showed](1206-m4-all-1.md) | written | `b7c465ba` (TheKernel `6212584`) |
+| 1207 | [kernel-keyring-1: the kernel signed with a key keyd keeps](1207-kernel-keyring-1.md) | written | `88a3a3a2` (TheKernel `6212584`) |
+| 1208 | [check-lines-1: two tests find their lines when the serial log puts another one beside them](1208-check-lines-1.md) | written | `c55dd637` (TheKernel `6212584`) |
+| 1209 | [rows-m5-1: K201's rest written as a decision with its design, K285 (a key held for ever after kbd restarts), intremap64's leak check explained](1209-rows-m5-1.md) | written | `d238bbed` (TheKernel `6212584`) |
+| 1210 | [sigqueue-2 (M4): real-time signals in order - none delivered into another's entry, and none ahead of its own deferred ones](1210-sigqueue-2.md) | written | `8f463da9` (TheKernel `6212584`) |
 
 ## How to run what the entries describe
 

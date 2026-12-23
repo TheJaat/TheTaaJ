@@ -1463,7 +1463,7 @@ On TheTaaJ; the lines are the boot test's `EXPECT_SETTINGS`:
 ### Read more
 
 - [301 The machine's settings, and an audit log](../docs/journal/301-services-6.md)
-- [The guarded settings: settings.admin](../docs/journal/NNN-settings-guard-1.md)
+- [The guarded settings: settings.admin](../docs/journal/1178-settings-guard-1.md)
 
 ---
 
