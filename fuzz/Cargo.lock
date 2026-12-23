@@ -71,6 +71,7 @@ dependencies = [
  "abi",
  "acpi",
  "bluetooth",
+ "console",
  "crypto",
  "fileserver",
  "flac",

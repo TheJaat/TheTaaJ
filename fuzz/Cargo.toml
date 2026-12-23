@@ -34,6 +34,8 @@ crypto = { path = "../crypto" }
 ssh = { path = "../ssh" }
 # The SSH session's terminal (pty-1): the client's bytes, the screen's messages.
 input = { path = "../input" }
+# The terminal's parser and text (k270-scrollback-1): any program's bytes.
+console = { path = "../console" }
 abi = { path = "../kernel/abi" }
 
 [profile.release]

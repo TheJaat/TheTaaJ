@@ -111,17 +111,22 @@ pub const MARKS_EACH: usize = 3;
 /// No cell: `last` before anything is put.
 const NOWHERE: u32 = u32::MAX;
 
-/// Lines kept above the screen (K270): what scrolled off its top, read
-/// back with Shift+PageUp and the wheel. About xterm's own (1024 by
-/// default): a build's or a test's output, a long listing - and a bound,
-/// so that the history fits in the memory init keeps for the terminal.
-pub const HISTORY_LINES: usize = 1000;
+/// Rows kept above the screen (K270): what scrolled off its top, read
+/// back with Shift+PageUp and the wheel - a long build's or a test's
+/// output, a long listing. Thousands, as the item asks (xterm keeps 1024
+/// by default, GNOME's terminal 10,000); a bound, so that the history
+/// fits in the memory init keeps for the terminal. 5000 since
+/// k270-scrollback-1 (1000 before): the words below hold that many rows
+/// of 36 characters in one look.
+pub const HISTORY_LINES: usize = 5000;
 
-/// The words the history is kept in: each line one for its length, then
-/// two a cell (character, look) up to its last cell written - so short
-/// lines take little. 192 Ki words, 768 KiB: the 1000 lines at 96 cells
-/// each; lines of a wide window filled to the edge are fewer, the
-/// oldest dropped first.
+/// The words the history is kept in: each row two (its length, its first
+/// look), then one a character up to its last cell written and two for
+/// each change of look (k270-scrollback-1; two a cell before) - so short
+/// and plain lines take little. 192 Ki words, 768 KiB: 5000 rows of 36
+/// plain characters, about 2000 of 96; rows of a wide window filled to
+/// the edge, or a look changing at every cell, are fewer, the oldest
+/// dropped first.
 pub const HISTORY_WORDS: usize = 192 * 1024;
 
 /// The most numbers one control sequence carries; more and it is
@@ -231,8 +236,11 @@ const DIRECT_PROBES: usize = 32;
 /// 9 (term-scroll-1): the count of whole-screen scrolls, at the end.
 /// 10 (term-26): the tab stops, at the end. (term-27's origin mode and
 /// cursor shape are bits of the modes word, which every layout has: no
-/// new layout, and no empty screen after an update.)
-pub const LAYOUT: u32 = 0x5447_000A;
+/// new layout, and no empty screen after an update.) 11
+/// (k270-scrollback-1): the history's rows a look a change, not a cell,
+/// and room for 5000 of them - a terminal started after an update finds
+/// its old grid unlike its own, and starts empty, once.
+pub const LAYOUT: u32 = 0x5447_000B;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -522,20 +530,72 @@ const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOU
 /// times in one write loses the last ones, not the terminal its memory.
 pub const REPLIES_MAX: usize = 128;
 
-/// The lines that scrolled off the top (K270): a ring of words, each line
-/// its length and its cells (character, look), the oldest dropped when
-/// there is no room. Plain numbers, as the grid: read through `%`
-/// wherever an index comes from memory, so a history found after a crash
-/// is never read outside itself, whatever is in it.
+/// The lines that scrolled off the top (K270): a ring of words, each row
+/// in the form `put_row` writes - its header, its first look, its
+/// characters, then a (column, look) pair for each cell whose look is not
+/// the one before it - the oldest dropped when there is no room. A row's
+/// look is kept once, not once a cell (k270-scrollback-1): a line of
+/// plain text costs about a word a character, half what it did, and the
+/// same words keep HISTORY_LINES of them. Plain numbers, as the grid:
+/// read through `%` wherever an index comes from memory, so a history
+/// found after a crash is never read outside itself, whatever is in it.
 #[repr(C)]
 struct History {
     words: [u32; HISTORY_WORDS],
-    /// Where each line starts in `words`, a ring from `first`.
+    /// Where each row starts in `words`, a ring from `first`.
     starts: [u32; HISTORY_LINES],
     first: u32,
     count: u32,
     /// The next free word.
     end: u32,
+}
+
+/// In a history row's header: the row goes on in the next one (term-19).
+pub(crate) const CONTINUES: u32 = 1 << 31;
+/// The header's cell count (at most MAX_COLUMNS, read through `min`).
+const LENGTH: u32 = 0xFFFF;
+/// The header's count of look changes, above LENGTH.
+const CHANGES_SHIFT: u32 = 16;
+const CHANGES: u32 = 0x7FFF;
+const _: () = assert!(MAX_COLUMNS as u32 <= CHANGES && CHANGES <= LENGTH);
+
+/// A row's shape, from its header: cells, look changes, whether it goes
+/// on. Whatever the header holds, at most MAX_COLUMNS cells and at most
+/// one change a cell.
+fn row_shape(header: u32) -> (usize, usize, bool) {
+    let n = ((header & LENGTH) as usize).min(MAX_COLUMNS);
+    let changes = (((header >> CHANGES_SHIFT) & CHANGES) as usize).min(n);
+    (n, changes, header & CONTINUES != 0)
+}
+
+/// The words a row of `n` cells and `changes` look changes takes: the
+/// header, the first look, a word a character, two a change.
+const fn row_words(n: usize, changes: usize) -> usize {
+    2 + n + 2 * changes
+}
+
+/// A row of `n` cells, `cell(k)` each (character, look), written into the
+/// ring from `start`: its length in words. `lead`: the row goes on from
+/// the one before it whose last look was this one - a change at column 0
+/// is kept when the row's first look differs from it, so that a line's
+/// changes are the same however its rows are cut (reflow's sizes).
+fn put_row(words: &mut [u32; HISTORY_WORDS], start: usize, n: usize, cell: impl Fn(usize) -> (u32, u32), lead: Option<u32>, more: bool) -> usize {
+    let n = n.min(MAX_COLUMNS);
+    let mut changes = 0;
+    let mut before = lead;
+    for k in 0..n {
+        let (c, look) = cell(k);
+        words[(start + 2 + k) % HISTORY_WORDS] = c;
+        if before.is_some_and(|b| b != look) {
+            words[(start + 2 + n + 2 * changes) % HISTORY_WORDS] = k as u32;
+            words[(start + 3 + n + 2 * changes) % HISTORY_WORDS] = look;
+            changes += 1;
+        }
+        before = Some(look);
+    }
+    words[(start + 1) % HISTORY_WORDS] = if n > 0 { cell(0).1 } else { 0 };
+    words[start % HISTORY_WORDS] = n as u32 | (changes as u32) << CHANGES_SHIFT | if more { CONTINUES } else { 0 };
+    row_words(n, changes)
 }
 
 impl History {
@@ -551,12 +611,64 @@ impl History {
         (self.count as usize).min(HISTORY_LINES)
     }
 
-    /// A line of `n` cells, `cell(k)` each: the oldest lines dropped
-    /// until there is room for it (and one word more, so that the end
-    /// never catches up with the oldest line's start - then "full" and
-    /// "empty" would look the same).
+    /// Where the row `back` rows up (1 the newest; `back` in 1..=len)
+    /// starts.
+    fn start_back(&self, back: usize) -> usize {
+        self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS
+    }
+
+    /// The row that starts at `start`: its cells, changes and whether it
+    /// goes on.
+    fn shape_at(&self, start: usize) -> (usize, usize, bool) {
+        row_shape(self.words[start % HISTORY_WORDS])
+    }
+
+    /// Cell `column` (< its length) of the row that starts at `start`:
+    /// its character, and its look - the last change at or before it,
+    /// found by halving, else the row's first look.
+    fn cell_at(&self, start: usize, column: usize) -> (u32, u32) {
+        let (n, changes, _) = self.shape_at(start);
+        let word = |i: usize| self.words[(start + i) % HISTORY_WORDS];
+        let c = word(2 + column);
+        // The changes are in column order: the first one past `column`.
+        let (mut low, mut high) = (0, changes);
+        while low < high {
+            let middle = (low + high) / 2;
+            if word(2 + n + 2 * middle) as usize <= column {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let look = if low == 0 { word(1) } else { word(3 + n + 2 * (low - 1)) };
+        (c, look)
+    }
+
+    /// The last look of the newest row, if it goes on in the row about to
+    /// be pushed. A row that goes on has a cell at least (`rows_of`, and
+    /// `keep_line`'s wrapped rows); one found without (memory after a
+    /// crash) starts the next row's line, as a re-wrap would read it.
+    fn lead(&self) -> Option<u32> {
+        if self.len() == 0 {
+            return None;
+        }
+        let start = self.start_back(1);
+        match self.shape_at(start) {
+            (n, _, true) if n > 0 => Some(self.cell_at(start, n - 1).1),
+            _ => None,
+        }
+    }
+
+    /// A row of `n` cells, `cell(k)` each: the oldest rows dropped until
+    /// there is room for it (and one word more, so that the end never
+    /// catches up with the oldest row's start - then "full" and "empty"
+    /// would look the same).
     fn push(&mut self, n: usize, cell: impl Fn(usize) -> (u32, u32)) {
-        let need = 1 + 2 * n;
+        let n = n.min(MAX_COLUMNS);
+        let lead = self.lead();
+        let mut changes = usize::from(n > 0 && lead.is_some_and(|l| l != cell(0).1));
+        changes += (1..n).filter(|&k| cell(k).1 != cell(k - 1).1).count();
+        let need = row_words(n, changes);
         while self.count > 0 {
             let oldest = self.starts[self.first as usize % HISTORY_LINES] as usize % HISTORY_WORDS;
             let used = (self.end as usize % HISTORY_WORDS + HISTORY_WORDS - oldest) % HISTORY_WORDS;
@@ -566,70 +678,85 @@ impl History {
             self.first = ((self.first as usize + 1) % HISTORY_LINES) as u32;
             self.count = (self.len() - 1) as u32;
         }
+        // The row it goes on from may have been the one dropped (only
+        // when the history held nothing else): then it starts the line.
+        let lead = if self.len() > 0 { lead } else { None };
         let start = self.end as usize % HISTORY_WORDS;
         self.starts[(self.first as usize + self.len()) % HISTORY_LINES] = start as u32;
         self.count = (self.len() + 1) as u32;
-        self.words[start] = n as u32;
-        for k in 0..n {
-            let (c, attr) = cell(k);
-            self.words[(start + 1 + 2 * k) % HISTORY_WORDS] = c;
-            self.words[(start + 2 + 2 * k) % HISTORY_WORDS] = attr;
-        }
-        self.end = ((start + need) % HISTORY_WORDS) as u32;
+        let wrote = put_row(&mut self.words, start, n, cell, lead, false);
+        self.end = ((start + wrote) % HISTORY_WORDS) as u32;
     }
 
-    /// The newest line marked as going on in the next (term-19).
+    /// The newest row marked as going on in the next (term-19).
     fn mark_newest(&mut self) {
         if self.len() > 0 {
-            let start = self.starts[(self.first as usize + self.len() - 1) % HISTORY_LINES] as usize % HISTORY_WORDS;
-            self.words[start] |= reflow::CONTINUES;
+            let start = self.start_back(1);
+            self.words[start] |= CONTINUES;
         }
     }
 
-    /// Every look of every line changed by `change` (term-7).
+    /// Every look of every row changed by `change` (term-7): its first
+    /// look and its changes'.
     fn map_attrs(&mut self, mut change: impl FnMut(u32) -> u32) {
         for back in 1..=self.len() {
-            let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-            let n = ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS);
-            for column in 0..n {
-                let at = (start + 2 + 2 * column) % HISTORY_WORDS;
+            let start = self.start_back(back);
+            let (n, changes, _) = self.shape_at(start);
+            let first = (start + 1) % HISTORY_WORDS;
+            self.words[first] = change(self.words[first]);
+            for k in 0..changes {
+                let at = (start + 3 + n + 2 * k) % HISTORY_WORDS;
                 self.words[at] = change(self.words[at]);
             }
         }
     }
 
-    /// How many cells the line `back` lines up holds (0 for a line there
-    /// is not).
+    /// Every look the row `back` rows up uses, to `see` (term-7's count
+    /// of the colours in use): its first look and its changes', each
+    /// once a run of cells rather than once a cell.
+    fn looks(&self, back: usize, mut see: impl FnMut(u32)) {
+        if back == 0 || back > self.len() {
+            return;
+        }
+        let start = self.start_back(back);
+        let (n, changes, _) = self.shape_at(start);
+        if n > 0 {
+            see(self.words[(start + 1) % HISTORY_WORDS]);
+        }
+        for k in 0..changes {
+            see(self.words[(start + 3 + n + 2 * k) % HISTORY_WORDS]);
+        }
+    }
+
+    /// How many cells the row `back` rows up holds (0 for a row there is
+    /// not).
     fn line_len(&self, back: usize) -> usize {
         if back == 0 || back > self.len() {
             return 0;
         }
-        let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-        ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS)
+        self.shape_at(self.start_back(back)).0
     }
 
-    /// Whether the line `back` lines up goes on in the next (term-19's
-    /// mark): false for a line there is not.
+    /// Whether the row `back` rows up goes on in the next (term-19's
+    /// mark): false for a row there is not.
     fn continues(&self, back: usize) -> bool {
         if back == 0 || back > self.len() {
             return false;
         }
-        let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-        self.words[start] & reflow::CONTINUES != 0
+        self.shape_at(self.start_back(back)).2
     }
 
-    /// A cell of the line `back` lines up (1 the newest), as stored: a
-    /// blank past its end, or for a line there is not.
+    /// A cell of the row `back` rows up (1 the newest), as stored: a
+    /// blank past its end, or for a row there is not.
     fn cell(&self, back: usize, column: usize) -> (u32, u32) {
         if back == 0 || back > self.len() {
             return (BLANK, 0);
         }
-        let start = self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS;
-        let n = ((self.words[start] & reflow::LENGTH) as usize).min(MAX_COLUMNS);
-        if column >= n {
+        let start = self.start_back(back);
+        if column >= self.shape_at(start).0 {
             return (BLANK, 0);
         }
-        (self.words[(start + 1 + 2 * column) % HISTORY_WORDS], self.words[(start + 2 + 2 * column) % HISTORY_WORDS])
+        self.cell_at(start, column)
     }
 }
 
@@ -1010,7 +1137,7 @@ pub fn decode_base64(text: &[u8], out: &mut [u8]) -> Option<usize> {
     };
     let body = text.strip_suffix(b"==").or_else(|| text.strip_suffix(b"=")).unwrap_or(text);
     // Padded, the whole is in fours (unpadded is taken too).
-    if text.len() > body.len() && text.len() % 4 != 0 {
+    if text.len() > body.len() && !text.len().is_multiple_of(4) {
         return None;
     }
     let (mut bits, mut have, mut n) = (0u32, 0u32, 0usize);
@@ -1671,9 +1798,7 @@ impl Grid {
         }
         let mut used = screen;
         for back in 1..=self.history.len() {
-            for column in 0..self.history.line_len(back) {
-                mark(&mut used, self.history.cell(back, column).1);
-            }
+            self.history.looks(back, |look| mark(&mut used, look));
         }
         if used.iter().filter(|&&u| !u).count() < DIRECT_COLOURS / 8 {
             let direct = &self.direct;
@@ -1989,7 +2114,7 @@ impl Grid {
     /// `column` is a wide character's second cell (no match starts in
     /// the middle of a character).
     fn match_at(&self, needle: &[char], line: usize, column: usize) -> Option<usize> {
-        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
+        let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
         let mut cells = 0;
         for &c in needle {
             let (l, at) = self.walk(line, column + cells)?;
@@ -2107,8 +2232,8 @@ impl Grid {
 
     /// How many matches of `needle` there are (term-find-count-1, K274):
     /// every one `find` finds - in the history and on the screen, one
-    /// across a wrap counted once, where it begins, overlapping ones each
-    /// - and the place of the one at `at` (a line of `lines` and a
+    /// across a wrap counted once, where it begins, overlapping ones each;
+    /// and the place of the one at `at` (a line of `lines` and a
     /// column, as `find` gives), counted from the newest.
     ///
     /// From the newest, because that is where a search starts and where
@@ -3593,7 +3718,7 @@ mod tests {
             write(&mut g, "\x1b[6n");
         }
         let n = g.take_replies(&mut out);
-        assert!(n <= REPLIES_MAX && n % 6 == 0, "whole answers only: {n}");
+        assert!(n <= REPLIES_MAX && n.is_multiple_of(6), "whole answers only: {n}");
         // The modes: set, said, reset.
         assert!(!g.cursor_keys_application() && !g.keypad_application() && !g.bracketed_paste() && !g.focus_reports());
         write(&mut g, "\x1b[?1h\x1b=\x1b[?2004h\x1b[?1004h");
@@ -3668,6 +3793,19 @@ mod tests {
         }
         let oldest = g.history.len();
         assert!(oldest >= 400);
+        // Every cell of the history its own colour or the nearest of the
+        // 256 to it - never another's (k270-scrollback-1: a row's looks
+        // are its first and its changes', each counted and changed).
+        let lines = 40_000 / 80;
+        assert_eq!(oldest + 24, lines);
+        for back in 1..=oldest {
+            for column in 0..80 {
+                let n = ((lines - 24 - back) * 80 + column) as u32;
+                let (r, gr, b) = ((n >> 8) as u8, n as u8, (n * 7) as u8);
+                let colour = g.foreground(Attr(g.history.cell(back, column).1));
+                assert!(colour == Colour::Rgb(r, gr, b) || colour == Colour::Index(nearest(r, gr, b)), "history row {back}, cell {column}: {colour:?} for {n}");
+            }
+        }
         assert!(matches!(g.foreground(Attr(g.history.cell(oldest, 0).1)), Colour::Index(16..=255)), "the oldest history line kept close");
         assert!(matches!(g.foreground(Attr(g.history.cell(1, 79).1)), Colour::Rgb(..)), "the newest kept exactly");
         // A reset grid has no slots.
@@ -3681,6 +3819,39 @@ mod tests {
             write(&mut g, &format!("\x1b[2J\x1b[3J\x1b[38;2;{};{};{}mx", n >> 8, n & 255, 1));
         }
         assert_ne!(g.colours_generation(), before);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // 40000 colours: too slow there
+    fn a_gradient_in_lines_gives_its_colours_up_close() {
+        // k270-scrollback-1: as more_colours_than_slots_of_term_7, but in
+        // lines of 79 cells, each ended: no row goes on from another, so
+        // each row's first look is its own word (a row that goes on keeps
+        // its first cell's change as a change). Every cell of the history
+        // keeps its colour or the nearest of the 256, never another's.
+        let mut g = Grid::new(80, 24);
+        for n in 0..40_000u32 {
+            let (r, gr, b) = ((n >> 8) as u8, n as u8, (n * 7) as u8);
+            write(&mut g, &format!("\x1b[38;2;{r};{gr};{b}mx"));
+            if n % 79 == 78 {
+                write(&mut g, "\r\n");
+            }
+        }
+        let (_, row) = g.cursor();
+        let lines = 40_000 / 79;
+        let kept = g.history.len();
+        assert_eq!(kept + row, lines);
+        let mut given_up = 0;
+        for back in 1..=kept {
+            for column in 0..79 {
+                let n = ((kept - back) * 79 + column) as u32;
+                let (r, gr, b) = ((n >> 8) as u8, n as u8, (n * 7) as u8);
+                let colour = g.foreground(Attr(g.history.cell(back, column).1));
+                given_up += usize::from(colour != Colour::Rgb(r, gr, b));
+                assert!(colour == Colour::Rgb(r, gr, b) || colour == Colour::Index(nearest(r, gr, b)), "history row {back}, cell {column}: {colour:?} for {n}");
+            }
+        }
+        assert!(given_up > 0, "the history gave colours up");
     }
 
     #[test]
@@ -3791,7 +3962,7 @@ mod tests {
         assert_eq!(g.find(&whole, (usize::MAX, 0), true), Some((1, 0)));
         assert_eq!(g.match_end(1, 0, whole.len()), (3, 1));
         // Each line's piece, counted where it begins.
-        let mut on = |line: usize, needle: &[char]| {
+        let on = |line: usize, needle: &[char]| {
             let mut at = Vec::new();
             g.matches_on(needle, line, |start, end, above| at.push((start, end, above)));
             at
@@ -4517,6 +4688,7 @@ mod tests {
     /// Every line of `g` as read back: its cells, their looks' colours
     /// and styles, and whether it goes on; the empty lines at the bottom
     /// left out (as `kept_text` leaves them).
+    #[allow(clippy::type_complexity)]
     fn read_back(g: &Grid) -> Vec<(Vec<Cell>, Vec<(Colour, Colour, bool, bool, bool, bool)>, Option<usize>)> {
         let history = g.history_len();
         let mut out: Vec<_> = (0..g.lines())
@@ -4675,7 +4847,7 @@ mod tests {
         for round in 0..4000 {
             let mut bytes = Vec::new();
             for _ in 0..64 {
-                if random(&mut seed) % 2 == 0 {
+                if random(&mut seed).is_multiple_of(2) {
                     bytes.push(random(&mut seed) as u8);
                 } else {
                     bytes.extend_from_slice(PIECES[(random(&mut seed) % PIECES.len() as u64) as usize]);
@@ -4749,20 +4921,242 @@ mod tests {
             write(&mut g, &format!("{n}\n"));
         }
         assert_eq!(g.history_len(), HISTORY_LINES);
-        // 1050 lines written, the last still on the screen: 1049 went
-        // up, the last 1000 of them kept - from 49.
+        // HISTORY_LINES + 50 lines written, the last still on the
+        // screen: HISTORY_LINES + 49 went up, the last HISTORY_LINES of
+        // them kept - from 49.
         let oldest = HISTORY_LINES + 50 - 1 - HISTORY_LINES;
         assert_eq!(g.shown_at(HISTORY_LINES, 0, 0).to_string() + &g.shown_at(HISTORY_LINES, 1, 0).to_string(), oldest.to_string());
         // By words: lines filled to the edge of the widest grid.
         let mut g = grid(MAX_COLUMNS, 2);
         let full = "x".repeat(MAX_COLUMNS);
-        for _ in 0..HISTORY_WORDS / (2 * MAX_COLUMNS) + 20 {
+        for _ in 0..HISTORY_WORDS / MAX_COLUMNS + 20 {
             write(&mut g, &full);
             write(&mut g, "\n");
         }
-        let fits = HISTORY_WORDS / (1 + 2 * MAX_COLUMNS);
+        let fits = HISTORY_WORDS / row_words(MAX_COLUMNS, 0);
         assert!(g.history_len() <= fits && g.history_len() >= fits - 1, "{} lines of {fits}", g.history_len());
         assert_eq!(g.shown_at(g.history_len(), MAX_COLUMNS - 1, 0), 'x', "the oldest kept is whole");
+    }
+
+    /// Line `line` (`lines`) cell by cell: its characters and looks, as
+    /// the view that shows it reads them.
+    fn line_cells(g: &Grid, line: usize, columns: usize) -> Vec<(Cell, u32)> {
+        let (back, row) = g.view_of(line);
+        (0..columns).map(|column| {
+            let (cell, attr) = g.shown(back, column, row);
+            (cell, attr.0)
+        }).collect()
+    }
+
+    /// Text in many looks (k270-scrollback-1's oracle): colours of each
+    /// kind, styles, wide characters, lines longer than the width and
+    /// short ones, a look changing at every cell, at a row's edge and not
+    /// - the same every run (a fixed generator).
+    fn many_looks(lines: usize, seed: u64) -> String {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut out = String::new();
+        for _ in 0..lines {
+            let words = next(12);
+            for _ in 0..words {
+                match next(9) {
+                    0 => out.push_str("\x1b[0m"),
+                    1 => out.push_str(&format!("\x1b[{}m", 31 + next(7))),
+                    2 => out.push_str(&format!("\x1b[38;5;{}m", next(256))),
+                    // Foreground only: a scroll fills the new row with the
+                    // pen's background (xterm's), which the tall screen,
+                    // never scrolled, has not.
+                    3 => out.push_str(&format!("\x1b[38;2;{};{};{}m", next(256), next(256), next(256))),
+                    4 => out.push_str(&format!("\x1b[{}m", [1, 3, 4, 7, 22, 23, 24, 27][next(8) as usize])),
+                    5 => out.push('中'),
+                    6 => {
+                        // A look a cell, for a few cells.
+                        for k in 0..next(8) {
+                            out.push_str(&format!("\x1b[{}m{}", 31 + (k % 7), char::from(b'a' + k as u8)));
+                        }
+                    }
+                    _ => {}
+                }
+                for _ in 0..next(9) {
+                    out.push(char::from(b'a' + next(26) as u8));
+                }
+                out.push(' ');
+            }
+            // No styled blank at a line's end: the screen's re-wrap and
+            // the history's trim one differently (found by this test,
+            // the same before k270-scrollback-1; its journal's "What is
+            // still missing").
+            if out.ends_with(' ') {
+                out.pop();
+            }
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn the_history_keeps_every_look_as_the_screen_had_it() {
+        // k270-scrollback-1: a look is kept a change at a time, not a
+        // cell at a time. The same text on a screen tall enough to hold
+        // it all and on one of three rows, whose history holds the rest:
+        // every line the same, character and look, in each - and again
+        // after the width changes both ways (the history wrapped again in
+        // place, the tall screen by the screen's own reflow).
+        for seed in 1..=12 {
+            let text = many_looks(100, seed);
+            let (mut tall, mut short) = (grid(37, MAX_ROWS), grid(37, 3));
+            write(&mut tall, &text);
+            write(&mut short, &text);
+            for (columns, rows_tall) in [(37, MAX_ROWS), (23, MAX_ROWS), (61, MAX_ROWS), (9, MAX_ROWS), (37, MAX_ROWS)] {
+                if (columns, rows_tall) != (37, MAX_ROWS) || tall.size().0 != 37 {
+                    tall.resize(columns, rows_tall);
+                    short.resize(columns, 3);
+                }
+                assert!(short.history.sound());
+                // Lines up to the cursor's: below it the tall screen has
+                // blank rows the short one has not.
+                let (tall_lines, short_lines) = (tall.history_len() + tall.cursor().1, short.history_len() + short.cursor().1);
+                assert_eq!(tall_lines, short_lines, "seed {seed} at {columns}: the same lines");
+                for line in 0..tall_lines {
+                    let (kept, shown) = (line_cells(&short, line, columns), line_cells(&tall, line, columns));
+                    // Not compared: the blank a wide character leaves at
+                    // a row's edge when it wraps to the next. The history
+                    // keeps a wrapped row's text only, never that blank
+                    // (so a re-wrap does not make it text), and so not its
+                    // look - before k270-scrollback-1 as after.
+                    let padding = |k: usize| k + 1 == columns && kept[k] == (Cell::Char { c: ' ', marks: [' '; MARKS_EACH], count: 0 }, 0) && matches!(tall.line_at(line + 1, 0), '中');
+                    let differs = (0..columns).find(|&k| kept[k] != shown[k] && !padding(k));
+                    assert!(differs.is_none(), "seed {seed} at {columns}, line {line}, column {differs:?}: {:?} kept, {:?} shown", differs.map(|k| kept[k]), differs.map(|k| shown[k]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // thousands of lines: too slow there
+    fn thousands_of_lines_are_kept() {
+        // K270's "thousands of lines": a build's output - lines of 36
+        // characters with a coloured word in each - HISTORY_LINES of them
+        // kept, the oldest whole, in the words the history had for 1000
+        // lines of two words a cell.
+        let mut g = grid(80, 24);
+        for n in 0..HISTORY_LINES + 100 {
+            write(&mut g, &format!("\x1b[32mok\x1b[0m line {n:05} of the build's output\r\n"));
+        }
+        assert_eq!(g.history_len(), HISTORY_LINES);
+        let oldest: String = (0..35).map(|column| g.line_at(0, column)).collect();
+        let first = HISTORY_LINES + 100 - 23 - HISTORY_LINES;
+        assert_eq!(oldest, format!("ok line {first:05} of the build's output"));
+        assert_eq!(g.shown(HISTORY_LINES, 0, 0).1, g.shown(1, 0, 0).1, "the coloured word kept its look");
+        assert_ne!(g.shown(HISTORY_LINES, 0, 0).1, g.shown(HISTORY_LINES, 3, 0).1);
+        // A look at every cell is the worst: fewer rows, but bounded and
+        // whole.
+        let mut g = grid(MAX_COLUMNS, 2);
+        let striped: String = (0..MAX_COLUMNS).map(|k| format!("\x1b[{}mx", 31 + k % 2)).collect();
+        for _ in 0..HISTORY_WORDS / MAX_COLUMNS {
+            write(&mut g, &striped);
+            write(&mut g, "\x1b[0m\r\n");
+        }
+        let fits = HISTORY_WORDS / row_words(MAX_COLUMNS, MAX_COLUMNS - 1);
+        assert!(g.history_len() <= fits && g.history_len() + 1 >= fits, "{} rows of {fits}", g.history_len());
+        assert!(g.history.sound());
+        let row = line_cells(&g, 0, MAX_COLUMNS);
+        assert!(row.windows(2).all(|w| w[0].1 != w[1].1), "the oldest kept row keeps a look a cell");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // thousands of rows: too slow there
+    fn a_line_whose_start_was_dropped_is_wrapped_again_whole() {
+        // k270-scrollback-1: the oldest row of a full history is often
+        // the middle of a line whose start was dropped. Its first cell's
+        // change of look (against the row dropped) is kept, so that the
+        // line's words stay what a re-wrap counts - without it, that line
+        // shrank while the others grew, and the whole history was thrown
+        // away at the next change of width.
+        let mut g = grid(10, 2);
+        let line: String = (0..20).map(|k| format!("\x1b[3{}m{}", 1 + k % 7, "abcdefghij")).collect();
+        for _ in 0..HISTORY_LINES / 20 + 10 {
+            write(&mut g, &line);
+            write(&mut g, "\x1b[0m\r\n");
+        }
+        assert_eq!(g.history_len(), HISTORY_LINES);
+        assert!(g.history.row_leads(0), "the oldest row is a line's middle, keeping its change");
+        let newest = |g: &Grid| (g.lines() - 200..g.lines()).map(|l| line_cells(g, l, 10)).collect::<Vec<_>>();
+        let before = newest(&g);
+        g.resize(5, 2);
+        assert!(g.history.sound());
+        assert!(g.history_len() > HISTORY_LINES / 2, "narrowed: kept, not thrown away ({} rows)", g.history_len());
+        g.resize(10, 2);
+        assert!(g.history_len() > HISTORY_LINES / 3, "widened again: kept ({} rows)", g.history_len());
+        assert_eq!(newest(&g), before, "the newest lines' text and looks as they were");
+        assert!(g.history.sound());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // the ring filled many times: too slow there
+    fn a_ring_full_of_rows_that_go_on_never_runs_into_its_oldest() {
+        // k270-scrollback-1: rows that go on from another keep a change
+        // at their first cell; the room a row is given must count it, or
+        // the newest row's end runs into the oldest's start. Rows of
+        // every length, each a look a cell or one look, the ring filled
+        // by words over and over: after every line, the oldest row is
+        // whole - its cells the letters written, its looks as written.
+        let mut g = grid(MAX_COLUMNS, 2);
+        let mut state = 3u64;
+        for _ in 0..3000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = 1 + (state >> 33) as usize % (3 * MAX_COLUMNS);
+            let striped = (state >> 40) & 1 == 0;
+            let line: String = (0..len).map(|k| if striped { format!("\x1b[{}m{}", 31 + k % 2, char::from(b'a' + (k % 26) as u8)) } else { char::from(b'a' + (k % 26) as u8).to_string() }).collect();
+            write(&mut g, &format!("\x1b[0m{line}\x1b[0m\r\n"));
+            assert!(g.history.sound());
+            let oldest = g.history_len();
+            let n = g.history.line_len(oldest);
+            for column in 0..n {
+                let (c, _) = g.history.cell(oldest, column);
+                assert!((u32::from(b'a')..=u32::from(b'z')).contains(&c), "oldest row, cell {column} of {n}: {c:#x}");
+            }
+            let used = (g.history.end as usize + HISTORY_WORDS - g.history.starts[g.history.first as usize] as usize) % HISTORY_WORDS;
+            let rows: usize = (1..=oldest).map(|back| {
+                let start = g.history.start_back(back);
+                let (n, changes, _) = g.history.shape_at(start);
+                row_words(n, changes)
+            }).sum();
+            assert_eq!(used, rows, "the ring's words are its rows'");
+        }
+    }
+
+    #[test]
+    fn a_history_row_read_from_any_words_stays_inside() {
+        // A history found after a crash may hold anything (K115): headers
+        // that claim more cells or changes than there can be, changes out
+        // of order. Every read stays in the ring and in a row's bounds.
+        let mut g = grid(20, 2);
+        write(&mut g, "\x1b[31ma\x1b[32mb\x1b[0mc\r\nd\r\ne\r\n");
+        let mut state = 7u64;
+        for round in 0..200 {
+            let mut h = unsafe { Box::<Grid>::new_zeroed().assume_init() };
+            h.reset(20, 2);
+            write(&mut h, "\x1b[31ma\x1b[32mb\x1b[0mc\r\nd\r\ne\r\n");
+            for word in &mut h.history.words[..64] {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(round);
+                *word = (state >> 16) as u32;
+            }
+            for back in 0..=h.history_len() + 1 {
+                for column in 0..MAX_COLUMNS + 2 {
+                    let _ = h.history.cell(back, column);
+                }
+                h.history.looks(back, |_| {});
+            }
+            if h.history.sound() {
+                h.resize(7, 2);
+                h.resize(20, 2);
+            }
+        }
+        assert_eq!(g.history_len(), 2);
     }
 
     #[test]
