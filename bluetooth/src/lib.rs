@@ -97,6 +97,25 @@ pub mod op {
     pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(0x08, 0x000B);
     pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
     pub const LE_LONG_TERM_KEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(0x08, 0x001B);
+    // A connection out, and its encryption (bt-le-1).
+    pub const LE_CREATE_CONNECTION: u16 = opcode(0x08, 0x000D);
+    pub const LE_CREATE_CONNECTION_CANCEL: u16 = opcode(0x08, 0x000E);
+    pub const LE_ENABLE_ENCRYPTION: u16 = opcode(0x08, 0x0019);
+    // Classic links out, Secure Simple Pairing's answers, encryption
+    // (bt-classic-1).
+    pub const CREATE_CONNECTION: u16 = opcode(0x01, 0x0005);
+    pub const CREATE_CONNECTION_CANCEL: u16 = opcode(0x01, 0x0008);
+    // A bonded device's connection to this host taken (bt-classic-again-1).
+    pub const ACCEPT_CONNECTION_REQUEST: u16 = opcode(0x01, 0x0009);
+    pub const LINK_KEY_REQUEST_REPLY: u16 = opcode(0x01, 0x000B);
+    pub const AUTHENTICATION_REQUESTED: u16 = opcode(0x01, 0x0011);
+    pub const SET_CONNECTION_ENCRYPTION: u16 = opcode(0x01, 0x0013);
+    pub const IO_CAPABILITY_REQUEST_REPLY: u16 = opcode(0x01, 0x002B);
+    pub const USER_CONFIRMATION_REQUEST_REPLY: u16 = opcode(0x01, 0x002C);
+    pub const USER_PASSKEY_REQUEST_REPLY: u16 = opcode(0x01, 0x002E);
+    pub const WRITE_SIMPLE_PAIRING_MODE: u16 = opcode(0x03, 0x0056);
+    pub const WRITE_SECURE_CONNECTIONS_HOST_SUPPORT: u16 = opcode(0x03, 0x007A);
+    pub const READ_ENCRYPTION_KEY_SIZE: u16 = opcode(0x05, 0x0008);
 }
 
 /// Event codes.
@@ -120,6 +139,15 @@ pub mod ev {
     pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
     pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
     pub const LE_META: u8 = 0x3E;
+    // Secure Simple Pairing's (bt-classic-1).
+    pub const AUTHENTICATION_COMPLETE: u8 = 0x06;
+    pub const LINK_KEY_NOTIFICATION: u8 = 0x18;
+    pub const IO_CAPABILITY_RESPONSE: u8 = 0x32;
+    pub const SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
+    pub const USER_PASSKEY_NOTIFICATION: u8 = 0x3B;
+    /// An encrypted link's key refreshed (encryption started again on a
+    /// link already encrypted, bt-le-1).
+    pub const ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
     /// LE meta subevents.
     pub const LE_CONNECTION_COMPLETE: u8 = 0x01;
     pub const LE_ADVERTISING_REPORT: u8 = 0x02;
@@ -144,6 +172,21 @@ impl Address {
         let mut address = [0u8; 6];
         address.copy_from_slice(&bytes[..6]);
         Address(address)
+    }
+
+    /// An address as `Display` writes it: six pairs of hex digits, the
+    /// most significant first, joined by colons. None for anything else.
+    pub fn parse(text: &str) -> Option<Address> {
+        let mut address = [0u8; 6];
+        let mut parts = text.split(':');
+        for at in (0..6).rev() {
+            let part = parts.next()?;
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            address[at] = u8::from_str_radix(part, 16).ok()?;
+        }
+        parts.next().is_none().then_some(Address(address))
     }
 }
 
@@ -486,6 +529,10 @@ pub struct Found {
     /// an advertisement without the flags, only fills in a device
     /// already listed.
     pub discoverable: bool,
+    /// An LE advertisement a connection may answer (ADV_IND, or
+    /// ADV_DIRECT_IND to this host): what a bonded device sends to be
+    /// reconnected (bt-hogp-1's `le::Central::advertised`).
+    pub connectable: bool,
 }
 
 /// Devices kept by a search, at most (btd's list): past it, the weakest
@@ -540,7 +587,7 @@ impl core::fmt::Display for Printable<'_> {
 
 impl Found {
     fn new(address: Address, le: bool) -> Found {
-        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None, random: false, hid_service: false, tx_power: None, discoverable: true }
+        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None, random: false, hid_service: false, tx_power: None, discoverable: true, connectable: false }
     }
 
     pub fn name(&self) -> &[u8] {
@@ -690,6 +737,13 @@ impl<T: Transport> Controller<T> {
             | 1 << (ev::IO_CAPABILITY_REQUEST - 1)
             | 1 << (ev::USER_CONFIRMATION_REQUEST - 1)
             | 1 << (ev::USER_PASSKEY_REQUEST - 1)
+            | 1 << (ev::ENCRYPTION_KEY_REFRESH_COMPLETE - 1)
+            // Classic pairing's steps (bt-classic-1, `classic`).
+            | 1 << (ev::AUTHENTICATION_COMPLETE - 1)
+            | 1 << (ev::LINK_KEY_NOTIFICATION - 1)
+            | 1 << (ev::IO_CAPABILITY_RESPONSE - 1)
+            | 1 << (ev::SIMPLE_PAIRING_COMPLETE - 1)
+            | 1 << (ev::USER_PASSKEY_NOTIFICATION - 1)
             | 1 << 61; // LE meta (bit 61)
         controller.run(op::SET_EVENT_MASK, &mask.to_le_bytes())?;
         if controller.info.le {
@@ -901,6 +955,7 @@ pub fn found_in(event: &Event) -> [Option<Found>; 4] {
                 // it fills in, it does not list. An advertisement lists
                 // only with a discoverable flag.
                 found.discoverable = header[0] != 4 && ad::flags(data).is_some_and(|f| f & ad::DISCOVERABLE != 0);
+                found.connectable = header[0] <= 1;
                 if let Some(name) = ad::name(data) {
                     found.set_name(name);
                 }
@@ -984,10 +1039,22 @@ pub fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
     Some(free)
 }
 
+pub mod att;
+pub mod hidp;
+pub mod hogp;
 pub mod l2cap;
+pub mod classic;
+pub mod bonds;
+pub mod keep;
+pub mod le;
 pub mod link;
 pub mod policy;
 pub mod sdp;
+/// A radio and two LE keyboards, simulated (bt-sim-1): for `btsim`
+/// and the tests, never for a real radio.
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod smp;
 pub mod usb;
 
 #[cfg(test)]

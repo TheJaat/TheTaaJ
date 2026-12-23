@@ -25,10 +25,16 @@ grant keyring.volumes.in receive
 # holds no other key. The machine's sshd uses it (sshd.service, sshd-k7):
 # its host key, host.ssh-ed25519, opened or made there.
 grant keyring.host.in receive
+# btd's bond table across boots (bt-keyring-1, K219): handle 7. A kept
+# sealing key named bluetooth.* opened or made, its use sealing and
+# unsealing alone, and the wait for the ring - for btd, which holds no
+# other key, nor keyring.admin.
+grant keyring.bluetooth.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
 serves keyring.host keyring.host.out send
+serves keyring.bluetooth keyring.bluetooth.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.

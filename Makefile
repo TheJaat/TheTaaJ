@@ -3948,6 +3948,22 @@ wifi64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
 	@echo "wifi64-test passed"
 
+# Bluetooth LE keyboards end to end without a radio (bt-sim-1): the
+# kernel's `btsim` word starts btsim, a simulated radio with two LE
+# keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
+# shows, its keys typed into the shell; the keyboard away and back,
+# reconnected with its bond; a Just Works keyboard bonded but closed,
+# nothing it types taken; `bt bonds`; the bond kept sealed once the ring
+# is unlocked, and read back by a restarted btd (bt-keyring-1)
+# (kernel64/scripts/bt-sim-test.sh).
+# Normal boots never start btsim.
+BT_SIM64_LOG = $(BUILD_DIR)/bt-sim64.log
+.PHONY: bt-sim64-test
+bt-sim64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BT_SIM64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bt-sim-test.sh $(ISO64_DIR) $(BT_SIM64_LOG).disk $(BT_SIM64_LOG)
+	@echo "bt-sim64-test passed"
+
 # More PCI functions than a channel holds (32): VMware's 32 root ports
 # filled the kernel's hand-off to init, and its disk was dropped. A q35
 # with 40 root ports: every function reaches init, at boot and when
@@ -8150,6 +8166,7 @@ TEST64_PARTS = \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	net-usb64-test \
+	bt-sim64-test \
 	manydev64-test \
 	inithang64-test \
 	stick64-test \

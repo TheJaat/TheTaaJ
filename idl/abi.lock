@@ -710,3 +710,45 @@ wlan 1 Join 2 ssid:bytes8 passphrase:bytes &answer
 wlan 1 Leave 3 &answer
 wlan 1 Status 4 &answer
 wlan 1 Answer reply status:u8 text:text
+bluetooth_admin 1 Version 0 version:u16 &answer
+bluetooth_admin 1 Pair 1 address:text8 random:u8 &answer
+bluetooth_admin 1 Passkey 2 value:u32 &answer
+bluetooth_admin 1 Confirm 3 same:u8 &answer
+bluetooth_admin 1 Cancel 4 &answer
+bluetooth_admin 1 Bonds 5 &answer
+bluetooth_admin 1 Forget 6 address:text8 random:u8 &answer
+bluetooth_admin 1 Answer reply status:u8 text:text
+keyring 10 Version 0 version:u16 &answer
+keyring 10 Ping 1 &answer
+keyring 10 Make 2 kind:u8 name:text &answer &key
+keyring 10 Open 3 name:text &answer &key
+keyring 10 List 4 &answer
+keyring 10 Forget 5 name:text &answer
+keyring 10 Unlock 6 passphrase:bytes &answer
+keyring 10 Lock 7 &answer
+keyring 10 State 8 &answer
+keyring 10 Hibernate 9 salt:bytes8 &answer
+keyring 10 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 10 WaitUser 32 user:u32 &answer
+keyring 10 Seal 16 aad:bytes8 data:bytes &answer
+keyring 10 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 10 Sign 18 data:bytes &answer
+keyring 10 Public 19 &answer
+keyring 10 Derive 20 kind:u8 context:bytes &answer &key
+keyring 10 Describe 21 &answer
+keyring 10 SignBlock 22 context:text8 digest:bytes &answer
+keyring 10 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 10 Session 25 user:u32 password:bytes &answer &ring
+keyring 10 Rewrap 26 user:u32 password:bytes &answer
+keyring 10 Retire 27 user:u32 &answer
+keyring 10 TpmSeal 28 &answer
+keyring 10 TpmForget 29 &answer
+keyring 10 TpmUnlock 30 &answer
+keyring 10 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 10 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 10 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 10 Join 36 user:u32 &answer &ring
+keyring 10 Fresh 37 h:bytes &answer
+keyring 10 SignMemory 38 length:u64 &answer &memory
+keyring 10 WaitUnlocked 24 name:text8 &answer
+keyring 10 Answer reply status:u8 data:bytes

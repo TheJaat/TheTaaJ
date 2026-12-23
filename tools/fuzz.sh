@@ -245,6 +245,125 @@ eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 
 pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
 open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
+    bt_att)
+        # bt-att-1: whole discoveries of the keyboard, every PDU answered
+        # (0): with report IDs, a key typed (3: input report 1's handle,
+        # 13) and the LEDs written (7); on a link not yet secure, made
+        # authenticated half way (4); the boot keyboard only, the MTU 247.
+        python3 -I -c '
+import sys
+answer = bytes([0]) * 300
+key = bytes([3, 13, 8, 0, 0, 4, 0, 0, 0, 0, 0])
+leds = bytes([7, 1, 1, 2]) + bytes([0]) * 4
+open(sys.argv[1] + "/keyboard", "wb").write(bytes([1 | 2 | 4]) + answer + key + leds)
+open(sys.argv[1] + "/pairing", "wb").write(bytes([2 | 4]) + answer + bytes([4, 2]) + answer + key)
+open(sys.argv[1] + "/boot", "wb").write(bytes([1 | 2 << 3]) + answer + bytes([3, 18, 8, 0, 0, 5, 0, 0, 0, 0, 0]))' "$2"
+        ;;
+    bt_smp)
+        # bt-smp-1: whole pairings, the host the initiator with a display
+        # (yes/no) and MITM asked: with a keyboard (Passkey Entry, its
+        # user typing what is shown) and with a display (Numeric
+        # Comparison) - PDUs passed both ways (7, 0), the users answering
+        # (3), the link encrypted (4).
+        python3 -I -c '
+import sys
+both = bytes([7, 0]) * 8
+run = both * 3 + bytes([3, 0]) + both * 12 + bytes([3, 0]) + both * 8 + bytes([4]) + both * 2
+open(sys.argv[1] + "/passkey", "wb").write(bytes([0x80 | 2 << 4 | 1 << 1]) + run)
+open(sys.argv[1] + "/compare", "wb").write(bytes([0x80 | 4 << 4 | 1 << 1]) + run)
+open(sys.argv[1] + "/responder", "wb").write(bytes([0x81 | 1 << 4 | 2 << 1]) + bytes([0]) + run)' "$2"
+        ;;
+    bt_classic)
+        # bt-classic-1: pairing device 0 by a passkey shown here (link key
+        # request refused, I/O capabilities, the passkey shown, a type 8
+        # key, authenticated, AES-CCM, 16 bytes); then down, and back with
+        # the bond.
+        python3 -I -c '
+import sys
+pair = bytes([0x00, 0x01, 0, 0x05, 0, 0, 0x05, 1, 0, 0x05, 4, 4, 0x40, 0xE2, 1, 0, 0x05, 7, 17]) + bytes([0x4C] * 16) + bytes([8])
+pair += bytes([0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
+back = bytes([0x03, 0, 0x00, 0x01, 0, 0x05, 0, 0, 0x05, 8, 3, 0, 0, 0, 0x04, 0, 0, 2, 0x0C, 0, 0, 16])
+open(sys.argv[1] + "/pair", "wb").write(pair)
+open(sys.argv[1] + "/back", "wb").write(pair + back)
+# bt-classic-again-1: down, then the device pages this host, is taken,
+# asks for its key, encrypts (AES-CCM), 16 bytes: secured.
+again = bytes([0x03, 0, 0x0D, 0, 1, 0x01, 1, 0x05, 0, 0, 0x04, 1, 0, 2, 0x0C, 1, 0, 16])
+open(sys.argv[1] + "/again", "wb").write(pair + again)' "$2"
+        ;;
+    bt_hidp)
+        # bt-classic-hid-1: a keyboard with a descriptor on an
+        # authenticated link, its SDP answer in pieces of 32, every ask
+        # answered (zeros), then two reports; the boot protocol (no
+        # descriptor); Just Works; a virtual cable unplugged.
+        python3 -I -c '
+import sys
+answered = bytes(16)
+reports = bytes([6, 4, 6, 0])
+open(sys.argv[1] + "/report", "wb").write(bytes([0x2 | 0x4 | 0x10]) + answered + reports)
+open(sys.argv[1] + "/boot", "wb").write(bytes([0x2 | 0x10]) + answered + reports)
+open(sys.argv[1] + "/justworks", "wb").write(bytes([0x1 | 0x4]) + answered)
+open(sys.argv[1] + "/unplug", "wb").write(bytes([0x2 | 0x4 | 0x8]) + answered + bytes([6, 4, 0x41, 1, 0x15]) + reports)
+# bt-classic-again-1: a keyboard back opens control, then interrupt,
+# itself (its descriptor kept; then without one: the boot protocol).
+own = bytes([0x03, 1, 0, 0x03, 2, 1])
+open(sys.argv[1] + "/again", "wb").write(bytes([0x2 | 0x4 | 0x40]) + own + reports)
+open(sys.argv[1] + "/again-boot", "wb").write(bytes([0x2 | 0x40]) + own + bytes([0]) + reports)' "$2"
+        ;;
+    bt_bonds)
+        # bt-bond-1: tables as bonds.rs writes them - none; one Just
+        # Works bond; three (Numeric Comparison with an IRK and a random
+        # static identity, Passkey Entry with a public identity, Passkey
+        # typed by both); and (bt-keyring-1, version 2) two classic bonds
+        # beside one LE bond.
+        python3 -I -c '
+import sys
+def entry(peer, kind, flags, method, bits, ltk, irk=bytes(16), identity=bytes(7)):
+    return bytes(peer) + bytes([kind, flags, method, bits]) + bytes([ltk]) * 16 + irk + identity + bytes(7)
+def table(*entries, classic=()):
+    return b"TBB\x02" + bytes([len(entries), len(classic), 0, 0]) + b"".join(entries) + b"".join(classic)
+def classic_entry(peer, authenticated, key):
+    return bytes(peer) + bytes([authenticated, 0]) + bytes([key]) * 16
+open(sys.argv[1] + "/empty", "wb").write(table())
+one = entry([1, 2, 3, 4, 5, 0xC6], 1, 0x02, 0, 0, 0x11)
+open(sys.argv[1] + "/one", "wb").write(table(one))
+nc = entry([7, 7, 7, 7, 7, 0x47], 1, 0x0F, 1, 0, 0x22, bytes([0xA5]) * 16, bytes([9, 9, 9, 9, 9, 0xC9, 1]))
+pk = entry([8, 8, 8, 8, 8, 8], 0, 0x0B, 2, 1, 0x33, identity=bytes([5, 5, 5, 5, 5, 5, 0]))
+both = entry([6, 6, 6, 6, 6, 6], 0, 0x03, 2, 2, 0x44)
+open(sys.argv[1] + "/three", "wb").write(table(nc, pk, both))
+classic = (classic_entry([1, 1, 1, 1, 0x05, 0], 1, 0x4C), classic_entry([2, 2, 2, 2, 0x05, 0], 0, 0x5D))
+open(sys.argv[1] + "/classic", "wb").write(table(one, classic=classic))' "$2"
+        ;;
+    bt_le)
+        # bt-le-1: the user asks to pair with device 1 (0, its top bits
+        # 01), its link up as central (1), a bond from before for device
+        # 2 and its link encrypted; a connection that failed; time.
+        python3 -I -c '
+import sys
+pair = bytes([0x40, 0x41, 0x04 | 1])
+bond = bytes([0x8B, 1, 0x80, 0x81, 0x04 | 2, 0x04, 0x04 | 2])
+fail = bytes([0xC0, 0x02, 0x3E, 0x09, 40])
+open(sys.argv[1] + "/pair", "wb").write(pair + bytes([0x05, 1, 7, 2, 2, 0, 0x0D, 16, 0, 2]))
+open(sys.argv[1] + "/bond", "wb").write(bond)
+open(sys.argv[1] + "/fail", "wb").write(fail)
+# bt-hogp-1: a bond for device 2, watched for; it advertises, is
+# connected to and encrypted; goes; advertises at once, then after 6 s.
+back = bytes([0x8B, 1, 0x0C, 1, 0x8E, 1, 0x81, 0x04 | 2, 0x04, 0x04 | 2, 0x03, 2, 0x8E, 1, 0x09, 6, 0x8E, 1, 0x0D, 1, 0x0D, 0])
+open(sys.argv[1] + "/back", "wb").write(back)' "$2"
+        ;;
+    hid_report)
+        # bt-hogp-1: the HID specification's boot keyboard (63 bytes, and
+        # a Usage Page of no bytes to make 64: four sixteens), then two
+        # reports - Shift and A, then rollover.
+        python3 -I -c '
+import sys
+d = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08,
+    0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95,
+    0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xC0, 0x04])
+assert len(d) == 64
+reports = bytes([8, 0x02, 0, 0x04, 0, 0, 0, 0, 0, 8, 0, 0, 1, 1, 1, 1, 1, 1])
+open(sys.argv[1] + "/keyboard", "wb").write(bytes([4]) + d + reports)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;

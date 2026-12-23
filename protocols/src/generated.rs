@@ -2,6 +2,7 @@
 pub mod audit;
 pub mod block;
 pub mod bluetooth;
+pub mod bluetooth_admin;
 pub mod chooser;
 pub mod display;
 pub mod files;
