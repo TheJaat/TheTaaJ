@@ -236,7 +236,12 @@ fn main() -> i64 {
     // pastes, told to the client.
     let greeted = test.until(0, &|_, got| contains(got, b"Welcome to TheTaaJ") && contains(got, PROMPT));
     test.check(greeted, "no greeting and prompt from the shell");
-    test.check(contains(&test.client, b"\x1b[?2004h"), "the client was not told to bracket pastes");
+    // The shell writes its prompt and then switches pastes on, in two
+    // writes: the prompt can reach the client first (full test of
+    // m4-all-1, 2026-12-23, boot64-uefi-test: the switch came just after
+    // `until` had stopped at the prompt). So wait for it, as patiently.
+    let bracketed = test.until(0, &|_, got| contains(got, b"\x1b[?2004h"));
+    test.check(bracketed, "the client was not told to bracket pastes");
 
     // A line typed with a mistake rubbed out by DEL (a terminal's
     // Backspace): echoed by the shell's editor, run, its output with
