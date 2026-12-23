@@ -24,6 +24,8 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// Buffers as runs of slots in one area (K228 step 2).
+pub mod slots;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
 

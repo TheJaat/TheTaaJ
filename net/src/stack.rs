@@ -46,6 +46,12 @@ pub const FRAME_MAX: usize = 1514;
 /// TSO), and the longest such frame (abi::nic::SEGMENTED_MAX).
 pub const SEGMENT_MAX: usize = 16 * 1024;
 pub const SEGMENTED_MAX: usize = INNER_AT + tcp::HEADER + SEGMENT_MAX;
+/// The longest segment for a card that takes large ones (K228 step 2,
+/// `Offloads::large`; abi::nic::SEGMENTED_LARGE): 64 KiB less one,
+/// headers and all, under Linux's GSO limit - and the TCP data and
+/// options it has room for.
+pub const SEGMENTED_LARGE: usize = 64 * 1024 - 1;
+pub const SEGMENT_LARGE: usize = SEGMENTED_LARGE - INNER_AT - tcp::HEADER;
 const IP_AT: usize = ethernet::HEADER;
 const INNER_AT: usize = IP_AT + ipv4::HEADER;
 /// Where an IPv6 packet's payload starts (K36): its header is 20 bytes
@@ -290,6 +296,11 @@ pub struct Offloads {
     /// It cuts a TCP segment of up to SEGMENT_MAX bytes into frames
     /// (TSO). Only with `checksum`.
     pub segment: bool,
+    /// And segments of up to SEGMENT_LARGE (K228 step 2): one 64 KiB
+    /// segment where four of 16 KiB were - a quarter of the stack's
+    /// passes, records and card descriptors for the same bytes. Only
+    /// with `segment`.
+    pub large: bool,
 }
 
 /// Where frames go out.
@@ -528,7 +539,8 @@ pub struct Stack {
     neighbours: [Neighbour; NEIGHBOURS],
     held: [Held; HELD],
     /// The frame being built.
-    /// (Room for a segment the card cuts up, K58: SEGMENTED_MAX.)
+    /// (Room for a segment the card cuts up, K58: SEGMENTED_MAX, or
+    /// SEGMENTED_LARGE, K228 step 2.)
     out: Vec<u8>,
     /// Frames sent to this machine itself (K33), to be received as if
     /// from the card: `take_looped`. With each, whether its TCP checksum
@@ -582,7 +594,7 @@ impl Stack {
             neighbours: [Neighbour::Free; NEIGHBOURS],
             held: core::array::from_fn(|_| Held { used: false, next_hop: Ip::V4(Ipv4::NONE), on: 0, length: 0, frame: [0; FRAME_MAX], hint: None }),
             // (An IPv6 header is 20 bytes longer, K36.)
-            out: alloc::vec![0; SEGMENTED_MAX + ipv6::HEADER - ipv4::HEADER],
+            out: alloc::vec![0; SEGMENTED_LARGE + ipv6::HEADER - ipv4::HEADER],
             looped: alloc::collections::VecDeque::new(),
             identification: 0,
             counters: Counters::default(),
@@ -646,6 +658,11 @@ impl Stack {
         if let Some(slot) = self.offloads.get_mut(n) {
             *slot = offloads;
         }
+    }
+
+    /// What interface `n`'s card was last told it does itself (K58).
+    pub fn offloads_on(&self, n: usize) -> Offloads {
+        self.offloads.get(n).copied().unwrap_or_default()
     }
 
     /// What the card a packet to `to` leaves by does itself (K58): none
@@ -1865,18 +1882,26 @@ impl Stack {
             // To this machine itself (K203): a segment as long as for a
             // card that cuts them up, and not cut - nothing on the way
             // has a frame's limit - and not summed.
-            let (large, local) = self.connections[n].as_ref().map_or((false, false), |slot| {
+            let (large, card_large, local) = self.connections[n].as_ref().map_or((false, false, false), |slot| {
                 let offloads = self.offloads_to(slot.remote);
                 let local = matches!(self.route(slot.remote), Route::Local);
-                (offloads.segment && offloads.checksum || local, local)
+                let cuts = offloads.segment && offloads.checksum;
+                (cuts || local, cuts && offloads.large, local)
             });
             let Some(slot) = self.connections[n].as_mut() else { return };
             let again = slot.connection.retransmitted();
             // A segment the card cuts up may be SEGMENT_MAX long (K58);
             // else a frame's worth.
             slot.connection.allow_large(large);
-            // (Less the options' most, K35: the whole stays SEGMENTED_MAX.)
-            let room = if large { SEGMENT_MAX - tcp::OPTIONS_MAX } else { FRAME_MAX - data_at };
+            // (Less the options' most, K35: the whole stays SEGMENTED_MAX,
+            // or SEGMENTED_LARGE for a card that takes those, K228 step 2.)
+            let room = if card_large {
+                SEGMENT_LARGE - tcp::OPTIONS_MAX
+            } else if large {
+                SEGMENT_MAX - tcp::OPTIONS_MAX
+            } else {
+                FRAME_MAX - data_at
+            };
             let Some(out) = slot.connection.poll(now, &mut self.out[data_at..data_at + room]) else { break };
             // Options make the header longer than DATA_AT allows for
             // (K35): the data moves up behind it. (The connection made
@@ -2708,7 +2733,7 @@ mod tests {
         // A wire with only `send`: the default `send_hinted` finishes the
         // sum before it goes.
         let (mut stack, mut sink) = (stack(), Sink::default());
-        stack.set_offloads(Offloads { checksum: true, segment: false });
+        stack.set_offloads(Offloads { checksum: true, segment: false, large: false });
         stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut sink);
         sink.0.clear();
         stack.send_udp(5000, PEER, 53, b"question", 0, &mut sink);
@@ -2724,7 +2749,7 @@ mod tests {
     #[test]
     fn the_card_finishes_checksums_and_checks_them() {
         let (mut stack, mut card) = (stack(), Card::default());
-        stack.set_offloads(Offloads { checksum: true, segment: false });
+        stack.set_offloads(Offloads { checksum: true, segment: false, large: false });
         stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut card);
         card.0.clear();
         // A datagram, and a segment: each with only the pseudo-header's
@@ -3163,23 +3188,29 @@ mod tests {
         assert_eq!(stack.tcp(far).and_then(|connection| connection.failure()), Some(crate::tcp::Failure::Unreachable));
     }
 
-    #[test]
-    fn segments_the_card_cuts_up_carry_the_same_bytes() {
-        // A sends to B through a card that cuts segments (K58): what A
-        // hands it is cut here as a card would, and B gets every byte.
+    /// A sends to B through a card that cuts segments (K58) - large ones
+    /// if `large` (K228 step 2): what A hands it is cut here as a card
+    /// would, and B gets every byte. The longest frame A handed the card.
+    fn through_a_card_that_cuts(large: bool) -> usize {
         let config = |mac, address| Config { mac, address, prefix: 24, gateway: Ipv4::NONE };
         let (mut a, mut b) = (Stack::new(config(OUR_MAC, OURS)), Stack::new(config(PEER_MAC, PEER)));
-        a.set_offloads(Offloads { checksum: true, segment: true });
+        a.set_offloads(Offloads { checksum: true, segment: true, large });
         assert!(b.tcp_listen(80));
         let (mut card, mut to_a) = (Card::default(), Sink::default());
-        let there: Vec<u8> = (0..200_000u32).map(|n| (n * 7 + n / 251) as u8).collect();
+        let there: Vec<u8> = (0..if large { 2_000_000u32 } else { 200_000 }).map(|n| (n * 7 + n / 251) as u8).collect();
         let n = a.tcp_connect(49152, PEER, 80, 0, &mut card).unwrap();
         let (mut m, mut written, mut got) = (None, 0, Vec::new());
         let (mut longest, mut cut) = (0, 0);
-        let mut piece = [0u8; 4096];
+        // (Read as fast as a program would, so the windows open wide.)
+        let mut piece = std::vec![0u8; if large { 256 * 1024 } else { 4096 }];
         for now in (0..20_000).step_by(10) {
             for (frame, hint) in core::mem::take(&mut card.0) {
                 longest = longest.max(frame.len());
+                // The IPv4 header's length is the frame's (a u16: never
+                // cut short by a segment past 64 KiB).
+                if frame.len() > FRAME_MAX {
+                    assert_eq!(usize::from(u16::from_be_bytes([frame[IP_AT + 2], frame[IP_AT + 3]])), frame.len() - IP_AT);
+                }
                 let frames = match hint {
                     Some(hint) if hint.segment != 0 => {
                         cut += 1;
@@ -3219,8 +3250,56 @@ mod tests {
         }
         assert!(got == there, "{} of {}", got.len(), there.len());
         assert!(cut > 0 && longest > FRAME_MAX, "no segment was given to the card to cut ({cut}, the longest {longest})");
-        assert!(longest <= SEGMENTED_MAX);
         assert_eq!(a.counters().segments_again, 0, "nothing was lost: nothing sent twice");
+        longest
+    }
+
+    #[test]
+    fn segments_the_card_cuts_up_carry_the_same_bytes() {
+        let longest = through_a_card_that_cuts(false);
+        assert!(longest <= SEGMENTED_MAX, "{longest}");
+    }
+
+    #[test]
+    fn large_segments_for_a_card_that_takes_them_carry_the_same_bytes() {
+        // K228 step 2: longer than SEGMENTED_MAX, never past SEGMENTED_LARGE.
+        let longest = through_a_card_that_cuts(true);
+        assert!(longest > SEGMENTED_MAX && longest <= SEGMENTED_LARGE, "{longest}");
+    }
+
+    #[test]
+    fn large_alone_cuts_nothing() {
+        // `large` alone cuts nothing: the frames stay a frame long.
+        let config = |mac, address| Config { mac, address, prefix: 24, gateway: Ipv4::NONE };
+        let (mut a, mut b) = (Stack::new(config(OUR_MAC, OURS)), Stack::new(config(PEER_MAC, PEER)));
+        a.set_offloads(Offloads { checksum: true, segment: false, large: true });
+        assert_eq!(a.offloads_on(0), Offloads { checksum: true, segment: false, large: true });
+        assert_eq!(a.offloads_on(5), Offloads::default(), "no such interface: nothing");
+        assert!(b.tcp_listen(80));
+        let (mut card, mut to_a) = (Card::default(), Sink::default());
+        let n = a.tcp_connect(49152, PEER, 80, 0, &mut card).unwrap();
+        let there = std::vec![7u8; 100_000];
+        let mut written = 0;
+        for now in (0..5_000).step_by(10) {
+            for (frame, hint) in core::mem::take(&mut card.0) {
+                assert!(frame.len() <= FRAME_MAX && hint.is_none_or(|hint| hint.segment == 0), "{} bytes", frame.len());
+                let mut frame = frame;
+                if let Some(hint) = hint {
+                    hint.finish(&mut frame);
+                }
+                b.receive(&frame, now, &mut to_a);
+            }
+            for frame in core::mem::take(&mut to_a.0) {
+                a.receive(&frame, now, &mut card);
+            }
+            a.tick(now, &mut card, &mut |_| {});
+            b.tick(now, &mut to_a, &mut |_| {});
+            written += a.tcp_write(n, &there[written..], now, &mut card);
+            if let Some((m, _, _)) = b.tcp_accept(80) {
+                let _ = m;
+            }
+        }
+        assert!(written > 0);
     }
 
     #[test]
@@ -3553,10 +3632,10 @@ mod tests {
         // adapter that does nothing of the sort; a second card's offloads
         // once were the first's.
         let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
-        stack.set_offloads(Offloads { checksum: true, segment: true });
+        stack.set_offloads(Offloads { checksum: true, segment: true, large: false });
         let usb = stack.add_interface(Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: Ipv4::NONE }).unwrap();
         let mut cards = HintedCards::default();
-        let mut answer = |stack: &mut Stack, on: usize, mac: Mac, ip: Ipv4, ours: Ipv4| {
+        let answer = |stack: &mut Stack, on: usize, mac: Mac, ip: Ipv4, ours: Ipv4| {
             let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
             ethernet::write(&mut frame, EVERYONE, mac, ethernet::TYPE_ARP);
             arp::Packet { operation: arp::REPLY, sender_mac: mac, sender_ip: ip, target_mac: [0; 6], target_ip: ours }.write(&mut frame[ethernet::HEADER..]);
@@ -3568,7 +3647,7 @@ mod tests {
         stack.send_udp(5000, SECOND_PEER, 53, b"to the second", 0, &mut cards);
         assert_eq!(cards.0, alloc::vec![(0, true), (usb, false)], "the hint to the card that finishes the sum only");
         // Told what the adapter does: then it too.
-        stack.set_offloads_on(usb, Offloads { checksum: true, segment: false });
+        stack.set_offloads_on(usb, Offloads { checksum: true, segment: false, large: false });
         cards.0.clear();
         stack.send_udp(5000, SECOND_PEER, 53, b"again", 0, &mut cards);
         assert_eq!(cards.0, alloc::vec![(usb, true)]);
@@ -3578,7 +3657,7 @@ mod tests {
         cards.0.clear();
         stack.send_udp(5000, SECOND_PEER, 53, b"new card", 0, &mut cards);
         assert_eq!(cards.0, alloc::vec![(usb, false)]);
-        stack.set_offloads_on(9, Offloads { checksum: true, segment: true });
+        stack.set_offloads_on(9, Offloads { checksum: true, segment: true, large: false });
     }
 
     #[test]
@@ -3688,10 +3767,21 @@ mod tests {
 
     #[test]
     fn tcp_through_loopback_goes_in_long_segments() {
+        through_loopback(false);
+    }
+
+    #[test]
+    fn a_card_that_takes_large_segments_leaves_loopback_as_it_was() {
+        // K228 step 2: `large` is the card's; to itself SEGMENTED_MAX still.
+        through_loopback(true);
+    }
+
+    fn through_loopback(large: bool) {
         // K203: to itself, a segment is not held to a frame - the card's
         // limit - but as long as one a card would cut up; the bytes all
         // come, in order, whatever the reader takes at a time.
         let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        stack.set_offloads(Offloads { checksum: large, segment: large, large });
         let mut cards = Cards::default();
         assert!(stack.tcp_listen(9000));
         let a = stack.tcp_connect(40000, Ipv4([127, 0, 0, 1]), 9000, 0, &mut cards).unwrap();

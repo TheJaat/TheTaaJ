@@ -502,6 +502,10 @@ struct Service {
     /// look again.
     link_up: [bool; CARDS_MAX],
     link_look: u64,
+    /// What each card's INFO said it does itself (K58's OFFLOAD_ bits):
+    /// its offloads told the stack again when its driver is replaced,
+    /// as large segments go only through the rings (K228 step 2).
+    offered: [u8; CARDS_MAX],
     /// Frames from each card (K209: `netinfo`'s frames in); the frames
     /// out are each Nic's own count.
     frames_in: [u64; CARDS_MAX],
@@ -572,6 +576,18 @@ impl Service {
 const LINK_LOOK: u64 = 100;
 /// Cards at most (K57): "nic", "nic.2", and a USB adapter (net-usb-1).
 const CARDS_MAX: usize = 3;
+
+// The stack's longest segment for a card and the driver's agree (K228).
+const _: () = assert!(net::stack::SEGMENTED_LARGE == abi::nic::SEGMENTED_LARGE && net::stack::SEGMENTED_MAX == abi::nic::SEGMENTED_MAX);
+
+/// What the stack may leave to a card (K58) whose INFO said `offered`:
+/// the checksums, segments to cut up, and those of up to 64 KiB only if
+/// its frames go through the rings (K228 step 2, `Nic::takes_large`).
+fn offloads_of(card: &Nic, offered: u8) -> Offloads {
+    let checksum = offered & abi::nic::OFFLOAD_CHECKSUM != 0;
+    let segment = checksum && offered & abi::nic::OFFLOAD_SEGMENT != 0;
+    Offloads { checksum, segment, large: segment && card.takes_large(offered) }
+}
 /// The second card's frames, on the port (K57).
 const KEY_FRAMES_2: u64 = 3;
 /// The third's (net-usb-1).
@@ -2023,6 +2039,7 @@ fn main() -> i64 {
         system: taaj::startup_handle(3),
         time: None,
         link_up: [described.is_some_and(|described| described.link_up), false, false],
+        offered: [described.map_or(0, |described| described.offloads), 0, 0],
         frames_in: [0; CARDS_MAX],
         loss: 0,
         dice: taaj::ticks() | 1,
@@ -2056,12 +2073,15 @@ fn main() -> i64 {
     // The sockets and listeners the last process had (K59).
     service.take_back();
     // What the card does, the stack leaves to it (K58).
-    let checksum = offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
-    service.stack.set_offloads(Offloads { checksum, segment: checksum && offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
+    if let Some(first) = card.first() {
+        service.stack.set_offloads(offloads_of(first, offloads));
+    }
     if offloads != 0 {
         let does = [(abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"), (abi::nic::OFFLOAD_CHECKED, "checks them"), (abi::nic::OFFLOAD_SEGMENT, "cuts segments")];
         let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();
-        println!("[net] the card {}", said.join(", "));
+        // (Of up to 64 KiB through the rings, K228 step 2.)
+        let large = service.stack.offloads_on(0).large;
+        println!("[net] the card {}{}", said.join(", "), if large { " of up to 64 KiB" } else { "" });
     }
 
     // An address (K30): the network's, or the fixed one - once there is
@@ -2108,12 +2128,15 @@ fn main() -> i64 {
         let mut second = Nic::new(second);
         if let Ok(info) = second.info() {
             let mut listened = listen(&mut second);
+            let offloads = offloads_of(&second, info.offloads);
             card.push(second);
             service.link_up[1] = info.link_up;
             let on = service.stack.add_interface(Config { mac: info.address, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }).unwrap_or(1);
             // What it does itself (K58): its own, not the first card's.
-            let checksum = info.offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
-            service.stack.set_offloads_on(on, Offloads { checksum, segment: checksum && info.offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
+            service.stack.set_offloads_on(on, offloads);
+            if let Some(offered) = service.offered.get_mut(on) {
+                *offered = info.offloads;
+            }
             let lease = service.ask_dhcp(&mut card, on, &mut listened);
             frames.push(Some(listened));
             if let Some(lease) = lease {
@@ -2286,6 +2309,10 @@ fn main() -> i64 {
                         // another: ask that one.
                         Err(_) => {
                             frames[on] = Some(listen(&mut card[on]));
+                            // Its offloads again: large segments only if
+                            // the new driver took the rings (K228 step 2).
+                            let offered = service.offered.get(on).copied().unwrap_or(0);
+                            service.stack.set_offloads_on(on, offloads_of(&card[on], offered));
                             println!("[net] the card's driver was replaced: listening to the new one");
                             // (Which knows none of the groups.)
                             service.groups_told = None;

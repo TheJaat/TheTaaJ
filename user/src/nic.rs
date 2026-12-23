@@ -26,7 +26,7 @@ use crate::{Error, Handle};
 // The driver's layout and the ring crate's agree.
 const _: () = assert!(nic::RING_HEADER == ring::HEADER);
 const _: () = assert!(nic::RING_OUT + ring::size(nic::RING_CAPACITY) == nic::RING_MEMORY);
-const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_MAX);
+const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_LARGE);
 
 /// The rings' memory, mapped here: unmapped when the last of the two
 /// sides of this program (the `Nic`, the `Frames`) lets go of it.
@@ -291,14 +291,25 @@ impl Nic {
 
     /// As `send`, with a HINT for the card (K58): its checksum is the
     /// card's to finish, and perhaps the segment (up to SEGMENTED_MAX
-    /// bytes then) the card's to cut up - only what `info` says the card
-    /// does.
+    /// bytes then - or SEGMENTED_LARGE through the rings, K228 step 2:
+    /// `takes_large`) the card's to cut up - only what `info` says the
+    /// card does.
     pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
         let sent = self.push(frame, hint);
         if sent.is_ok() {
             self.sent += 1;
         }
         sent
+    }
+
+    /// Whether a segment of up to SEGMENTED_LARGE bytes may be sent to
+    /// this card (K228 step 2): its `offloads` (from `info`) say it takes
+    /// them, and frames go to it through the rings - through messages a
+    /// segment stays SEGMENTED_MAX, and a driver started again may not
+    /// have taken the rings.
+    pub fn takes_large(&self, offloads: u8) -> bool {
+        let segments = nic::OFFLOAD_SEGMENT | nic::OFFLOAD_SEGMENT_LARGE;
+        self.out.is_some() && offloads & segments == segments
     }
 
     /// The frames handed to the driver so far (K209: what `netinfo`
@@ -332,6 +343,11 @@ impl Nic {
                 // to again.
                 Err(ring::Error::Broken) => Err(Error::PeerClosed),
             };
+        }
+        // Longer than a driver takes in messages: refused before any
+        // piece goes (K228 step 2: only the rings carry SEGMENTED_LARGE).
+        if frame.len() > nic::SEGMENTED_MAX {
+            return Err(Error::InvalidArgument);
         }
         if self.torn {
             crate::send(self.requests, &[nic::DROP], &[])?;

@@ -67,7 +67,8 @@ pub trait Card {
     }
     /// As `send`, with a HINT (K58): the checksum the card is to finish,
     /// and perhaps the segment it is to cut up (a frame of up to
-    /// SEGMENTED_MAX then). A card that cannot: the checksum finished
+    /// SEGMENTED_MAX then, or SEGMENTED_LARGE through the rings to a card
+    /// that says OFFLOAD_SEGMENT_LARGE). A card that cannot: the checksum finished
     /// here, in software, and a segment refused - the client was told
     /// what the card does, and should not have sent one.
     fn send_hinted(&mut self, frame: &[u8], hint: Hint) -> bool {
@@ -447,7 +448,10 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         listeners: Listeners::new(),
         rings: core::array::from_fn(|_| None),
         outgoing: Assembler::new(),
-        from_ring: alloc::vec![0; Hint::SIZE + nic::SEGMENTED_MAX],
+        // A card that takes segments of SEGMENTED_LARGE through the
+        // rings (K228 step 2) reads them whole; others SEGMENTED_MAX (a
+        // longer record is refused, as ring::Error::TooLong).
+        from_ring: alloc::vec![0; Hint::SIZE + if card.offloads() & nic::OFFLOAD_SEGMENT_LARGE != 0 { nic::SEGMENTED_LARGE } else { nic::SEGMENTED_MAX }],
         crash_in: 0,
         groups: alloc::vec::Vec::new(),
     };

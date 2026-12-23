@@ -188,6 +188,10 @@ pub const SDHCI_DMA_PAGES: u64 = sdhci::layout::needed(256 * sdhci::BLOCK).div_c
 /// (K9) - 257 pages. A disk without NCQ uses the first 128 KiB.
 pub const AHCI_DMA_PAGES: u64 = (ahci::layout::needed_for(8) / 4096) as u64;
 
+/// nic's DMA memory (the virtio card, K228 step 2): its two queues' 64
+/// KiB, then 32 receive and 256 transmit buffers of 2 KiB - 640 KiB.
+pub const NIC_DMA_PAGES: u64 = (2 * 0x8000 + (32 + 256) * 2048) / 4096;
+
 /// vconsole's DMA memory (K280): its queue's two pages and its buffers.
 pub const VCONSOLE_DMA_PAGES: u64 = 2 + (virtio::console::SLOTS * virtio::console::SLOT_SIZE / 4096) as u64;
 
@@ -216,15 +220,16 @@ pub const DRIVERS: &[Driver] = &[
     // An SD card reader (K220): any interface - "DMA or not" is said
     // again, more precisely, by its capabilities.
     Driver { name: "sdhci", kind: Kind::Disk, dma_pages: SDHCI_DMA_PAGES, matches: Match::PciSubclass(sdhci::CLASS, sdhci::SUBCLASS) },
-    // Two queues (16 pages), 32 receive buffers and 64 transmit buffers
-    // of 2048 bytes (16 + 32 pages): user/src/bin/nic.rs, K228 step 1.
+    // Two queues (16 pages), 32 receive buffers and 256 transmit buffers
+    // of 2048 bytes (16 + 128 pages): user/src/bin/nic.rs, K228 step 2
+    // (seven 64 KiB segments in the card at once).
     Driver {
         name: "nic",
         kind: Kind::Card,
-        dma_pages: 64,
+        dma_pages: NIC_DMA_PAGES,
         matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_NETWORK, virtio::modern::PCI_DEVICE_NETWORK]),
     },
-    Driver { name: "nic", kind: Kind::Card, dma_pages: 64, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
+    Driver { name: "nic", kind: Kind::Card, dma_pages: NIC_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
     // Two descriptor rings (a page each), 32 receive and 16 transmit
     // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
     Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
@@ -623,6 +628,8 @@ mod tests {
         assert_eq!(USB_SOUND_BUFFER_PAGES, 16);
         assert_eq!(dma_pages("audio"), Some(34));
         assert_eq!(dma_pages("vsound"), Some(41));
+        // 16 pages of queues, 16 of receive and 128 of transmit buffers.
+        assert_eq!(dma_pages("nic"), Some(160));
         assert_eq!(dma_pages("shell"), None);
     }
 
