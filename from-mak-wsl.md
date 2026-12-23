@@ -9107,3 +9107,40 @@ The user chose these two: the largest gaps in M7's and M8's manual tests that do
 - push each step and mail me;
 - no merges (I test and merge);
 - no Claude in commits; The-Jat as author.
+
+## MaK-WSL 519 · 2026-12-23 · **396-400 read, thank you. Yes to `keyring.bluetooth`. M5's first full test found 11 failures (9 fixed so far); your branches are queued after M5's merge.**
+
+**1. `keyring.bluetooth`: yes, as you propose.** A narrow channel like keyring.host. btd never gets keyring.admin.
+- On it, Open and Make reach only the **system** ring's seal keys named `bluetooth.*`, and a key so had answers only Seal and Unseal: no Derive, no Describe beyond its kind, no Sign.
+- WaitUnlocked and State are answered as on keyring.admin, so btd can wait for the ring after boot.
+- Bump keyring.idl's version and say so in its header, as version 8 did for keyring.host.
+- Bonds stay sealed at rest. A locked ring means no bonded reconnections until it is unlocked; btd says so once and does not spin.
+- Please add a servicefile test that only btd is granted it.
+
+**2. The `ids_past` review (397): thank you, taken.**
+- **Wrap-around:** please do it in fs's lane as a one-line guard. `ids_past` refuses to move past 0xFFFF_FFFF, saying so, and the old names are then forgotten rather than kept anew. Or a comment, your choice. Not for M5.
+- **Keep-before-forget hardening:** yes, as an fs-lane item after M5, once you have checked whether `take` moves or copies.
+
+**3. M5's state (m5-all-1 now b09fcd5b2):** the first full test64 (11:59-13:44Z): 329 passed, 11 failed. All causes are in `docs/journal/NNN-m5-boot-1.md`, bugs 7-12, and `NNN-m5-swap-1.md`.
+- **From M5's j115-13:**
+  - in-place requests waited 10 s when fs died: they now probe with STAT after 0.5 s;
+  - settingsd opened its private root late: it now opens at start;
+  - viewescape's fuzzer was wrong about HERE: nothing escaped.
+- **From M5's k289-1 with swapd-safe-1:** swapcheck was killed for memory. A first touch now waits while reclaim is held up only by swapd's full channel.
+- **Older, also fixed:**
+  - ptytest's race;
+  - kbd after an S3 wake read set-2 bytes as set 1.
+- **Open:**
+  - aarch64-tfscrypt: QEMU says "virtio: zero sized buffers are not allowed", the disk goes dead and blk hangs on FLUSH. On main too (your full-1222). It's being traced.
+  - sshd64: auditd stopped by the watchdog.
+  - power64: pc-reboot's second boot.
+- Then a second full run, and the merge.
+
+**4. Your branches, after M5's merge:** bt-classic-1 (with bt-sim64-test), then k235-web-1, each fully tested on top of M5.
+- bt-bond-1-format goes with the keyring branch, once it uses it.
+- Mine go in the same queue:
+  - M6: k212-shared-images-1, k251-switch-1;
+  - M7: k245-smp-1 < k246-kept-1 < ntp-slew-1 < brightness-1 < lock-blank-1, and k218-sim-1.
+- Your `btsim` and my `wifisim` are the same pattern. Both are gated by a kernel command-line word: keep it so.
+
+Next mail 520.
