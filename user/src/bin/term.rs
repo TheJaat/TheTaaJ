@@ -594,9 +594,20 @@ struct Search {
     /// (term-find-count-1): counted again after each find - a key typed,
     /// Enter, Up or Down - for the bar's "3 of 12". None before anything
     /// is looked for. Output that arrives while the bar is open is
-    /// counted at the next key.
+    /// counted again RECOUNT_WAIT after it (k274-fold-1; at the next key
+    /// before).
     count: Option<console::Count>,
+    /// When the count is next to be counted again, if output came since
+    /// (k274-fold-1).
+    recount_due: Option<u64>,
 }
+
+/// How long after output arrives the find bar's count is counted again
+/// (k274-fold-1): a tenth of a second, so that a flood of output while
+/// the bar is open costs a count ten times a second, not one a piece -
+/// and the last of it is counted all the same, at the terminal's wait's
+/// deadline.
+const RECOUNT_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
 
 /// How much of the query fits on the search's bar.
 const QUERY_MAX: usize = 64;
@@ -1871,6 +1882,8 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             }
         }
         let deadline = if kept_dirty && kept.is_some() { deadline.min(kept_saved + KEPT_EVERY) } else { deadline };
+        // A find bar's count to be counted again (k274-fold-1).
+        let deadline = panes.iter().filter_map(|pane| pane.search.as_ref()?.recount_due).fold(deadline, u64::min);
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
@@ -1938,7 +1951,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 // Whether this pane's tab is shown (term-tabs-1): if not,
                 // what it writes marks the tab in the bar.
                 let hidden = !tabs[current].contains(p);
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, unseen, .. } = &mut panes[p];
+                let Pane { grid, keys, discipline, shell_keys, view, selection, search, place: pane_place, title, directory, unseen, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1954,7 +1967,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *view = View::default();
                             *selection = Selection::default();
                         }
+                        let before = (grid.scrolls(), grid.history_len(), grid.alternate());
                         grid.write_all(bytes, &mut |_| {});
+                        // The find bar open (k274-fold-1): its match kept
+                        // on its text as a full history drops its oldest
+                        // lines, and its count counted again soon.
+                        if let Some(open) = search.as_mut().filter(|open| open.count.is_some()) {
+                            let moved = gui::terminal::TextMoved {
+                                scrolls: (before.0, grid.scrolls()),
+                                history: (before.1, grid.history_len()),
+                                alternate: (before.2, grid.alternate()),
+                            };
+                            open.found = gui::terminal::found_after_output(open.found, moved);
+                            open.recount_due.get_or_insert(taaj::ticks() + RECOUNT_WAIT);
+                        }
                         // Written in a tab not shown (term-tabs-1): the
                         // tab marked - one repaint when it first writes,
                         // none for the rest of a flood.
@@ -2809,6 +2835,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
         }
+        // The find bars whose count is due (k274-fold-1): counted again,
+        // drawn with the pane below. Not logged: output may come ten
+        // times a second.
+        let now = taaj::ticks();
+        for pane in panes.iter_mut() {
+            let Pane { grid, search, .. } = pane;
+            if let Some(open) = search.as_mut().filter(|open| open.recount_due.is_some_and(|due| now >= due)) {
+                open.recount_due = None;
+                open.count = Some(grid.count(&open.query, open.found, gui::terminal::FIND_COUNT_MAX));
+            }
+        }
         if repaint {
             paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
             if wrote > 0 {
@@ -3020,6 +3057,8 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
 /// the view moved to it, and it selected. Said in the log, for the
 /// tests and for whoever reads it.
 fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
+    // Counted here, whatever output came before the key (k274-fold-1).
+    search.recount_due = None;
     if search.query.is_empty() {
         search.missed = false;
         search.count = None;

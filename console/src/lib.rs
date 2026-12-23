@@ -760,6 +760,52 @@ impl History {
     }
 }
 
+/// A character as the search compares it whatever its case (K274,
+/// k274-fold-1): Unicode's simple case folding - CaseFolding.txt's C and
+/// S mappings, one character to one, so that a match still covers a cell
+/// a character. Mostly a letter's lowercase (`char::to_lowercase`, when
+/// it is one character); and the lowercase letters that fold to another
+/// lowercase one: the Greek final sigma and symbol forms, the micro
+/// sign, the long s,
+/// the Cyrillic old forms (U+1C80-1C88), the iota subscript. A letter
+/// whose lowercase is two characters (U+0130, I with a dot) is itself;
+/// so is "ß" against "ss" (full folding, which changes a match's length)
+/// and Turkish's dotless i (a language's own rule, not Unicode's).
+pub fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    match c {
+        '\u{3C2}' => '\u{3C3}',             // ς → σ
+        '\u{3D0}' => '\u{3B2}',             // ϐ → β
+        '\u{3D1}' => '\u{3B8}',             // ϑ → θ
+        '\u{3D5}' => '\u{3C6}',             // ϕ → φ
+        '\u{3D6}' => '\u{3C0}',             // ϖ → π
+        '\u{3F0}' => '\u{3BA}',             // ϰ → κ
+        '\u{3F1}' => '\u{3C1}',             // ϱ → ρ
+        '\u{3F5}' => '\u{3B5}',             // ϵ → ε
+        '\u{17F}' => 's',                    // ſ → s
+        '\u{B5}' => '\u{3BC}',              // the micro sign → μ
+        '\u{1E9B}' => '\u{1E61}',           // ẛ → ṡ
+        '\u{345}' | '\u{1FBE}' => '\u{3B9}', // iota subscript → ι
+        '\u{1C80}' => '\u{432}',
+        '\u{1C81}' => '\u{434}',
+        '\u{1C82}' => '\u{43E}',
+        '\u{1C83}' => '\u{441}',
+        '\u{1C84}' | '\u{1C85}' => '\u{442}',
+        '\u{1C86}' => '\u{44A}',
+        '\u{1C87}' => '\u{463}',
+        '\u{1C88}' => '\u{A64B}',
+        _ => {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) => l,
+                _ => c,
+            }
+        }
+    }
+}
+
 /// `ESC [ row ; column R`, the answer to CSI 6 n (term-6), into `out`: its
 /// length.
 /// `value` in decimal digits, written at the end of `buffer`: the
@@ -2088,7 +2134,7 @@ impl Grid {
     }
 
     /// Whether `needle` is at `column` of line `line`, running on across
-    /// a wrap - ASCII's letters matched whatever their case.
+    /// a wrap - letters matched whatever their case (`fold`).
     fn matches_at(&self, needle: &[char], line: usize, column: usize) -> bool {
         self.match_at(needle, line, column).is_some()
     }
@@ -2114,7 +2160,7 @@ impl Grid {
     /// `column` is a wide character's second cell (no match starts in
     /// the middle of a character).
     fn match_at(&self, needle: &[char], line: usize, column: usize) -> Option<usize> {
-        let same = |a: char, b: char| a.eq_ignore_ascii_case(&b);
+        let same = |a: char, b: char| a == b || fold(a) == fold(b);
         let mut cells = 0;
         for &c in needle {
             let (l, at) = self.walk(line, column + cells)?;
@@ -2185,7 +2231,8 @@ impl Grid {
     /// Where `needle` is next found (K274): the line (`lines`) and column
     /// it starts at, searching from just before `from` towards the
     /// oldest text (`older`), or from just after it towards the newest -
-    /// ASCII's letters matched whatever their case. A `from` past the
+    /// letters matched whatever their case, in every script (`fold`,
+    /// k274-fold-1; ASCII's only before). A `from` past the
     /// last line starts at the very end; a `from` column of usize::MAX
     /// going on starts at its line's first column. A match may run across
     /// a wrap into the next line where a line goes on (a line longer than
@@ -3899,6 +3946,32 @@ mod tests {
         // Nothing, or more than a line that ends, is never found.
         assert_eq!(g.find(&[], (0, 0), false), None);
         assert_eq!(g.find(&['x'; 13], (0, 0), false), None);
+    }
+
+    #[test]
+    fn a_search_matches_every_scripts_letters_whatever_their_case() {
+        // k274-fold-1: Unicode's simple case folding, not ASCII's alone.
+        let mut g = grid(40, 4);
+        write(&mut g, "ΟΔΥΣΣΕΥΣ Привет Straße\r\nKelvin ſun ǅemal Ꭰ\r\nİstanbul");
+        let find = |g: &Grid, text: &str| g.find(&text.chars().collect::<Vec<_>>(), (usize::MAX, 0), true);
+        assert_eq!(find(&g, "οδυσσευς"), Some((0, 0)), "Greek, the final sigma too");
+        assert_eq!(find(&g, "ПРИВЕТ"), Some((0, 9)), "Cyrillic");
+        assert_eq!(find(&g, "STRASSE"), None, "ß is not ss: that would change a match's length");
+        assert_eq!(find(&g, "STRAẞE"), Some((0, 16)), "capital sharp s folds to ß");
+        assert_eq!(find(&g, "\u{212A}ELVIN"), Some((1, 0)), "the Kelvin sign is a K");
+        assert_eq!(find(&g, "SUN"), Some((1, 7)), "the long s is an s");
+        assert_eq!(fold('\u{B5}'), fold('Μ'), "the micro sign is a mu");
+        assert_eq!(find(&g, "ǄEMAL"), Some((1, 11)), "a titlecase digraph");
+        assert_eq!(find(&g, "ꭰ"), Some((1, 17)), "Cherokee's small letters fold to its capitals");
+        assert_eq!(find(&g, "istanbul"), None, "İ folds to two characters: itself");
+        assert_eq!(find(&g, "İSTANBUL"), Some((2, 0)));
+        // Every character folds to one that folds to itself: the fold is
+        // stable, so either side of a comparison may be folded first.
+        for c in (0..0x3_0000u32).filter_map(char::from_u32) {
+            assert_eq!(fold(fold(c)), fold(c), "{c:?} ({:#x})", u32::from(c));
+        }
+        // The count (term-find-count-1) agrees with the search.
+        assert_eq!(g.count(&"σ".chars().collect::<Vec<_>>(), None, 100).total, 3);
     }
 
     /// K274: a long line the width wrapped is searched as one - from the

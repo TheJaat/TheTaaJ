@@ -1094,8 +1094,65 @@ pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool)
     text
 }
 
+/// What happened to a grid's text while output was written into it
+/// (k274-fold-1): read before and after, to keep the find bar's match on
+/// the same text as the oldest lines of a full history are dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMoved {
+    /// `console::Grid::scrolls` before and after.
+    pub scrolls: (u32, u32),
+    /// `console::Grid::history_len` before and after.
+    pub history: (usize, usize),
+    /// `console::Grid::alternate` before and after.
+    pub alternate: (bool, bool),
+}
+
+/// The search's found match (a line of `console::Grid::lines`, a
+/// column) after output moved the text (k274-fold-1). Lines are counted
+/// from the oldest kept: each row the main screen scrolled into a full
+/// history drops the oldest, and every line's number falls by one. The
+/// match is kept on its text as long as that text is kept; None if it
+/// was dropped, or if what happened cannot be told (the history emptied
+/// or wrapped again, the alternate screen in or out - scrolls there
+/// push nothing into the history). Untrusted only as a grid's counts
+/// are: any numbers give an answer, never a panic.
+pub fn found_after_output(found: Option<(usize, usize)>, moved: TextMoved) -> Option<(usize, usize)> {
+    let (line, column) = found?;
+    let (before, after) = moved.history;
+    if moved.alternate != (false, false) || after < before {
+        return None;
+    }
+    let pushed = moved.scrolls.1.wrapping_sub(moved.scrolls.0) as usize;
+    let dropped = pushed.saturating_sub(after - before);
+    Some((line.checked_sub(dropped)?, column))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_found_match_stays_on_its_text_as_output_arrives() {
+        use super::{found_after_output, TextMoved};
+        let moved = |scrolls: (u32, u32), history: (usize, usize)| TextMoved { scrolls, history, alternate: (false, false) };
+        // History not full: every row scrolled is kept, no line moves.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (100, 104))), Some((10, 3)));
+        // Full: four rows in, four of the oldest out.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (5000, 5000))), Some((6, 3)));
+        // Two kept, then two dropped (the history filled on the way).
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 4), (4998, 5000))), Some((8, 3)));
+        // The match's own text dropped.
+        assert_eq!(found_after_output(Some((3, 0)), moved((0, 4), (5000, 5000))), None);
+        // The count wrapped round u32: still four.
+        assert_eq!(found_after_output(Some((10, 3)), moved((u32::MAX - 1, 2), (5000, 5000))), Some((6, 3)));
+        // Emptied (CSI 3 J) or wrapped again: not to be told.
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 0), (5000, 12))), None);
+        // The alternate screen: its scrolls push nothing.
+        let full_screen = TextMoved { scrolls: (0, 50), history: (5000, 5000), alternate: (true, true) };
+        assert_eq!(found_after_output(Some((100, 3)), full_screen), None);
+        let left = TextMoved { alternate: (true, false), ..full_screen };
+        assert_eq!(found_after_output(Some((100, 3)), left), None, "nor leaving it");
+        assert_eq!(found_after_output(None, moved((0, 1), (1, 2))), None);
+    }
+
     #[test]
     fn the_find_bar_says_which_match_of_how_many() {
         // term-find-count-1 (K274).
