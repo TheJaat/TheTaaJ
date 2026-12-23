@@ -1987,7 +1987,9 @@ impl Grid {
     /// the history) - how many of its cells are its text: a wrapped row
     /// keeps its blanks, they are text in the middle of its line. None
     /// for a line that ends (and for the last line, which has no next).
-    fn goes_on(&self, line: usize) -> Option<usize> {
+    /// Public for a double click's word across a wrap (k273-wrap-word-1,
+    /// `gui::terminal::word_across`).
+    pub fn goes_on(&self, line: usize) -> Option<usize> {
         let history = self.history_len();
         if line + 1 >= history + self.rows {
             return None;

@@ -2544,10 +2544,21 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         on_link = buttons & 1 != 0;
                                     } else if pressed & 1 != 0 && pointer.last_click.is_some_and(|(tick, cell)| cell == at && taaj::ticks() - tick < DOUBLE_CLICK) {
                                         // A double click (K273): the word
-                                        // under it, selected and copied.
-                                        let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
-                                        if let Some((start, end)) = gui::terminal::word_at(&line, at.0) {
-                                            *selection = Selection { anchor: (start, at.1), end: (end - 1, at.1), dragging: false, any: true };
+                                        // under it, selected and copied -
+                                        // across the rows a wrapped line
+                                        // takes (k273-wrap-word-1), as far
+                                        // as the view shows them.
+                                        let top = grid.history_len().saturating_sub(view.back);
+                                        let (columns, rows) = (pane_place.columns, pane_place.rows);
+                                        let text = |line: usize| ((0..columns).map(|c| grid.line_at(line, c)).collect(), grid.goes_on(line));
+                                        if let Some((start, end)) = gui::terminal::word_across(top + at.1, at.0, grid.lines(), text) {
+                                            let in_view = |(line, column): (usize, usize), first: bool| match line.checked_sub(top) {
+                                                Some(row) if row < rows => (column, row),
+                                                Some(_) => (columns - 1, rows - 1),
+                                                None if first => (0, 0),
+                                                None => (columns - 1, rows - 1),
+                                            };
+                                            *selection = Selection { anchor: in_view(start, true), end: in_view(end, false), dragging: false, any: true };
                                             copy_selection(&window, grid, *view, selection, "double click");
                                         }
                                         pointer.word = true;

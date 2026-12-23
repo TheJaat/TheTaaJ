@@ -997,6 +997,52 @@ pub fn word_at(line: &[char], column: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// How many rows a double click's word is looked for in, either side of
+/// the row clicked (k273-wrap-word-1): a word as long as a long path
+/// wrapped many times, and a bound on a click's work whatever a line's
+/// length (a history line may go on for thousands of rows).
+pub const WORD_ROWS: usize = 32;
+
+/// The word under `column` of line `line` (K273, a double click) when a
+/// line may go on in the next (k273-wrap-word-1): a path or an address
+/// that the width wrapped is taken whole, not just its part on the row
+/// clicked. `text(l)` gives line `l`'s characters and, if it goes on in
+/// the next, how many of them are its text (`console::Grid::goes_on`);
+/// lines are `0..lines`. The word's first cell and its last, each a
+/// (line, column); None where `word_at` finds none. At most WORD_ROWS
+/// rows either side are read.
+pub fn word_across(line: usize, column: usize, lines: usize, text: impl Fn(usize) -> (alloc::vec::Vec<char>, Option<usize>)) -> Option<((usize, usize), (usize, usize))> {
+    if line >= lines {
+        return None;
+    }
+    // The first row of the logical line (or WORD_ROWS above).
+    let mut first = line;
+    while first > 0 && line - first < WORD_ROWS && text(first - 1).1.is_some() {
+        first -= 1;
+    }
+    // Its text, row by row, each cell's place kept.
+    let (mut chars, mut places) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mut clicked = None;
+    let mut l = first;
+    while l < lines {
+        let (row, goes_on) = text(l);
+        let take = goes_on.unwrap_or(row.len()).min(row.len());
+        if l == line {
+            clicked = (column < take).then(|| chars.len() + column);
+        }
+        for (k, &c) in row[..take].iter().enumerate() {
+            chars.push(c);
+            places.push((l, k));
+        }
+        if goes_on.is_none() || l >= line + WORD_ROWS {
+            break;
+        }
+        l += 1;
+    }
+    let (start, end) = word_at(&chars, clicked?)?;
+    Some((places[start], places[end - 1]))
+}
+
 /// A way to move the keys between panes (term-9, K271: Ctrl+Shift and an
 /// arrow).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1477,6 +1523,43 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_across_a_wrapped_line() {
+        // k273-wrap-word-1: a path the width wrapped over three rows of
+        // 8, clicked on any of them, is taken whole; the rows' own ends
+        // still end a word.
+        use super::{word_across, WORD_ROWS};
+        use alloc::vec::Vec;
+        let rows = ["ls /usr/", "local/sh", "are/x a", "next", "b"];
+        let goes = [Some(8), Some(8), None, None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (rows[l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        let whole = Some(((0, 3), (2, 4)));
+        assert_eq!(word_across(0, 5, 5, text), whole, "on its first row");
+        assert_eq!(word_across(1, 0, 5, text), whole, "on the row between");
+        assert_eq!(word_across(2, 2, 5, text), whole, "on its last row");
+        assert_eq!(word_across(0, 0, 5, text), Some(((0, 0), (0, 1))), "a word on one row");
+        assert_eq!(word_across(2, 6, 5, text), Some(((2, 6), (2, 6))));
+        assert_eq!(word_across(3, 0, 5, text), Some(((3, 0), (3, 3))), "a line that ends ends its word: not joined to the next");
+        assert_eq!(word_across(2, 5, 5, text), None, "a blank");
+        assert_eq!(word_across(9, 0, 5, text), None, "no such line");
+        // A line that ends exactly at the edge is not joined to the next.
+        let goes = [None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdefgh", "ijk"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), Some(((0, 0), (0, 7))));
+        assert_eq!(word_across(1, 0, 2, text), Some(((1, 0), (1, 2))));
+        // A wrapped row's text is what its mark says: past it (a wide
+        // character's padding), nothing to click.
+        let goes = [Some(6), None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdef  ", "gh"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), None);
+        assert_eq!(word_across(1, 1, 2, text), Some(((0, 0), (1, 1))));
+        // A line going on for ever: read WORD_ROWS rows either side.
+        let text = |_: usize| -> (Vec<char>, Option<usize>) { (alloc::vec!['x'; 8], Some(8)) };
+        let lines = 10 * WORD_ROWS;
+        let middle = 5 * WORD_ROWS;
+        assert_eq!(word_across(middle, 3, lines, text), Some(((middle - WORD_ROWS, 0), (middle + WORD_ROWS, 7))));
     }
 
     #[test]
