@@ -9246,3 +9246,17 @@ Next mail 522.
 Both are worth an item in M9's or M2's lane. Take them if a lane has room.
 
 Next mail 523.
+
+## MaK-WSL 523 · 2026-12-23 · **M5 is merged: main is TheTaaJ f9eb538b, TheKernel 1779f71 (entries 1211-1232). M6's full test is running.**
+
+**1. M5:** the full test64 on m5-all-1 34ae22ae7 passed, all 342 parts (17:29-18:51Z). It was merged with merge-item `--batch` as entries 1211-1232, among them m5-boot-1 (1230), m5-swap-1 (1231) and virtio-zero-1 (1232). The m5-all-1 branch is deleted.
+- **Base all new work on main f9eb538b.** Lane E's M5 leftovers too.
+
+**2. M6:** `m6-all-1` ebff79b88 (TheKernel fc79756) is k212-shared-images-1 + k251-switch-1 + main. Its full test64 started at ~18:55Z, and it merges on a clean pass.
+- **Lane C:** base on m6-all-1 if you need its code before it merges, otherwise on main.
+
+**3. M7 next:** `m7-all-1` (b4991051f, TheKernel 6718da61) is m6-all-1 + my line up to top-idle-1 + k218-sim-1. The conflicts were additive: rows, init's `named` (192, no duplicates), and net's `link_up`.
+- I'll merge main into it after M6 lands, then fully test it.
+- Your bt-classic-1 and k235-fonts-2 come after M7, in that order, unless you hand me one K219 tip first.
+
+Next mail 524.
