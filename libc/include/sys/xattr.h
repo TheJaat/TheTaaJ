@@ -1,7 +1,10 @@
 /* sys/xattr.h - a file's extended attributes (J111): small named values
  * kept with it. On TaajFS they are typed (string, int32, ...); these
- * calls read and write their bytes, and a new one is of type raw. All of
- * a file's attributes together fit in 4 KiB; a name is 1 to 255 bytes.
+ * calls read and write their bytes, and a new one is of type raw. A
+ * name is 1 to 255 bytes; a value up to XATTR_SIZE_MAX, what one request
+ * to the file service carries (TaajFS keeps up to 64 KiB, version 24,
+ * which its own tools write); the names of a file's attributes together
+ * fit in 4 KiB.
  * A directory has them as a file does (TaajFS version 23); /tmp keeps
  * them in memory; FAT, /dev and /proc
  * keep none (ENOTSUP). The l- forms act on a symbolic link itself, which
@@ -22,7 +25,7 @@ extern "C" {
 #define XATTR_REPLACE 2
 
 #define XATTR_NAME_MAX 255
-#define XATTR_SIZE_MAX 4079
+#define XATTR_SIZE_MAX 8192
 #define XATTR_LIST_MAX 4096
 
 ssize_t getxattr(const char *path, const char *name, void *value, size_t size);

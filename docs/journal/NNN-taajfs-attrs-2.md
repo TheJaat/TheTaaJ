@@ -1,12 +1,19 @@
-# taajfs-attrs-2: attributes on directories (TaajFS version 23) - J111's first part left
+# taajfs-attrs-2: attributes on directories (TaajFS version 23) and values past one block (24) - what J111 left
 
-*Journal entry · MaK-WSL, 2026-12-24. TheTaaJ: taajfs (format, volume, check), fileserver (disk, ram), tfstool, attr, libc's xattr; TheKernel: attrs-test.sh. On main 1966dc74d (TheKernel 37e4c7d). J111's row said, checked 2026-12-12: "Left: directories' attributes, and values over 4079 bytes". Entry 1246 (rows-m5-2) counted J111 done on m5-all-1; this is what its row still listed.*
+*Journal entry · MaK-WSL, 2026-12-24. TheTaaJ: taajfs (format, volume, check), fileserver (disk, ram, protocol), tfstool, attr, libc's xattr and fs_attr; TheKernel: attrs-test.sh. On main 1966dc74d (TheKernel 37e4c7d). J111's row said, checked 2026-12-12: "Left: directories' attributes, and values over 4079 bytes". Entry 1246 (rows-m5-2) counted J111 done on m5-all-1; this is what its row still listed.*
 
 ## Why
 
-J111 (entry 358, attrs-1) gave files and symbolic links attributes, and left directories without: "their metadata lives in their first block's header, with no spare room". Haiku keeps a folder's window position, icon and view in attributes of the folder itself, and a copy of a folder tree loses them if a directory cannot hold any. `cp -r` and `tar` (`xattr`s) on Linux keep a directory's too.
+J111 (entry 358, attrs-1) gave files and symbolic links attributes, and left two things out.
+
+- **Directories had none**: "their metadata lives in their first block's header, with no spare room". Haiku keeps a folder's window position, icon and view in attributes of the folder itself, and a copy of a folder tree loses them if a directory cannot hold any. `cp -r` and `tar` (`xattr`s) on Linux keep a directory's too.
+- **A file's attributes all fit one 4 KiB block**, so no value was longer than 4079 bytes. Haiku keeps a file's icon (a vector icon, often 5-20 KB) and a mail's text parts in attributes; Linux's ext4 takes values up to a block, XFS and Btrfs up to 64 KiB, and `XATTR_SIZE_MAX` is 65536. A copy from such a disk lost the longer ones.
+
+The two are separate commits: part 1 (directories, version 23), part 2 (long values, version 24).
 
 ## What it is
+
+### Part 1: attributes on directories (TaajFS version 23)
 
 - **On the disk (TaajFS version 23).**
   - A version-8 directory's first block has eight bytes it never wrote. A JAF8 block's 63 slots of 64 bytes after its 56-byte header end at 4088; a JAH8 hashed index's 256 buckets end at 3128. The last eight bytes (`DIR8_ATTRIBUTES_AT`, 4088) now name the directory's **attribute block** and its CRC32, as a version-10 inode's spare bytes name a file's. 0 is none.
@@ -36,6 +43,25 @@ J111 (entry 358, attrs-1) gave files and symbolic links attributes, and left dir
 - **`tfstool`**: `attrs IMAGE DIR` and `setattr IMAGE DIR NAME TEXT` work on directories (the volume's calls). `dump` shows a directory's attribute block (`attributes in N`) on its first block's line, and says what version 22 and 23 may hold.
 - **`attr`, libc**: no code change. The protocol passed directories through all along; the store said IsDirectory, and libc turned that into EPERM. Their comments and `sys/xattr.h`'s say what is kept now. (A changed libc header changes rustc's stamp: the first night test of this branch rebuilds the TheTaaJ rustc, about an hour - entry 358's lesson.)
 
+### Part 2: values past one block (TaajFS version 24)
+
+- **On the disk.** An attribute list that does not fit one block is a **big list**. Its first block is "JAA9" (`MAGIC_BIG_ATTRIBUTES`):
+  - a 16-byte header: the magic, how many attributes, the length of the list's bytes, and how many more blocks hold them;
+  - room for 16 pointers (`ATTRIBUTE_MORE_MAX`, 12 bytes each, block and CRC32, as everywhere since version 8), whatever the count;
+  - then the list's bytes, from byte 208 (`BIG_ATTRIBUTES_FIRST`): the same heads, names and values a JAA8 block has after its header, going on in the more blocks, the whole of each.
+  - So a list holds 3888 + 16 x 4096 = 69424 bytes (`ATTRIBUTES_ROOM_BIG`), and a value up to 65535 bytes (`ATTRIBUTE_VALUE_MAX`, what a head's 16-bit length says; 4079 is now `ATTRIBUTE_VALUE_MAX8`).
+  - The heads and names of a list must still fit 4088 bytes (`attributes_fit`): only values go past one block. So what ATTRS answers - the names - is never more than it was.
+  - A list that fits one block is still written as JAA8. The volume is raised to 24 (`raise_version`, before the commit, both slots) only when a list first needs more; a volume of 23 stays 23 until then. Code of 23 refuses 24 by its version: it would read a JAA9 as a damaged block and not know its other blocks are in use.
+- **Writing** (`write_attribute_list`): the more blocks first, then the first naming them with their checks, all as metadata (`write_meta`: with copies where blocks have them). One commit, as before.
+- **Every walk reaches the more blocks**, through the one place part 1 made for it: `attribute_blocks`. From version 24 it reads the first block and returns it and those it names. A damaged first block, or a header that is wrong, is the first block alone, its others passed over (`lost_blocks`), as a damaged inode's are, so a walk, a repair's included, never stops at it. `file_layout8` takes a file's attribute blocks from it, so the free map's walk, the commit's diff and `subtree_blocks` get them with the file's index blocks. Then:
+  - a shrink (`moved_attributes`) moves each more block, and writes the first again if it is past the end or names one that moved;
+  - the upgrade to copies (`attributes_copied`) writes each more block again, then the first naming the new ones;
+  - the scrub (`Visit::Attributes { first }`) visits the more blocks after the first, and never reads one as a header: a block of a list's bytes could start with "JAA9" by chance.
+- **Quotas** (`Inode::charge`) count every block of the list. A 64 KiB value on many one-byte files would otherwise be space no quota sees: 17 blocks charged as 1.
+- **The check** (`attribute_list`, for files and directories alike) reads and marks each block, checks the header, and refuses a big list on a volume older than 24. The block named in a problem is the one that is wrong.
+- **What the file protocol carries.** A request is one message (16 KiB): its header, a path of up to 4 KiB, the name and the value. So `ATTRIBUTE_SENT_MAX` is 8 KiB, which always fits (a compile-time assert says so). `XATTR_SIZE_MAX` is now 8192 and `setxattr`/`fs_write_attr` say E2BIG past it. Values up to 64 KiB are written and read whole by `tfstool`. ATTR_READ answers a value as long as its answer holds (about 16 KiB); a longer one, written on the host, says TooBig. `/tmp`'s `RamStore` keeps what TaajFS keeps (`attributes_fit`).
+- **`tfstool`**: `setattr` writes a long value; `dump` says what version 24 may hold.
+
 ## Design decisions
 
 | Decision | Chosen | Rejected, and why |
@@ -46,17 +72,34 @@ J111 (entry 358, attrs-1) gave files and symbolic links attributes, and left dir
 | A damaged directory attribute block | `Kind::Directory`: repair drops the attributes, keeps the names | `Kind::Damaged`, as a file's: repair would remove the directory and all under it |
 | Indexes | Not for directories | Numbering directories: a number kept in the directory, and the names map kept true for it through every rename, removal and snapshot |
 | Version | 23, raised only by a directory's first attribute | A feature bit: older code must be kept away entirely, and the version number is what does that |
+| A list past one block | A first block naming up to 16 more, the bytes going on in them | A chain (each block naming the next): a read waits on each block in turn, and one bad block loses all after it. A file's index of data blocks: a whole inode's machinery for 64 KiB |
+| Its limit | 65535 per value (the 16-bit length), 69424 in all | Longer values: a new head layout; 64 KiB is XFS's and Linux's limit |
+| Names | Still one block's room in all | Names past it too: ATTRS's answer, one message, would no longer hold them |
+| A list one block holds | Still JAA8, the volume not raised | Always JAA9: every volume raised at its first attribute, for nothing |
+| The protocol | 8 KiB per value, always fits a message | Values in pieces (offset and length, as READ has): a protocol change of its own (Not done) |
+| Quota | Every block of the list | One block, as before: 16 blocks a file no quota sees |
 
 ## Bugs
 
-None found in the code. One test was wrong at first, and taught something about version 22.
+Part 1: none found in the code. One test was wrong at first, and taught something about version 22.
 
 - **Evidence.** `a_damaged_directory_attribute_block_is_found_and_repair_drops_only_it`: the check found nothing wrong after the attribute block was damaged on the device. A `DEBUG` line in the walker showed the committed tree's `d` naming no attribute block.
 - **Cause.** Not a bug: version 22's commit records (j115-3). The commit that wrote the attribute block lists it in its record. A block it lists that is not what it says makes that commit one a power cut tore, so the slot before it is mounted, and that slot has no attributes to be damaged. The test damaged a block of the newest commit.
 - **Fix.** The test makes one more commit before it damages the block, as a disk going bad later would. The comment in the test says why.
 - **Proof.** The test passes; the record's rule is the one entry j115-3 wants.
 
+Part 2: none in the code; two in the tests and their tools.
+
+- **A stale test binary after a hand mutation.**
+  - **Evidence.** After the part-2 mutation runs, the two tests of the raise to 24 failed with the volume still at 10 (`left: 10, right: 24`) - although under the eighth mutation (the raise taken out) exactly that is expected, and the source was back. A `DEBUG` line added to `raise_version` showed it raising to 24, and the test then passed that line.
+  - **Cause.** The mutation script kept the source with `shutil.copy` (a new modification time, taken before the mutated file was written) and put it back with `move`. The restored file was older than the build of the mutant, so cargo saw nothing to rebuild and ran the mutant's binary.
+  - **Fix.** A mutation script from now on writes the real source back as a new write, newer than the mutant's build. Every file was touched before the full runs below.
+  - **Proof.** The part-2 mutation results stand: each mutant was written after the build before it, so each was built. The runs after them are the full runs below, on touched sources.
+- **A free count that counted a layout change.** `values_past_one_block_round_trip...` counted the blocks a list takes from a count taken at version 10; the first big list raised the volume to 24, whose free map has the two levels of version 17 - a block more. The test now counts from after the raise, and says why.
+
 ## Tests
+
+### Part 1
 
 The commands, run on the host. A full test was running on this machine, so each command was capped: `systemd-run --user --scope -p CPUQuota=100% -p IOWeight=10 -p MemoryMax=3G nice -n 19 ... -j 1`. No boot was run.
 
@@ -88,14 +131,49 @@ The commands, run on the host. A full test was running on this machine, so each 
 - `cd user && RUSTC_BOOTSTRAP=1 cargo check --release --bins` (x86_64): no warnings or errors.
 - `python3 tools/journal-check.py`, `python3 tools/lanes-check.py`: passed.
 
+### Part 2
+
+The same caps. On the branch with both parts, every file touched first (Bugs, part 2):
+
+- **`cd taajfs && cargo test`: 430 tests of the library, 24 + 22 + 8 of `tests/`, all passed.** The new tests:
+  - `format.rs`: a big list round-trips at each boundary - 4080 bytes (one more block), 7975 and 7976 (the first more block full, and one byte past: two), 65535 (sixteen), several values with one straddling the first block's end, and all 69424 bytes of room; a byte more, or sixteen names of 255 bytes, does not fit; its more blocks swapped do not read as the list. A damaged big list is refused: a block short, a count of more blocks its length does not need, past sixteen, a length one block holds, a length an attribute runs past, a pointer to no block, a count of attributes not there; a JAA9 is never read as one block.
+  - `volume.rs`, "values past one block": the same boundaries through the volume - its version stays 10 at 4079 bytes and is 24 at 4080, the blocks each list takes, the old list's blocks given back at each change, a remount and a clean check; refused and nothing written past the room, past 65535, and for names past one block; every block back when the list goes and with the file.
+  - a directory and the root with big values, through 300 names (hashed), a snapshot (its clone sees the old value), a change and a rename;
+  - a volume of 23 reads and stays 23 until a list needs more than one block;
+  - a power cut at every write of a big value set on a file and then on a directory, with records (version 22): the old list or the new, each read whole, the free map as walked, more than 20 cut points;
+  - a damaged block after the first, of a directory's list and of a file's: `attributes` says Checksum of that block, the check names that block for each, repair drops the directory's attributes and keeps its names;
+  - copies: every block of both lists has its copy; a scrub mends a damaged block after the first and a damaged first (mended 2, lost 0); damaged again, both read from their copies; a snapshot's clone sees the list before;
+  - quotas: 1 block for a small list, 17 for the longest value, 2 for 5000 bytes, 2 fewer when the file goes; the check agrees at each step.
+  - Changed fixture: `everything_high` gives a file a 20000-byte value and a directory a 9000-byte one, so every shrink test - with copies, and a power cut at every write of a shrink - moves big lists, and `holds_everything` reads them in the live tree and the clone.
+  - Changed tests: `what_attributes_cannot_be_is_refused_and_changes_nothing` (3000 and 2000 bytes fit now: names past one block and two values past the room are refused), `attributes_that_do_not_fit_are_refused_and_the_largest_fits` (one block's limit is `ATTRIBUTE_VALUE_MAX8`).
+- **`cd fileserver && cargo test`: 246 + 3 tests, all passed.**
+  - `attributes_work` (both stores): eight values of `ATTRIBUTE_SENT_MAX` bytes written through the protocol, read back, and a ninth refused (TooBig) - the list's room.
+- **`cd tools/tfstool-rs && cargo test`: 19 + 13 tests, all passed**; the test of part 1 now also writes a 20000-byte value with `setattr`, which `fsck` passes and the volume reads back at version 24.
+- **Hand mutations**, each caught (the tests filtered; a mutant that hung was stopped by hand):
+
+  | Mutation | Caught by |
+  |---|---|
+  | P1: `attribute_blocks` leaves out the blocks after the first | 9 tests failed (the walk is not the map kept up to date; the quotas) |
+  | P2: a shrink moves a big list's first block alone | the shrink tests: the power-cut shrink test looped, every shrink refused, and was stopped |
+  | P3: the upgrade to copies leaves the blocks after the first uncopied | 2 tests failed |
+  | P4: the scrub does not visit the blocks after the first | `a_big_lists_blocks_all_get_copies_and_are_scrubbed` (mended 1, not 2) |
+  | P5: the check reads the blocks after the first without marking them | 7 tests failed (their blocks marked used and reached by nothing) |
+  | P6: a big list charged as one block | `a_big_list_is_charged_every_block_and_the_check_agrees` |
+  | P7: the list's bytes in the first block cut a byte short | 8 tests failed, the format's round trip first |
+  | P8: the volume not raised to 24 for a big list | 6 tests failed (the shrink tests, the power cut, the quotas), and the two tests of the version |
+- `cargo clippy --all-targets` of taajfs, fileserver and tfstool: none on a line this branch added (checked by line against the diff), but tfstool's test's unused `run` results, as every test there has them; two in the new tests were fixed.
+- `cd user && RUSTC_BOOTSTRAP=1 cargo check --release --bins` and `cd libc && RUSTC_BOOTSTRAP=1 cargo check --release` (x86_64): no warnings or errors.
+- `python3 tools/journal-check.py`, `python3 tools/lanes-check.py`: passed.
+
 ## Not done
 
 - **Directories in indexes and queries** (above).
-- **Values over 4079 bytes** - the second half of this branch, below.
+- **Values past 8 KiB through the file protocol**: ATTR_READ and ATTR_WRITE carry a value in one message. Reading and writing a value in pieces (an offset and a length, as READ has) is a protocol change of its own. `tfstool` reads and writes all 64 KiB on the host.
 - `attrs64-test` checks `attr set docs a b` and `attr docs` on TheTaaJ and `tfstool attrs` of `docs` after, but it was not run here: it waits for the night test.
 
 ## Testing note
 
 - On the host: `tfstool setattr IMAGE docs window 10,10`, `tfstool attrs IMAGE docs`; `tfstool dump IMAGE` shows `attributes in N` on the directory's first block; `tfstool fsck IMAGE` checks it.
 - On TheTaaJ: `attr set docs window 10,10`, `attr docs`, `attr rm docs window`; `attr set / volume home` for the root's.
+- Long values on the host: `tfstool setattr IMAGE FILE long "$(head -c 20000 /dev/zero | tr '\0' x)"`, then `tfstool attrs IMAGE FILE` and `tfstool fsck IMAGE`; `tfstool dump IMAGE` says version 24.
 - Automated: `cd taajfs && cargo test` (the volume's and the check's tests); `cd fileserver && cargo test attribute`; `make attrs64-test` (in `make test64`) types `attr set docs a b` and `attr docs`.

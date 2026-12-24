@@ -1137,7 +1137,7 @@ mod tests {
     /// A directory's attributes (TaajFS version 23, taajfs-attrs-2): given
     /// by `setattr`, read by `attrs` and the volume, checked by `fsck`.
     #[test]
-    fn setattr_gives_a_directory_and_the_root_attributes_and_fsck_passes() {
+    fn setattr_gives_a_directory_the_root_and_a_long_value_attributes_and_fsck_passes() {
         let (image, file) = (super::tests::image("dir-attrs"), super::tests::image("dir-attrs-file"));
         KEY.with(|k| k.set(None));
         run(&["mkfs", &image.0, "512"]).unwrap();
@@ -1155,6 +1155,15 @@ mod tests {
         assert_eq!(v.attributes("").unwrap().len(), 1);
         let f = v.lookup("docs/f").unwrap();
         assert_eq!(v.read_all(&f).unwrap(), b"x");
+        drop(v);
+        // A value past one block (version 24): tfstool writes and reads
+        // it whole, as the file protocol does not yet.
+        let long = "0123456789abcdef".repeat(1250);
+        run(&["setattr", &image.0, "docs/f", "long", &long]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_BIG_ATTRIBUTES);
+        assert_eq!(v.attribute("docs/f", "long").unwrap().unwrap().value, long.as_bytes());
     }
 
     #[test]

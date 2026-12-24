@@ -17,7 +17,7 @@
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 
-use taaj::files::{attribute_type, valid_attribute_value, File, FileError, Files, Kind, Status, ATTRIBUTE_VALUE_MAX};
+use taaj::files::{attribute_type, valid_attribute_value, File, FileError, Files, Kind, Status, ATTRIBUTE_SENT_MAX};
 
 use crate::at::AT_FDCWD;
 use crate::descriptors::{fail, reason, text, with, Open};
@@ -173,7 +173,9 @@ unsafe fn set(target: Result<Option<Target>, c_int>, name: *const c_char, value:
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 || flags == XATTR_CREATE | XATTR_REPLACE {
         return fail(EINVAL);
     }
-    if size > ATTRIBUTE_VALUE_MAX {
+    // What one request carries (XATTR_SIZE_MAX): TaajFS keeps longer
+    // values (version 24), but the file protocol does not send them yet.
+    if size > ATTRIBUTE_SENT_MAX {
         return fail(crate::errno::E2BIG);
     }
     let bytes: &[u8] = if size == 0 {

@@ -91,7 +91,10 @@ pub const LINKS_MAX: usize = 8;
 pub const WRITES_IN_FLIGHT: usize = 8;
 
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
+/// (ATTRIBUTE_VALUE_MAX is what TaajFS keeps, 64 KiB less a byte;
+/// ATTRIBUTE_SENT_MAX what a request carries - taajfs-attrs-2.)
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
+pub use fileserver::protocol::ATTRIBUTE_SENT_MAX;
 
 /// One attribute of a file, as ATTRS lists it (J111).
 #[derive(Debug, Clone, PartialEq, Eq)]

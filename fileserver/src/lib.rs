@@ -381,8 +381,12 @@ pub mod protocol {
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as
     /// taajfs::format::attribute_type) and its value's size (u16 LE) -
-    /// all of them fit (a file's attributes take one 4 KiB block). A
-    /// store that keeps none: none. A directory has none.
+    /// all of them fit (TaajFS keeps a list's names and heads in 4 KiB,
+    /// version 24: only values go past it). A store that keeps none:
+    /// none. A directory has them where the store keeps them (TaajFS
+    /// version 23, /tmp); the root's at the name "".
+    /// TooBig for a value longer than the answer holds: ATTRIBUTE_SENT_MAX
+    /// always fits, longer ones (to 64 KiB, written on the host) may not.
     pub const ATTRS: u8 = LONG + 26;
     /// One attribute: the data is its name. Payload: its type (u32 LE),
     /// then its value. NoAttribute if the file has no such one.
@@ -390,15 +394,25 @@ pub mod protocol {
     /// Gives the file an attribute, in place of one of the same name:
     /// `number` is its type, the data its name (u8 length, then the
     /// bytes) and then its value (`attribute_data`). TooBig if the
-    /// file's attributes would no longer fit; BadRequest for a value its
-    /// type does not allow (an INT32 of 3 bytes); IsDirectory for a
-    /// directory; NotSupported where the store keeps none.
+    /// file's attributes would no longer fit, or the request does not
+    /// fit a message (any value of ATTRIBUTE_SENT_MAX bytes does);
+    /// BadRequest for a value its type does not allow (an INT32 of 3
+    /// bytes); NotSupported where the store keeps none.
     pub const ATTR_WRITE: u8 = LONG + 28;
     /// Takes an attribute from the file: the data is its name.
     /// NoAttribute if it had no such one.
     pub const ATTR_REMOVE: u8 = LONG + 29;
     /// The longest attribute name, as TaajFS's.
     pub const ATTR_NAME_MAX: usize = 255;
+    /// The longest value ATTR_WRITE and ATTR_READ always carry, whatever
+    /// the path and the name (taajfs-attrs-2): 8 KiB, what one message
+    /// holds after the longest of both, rounded down. TaajFS keeps values
+    /// of up to 64 KiB (version 24); one longer than this is written and
+    /// read whole by the volume's own tools (tfstool) until the protocol
+    /// carries a value in pieces. libc's XATTR_SIZE_MAX is this.
+    pub const ATTRIBUTE_SENT_MAX: usize = 8 << 10;
+    const _: () = assert!(HEADER + NAME_MAX + 1 + ATTR_NAME_MAX + ATTRIBUTE_SENT_MAX <= MESSAGE_MAX);
+    const _: () = assert!(4 + ATTRIBUTE_SENT_MAX < MESSAGE_MAX);
     /// The files under the directory the path names that match a query
     /// (J112): the data is its text (`MAIL:from == "alice" && rating >
     /// 3`, as taajfs::query). Payload: from the `number`th match on, the
@@ -2672,7 +2686,7 @@ mod tests {
     }
 
     fn give(store: &mut impl Store, access: Access, file: &str, name: &str, kind: u32, value: &[u8]) -> Status {
-        let mut data = [0u8; 4096 + 300];
+        let mut data = [0u8; protocol::MESSAGE_MAX];
         let length = protocol::attribute_data(&mut data, name, value).expect("fits");
         ask_number(store, access, protocol::ATTR_WRITE, file, u64::from(kind), &data[..length]).0
     }
@@ -2708,7 +2722,18 @@ mod tests {
         assert_eq!(give(store, Access::ReadWrite, "mail", "short", INT32, &[1, 2]), Status::BadRequest);
         assert_eq!(give(store, Access::ReadWrite, "none", "x", STRING, b"1"), Status::NotFound);
         assert_eq!(give(store, Access::ReadWrite, "none/deeper", "x", STRING, b"1"), Status::NotFound);
-        assert_eq!(give(store, Access::ReadWrite, "mail", "big", STRING, &[b'a'; 4070]), Status::TooBig);
+        // Values as long as a request carries (TaajFS version 24: past
+        // one block), until the list holds no more.
+        let long = |i: usize| (0..protocol::ATTRIBUTE_SENT_MAX).map(|j| (j * 7 + i) as u8).collect::<Vec<u8>>();
+        for i in 0..8 {
+            assert_eq!(give(store, Access::ReadWrite, "mail", &format!("v{i}"), STRING, &long(i)), Status::Ok, "v{i}");
+        }
+        assert_eq!(give(store, Access::ReadWrite, "mail", "v8", STRING, &long(8)), Status::TooBig);
+        for i in 0..8 {
+            let (status, payload) = ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", format!("v{i}").as_bytes());
+            assert_eq!((status, &payload[4..]), (Status::Ok, &long(i)[..]), "v{i}");
+            assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "mail", format!("v{i}").as_bytes()).0, Status::Ok);
+        }
         assert_eq!(ask_number(store, Access::ReadWrite, protocol::ATTR_WRITE, "mail", 0, &[9, b'a']).0, Status::BadRequest, "a name past the data");
         assert_eq!(listed(store, "d"), vec![]);
         // Kept by a rename; taken away.

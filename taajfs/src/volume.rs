@@ -55,7 +55,8 @@ use crate::format::{
     block_check, dir_meta, get_pointer, put_dir_meta, DirMeta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
     POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MAX_BLOCKS17, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
-    VERSION_LINKS, VERSION_DIR_ATTRIBUTES, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
+    VERSION_LINKS, VERSION_DIR_ATTRIBUTES, VERSION_BIG_ATTRIBUTES, attributes_block, attributes_fit, big_attributes_blocks, big_attributes_more,
+    parse_big_attributes, put_big_attributes_more, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, Quota,
@@ -712,8 +713,10 @@ enum Visit {
     /// A file's index block, `level` above its data (1: its pointers are
     /// data blocks, not visited).
     Index { block: Ptr, level: u16 },
-    /// A file's attribute block.
-    Attributes { block: Ptr },
+    /// A file's or a directory's attribute block: its list's first
+    /// (`first`), which may name more (version 24), or one of those -
+    /// bytes of the list, never read as a header.
+    Attributes { block: Ptr, first: bool },
     /// Every block under `number` visited: it is finished.
     Finish { number: u32 },
 }
@@ -1789,11 +1792,66 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The blocks of an attribute list whose first block is `pointer`
-    /// (a file's, J111; a directory's, version 23): none for (0, 0).
-    /// Every walk that marks, frees, moves or copies blocks asks this, so
+    /// (a file's, J111; a directory's, version 23): none for (0, 0); the
+    /// first and those it names, for a big list (version 24). Every walk
+    /// that marks, frees, moves, copies or charges blocks asks this, so
     /// the attributes of files and of directories are reached alike.
+    ///
+    /// Before version 24 a list is one block, and nothing is read. From
+    /// 24 on the first is read, to see whether it names more: one that
+    /// is damaged, or whose header is wrong, is the first alone - its
+    /// blocks after it passed over (`lost_blocks`), as a damaged inode's
+    /// are - so a walk, a repair's among them, never stops at it.
     fn attribute_blocks(&mut self, pointer: Ptr) -> Result<Vec<u32>> {
-        Ok(if pointer.0 == 0 { Vec::new() } else { vec![pointer.0] })
+        if pointer.0 == 0 {
+            return Ok(Vec::new());
+        }
+        if self.sb.version < VERSION_BIG_ATTRIBUTES {
+            return Ok(vec![pointer.0]);
+        }
+        let first = match self.read_checked(pointer) {
+            Err(error) if damage(&error) => {
+                self.lost_blocks();
+                return Ok(vec![pointer.0]);
+            }
+            first => first?,
+        };
+        let mut blocks = vec![pointer.0];
+        match big_attributes_more(&first) {
+            None => {}
+            Some(Ok(more)) => blocks.extend(more.iter().map(|p| p.0)),
+            Some(Err(_)) => self.lost_blocks(),
+        }
+        Ok(blocks)
+    }
+
+    /// Writes `list` (not empty) as metadata - with copies, where blocks
+    /// have them: one JAA8 block when it fits one, as before version 24;
+    /// else its blocks after the first, then the first naming them, so
+    /// each pointer is written with its block's check. Its first block.
+    fn write_attribute_list(&mut self, list: &[Attribute]) -> Result<Ptr> {
+        if let Some(block) = attributes_block(list) {
+            return self.write_meta(&block);
+        }
+        let (mut first, more) = big_attributes_blocks(list).ok_or(Error::TooBig)?;
+        let mut pointers = Vec::with_capacity(more.len());
+        for block in &more {
+            pointers.push(self.write_meta(block)?);
+        }
+        put_big_attributes_more(&mut first, &pointers);
+        self.write_meta(&first)
+    }
+
+    /// Whether `list` can be kept, and whether it needs version 24's
+    /// big list: TooBig if not even that holds it.
+    fn attributes_need(list: &[Attribute]) -> Result<bool> {
+        if attributes_block(list).is_some() {
+            return Ok(false);
+        }
+        if !attributes_fit(list) {
+            return Err(Error::TooBig);
+        }
+        Ok(true)
     }
 
     /// The directory blocks of the chain that starts at `next`, onto
@@ -2401,7 +2459,7 @@ impl<D: BlockDevice> Volume<D> {
                 scrub.stack.push(Visit::Finish { number: first.0 });
                 // Its attribute block (version 23), as a file's.
                 if let Some(attributes) = dir_meta(&block).map(|d| d.attributes).filter(|a| a.0 != 0) {
-                    scrub.stack.push(Visit::Attributes { block: attributes });
+                    scrub.stack.push(Visit::Attributes { block: attributes, first: true });
                 }
                 // A hashed directory: its index, then each bucket's chain.
                 match self.index_of(first.0, &block) {
@@ -2435,7 +2493,7 @@ impl<D: BlockDevice> Volume<D> {
                 scrub.stack.push(Visit::Finish { number: pointer.0 });
                 let inode = Inode::parse(&block);
                 if inode.attributes.0 != 0 {
-                    scrub.stack.push(Visit::Attributes { block: inode.attributes });
+                    scrub.stack.push(Visit::Attributes { block: inode.attributes, first: true });
                 }
                 // A file's index blocks (version 8): those its pointers
                 // name, a level above its data or two. A symbolic link and
@@ -2468,9 +2526,20 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 Ok(reads)
             }
-            Visit::Attributes { block } => {
-                let reads = self.scrub_block(scrub, block, wrote)?.1;
-                scrub.finished.set(block.0 as usize, true);
+            Visit::Attributes { block, first } => {
+                if finished(scrub, block.0) {
+                    return Ok(0);
+                }
+                let (read, reads) = self.scrub_block(scrub, block, wrote)?;
+                let more = read.filter(|_| first && self.sb.version >= VERSION_BIG_ATTRIBUTES).and_then(|read| big_attributes_more(&read));
+                if let Some(Ok(more)) = more {
+                    scrub.stack.push(Visit::Finish { number: block.0 });
+                    for pointer in more {
+                        scrub.stack.push(Visit::Attributes { block: pointer, first: false });
+                    }
+                } else {
+                    scrub.finished.set(block.0 as usize, true);
+                }
                 Ok(reads)
             }
         }
@@ -3309,7 +3378,8 @@ impl<D: BlockDevice> Volume<D> {
             TYPE_DIR => dirs.push(((entry.inode, entry.check), depth)),
             TYPE_FILE | TYPE_SYMLINK => match self.read_inode((entry.inode, entry.check)) {
                 Ok(inode) => {
-                    let (owner, blocks) = inode.charge();
+                    let attribute_blocks = self.attribute_blocks(inode.attributes)?.len() as u64;
+                    let (owner, blocks) = inode.charge(attribute_blocks);
                     let use_ = delta.entry(owner).or_default();
                     use_.0 += sign * blocks as i64;
                     use_.1 += sign;
@@ -5146,8 +5216,36 @@ impl<D: BlockDevice> Volume<D> {
     /// (`meta`) - copied below the limit if it is at or past it.
     /// An attribute list - a file's or a directory's - moved below the
     /// limit: its new pointer.
+    /// A big list (version 24): each block after the first moved, and
+    /// the first written again if it is past the limit or names one that
+    /// moved.
     fn moved_attributes(&mut self, pointer: Ptr, moves: &mut Moves) -> Result<Ptr> {
-        self.moved_block(pointer, true, moves)
+        if pointer.0 == 0 || self.sb.version < VERSION_BIG_ATTRIBUTES {
+            return self.moved_block(pointer, true, moves);
+        }
+        if let Some(&to) = moves.moved.get(&pointer.0) {
+            return Ok(to);
+        }
+        let mut first = self.read_checked(pointer)?;
+        let Some(more) = big_attributes_more(&first) else {
+            return self.moved_block(pointer, true, moves);
+        };
+        let more = more.map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", pointer.0)))?;
+        let mut changed = pointer.0 >= moves.limit;
+        let mut moved = Vec::with_capacity(more.len());
+        for &block in &more {
+            let to = self.moved_block(block, true, moves)?;
+            changed |= to != block;
+            moved.push(to);
+        }
+        let to = if changed {
+            put_big_attributes_more(&mut first, &moved);
+            self.write_meta(&first)?
+        } else {
+            pointer
+        };
+        moves.moved.insert(pointer.0, to);
+        Ok(to)
     }
 
     fn moved_block(&mut self, pointer: Ptr, meta: bool, moves: &mut Moves) -> Result<Ptr> {
@@ -5268,10 +5366,9 @@ impl<D: BlockDevice> Volume<D> {
     /// The attribute block (version 10), if it has one, is the first of
     /// the index blocks: a block of the file's own, not of its data.
     fn file_layout8(&mut self, inode: &Inode) -> Result<(Vec<u32>, Vec<Ptr>)> {
-        let mut index = Vec::new();
-        if inode.attributes.0 != 0 {
-            index.push(inode.attributes.0);
-        }
+        // Its attribute blocks (J111): the first, and from version 24
+        // those it names - metadata, as index blocks are.
+        let mut index = self.attribute_blocks(inode.attributes)?;
         // A symbolic link, and an inline file (version 19): no blocks.
         if inode.kind == TYPE_SYMLINK || inode.inline.is_some() {
             return Ok((index, Vec::new()));
@@ -6306,7 +6403,20 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Corrupt(format!("attribute block {} on a volume of version {}", pointer.0, self.sb.version)));
         }
         let block = self.read_checked(pointer)?;
-        parse_attributes(&block).map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", pointer.0)))
+        let corrupt = |why: String| Error::Corrupt(format!("attribute block {}: {why}", pointer.0));
+        // A big list (version 24): its first block, and those it names,
+        // each read through its check.
+        if let Some(more) = big_attributes_more(&block) {
+            if self.sb.version < VERSION_BIG_ATTRIBUTES {
+                return Err(corrupt(format!("a big list, on a volume of version {}", self.sb.version)));
+            }
+            let mut blocks = Vec::new();
+            for pointer in more.map_err(corrupt)? {
+                blocks.push(self.read_checked(pointer)?);
+            }
+            return parse_big_attributes(&block, &blocks).map_err(corrupt);
+        }
+        parse_attributes(&block).map_err(corrupt)
     }
 
     /// Gives `path` the attribute `attribute`, in place of one of the
@@ -6394,11 +6504,12 @@ impl<D: BlockDevice> Volume<D> {
         if !edit(&mut list) {
             return Ok(false);
         }
-        let block = attributes_block(&list).ok_or(Error::TooBig)?;
+        let big = Self::attributes_need(&list)?;
         // Raised before the first attribute is written, as every version
         // is: older code must not mount a volume with blocks it cannot see.
+        // To 24 only for a list that needs more than one block.
         self.allow_checksums()?;
-        self.raise_version(VERSION_ATTRIBUTES)?;
+        self.raise_version(if big { VERSION_BIG_ATTRIBUTES } else { VERSION_ATTRIBUTES })?;
         self.change(|v| {
             let named = v.find_name(&dirs, leaf)?.ok_or(Error::NotFound)?;
             let entry = v.resolve(v.root(), named)?;
@@ -6407,7 +6518,7 @@ impl<D: BlockDevice> Volume<D> {
                 pointer = v.inode_with_meta(pointer, |_, _| {})?;
             }
             let mut inode = v.read_inode(pointer)?;
-            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_meta(&block)? };
+            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_attribute_list(&list)? };
             inode.meta.changed = v.time_now();
             let new = v.write_meta(&inode.to_block())?;
             let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
@@ -6435,13 +6546,14 @@ impl<D: BlockDevice> Volume<D> {
         if !edit(&mut list) {
             return Ok(false);
         }
-        let block = attributes_block(&list).ok_or(Error::TooBig)?;
+        let big = Self::attributes_need(&list)?;
         // Raised first, as every version is: code of 22 must not mount a
-        // volume whose directories name blocks it cannot see.
+        // volume whose directories name blocks it cannot see (nor code of
+        // 23 one with a big list).
         self.allow_checksums()?;
-        self.raise_version(VERSION_DIR_ATTRIBUTES)?;
+        self.raise_version(if big { VERSION_BIG_ATTRIBUTES } else { VERSION_DIR_ATTRIBUTES })?;
         self.change(|v| {
-            let attributes = if list.is_empty() { (0, 0) } else { v.write_meta(&block)? };
+            let attributes = if list.is_empty() { (0, 0) } else { v.write_attribute_list(&list)? };
             let now = v.time_now();
             let named = |dir: &mut DirMeta| {
                 dir.attributes = attributes;
@@ -8396,8 +8508,21 @@ impl<D: BlockDevice> Volume<D> {
 
     /// An attribute list written again whole, as metadata (`write_meta`:
     /// with its copies, where blocks have them): its new pointer.
+    /// A big list's blocks after the first too (version 24), the first
+    /// naming their new places.
     fn attributes_copied(&mut self, pointer: Ptr) -> Result<Ptr> {
-        let block = self.read_checked(pointer)?;
+        let mut block = self.read_checked(pointer)?;
+        if self.sb.version >= VERSION_BIG_ATTRIBUTES {
+            if let Some(more) = big_attributes_more(&block) {
+                let more = more.map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", pointer.0)))?;
+                let mut copied = Vec::with_capacity(more.len());
+                for pointer in more {
+                    let piece = self.read_checked(pointer)?;
+                    copied.push(self.write_meta(&piece)?);
+                }
+                put_big_attributes_more(&mut block, &copied);
+            }
+        }
         self.write_meta(&block)
     }
 
@@ -12172,8 +12297,14 @@ mod tests {
         v.set_attribute("f", Attribute::new("big", attribute_type::RAW, &[1; 3000])).unwrap();
         let generation = v.superblock().generation;
         let free = v.free_blocks();
-        let too_big = v.set_attribute("f", Attribute::new("more", attribute_type::RAW, &[2; 2000]));
+        // (3000 bytes and 2000 more fit since version 24, in a list of
+        // more than one block: what no longer fits is names past one
+        // block, or values past 17.)
+        let names: Vec<Attribute> = (0..16u8).map(|i| Attribute::new(&format!("{i:0>255}"), attribute_type::RAW, b"")).collect();
+        let too_big = v.set_attributes("f", names);
         assert!(matches!(too_big, Err(Error::TooBig)), "{too_big:?}");
+        let two = vec![Attribute::new("a", attribute_type::RAW, &[2; ATTRIBUTE_VALUE_MAX]), Attribute::new("b", attribute_type::RAW, &[3; 4000])];
+        assert!(matches!(v.set_attributes("f", two), Err(Error::TooBig)));
         assert!(matches!(v.set_attribute("f", text("", "x")), Err(Error::Name)));
         assert!(matches!(v.set_attribute("f", text("a\0b", "x")), Err(Error::Name)));
         let wrong = Attribute::new("n", attribute_type::INT32, &[1, 2]);
@@ -12550,6 +12681,280 @@ mod tests {
         assert_eq!(found(&mut v, "", r#"from == "alice""#), ["d", "mail/a", "mail/old/c"]);
         assert_eq!(found(&mut v, "", "rating >= 5"), ["mail/a"]);
         assert_eq!(names_of(&mut v, "mail"), ["from"]);
+        clean(v);
+    }
+
+    // ---- values past one block (version 24, taajfs-attrs-2) --------------
+
+    use crate::format::{ATTRIBUTE_MORE_MAX, ATTRIBUTE_VALUE_MAX8, ATTRIBUTES_ROOM_BIG, ATTRIBUTE_HEAD, BIG_ATTRIBUTES_FIRST, MAGIC_ATTRIBUTES, MAGIC_BIG_ATTRIBUTES};
+
+    /// `len` bytes in which no block repeats another (xorshift): a block
+    /// of a list written in the wrong place, or its bytes cut at the
+    /// wrong point, cannot read back the same.
+    fn unrepeating(len: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn raw(name: &str, len: usize, seed: u32) -> Attribute {
+        Attribute::new(name, attribute_type::RAW, &unrepeating(len, seed))
+    }
+
+    /// The blocks of the attribute list of the file or the directory at
+    /// `path` ("" the root): its first, then those it names.
+    fn list_blocks(v: &mut Volume<MemDevice>, path: &str) -> Vec<u32> {
+        let pointer = if path.is_empty() || v.lookup(path).unwrap().kind == TYPE_DIR { dir_attributes_at(v, path) } else { inode_of(v, path).attributes };
+        v.attribute_blocks(pointer).unwrap()
+    }
+
+    /// How many blocks after the first a list of one attribute, of a
+    /// name of one byte and a value of `len`, takes.
+    fn more_for(len: usize) -> usize {
+        (ATTRIBUTE_HEAD + 1 + len).saturating_sub(BLOCK_SIZE - BIG_ATTRIBUTES_FIRST).div_ceil(BLOCK_SIZE)
+    }
+
+    #[test]
+    fn values_past_one_block_round_trip_at_each_boundary_and_raise_the_volume_to_24_only_then() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        // The longest one block holds: version 10's JAA8, as before.
+        v.set_attribute("f", raw("x", ATTRIBUTE_VALUE_MAX8, 1)).unwrap();
+        assert_eq!(v.superblock().version, VERSION_ATTRIBUTES);
+        let blocks = list_blocks(&mut v, "f");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(magic_of(&mut v, blocks[0]), MAGIC_ATTRIBUTES);
+        // A byte more: a big list, the volume 24.
+        v.set_attribute("f", raw("x", ATTRIBUTE_VALUE_MAX8 + 1, 2)).unwrap();
+        assert_eq!(v.superblock().version, VERSION_BIG_ATTRIBUTES);
+        // (Counted from here: raising 10 to 24 gives the free map the
+        // two levels of version 17, a block more.)
+        v.set_attributes("f", Vec::new()).unwrap();
+        let free = v.free_blocks();
+        // On to the longest: a list of one more block and of two, either
+        // side of the point where the first more block is full, and of
+        // sixteen.
+        let here = BLOCK_SIZE - BIG_ATTRIBUTES_FIRST;
+        let full = here + BLOCK_SIZE - ATTRIBUTE_HEAD - 1;
+        for (len, more) in [(ATTRIBUTE_VALUE_MAX8 + 1, 1), (full, 1), (full + 1, 2), (ATTRIBUTE_VALUE_MAX, ATTRIBUTE_MORE_MAX)] {
+            assert_eq!(more_for(len), more, "{len}");
+            v.set_attribute("f", raw("x", len, len as u32)).unwrap();
+            assert_eq!(v.superblock().version, VERSION_BIG_ATTRIBUTES, "{len}");
+            let blocks = list_blocks(&mut v, "f");
+            assert_eq!(blocks.len(), 1 + more, "{len}");
+            assert_eq!(magic_of(&mut v, blocks[0]), MAGIC_BIG_ATTRIBUTES);
+            assert_eq!(v.attribute("f", "x").unwrap(), Some(raw("x", len, len as u32)), "{len}");
+            assert_eq!(free - v.free_blocks(), 1 + more as u32, "{len}: the old list's blocks given back");
+        }
+        let mut v = clean(v);
+        assert_eq!(v.attribute("f", "x").unwrap(), Some(raw("x", ATTRIBUTE_VALUE_MAX, ATTRIBUTE_VALUE_MAX as u32)));
+        // Two values, all of the room a list has: 16 blocks after the first.
+        let rest = ATTRIBUTES_ROOM_BIG - (ATTRIBUTE_HEAD + 1 + ATTRIBUTE_VALUE_MAX) - ATTRIBUTE_HEAD - 1;
+        v.set_attribute("f", raw("y", rest, 7)).unwrap();
+        assert_eq!(list_blocks(&mut v, "f").len(), 1 + ATTRIBUTE_MORE_MAX);
+        assert_eq!(names_of(&mut v, "f"), ["x", "y"]);
+        assert_eq!(v.attribute("f", "y").unwrap(), Some(raw("y", rest, 7)));
+        // Past them: refused, nothing written.
+        let generation = v.superblock().generation;
+        assert!(matches!(v.set_attribute("f", raw("y", rest + 1, 7)), Err(Error::TooBig)));
+        assert!(matches!(v.set_attribute("f", raw("x", ATTRIBUTE_VALUE_MAX + 1, 1)), Err(Error::BadSize)));
+        assert_eq!(v.superblock().generation, generation);
+        // Names (and heads) past one block's room: refused, however short
+        // the values - what ATTRS answers stays one block's.
+        v.put("g", b"").unwrap();
+        let names: Vec<Attribute> = (0..16u8).map(|i| Attribute::new(&format!("{i:0>255}"), attribute_type::RAW, b"")).collect();
+        let generation = v.superblock().generation;
+        assert!(matches!(v.set_attributes("g", names), Err(Error::TooBig)));
+        assert_eq!(v.superblock().generation, generation);
+        v.delete("g").unwrap();
+        // Taken away: every block back.
+        v.set_attributes("f", Vec::new()).unwrap();
+        assert_eq!(v.free_blocks(), free);
+        v.set_attribute("f", raw("x", 30_000, 2)).unwrap();
+        v.delete("f").unwrap();
+        assert_eq!(v.free_blocks(), free + 2, "the list's blocks, the inode and its block");
+        assert_eq!(clean(v).free_blocks(), free + 2);
+    }
+
+    #[test]
+    fn a_directory_keeps_a_big_value_through_hashing_renames_and_snapshots() {
+        let mut v = checked();
+        v.make_directory("a").unwrap();
+        v.set_attribute("a", raw("icon", 12_000, 1)).unwrap();
+        v.set_attribute("", raw("wallpaper", 40_000, 2)).unwrap();
+        assert_eq!(list_blocks(&mut v, "a").len(), 1 + more_for(12_000 + 3));
+        for i in 0..300 {
+            v.put(&format!("a/n{i}"), b"n").unwrap();
+        }
+        assert!(is_hashed(&mut v, "a"));
+        v.snapshot("s").unwrap();
+        v.set_attribute("a", raw("icon", 5_000, 3)).unwrap();
+        v.rename("a", "b").unwrap();
+        let mut v = clean(v);
+        assert_eq!(v.attribute("b", "icon").unwrap(), Some(raw("icon", 5_000, 3)));
+        assert_eq!(v.attribute("", "wallpaper").unwrap(), Some(raw("wallpaper", 40_000, 2)));
+        v.clone_snapshot("s", "then").unwrap();
+        assert_eq!(v.in_clone("then", |v| v.attribute("a", "icon")).unwrap(), Some(raw("icon", 12_000, 1)));
+        v.delete_snapshot("s").unwrap();
+        v.delete_clone("then").unwrap();
+        for i in 0..300 {
+            v.delete(&format!("b/n{i}")).unwrap();
+        }
+        v.delete("b").unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_volume_of_23_reads_and_stays_23_until_a_list_needs_more_than_a_block() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"x").unwrap();
+        v.set_attribute("d", text("a", "1")).unwrap();
+        v.set_attribute("d/f", raw("b", ATTRIBUTE_VALUE_MAX8, 1)).unwrap();
+        assert_eq!(v.superblock().version, VERSION_DIR_ATTRIBUTES);
+        let mut v = clean(v);
+        v.set_attribute("d/f", raw("b", 100, 2)).unwrap();
+        v.rename("d", "e").unwrap();
+        assert_eq!(v.superblock().version, VERSION_DIR_ATTRIBUTES, "nothing big: still 23");
+        let mut v = clean(v);
+        assert_eq!(v.attribute("e/f", "b").unwrap(), Some(raw("b", 100, 2)));
+        v.set_attribute("e/f", raw("b", ATTRIBUTE_VALUE_MAX8 + 1, 3)).unwrap();
+        assert_eq!(v.superblock().version, VERSION_BIG_ATTRIBUTES);
+        let mut v = clean(v);
+        assert_eq!(v.attribute("e/f", "b").unwrap(), Some(raw("b", ATTRIBUTE_VALUE_MAX8 + 1, 3)));
+        assert_eq!(names_of(&mut v, "e"), ["a"]);
+    }
+
+    #[test]
+    fn a_power_cut_while_a_big_value_is_set_leaves_the_old_list_or_the_new() {
+        let mut v = checked();
+        v.allow_records().unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"contents").unwrap();
+        v.set_attribute("d/f", raw("a", 6_000, 1)).unwrap();
+        v.set_attribute("d", text("small", "1")).unwrap();
+        let base = v.into_device();
+        let mut cuts = 0;
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.set_attribute("d/f", raw("a", 30_000, 2)).is_ok() && v.set_attribute("d", raw("big", 9_000, 3)).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let at = format!("after {writes_allowed} writes");
+            let file = v.attribute("d/f", "a").unwrap().unwrap();
+            assert!(file == raw("a", 6_000, 1) || file == raw("a", 30_000, 2), "{at}");
+            let dir = names_of(&mut v, "d");
+            assert!(dir == ["small"] || dir == ["big", "small"], "{at}: {dir:?}");
+            if dir.len() == 2 {
+                assert_eq!(v.attribute("d", "big").unwrap(), Some(raw("big", 9_000, 3)), "{at}");
+            }
+            assert_eq!(contents(&mut v, "d/f"), b"contents", "{at}");
+            v.check_against_walk("after a cut").unwrap();
+            if done {
+                assert_eq!(file, raw("a", 30_000, 2));
+                assert_eq!(dir, ["big", "small"]);
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 20, "only {cuts} cut points were tried");
+    }
+
+    #[test]
+    fn a_damaged_block_of_a_big_list_is_found_and_repair_treats_it_as_the_first() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"kept").unwrap();
+        v.put("g", b"g").unwrap();
+        v.set_attribute("d", raw("icon", 10_000, 1)).unwrap();
+        v.set_attribute("g", raw("big", 10_000, 2)).unwrap();
+        v.put("later", b"x").unwrap();
+        // A block after the first: the list cannot be read, and says which.
+        let dir_more = list_blocks(&mut v, "d")[2];
+        let file_more = list_blocks(&mut v, "g")[1];
+        flip(&mut v, dir_more);
+        flip(&mut v, file_more);
+        says_checksum(v.attributes("d"), dir_more);
+        says_checksum(v.attributes("g"), file_more);
+        assert_eq!(contents(&mut v, "d/f"), b"kept");
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        let mut found: Vec<(String, Option<u32>)> = report.problems.iter().map(|p| (p.path.clone(), p.block)).collect();
+        found.sort();
+        assert_eq!(found, [("d".to_string(), Some(dir_more)), ("g".to_string(), Some(file_more))], "{:?}", report.problems);
+        let (device, done, report) = repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{done:?} {:?}", report.problems);
+        // As a damaged first block is: a directory's attributes dropped,
+        // its names kept; the file put aside, as before.
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.attributes("d").unwrap(), vec![]);
+        assert_eq!(contents(&mut v, "d/f"), b"kept");
+        clean(v);
+    }
+
+    #[test]
+    fn a_big_lists_blocks_all_get_copies_and_are_scrubbed() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("f", b"x").unwrap();
+        v.set_attribute("d", raw("icon", 20_000, 1)).unwrap();
+        v.set_attribute("f", raw("big", 20_000, 2)).unwrap();
+        v.snapshot("s").unwrap();
+        v.allow_copies().unwrap();
+        let total = v.superblock().total_blocks;
+        for path in ["d", "f"] {
+            let blocks = list_blocks(&mut v, path);
+            assert_eq!(blocks.len(), 5, "{path}: 20 KB past the first block's 3888 bytes is 4 more");
+            for number in blocks {
+                assert_eq!(v.read(number).unwrap(), v.read(copy_of(total, number)).unwrap(), "{path}: block {number}'s copy");
+            }
+        }
+        // A block after the first bad, and a first: a scrub mends both.
+        let file = list_blocks(&mut v, "f");
+        flip(&mut v, file[3]);
+        let dir = list_blocks(&mut v, "d");
+        flip(&mut v, dir[0]);
+        let mut scrub = v.scrub_start().unwrap();
+        while !v.scrub_step(&mut scrub, 8).unwrap() {}
+        assert_eq!((scrub.counts().mended, scrub.counts().lost), (2, 0), "{:?}", scrub.counts());
+        // Bad again: read from the copies.
+        flip(&mut v, file[2]);
+        flip(&mut v, dir[4]);
+        assert_eq!(v.attribute("f", "big").unwrap(), Some(raw("big", 20_000, 2)));
+        assert_eq!(v.attribute("d", "icon").unwrap(), Some(raw("icon", 20_000, 1)));
+        v.set_attribute("f", raw("big", 30_000, 3)).unwrap();
+        let mut v = clean(v);
+        assert_eq!(v.attribute("f", "big").unwrap(), Some(raw("big", 30_000, 3)));
+        v.clone_snapshot("s", "then").unwrap();
+        assert_eq!(v.in_clone("then", |v| v.attribute("f", "big")).unwrap(), Some(raw("big", 20_000, 2)));
+        clean(v);
+    }
+
+    #[test]
+    fn a_big_list_is_charged_every_block_and_the_check_agrees() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        v.set_quota(0, 100_000, 1_000).unwrap();
+        let blocks = |v: &Volume<MemDevice>| v.quotas().unwrap()[&0].blocks;
+        let before = blocks(&v);
+        v.set_attribute("f", raw("a", 100, 1)).unwrap();
+        assert_eq!(blocks(&v), before + 1);
+        v.set_attribute("f", raw("a", ATTRIBUTE_VALUE_MAX, 1)).unwrap();
+        assert_eq!(blocks(&v), before + 1 + ATTRIBUTE_MORE_MAX as u64);
+        let mut v = clean(v);
+        v.set_attribute("f", raw("a", 5_000, 1)).unwrap();
+        assert_eq!(blocks(&v), before + 2);
+        let mut v = clean(v);
+        v.delete("f").unwrap();
+        assert_eq!(blocks(&v), before - 2, "its inode and its block gone with it");
         clean(v);
     }
 
@@ -14683,6 +15088,10 @@ mod tests {
         v.set_attribute("many", text("window", "many")).unwrap();
         v.set_attribute("d/e", text("window", "deep")).unwrap();
         v.set_attribute("", text("window", "root")).unwrap();
+        // Big lists (version 24): a file's and a directory's, past one
+        // block - each of their blocks moved, and the first naming them.
+        v.set_attribute("three", raw("big", 20_000, 3)).unwrap();
+        v.set_attribute("d/e", raw("icon", 9_000, 4)).unwrap();
         v.make_index("rating", attribute_type::INT32).unwrap();
         v.set_quota(0, 100_000, 10_000).unwrap();
         v.snapshot("s").unwrap();
@@ -14702,6 +15111,9 @@ mod tests {
             assert_eq!(v.attribute(path, "window").unwrap(), Some(text("window", window)), "{path:?}");
         }
         assert_eq!(v.in_clone("c", |v| v.attribute("many", "window")).unwrap(), Some(text("window", "many")));
+        assert_eq!(v.attribute("three", "big").unwrap(), Some(raw("big", 20_000, 3)));
+        assert_eq!(v.attribute("d/e", "icon").unwrap(), Some(raw("icon", 9_000, 4)));
+        assert_eq!(v.in_clone("c", |v| v.attribute("three", "big")).unwrap(), Some(raw("big", 20_000, 3)));
         for i in (0..300).filter(|&i| i != 7) {
             assert_eq!(read(v, &format!("many/n{i}")), bytes(10 + i * 20, i as u8), "many/n{i}");
         }
