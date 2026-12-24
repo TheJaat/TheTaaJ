@@ -49,6 +49,10 @@ pub mod shape;
 /// glyph's pixels are kept in memory).
 pub const SIZE_MAX: u32 = 256;
 
+/// The widest and highest glyph drawn, in ems at the size drawn: no
+/// real glyph comes near it (the widest ligatures are a few ems).
+pub const GLYPH_EMS: u32 = 8;
+
 /// How deep composite glyphs may nest (a file that loops is refused).
 const DEPTH_MAX: u32 = 8;
 
@@ -570,8 +574,8 @@ fn sqrt(x: f32) -> f32 {
 }
 
 /// `glyph` of `font` drawn `size` pixels per em, the outline as it is
-/// (`Render::PLAIN`); None if the size is 0 or past SIZE_MAX, or the
-/// glyph's data is broken.
+/// (`Render::PLAIN`); None if the size is 0 or past SIZE_MAX, the
+/// glyph's data is broken, or it is more than GLYPH_EMS ems across.
 pub fn rasterise(font: &Font, glyph: u16, size: u32) -> Option<Glyph> {
     rasterise_with(font, glyph, size, Render::PLAIN)
 }
@@ -725,6 +729,13 @@ pub fn rasterise_with(font: &Font, glyph: u16, size: u32, render: Render) -> Opt
     }
     let width = (right - left).max(1) as u32;
     let height = (top - bottom).max(1) as u32;
+    // A glyph more than GLYPH_EMS ems across or high is not drawn: its
+    // pixels are kept in memory, and a font whose unitsPerEm is small and
+    // whose points are far apart would ask for gigabytes (fuzz-more-1).
+    let side_max = GLYPH_EMS * size + 2;
+    if width > side_max || height > side_max {
+        return None;
+    }
     let across = if render.subpixel { 3 } else { 1 };
     let mut raster = Raster::new(width as usize * across, height as usize);
     // Pixels to the bitmap: y down, from its top-left corner; three
@@ -817,8 +828,10 @@ impl Raster {
     fn curve(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) {
         let (dx, dy) = (p0.0 - 2.0 * p1.0 + p2.0, p0.1 - 2.0 * p1.1 + p2.1);
         let deviation = (dx * dx + dy * dy) as u32;
-        // Segments grow as the fourth root of the bend (font-rs).
-        let segments = (1 + isqrt(isqrt(deviation * 16 + 1))).min(64);
+        // Segments grow as the fourth root of the bend (font-rs). A bend
+        // of a hostile font's size (u32::MAX, the cast's most) is the most
+        // segments, not an overflow (fuzz-more-1).
+        let segments = (1 + isqrt(isqrt(deviation.saturating_mul(16).saturating_add(1)))).min(64);
         let mut pen = p0;
         for i in 1..=segments {
             let t = i as f32 / segments as f32;
@@ -910,7 +923,9 @@ impl Raster {
 
 fn isqrt(n: u32) -> u32 {
     let mut root = 0u32;
-    while (root + 1).saturating_mul(root + 1) <= n {
+    // checked, not saturating: a saturated square is u32::MAX, never past
+    // n = u32::MAX, and the root ran on until it overflowed (fuzz-more-1).
+    while (root + 1).checked_mul(root + 1).is_some_and(|square| square <= n) {
         root += 1;
     }
     root
@@ -1179,10 +1194,43 @@ mod tests {
         assert_eq!(Fonts::new(Vec::new(), 0).ascent(20), 0);
     }
 
+    /// fuzz-more-1: a curve whose bend is past what a u32 holds (a
+    /// hostile font's points, scaled) is drawn in the most segments; it
+    /// overflowed `deviation * 16` and panicked.
+    #[test]
+    fn a_curve_bent_past_a_u32() {
+        let mut raster = Raster::new(4, 4);
+        raster.curve((0.0, 0.0), (1.0e6, 1.0e6), (0.0, 4.0));
+        raster.curve((0.0, 0.0), (f32::MAX, -f32::MAX), (4.0, 4.0));
+        assert_eq!(raster.coverage().len(), 16);
+    }
+
+    /// fuzz-more-1: a font whose unitsPerEm is small makes its glyphs
+    /// many ems wide: refused, not drawn into a bitmap of hundreds of
+    /// megabytes (or, from points farther apart, of gigabytes).
+    #[test]
+    fn a_glyph_too_many_ems_across_is_not_drawn() {
+        let mut data = embedded::MONO.to_vec();
+        let size = directory_size(&data[..12]).unwrap();
+        let (head, _) = table_in(&data[..size], b"head").unwrap();
+        // 16, the least the standard allows: DejaVu Sans Mono's 2048 units
+        // an em are then 128 ems.
+        data[head + 18..head + 20].copy_from_slice(&16u16.to_be_bytes());
+        let font = Font::parse(&data).unwrap();
+        let w = font.glyph('W').unwrap();
+        assert!(rasterise(&font, w, 64).is_none());
+        assert!(rasterise_with(&font, w, 64, Render::DEFAULT).is_none());
+        // The real font, at the largest size, still draws.
+        let font = mono();
+        let w = font.glyph('W').unwrap();
+        assert!(rasterise(&font, w, SIZE_MAX).is_some_and(|g| g.width > 100 && g.width < 300));
+    }
+
     #[test]
     fn small_helpers() {
         assert_eq!((floor(-0.5), floor(1.5), floor(2.0)), (-1.0, 1.0, 2.0));
         assert_eq!((ceil(-0.5), ceil(1.5), ceil(2.0)), (0.0, 2.0, 2.0));
         assert_eq!((isqrt(0), isqrt(15), isqrt(16)), (0, 3, 4));
+        assert_eq!(isqrt(u32::MAX), 65535, "fuzz-more-1: once ran past u16 and overflowed");
     }
 }
