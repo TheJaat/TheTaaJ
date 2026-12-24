@@ -203,8 +203,8 @@ The same caps. On the branch with both parts, every file touched first (Bugs, pa
 
 - **Directories in indexes and queries** (above).
 - **Values past 8 KiB through the file protocol**: ATTR_READ and ATTR_WRITE carry a value in one message. Reading and writing a value in pieces (an offset and a length, as READ has) is a protocol change of its own. `tfstool` reads and writes all 64 KiB on the host.
-- **A live query and a hard link with a name outside its directory** (Bugs, part 3).
-- **A move told as a move** (J113's other part left): a rename is still a LEFT and an ENTERED.
+- **A live query and a hard link with a name outside its directory** (Bugs, part 3). Done since in live-links-1 (the next entry).
+- **A move told as a move** (J113's other part left): a rename is still a LEFT and an ENTERED. Done since in live-links-1: MOVED, asked for by LIVE_MOVES.
 - `attrs64-test` checks `attr set docs a b` and `attr docs` on TheTaaJ and `tfstool attrs` of `docs` after, but it was not run here: it waits for the night test.
 
 ## Testing note
