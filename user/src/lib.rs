@@ -1112,6 +1112,76 @@ pub fn reply_receive(
     }
 }
 
+/// What `port_reply_receive` was handed: a port key, and the message it
+/// took from the key's channel - its length and handle count, as
+/// `receive` returns them - or None: the key alone, as `port_wait` hands
+/// it out (the program receives on its channel itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortReceived {
+    pub key: u64,
+    pub message: Option<(usize, usize)>,
+}
+
+/// `reply_receive` for a server that waits on a port (PORT_REPLY_RECEIVE,
+/// K251, k251-port-1): sends `answer` and `answer_handles` on `reply_end`
+/// (0: no answer), arms `rearm`'s key again if there is one (as
+/// `port_bind` of it once more), waits on `port` for one ready key until
+/// `deadline`, and takes that key's message into `buffer` and `handles`
+/// when the key was bound READY with a handle this program still holds
+/// for that channel. As `send`, `port_bind`, `port_wait` and `receive`,
+/// in one entry into the kernel. Errors as `reply_receive`'s: `sent`
+/// false, the answer's own (or UnknownCall: a kernel without the call,
+/// nothing done); true, after it went - an arming refused (NotFound: the
+/// key gone, or bound by a handle this program no longer holds for that
+/// channel) or the wait's own. A signal during a wait with no deadline
+/// waits again, as `port_wait` does, without the answer and the arming
+/// already made.
+#[allow(clippy::too_many_arguments)]
+pub fn port_reply_receive(
+    port: Handle,
+    reply_end: Handle,
+    answer: &[u8],
+    answer_handles: &[Handle],
+    rearm: Option<u64>,
+    buffer: &mut [u8],
+    handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<PortReceived, CallReplyError> {
+    use abi::port_request as word;
+    let (mut reply_end, mut rearm) = (reply_end, rearm);
+    loop {
+        let mut words = [0u64; abi::PORT_REPLY_RECEIVE_REQUEST_WORDS];
+        words[word::ANSWER..word::ANSWER + 4].copy_from_slice(&[answer.as_ptr() as u64, answer.len() as u64, answer_handles.as_ptr() as u64, answer_handles.len() as u64]);
+        words[word::RECEIVE..word::RECEIVE + 4].copy_from_slice(&[buffer.as_mut_ptr() as u64, buffer.len() as u64, handles.as_mut_ptr() as u64, handles.len() as u64]);
+        words[word::DEADLINE] = deadline.unwrap_or(abi::wait::FOREVER);
+        // Sent, unless the kernel says otherwise.
+        words[word::SENT] = 1;
+        words[word::KEY] = rearm.unwrap_or(0);
+        words[word::FLAGS] = if rearm.is_some() { word::REARM } else { 0 };
+        let made = syscall(call::PORT_REPLY_RECEIVE, port, words.as_mut_ptr() as u64, reply_end);
+        // The kernel may have written these words; read them as memory
+        // it changed. SAFETY: a live local array, in bounds.
+        let [sent, key, flags] = [word::SENT, word::KEY, word::FLAGS].map(|n| unsafe { core::ptr::read_volatile(&words[n]) });
+        let sent = reply_end == 0 || sent == 1;
+        match abi::decode(made) {
+            Ok(packed) if flags == word::TAKEN => {
+                return Ok(PortReceived { key, message: Some(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize)) });
+            }
+            Ok(_) => return Ok(PortReceived { key, message: None }),
+            // A kernel without the call ran none of it: the answer is
+            // still the program's to send.
+            Err(Error::UnknownCall) => return Err(CallReplyError { error: Error::UnknownCall, sent: reply_end == 0 }),
+            // The answer went and the key was armed; only the wait was
+            // cut short: wait again, with neither.
+            Err(Error::Interrupted) if sent && deadline.is_none() => {
+                reply_end = 0;
+                rearm = None;
+            }
+            Err(error) => return Err(CallReplyError { error, sent }),
+        }
+    }
+}
+
 /// As `object_wait_until` (or `object_wait`, with no deadline), but a
 /// signal that runs a handler ends the wait: `Err(Interrupted)`, after
 /// the handler ran. For the calls POSIX says fail with EINTR whatever
