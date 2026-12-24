@@ -377,3 +377,115 @@ fn the_summary_is_the_line_every_driver_prints() {
     assert_eq!(edid.name(), None);
     assert_eq!(edid.summary().to_string(), "RHT \"no name\" (EDID 1.4), no mode of its own");
 }
+
+/// A CTA-861 block (k217-cta-1): `flags` byte 3, the data blocks (each a
+/// tag and a payload) from byte 4, then `timings` (18 bytes each), the
+/// checksum made.
+fn cta_block(revision: u8, flags: u8, blocks: &[(u8, &[u8])], timings: &[[u8; 18]]) -> [u8; 128] {
+    let mut b = [0u8; 128];
+    b[..4].copy_from_slice(&[cta::TAG, revision, 0, flags]);
+    let mut at = 4;
+    for &(tag, payload) in blocks {
+        b[at] = tag << 5 | payload.len() as u8;
+        b[at + 1..at + 1 + payload.len()].copy_from_slice(payload);
+        at += 1 + payload.len();
+    }
+    b[2] = at as u8;
+    for t in timings {
+        b[at..at + 18].copy_from_slice(t);
+        at += 18;
+    }
+    b[127] = 0u8.wrapping_sub(b[..127].iter().fold(0u8, |s, &x| s.wrapping_add(x)));
+    b
+}
+
+/// 1920x1080 at 60 Hz, CTA-861's own timing for VIC 16 (148.5 MHz,
+/// 280 and 45 blanking, 88/44 and 4/5 porch and sync, 16:9 at 160x90 cm).
+const DTD_1080P: [u8; 18] = [0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0x00, 0x40, 0x84, 0x63, 0x00, 0x00, 0x1E];
+
+#[test]
+fn a_televisions_cta_block_gives_its_modes_and_hdmi() {
+    // k217-cta-1: what an HDMI television typically sends - VIC 16
+    // native, 4, 5, 19, 31, 97 (4K60), basic audio, YCbCr, HDMI's block
+    // with its address 1.0.0.0 and 300 MHz, then one detailed timing.
+    let video: &[u8] = &[0x90, 0x04, 0x05, 0x13, 0x1F, 0x61];
+    let audio: &[u8] = &[0x09, 0x07, 0x07];
+    let hdmi: &[u8] = &[0x03, 0x0C, 0x00, 0x10, 0x00, 0x00, 0x3C];
+    let b = cta_block(3, 0xF1, &[(cta::VIDEO, video), (cta::AUDIO, audio), (cta::VENDOR, hdmi)], &[DTD_1080P]);
+    let c = cta::Cta::parse(&b).unwrap();
+    assert_eq!((c.revision(), c.underscan(), c.basic_audio(), c.ycbcr()), (3, true, true, (true, true)));
+    let vics: Vec<(u8, bool)> = c.video().map(|v| (v.code, v.native)).collect();
+    assert_eq!(vics, [(16, true), (4, false), (5, false), (19, false), (31, false), (97, false)]);
+    assert_eq!(c.hdmi(), Some(cta::Hdmi { physical_address: 0x1000, max_tmds_mhz: Some(300) }));
+    let t: Vec<_> = c.detailed_timings().collect();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].size(), Size { width: 1920, height: 1080, refresh: 60, interlaced: false });
+    let modes: Vec<(u32, u32, u32, bool)> = c.modes().map(|m| (m.width, m.height, m.refresh, m.interlaced)).collect();
+    assert_eq!(modes, [(1920, 1080, 60, false), (1920, 1080, 60, false), (1280, 720, 60, false), (1920, 1080, 60, true), (1280, 720, 50, false), (1920, 1080, 50, false), (3840, 2160, 60, false)]);
+    // Found after the base block, as byte 126 counts it.
+    let mut whole = qemu_edid(0, 0).to_vec();
+    whole.extend_from_slice(&b);
+    assert_eq!(cta::find(&whole, 1), Some(c));
+    assert_eq!(cta::find(&whole, 0), None, "not counted: not looked at");
+    assert_eq!(cta::find(&whole[..200], 1), None, "not all there");
+}
+
+#[test]
+fn a_cta_block_that_lies_loses_only_what_it_lies_about() {
+    // k217-cta-1: every offset and length checked against the block.
+    let video: &[u8] = &[0x90, 0x04];
+    let b = cta_block(3, 0, &[(cta::VIDEO, video)], &[DTD_1080P]);
+    // A wrong checksum, a wrong tag, too short: not a block.
+    let mut bad = b;
+    bad[5] ^= 1;
+    assert_eq!(cta::Cta::parse(&bad), None);
+    let mut bad = b;
+    (bad[0], bad[127]) = (0x70, bad[127].wrapping_add(cta::TAG).wrapping_sub(0x70));
+    assert_eq!(cta::Cta::parse(&bad), None);
+    assert_eq!(cta::Cta::parse(&b[..127]), None);
+    // d past the block, or inside the header: refused.
+    for d in [1, 2, 3, 127, 200] {
+        let mut bad = b;
+        let old = bad[2];
+        (bad[2], bad[127]) = (d, bad[127].wrapping_add(old).wrapping_sub(d));
+        assert_eq!(cta::Cta::parse(&bad), None, "d = {d}");
+    }
+    // A data block longer than room before d: it and the rest dropped,
+    // the timings kept.
+    let mut lying = b;
+    lying[4] = cta::VIDEO << 5 | 31;
+    lying[127] = lying[127].wrapping_add(2).wrapping_sub(31);
+    let c = cta::Cta::parse(&lying).unwrap();
+    assert_eq!((c.data_blocks().count(), c.detailed_timings().count()), (0, 1));
+    // d = 0: neither data blocks nor timings, whatever the bytes say.
+    let mut none = b;
+    (none[2], none[127]) = (0, none[127].wrapping_add(b[2]));
+    let c = cta::Cta::parse(&none).unwrap();
+    assert_eq!((c.data_blocks().count(), c.detailed_timings().count()), (0, 0));
+    // Revision 1 and 2: no data blocks (d's bytes are timings), and
+    // revision 1 has no flags.
+    let b1 = cta_block(1, 0xF0, &[], &[DTD_1080P]);
+    let c = cta::Cta::parse(&b1).unwrap();
+    assert_eq!((c.data_blocks().count(), c.basic_audio(), c.detailed_timings().count()), (0, false, 1));
+    let c = cta::Cta::parse(&cta_block(2, 0x40, &[(cta::VIDEO, video)], &[])).unwrap();
+    assert_eq!((c.data_blocks().count(), c.video().count(), c.basic_audio()), (0, 0, true));
+    // Bytes that name no mode: 0, 128, 255; an unknown code not guessed.
+    assert_eq!(cta::vic_mode(0), None);
+    let odd = cta_block(3, 0, &[(cta::VIDEO, &[0x00, 0x80, 0xFF, 0x41, 0xC0])], &[]);
+    let c = cta::Cta::parse(&odd).unwrap();
+    let vics: Vec<(u8, bool)> = c.video().map(|v| (v.code, v.native)).collect();
+    assert_eq!(vics, [(65, false), (64, true)]);
+    assert_eq!(c.modes().count(), 1, "65 unknown, 64 (1080p100) known");
+    // A vendor block too short, or another vendor's: no HDMI.
+    let short = cta_block(3, 0, &[(cta::VENDOR, &[0x03, 0x0C, 0x00, 0x10])], &[]);
+    assert_eq!(cta::Cta::parse(&short).unwrap().hdmi(), None);
+    let other = cta_block(3, 0, &[(cta::VENDOR, &[0xD8, 0x5D, 0xC4, 0x01, 0x78])], &[]);
+    assert_eq!(cta::Cta::parse(&other).unwrap().hdmi(), None);
+    let no_tmds = cta_block(3, 0, &[(cta::VENDOR, &[0x03, 0x0C, 0x00, 0x21, 0x00])], &[]);
+    assert_eq!(cta::Cta::parse(&no_tmds).unwrap().hdmi(), Some(cta::Hdmi { physical_address: 0x2100, max_tmds_mhz: None }));
+    let zero_tmds = cta_block(3, 0, &[(cta::VENDOR, &[0x03, 0x0C, 0x00, 0x21, 0x00, 0x00, 0x00])], &[]);
+    assert_eq!(cta::Cta::parse(&zero_tmds).unwrap().hdmi().unwrap().max_tmds_mhz, None, "0: not said");
+    // Each YCbCr flag on its own.
+    assert_eq!(cta::Cta::parse(&cta_block(3, 0x20, &[], &[])).unwrap().ycbcr(), (true, false));
+    assert_eq!(cta::Cta::parse(&cta_block(3, 0x10, &[], &[])).unwrap().ycbcr(), (false, true));
+}

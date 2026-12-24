@@ -41,6 +41,10 @@ name = "e1000"
 version = "0.1.0"
 
 [[package]]
+name = "edid"
+version = "0.1.0"
+
+[[package]]
 name = "ext4"
 version = "0.1.0"
 
@@ -73,6 +77,7 @@ dependencies = [
  "bluetooth",
  "console",
  "crypto",
+ "edid",
  "fileserver",
  "flac",
  "hid",

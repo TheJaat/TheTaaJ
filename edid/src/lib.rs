@@ -30,13 +30,15 @@
 //!  127      checksum: all 128 bytes add up to 0 (mod 256)
 //! ```
 //!
-//! Extension blocks (CTA-861's timings, DisplayID) are not read yet: the
-//! base block always has the preferred mode for screens up to 4095
-//! pixels a side.
+//! CTA-861 extension blocks are read by `cta` (k217-cta-1): the modes by
+//! number, more detailed timings, HDMI's block. DisplayID blocks are not
+//! read yet: the base block always has the preferred mode for screens up
+//! to 4095 pixels a side.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod cta;
 #[cfg(test)]
 mod tests;
 
