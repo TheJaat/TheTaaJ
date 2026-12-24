@@ -382,6 +382,46 @@ mod tests {
     }
 
     #[test]
+    fn the_smallest_fft_and_one_of_a_wrong_size() {
+        let fft = Fft::new(2);
+        let (mut re, mut im) = (vec![1.0, 3.0], vec![0.0, 0.0]);
+        fft.run(&mut re, &mut im, false);
+        assert!((re[0] - 4.0).abs() < 1e-6 && (re[1] + 2.0).abs() < 1e-6 && im.iter().all(|v| v.abs() < 1e-6));
+        assert!(std::panic::catch_unwind(|| Fft::new(12)).is_err(), "12 is not a power of two");
+        assert!(std::panic::catch_unwind(|| Fft::new(1)).is_err(), "1 is too small");
+    }
+
+    #[test]
+    fn the_window_is_hann_s_square_root() {
+        // Zero at its start, whole at its middle, and squared its halves
+        // add to exactly 1.
+        let ns = NoiseSuppressor::new(16000);
+        let (n, w) = (ns.n, &ns.window);
+        assert_eq!(w.len(), n);
+        assert!(w[0].abs() < 1e-3 && (w[n / 2] - 1.0).abs() < 1e-6);
+        assert!((w[n / 4] - 0.5f32.sqrt()).abs() < 1e-4);
+        for i in 0..n / 2 {
+            assert!((w[i] * w[i] + w[i + n / 2] * w[i + n / 2] - 1.0).abs() < 1e-5, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_recording_is_cleaned_to_its_last_sample() {
+        // Steady noise only: down to its very end, the last half frame
+        // too (worked out from the silence after it).
+        let rate = 16000;
+        let mut rng = Lcg(9);
+        let noise: Vec<f32> = (0..3 * rate).map(|_| 0.05 * rng.next()).collect();
+        let mut cleaned = noise.clone();
+        let mut ns = NoiseSuppressor::new(rate as u32);
+        let hop = ns.delay();
+        ns.clean(&mut cleaned);
+        let end = noise.len();
+        let down = db(power(&noise[end - hop..]) / power(&cleaned[end - hop..]));
+        assert!(down > 6.0, "the last half frame down {down} dB");
+    }
+
+    #[test]
     fn frames_are_about_20_ms() {
         assert_eq!(NoiseSuppressor::new(8000).frame_length(), 256);
         assert_eq!(NoiseSuppressor::new(16000).frame_length(), 512);
@@ -513,6 +553,88 @@ mod tests {
         let after = 5 * rate..6 * rate;
         let erle = db(power(&echo[after.clone()]) / power(&out[after]));
         assert!(erle > 20.0, "after the double talk, the echo down {erle} dB");
+        // And the hold let go again (the hangover counts down).
+        assert!(!ec.double_talk(), "still holding at the end");
+    }
+
+    #[test]
+    fn the_far_power_is_kept_as_it_slides() {
+        // The running sum of squares is the last `length` far samples'
+        // at every step, between its refreshes too.
+        let mut rng = Lcg(21);
+        let mut ec = EchoCanceller::new(100);
+        let mut far = Vec::new();
+        for i in 0..350 {
+            let x = 0.5 * rng.next();
+            far.push(x);
+            ec.process(0.0, x);
+            let sum: f32 = far.iter().rev().take(100).map(|v| v * v).sum();
+            assert!((ec.power - sum).abs() < 1e-3 * sum.max(1.0), "step {i}: {} not {sum}", ec.power);
+        }
+    }
+
+    #[test]
+    fn the_noise_estimate_follows_the_noise_s_level() {
+        // White noise of variance a^2/3: each bin's mean power, under a
+        // window whose square sums to n/2, is n/2 times that. The
+        // estimate (a smoothed minimum) lies below it but not far, and
+        // stays there.
+        let rate = 16000;
+        let mut rng = Lcg(17);
+        let mut ns = NoiseSuppressor::new(rate);
+        let n = ns.frame_length();
+        let mean = n as f32 / 2.0 * 0.1 * 0.1 / 3.0;
+        let mut out = Vec::new();
+        for seconds in [3, 3] {
+            let noise: Vec<f32> = (0..seconds * rate as usize).map(|_| 0.1 * rng.next()).collect();
+            ns.push(&noise, &mut out);
+            let bins = n / 8..3 * n / 8;
+            let average = bins.clone().map(|k| ns.noise(k)).sum::<f32>() / bins.len() as f32;
+            let level = db(average / mean);
+            assert!(level < 0.0 && level > -15.0, "the estimate {level} dB from the mean");
+        }
+    }
+
+    #[test]
+    fn the_noise_estimate_scales_with_the_noise() {
+        // 20 dB less noise, 20 dB less estimate.
+        let estimate = |level: f32| {
+            let mut rng = Lcg(31);
+            let mut ns = NoiseSuppressor::new(16000);
+            let noise: Vec<f32> = (0..48_000).map(|_| level * rng.next()).collect();
+            ns.push(&noise, &mut Vec::new());
+            let n = ns.frame_length();
+            (n / 8..3 * n / 8).map(|k| ns.noise(k)).sum::<f32>()
+        };
+        let ratio = db(estimate(0.1) / estimate(0.01));
+        assert!((ratio - 20.0).abs() < 1.0, "{ratio} dB");
+    }
+
+    #[test]
+    fn a_gain_rises_at_once_and_falls_by_halves() {
+        // Noise, then a loud tone: the tone's bin is whole in its first
+        // frame. Then noise again: its gain falls half way each frame.
+        let rate = 16000;
+        let mut rng = Lcg(23);
+        let mut ns = NoiseSuppressor::new(rate);
+        let (n, hop) = (ns.frame_length(), ns.delay());
+        let mut out = Vec::new();
+        let noise: Vec<f32> = (0..2 * rate as usize).map(|_| 0.01 * rng.next()).collect();
+        ns.push(&noise, &mut out);
+        let k = n / 8;
+        let frequency = k as f32 * rate as f32 / n as f32;
+        let tone: Vec<f32> = (0..n).map(|i| 0.01 * rng.next() + 0.5 * (2.0 * core::f32::consts::PI * frequency * i as f32 / rate as f32).sin()).collect();
+        ns.push(&tone[..hop], &mut out);
+        assert!(ns.gain[k] > 0.99, "the tone's first frame: gain {}", ns.gain[k]);
+        ns.push(&tone[hop..], &mut out);
+        let mut before = ns.gain[k];
+        for _ in 0..3 {
+            let quiet: Vec<f32> = (0..hop).map(|_| 0.01 * rng.next()).collect();
+            ns.push(&quiet, &mut out);
+            let g = ns.gain[k];
+            assert!(g >= 0.5 * before + 0.5 * FLOOR - 1e-6 && g < before, "{before} then {g}");
+            before = g;
+        }
     }
 
     #[test]
@@ -540,6 +662,12 @@ mod tests {
             let mic = (i as f32 * 0.01).sin() * 0.1;
             assert_eq!(ec.process(mic, 0.0), mic);
         }
+        // Silence both ways is not double talk.
+        let mut ec = EchoCanceller::new(64);
+        for _ in 0..10 {
+            ec.process(0.0, 0.0);
+        }
+        assert!(!ec.double_talk());
     }
 }
 

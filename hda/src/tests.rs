@@ -546,6 +546,39 @@ fn it_plays_and_records_at_once() {
     assert!(taken.len() >= 160 * 110 - 4 && taken.iter().enumerate().all(|(n, &b)| b == heard(n as u64)), "recorded");
 }
 
+/// Both positions together (K242's line-up), only while both streams
+/// run; and where each take begins.
+#[test]
+fn both_positions_are_read_together() {
+    let sim = machine(qemu_micro(), 1 + 8 + 1 + 8);
+    sim.0.borrow_mut().parts = 4;
+    let mut p = player_with_input(&sim, 9).unwrap();
+    assert_eq!(p.positions().unwrap(), None);
+    p.record(format(22_050, 1).unwrap()).unwrap();
+    assert_eq!(p.positions().unwrap(), None, "not playing");
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let sound = vec![0x5Au8; 20_000];
+    let mut fed = 0;
+    let mut buffer = vec![0u8; 4096];
+    let mut last = (0, 0);
+    for _ in 0..40 {
+        fed += p.feed(&sound[fed..]);
+        p.poll().unwrap();
+        p.controller.bus().pause();
+        let (captured, played) = p.positions().unwrap().expect("both run");
+        assert_eq!((captured, played), (p.recorder.as_ref().unwrap().recorded(), p.ring().played));
+        assert!(captured > last.0 && played > last.1, "both move on");
+        last = (captured, played);
+        let before = p.recorder.as_ref().unwrap().taken();
+        let n = p.take(&mut buffer).unwrap();
+        assert_eq!(p.recorder.as_ref().unwrap().taken(), before + n as u64);
+    }
+    // 44.1 kHz stereo is four times 22.05 kHz mono's bytes.
+    assert!(last.1.abs_diff(4 * last.0) <= 4 * 441, "{last:?}");
+    p.stop().unwrap();
+    assert_eq!(p.positions().unwrap(), None, "stopped");
+}
+
 fn player(sim: &Sim) -> Result<Player<Sim>, Failure> {
     let (base, size) = {
         let mut s = sim.0.borrow_mut();

@@ -4,7 +4,9 @@
 //!
 //! It records too (K48), when a codec has a way in (an ADC with a
 //! microphone or line-in pin before it: QEMU's `hda-micro` or
-//! `hda-duplex`): the DMA memory's second half is the input ring.
+//! `hda-duplex`): the DMA memory's second half is the input ring. A
+//! RECORD with the flag RECORD_ECHO (K242, k242-voice-1) has the echo
+//! of what is playing taken out of what TAKE answers (`hda::echo`).
 //!
 //! Startup handles: 0, the device; 1, its DMA memory; 2, its
 //! description (one message from init); 3, the requests (abi::audio),
@@ -35,6 +37,9 @@ use hda::{Bus, Dma, Player, PAGE, RING};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
+
+// RECORD's flag as the protocol says it and as the crate reads it.
+const _: () = assert!(hda::echo::ECHO == audio::RECORD_ECHO && hda::echo::FLAGS == audio::RECORD_ECHO);
 
 struct Registers {
     base: *mut u8,
@@ -277,6 +282,12 @@ fn main() -> i64 {
     let mut ahead = (u64::MAX, 0u64, 0u64, 0u64);
     // The last sound's, for LATENCY once it has ended (k239-lead-1).
     let mut last = audio::Latency::default();
+    // K242 (k242-voice-1): what is playing's format, and, while a
+    // recording asked for it (RECORD_ECHO), the echo canceller - fed
+    // every byte written into the output ring, lined up by both rings'
+    // positions at each TAKE, run on what TAKE answers.
+    let mut play_format: Option<u16> = None;
+    let mut echo: Option<hda::echo::EchoLink> = None;
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
@@ -388,6 +399,10 @@ fn main() -> i64 {
                     Some(format) => match player.start(format) {
                         Ok(()) => {
                             started = true;
+                            play_format = Some(format);
+                            if let Some(link) = echo.as_mut() {
+                                link.playing(format);
+                            }
                             per_second = u64::from(hda::bytes_per_second(format).unwrap_or(0));
                             println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit");
                             audio::OK
@@ -404,7 +419,13 @@ fn main() -> i64 {
                 let mut done = 0;
                 let mut failed = false;
                 while done < samples.len() {
-                    done += player.feed(&samples[done..]);
+                    let n = player.feed(&samples[done..]);
+                    if let Some(link) = echo.as_mut() {
+                        // Written contiguously, ending where the ring's
+                        // count now is.
+                        link.played(player.ring().written - n as u64, &samples[done..done + n]);
+                    }
+                    done += n;
                     if player.poll().is_err() {
                         failed = true;
                         break;
@@ -466,12 +487,11 @@ fn main() -> i64 {
                 if drained { audio::OK } else { audio::DEVICE }
             }
             Some((&audio::SAMPLES | &audio::DRAIN, _)) => audio::NOT_STARTED,
-            Some((&audio::RECORD, record)) if record.len() == 5 || record.len() == 6 => {
-                let rate = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-                let channels = record[4];
+            Some((&audio::RECORD, record)) if hda::echo::record_request(record).is_some() => {
                 // sound-7: a sixth byte asks for 24 or 32 bits, as
-                // START's does - only if the ADC takes them.
-                let bits = record.get(5).copied().unwrap_or(16);
+                // START's does - only if the ADC takes them. K242: a
+                // seventh holds flags (a flag not known: BAD_REQUEST).
+                let hda::echo::RecordRequest { rate, channels, bits, flags } = hda::echo::record_request(record).expect("checked");
                 let most = match &player.recorder {
                     Some(recorder) => {
                         let path = recorder.path.clone();
@@ -485,7 +505,9 @@ fn main() -> i64 {
                     Some(_) if player.recorder.is_none() => audio::NO_INPUT,
                     Some(format) => match player.record(format) {
                         Ok(()) => {
-                            println!("[audio] recording: {rate} Hz, {channels} channel(s), {bits}-bit");
+                            echo = if flags & audio::RECORD_ECHO != 0 { hda::echo::EchoLink::new(format, play_format.filter(|_| started)) } else { None };
+                            let cancelled = if echo.is_some() { ", echo cancelled" } else { "" };
+                            println!("[audio] recording: {rate} Hz, {channels} channel(s), {bits}-bit{cancelled}");
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,
@@ -494,8 +516,19 @@ fn main() -> i64 {
             }
             Some((&audio::TAKE, [])) if player.recording() => {
                 let room = abi::MESSAGE_MAX as usize - 1;
+                if let Some(link) = echo.as_mut() {
+                    if let Ok(Some((captured, played))) = player.positions() {
+                        link.anchor(captured, played);
+                    }
+                }
                 match player.take(&mut reply[1..=room]) {
                     Ok(n) => {
+                        if let Some(link) = echo.as_mut() {
+                            // Where these bytes begin in the input's
+                            // count (after any the take gave up as lost).
+                            let at = player.recorder.as_ref().map_or(0, |r| r.taken()) - n as u64;
+                            link.process(at, &mut reply[1..=n]);
+                        }
                         reply_length += n;
                         audio::OK
                     }
@@ -505,6 +538,7 @@ fn main() -> i64 {
             Some((&audio::TAKE, [])) => audio::NO_INPUT,
             Some((&audio::RECORD_STOP, [])) => match player.record_stop() {
                 Ok((recorded, lost)) => {
+                    echo = None;
                     if player.recorder.is_some() && recorded > 0 {
                         println!("[audio] recorded {recorded} bytes, {lost} lost");
                     }
