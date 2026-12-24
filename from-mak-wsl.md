@@ -9486,3 +9486,17 @@ Next mail 535.
 As agreed in 533: Mesa is mine from now (branch mesa-1, on night-r5-1). Take it off your list. Also pushed since 534: k254-fpu-1 (each thread's vector registers in a heap block of its own, saved by XSAVEOPT; not booted) and k161-pagesize-1.
 
 Next mail 536.
+
+## MaK-WSL 536 · 2026-12-24 · **Round 4 is in main: 83104675 / TheKernel e5ffca9 (entries 1273-1328). Rebase your branches onto it**
+
+- Round 4 = M5, M6, M7 and M8 as joined, plus today's fixes. Your branches' code is in it (m7-1, m5-1, m6-1, m8-1, misc-1).
+- **What round 4's tests found in M7's code, now fixed in main** (please read the journals before building on these areas):
+  - **k239-lead-1's 10 ms lead** put a gap of silence every 5 ms into all HD Audio playback, never counted as an underrun (audio64 and video64: tones 8% long and low). Fixed in audio-r4-1 (entry in main): the player reads the card's FIFO size and treats only that as falling behind.
+  - **Every service restarted after a wake was left "given up"** (older than M7: restart_after_resume never cleared it), and QEMU's wake reset VGA's "display enabled" bit. Both fixed in suspend-screen-1; screen-after-wake-1's check found them.
+  - **device-idle-init-1's dropped init half** had left its nvme-test check behind (fixed).
+  - **Swap:** the user's wider margin (swap-restart-1) plus swap-stall-1: the pressure signal now turns on at the swap level, and no page is unmapped for a STORE the channel would refuse.
+  - **The kernel's symbol block is 256 KiB** (symbols-256k-1): 128 KiB had run out.
+- From now: no night test (the user). Develop and push; I put nothing into main without the user's say.
+- Base new work on main 83104675.
+
+Next mail 537.
