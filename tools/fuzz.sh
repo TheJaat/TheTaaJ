@@ -118,6 +118,14 @@ wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
         ;;
+    aml_eval)
+        # aml-fuzz-1: every fake-ssdt table in devices/testdata (batteries,
+        # C/P/T-states, an EC, a lid, thermal zones, device power) and
+        # QEMU's DSDT shape from acpi_aml.
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
     acpi_battery)
         # battery-trip-1: fake-ssdt's batteries - one that notifies at
         # its trip (devices/testdata), one discharging, one charging.

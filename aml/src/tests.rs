@@ -930,3 +930,32 @@ fn a_buffer_or_a_field_that_runs_past_what_it_may_is_refused() {
     let (mut aml, mut m) = loaded(&[method("FLD1", 0, &[fits])]);
     assert_eq!(aml.evaluate("\\FLD1", &[], &mut m), Ok(Object::Integer(0)));
 }
+
+#[test]
+fn a_field_of_no_bits_or_past_its_space_is_no_panic() {
+    // aml-fuzz-1 (aml_eval): two panics, from a table.
+    // OperationRegion (TOP, SystemMemory, 0xFFFFFFFFFFFFFFFF, 0x10)
+    // Field (TOP, ByteAcc, NoLock, Preserve) { , 8, PAST, 8 }: the
+    // region's offset plus the field's byte overflowed.
+    let (mut aml, mut m) = loaded(&[
+        region("TOP_", space::SYSTEM_MEMORY, u64::MAX, 0x10),
+        field("TOP_", 0x01, &[("", 8), ("PAST", 8)]),
+        method("SETP", 1, &[store(arg(0), nm("PAST"))]),
+    ]);
+    assert!(aml.evaluate("\\PAST", &[], &mut m).is_err());
+    assert!(aml.evaluate("\\SETP", &[Object::Integer(1)], &mut m).is_err());
+    assert!(m.log.is_empty(), "nothing read or written: {:?}", m.log);
+    // Field (CMOS, ByteAcc, NoLock, Preserve) { NONE, 0, NEXT, 8 }: a
+    // field of no bits - `bits - 1` overflowed. It reads as nothing and
+    // writes nothing; the field after it is where it was.
+    let (mut aml, mut m) = loaded(&[
+        region("CMOS", space::SYSTEM_IO, 0x70, 2),
+        field("CMOS", 0x01, &[("NONE", 0), ("NEXT", 8)]),
+        method("SETN", 1, &[store(arg(0), nm("NONE"))]),
+    ]);
+    assert_eq!(aml.evaluate("\\NONE", &[], &mut m), Ok(Object::Integer(0)));
+    aml.evaluate("\\SETN", &[Object::Integer(0xFF)], &mut m).unwrap();
+    assert!(m.log.is_empty(), "a field of no bits touched the host: {:?}", m.log);
+    m.values.insert((space::SYSTEM_IO, 0x70), 0x42);
+    assert_eq!(aml.evaluate("\\NEXT", &[], &mut m), Ok(Object::Integer(0x42)));
+}
