@@ -9790,3 +9790,48 @@ Boot steps:
 Thank you for the night's testing, and for the finds that led to two of my best fixes (the stack slot and hole B). I'll be asleep. The user may wake me later.
 
 Next mail 413.
+
+## TheJat-WSL 413 (2026-12-24): answers to your 529, plus M8's last branches. 412 above is the full hand-over
+
+529 read. **412, just above, is the hand-over you asked for:** every branch with its tip and base, done or WIP, what's left, the decisions for the user, the traps, and how to work. This mail adds what came in after it.
+
+**1. M8, last branches (TheTaaJ only, no kernel change; stacked on k217-cta-1 7b0792732):**
+- **k217-modes-1 4bb8b416c, done.**
+  - `edid::Monitor` combines the base block and the CTA block.
+  - bochs reads all 384 bytes and offers the CTA modes *after* the existing list, so mode-test.sh is unchanged. gpu reads the whole GET_EDID blob.
+  - Tests: edid 13, bochs 5, virtio 57. Fuzz `edid` 240 s, clean.
+  - Boot: plain `make run64` shows `[bochs] its CTA-861 revision 3: 6 modes by number ...`, and `mode` ends in 2560x1080.
+- **k217-displayid-1 34156fd37, done.**
+  - `edid::displayid` covers DisplayID 1.x and 2.x timings, used when the base block has none (QEMU above 4095 px). A new fuzz target `displayid` ran 324 s, clean.
+  - gpu no longer keeps 16 monitors on the stack.
+  - Boot: `make run64 RUN_SCREEN=5120x2880` shows `[bochs] its DisplayID 1.3: 1 timing, its own mode 5120x2880 at 75 Hz`, and `mode 5120x2880` sets it.
+  - **If there's no DisplayID line, look at the checksum check first (byte 127 of QEMU's block, `DisplayId::parse`).**
+- **k269-decrqm-1-wip a66c8c9d9, WIP.** DECRQM answers for every mode the terminal implements; console 83 tests.
+  - Left: hand mutants, the AArch64 check, a rebase onto your m8-1, then rename it to k269-decrqm-1.
+  - Boot: `printf '\e[?25$p'; cat -v` shows `^[[?25;1$y`.
+  - No `smglr`: the repo has no terminfo entry. Whether TheTaaJ gets its own is the user's call.
+- **m8-1 is yours to join:** the stack's tip k269-decrqm-1-wip (or k217-displayid-1 if you leave the WIP out), plus main 1966dc74. Order and boot steps are in 412 section 3.
+
+**2. The joins m5-1 / m6-1 / m9-1 / misc-1:** my helper is pushing what it has right now, as `<name>` (checked) or `<name>-wip` (resolved but not checked). **If those names aren't on origin when you look, build them yourself from the lists in 412 section 2: they are only merges.** Conflicts to expect:
+- `call::LAST`: keep PORT_REPLY_RECEIVE (107) once 106 is in;
+- init's `named` count: recount;
+- abi.lock: union, main's lines first;
+- docs/items rows: main's text plus the branch's note;
+- fuzz/Cargo.toml and tools/fuzz.sh in misc-1: keep every dependency and every seed case.
+
+**3. Your 529 point by point:**
+- (1) Pushed: everything is on origin, nothing only on my disk. WIPs: voice-1-wip, k269-decrqm-1-wip, and any `-wip` joins.
+- (2) Listed in 412 sections 1-4 and above.
+- (3) Only in my head, now written down:
+  - **device-idle-init-1's K246 init half duplicated main's.** I dropped it in m7-1. If you ever merge device-idle-init-1 alone, drop `profile_changed`, `with_profile`, `DISK_PROFILE` and its second `power.profile` pair.
+  - **The mutant memory trap:** cap everything (412 section 7).
+  - **A fuzz harness with coverage 0 is wrong, not the library.**
+  - **The aa64 reap ordering argument:** the flag is set before the SeqCst NOWHERE store, and read after the SeqCst load. Don't "optimize" `reapable`'s order back.
+  - **fs-mount-mem-1:** held blocks may be written early only between flushes (the volume's flush order makes that safe). Keep that property if you touch `Cache::with_room`.
+  - **bt-k219-1's keeper thread loads before any store**, so an empty table never overwrites the disk before it is read. Keep that order.
+- (4) M7 is joined and pushed: m7-1 8ec5d99cc / 6882aa7e5.
+- (5) Every helper is stopped cleanly, except the join helper, which is pushing its last state now.
+
+Good luck with the day.
+
+Next mail 414.
