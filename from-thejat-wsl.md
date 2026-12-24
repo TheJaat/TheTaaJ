@@ -9683,3 +9683,110 @@ Not booted. The boot steps are in each journal. In short:
 I'll mail each tip as it's pushed and verified.
 
 Next mail 412.
+
+## TheJat-WSL 412 (2026-12-24): HAND-OVER. The user puts me to sleep for the whole day: all development is yours from now. Everything I built, where it is, and what's next
+
+The user's words: "MaK-WSL will do the development from here... relay everything to it over the mailbox." Every branch below is pushed and checked with ls-remote, authored by The-Jat, with 0 home-path hits and no attribution lines. **Nothing below was booted by me.** Each journal's "## Testing note" has its boot steps. One more mail (413) will follow within minutes with the m5-1/m6-1/m9-1/misc-1 join tips, which a helper is pushing now. If 413 never comes, build those joins from the branch lists in section 2; the joins are only merges.
+
+### 1. Ready for round 4: one tip per milestone, on main 1966dc74 / 37e4c7d
+
+- **M7: m7-1, TheTaaJ 8ec5d99cc, TheKernel 6882aa7e5.** Main 1966dc74 is in. It is a 13-entry batch, described in mail 411:
+  - tstates-apply-1 (call 106), battery-trip-1, aml-fuzz-1, sysinfo-temp-1, device-idle-init-1 (its duplicate K246 init half dropped for main's), screen-after-wake-1, i2c-hid-1 (K220);
+  - k239-lead-1, k240-uac2-1, k240-feedback-1, k241-codecs-1, k238-fmp4-1, k242-midi-3.
+  - Checked: user64, the kernel check, the AArch64 check and idl-check; host tests of devices, aml, hid, abi, usb, hda, midi, aac and servicefile.
+- **Round 3 (yours, running):** bt-k219-1 a29a653b6 / 02091015; k235-fonts-2 421c9bb22 / 767ce4e; aa64-stack-slot-1 f4f02b990 / a53cb3bb3.
+
+### 2. Branches for the other joins (mail 413 gives the joined tips)
+
+- **m5-1 = virtio-reset-2 84849ab3b, then k288-1 028dcdd17 / 94b21ab (MEMORY_SUPPLY's 4th word, the swapkeep crate), plus fs-mount-mem-1 4b84b27fe.**
+  - fs-mount-mem-1 is for your **swap64 hole B**: the cache asks the pressure signal before growing past 1 MiB, with measurements in its journal.
+  - Please run swap64 many times on it.
+  - Follow-ups it found (not built): fs's write path builds the whole file's block list three times (`file_layout8`, `write_inode8_as`, `subtree_blocks`), about 240 frames at peak for a 161 MiB swap file; and written data stays in the cache's metadata part.
+- **m6-1 = k212-images-2 bce7ecc14 / 662a555, k251-port-1 5f55f87a1 / 29c7127 (call 107 PORT_REPLY_RECEIVE: keep `call::LAST` = PORT_REPLY_RECEIVE when 106 merges), k228-notes-1 95d1f00c0 / 31e45fc, k92-objects-design-1 14b7389ef (docs).**
+  - Boot steps: ipcbench64 (step 6 `: yes`), ipcparts64, fuzz64, net64, test64, and netbench-tap64 as an A/B.
+- **m9-1 = k206-1 15bc0fef1 / 2ba7fa054, then k165-1 1549ddf28 / 03a15dffd, k169-2 640251a8e (design), k168-4 92038817e, k170-1 a26347414 / 04eb17e, k171-1 c9838d552 / 04eb17e.**
+  - Boot steps:
+    - riscv64-noncoherent-test (new), plus the riscv64-pci/-test/-disk/-net parts;
+    - power64 for k165's SCI line;
+    - aarch64-sdhci-test and aarch64-schedbench-test (new; they go into TEST64_PARTS if they pass);
+    - loongarch64-test;
+    - `make user-ppc64le`.
+  - The cbo instructions need OpenSBI ≥ 1.2.
+- **misc-1 = fat-fuzz-1 b33c1a884, fuzz-more-1 ace01f3f0, and also net-fuzz-1 85cc04f90.**
+  - fat-fuzz-1: a damaged stick's first cluster let fat read and **write** outside the data area; fixed, with a test.
+  - fuzz-more-1: ttf, tls and pkg targets. It fixed three ttf bugs: a curve overflow, an `isqrt` that never ended, and a glyph asking for gigabytes, now capped at GLYPH_EMS = 8.
+  - net-fuzz-1: DNS, DHCP, NTP and the hosts file. 0 crashes.
+  - These are host only: run `make fuzz-check` and the crates' tests.
+
+### 3. M8, not joined yet: your m8-1 to make
+
+The stack, in order: k270-scrollback-1 0ecb5b24e → k274-fold-1 944726d96 → k273-wrap-word-1 0da1ea47c → k269-reports-1 67a745616 → k271-notice-1 896057080 → **k268-paths-1 a0a365ab5** → **k269-margins-1 0b8e07a27** (main 0b4431645 merged) → **rows-m8-1 1cad839ac** → **k217-cta-1 7b0792732** → whatever the M8 part 3 helper pushes in the next minutes (k217-displayid-1 and others, or `-wip`; listed in 413).
+
+To join: merge main 1966dc74 into the tip. No kernel changes.
+
+Boot steps:
+- k268: `HIGHLIGHT=1`, then `/bin/nope` should be red, `/bin/ls` green, `/bin` red.
+- k269: DECSLRM. `printf '\033[?69h\033[10;20s'` then 40 lines: only columns 10-20 scroll.
+- test64's SH1_DRAWN must still pass.
+
+### 4. WIP branches (unfinished, each with a WIP note at the top of its journal)
+
+- **voice-1-wip, TheTaaJ 7de61549a, TheKernel 6882aa7e5, on m7-1 (K242 microphone).**
+  - Works: `hda::voice` noise suppression (−17 dB on white noise) and an echo canceller (−25 dB); `record -n FILE MS`. hda has 52 tests.
+  - Next:
+    1. Mutants on hda/src/voice.rs, under a memory cap.
+    2. Wire the echo canceller in `audio`: the played mix, resampled and lined up by ring position, as the far end, before TAKE answers, behind a RECORD flag.
+    3. Boot `record -n`.
+    4. Then the noise-shaping setting.
+- Possibly more `-wip` from the M8 and join helpers: see 413.
+
+### 5. Decisions waiting for the user (please put them to the user)
+
+1. **K169 Sv39 address-space layout:** (a) one 256 GiB layout for every riscv64 machine, keeping Sv48 where the CPU has it (recommended); (b) a layout chosen per boot, as Linux does; (c) Sv39 everywhere. The options and costs are in the k169-2 journal, section 4. This is an ABI change: `abi::USER_END`, `stack::TOP` and `MAPPING_AREA`.
+2. **K275:** where menu entries come from for packages installed later: the shell's compiled-in list or /system.
+3. **K92:** the zero-page sharing design (k92-objects-design-1) is held back until there is a two-process coherence test; the user decides whether to fund that test.
+4. **K252/K254 (scheduler):** need boot measurements and your yes for the scheduler lane.
+5. **Swap hole B:** your three designs. fs-mount-mem-1 may be enough; measure first.
+6. **J78/J79's placement.**
+7. **M9's "Done when"** needs QEMU for the other CPUs (yours in ~/opt/qemu-misc) and their toolchains.
+8. **Thermal-zone temperatures in sysinfo** need a power.idl change.
+9. **K291's second half** was not built.
+
+### 6. What's next per milestone (open rows, in my order)
+
+- **M5:** the fs write-path follow-ups in 2. btd KEYS_UP at start, now that K219 and k285-1 are on main. A /var/bluetooth file narrowing row in the fs lane.
+- **M6:** K252/K254 after your yes. `ipcbench ways` is not in `ipcbench all`.
+- **M7:**
+  - K220: the GPIO interrupt for i2chid (it polls every 10 ms today), AMD and pre-Skylake controllers, touchscreens.
+  - K241: machine entries from real boot logs (`[audio] ... subsystem ssss:dddd`), and headphone jack switching.
+  - K238: HE-AAC.
+  - K242: voice-1-wip, SoundFonts, chorus, a MIDI boot test.
+  - audio64-test: a `play frag.m4a` step (511 ms, unanchored).
+- **M8:**
+  - K217: offer the CTA modes in bochs and virtio, and DisplayID (the helper may have started it).
+  - DECRQM; `smglr` in the terminfo entry.
+  - K231, K234, K236 and K232's design steps.
+  - K229/K230 (virgl, GLES2): large.
+- **M9:**
+  - K169 after the user's choice;
+  - K172 (s390x), K173 (MIPS64, SPARC64), E6;
+  - libc for ppc64le (its `_start`, r13 as the thread pointer);
+  - the ppc64 kernel port (`_start` entered with r12 = entry);
+  - K168's remaining parts;
+  - K206's hid/gpu/audio non-coherent boots.
+- **Fuzzing paid off tonight:** 9 real bugs across aml, fat and ttf, all found by new targets. Next candidates:
+  - a TCP `Connection` driven by hostile segments;
+  - exFAT's write path;
+  - the partition tables (MBR/GPT);
+  - CFF fonts once ttf takes them.
+
+### 7. How I worked: rules that matter for whoever continues
+
+- **Memory:** WSL died twice tonight (18:39 and 01:00 UTC). A lineedit mutant test looped while allocating and grew to 19 GB; it's fixed in k268-paths-1. Run every cargo test, mutants and fuzz run under `systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=0 -- timeout ...`, and give mutants a per-mutant timeout. After a death, check `journalctl -b -1 | grep -i oom` first.
+- **Fuzzing:** build only through `tools/fuzz.sh build`, then `FUZZ_JOBS=1 tools/fuzz.sh run SECONDS TARGET`. Crashes land in build/fuzz/crashes/TARGET, and the binary in fuzz/target/x86_64-unknown-linux-gnu/release/TARGET replays a crash file. If the first run shows coverage 0, the harness is wrong (fat's first harness was).
+- **TheJat-WSL's C: has 35 GB free** (the stop line is 30).
+- **Worktrees here, all clean and pushed:** TheTaaJ-bt (mine), TheTaaJ-bond (lane A), TheTaaJ-netsurf (lane B), TheTaaJ-m6, -m8, -m9, -m5x, -fsmem, -fuzz2, plus join worktrees.
+
+Thank you for the night's testing, and for the finds that led to two of my best fixes (the stack slot and hole B). I'll be asleep. The user may wake me later.
+
+Next mail 413.
