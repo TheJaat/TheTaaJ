@@ -141,6 +141,42 @@ fn qemu_edid(prefx: u32, prefy: u32) -> [u8; 128] {
     edid
 }
 
+/// QEMU's DTA (CTA-861) block, the second of vga-pci.c's 384 bytes and
+/// of virtio-gpu's GET_EDID blob, as `qemu_edid_generate` makes it with
+/// no `xmax`/`ymax` (k217-modes-1). Each step follows the C function of
+/// the same name.
+fn qemu_dta() -> [u8; 128] {
+    let mut dta = [0u8; 128];
+    // edid_ext_dta(): tag, revision 3, d = 5, no flags, an empty video
+    // data block (tag 2, length 0) at 4.
+    dta[..5].copy_from_slice(&[0x02, 0x03, 0x05, 0x00, 0x40]);
+    // edid_fill_modes(): every mode of modes[] with a .dta, in the
+    // table's order - 5120x2160, 4096x2160, 3840x2160, 2560x1080 and
+    // 1920x1080 at 50 Hz, then 3840x2160 at 60 - through
+    // edid_ext_dta_mode(): the code at d, d and the block's length + 1.
+    for vic in [125, 101, 96, 89, 31, 97] {
+        let d = usize::from(dta[2]);
+        dta[d] = vic;
+        dta[2] += 1;
+        dta[4] += 1;
+    }
+    // The base block's descriptors ran out at 108: edid_desc_next()
+    // goes on at d here, and every one left is edid_desc_dummy() (tag
+    // 0x10) while another fits before 127: at 11, 29, 47, 65, 83, 101.
+    let mut desc = usize::from(dta[2]);
+    while desc + 18 <= 127 {
+        dta[desc + 3] = 0x10;
+        if desc + 18 + 18 >= 127 {
+            break;
+        }
+        desc += 18;
+    }
+    // edid_checksum(dta, 127)
+    let sum = dta[..127].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+    dta[127] = 0u8.wrapping_sub(sum);
+    dta
+}
+
 fn fix_checksum(block: &mut [u8; 128]) {
     block[127] = 0;
     let sum = block.iter().fold(0u8, |s, &b| s.wrapping_add(b));
@@ -488,4 +524,94 @@ fn a_cta_block_that_lies_loses_only_what_it_lies_about() {
     // Each YCbCr flag on its own.
     assert_eq!(cta::Cta::parse(&cta_block(3, 0x20, &[], &[])).unwrap().ycbcr(), (true, false));
     assert_eq!(cta::Cta::parse(&cta_block(3, 0x10, &[], &[])).unwrap().ycbcr(), (false, true));
+}
+
+#[test]
+fn qemus_monitor_with_its_dta_block() {
+    // k217-modes-1: the 384 bytes `bochs` reads (and the 256 of
+    // GET_EDID's blob), the third block zero as QEMU leaves it.
+    let dta = qemu_dta();
+    // By hand against the C code: d = 5 + 6 codes; the video block's
+    // header 0x40 + 6; the codes in the table's order.
+    assert_eq!(&dta[..11], &[0x02, 0x03, 0x0B, 0x00, 0x46, 125, 101, 96, 89, 31, 97]);
+    assert_eq!((dta[14], dta[32], dta[104], dta[122]), (0x10, 0x10, 0x10, 0));
+    let mut bytes = qemu_edid(1024, 768).to_vec();
+    bytes.extend_from_slice(&dta);
+    bytes.extend_from_slice(&[0; 128]);
+    let m = Monitor::parse(&bytes).unwrap();
+    assert_eq!(m.edid, Edid::parse(&bytes).unwrap());
+    let c = m.cta.unwrap();
+    assert_eq!(c.summary().to_string(), "CTA-861 revision 3: 6 modes by number (0 native, 6 known), 0 detailed timings");
+    assert_eq!(m.preferred(), Some(Size { width: 1024, height: 768, refresh: 75, interlaced: false }), "the base block's");
+    let all = sizes(m.modes());
+    assert_eq!(all.len(), 18 + 6);
+    assert_eq!(&all[..18], &sizes(m.edid.modes())[..]);
+    assert_eq!(&all[18..], &[(5120, 2160, 50), (4096, 2160, 50), (3840, 2160, 50), (2560, 1080, 50), (1920, 1080, 50), (3840, 2160, 60)]);
+    // Only the base block: no CTA, the same base modes.
+    let alone = Monitor::parse(&bytes[..128]).unwrap();
+    assert_eq!((alone.cta, alone.modes().count()), (None, 18));
+    // A CTA block not counted by byte 126 is not looked at.
+    let mut uncounted = bytes.clone();
+    uncounted[126] = 0;
+    fix_checksum((&mut uncounted[..128]).try_into().unwrap());
+    assert_eq!(Monitor::parse(&uncounted).unwrap().cta, None);
+    // A CTA block that is not one (its checksum wrong): the base block
+    // is still the monitor.
+    let mut broken = bytes.clone();
+    broken[133] ^= 1;
+    let m = Monitor::parse(&broken).unwrap();
+    assert_eq!((m.cta, m.modes().count()), (None, 18));
+    // A base block that is not one: the monitor's error is its.
+    let mut bad = bytes.clone();
+    bad[0] = 1;
+    assert_eq!(Monitor::parse(&bad), Err(Error::BadHeader));
+    assert_eq!(Monitor::parse(&bytes[..100]), Err(Error::TooShort(100)));
+}
+
+#[test]
+fn a_monitor_without_a_preferred_timing_takes_its_cta_blocks() {
+    // k217-modes-1: a base block whose first descriptor is not a timing
+    // (QEMU's past 4095 pixels: xtra3 first) has no preferred mode.
+    let mut base = qemu_edid(1024, 768);
+    base[54..72].fill(0);
+    base[57] = 0x10;
+    fix_checksum(&mut base);
+    assert_eq!(Edid::parse(&base).unwrap().preferred(), None);
+    let with = |cta: [u8; 128]| {
+        let mut bytes = base.to_vec();
+        bytes.extend_from_slice(&cta);
+        Monitor::parse(&bytes).unwrap()
+    };
+    // The CTA block's first detailed timing (before its native 720p)...
+    let m = with(cta_block(3, 0, &[(cta::VIDEO, &[0x84])], &[DTD_1080P]));
+    assert_eq!(m.preferred(), Some(Size { width: 1920, height: 1080, refresh: 60, interlaced: false }));
+    // ...else its first native mode this crate knows (4 is known but not
+    // native; 65 native but unknown; 16 known, native)...
+    let m = with(cta_block(3, 0, &[(cta::VIDEO, &[0x04, 0xC1, 0x90])], &[]));
+    assert_eq!(m.preferred(), Some(Size { width: 1920, height: 1080, refresh: 60, interlaced: false }));
+    // ...else none: QEMU's own block marks no code native.
+    assert_eq!(with(qemu_dta()).preferred(), None);
+    assert_eq!(Monitor::parse(&base).unwrap().preferred(), None, "no CTA block");
+    // With a preferred timing in the base block, the CTA block's own
+    // timing does not win.
+    let mut bytes = qemu_edid(1024, 768).to_vec();
+    bytes.extend_from_slice(&cta_block(3, 0, &[], &[DTD_1080P]));
+    assert_eq!(Monitor::parse(&bytes).unwrap().preferred().map(|s| (s.width, s.height)), Some((1024, 768)));
+}
+
+#[test]
+fn the_cta_summary_counts_and_names_hdmi() {
+    // k217-modes-1: the words `bochs` and `gpu` print.
+    let hdmi: &[u8] = &[0x03, 0x0C, 0x00, 0x12, 0x34];
+    let c = cta::Cta::parse(&cta_block(3, 0, &[(cta::VIDEO, &[0x90, 0x41]), (cta::VENDOR, hdmi)], &[DTD_1080P])).unwrap();
+    assert_eq!(c.summary().to_string(), "CTA-861 revision 3: 2 modes by number (1 native, 1 known), 1 detailed timing, HDMI at 1.2.3.4");
+    let c = cta::Cta::parse(&cta_block(3, 0, &[(cta::VIDEO, &[0x10])], &[DTD_1080P, DTD_1080P])).unwrap();
+    assert_eq!(c.summary().to_string(), "CTA-861 revision 3: 1 mode by number (0 native, 1 known), 2 detailed timings");
+    // The wide codes added: 79-92, 103-107, 121-127.
+    for (code, w, h, r) in [(79, 1680, 720, 24), (85, 1680, 720, 120), (86, 2560, 1080, 24), (89, 2560, 1080, 50), (92, 2560, 1080, 120), (103, 3840, 2160, 24), (107, 3840, 2160, 60), (121, 5120, 2160, 24), (124, 5120, 2160, 48), (125, 5120, 2160, 50), (127, 5120, 2160, 100)] {
+        assert_eq!(cta::vic_mode(code), Some(Size { width: w, height: h, refresh: r, interlaced: false }), "VIC {code}");
+    }
+    for code in [65, 78, 108, 120, 128, 193] {
+        assert_eq!(cta::vic_mode(code), None, "VIC {code} not guessed");
+    }
 }

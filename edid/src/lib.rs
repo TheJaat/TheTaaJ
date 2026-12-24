@@ -31,9 +31,11 @@
 //! ```
 //!
 //! CTA-861 extension blocks are read by `cta` (k217-cta-1): the modes by
-//! number, more detailed timings, HDMI's block. DisplayID blocks are not
-//! read yet: the base block always has the preferred mode for screens up
-//! to 4095 pixels a side.
+//! number, more detailed timings, HDMI's block. `Monitor` (k217-modes-1)
+//! is the base block with its CTA block, as the drivers take it: one
+//! preferred mode and one list of modes from both. DisplayID blocks are
+//! not read yet: the base block always has the preferred mode for
+//! screens up to 4095 pixels a side.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -481,6 +483,47 @@ impl core::fmt::Display for Summary<'_> {
             Some(t) => write!(f, "its own mode {}x{} at {} Hz", t.h_active, t.v_active, t.refresh()),
             None => write!(f, "no mode of its own"),
         }
+    }
+}
+
+/// A monitor as the drivers take it (k217-modes-1): its base block and,
+/// if one of the extensions it counts is there, its CTA-861 block.
+/// `bochs` reads QEMU's 384 bytes, `gpu` GET_EDID's blob (up to 1024);
+/// either hands all it has to `parse`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub edid: Edid,
+    pub cta: Option<cta::Cta>,
+}
+
+impl Monitor {
+    /// The base block as `Edid::parse` checks it (its errors are this
+    /// one's), and the first CTA block among the extensions byte 126
+    /// counts that `bytes` holds whole. A CTA block that is not one (a
+    /// bad checksum, say) is left out: the base block alone is still
+    /// the monitor.
+    pub fn parse(bytes: &[u8]) -> Result<Monitor, Error> {
+        let edid = Edid::parse(bytes)?;
+        Ok(Monitor { edid, cta: cta::find(bytes, edid.extensions()) })
+    }
+
+    /// Its own mode: the base block's preferred timing; without one, the
+    /// CTA block's first detailed timing, else its first native mode by
+    /// number that this crate knows. (A screen past 4095 pixels a side
+    /// has no room for its timing in the base block.)
+    pub fn preferred(&self) -> Option<Size> {
+        if let Some(t) = self.edid.preferred() {
+            return Some(t.size());
+        }
+        let cta = self.cta.as_ref()?;
+        cta.detailed_timings().next().map(|t| t.size()).or_else(|| cta.video().filter(|v| v.native).find_map(|v| cta::vic_mode(v.code)))
+    }
+
+    /// Every mode it says, the base block's (`Edid::modes`) first, then
+    /// the CTA block's (`Cta::modes`). A size may come more than once;
+    /// the caller keeps the first.
+    pub fn modes(&self) -> impl Iterator<Item = Size> + '_ {
+        self.edid.modes().chain(self.cta.iter().flat_map(cta::Cta::modes))
     }
 }
 

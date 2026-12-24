@@ -167,6 +167,40 @@ impl Cta {
     }
 }
 
+impl Cta {
+    /// What the block adds, in one line's words, as `bochs` and `gpu`
+    /// print it (k217-modes-1): `CTA-861 revision 3: 5 modes by number
+    /// (1 native, 4 known), 1 detailed timing, HDMI at 1.0.0.0`.
+    pub fn summary(&self) -> CtaSummary<'_> {
+        CtaSummary(self)
+    }
+}
+
+/// `Cta::summary`'s text.
+pub struct CtaSummary<'a>(&'a Cta);
+
+impl core::fmt::Display for CtaSummary<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let c = self.0;
+        let (vics, native, known) = c.video().fold((0, 0, 0), |(n, native, known), v| (n + 1, native + usize::from(v.native), known + usize::from(vic_mode(v.code).is_some())));
+        let timings = c.detailed_timings().count();
+        write!(f, "CTA-861 revision {}: {vics} mode{} by number ({native} native, {known} known), {timings} detailed timing{}", c.revision(), plural(vics), plural(timings))?;
+        if let Some(h) = c.hdmi() {
+            let a = h.physical_address;
+            write!(f, ", HDMI at {}.{}.{}.{}", a >> 12, a >> 8 & 0xF, a >> 4 & 0xF, a & 0xF)?;
+        }
+        Ok(())
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
 /// A Short Video Descriptor's byte: codes 129-192 are 1-64 marked
 /// native (CTA-861-F); 0, 128 and 255 name nothing.
 fn svd(byte: u8) -> Option<Vic> {
@@ -179,7 +213,11 @@ fn svd(byte: u8) -> Option<Vic> {
 
 /// The modes of the Video Identification Codes most monitors and
 /// televisions list (CTA-861-G table 3): width, height, refresh (59.94
-/// as 60), interlaced. Codes not here are not guessed at.
+/// as 60), interlaced. With k217-modes-1 the wide ones too: 1680x720
+/// and 2560x1080 (79-92), 3840x2160 at 64:27 (103-107, the same pixels
+/// as 93-97), 5120x2160 (121-127) - QEMU lists 89 and 125 in its own
+/// block (edid-generate.c's "dta" modes, all at 50 Hz). Codes not here
+/// are not guessed at.
 const VICS: &[(u8, u32, u32, u32, bool)] = &[
     (1, 640, 480, 60, false),
     (2, 720, 480, 60, false),
@@ -200,6 +238,20 @@ const VICS: &[(u8, u32, u32, u32, bool)] = &[
     (62, 1280, 720, 30, false),
     (63, 1920, 1080, 120, false),
     (64, 1920, 1080, 100, false),
+    (79, 1680, 720, 24, false),
+    (80, 1680, 720, 25, false),
+    (81, 1680, 720, 30, false),
+    (82, 1680, 720, 50, false),
+    (83, 1680, 720, 60, false),
+    (84, 1680, 720, 100, false),
+    (85, 1680, 720, 120, false),
+    (86, 2560, 1080, 24, false),
+    (87, 2560, 1080, 25, false),
+    (88, 2560, 1080, 30, false),
+    (89, 2560, 1080, 50, false),
+    (90, 2560, 1080, 60, false),
+    (91, 2560, 1080, 100, false),
+    (92, 2560, 1080, 120, false),
     (93, 3840, 2160, 24, false),
     (94, 3840, 2160, 25, false),
     (95, 3840, 2160, 30, false),
@@ -210,6 +262,18 @@ const VICS: &[(u8, u32, u32, u32, bool)] = &[
     (100, 4096, 2160, 30, false),
     (101, 4096, 2160, 50, false),
     (102, 4096, 2160, 60, false),
+    (103, 3840, 2160, 24, false),
+    (104, 3840, 2160, 25, false),
+    (105, 3840, 2160, 30, false),
+    (106, 3840, 2160, 50, false),
+    (107, 3840, 2160, 60, false),
+    (121, 5120, 2160, 24, false),
+    (122, 5120, 2160, 25, false),
+    (123, 5120, 2160, 30, false),
+    (124, 5120, 2160, 48, false),
+    (125, 5120, 2160, 50, false),
+    (126, 5120, 2160, 60, false),
+    (127, 5120, 2160, 100, false),
 ];
 
 /// The mode a Video Identification Code names, if it is one of VICS.

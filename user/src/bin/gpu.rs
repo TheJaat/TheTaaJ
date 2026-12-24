@@ -47,7 +47,8 @@
 //! (EDID 1.4), its own mode 1280x800 at 75 Hz`. The one place this
 //! driver chooses a size - one screen in its DMA memory, when the
 //! display's own does not fit - then takes the monitor's preferred or
-//! biggest mode that fits before the common SIZES
+//! biggest mode that fits (its CTA block's too, k217-modes-1, which
+//! says them in a second line) before the common SIZES
 //! (`gpu::mode_for_monitor`). Without the feature, or with an answer
 //! that is not a usable EDID, everything is as before: one line says
 //! so, and the sizes are the old ones. The screens in pieces show each
@@ -755,7 +756,7 @@ fn main() -> i64 {
     // Each enabled scanout's monitor (edid-2), asked once at start and
     // named in the log; output 0's is the one that can choose a size
     // (the one screen in the DMA memory, below).
-    let mut monitors: [Option<edid::Edid>; gpu::SCANOUTS_MAX] = [None; gpu::SCANOUTS_MAX];
+    let mut monitors: [Option<edid::Monitor>; gpu::SCANOUTS_MAX] = [None; gpu::SCANOUTS_MAX];
     if !gpu.edid {
         println!("[gpu] no EDID (the device does not offer it): the sizes as before");
     } else if let Some(all) = enabled {
@@ -871,7 +872,7 @@ fn main() -> i64 {
 /// The monitor on `scanout`, from GET_EDID (edid-2), and its line
 /// said; None - and why said - if the device gave no usable EDID: the
 /// driver then chooses as it did without one.
-fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Edid> {
+fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Monitor> {
     // Zeroed first: a command not answered leaves the area as it was,
     // and an earlier scanout's EDID there must not pass for this one's.
     // SAFETY: the answer area, in the command page (the assertion on
@@ -887,10 +888,15 @@ fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Edid> {
         }
         return None;
     };
-    match edid::Edid::parse(blob) {
+    // The whole blob (k217-modes-1): the base block and, as QEMU sends
+    // it, its DTA (CTA-861) block with the modes it names by number.
+    match edid::Monitor::parse(blob) {
         // The words are the edid crate's (`summary`), the same as bochs'.
         Ok(found) => {
-            println!("[gpu] the monitor of output {scanout}: {}", found.summary());
+            println!("[gpu] the monitor of output {scanout}: {}", found.edid.summary());
+            if let Some(cta) = &found.cta {
+                println!("[gpu] output {scanout}'s {}", cta.summary());
+            }
             Some(found)
         }
         Err(why) => {
@@ -901,7 +907,8 @@ fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Edid> {
 }
 
 /// What `gpu::mode_for_monitor` takes of a monitor: its preferred mode
-/// and its modes, the interlaced left out (a framebuffer is drawn
+/// and its modes - its base block's, then its CTA block's
+/// (k217-modes-1) - the interlaced left out (a framebuffer is drawn
 /// whole), up to MONITOR_MODES; none without a monitor.
 struct MonitorSizes {
     preferred: Option<(u32, u32)>,
@@ -909,14 +916,14 @@ struct MonitorSizes {
     count: usize,
 }
 
-fn monitor_sizes(monitor: Option<&edid::Edid>) -> MonitorSizes {
+fn monitor_sizes(monitor: Option<&edid::Monitor>) -> MonitorSizes {
     let mut out = MonitorSizes { preferred: None, sizes: [(0, 0); MONITOR_MODES], count: 0 };
     let Some(monitor) = monitor else { return out };
     for (slot, mode) in out.sizes.iter_mut().zip(monitor.modes().filter(|m| !m.interlaced)) {
         *slot = (mode.width, mode.height);
         out.count += 1;
     }
-    out.preferred = monitor.preferred().filter(|t| !t.interlaced).map(|t| (t.h_active, t.v_active));
+    out.preferred = monitor.preferred().filter(|t| !t.interlaced).map(|t| (t.width, t.height));
     out
 }
 

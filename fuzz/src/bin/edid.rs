@@ -1,4 +1,5 @@
-//! A monitor's EDID (edid/, K217; the CTA-861 extension, k217-cta-1): the
+//! A monitor's EDID (edid/, K217; the CTA-861 extension, k217-cta-1;
+//! both as the drivers take them, `edid::Monitor`, k217-modes-1): the
 //! bytes any monitor, KVM switch or virtual GPU sends. Each 128-byte
 //! block's checksum is made right first, so that the fuzzer reaches what
 //! is behind it instead of stopping at the sum; the raw bytes are tried
@@ -30,6 +31,17 @@ fn look(bytes: &[u8]) {
             for m in c.modes() {
                 assert!(m.width > 0 && m.height > 0);
             }
+        }
+    }
+    // As `bochs` and `gpu` take it: one preferred mode, one list, the
+    // CTA block's summary line.
+    if let Ok(m) = edid::Monitor::parse(bytes) {
+        let _ = m.preferred();
+        for size in m.modes() {
+            assert!(size.width > 0 && size.height > 0);
+        }
+        if let Some(c) = &m.cta {
+            let _ = c.summary().to_string();
         }
     }
     // Any block taken as a CTA block on its own.
