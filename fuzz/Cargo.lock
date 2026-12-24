@@ -72,6 +72,7 @@ dependencies = [
  "acpi",
  "bluetooth",
  "crypto",
+ "fat",
  "fileserver",
  "flac",
  "hid",
