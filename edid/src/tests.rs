@@ -615,3 +615,203 @@ fn the_cta_summary_counts_and_names_hdmi() {
         assert_eq!(cta::vic_mode(code), None, "VIC {code} not guessed");
     }
 }
+
+/// QEMU's DisplayID block for a screen past 4095 pixels a side, as
+/// `qemu_displayid_generate` (edid-generate.c) makes it
+/// (k217-displayid-1): version 1.3, 23 bytes of data blocks, a
+/// standalone display; one type I timing marked preferred with the
+/// aspect ratio undefined (0x88), its clock as generate_timings() gives
+/// it in 10 kHz units - QEMU does not take one off - and every other
+/// field minus one. DisplayID's checksum over bytes 1-27 at 28, the
+/// block's at 127.
+fn qemu_displayid(xres: u32, yres: u32) -> [u8; 128] {
+    let refresh_rate: u64 = 75000;
+    let (xfront, xsync, xblank) = (xres * 25 / 100, xres * 3 / 100, xres * 35 / 100);
+    let (yfront, ysync, yblank) = (yres * 5 / 1000, yres * 5 / 1000, yres * 35 / 1000);
+    let clock = (refresh_rate * u64::from(xres + xblank) * u64::from(yres + yblank) / 10_000_000) as u32;
+    let mut did = [0u8; 128];
+    did[..4].copy_from_slice(&[0x70, 0x13, 23, 0x03]);
+    did[5..8].copy_from_slice(&[0x03, 0x00, 0x14]);
+    did[8..11].copy_from_slice(&clock.to_le_bytes()[..3]);
+    did[11] = 0x88;
+    for (i, v) in [xres, xblank, xfront, xsync, yres, yblank, yfront, ysync].into_iter().enumerate() {
+        did[12 + 2 * i..14 + 2 * i].copy_from_slice(&((v - 1) as u16).to_le_bytes());
+    }
+    did[28] = 0u8.wrapping_sub(did[1..28].iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    did[127] = 0u8.wrapping_sub(did[..127].iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    did
+}
+
+/// A DisplayID block: `version`, then `blocks` (tag, revision, payload),
+/// both checksums made.
+fn displayid_block(version: u8, blocks: &[(u8, u8, &[u8])]) -> [u8; 128] {
+    let mut b = [0u8; 128];
+    b[..5].copy_from_slice(&[displayid::TAG, version, 0, 0x03, 0]);
+    let mut at = 5;
+    for &(tag, revision, payload) in blocks {
+        b[at..at + 3].copy_from_slice(&[tag, revision, payload.len() as u8]);
+        b[at + 3..at + 3 + payload.len()].copy_from_slice(payload);
+        at += 3 + payload.len();
+    }
+    b[2] = (at - 5) as u8;
+    b[at] = 0u8.wrapping_sub(b[1..at].iter().fold(0u8, |s, &x| s.wrapping_add(x)));
+    b[127] = 0u8.wrapping_sub(b[..127].iter().fold(0u8, |s, &x| s.wrapping_add(x)));
+    b
+}
+
+/// One 20-byte timing: `clock` as stored, then the eight fields as they
+/// are (stored minus one here), `flags` byte 3, both syncs positive.
+fn displayid_timing(clock: u32, flags: u8, fields: [u32; 8]) -> [u8; 20] {
+    let mut d = [0u8; 20];
+    d[..3].copy_from_slice(&(clock - 1).to_le_bytes()[..3]);
+    d[3] = flags;
+    for (i, v) in fields.into_iter().enumerate() {
+        d[4 + 2 * i..6 + 2 * i].copy_from_slice(&((v - 1) as u16).to_le_bytes());
+    }
+    d[9] |= 0x80;
+    d[17] |= 0x80;
+    d
+}
+
+#[test]
+fn qemus_displayid_block_gives_a_5k_screens_own_mode() {
+    let did = qemu_displayid(5120, 2880);
+    // By hand against the C code: 5120 + 1792 blank by 2880 + 100, at
+    // 75 Hz: 75000 * 6912 * 2980 / 1e7 = 154483 = 0x025B73; 5119 =
+    // 0x13FF; the checksum at 28.
+    assert_eq!(&did[..14], &[0x70, 0x13, 23, 0x03, 0x00, 0x03, 0x00, 0x14, 0x73, 0x5B, 0x02, 0x88, 0xFF, 0x13]);
+    assert_eq!(did[1..29].iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0);
+    let d = displayid::DisplayId::parse(&did).unwrap();
+    assert_eq!((d.version(), d.product_type()), ((1, 3), 3));
+    let blocks: Vec<_> = d.data_blocks().map(|b| (b.tag, b.revision, b.payload.len())).collect();
+    assert_eq!(blocks, [(0x03, 0, 20)]);
+    let t: Vec<_> = d.timings().collect();
+    assert_eq!(t.len(), 1);
+    assert!(t[0].preferred);
+    assert_eq!(t[0].aspect, 8);
+    let timing = t[0].timing;
+    assert_eq!((timing.h_active, timing.h_blank, timing.h_front_porch, timing.h_sync), (5120, 1792, 1280, 153));
+    assert_eq!((timing.v_active, timing.v_blank, timing.v_front_porch, timing.v_sync), (2880, 100, 14, 14));
+    assert_eq!((timing.pixel_clock_khz, timing.h_sync_positive, timing.v_sync_positive), (1_544_840, Some(false), Some(false)));
+    assert_eq!(d.preferred(), Some(Size { width: 5120, height: 2880, refresh: 75, interlaced: false }));
+    assert_eq!(d.summary().to_string(), "DisplayID 1.3: 1 timing, its own mode 5120x2880 at 75 Hz");
+    // As QEMU sends it to `bochs`: the base block without a timing of
+    // its own (its first descriptor not a timing), then the DTA block,
+    // then this one, byte 126 counting two.
+    let mut base = qemu_edid(1024, 768);
+    base[54..72].fill(0);
+    base[57] = 0x10;
+    base[126] = 2;
+    fix_checksum(&mut base);
+    let mut bytes = base.to_vec();
+    bytes.extend_from_slice(&qemu_dta());
+    bytes.extend_from_slice(&did);
+    let m = Monitor::parse(&bytes).unwrap();
+    assert!(m.cta.is_some() && m.displayid.is_some());
+    assert_eq!(m.preferred(), Some(Size { width: 5120, height: 2880, refresh: 75, interlaced: false }));
+    let all = sizes(m.modes());
+    // The base block's 17 (its timing gone), the DisplayID block's one,
+    // the CTA block's six.
+    assert_eq!(all.len(), 17 + 1 + 6);
+    assert_eq!(all[17], (5120, 2880, 75));
+    assert_eq!(all[18], (5120, 2160, 50));
+    // Not counted by byte 126: not looked at.
+    let mut one = bytes.clone();
+    one[126] = 1;
+    fix_checksum((&mut one[..128]).try_into().unwrap());
+    assert_eq!(Monitor::parse(&one).unwrap().displayid, None);
+    assert_eq!(displayid::find(&bytes, 2), Some(d));
+    assert_eq!(displayid::find(&bytes[..300], 2), None, "not all there");
+    // A base block with a timing of its own keeps it.
+    let mut bytes = qemu_edid(1024, 768).to_vec();
+    bytes[126] = 1;
+    fix_checksum((&mut bytes[..128]).try_into().unwrap());
+    bytes.extend_from_slice(&did);
+    assert_eq!(Monitor::parse(&bytes).unwrap().preferred().map(|s| (s.width, s.height)), Some((1024, 768)));
+}
+
+#[test]
+fn displayid_2_uses_type_vii_and_1_kilohertz() {
+    // 3840x2160 at 60 Hz: 533.25 MHz over 3920 x 2222 (CVT-RB2).
+    let t = displayid_timing(533_250, 0x80, [3840, 80, 8, 32, 2160, 62, 48, 8]);
+    let d = displayid::DisplayId::parse(&displayid_block(0x20, &[(displayid::TIMING_VII, 0, &t)])).unwrap();
+    assert_eq!(d.version(), (2, 0));
+    assert_eq!(d.preferred(), Some(Size { width: 3840, height: 2160, refresh: 61, interlaced: false }));
+    let only = d.timings().next().unwrap().timing;
+    assert_eq!((only.pixel_clock_khz, only.h_front_porch, only.h_sync_positive), (533_250, 8, Some(true)));
+    // Each sync's polarity from its own porch's bit 15.
+    let mut h_only = t;
+    h_only[17] &= 0x7F;
+    let one = displayid::DisplayId::parse(&displayid_block(0x20, &[(displayid::TIMING_VII, 0, &h_only)])).unwrap().timings().next().unwrap().timing;
+    assert_eq!((one.h_sync_positive, one.v_sync_positive, one.v_front_porch), (Some(true), Some(false), 48));
+    // A type I block in a 2.x section, or type VII in 1.x: not its
+    // version's, not read.
+    let wrong = displayid::DisplayId::parse(&displayid_block(0x20, &[(displayid::TIMING_I, 0, &t)])).unwrap();
+    assert_eq!(wrong.timings().count(), 0);
+    let wrong = displayid::DisplayId::parse(&displayid_block(0x13, &[(displayid::TIMING_VII, 0, &t)])).unwrap();
+    assert_eq!(wrong.timings().count(), 0);
+    // In 1.x the same bytes are 10 kHz units: ten times the clock.
+    let d1 = displayid::DisplayId::parse(&displayid_block(0x12, &[(displayid::TIMING_I, 0, &t)])).unwrap();
+    assert_eq!(d1.timings().next().unwrap().timing.pixel_clock_khz, 5_332_500);
+}
+
+#[test]
+fn a_displayid_block_that_lies_loses_only_what_it_lies_about() {
+    let a = displayid_timing(14_850, 0x00, [1920, 280, 88, 44, 1080, 45, 4, 5]);
+    let b = displayid_timing(14_850, 0x90, [1920, 280, 88, 44, 540, 22, 2, 5]);
+    let good = displayid_block(0x13, &[(displayid::TIMING_I, 0, &[a, b].concat())]);
+    let d = displayid::DisplayId::parse(&good).unwrap();
+    let t: Vec<_> = d.timings().map(|t| (t.preferred, t.timing.size())).collect();
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[0], (false, Size { width: 1920, height: 1080, refresh: 60, interlaced: false }));
+    assert!(t[1].0 && t[1].1.interlaced, "the second preferred and interlaced");
+    assert_eq!(d.preferred(), Some(t[1].1), "the first marked preferred, not the first");
+    // Each checksum wrong; another tag; too short; a version not 1 or 2;
+    // a section longer than the block has room for.
+    let mut bad = good;
+    bad[127] ^= 1;
+    assert_eq!(displayid::DisplayId::parse(&bad), None, "the block's checksum");
+    let mut bad = good;
+    let at = 5 + usize::from(good[2]);
+    (bad[at], bad[127]) = (bad[at].wrapping_add(1), bad[127].wrapping_sub(1));
+    assert_eq!(displayid::DisplayId::parse(&bad), None, "DisplayID's checksum");
+    let mut bad = good;
+    (bad[0], bad[127]) = (cta::TAG, bad[127].wrapping_add(displayid::TAG).wrapping_sub(cta::TAG));
+    assert_eq!(displayid::DisplayId::parse(&bad), None);
+    assert_eq!(displayid::DisplayId::parse(&good[..127]), None);
+    for version in [0x00, 0x30, 0xF2] {
+        let mut bad = displayid_block(version, &[(displayid::TIMING_I, 0, &a)]);
+        bad[0] = displayid::TAG;
+        assert_eq!(displayid::DisplayId::parse(&bad), None, "version {version:#x}");
+    }
+    let mut long = good;
+    (long[2], long[127]) = (122, long[127].wrapping_add(good[2]).wrapping_sub(122));
+    assert_eq!(displayid::DisplayId::parse(&long), None, "122 bytes cannot fit");
+    // A data block longer than the section: it and the rest dropped.
+    let mut lying = displayid_block(0x13, &[(0x7F, 0, &[1, 2]), (displayid::TIMING_I, 0, &a)]);
+    let old = lying[7];
+    lying[7] = 40;
+    let at = 5 + usize::from(lying[2]);
+    lying[at] = lying[at].wrapping_add(old).wrapping_sub(40);
+    lying[127] = 0;
+    lying[127] = 0u8.wrapping_sub(lying.iter().fold(0u8, |s, &x| s.wrapping_add(x)));
+    let d = displayid::DisplayId::parse(&lying).unwrap();
+    assert_eq!((d.data_blocks().count(), d.timings().count()), (0, 0));
+    // Padding (an all-zero header) ends the blocks; a payload not whole
+    // descriptors loses its piece; an empty section has none.
+    let padded = displayid_block(0x13, &[(displayid::TIMING_I, 0, &a), (0, 0, &[]), (displayid::TIMING_I, 0, &b)]);
+    assert_eq!(displayid::DisplayId::parse(&padded).unwrap().timings().count(), 1);
+    let ragged = displayid_block(0x13, &[(displayid::TIMING_I, 0, &[&a[..], &b[..7]].concat())]);
+    assert_eq!(displayid::DisplayId::parse(&ragged).unwrap().timings().count(), 1);
+    let empty = displayid::DisplayId::parse(&displayid_block(0x13, &[])).unwrap();
+    assert_eq!((empty.data_blocks().count(), empty.preferred()), (0, None));
+    assert_eq!(empty.summary().to_string(), "DisplayID 1.3: 0 timings, none its own");
+    // The largest fields (65536 a side, the clock's 24 bits): read, and
+    // a refresh that rounds to 0 is no mode.
+    let huge = displayid_timing(1, 0x80, [65536, 65536, 1, 1, 65536, 65536, 1, 1]);
+    let d = displayid::DisplayId::parse(&displayid_block(0x13, &[(displayid::TIMING_I, 0, &huge)])).unwrap();
+    assert_eq!(d.timings().count(), 0);
+    let fast = displayid_timing(1 << 24, 0x80, [65536, 1, 1, 1, 65536, 1, 1, 1]);
+    let d = displayid::DisplayId::parse(&displayid_block(0x13, &[(displayid::TIMING_I, 0, &fast)])).unwrap();
+    assert_eq!(d.preferred().map(|s| (s.width, s.height)), Some((65536, 65536)));
+}

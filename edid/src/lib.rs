@@ -34,13 +34,15 @@
 //! number, more detailed timings, HDMI's block. `Monitor` (k217-modes-1)
 //! is the base block with its CTA block, as the drivers take it: one
 //! preferred mode and one list of modes from both. DisplayID blocks are
-//! not read yet: the base block always has the preferred mode for
-//! screens up to 4095 pixels a side.
+//! read by `displayid` (k217-displayid-1): their type I and VII timings,
+//! where a screen past 4095 pixels a side keeps its own mode; `Monitor`
+//! takes those too.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod cta;
+pub mod displayid;
 #[cfg(test)]
 mod tests;
 
@@ -487,43 +489,52 @@ impl core::fmt::Display for Summary<'_> {
 }
 
 /// A monitor as the drivers take it (k217-modes-1): its base block and,
-/// if one of the extensions it counts is there, its CTA-861 block.
+/// if one of the extensions it counts is there, its CTA-861 block and
+/// (k217-displayid-1) its DisplayID block.
 /// `bochs` reads QEMU's 384 bytes, `gpu` GET_EDID's blob (up to 1024);
 /// either hands all it has to `parse`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Monitor {
     pub edid: Edid,
     pub cta: Option<cta::Cta>,
+    pub displayid: Option<displayid::DisplayId>,
 }
 
 impl Monitor {
     /// The base block as `Edid::parse` checks it (its errors are this
     /// one's), and the first CTA block among the extensions byte 126
-    /// counts that `bytes` holds whole. A CTA block that is not one (a
-    /// bad checksum, say) is left out: the base block alone is still
-    /// the monitor.
+    /// counts that `bytes` holds whole, and the first DisplayID block
+    /// likewise. An extension that is not one (a bad checksum, say) is
+    /// left out: the base block alone is still the monitor.
     pub fn parse(bytes: &[u8]) -> Result<Monitor, Error> {
         let edid = Edid::parse(bytes)?;
-        Ok(Monitor { edid, cta: cta::find(bytes, edid.extensions()) })
+        let count = edid.extensions();
+        Ok(Monitor { edid, cta: cta::find(bytes, count), displayid: displayid::find(bytes, count) })
     }
 
     /// Its own mode: the base block's preferred timing; without one, the
-    /// CTA block's first detailed timing, else its first native mode by
-    /// number that this crate knows. (A screen past 4095 pixels a side
-    /// has no room for its timing in the base block.)
+    /// DisplayID block's timing marked preferred (k217-displayid-1);
+    /// else the CTA block's first detailed timing, else its first native
+    /// mode by number that this crate knows. (A screen past 4095 pixels
+    /// a side has no room for its timing in the base block: QEMU then
+    /// puts it in a DisplayID block.)
     pub fn preferred(&self) -> Option<Size> {
         if let Some(t) = self.edid.preferred() {
             return Some(t.size());
+        }
+        if let Some(size) = self.displayid.as_ref().and_then(displayid::DisplayId::preferred) {
+            return Some(size);
         }
         let cta = self.cta.as_ref()?;
         cta.detailed_timings().next().map(|t| t.size()).or_else(|| cta.video().filter(|v| v.native).find_map(|v| cta::vic_mode(v.code)))
     }
 
     /// Every mode it says, the base block's (`Edid::modes`) first, then
-    /// the CTA block's (`Cta::modes`). A size may come more than once;
-    /// the caller keeps the first.
+    /// the DisplayID block's (`DisplayId::modes`), then the CTA block's
+    /// (`Cta::modes`). A size may come more than once; the caller keeps
+    /// the first.
     pub fn modes(&self) -> impl Iterator<Item = Size> + '_ {
-        self.edid.modes().chain(self.cta.iter().flat_map(cta::Cta::modes))
+        self.edid.modes().chain(self.displayid.iter().flat_map(displayid::DisplayId::modes)).chain(self.cta.iter().flat_map(cta::Cta::modes))
     }
 }
 

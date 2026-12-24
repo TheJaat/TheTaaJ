@@ -23,7 +23,10 @@
 //! parses - `edid=off`, or bytes that are not an EDID - the modes are
 //! the common ones, as before. Its DTA (CTA-861) block, the next 128
 //! bytes, adds the modes QEMU names there by number - 3840x2160 and the
-//! other wide ones (k217-modes-1) - and is said in its own line.
+//! other wide ones (k217-modes-1) - and is said in its own line. The
+//! third block is a DisplayID one for a screen past 4095 pixels a side
+//! (`RUN_SCREEN=5120x2880`), the only place its own mode is said
+//! (k217-displayid-1).
 //!
 //! Startup handles, from init:
 //!   1  the device's handle (its BARs: 0 the video memory, 2 the
@@ -125,6 +128,9 @@ fn main() -> i64 {
             println!("[bochs] the monitor: {}", found.edid.summary());
             if let Some(cta) = &found.cta {
                 println!("[bochs] its {}", cta.summary());
+            }
+            if let Some(displayid) = &found.displayid {
+                println!("[bochs] its {}", displayid.summary());
             }
         }
         // QEMU with edid=off: nothing answers at BAR 2's start, so no

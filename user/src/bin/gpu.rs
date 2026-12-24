@@ -756,12 +756,17 @@ fn main() -> i64 {
     // Each enabled scanout's monitor (edid-2), asked once at start and
     // named in the log; output 0's is the one that can choose a size
     // (the one screen in the DMA memory, below).
-    let mut monitors: [Option<edid::Monitor>; gpu::SCANOUTS_MAX] = [None; gpu::SCANOUTS_MAX];
+    // Only output 0's is kept (k217-displayid-1): a monitor is three
+    // blocks now, and sixteen of them were 6 KiB of stack for one used.
+    let mut first_monitor: Option<edid::Monitor> = None;
     if !gpu.edid {
         println!("[gpu] no EDID (the device does not offer it): the sizes as before");
     } else if let Some(all) = enabled {
-        for (scanout, slot) in monitors.iter_mut().enumerate().filter(|(n, _)| all[*n].is_some()) {
-            *slot = monitor(&mut gpu, scanout as u32);
+        for scanout in (0..gpu::SCANOUTS_MAX).filter(|&n| all[n].is_some()) {
+            let found = monitor(&mut gpu, scanout as u32);
+            if scanout == 0 {
+                first_monitor = found;
+            }
         }
     }
     // The screens' memory in pieces (K232), asked of the kernel here with
@@ -811,7 +816,7 @@ fn main() -> i64 {
     }
     let room = info.dma_size - QUEUE_AREA - COMMAND_AREA - CURSOR_AREA;
     // The display's own size, else the monitor's (edid-2), else SIZES.
-    let monitor = monitor_sizes(monitors[0].as_ref());
+    let monitor = monitor_sizes(first_monitor.as_ref());
     let Some((width, height)) = gpu::mode_for_monitor(own.map(|r| (r.width, r.height)), monitor.preferred, &monitor.sizes[..monitor.count], &SIZES, room) else {
         println!("[gpu] no screen size fits in {room} bytes");
         return 4;
@@ -896,6 +901,9 @@ fn monitor(gpu: &mut Gpu, scanout: u32) -> Option<edid::Monitor> {
             println!("[gpu] the monitor of output {scanout}: {}", found.edid.summary());
             if let Some(cta) = &found.cta {
                 println!("[gpu] output {scanout}'s {}", cta.summary());
+            }
+            if let Some(displayid) = &found.displayid {
+                println!("[gpu] output {scanout}'s {}", displayid.summary());
             }
             Some(found)
         }
