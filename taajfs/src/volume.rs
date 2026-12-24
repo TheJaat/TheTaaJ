@@ -6697,6 +6697,65 @@ impl<D: BlockDevice> Volume<D> {
         Ok(found)
     }
 
+    /// What `query(dir, text)` says of one file (J113: a live query's
+    /// difference worked out from the changes): for the file at `path`,
+    /// from `dir`, each of its names under `dir` and whether the query
+    /// finds it there. None if `path` names no file - nothing, a
+    /// directory, or a name past a symbolic link.
+    ///
+    /// The same answer `query` would give, worked out for the one file:
+    /// its keys (`Indexed`, as the indexes hold them - all of its names'
+    /// last parts for `name`) inside the plan's ranges (`Plan::holds`,
+    /// as `run_plan` reads them), and the whole query matched for each
+    /// name. A file with no number is in no index, so `query` never
+    /// finds it. Refused as `query` is: NotIndexed, Query.
+    pub fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<Vec<(String, bool)>>> {
+        let query = Query::parse(text).map_err(Error::Query)?;
+        let dirs = components(dir)?;
+        self.descend(&dirs)?;
+        let root = self.root();
+        let mut indexes = self.load_indexes(root)?.ok_or(Error::NotIndexed)?;
+        let plan = query.plan(&|name| indexes.list.iter().find(|i| i.name == name).map(|i| i.kind)).ok_or(Error::NotIndexed)?;
+        let under = dirs.join("/");
+        let whole = if under.is_empty() { String::from(path) } else { format!("{under}/{path}") };
+        let names = components(&whole)?;
+        let Some((leaf, parents)) = names.split_last() else { return Ok(None) };
+        let entry = match self.find_name(parents, leaf) {
+            Ok(Some(entry)) => entry,
+            Ok(None) | Err(Error::NotFound | Error::NotDirectory | Error::IsLink) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match entry.kind {
+            TYPE_DIR => return Ok(None),
+            TYPE_LINKED => {}
+            _ => return Ok(Some(alloc::vec![(String::from(path), false)])),
+        }
+        let number = entry.inode;
+        let all = self.names_paths(&mut indexes, number)?;
+        let file = self.table_entry(root, number)?;
+        let inode = self.read_inode((file.inode, file.check))?;
+        let attributes = self.attributes_of(&inode)?;
+        let leaves: Vec<&str> = all.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+        let own = (file.kind == TYPE_FILE).then_some((inode.size, inode.time, &leaves[..]));
+        let indexed = Indexed { attributes: &attributes, own };
+        let held = plan.holds(&mut |index| indexes.list.iter().find(|i| i.name == index).map_or(Vec::new(), |i| indexed.keys(&i.name, i.kind)));
+        let mut said = Vec::new();
+        for name in &all {
+            let Some(here) = (if under.is_empty() { Some(name.as_str()) } else { name.strip_prefix(under.as_str()).and_then(|p| p.strip_prefix('/')) }) else {
+                continue;
+            };
+            let leaf = here.rsplit('/').next().unwrap_or(here);
+            let mut field = |name: &str| match name {
+                "name" => Some(Field::Text(String::from(leaf))),
+                "size" => Some(Field::Int(inode.size.min(i64::MAX as u64) as i64)),
+                "modified" => Some(Field::Int((inode.time / 1_000_000_000) as i64)),
+                _ => attributes.iter().find(|a| a.name == name).and_then(Field::of),
+            };
+            said.push((String::from(here), held && query.matches(&mut field)));
+        }
+        Ok(Some(said))
+    }
+
     /// The indexes of the tree at `root`: None if it has none (no
     /// INDEX_DIR). A list is read whole; of a tree, only its header. The
     /// names map is read when it is needed (`load_names`).
@@ -13008,6 +13067,54 @@ mod tests {
         let mut v = clean(v);
         assert_eq!(found(&mut v, "mail", "rating == 5"), ["a"]);
         assert_eq!(contents(&mut v, "mail/a"), b"mail/a");
+    }
+
+    /// `query_file` (J113) says of each file, and of each of its names,
+    /// what `query` says: by its keys in the plan's ranges, not by its
+    /// attributes alone - an INT64 `rating` matches `rating > 3` but is
+    /// in no INT32 index, so neither finds it.
+    #[test]
+    fn query_file_says_of_each_file_what_query_says() {
+        let mut v = mailbox();
+        v.make_index("name", attribute_type::STRING).unwrap();
+        v.make_index("size", attribute_type::INT64).unwrap();
+        v.link("mail/a", "mail/old/twin").unwrap();
+        v.put("e", b"another type").unwrap();
+        v.set_attribute("e", Attribute::new("rating", attribute_type::INT64, &9i64.to_le_bytes())).unwrap();
+        v.symlink("ln", b"mail/a").unwrap();
+        let files = ["mail/a", "mail/b", "mail/old/c", "d", "mail/plain", "mail/old/twin", "e", "ln"];
+        let queries = [
+            r#"from == "alice""#,
+            "rating > 3",
+            r#"rating > 3 || name == "b""#,
+            r#"name == "t*" && size > 0"#,
+            r#"from == "alice" && rating >= 5"#,
+            "size >= 6",
+            r#"name != "a" && rating < 9"#,
+        ];
+        for dir in ["", "mail", "mail/old"] {
+            for text in queries {
+                let found = v.query(dir, text).unwrap();
+                let mut said_found = BTreeSet::new();
+                for whole in files {
+                    let Some(path) = (if dir.is_empty() { Some(whole) } else { whole.strip_prefix(dir).and_then(|p| p.strip_prefix('/')) }) else { continue };
+                    let said = v.query_file(dir, path, text).unwrap().unwrap_or_else(|| panic!("{path}: no file"));
+                    assert!(said.iter().any(|(name, _)| name == path), "{dir:?} {text}: {path} not among {said:?}");
+                    for (name, finds) in said {
+                        assert_eq!(finds, found.contains(&name), "{dir:?} {text}: {name}");
+                        if finds {
+                            said_found.insert(name);
+                        }
+                    }
+                }
+                assert_eq!(said_found.into_iter().collect::<Vec<_>>(), found, "{dir:?} {text}");
+            }
+        }
+        assert_eq!(v.query_file("", "mail", "rating > 3").unwrap(), None, "a directory");
+        assert_eq!(v.query_file("", "nothing", "rating > 3").unwrap(), None);
+        assert_eq!(v.query_file("", "ln/x", "rating > 3").unwrap(), None, "past a link");
+        assert!(matches!(v.query_file("", "d", "other > 1"), Err(Error::NotIndexed)));
+        assert!(matches!(v.query_file("", "d", "rating >"), Err(Error::Query(_))));
     }
 
     #[test]

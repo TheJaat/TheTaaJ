@@ -1,6 +1,6 @@
-# taajfs-attrs-2: attributes on directories (TaajFS version 23) and values past one block (24) - what J111 left
+# taajfs-attrs-2: attributes on directories (TaajFS version 23) and values past one block (24) - what J111 left; a live query's difference from the changes (J113)
 
-*Journal entry · MaK-WSL, 2026-12-24. TheTaaJ: taajfs (format, volume, check), fileserver (disk, ram, protocol), tfstool, attr, libc's xattr and fs_attr; TheKernel: attrs-test.sh. On main 1966dc74d (TheKernel 37e4c7d). J111's row said, checked 2026-12-12: "Left: directories' attributes, and values over 4079 bytes". Entry 1246 (rows-m5-2) counted J111 done on m5-all-1; this is what its row still listed.*
+*Journal entry · MaK-WSL, 2026-12-24. TheTaaJ: taajfs (format, volume, check, query), fileserver (disk, ram, mounts, live, protocol), tfstool, attr, libc's xattr and fs_attr; TheKernel: attrs-test.sh. On main 1966dc74d (TheKernel 37e4c7d). J111's row said, checked 2026-12-12: "Left: directories' attributes, and values over 4079 bytes". Entry 1246 (rows-m5-2) counted J111 done on m5-all-1; this is what its row still listed.*
 
 ## Why
 
@@ -10,6 +10,8 @@ J111 (entry 358, attrs-1) gave files and symbolic links attributes, and left two
 - **A file's attributes all fit one 4 KiB block**, so no value was longer than 4079 bytes. Haiku keeps a file's icon (a vector icon, often 5-20 KB) and a mail's text parts in attributes; Linux's ext4 takes values up to a block, XFS and Btrfs up to 64 KiB, and `XATTR_SIZE_MAX` is 65536. A copy from such a disk lost the longer ones.
 
 The two are separate commits: part 1 (directories, version 23), part 2 (long values, version 24).
+
+J113 (entry 468, live-1) left "a difference worked out from the changes alone (it asks again whole)". A live query on a mailbox of ten thousand mails read all ten thousand matches' records and attributes again after each mail that came. Part 3, its own commit, works the difference out from the files the commit touched.
 
 ## What it is
 
@@ -62,6 +64,21 @@ The two are separate commits: part 1 (directories, version 23), part 2 (long val
 - **What the file protocol carries.** A request is one message (16 KiB): its header, a path of up to 4 KiB, the name and the value. So `ATTRIBUTE_SENT_MAX` is 8 KiB, which always fits (a compile-time assert says so). `XATTR_SIZE_MAX` is now 8192 and `setxattr`/`fs_write_attr` say E2BIG past it. Values up to 64 KiB are written and read whole by `tfstool`. ATTR_READ answers a value as long as its answer holds (about 16 KiB); a longer one, written on the host, says TooBig. `/tmp`'s `RamStore` keeps what TaajFS keeps (`attributes_fit`).
 - **`tfstool`**: `setattr` writes a long value; `dump` says what version 24 may hold.
 
+### Part 3: a live query's difference from the changes (J113)
+
+- **One file asked about alone** (`Volume::query_file`, `Store::query_file`): for the file at a path, each of its names under the query's directory and whether QUERY finds it there. It is QUERY's own answer worked out for one file, not a second definition of a match:
+  - its keys as the indexes hold them (`Indexed::keys`, all of its names' last parts for `name`) inside the plan's ranges (`Plan::holds`, the same inclusive byte comparison `run_plan`'s index reads make);
+  - then the whole query matched for each name, as `query` does.
+  - So a file whose attribute matches but is of another type than its index (an INT64 `rating` against an INT32 index) is found by neither; a file with no number is in no index and found by neither.
+  - None for no file: gone, a directory, a name past a symbolic link.
+- **The live query** (`Live::update`, `worked_out`): each change that concerns it is applied to the answer so far.
+  - Made or changed (a file under the directory): asked about alone; each of its names set in or out, so a change through one hard link tells of the other names in the directory too.
+  - Removed: it and everything under it leave.
+  - Renamed: what was under the old path leaves; the new path is asked about - a file alone, a directory moved in as a query of its own (`matches` on it), its answer put under its path.
+  - Asked again whole, as before: Replaced (a roll back), Overflowed, a change to the directory itself or one above it (which ends the query if the directory is gone), and a store that cannot say of one file (NotSupported: every store but TaajFS; `Mounts` passes it to the store the directory is on).
+  - The events are as before: LEFT for what was and is not, then ENTERED for what is and was not, each in order - only the work changed.
+- **What the client may see** (`shown`): a match worked out alone passes the same two rules `matches` applies to a whole answer - not a file waiting in REMOVED, and what the user's view shows.
+
 ## Design decisions
 
 | Decision | Chosen | Rejected, and why |
@@ -78,6 +95,9 @@ The two are separate commits: part 1 (directories, version 23), part 2 (long val
 | A list one block holds | Still JAA8, the volume not raised | Always JAA9: every volume raised at its first attribute, for nothing |
 | The protocol | 8 KiB per value, always fits a message | Values in pieces (offset and length, as READ has): a protocol change of its own (Not done) |
 | Quota | Every block of the list | One block, as before: 16 blocks a file no quota sees |
+| One file's answer (J113) | QUERY's own: its keys in the plan's ranges, then the query | The query's terms alone: a file of another type than its index would be found live and not by QUERY |
+| A directory moved in | A query of that directory | Each file under it asked alone: as many lookups as it has files |
+| What cannot be worked out | Asked again whole, as before | Ending the live query: a roll back would end every one |
 
 ## Bugs
 
@@ -96,6 +116,12 @@ Part 2: none in the code; two in the tests and their tools.
   - **Fix.** A mutation script from now on writes the real source back as a new write, newer than the mutant's build. Every file was touched before the full runs below.
   - **Proof.** The part-2 mutation results stand: each mutant was written after the build before it, so each was built. The runs after them are the full runs below, on touched sources.
 - **A free count that counted a layout change.** `values_past_one_block_round_trip...` counted the blocks a list takes from a count taken at version 10; the first big list raised the volume to 24, whose free map has the two levels of version 17 - a block more. The test now counts from after the raise, and says why.
+
+Part 3: one gap, older than this branch, found by the new random test.
+
+- **Evidence.** `a_live_querys_answer_worked_out_is_always_what_a_query_says`, on `d`: at step 261 a change to `other/c` - a hard link of `d/a` made earlier - left `d/a` out of the live answer while QUERY found it.
+- **Cause.** A change outside the directory does not concern a live query on it (`concerns`). A hard link (J109) can have a name inside and one outside; a change through the outside name changes the inside one's match. Asking the whole query again had the same gap: it was never asked.
+- **Not fixed here.** Seeing it means asking about every change anywhere on the volume, for every live query; with a file's own fields indexed every regular file is numbered, so no cheap test tells which files have names elsewhere. The random test makes hard links only on the root's query (where every name is inside), and this is under Not done.
 
 ## Tests
 
@@ -131,7 +157,7 @@ The commands, run on the host. A full test was running on this machine, so each 
 - `cd user && RUSTC_BOOTSTRAP=1 cargo check --release --bins` (x86_64): no warnings or errors.
 - `python3 tools/journal-check.py`, `python3 tools/lanes-check.py`: passed.
 
-### Part 2
+### Part 2 and part 3
 
 The same caps. On the branch with both parts, every file touched first (Bugs, part 2):
 
@@ -146,8 +172,12 @@ The same caps. On the branch with both parts, every file touched first (Bugs, pa
   - quotas: 1 block for a small list, 17 for the longest value, 2 for 5000 bytes, 2 fewer when the file goes; the check agrees at each step.
   - Changed fixture: `everything_high` gives a file a 20000-byte value and a directory a 9000-byte one, so every shrink test - with copies, and a power cut at every write of a shrink - moves big lists, and `holds_everything` reads them in the live tree and the clone.
   - Changed tests: `what_attributes_cannot_be_is_refused_and_changes_nothing` (3000 and 2000 bytes fit now: names past one block and two values past the room are refused), `attributes_that_do_not_fit_are_refused_and_the_largest_fits` (one block's limit is `ATTRIBUTE_VALUE_MAX8`).
+  - Part 3: `query_file_says_of_each_file_what_query_says` - seven queries (attributes, `name`, `size`, and, or, not, a pattern) on three directories, a hard link, a symbolic link, and an INT64 `rating` that matches `rating > 3` but is in no INT32 index: for every file and each of its names, `query_file` says what `query` says, and together they say all of it.
 - **`cd fileserver && cargo test`: 246 + 3 tests, all passed.**
   - `attributes_work` (both stores): eight values of `ATTRIBUTE_SENT_MAX` bytes written through the protocol, read back, and a ninth refused (TooBig) - the list's room.
+  - `a_live_querys_difference_is_worked_out_from_the_changes_without_asking_again_whole`: a store that counts its queries - values in and out of range, a file made, renamed in the directory, moved in and out, removed: one query in all (the first), six files asked about; a hard link's other name told of; a directory moved in asked as one query, moved out with what was under it.
+  - `a_live_querys_answer_worked_out_is_always_what_a_query_says`: 600 random changes (values, files made, removed, renamed in and out, hard links, directories moved in and out, made and removed) on `d` and on the root: after each, the live answer is what QUERY says, and the events are exactly the difference (251 and 286 changes made, 31 and 62 of them telling something).
+  - The three live query tests before this branch pass unchanged: the events are the same.
 - **`cd tools/tfstool-rs && cargo test`: 19 + 13 tests, all passed**; the test of part 1 now also writes a 20000-byte value with `setattr`, which `fsck` passes and the volume reads back at version 24.
 - **Hand mutations**, each caught (the tests filtered; a mutant that hung was stopped by hand):
 
@@ -161,6 +191,10 @@ The same caps. On the branch with both parts, every file touched first (Bugs, pa
   | P6: a big list charged as one block | `a_big_list_is_charged_every_block_and_the_check_agrees` |
   | P7: the list's bytes in the first block cut a byte short | 8 tests failed, the format's round trip first |
   | P8: the volume not raised to 24 for a big list | 6 tests failed (the shrink tests, the power cut, the quotas), and the two tests of the version |
+  | Q1: `Plan::holds` always true | `query_file_says_of_each_file_what_query_says` (the INT64 `rating`) |
+  | Q2: a file's other names not set | both new live tests |
+  | Q3: a removed directory's matches under it kept | both new live tests |
+  | Q4: a directory moved in not asked about | both new live tests |
 - `cargo clippy --all-targets` of taajfs, fileserver and tfstool: none on a line this branch added (checked by line against the diff), but tfstool's test's unused `run` results, as every test there has them; two in the new tests were fixed.
 - `cd user && RUSTC_BOOTSTRAP=1 cargo check --release --bins` and `cd libc && RUSTC_BOOTSTRAP=1 cargo check --release` (x86_64): no warnings or errors.
 - `python3 tools/journal-check.py`, `python3 tools/lanes-check.py`: passed.
@@ -169,6 +203,8 @@ The same caps. On the branch with both parts, every file touched first (Bugs, pa
 
 - **Directories in indexes and queries** (above).
 - **Values past 8 KiB through the file protocol**: ATTR_READ and ATTR_WRITE carry a value in one message. Reading and writing a value in pieces (an offset and a length, as READ has) is a protocol change of its own. `tfstool` reads and writes all 64 KiB on the host.
+- **A live query and a hard link with a name outside its directory** (Bugs, part 3).
+- **A move told as a move** (J113's other part left): a rename is still a LEFT and an ENTERED.
 - `attrs64-test` checks `attr set docs a b` and `attr docs` on TheTaaJ and `tfstool attrs` of `docs` after, but it was not run here: it waits for the night test.
 
 ## Testing note
@@ -176,4 +212,5 @@ The same caps. On the branch with both parts, every file touched first (Bugs, pa
 - On the host: `tfstool setattr IMAGE docs window 10,10`, `tfstool attrs IMAGE docs`; `tfstool dump IMAGE` shows `attributes in N` on the directory's first block; `tfstool fsck IMAGE` checks it.
 - On TheTaaJ: `attr set docs window 10,10`, `attr docs`, `attr rm docs window`; `attr set / volume home` for the root's.
 - Long values on the host: `tfstool setattr IMAGE FILE long "$(head -c 20000 /dev/zero | tr '\0' x)"`, then `tfstool attrs IMAGE FILE` and `tfstool fsck IMAGE`; `tfstool dump IMAGE` says version 24.
-- Automated: `cd taajfs && cargo test` (the volume's and the check's tests); `cd fileserver && cargo test attribute`; `make attrs64-test` (in `make test64`) types `attr set docs a b` and `attr docs`.
+- Live queries: `query -l 'rating > 3'` in a directory of rated files on TheTaaJ, then `attr set` a rating in and out of range in another shell - each change says ENTERED or LEFT at once, as before; with many matching files it no longer reads them all again after each change.
+- Automated: `cd taajfs && cargo test` (the volume's and the check's tests); `cd fileserver && cargo test attribute live`; `make attrs64-test` (in `make test64`) types `attr set docs a b` and `attr docs`; `make live64-test` runs `livecheck` on TheTaaJ (both CPUs): files entering and leaving as values change and files are renamed, moved and removed.

@@ -544,6 +544,15 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on(path, |v, path| v.query(path, text))
     }
 
+    /// As `query`: in a clone, from the clone's own indexes.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        let dir = check_directory(dir)?;
+        if place(dir) == Place::Clones {
+            return Err(Status::NotSupported);
+        }
+        self.on(dir, |v, dir| v.query_file(dir, path, text))
+    }
+
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
         self.volume.indexes().map_err(status)
     }

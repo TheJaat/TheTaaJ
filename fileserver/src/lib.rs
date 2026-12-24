@@ -1605,6 +1605,17 @@ pub trait Store {
         self.stat(path)?;
         Err(Status::NotSupported)
     }
+    /// What `query(dir, text)` says of one file (J113, a live query's
+    /// difference worked out from the changes): for the file at `path`
+    /// (from `dir`), each of its names under `dir` - all of them, a file
+    /// with hard links being found by each - and whether `query` finds
+    /// it. None if `path` names no file (gone, or a directory). A store
+    /// that cannot say (the default): NotSupported, and a live query is
+    /// asked again whole.
+    #[allow(clippy::type_complexity)]
+    fn query_file(&mut self, _dir: &str, _path: &str, _text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        Err(Status::NotSupported)
+    }
     /// The attributes indexed on the store, and their types.
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
         Ok(alloc::vec::Vec::new())

@@ -421,6 +421,12 @@ impl<K: Sticks> Store for Mounts<K> {
         self.on(path, false, |s, rest| s.query(rest, text))
     }
 
+    /// Asked of the store `dir` is on, as `query` is: a file under a
+    /// stick mounted below `dir` is in neither's answer.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<Vec<(String, bool)>>, Status> {
+        self.on(dir, false, |s, rest| s.query_file(rest, path, text))
+    }
+
     fn indexes(&mut self) -> Result<Vec<(String, u32)>, Status> {
         self.base.indexes()
     }
