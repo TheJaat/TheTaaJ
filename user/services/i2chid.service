@@ -1,0 +1,14 @@
+# A laptop's touchpad on I2C (i2c-hid-1, K220): the driver of Intel's
+# Serial IO I2C controllers (DesignWare), and of the HID-over-I2C
+# devices the firmware says are on them - asked of power through
+# power.watch (abi::power::I2C_HID). Each controller comes from init as
+# a message on i2chid.devices; the touchpad's fingers go to the display
+# as a mouse's reports (hid::touchpad).
+when i2c
+unless serial-terminal
+grant i2chid.devices.rx receive
+grant display.tx send
+# Its names (2): power.watch, to ask power what the firmware describes.
+grant names send
+uses power.watch
+priority interactive

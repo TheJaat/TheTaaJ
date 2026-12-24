@@ -1267,6 +1267,14 @@ pub fn perf_states(system: Handle, table: &[u8], limit: u64) -> Result<u64, Erro
     abi::decode(syscall5(call::PERF_STATES, system, abi::perf::ALL_CPUS, table.as_ptr() as u64, count, limit))
 }
 
+/// THROTTLE_STATES (K157, tstates-apply-1): the CPUs' throttling states
+/// handed to the kernel - `table` abi::throttle's entries, `limit` the
+/// state every CPU runs at. The entries taken.
+pub fn throttle_states(system: Handle, table: &[u8], limit: u64) -> Result<u64, Error> {
+    let count = (table.len() / abi::throttle::ENTRY_BYTES) as u64;
+    abi::decode(syscall5(call::THROTTLE_STATES, system, table.as_ptr() as u64, count, limit, 0))
+}
+
 /// A consistent copy of memory (K245): a new memory object, in
 /// kernel64::hibernate's layout - for `hibernate`.
 pub fn hibernate_snapshot(system: Handle) -> Result<Handle, Error> {

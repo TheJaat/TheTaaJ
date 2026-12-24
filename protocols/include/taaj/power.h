@@ -20,6 +20,7 @@
 #define POWER_OP_EVENT 9
 #define POWER_OP_HOLD 10
 #define POWER_OP_READY 11
+#define POWER_OP_I2C_HID 14
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -250,6 +251,24 @@ static inline size_t power_ready_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    return at;
+}
+
+/* From a program on "power.watch" (i2c-hid-1, K220), passed on by init as Watch is: which HID-over-I2C devices (touchpads, touchscreens) the firmware describes. Answered on `answer` with I2cDevices, and the channel closed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_i2c_hid_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    return at;
+}
+
+/* I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's controller (PCI device and function, 0xFF 0xFF off PCI), flags (bit 0 a GPIO pin, bit 1 SSCN, bit 2 FMCN), address, speed in Hz, HID descriptor register, GPIO pin, the controller's SSCN and FMCN counts, and its path. A count of 0 where there are none, or no ACPI. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_i2c_devices_encode(unsigned char *out, size_t room, const void *devices, size_t devices_length)
+{
+    size_t at = 0;
+    if (!taaj_put_bytes(out, room, &at, devices, devices_length))
         return 0;
     return at;
 }

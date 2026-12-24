@@ -90,6 +90,11 @@ seed() { # seed TARGET DIR
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
         ;;
+    mp4)
+        # The aac crate's MP4 test files: plain, gapless (moov first,
+        # an edit list) and fragmented (k238-fmp4-1: moofs after moov).
+        cp "$ROOT"/aac/testdata/*.m4a "$2"/ 2>/dev/null
+        ;;
     flac)
         # The FLAC decoder's test files (K238): every subframe type,
         # 8, 16 and 24 bits, mono and stereo.
@@ -117,6 +122,57 @@ wav("float64", 3, 64, 1, False)
 wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
+        ;;
+    aml_eval)
+        # aml-fuzz-1: every fake-ssdt table in devices/testdata (batteries,
+        # C/P/T-states, an EC, a lid, thermal zones, device power) and
+        # QEMU's DSDT shape from acpi_aml.
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
+    acpi_battery)
+        # battery-trip-1: fake-ssdt's batteries - one that notifies at
+        # its trip (devices/testdata), one discharging, one charging.
+        for t in ssdt-battery-trip ssdt-battery-discharging ssdt-battery-charging; do
+            cp "$ROOT/devices/testdata/$t.aml" "$2/$t"
+        done
+        ;;
+    i2c_hid)
+        # i2c-hid-1: fake-ssdt's touchpad under its I2C controller.
+        cp "$ROOT/devices/testdata/ssdt-touchpad.aml" "$2/ssdt-touchpad"
+        ;;
+    touchpad)
+        # i2c-hid-1: a precision touchpad's descriptor (two fingers, the
+        # count and the button, report 1) with Microsoft's Device
+        # Configuration (Input Mode, report 3), padded to whole 16-byte
+        # steps with harmless globals; then two reports, one finger
+        # moving, and an empty one (lifted).
+        python3 -I -c '
+import sys
+finger = bytes.fromhex("050d0922a102150025017501950109478102094281029506810375089501250509518102050175102 6ff0f0930810226ff07093181 02c0".replace(" ", ""))
+pad = bytes.fromhex("050d0905a1018501") + finger + finger + bytes.fromhex("050d0954257f950175088102050909012501750195018102950781 03c0".replace(" ", ""))
+config = bytes.fromhex("050d090ea101850309 22a1020952150025 0a75089501b102c00922a10009570958750195022501b1029506b103c0c0".replace(" ", ""))
+d = pad + config
+d += b"\x34" * ((-len(d)) % 16)
+def piece(r):
+    return bytes([len(r)]) + r
+def report(x, touching):
+    one = bytes([0b11 if touching else 0b01, 3]) + x.to_bytes(2, "little") + (500).to_bytes(2, "little")
+    return bytes([1]) + one + bytes(6) + bytes([1 if touching else 0, 0])
+data = bytes([len(d) // 16]) + d + piece(report(1000, True)) + piece(report(1100, True)) + piece(report(1100, False))
+open(sys.argv[1] + "/pad", "wb").write(data)' "$2"
+        ;;
+    throttle_table)
+        # tstates-apply-1: fake-ssdt's _TSS (100, 75, 50, 25 % in
+        # eighths) on an Intel CPU with clock modulation, _TPC 1; and
+        # sixteenths with the extended duty cycle, _TPC 2.
+        python3 -I -c '
+import struct, sys
+def table(first, states):
+    return bytes([first]) + b"".join(struct.pack("<IIII", p, c, 5, 1000) for p, c in states)
+open(sys.argv[1] + "/eighths", "wb").write(table(0x13, [(100, 0), (75, 0x1C), (50, 0x18), (25, 0x14)]))
+open(sys.argv[1] + "/sixteenths", "wb").write(table(0x27, [(100, 0), (93, 0x1F), (50, 0x18), (6, 0x11)]))' "$2"
         ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
@@ -364,8 +420,57 @@ assert len(d) == 64
 reports = bytes([8, 0x02, 0, 0x04, 0, 0, 0, 0, 0, 8, 0, 0, 1, 1, 1, 1, 1, 1])
 open(sys.argv[1] + "/keyboard", "wb").write(bytes([4]) + d + reports)' "$2"
         ;;
+    midi)
+        # k242-midi-3: a song using what the synthesizer plays - a
+        # program, RPN 0 and 2, the wheel, both pressures, the reverb
+        # send, the pedal, a bend, a drum - in running status too.
+        python3 -I -c '
+import sys
+events = bytes([0, 0xC0, 72, 0, 0xB0, 101, 0, 0, 100, 0, 0, 6, 12, 0, 91, 100, 0, 1, 64, 0, 64, 127,
+                0, 0x90, 69, 100, 0, 72, 90, 10, 0xD0, 80, 10, 0xA0, 69, 60, 20, 0xE0, 0, 0x60,
+                0, 0x99, 36, 120, 0x60, 0x80, 69, 0, 0, 72, 0, 0, 0xB0, 64, 0, 0, 121, 0, 0, 0xFF, 0x2F, 0])
+song = b"MThd" + (6).to_bytes(4, "big") + bytes([0, 0, 0, 1, 0, 96]) + b"MTrk" + len(events).to_bytes(4, "big") + events
+open(sys.argv[1] + "/controls.mid", "wb").write(song)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
+        ;;
+    usb_audio)
+        # k240-uac2-1: QEMU's usb-audio (UAC1) with a 10.14 feedback
+        # value after it, and a UAC2 DAC (a clock 0x29, two settings,
+        # feedback) with its clock's RANGE answer - the configuration
+        # padded to a multiple of 4, its length/4 the first byte.
+        python3 -I -c '
+import struct, sys
+def total(c):
+    c[2:4] = struct.pack("<H", len(c)); return bytes(c)
+def seed(name, config, answer, high):
+    config = config + bytes(-len(config) % 4)
+    open(sys.argv[1] + "/" + name, "wb").write(bytes([len(config) // 4 | (0x80 if high else 0)]) + config + answer)
+q = [9, 2, 0, 0, 2, 1, 0, 0xC0, 0x32, 9, 4, 0, 0, 0, 1, 1, 0, 0, 9, 0x24, 1, 0, 1, 0x27, 0, 1, 1,
+     12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0, 9, 0x24, 6, 2, 1, 1, 3, 0, 0, 9, 0x24, 3, 3, 1, 3, 0, 2, 0,
+     9, 4, 1, 0, 0, 1, 2, 0, 0, 9, 4, 1, 1, 1, 1, 2, 0, 0, 7, 0x24, 1, 1, 1, 1, 0,
+     11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0, 9, 5, 1, 9, 0xC0, 0, 1, 0, 0, 7, 0x25, 1, 0, 0, 0, 0]
+seed("uac1", total(q), bytes([0, 0, 0x0C]), False)
+d = [9, 2, 0, 0, 2, 1, 0, 0x80, 50, 8, 0x0B, 0, 2, 1, 0, 0x20, 0, 9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+     9, 0x24, 1, 0, 2, 8, 0x40, 0, 0, 8, 0x24, 0x0A, 0x29, 3, 7, 0, 0,
+     17, 0x24, 2, 2, 1, 1, 0, 0x29, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+     12, 0x24, 3, 4, 1, 3, 0, 2, 0x29, 0, 0, 0, 9, 4, 1, 0, 0, 1, 2, 0x20, 0]
+for alt, sub, bits, packet in [(1, 4, 24, 64), (2, 2, 16, 32)]:
+    d += [9, 4, 1, alt, 2, 1, 2, 0x20, 0, 16, 0x24, 1, 2, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,
+          6, 0x24, 2, 1, sub, bits, 7, 5, 1, 5, packet, 0, 1, 8, 0x25, 1, 0, 0, 0, 0, 0, 7, 5, 0x81, 0x11, 4, 0, 4]
+rng = struct.pack("<H", 3) + struct.pack("<9I", 44100, 44100, 0, 48000, 48000, 0, 88200, 192000, 88200)
+seed("uac2", total(d), rng, True)
+seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
+        ;;
+    audio_latency)
+        # k239-lead-1: a LATENCY answer as the driver writes it (playing,
+        # a 10 ms lead grown to 30, 2 underruns, 4-11 ms ahead, 8 on
+        # average, 97 pieces), and the last sound's with none measured.
+        python3 -I -c '
+import struct, sys
+open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
+open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
         ;;
     esac
 }

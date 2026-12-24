@@ -45,6 +45,28 @@ registers Intel's fixed hardware, the MSRs), `_PSS` at 2400, 1800 and
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-pstates.aml --pss 1
 
+For `acpi_pstate`'s T-states (tstates-apply-1): the same processor with
+`_PTC` (both registers the MSRs), `_TSS` at 100, 75, 50 and 25 % of the
+clock (IA32_CLOCK_MODULATION 0, 0x1C, 0x18, 0x14) and a `_TPC` method
+returning 1:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-tstates.aml --tss 1
+
+For `acpi_battery`'s trip (battery-trip-1): a battery at 30000 of 45000
+mWh, discharging, whose `_BST` drains 1000 mWh a read down to 26000, and
+whose `_BTP` keeps its trip - `_BST` notifies (0x80) when the charge
+falls under it:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-trip.aml --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000
+
+For `i2c_hid` (i2c-hid-1, K220): an I2C controller at 00:15.1 under
+`\_SB.PCI0` with `SSCN` and `FMCN`, a HID-over-I2C touchpad on it (at
+0x15, 400 kHz, `GpioInt` pin 0x55, `_DSM` function 1 answering 0x20),
+and a second one switched off. The host test gives the interpreter a
+DSDT with `\_SB.PCI0` first, as QEMU's has:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-touchpad.aml --touchpad 1
+
 For `acpi_backlight` (brightness-1, K220): a panel `\_SB.GFX0.LCD0`
 with `_BCL` (100 on mains, 40 on battery; 10, 20, 40, 70, 100), `_BCM`
 and `_BQC` over a name at 70 - thermal64-test's lid table has the same:

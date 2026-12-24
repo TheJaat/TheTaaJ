@@ -5,8 +5,9 @@
 //! follows the type; 0: to the end of the file), a four-letter type,
 //! then the body. What is read here:
 //!
-//! - top level: `moov` (the index, before or after the samples) and
-//!   `moof`, refused (fragmented files are not read);
+//! - top level: `moov` (the index, before or after the samples), and
+//!   in a fragmented file (k238-fmp4-1) the `moof`s after it, each
+//!   indexing the samples of a fragment (`locate_moof`, `Audio::fragment`);
 //! - `moov/mvhd`: the movie's timescale, which an edit's length is in;
 //! - `moov/trak/mdia`: `hdlr` (the first track whose handler is `soun`),
 //!   `mdhd` (its timescale and duration), and `trak/edts/elst` (one
@@ -27,6 +28,20 @@
 //! without a copy of them: a chunk's samples lie one after another from
 //! its offset. `mdat` itself is never looked for.
 //!
+//! # Fragmented files (k238-fmp4-1)
+//!
+//! A fragmented file (ISO/IEC 14496-12, 8.8: what streaming servers,
+//! DASH and HLS's fMP4, and many recorders write) has a `moov` with an
+//! `mvex` - in it a `trex` per track, the defaults for its samples -
+//! whose sample tables hold few samples or none, and then `moof`s, each
+//! followed by its `mdat`. A `moof` has a `traf` per track: `tfhd` (the
+//! track, where its data is counted from, defaults that override
+//! `trex`'s) and `trun`s (runs of samples: their count, where the run's
+//! data starts, and per sample the fields its flags say are there,
+//! else the defaults). The samples of the track's `moov` tables come
+//! first, then each fragment's, in the file's order. A `moof` before
+//! the `moov`, or in a file whose `moov` has no `mvex`, is refused.
+//!
 //! A whole file in memory is read with `read`. A big one need not be
 //! (m4a-2): its top-level boxes' headers are read one by one where they
 //! lie (`header`), `moov` alone is read, and `read_moov` reads that -
@@ -46,7 +61,8 @@ use crate::Error;
 
 /// A box (or descriptor) running past its parent or the file.
 const CUT: Error = Error::Malformed("an MP4 box cut short");
-const FRAGMENTED: Error = Error::Unsupported("fragmented MP4 not supported");
+/// A `moof` where none can be: before `moov`, or with no `mvex` in it.
+const STRAY_MOOF: Error = Error::Malformed("a moof box before the moov, or in a file whose moov has no mvex");
 
 /// `a * b / c`, rounded to the nearest (halves away from 0), as
 /// ffmpeg's av_rescale does; in u128, so no product overflows, and at
@@ -257,12 +273,25 @@ pub struct Audio<'a> {
     /// How many samples, and the sum of their durations (`stts`).
     pub samples: u32,
     pub stts_duration: u64,
+    /// A fragmented file's track (k238-fmp4-1): its id and `trex`'s
+    /// defaults; None if the file is not fragmented.
+    pub fragmented: Option<Track>,
     sizes: Sizes<'a>,
     /// `stsc`'s entries, 12 bytes each, checked.
     runs: &'a [u8],
     /// `stco`'s (4 bytes each) or `co64`'s (8) chunk offsets.
     offsets: &'a [u8],
     wide: bool,
+}
+
+/// A fragmented file's track: its id (`tkhd`), which its `traf`s name,
+/// and its samples' defaults from `trex`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub id: u32,
+    pub description: u32,
+    pub duration: u32,
+    pub size: u32,
 }
 
 /// iTunes' gapless information, the `iTunSMPB` tag's text (" 00000000
@@ -287,6 +316,7 @@ pub struct Trim {
 /// Reads `file`, a whole MP4 file, for its first audio track.
 pub fn read(file: &[u8]) -> Result<Audio<'_>, Error> {
     let mut moov = None;
+    let mut moof = false;
     for atom in Boxes::top(file) {
         let atom = atom?;
         match &atom.kind {
@@ -296,12 +326,17 @@ pub fn read(file: &[u8]) -> Result<Audio<'_>, Error> {
                 }
                 moov = Some(atom.body);
             }
-            b"moof" => return Err(FRAGMENTED),
+            b"moof" if moov.is_none() => return Err(STRAY_MOOF),
+            b"moof" => moof = true,
             _ => {}
         }
     }
     let moov = moov.ok_or(Error::Malformed("no moov box: not an MP4 file, or one cut short"))?;
-    audio_in(moov, file, file.len() as u64)
+    let audio = audio_in(moov, file, file.len() as u64)?;
+    if moof && audio.fragmented.is_none() {
+        return Err(STRAY_MOOF);
+    }
+    Ok(audio)
 }
 
 /// The most top-level boxes `locate_moov` passes before giving up: a
@@ -317,7 +352,7 @@ pub const UNREADABLE: Error = Error::Malformed("an MP4 file that could not be re
 /// each with `read(offset, buffer)`: how many bytes it put in `buffer`
 /// (fewer at the end of the file), None if it failed. As `read` walks
 /// the top level: the first `moov`, which must be all there; a `moof`
-/// before it is a fragmented file, refused; a box to the end of the
+/// before it is refused (a fragmented file's comes after); a box to the end of the
 /// file, or past it (a cut `mdat`), or a partial header, is the last.
 pub fn locate_moov(length: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Result<(u64, u64), Error> {
     const NO_MOOV: Error = Error::Malformed("no moov box: not an MP4 file, or one cut short");
@@ -339,7 +374,7 @@ pub fn locate_moov(length: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<u
         match &h.kind {
             b"moov" if size > left => return Err(CUT),
             b"moov" => return Ok((at + h.length, size - h.length)),
-            b"moof" => return Err(FRAGMENTED),
+            b"moof" => return Err(STRAY_MOOF),
             _ if size >= left => return Err(NO_MOOV),
             _ => at += size,
         }
@@ -351,16 +386,14 @@ pub fn locate_moov(length: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<u
 /// for the first audio track (m4a-2): the file is `length` bytes, and
 /// the samples' offsets are in it, not in `moov`. `Audio::bytes` gives
 /// nothing then - each sample is read from the file where `samples`
-/// says. A file whose top level has a `moof` is fragmented, and must be
-/// refused by the caller (its `moov` has `mvex`, refused here, too).
+/// says. A fragmented file's (`Audio::fragmented`) further samples are
+/// in the `moof`s after `moov`: `locate_moof`, then `Audio::fragment`.
 pub fn read_moov(moov: &[u8], length: u64) -> Result<Audio<'_>, Error> {
     audio_in(moov, &[], length)
 }
 
 fn audio_in<'a>(moov: &'a [u8], file: &'a [u8], length: u64) -> Result<Audio<'a>, Error> {
-    if find(moov, b"mvex")?.is_some() {
-        return Err(FRAGMENTED);
-    }
+    let mvex = find(moov, b"mvex")?;
     // The movie's timescale: only an edit's length needs it, so a
     // missing or bad mvhd leaves the end untrimmed, as before m4a-2.
     let movie_timescale = match find(moov, b"mvhd") {
@@ -372,7 +405,7 @@ fn audio_in<'a>(moov: &'a [u8], file: &'a [u8], length: u64) -> Result<Audio<'a>
         _ => 0,
     };
     let gapless = udta_gapless(moov);
-    let movie = Movie { file, length, timescale: movie_timescale, gapless };
+    let movie = Movie { file, length, timescale: movie_timescale, gapless, mvex };
     for atom in Boxes::new(moov) {
         let atom = atom?;
         if &atom.kind == b"trak" {
@@ -390,6 +423,8 @@ struct Movie<'a> {
     length: u64,
     timescale: u32,
     gapless: Option<Gapless>,
+    /// `mvex`, if the file is fragmented.
+    mvex: Option<&'a [u8]>,
 }
 
 /// `iTunSMPB` in a box's `udta` (moov's, or a track's), if it is there
@@ -552,6 +587,10 @@ fn track<'a>(movie: &Movie<'a>, trak: &'a [u8]) -> Result<Option<Audio<'a>>, Err
     if samples > 0 && runs.is_empty() {
         return Err(Error::Malformed("an MP4 track with samples but no stsc runs"));
     }
+    let fragmented = match movie.mvex {
+        Some(mvex) => Some(trex(mvex, track_id(trak)?)?),
+        None => None,
+    };
     let movie_timescale = movie.timescale;
     Ok(Some(Audio {
         file,
@@ -569,11 +608,73 @@ fn track<'a>(movie: &Movie<'a>, trak: &'a [u8]) -> Result<Option<Audio<'a>>, Err
         gapless,
         samples,
         stts_duration,
+        fragmented,
         sizes,
         runs,
         offsets,
         wide,
     }))
+}
+
+/// The track's id, from `tkhd` (version 0: two 32-bit times first;
+/// 1: two 64-bit).
+fn track_id(trak: &[u8]) -> Result<u32, Error> {
+    let tkhd = need(trak, b"tkhd", "a fragmented MP4 track with no tkhd")?;
+    let id = match tkhd.first() {
+        Some(0) => be32(tkhd, 12)?,
+        Some(1) => be32(tkhd, 20)?,
+        Some(_) => return Err(Error::Unsupported("a tkhd box of a version after 1")),
+        None => return Err(CUT),
+    };
+    if id == 0 {
+        return Err(Error::Malformed("an MP4 track whose id is 0"));
+    }
+    Ok(id)
+}
+
+/// The `trex` in `mvex` for track `id`: its defaults (a full box: the
+/// track, the description index, duration, size, flags).
+fn trex(mvex: &[u8], id: u32) -> Result<Track, Error> {
+    for atom in Boxes::new(mvex) {
+        let atom = atom?;
+        if &atom.kind == b"trex" && be32(atom.body, 4)? == id {
+            let b = atom.body;
+            return Ok(Track { id, description: be32(b, 8)?, duration: be32(b, 12)?, size: be32(b, 16)? });
+        }
+    }
+    Err(Error::Malformed("a fragmented MP4 track with no trex"))
+}
+
+/// The next `moof` at or after `from` in a file of `length` bytes,
+/// found as `locate_moov` finds `moov` (the top-level headers alone,
+/// each with `read`): the offset of its box (what its data is counted
+/// from), of its body, and the body's length. None at the end of the
+/// file (or at a box to its end, or a partial header). A `moof` must
+/// be all there; at most `TOP_MOST` boxes are passed in one call.
+pub fn locate_moof(length: u64, from: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>) -> Result<Option<(u64, u64, u64)>, Error> {
+    let mut at = from;
+    for _ in 0..TOP_MOST {
+        let left = length.saturating_sub(at);
+        if left < 8 {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; 16];
+        let want = left.min(16) as usize;
+        let got = read(at, &mut bytes[..want]).ok_or(UNREADABLE)?.min(want);
+        let h = match header(&bytes[..got]) {
+            Ok(h) => h,
+            Err(CUT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let size = h.size.unwrap_or(left);
+        match &h.kind {
+            b"moof" if size > left => return Err(CUT),
+            b"moof" => return Ok(Some((at, at + h.length, size - h.length))),
+            _ if size >= left => return Ok(None),
+            _ => at += size,
+        }
+    }
+    Err(Error::Unsupported("more boxes between an MP4 file's fragments than are looked through"))
 }
 
 /// An edit list: one plain edit (rate 1, not empty) is the encoder's
@@ -723,6 +824,62 @@ impl<'a> Audio<'a> {
         Trim { keep: trim.keep.filter(|&keep| keep > 0), ..trim }
     }
 
+    /// The samples of a fragment of this track: `moof` is the body of a
+    /// `moof` box that starts at `start` in the file (`locate_moof`).
+    /// Its first `traf` for this track is read (a fragment has one per
+    /// track); none - a fragment of other tracks only - gives no samples.
+    /// Each sample's place is checked as it is reached, as `samples`'.
+    pub fn fragment<'m>(&self, moof: &'m [u8], start: u64) -> Result<Fragment<'m>, Error> {
+        let Some(track) = self.fragmented else { return Err(STRAY_MOOF) };
+        let mut first = true;
+        for atom in Boxes::new(moof) {
+            let atom = atom?;
+            if &atom.kind != b"traf" {
+                continue;
+            }
+            let tfhd = need(atom.body, b"tfhd", "a track fragment with no tfhd")?;
+            let flags = be32(tfhd, 0)? & 0x00FF_FFFF;
+            if be32(tfhd, 4)? != track.id {
+                first = false;
+                continue;
+            }
+            // The optional fields, in order, each there if its flag is:
+            // where the data is counted from, the sample description,
+            // and defaults for duration, size and flags.
+            let mut at = 8;
+            let mut field = |bit: u32, width: usize| -> Result<Option<u64>, Error> {
+                if flags & bit == 0 {
+                    return Ok(None);
+                }
+                let v = if width == 8 { be64(tfhd, at)? } else { u64::from(be32(tfhd, at)?) };
+                at += width;
+                Ok(Some(v))
+            };
+            let base_offset = field(0x01, 8)?;
+            let description = field(0x02, 4)?.map_or(track.description, |d| d as u32);
+            field(0x08, 4)?;
+            let size = field(0x10, 4)?.map_or(track.size, |s| s as u32);
+            field(0x20, 4)?;
+            if description > 1 {
+                return Err(Error::Unsupported("an MP4 track with more than one sample description"));
+            }
+            // A fragment that says it is empty (duration-is-empty).
+            if flags & 0x01_0000 != 0 {
+                return Ok(Fragment::none());
+            }
+            // The data counted from the box's start - given; or the
+            // moof's (default-base-is-moof, or the first traf, whose
+            // data starts at the moof without the flag).
+            let base = match base_offset {
+                Some(base) => base,
+                None if first || flags & 0x02_0000 != 0 => start,
+                None => return Err(Error::Unsupported("a track fragment whose data follows another track's")),
+            };
+            return Ok(Fragment { truns: Boxes::new(atom.body), length: self.length, size, entries: &[], width: 0, size_at: None, index: 0, left: 0, offset: base, base, done: false });
+        }
+        Ok(Fragment::none())
+    }
+
     /// The file's length, as given (`read`: the file's own).
     pub fn length(&self) -> u64 {
         self.length
@@ -813,5 +970,107 @@ impl Iterator for Samples<'_> {
         let step = self.step();
         self.done = step.is_err();
         Some(step)
+    }
+}
+
+/// The samples of one track's fragment (`Audio::fragment`), as
+/// (offset, size) in the file: each `trun` in order, its samples one
+/// after another from where it says its data starts (or where the run
+/// before it ended). As `Samples`: an error is given once, and ends the
+/// walk; a run's count is bounded by its table's bytes, or (every
+/// sample the default size) by the file's length over that size.
+pub struct Fragment<'m> {
+    truns: Boxes<'m>,
+    length: u64,
+    /// The default sample size (`tfhd`'s, else `trex`'s).
+    size: u32,
+    /// The open run's per-sample entries, each `width` bytes, its size
+    /// at `size_at` in each if the run gives sizes.
+    entries: &'m [u8],
+    width: usize,
+    size_at: Option<usize>,
+    index: usize,
+    left: u32,
+    /// Where the next sample starts; what a run's data offset is from.
+    offset: u64,
+    base: u64,
+    done: bool,
+}
+
+impl<'m> Fragment<'m> {
+    fn none() -> Fragment<'m> {
+        Fragment { truns: Boxes::new(&[]), length: 0, size: 0, entries: &[], width: 0, size_at: None, index: 0, left: 0, offset: 0, base: 0, done: true }
+    }
+
+    /// Opens a `trun`: its flags say which fields are there - a data
+    /// offset (0x1, signed, from the base), the first sample's flags
+    /// (0x4), then per sample a duration (0x100), size (0x200), flags
+    /// (0x400) and composition time offset (0x800), 4 bytes each.
+    fn open(&mut self, trun: &'m [u8]) -> Result<(), Error> {
+        let flags = be32(trun, 0)? & 0x00FF_FFFF;
+        let count = be32(trun, 4)?;
+        let mut at = 8;
+        if flags & 0x01 != 0 {
+            let delta = i64::from(be32(trun, at)? as i32);
+            self.offset = self.base.checked_add_signed(delta).ok_or(Error::Malformed("a track run's data offset before the file's start"))?;
+            at += 4;
+        }
+        if flags & 0x04 != 0 {
+            at += 4;
+        }
+        let width = 4 * (flags & 0xF00).count_ones() as usize;
+        self.size_at = (flags & 0x200 != 0).then_some(if flags & 0x100 != 0 { 4 } else { 0 });
+        self.entries = table(trun, at, count, width)?;
+        if self.size_at.is_none() && count > 0 {
+            if self.size == 0 {
+                return Err(Error::Malformed("a track run whose samples have no size"));
+            }
+            if u64::from(count) * u64::from(self.size) > self.length {
+                return Err(Error::Malformed("an MP4 track says more sample data than the file holds"));
+            }
+        }
+        self.width = width;
+        self.index = 0;
+        self.left = count;
+        Ok(())
+    }
+
+    fn step(&mut self) -> Option<Result<(u64, u32), Error>> {
+        while self.left == 0 {
+            let atom = match self.truns.next()? {
+                Ok(atom) => atom,
+                Err(e) => return Some(Err(e)),
+            };
+            if &atom.kind == b"trun" {
+                if let Err(e) = self.open(atom.body) {
+                    return Some(Err(e));
+                }
+            }
+        }
+        let size = match self.size_at {
+            // The run's table was checked to hold every entry.
+            Some(o) => self.index.checked_mul(self.width).and_then(|at| be32(self.entries, at + o).ok()).unwrap_or(0),
+            None => self.size,
+        };
+        let end = self.offset.checked_add(u64::from(size)).filter(|&end| end <= self.length);
+        let Some(end) = end else { return Some(Err(Error::Malformed("an MP4 sample lies past the end of the file (cut short?)"))) };
+        let sample = (self.offset, size);
+        self.offset = end;
+        self.left -= 1;
+        self.index += 1;
+        Some(Ok(sample))
+    }
+}
+
+impl Iterator for Fragment<'_> {
+    type Item = Result<(u64, u32), Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let step = self.step();
+        self.done = !matches!(step, Some(Ok(_)));
+        step
     }
 }

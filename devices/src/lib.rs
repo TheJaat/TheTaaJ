@@ -38,6 +38,7 @@ pub mod idle_stats;
 pub mod acpi_ec;
 pub mod acpi_gpe;
 pub mod acpi_lid;
+pub mod i2c_hid;
 pub mod acpi_power;
 pub mod acpi_sleep;
 pub mod acpi_thermal;
@@ -259,6 +260,10 @@ pub const DRIVERS: &[Driver] = &[
     Driver { name: "bochs", kind: Kind::Gpu, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[BOCHS_DEVICE]) },
     // One small queue of events (two pages), and the events (one).
     Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
+    // Intel's Serial IO I2C controllers (i2c-hid-1, K220), where a
+    // laptop's touchpad is: no DMA - the driver moves bytes through the
+    // controller's FIFOs (a page all the same, as bochs).
+    Driver { name: "i2chid", kind: Kind::Input, dma_pages: 1, matches: Match::PciIds(hid::designware::lpss::VENDOR, &hid::designware::lpss::IDS) },
     // The sound card (K47): the buffer descriptor list (a page), then a
     // ring of 16 pages - 64 KiB, a third of a second at 44.1 kHz stereo
     // (hda/src/lib.rs, `Player`).
@@ -546,6 +551,12 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x8086, 0x2668, (4, 3, 0x80)))), Some("audio"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x2922, (1, 6, 1)))), Some("ahci"));
         assert_eq!(name(for_pci(&pci(0x1b36, 0x0010, (1, 8, 2)))), Some("nvme"));
+        // Intel's Serial IO I2C (i2c-hid-1): Sunrise Point's and Tiger
+        // Lake's; Sunrise Point's UART (0x9d27, class 07.80) is not one.
+        assert_eq!(name(for_pci(&pci(0x8086, 0x9d60, (0x0C, 0x80, 0)))), Some("i2chid"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0xa0e8, (0x0C, 0x80, 0)))), Some("i2chid"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x9d27, (0x07, 0x80, 0)))), None);
+        assert_eq!(dma_pages("i2chid"), Some(1));
         // QEMU's sdhci-pci; a Ricoh reader without DMA (interface 0).
         assert_eq!(name(for_pci(&pci(0x1b36, 0x0007, (8, 5, 1)))), Some("sdhci"));
         assert_eq!(name(for_pci(&pci(0x1180, 0xe822, (8, 5, 0)))), Some("sdhci"));
