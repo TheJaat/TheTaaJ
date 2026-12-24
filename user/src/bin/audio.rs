@@ -141,20 +141,23 @@ fn start(info: &PciDeviceInfo, (base, memory): (*mut u8, *mut u8)) -> Result<Pla
 
 /// What the card is: its codec's vendor:device id, the quirk table's
 /// name for it (K241; empty when it has none), the DAC's largest
-/// sample (K242) - in `describe`, so in the boot log and `audio info`.
-fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8]) -> usize {
+/// sample (K242), and the machine's subsystem id if the codec says one
+/// (k241-codecs-1: what a quirk entry for this machine is keyed by) -
+/// in `describe`, so in the boot log and `audio info`.
+fn describe(player: &Player<Registers>, codec: (u32, &str, u8, u32), text: &mut [u8]) -> usize {
     let (major, minor) = player.controller.version;
     let path = &player.path;
     let mut writer = taaj::Buffer::<159>::new();
     let _ = core::fmt::write(
         &mut writer,
         format_args!(
-            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
+            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
             path.codec,
             codec.0 >> 16,
             codec.0 & 0xFFFF,
             if codec.1.is_empty() { "" } else { ", " },
             codec.1,
+            Subsystem(codec.3),
             path.dac,
             codec.2,
             path.pin,
@@ -187,6 +190,18 @@ fn latency(player: &Player<Registers>, ahead: (u64, u64, u64, u64), per_second: 
         ahead_most: most,
         ahead_average: average.clamp(least, most),
         ahead_count: u32::try_from(ahead.3).unwrap_or(u32::MAX),
+    }
+}
+
+/// ", subsystem ssss:dddd", or nothing for 0 (QEMU's codecs say none).
+struct Subsystem(u32);
+
+impl core::fmt::Display for Subsystem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 {
+            return Ok(());
+        }
+        write!(f, ", subsystem {:04x}:{:04x}", self.0 >> 16, self.0 & 0xFFFF)
     }
 }
 
@@ -245,9 +260,9 @@ fn main() -> i64 {
     let mut text = [0u8; 159];
     let codec = {
         let path = player.path.clone();
-        let id = player.controller.vendor(path.codec).unwrap_or(0);
+        let (id, subsystem) = player.controller.ids(path.codec).unwrap_or((0, 0));
         let name = player.controller.quirk(path.codec).map_or("", |q| q.name);
-        (id, name, player.controller.dac_bits(&path))
+        (id, name, player.controller.dac_bits(&path), subsystem)
     };
     let n = describe(&player, codec, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));

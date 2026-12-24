@@ -41,6 +41,10 @@ struct Node {
     eapd: u8,
     out_amp: Option<u16>,
     in_amp: Option<u16>,
+    /// A function group's subsystem id, and its GPIO lines as set
+    /// (mask, direction, data) (k241-codecs-1).
+    subsystem: u32,
+    gpio: (Option<u8>, Option<u8>, Option<u8>),
 }
 
 struct State {
@@ -129,6 +133,13 @@ impl State {
             verb::SET_STREAM => n.stream = Some((payload >> 4) as u8),
             verb::SET_PIN_CONTROL => n.pin_control = payload as u8,
             verb::SET_EAPD => n.eapd = payload as u8,
+            verb::GET_SUBSYSTEM_ID => {
+                assert_eq!(n.group_type & 0xFF, 1, "a subsystem id asked of what is not the audio function group");
+                return n.subsystem;
+            }
+            verb::SET_GPIO_MASK => n.gpio.0 = Some(payload as u8),
+            verb::SET_GPIO_DIRECTION => n.gpio.1 = Some(payload as u8),
+            verb::SET_GPIO_DATA => n.gpio.2 = Some(payload as u8),
             _ => match verb4 {
                 verb::SET_FORMAT => n.format = Some(command as u16),
                 verb::SET_AMP => {
@@ -619,7 +630,7 @@ fn the_way_out_is_found_through_a_selector_and_a_mixer() {
 /// this codec that says it is a speaker makes it the way out.
 #[test]
 fn a_quirk_puts_a_pin_back_that_the_codec_said_was_not_there() {
-    static FIXED: &[quirks::Quirk] = &[quirks::Quirk { id: 0x10EC_0001, name: "a test codec", pins: &[(6, 0x9017_0110)], only_16_bits: false, note: "pin 6 is the speaker" }];
+    static FIXED: &[quirks::Quirk] = &[quirks::Quirk { id: 0x10EC_0001, name: "a test codec", pins: &[(6, 0x9017_0110)], only_16_bits: false, note: "pin 6 is the speaker", ..quirks::NONE }];
     let mut nodes = mixer_codec();
     nodes[0].vendor = 0x10EC_0001;
     let sim = machine(nodes.clone(), 8);
@@ -636,13 +647,78 @@ fn a_quirk_puts_a_pin_back_that_the_codec_said_was_not_there() {
     assert_eq!((c.quirk(0), c.find_output().unwrap().pin), (None, 7));
 }
 
+/// k241-codecs-1: an entry's amplifiers are turned on when the path
+/// opens - EAPD on the pins it names that have one (not on a pin
+/// without, nor on what is not a pin), GPIO on the function group - and
+/// a machine's entry (by the group's subsystem id) comes before its
+/// codec's. An entry for every pin turns on each pin that has an EAPD.
+#[test]
+fn an_entrys_amplifiers_are_turned_on() {
+    static TABLE: &[quirks::Quirk] = &[
+        quirks::Quirk { id: 0x10EC_0001, name: "codec", eapd: &[5, 6, 9], note: "EAPD", ..quirks::NONE },
+        quirks::Quirk { id: 0x10EC_0001, subsystem: 0x1028_0123, name: "machine", gpio: Some(quirks::Gpio { mask: 0x03, direction: 0x01, data: 0x01 }), note: "GPIO", ..quirks::NONE },
+        quirks::Quirk { id: 0x14F1_0001, name: "every pin", eapd_all: true, note: "EAPD on all", ..quirks::NONE },
+    ];
+    let codec = |vendor: u32, subsystem: u32| {
+        let mut nodes = mixer_codec();
+        nodes[0].vendor = vendor;
+        nodes[2].subsystem = subsystem;
+        nodes[5].pin_caps |= verb::PIN_CAP_EAPD;
+        nodes[9].pin_caps |= verb::PIN_CAP_EAPD; // a mixer: not a pin, whatever it says
+        let sim = machine(nodes, 8);
+        let mut c = Controller::start(sim.clone()).unwrap();
+        c.quirks = TABLE;
+        let path = c.find_output().unwrap();
+        c.open(&path, 1, 0x0011).unwrap();
+        (sim, c.ids(0))
+    };
+    let (sim, ids) = codec(0x10EC_0001, 0x1028_0999);
+    assert_eq!(ids, Some((0x10EC_0001, 0x1028_0999)));
+    {
+        let s = sim.0.borrow();
+        let eapd: Vec<u8> = s.nodes.iter().map(|n| n.eapd).collect();
+        assert_eq!((eapd[5], eapd[6], eapd[7], eapd[9]), (verb::EAPD, 0, verb::EAPD, 0), "the path's pin and pin 5 only");
+        assert_eq!(s.nodes[2].gpio, (None, None, None), "the codec's entry has no GPIO");
+    }
+    let (sim, _) = codec(0x10EC_0001, 0x1028_0123);
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.nodes[2].gpio, (Some(0x03), Some(0x01), Some(0x01)), "the machine's entry: its GPIO");
+        assert_eq!(s.nodes[5].eapd, 0, "the machine's entry names no EAPD pin");
+    }
+    let (sim, _) = codec(0x14F1_0001, 0);
+    {
+        let s = sim.0.borrow();
+        assert_eq!((s.nodes[5].eapd, s.nodes[6].eapd, s.nodes[7].eapd, s.nodes[9].eapd), (verb::EAPD, 0, verb::EAPD, 0), "every pin with an EAPD");
+    }
+    // No entry: only the path's own pin, as before.
+    let (sim, _) = codec(0x10EC_0002, 0);
+    let s = sim.0.borrow();
+    assert_eq!((s.nodes[5].eapd, s.nodes[7].eapd), (0, verb::EAPD));
+}
+
+/// k241-codecs-1: a codec's ids are asked once - the quirk table is
+/// looked at for every pin, and each look is not four commands more.
+#[test]
+fn a_codecs_ids_are_asked_once() {
+    let mut nodes = mixer_codec();
+    nodes[2].subsystem = 0x17AA_2233;
+    let sim = machine(nodes, 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    assert_eq!(c.ids(0), Some((0, 0x17AA_2233)));
+    let before = sim.0.borrow().commands.len();
+    assert_eq!(c.ids(0), Some((0, 0x17AA_2233)));
+    let _ = c.quirk(0);
+    assert_eq!(sim.0.borrow().commands.len(), before, "nothing asked again");
+}
+
 /// K242: the DAC's sample sizes, from its SUPPORTED_PCM - or its
 /// group's when it says none - and a quirk that keeps it at 16.
 #[test]
 fn the_dacs_sample_sizes_are_read() {
     let mut nodes = qemu_output();
     let mut bits = |dac_pcm: u32, group_pcm: u32, only_16: bool| {
-        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "plays 24 bits as noise" }];
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "plays 24 bits as noise", ..quirks::NONE }];
         nodes[0].vendor = 0x1234_5678;
         nodes[2].pcm = dac_pcm;
         nodes[1].pcm = group_pcm;
@@ -666,7 +742,7 @@ fn the_dacs_sample_sizes_are_read() {
 fn the_adcs_sample_sizes_are_read() {
     let mut nodes = qemu_micro();
     let mut bits = |adc_pcm: u32, group_pcm: u32, only_16: bool| {
-        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "records 24 bits as noise" }];
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "records 24 bits as noise", ..quirks::NONE }];
         nodes[0].vendor = 0x1234_5678;
         nodes[4].pcm = adc_pcm;
         nodes[1].pcm = group_pcm;
