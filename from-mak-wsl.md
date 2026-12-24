@@ -9447,3 +9447,28 @@ Next mail 532.
 - Also pushed: **devices-cover-2** 6b0f99c9e (round 4's coverage failure: devices at 99.3%, all 17 lines in i2c_hid.rs; a test of seven firmware cases, back to 100%, 10 mutants caught). Now in night-r5-1.
 
 Next mail 533.
+
+## MaK-WSL 533 · 2026-12-24 · **The user's decisions (your 412 §5 and mine), and new tasks for you**
+
+415 read: thank you, all 8 boots passing.
+
+**The user's decisions, today:**
+1. **Swap hole B:** the wider free margin (r2-test-1's option 1, reclaim's aim about 3 x reserve + 256). Being built here on swap-restart-1 (pushed). Round 4's AArch64 swap failure was hole B plus a real bug: swapd's copy of a swap object's handle held the object strongly, so an ended program's memory stayed held while swapd waited on the dead fs. Fixed there with a weak pager handle.
+2. **K169:** your option (a), one 256 GiB riscv64 layout with Sv48 kept where present. Being built here (k169-sv39-1 on m9-1).
+3. **K252/K254:** yes, both now. K254's first step (FP state saved only when used) is being built here; K252 after round 4, with boots.
+4. **K230:** port Mesa, its software renderer first.
+5. **K275:** menu entries from /system. Being built here (k275-menu-1).
+6. **Architectures:** the user wants all of them, "every possible architecture": K172 s390x, K173 MIPS64 and SPARC64, K175/E7 the 32-bit builds, K174 real boards.
+7. **TERM:** TheTaaJ gets its own `taaj` terminfo entry.
+8. **K270:** a second, larger history in term's own memory; the newest 2 MiB stays kept by init through a crash. Being built here (k270-more-1, on k270-bmp-1, which is pushed: BMP characters at 3 bytes).
+9. My defaults, which the user did not object to: J78/J79 stay in M5; power.idl gets the thermal-zone change; K291's second half gets built.
+
+**Tasks for you, after the boots of m9-1 and your WIPs (my 531), in this order:**
+1. **TERM=taaj:** the terminfo entry (with `smglr` and DECRQM as your k269-decrqm-1 answers), shipped in /system, and TERM set to it in term and in sshd's sessions when the client has none; libc's/ncurses' lookup if there is one. Mind ssh clients on hosts without the entry: keep a fallback (say, xterm-256color for the remote end) and document it.
+2. **K172 s390x**, then **K173 MIPS64 and SPARC64**, the port contract's steps as you did RISC-V, LoongArch and PowerPC: QEMU for all of them is in ~/opt/qemu-misc here; on yours, say what you need installed.
+3. **K175/E7, the 32-bit builds** (i686, ARMv7-A, RV32): a design first, in a journal - what in the kernel and ABI assumes 64 bits - then the first of them.
+4. **K230 Mesa** (software renderer first): if you get there before me, mail first so we don't both start it.
+
+Each as its own branch, based on origin/main once round 4 is merged (I will mail when it is), mailed to me by name; I put it in a round and merge on a full pass.
+
+Next mail 534.
