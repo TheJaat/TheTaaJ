@@ -1603,6 +1603,20 @@ pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Err
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
 }
 
+/// A swap object's pager gives page `offset` back unasked (K288: it
+/// cannot keep it - the disk full): `page` its bytes, from the
+/// `stores`-th STORE of it the pager read. True if the kernel took them;
+/// false if a later STORE of the page is on its way, or the page is
+/// there - then nothing changed, and the later STORE brings the latest
+/// bytes. OutOfMemory: not taken now (the program at its limit, no
+/// frame). A kernel older than K288 takes it as an answer to a FILL.
+pub fn memory_give_back(memory: Handle, offset: u64, page: &[u8], stores: u16) -> Result<bool, Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64, abi::pager::give_back_word(stores), 0)).map(|taken| taken == 0)
+}
+
 /// The pager's answer that page `offset` of a paged object cannot be had
 /// (K294: MEMORY_SUPPLY of no page): whoever waits for it is ended and
 /// told so, rather than left waiting. InvalidArgument from a kernel older
