@@ -11,10 +11,8 @@
 //!      the terminal's bytes itself, from the keys (K116); the drivers'
 //!      are for the serial terminal, where there is no display
 //!   5  the window server's channel (the registry's "windows"): OPEN
-//!      requests from programs (gui::protocol) - the machine's door;
-//!      and SESSION from the log-in (K279, chooser-session-2): a user's
-//!      session's own door, chooser and hold, so that its windows'
-//!      choices go to its own chooser (`gui::choosers::Routes`)
+//!      requests from programs (gui::protocol) - the machine's door.
+//!      SESSION there is refused since k279-door-1 (handle 13)
 //!   6  the link from the terminal (`term`, K115): the terminal's OPEN
 //!      comes on it, and what the shell asks of the display (STALL,
 //!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
@@ -27,6 +25,12 @@
 //!      taken back by a display started again (`restore_windows`)
 //!  11  its names (`taaj::startup_handle(10)`): settingsd's
 //!      "settings.change", where reduce motion is kept (K231)
+//!  12  the machine's file chooser's requests (K279, `startup_handle(11)`)
+//!  13  its session door (`startup_handle(12)`, the registry's
+//!      "windows.sessions", k279-door-1): SESSION from the log-in alone
+//!      (K279, chooser-session-2) - a user's session's own door, chooser
+//!      and hold, so that its windows' choices go to its own chooser
+//!      (`gui::choosers::Routes`). Only init's shell is given the name.
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -730,9 +734,11 @@ const WM_HELD: usize = 2 * WINDOWS_MAX + 16;
 const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 
 /// The waits before the windows': messages, keys, windows, the link,
-/// the manager's decisions, pings (6), two each for the four settings
+/// the manager's decisions, pings (6), two each for the five settings
 /// watched (a watch's changes and a read's answer): reduce motion, the
-/// screen-off time (K244), the volume (K237) and the theme (theme-2);
+/// screen-off time (K244), the volume (K237), the theme (theme-2) and
+/// sticky, slow, bounce and mouse keys (K127, k127-settings-1: one
+/// setting for the four, so two waits, not eight);
 /// and the power events (K159). Counted, not rounded: the windows' and
 /// choices' waits fill the rest exactly, and one short `waited[count]`
 /// overruns once every channel is open. It was 10, written for two
@@ -740,8 +746,9 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// the choosers' four and all the settings mid-read, the wait list would
 /// have overflowed its array (many-windows-1, which made it 12;
 /// theme-2's and power's waits make it 15 here). And the GPU's driver's
-/// answer about its cursor plane (k229-1): 16.
-const FIXED: usize = 6 + 2 * 4 + 1 + 1;
+/// answer about its cursor plane (k229-1): 16. Keyboard access's: 18.
+/// The session door (k279-door-1): 19.
+const FIXED: usize = 6 + 2 * 5 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1018,6 +1025,14 @@ struct Server {
     /// display shows the theme it has (the session kept across a
     /// restart, or dark), so a boot may show dark for a moment.
     theme_setting: Option<taaj::settings::Watched>,
+    /// Sticky, slow, bounce and mouse keys in settingsd (K127,
+    /// k127-settings-1: `desktop.access`, `input::access_kept`), the same
+    /// way: read and watched, written whenever the user turns one on or
+    /// off. Until it answers, all four are off, as they always were.
+    access_setting: Option<taaj::settings::Watched>,
+    /// Its own writes of it not yet told back (`input::access_kept::Echoes`):
+    /// not applied again when they are.
+    access_echoes: input::access_kept::Echoes,
     /// A touchscreen's fingers, read as gestures (K232).
     gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
@@ -1190,8 +1205,9 @@ fn door_bytes(door: Door) -> ([u8; 5], usize) {
 }
 
 /// Takes the next message waiting on `channel` and drops it, closing
-/// the handles it carried (a session's hold or chooser channel, whose
-/// peers send nothing: mail 325, point 4). The buffers are the kernel's
+/// the handles it carried (a session's chooser channel, whose peer
+/// sends nothing: mail 325, point 4; the hold reads its one message,
+/// SESSION_CHOOSER, itself). The buffers are the kernel's
 /// largest message and handle count, so `BufferTooSmall` cannot come:
 /// any message a peer can send is taken off and dropped. What can still
 /// fail is `PeerClosed` (the peer gone, nothing left), and, on the
@@ -1395,8 +1411,16 @@ impl Server {
                         self.press(press);
                     }
                 }
-                AccessOut::StickyKeys(on) => self.access_said("Sticky keys", on, "Shift pressed five times"),
-                AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
+                // The keyboard's own shortcuts: the user's change too,
+                // kept as one made in the settings (k127-settings-1).
+                AccessOut::StickyKeys(on) => {
+                    self.access_said("Sticky keys", on, "Shift pressed five times");
+                    self.keep_access();
+                }
+                AccessOut::SlowKeys(on) => {
+                    self.access_said("Slow keys", on, "The right Shift held 8 seconds");
+                    self.keep_access();
+                }
             }
         }
         // Alt+Shift switched to US or back (layouts-2): said once - in the
@@ -1422,6 +1446,7 @@ impl Server {
                     // either way of turning it on or off.
                     println!("[display] mouse keys {}", if on { "on" } else { "off" });
                     self.access_said("Mouse keys", on, "Shift+Alt+NumLock");
+                    self.keep_access();
                     continue;
                 }
                 // Without the mouse's acceleration: mouse keys has its own.
@@ -2331,6 +2356,78 @@ impl Server {
         }
     }
 
+    /// Asks settingsd for sticky, slow, bounce and mouse keys as kept
+    /// (K127, k127-settings-1), and to be told when they change: the
+    /// answers come in the loop.
+    fn ask_access(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] keyboard access: no settings to keep it in");
+            return;
+        };
+        let name = input::access_kept::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] keyboard access: asked settingsd ({name})");
+        }
+        self.access_setting = Some(watched);
+    }
+
+    /// Something from settingsd for keyboard access: kept, changed, none
+    /// kept (all four stay as they are: off at a start), or refused as
+    /// untrusted text - left as they are, and said. Applied without being
+    /// written back: only the user's own change is kept (`keep_access`).
+    fn access_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.access_setting.as_mut() else { return };
+        let name = input::access_kept::SETTING;
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((input::access_kept::read(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                println!("[display] keyboard access: none kept");
+                None
+            }
+            // The display's own write told back: applied already.
+            taaj::settings::Event::Changed(text) if text.split_once('=').is_some_and(|(n, v)| n == name && self.access_echoes.echo(v)) => None,
+            taaj::settings::Event::Changed(text) => input::access_kept::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] keyboard access: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(kept), _)) => {
+                println!("[display] keyboard access: {name} says {}", kept.describe());
+                self.set_sticky(kept.sticky);
+                self.set_slow(input::access_kept::Kept::ticks(kept.slow_ms, abi::TICKS_PER_SECOND));
+                self.set_bounce(input::access_kept::Kept::ticks(kept.bounce_ms, abi::TICKS_PER_SECOND));
+                // A button mouse keys held, let go by turning it off, is
+                // flushed by the loop's `mouse_keys_tick`.
+                self.set_mouse_keys(kept.mouse_keys);
+            }
+            Some((Err(why), text)) => println!("[display] keyboard access: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Sticky, slow, bounce and mouse keys as they are now, kept in
+    /// settingsd (K127, k127-settings-1) - called when the user changed
+    /// one: from the shell or a window (`abi::display::STICKY_KEYS` and
+    /// the rest), or by the keyboard's own shortcuts. Not when settingsd
+    /// said it. The user's choice wins over a read still on its way.
+    fn keep_access(&mut self) {
+        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND);
+        let Some(watched) = self.access_setting.as_mut() else { return };
+        watched.forget_read();
+        let value = kept.value();
+        if watched.set(&format!("{}={value}", input::access_kept::SETTING)) {
+            self.access_echoes.wrote(value);
+        } else {
+            println!("[display] keyboard access: settingsd did not take it - not kept");
+        }
+    }
+
     /// Something from settingsd on `channel`: the read's answer, read
     /// untrusted (none kept: animations; not on or off: motion stays
     /// off), a watched change read the same way, or settingsd gone.
@@ -2378,6 +2475,11 @@ impl Server {
         if let Some(watched) = self.theme_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] the theme: settingsd asked again ({} watched, read back)", gui::theme::SETTING);
+            }
+        }
+        if let Some(watched) = self.access_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] keyboard access: settingsd asked again ({} watched, read back)", input::access_kept::SETTING);
             }
         }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
@@ -3802,8 +3904,8 @@ impl Server {
 
     /// SESSION (chooser-session-2): a user's session registered by the
     /// log-in - its door, its chooser's requests, its hold - when it came
-    /// through the machine's door (`came_through`), with exactly those
-    /// three handles. Answered on the hold: registered, with its number,
+    /// on the session door (`came_through` Machine; a session's door is
+    /// refused), with exactly those three handles. Answered on the hold: registered, with its number,
     /// or why not; refused, all three are closed.
     fn register_session(&mut self, came_through: Door, handles: &[Handle]) {
         let &[door, chooser, hold_end] = handles else {
@@ -3832,15 +3934,24 @@ impl Server {
 
                 println!("[display] session {id} registered: its windows choose through its own file chooser");
             }
-            Err(why) => {
-                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
-                let _ = taaj::send(hold_end, &answer[..n], &[]);
-                for handle in [door, chooser, hold_end] {
-                    let _ = taaj::close(handle);
-                }
-                println!("[display] a session refused: {}", SessionAnswer::why(why.why()));
-            }
+            Err(why) => self.refuse_session(&[door, chooser, hold_end], why.why()),
         }
+    }
+
+    /// A SESSION refused (`why`, gui::protocol's byte): answered on its
+    /// hold if it came with the three handles, and every handle it
+    /// brought closed - so its log-in sees the hold closed, and its
+    /// chooser its requests end.
+    fn refuse_session(&mut self, handles: &[Handle], why: u8) {
+        if let &[_, _, hold_end] = handles {
+            let mut answer = [0u8; 5];
+            let n = SessionAnswer::Refused(why).encode(&mut answer);
+            let _ = taaj::send(hold_end, &answer[..n], &[]);
+        }
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        println!("[display] a session refused: {}", SessionAnswer::why(why));
     }
 
     /// A session ended - its hold closed by the log-in (or by the kernel,
@@ -3883,21 +3994,65 @@ impl Server {
         }
     }
 
-    /// Something on a session's hold. The log-in sends nothing there, so
-    /// it is most likely the hold closed - the session ended. A message
-    /// that comes anyway is dropped, its handles closed, and the session
-    /// goes on (mail 325, point 4: before, any receive error - a message
-    /// over the 8 bytes then given, say - was taken as the end).
+    /// Something on a session's hold. Most likely the hold closed - the
+    /// session ended. The log-in sends one thing there: SESSION_CHOOSER,
+    /// its chooser started again after a crash (k279-restart-1). Any
+    /// other message is dropped, its handles closed, and the session goes
+    /// on (mail 325, point 4: before, any receive error - a message over
+    /// the 8 bytes then given, say - was taken as the end).
     fn session_hold(&mut self, id: SessionId, hold_end: Handle) {
-        match drop_message(hold_end) {
-            Ok(()) => println!("[display] session {id}: a message on its hold dropped"),
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(hold_end, &mut message, &mut handles) {
+            Ok((n, 1)) if gui::protocol::is_session_chooser(&message[..n]) => self.session_chooser_again(id, hold_end, handles[0]),
+            Ok((_, given)) => {
+                for &handle in &handles[..given] {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] session {id}: a message on its hold dropped");
+            }
             Err(Error::PeerClosed) => self.end_session(id),
             Err(error) => {
-                // Not readable at all (`drop_message` says which can
-                // be): left queued, it would wake this wait for ever.
+                // Not readable at all (the buffers are the kernel's
+                // largest, as in `drop_message`, which says which errors
+                // can still come): left queued, it would wake this wait for ever.
                 // Fail closed: the session ends, and says why.
                 println!("[display] session {id}: its hold could not be read ({error:?}): the session ends");
                 self.end_session(id);
+            }
+        }
+    }
+
+    /// SESSION_CHOOSER on session `id`'s hold (k279-restart-1): its
+    /// log-in started its chooser again after it ended, and `chooser` is
+    /// the new one's requests. Put in the old one's place
+    /// (`Routes::chooser_again`): a choice the old one had open is
+    /// answered Cancelled (it can never be answered now), its channel
+    /// closed, and the session's windows choose through the new one. Kept
+    /// in the display's hold in place of the old one, so a display
+    /// started again finds the new chooser. Answered on the hold:
+    /// `Registered` with the session's number, or why not - then the new
+    /// handle is closed, and the new chooser, its requests ended, exits.
+    fn session_chooser_again(&mut self, id: SessionId, hold_end: Handle, chooser: Handle) {
+        let mut answer = [0u8; 5];
+        match self.routes.chooser_again(id, chooser) {
+            Ok((old, _)) => {
+                let _ = taaj::close(old);
+                // The pending windows are the ones `end_choices` finds by
+                // their door: each told Cancelled, its channel ABANDONED.
+                self.end_choices(Door::Session(id), "its session's file chooser was started again");
+                if let (Some(hold), Some(session)) = (&self.hold, self.routes.sessions().iter().find(|s| s.id == id)) {
+                    hold.keep(&session_name(id), &[], &[session.door, session.chooser, session.hold]);
+                }
+                let n = SessionAnswer::Registered(id).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                println!("[display] session {id}: its file chooser started again: its windows choose through it");
+            }
+            Err(why) => {
+                let _ = taaj::close(chooser);
+                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                println!("[display] session {id}: a chooser started again refused: {}", SessionAnswer::why(why.why()));
             }
         }
     }
@@ -4737,6 +4892,13 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(2);
+    // The session door (K279, k279-door-1): a channel, or none - then no
+    // session is registered at all (fail closed), as with an older
+    // display.service.
+    let mut registration = taaj::startup_handle(12).filter(|&handle| taaj::memory_size(handle).is_err());
+    if registration.is_none() {
+        println!("[display] no session door: users' sessions cannot be registered");
+    }
     // The window manager's channels (K?-window-manager): without them,
     // nothing the pointer does moves a window.
     let (wm, decisions) = (taaj::startup_handle(6), taaj::startup_handle(7));
@@ -4866,6 +5028,8 @@ fn main() -> i64 {
         volume_setting: None,
         volume: None,
         theme_setting: None,
+        access_setting: None,
+        access_echoes: input::access_kept::Echoes::new(),
         gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
@@ -4933,6 +5097,7 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
     // now, and again each minute while there is none (`tick`); without
     // `power.watch` in the manifest, or with no power service, None, and
@@ -4989,6 +5154,7 @@ fn main() -> i64 {
         Messages,
         KeysIn,
         Windows,
+        Registration,
         Link,
         Decisions,
         Pings,
@@ -4997,6 +5163,7 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        AccessSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -5024,6 +5191,9 @@ fn main() -> i64 {
         wait_on(keys_in, From::KeysIn);
         wait_on(windows, From::Windows);
         wait_on(link, From::Link);
+        if let Some(channel) = registration {
+            wait_on(channel, From::Registration);
+        }
         if let Some(channel) = decisions {
             wait_on(channel, From::Decisions);
         }
@@ -5054,6 +5224,11 @@ fn main() -> i64 {
         if let Some(watched) = &server.theme_setting {
             for channel in watched.waits() {
                 wait_on(channel, From::ThemeSetting);
+            }
+        }
+        if let Some(watched) = &server.access_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::AccessSetting);
             }
         }
         for (slot, client) in server.clients.iter().enumerate() {
@@ -5103,6 +5278,7 @@ fn main() -> i64 {
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
@@ -5160,11 +5336,11 @@ fn main() -> i64 {
                         // On the windows channel, with no handles: a
                         // notification (K126).
                         Ok((n, 0)) => server.notice(&message[..n]),
-                        // A user's session, from the log-in
-                        // (chooser-session-2): its waits added.
+                        // SESSION on the machine's door: refused since
+                        // k279-door-1 - the log-in registers on the
+                        // session door, which no other program has.
                         Ok((n, given)) if !on_link && gui::protocol::is_session(&message[..n]) => {
-                            server.register_session(Door::Machine, &handles[..given]);
-                            break;
+                            server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], on_link, Door::Machine);
@@ -5172,6 +5348,32 @@ fn main() -> i64 {
                             break;
                         }
                         Err(_) => return 5,
+                    }
+                }
+                // The session door (K279, k279-door-1): a user's
+                // session, from the log-in - its waits added. Nothing
+                // else is taken there.
+                From::Registration => {
+                    let Some(channel) = registration else { continue };
+                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                    match taaj::receive(channel, &mut message, &mut handles) {
+                        Ok((n, given)) if gui::protocol::is_session(&message[..n]) => {
+                            server.register_session(Door::Machine, &handles[..given]);
+                            break;
+                        }
+                        Ok((_, given)) => {
+                            for &handle in &handles[..given] {
+                                let _ = taaj::close(handle);
+                            }
+                            println!("[display] the session door: a message that is not SESSION dropped");
+                        }
+                        // init keeps its far end, so this is not to be;
+                        // not waited on again rather than woken for ever.
+                        Err(error) => {
+                            println!("[display] the session door could not be read ({error:?}): no more sessions are registered");
+                            registration = None;
+                            break;
+                        }
                     }
                 }
                 // What the window manager decided (K?-window-manager).
@@ -5202,6 +5404,9 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                // Sticky, slow, bounce and mouse keys, as kept or as
+                // changed (K127, k127-settings-1).
+                From::AccessSetting => server.access_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
@@ -5603,11 +5808,22 @@ impl Server {
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
-            [abi::display::STICKY_KEYS, on] if on <= 1 => self.set_sticky(on == 1),
-            [abi::display::SLOW_KEYS, ticks] => self.set_slow(ticks),
-            [abi::display::BOUNCE_KEYS, ticks] => self.set_bounce(ticks),
+            // Kept for the next boot (K127, k127-settings-1).
+            [abi::display::STICKY_KEYS, on] if on <= 1 => {
+                self.set_sticky(on == 1);
+                self.keep_access();
+            }
+            [abi::display::SLOW_KEYS, ticks] => {
+                self.set_slow(ticks);
+                self.keep_access();
+            }
+            [abi::display::BOUNCE_KEYS, ticks] => {
+                self.set_bounce(ticks);
+                self.keep_access();
+            }
             [abi::display::MOUSE_KEYS, on] if on <= 1 => {
                 self.set_mouse_keys(on == 1);
+                self.keep_access();
                 self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),

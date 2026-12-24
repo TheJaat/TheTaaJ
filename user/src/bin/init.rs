@@ -2252,6 +2252,16 @@ fn main() -> i64 {
     if serial_terminal {
         keeper.close_end("windows.out", (windows_out, windows_in), 1);
     }
+    // The display's session door (K279, k279-door-1): where the log-in
+    // registers a user's session (SESSION) - a name of its own,
+    // "windows.sessions", that only init's shell (the log-in) is given,
+    // so that a program holding the machine's "windows" can no longer
+    // register sessions and fill the display's SESSIONS_MAX. Closed as
+    // "windows" is when there is no window server.
+    let Ok((sessions_out, sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
+    if serial_terminal {
+        keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
+    }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
     let Ok((display_ping_tx, display_ping_rx)) = keeper.pair("display.ping.tx") else { return 2 };
@@ -2558,7 +2568,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 197] = [
+    let named: [(&str, Handle); 199] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2667,6 +2677,8 @@ fn main() -> i64 {
         ("shell.keys.out", shell_keys_out),
         ("windows.in", windows_in),
         ("windows.out", windows_out),
+        ("windows.sessions.in", sessions_in),
+        ("windows.sessions.out", sessions_out),
         // power's requests (and its answers), and how to switch off.
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),

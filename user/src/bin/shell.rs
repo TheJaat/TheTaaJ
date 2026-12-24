@@ -2903,10 +2903,13 @@ impl Shell {
         let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
         // Nor files.unlock (K109): the log-in's alone - an administrator's
         // session keeps users' slots (files.slots), but never unlocks.
+        // Nor windows.sessions (K279, k279-door-1): the display's session
+        // door is the log-in's alone too - registering sessions is not an
+        // administrator's program's business.
         let shell_names: Vec<(&str, &str)> = listed
             .iter()
             .map(String::as_str)
-            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock")
+            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions")
             .map(|name| (name, name))
             .collect();
         let names: &[(&str, &str)] = match grant {
