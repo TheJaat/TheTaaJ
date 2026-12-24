@@ -10,7 +10,10 @@
 //! it takes to swapd first (`pager::STORE`), and swapd writes it into its
 //! file, /var/swap, at the page's place; when the page is touched again
 //! the kernel asks for it (`pager::FILL`), and swapd reads it back. A page
-//! never stored is zero-filled by the kernel, not asked for (ZERO).
+//! never stored is zero-filled by the kernel, not asked for (ZERO). A
+//! page its program discards (MEMORY_DISCARD) is zero again, never asked
+//! for: the kernel says so (`pager::FORGET`, K291), and swapd drops its
+//! copy - not written if it still waits, never read again.
 //!
 //! Each piece has a stretch of the file of its own, its size, given when
 //! it is registered and given back when its session ends (its program
@@ -466,6 +469,9 @@ struct Keeper {
     refusing: bool,
     /// Pages the kernel would not take back yet have been said.
     said_kept: bool,
+    /// Copies dropped for the kernel's FORGETs (K291), all told: said at
+    /// each power of two.
+    forgotten: u64,
 }
 
 impl Keeper {
@@ -504,6 +510,27 @@ impl Keeper {
                         if self.pending.len() >= BATCH && !self.failing {
                             self.write(objects);
                         }
+                    }
+                    // Pages discarded by their program (K291): their
+                    // copies dropped - each only if no STORE of it came
+                    // since the discard (`swapkeep::Counts::forget_wanted`).
+                    // An offset off a page's start, or pages past the
+                    // object's end, are passed over: the program can send
+                    // this too, and reach only its own pieces' pages.
+                    abi::pager::FORGET => {
+                        let mut places = Vec::new();
+                        let object = at_object.and_then(|index| objects.get_mut(index)).and_then(Option::as_mut).filter(|_| offset % page_size == 0);
+                        if let (Some(object), Some((_, _, counts))) = (object, abi::pager::forgotten(&self.message[..n])) {
+                            let first = offset / page_size;
+                            for (i, count) in counts.enumerate() {
+                                let page = first.saturating_add(i as u64);
+                                if page < object.pages && object.is_stored(page) && object.counts.forget_wanted(page, count) {
+                                    object.mark(page, false);
+                                    places.push(object.at + page * page_size);
+                                }
+                            }
+                        }
+                        self.forget(&places);
                     }
                     abi::pager::FILL => {
                         // Not a page given back since its last STORE
@@ -663,20 +690,43 @@ impl Keeper {
         println!("[swapd] {taken} pages given back to their programs ({} still waiting)", self.pending.len());
     }
 
+    /// The copies at `places` (in order) dropped for a FORGET (K291):
+    /// those still waiting are not written. Their places in the file stay
+    /// their object's - its stretch is its whole size, given back when
+    /// it goes - and are not read again unless a later STORE fills them.
+    fn forget(&mut self, places: &[u64]) {
+        if places.is_empty() {
+            return;
+        }
+        self.drop_pending(|at| places.binary_search(&at).is_ok());
+        let before = self.forgotten;
+        self.forgotten += places.len() as u64;
+        // Said at each new power of two: a few lines in a long run, and
+        // the line a boot test can look for.
+        if before.checked_ilog2() != self.forgotten.checked_ilog2() {
+            println!("[swapd] pages their programs discarded: {} copies forgotten so far (K291)", self.forgotten);
+        }
+    }
+
     /// Drops the pages waiting in the file's stretch `start..start+bytes`
     /// (swapd-safe-1): its object is gone, so they are read by nobody,
     /// and its stretch is given back next - written later, they would
     /// land under the next object's pages. Before, a write that waited
     /// until done made sure of that.
     fn drop_waiting(&mut self, start: u64, bytes: u64) {
-        if !self.pending.iter().any(|page| page.at >= start && page.at < start + bytes) {
+        self.drop_pending(|at| at >= start && at < start + bytes);
+    }
+
+    /// Drops the pages waiting whose place `gone` names.
+    fn drop_pending(&mut self, gone: impl Fn(u64) -> bool) {
+        if !self.pending.iter().any(|page| gone(page.at)) {
             return;
         }
         let size = self.page_size as usize;
         let mut pending = Vec::with_capacity(self.pending.len());
         let mut data = Vec::with_capacity(self.data.len());
         for page in &self.pending {
-            if page.at < start || page.at >= start + bytes {
+            if !gone(page.at) {
                 pending.push(Pending { at: page.at, from: data.len() });
                 data.extend_from_slice(&self.data[page.from..page.from + size]);
             }
@@ -732,6 +782,7 @@ fn main() -> i64 {
         failing: false,
         refusing: false,
         said_kept: false,
+        forgotten: 0,
     };
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", limit >> 20);
     // Requests are read whole, however big, with every handle they
