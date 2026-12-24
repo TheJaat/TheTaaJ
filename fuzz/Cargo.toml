@@ -34,6 +34,11 @@ crypto = { path = "../crypto" }
 ssh = { path = "../ssh" }
 # The SSH session's terminal (pty-1): the client's bytes, the screen's messages.
 input = { path = "../input" }
+# The terminal's parser and text (k270-scrollback-1): any program's bytes.
+console = { path = "../console" }
+# A monitor's EDID and its CTA-861 (k217-cta-1) and DisplayID
+# (k217-displayid-1) extensions.
+edid = { path = "../edid" }
 abi = { path = "../kernel/abi" }
 # The power service's battery reading (battery-trip-1): the firmware's AML.
 aml = { path = "../aml" }

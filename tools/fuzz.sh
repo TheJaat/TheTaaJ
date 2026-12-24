@@ -84,6 +84,27 @@ seed() { # seed TARGET DIR
         done
         printf '\\w+\0\200\205\206\207 \211\214\215 \377' > "$2/seed-$n"
         ;;
+    terminal)
+        # What programs write to a terminal (k270-scrollback-1): the
+        # first byte a grid's size, then steps of (kind | length << 3,
+        # bytes) - colours of every kind, the cursor moved, regions, the
+        # alternate screen, wide and combining characters, OSC strings, a
+        # resize between, a search - for the fuzzer to start from.
+        python3 -I - "$2" <<'TERM' 2>/dev/null
+import sys
+def steps(*parts):
+    out = bytearray([0x93])
+    for kind, data in parts:
+        while data:
+            piece, data = data[:31], data[31:]
+            out += bytes([kind | len(piece) << 3]) + piece
+    return bytes(out)
+w = lambda s: (0, s.encode())
+open(sys.argv[1] + "/colours", "wb").write(steps(w("\x1b[31mred\x1b[0m \x1b[38;5;208mo\x1b[48;2;1;2;3mrgb\x1b[1;3;4;7mstyle\x1b[m\r\n" * 6), (4, bytes([20, 5])), w("x" * 90), (5, b"red")))
+open(sys.argv[1] + "/screen", "wb").write(steps(w("\x1b[2J\x1b[H\x1b[3;10r\x1b[5;5Hab\x1b[2K\x1b[?1049h\x1b[10;1Hfull\x1b7\x1b[?6h\x1b[2;2H\x1b8\x1b[?1049l\x1b[6n\x1b[c\x1b[3 q"), (6, b"")))
+open(sys.argv[1] + "/text", "wb").write(steps(w("e\u0301 \u4e2d\u6587 \u0928\u092e\u0938\u094d\u0924\u0947 \x1b]0;title\x07\x1b]8;;http://x/\x1b\\link\x1b]8;;\x1b\\ \x1b]7;file:///tmp\x07\t\x1bH\x1b[g\r\n" * 4), (4, bytes([7, 3])), (4, bytes([200, 60])), (7, bytes([1, 2, 3, 4, 5]))))
+TERM
+        ;;
     avi)
         # Films the video player's test makes (video-1): with sound and
         # an index, and without either - small, so the fuzzer is quick.
