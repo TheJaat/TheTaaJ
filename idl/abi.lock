@@ -710,3 +710,4 @@ wlan 1 Join 2 ssid:bytes8 passphrase:bytes &answer
 wlan 1 Leave 3 &answer
 wlan 1 Status 4 &answer
 wlan 1 Answer reply status:u8 text:text
+window 1 SessionChooser reply kind:u8 &channel

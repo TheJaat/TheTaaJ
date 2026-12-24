@@ -1190,8 +1190,9 @@ fn door_bytes(door: Door) -> ([u8; 5], usize) {
 }
 
 /// Takes the next message waiting on `channel` and drops it, closing
-/// the handles it carried (a session's hold or chooser channel, whose
-/// peers send nothing: mail 325, point 4). The buffers are the kernel's
+/// the handles it carried (a session's chooser channel, whose peer
+/// sends nothing: mail 325, point 4; the hold reads its one message,
+/// SESSION_CHOOSER, itself). The buffers are the kernel's
 /// largest message and handle count, so `BufferTooSmall` cannot come:
 /// any message a peer can send is taken off and dropped. What can still
 /// fail is `PeerClosed` (the peer gone, nothing left), and, on the
@@ -3883,21 +3884,65 @@ impl Server {
         }
     }
 
-    /// Something on a session's hold. The log-in sends nothing there, so
-    /// it is most likely the hold closed - the session ended. A message
-    /// that comes anyway is dropped, its handles closed, and the session
-    /// goes on (mail 325, point 4: before, any receive error - a message
-    /// over the 8 bytes then given, say - was taken as the end).
+    /// Something on a session's hold. Most likely the hold closed - the
+    /// session ended. The log-in sends one thing there: SESSION_CHOOSER,
+    /// its chooser started again after a crash (k279-restart-1). Any
+    /// other message is dropped, its handles closed, and the session goes
+    /// on (mail 325, point 4: before, any receive error - a message over
+    /// the 8 bytes then given, say - was taken as the end).
     fn session_hold(&mut self, id: SessionId, hold_end: Handle) {
-        match drop_message(hold_end) {
-            Ok(()) => println!("[display] session {id}: a message on its hold dropped"),
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(hold_end, &mut message, &mut handles) {
+            Ok((n, 1)) if gui::protocol::is_session_chooser(&message[..n]) => self.session_chooser_again(id, hold_end, handles[0]),
+            Ok((_, given)) => {
+                for &handle in &handles[..given] {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] session {id}: a message on its hold dropped");
+            }
             Err(Error::PeerClosed) => self.end_session(id),
             Err(error) => {
-                // Not readable at all (`drop_message` says which can
-                // be): left queued, it would wake this wait for ever.
+                // Not readable at all (the buffers are the kernel's
+                // largest, as in `drop_message`, which says which errors
+                // can still come): left queued, it would wake this wait for ever.
                 // Fail closed: the session ends, and says why.
                 println!("[display] session {id}: its hold could not be read ({error:?}): the session ends");
                 self.end_session(id);
+            }
+        }
+    }
+
+    /// SESSION_CHOOSER on session `id`'s hold (k279-restart-1): its
+    /// log-in started its chooser again after it ended, and `chooser` is
+    /// the new one's requests. Put in the old one's place
+    /// (`Routes::chooser_again`): a choice the old one had open is
+    /// answered Cancelled (it can never be answered now), its channel
+    /// closed, and the session's windows choose through the new one. Kept
+    /// in the display's hold in place of the old one, so a display
+    /// started again finds the new chooser. Answered on the hold:
+    /// `Registered` with the session's number, or why not - then the new
+    /// handle is closed, and the new chooser, its requests ended, exits.
+    fn session_chooser_again(&mut self, id: SessionId, hold_end: Handle, chooser: Handle) {
+        let mut answer = [0u8; 5];
+        match self.routes.chooser_again(id, chooser) {
+            Ok((old, _)) => {
+                let _ = taaj::close(old);
+                // The pending windows are the ones `end_choices` finds by
+                // their door: each told Cancelled, its channel ABANDONED.
+                self.end_choices(Door::Session(id), "its session's file chooser was started again");
+                if let (Some(hold), Some(session)) = (&self.hold, self.routes.sessions().iter().find(|s| s.id == id)) {
+                    hold.keep(&session_name(id), &[], &[session.door, session.chooser, session.hold]);
+                }
+                let n = SessionAnswer::Registered(id).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                println!("[display] session {id}: its file chooser started again: its windows choose through it");
+            }
+            Err(why) => {
+                let _ = taaj::close(chooser);
+                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
+                let _ = taaj::send(hold_end, &answer[..n], &[]);
+                println!("[display] session {id}: a chooser started again refused: {}", SessionAnswer::why(why.why()));
             }
         }
     }

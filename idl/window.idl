@@ -102,12 +102,17 @@ reply Session
     handle channel
     handle channel
 
+# Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed.
+reply SessionChooser
+    kind: u8
+    handle channel
+
 # Server to log-in, on a session's hold: kind 1, registered as this session.
 reply SessionRegistered
     kind: u8
     id: u32
 
-# Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+# Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live.
 reply SessionRefused
     kind: u8
     why: u8

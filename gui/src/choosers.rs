@@ -100,6 +100,9 @@ pub enum NotRegistered {
     /// One of its handles is another session's already: two sessions
     /// never share a door, a chooser or a hold.
     Shared,
+    /// A chooser started again (`chooser_again`) for a session that is
+    /// not live: ended, or never registered.
+    Unknown,
 }
 
 impl NotRegistered {
@@ -109,6 +112,7 @@ impl NotRegistered {
             NotRegistered::FromSession => crate::protocol::SESSION_FROM_SESSION,
             NotRegistered::Full => crate::protocol::SESSION_FULL,
             NotRegistered::Shared => crate::protocol::SESSION_SHARED,
+            NotRegistered::Unknown => crate::protocol::SESSION_UNKNOWN,
         }
     }
 }
@@ -269,6 +273,31 @@ impl<H: Copy + Eq> Routes<H> {
         Some((chooser, self.take_pending(id)))
     }
 
+    /// A live session's chooser started again by its log-in, after the
+    /// one before ended (K279, k279-restart-1): `chooser` (the new one's
+    /// requests) takes its place, and the session's windows choose
+    /// through it again - `ChooserGone` is over. Returns the old one's
+    /// handle, for the display to close, and the windows whose choices
+    /// were pending on it - each to be answered `Cancelled`: the old
+    /// chooser is gone (the log-in saw its process end), so nothing it
+    /// had open can be answered, whether or not the display had seen its
+    /// channel close yet. Refused (`Shared`) if `chooser` is a handle the
+    /// display holds already, and (`Unknown`) for a session not live -
+    /// an ended session is never brought back by a new chooser.
+    pub fn chooser_again(&mut self, id: SessionId, chooser: H) -> Result<(H, Vec<Id>), NotRegistered> {
+        if !self.sessions.iter().any(|s| s.id == id) {
+            return Err(NotRegistered::Unknown);
+        }
+        let taken = self.sessions.iter().any(|s| [s.door, s.chooser, s.hold].contains(&chooser)) || self.machine == Some(chooser);
+        if taken {
+            return Err(NotRegistered::Shared);
+        }
+        let session = self.sessions.iter_mut().find(|s| s.id == id).ok_or(NotRegistered::Unknown)?;
+        let old = core::mem::replace(&mut session.chooser, chooser);
+        self.chooserless.retain(|&s| s != id);
+        Ok((old, self.take_pending(id)))
+    }
+
     /// Whether a live session's own chooser is still taken to be there.
     pub fn has_chooser(&self, id: SessionId) -> bool {
         self.sessions.iter().any(|s| s.id == id) && !self.chooserless.contains(&id)
@@ -377,6 +406,56 @@ impl<H: Copy + Eq> Routes<H> {
         self.chooserless.retain(|&s| s != id);
         let cancelled = self.take_pending(id);
         Some((session, cancelled))
+    }
+}
+
+/// A session's chooser is started again after it ends, at most this
+/// many times in `CHOOSER_RESTART_WINDOW_SECONDS` (k279-restart-1) - as
+/// init does for a service (servicefile: 5 restarts in 30 s unless its
+/// file says): one that keeps crashing is a bug to see, not to hide in a
+/// tight loop. After that its session's choices stay refused
+/// (`ChooserGone`) until the session ends, as before restarts existed.
+pub const CHOOSER_RESTARTS_MAX: usize = 5;
+/// The time those restarts are counted in, in seconds.
+pub const CHOOSER_RESTART_WINDOW_SECONDS: u64 = 30;
+
+/// When a session's chooser may be started again (k279-restart-1): the
+/// log-in keeps one per session and asks it each time the chooser's
+/// process ends. Times are ticks, from the caller's clock.
+pub struct ChooserRestarts {
+    /// The ticks of the restarts within the window, oldest first.
+    recent: Vec<u64>,
+    /// The window, in ticks.
+    window: u64,
+    given_up: bool,
+}
+
+impl ChooserRestarts {
+    /// `ticks_per_second`: the caller's clock (abi::TICKS_PER_SECOND).
+    pub fn new(ticks_per_second: u64) -> ChooserRestarts {
+        ChooserRestarts { recent: Vec::new(), window: CHOOSER_RESTART_WINDOW_SECONDS.saturating_mul(ticks_per_second), given_up: false }
+    }
+
+    /// The chooser ended at `now`: true if it is to be started again
+    /// (counted), false if it has ended too often - then never again for
+    /// this session: giving up is for good, so a chooser that crashes at
+    /// once is not retried each window for the session's whole life.
+    pub fn again(&mut self, now: u64) -> bool {
+        if self.given_up {
+            return false;
+        }
+        self.recent.retain(|&at| now.saturating_sub(at) < self.window);
+        if self.recent.len() >= CHOOSER_RESTARTS_MAX {
+            self.given_up = true;
+            return false;
+        }
+        self.recent.push(now);
+        true
+    }
+
+    /// True once `again` has said no.
+    pub fn given_up(&self) -> bool {
+        self.given_up
     }
 }
 
@@ -681,5 +760,83 @@ mod tests {
         let mut none: Routes<u64> = Routes::new(None);
         none.opened(1, Door::Machine);
         assert_eq!(none.route(1), Route::Refused(Refusal::NoChooser));
+    }
+
+    /// k279-restart-1: a session's chooser that crashed, started again by
+    /// its log-in - its windows choose through the new one, a choice the
+    /// old one had open is cancelled, never handed out, and no other
+    /// session (nor the machine) is touched.
+    #[test]
+    fn a_sessions_chooser_started_again_serves_its_windows_again() {
+        let (mut routes, a, b) = two_sessions();
+        routes.opened(1, Door::Session(a));
+        routes.opened(2, Door::Session(b));
+        routes.opened(3, Door::Machine);
+        routes.begin(1);
+        routes.begin(2);
+        // Seen ending first (its channel closed), then started again.
+        assert_eq!(routes.chooser_ended(a), Some((21, vec![1])));
+        assert_eq!(routes.route(1), Route::Refused(Refusal::ChooserGone));
+        assert_eq!(routes.chooser_again(a, 25), Ok((21, vec![])));
+        assert!(routes.has_chooser(a));
+        assert_eq!(routes.chooser_of(25), Some(a));
+        assert_eq!(routes.chooser_of(21), None, "the dead chooser's channel is no longer the session's");
+        assert_eq!(routes.begin(1), Route::Session { session: a, chooser: 25 });
+        assert!(routes.deliver(1));
+        // B's open choice and the machine's routing are untouched.
+        assert!(routes.deliver(2));
+        assert_eq!(routes.route(2), Route::Session { session: b, chooser: 31 });
+        assert_eq!(routes.route(3), Route::Machine(MACHINE));
+        // Started again before the display saw the old one's channel
+        // close (the log-in saw the process end first): the old one's
+        // open choice is cancelled all the same - it can never answer.
+        assert_eq!(routes.chooser_again(a, 26), Ok((25, vec![1])));
+        assert!(!routes.deliver(1), "a choice of the replaced chooser is not handed out");
+        assert_eq!(routes.route(1), Route::Session { session: a, chooser: 26 });
+    }
+
+    /// A new chooser is never one of the display's own handles, and never
+    /// brings an ended (or unknown) session back.
+    #[test]
+    fn a_chooser_started_again_is_refused_for_an_ended_session_or_a_handle_in_use() {
+        let (mut routes, a, b) = two_sessions();
+        for taken in [MACHINE, 20, 21, 22, 30, 31, 32] {
+            assert_eq!(routes.chooser_again(a, taken), Err(NotRegistered::Shared), "handle {taken}");
+        }
+        assert_eq!(routes.sessions().iter().find(|s| s.id == a).map(|s| s.chooser), Some(21), "a refusal changes nothing");
+        routes.opened(1, Door::Session(b));
+        assert!(routes.end(b).is_some());
+        assert_eq!(routes.chooser_again(b, 40), Err(NotRegistered::Unknown));
+        assert_eq!(routes.route(1), Route::Refused(Refusal::Ended), "an ended session stays ended");
+        assert_eq!(routes.chooser_again(99, 41), Err(NotRegistered::Unknown));
+        assert_eq!(NotRegistered::Unknown.why(), crate::protocol::SESSION_UNKNOWN);
+    }
+
+    /// At most CHOOSER_RESTARTS_MAX restarts in the window; then given up
+    /// for good. Restarts older than the window are not counted.
+    #[test]
+    fn a_chooser_that_keeps_crashing_is_given_up_on() {
+        const TPS: u64 = 100;
+        let window = CHOOSER_RESTART_WINDOW_SECONDS * TPS;
+        let mut restarts = ChooserRestarts::new(TPS);
+        // Spread out, a crash now and then is always started again.
+        for n in 0..20u64 {
+            assert!(restarts.again(n * window / 2), "restart {n}, half a window apart");
+        }
+        let mut restarts = ChooserRestarts::new(TPS);
+        for n in 0..CHOOSER_RESTARTS_MAX as u64 {
+            assert!(restarts.again(1000 + n), "restart {n}");
+        }
+        assert!(!restarts.given_up());
+        assert!(!restarts.again(1000 + CHOOSER_RESTARTS_MAX as u64), "one more in the window");
+        assert!(restarts.given_up());
+        assert!(!restarts.again(1000 + 10 * window), "given up for good, even after the window");
+        // The window's edge: a restart exactly a window after the first
+        // no longer counts it.
+        let mut restarts = ChooserRestarts::new(TPS);
+        for n in 0..CHOOSER_RESTARTS_MAX as u64 {
+            assert!(restarts.again(n));
+        }
+        assert!(restarts.again(window), "the first has left the window");
     }
 }

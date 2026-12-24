@@ -218,6 +218,16 @@ Log-in to server, on "windows" - the machine's door only (K279, chooser-session-
 
 Handles, in order: channel, channel, channel.
 
+## SessionChooser (a reply)
+
+Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+Handles, in order: channel.
+
 ## SessionRegistered (a reply)
 
 Server to log-in, on a session's hold: kind 1, registered as this session.
@@ -229,7 +239,7 @@ Server to log-in, on a session's hold: kind 1, registered as this session.
 
 ## SessionRefused (a reply)
 
-Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live.
 
 | Byte | Field | Type |
 |---|---|---|
