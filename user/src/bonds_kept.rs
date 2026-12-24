@@ -133,9 +133,17 @@ fn say(note: Note) {
 impl Kept {
     /// keyring.bluetooth and the files, from btd's names. Nothing is
     /// asked of either yet.
-    pub fn new() -> Kept {
-        let files = crate::services().and_then(|services| services.lookup("files").ok()).map(Files::new);
-        Kept { keeper: Keeper::new(), ring: Keyring::bluetooth(), key: None, files, waiting: None, again_at: None, off: false }
+    ///
+    /// `names`: btd's registry channel, its startup handle 6
+    /// (btd.service's `grant names send`). Not `crate::services()`: that
+    /// is the SERVICES startup slot, which btd is not given - looked up
+    /// there, the file service and keyring.bluetooth were never found,
+    /// and no bond was kept across a boot (round 3's bt-sim64-test).
+    pub fn new(names: Option<Handle>) -> Kept {
+        let services = names.map(crate::services::Services::new);
+        let files = services.as_ref().and_then(|services| services.lookup("files").ok()).map(Files::new);
+        let ring = services.as_ref().and_then(Keyring::bluetooth_in);
+        Kept { keeper: Keeper::new(), ring, key: None, files, waiting: None, again_at: None, off: false }
     }
 
     /// The file read into `le` and `classic` (emptied first), if a load
@@ -239,12 +247,6 @@ impl Kept {
     }
 }
 
-impl Default for Kept {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// The copies' keys wiped.
 fn wipe_list(mut le: alloc::vec::Vec<Stored>, mut classic: alloc::vec::Vec<classic::Bond>) {
     for stored in le.iter_mut() {
@@ -338,9 +340,10 @@ impl Keeping {
     /// The keeper thread started, its first load asked at once. If no
     /// thread or channel can be had, btd keeps its bonds for the run
     /// alone, said: every call then does nothing.
-    pub fn new() -> Keeping {
+    /// `names`: btd's registry channel (see `Kept::new`).
+    pub fn new(names: Option<Handle>) -> Keeping {
         let shared = alloc::sync::Arc::new(crate::sync::Mutex::new(Handed::default()));
-        match Self::start(&shared) {
+        match Self::start(&shared, names) {
             Some((to_keeper, from_keeper)) => Keeping { shared, to_keeper: Some(to_keeper), from_keeper: Some(from_keeper) },
             None => {
                 crate::println!("[btd] no thread for the kept bonds: bonds are kept for this run alone");
@@ -350,7 +353,7 @@ impl Keeping {
     }
 
     /// The two channels made and the thread started: ours of each.
-    fn start(shared: &alloc::sync::Arc<crate::sync::Mutex<Handed>>) -> Option<(Handle, Handle)> {
+    fn start(shared: &alloc::sync::Arc<crate::sync::Mutex<Handed>>, names: Option<Handle>) -> Option<(Handle, Handle)> {
         let (to_keeper, keeper_in) = crate::channel_create().ok()?;
         let Ok((keeper_out, from_keeper)) = crate::channel_create() else {
             let _ = crate::close(to_keeper);
@@ -358,7 +361,7 @@ impl Keeping {
             return None;
         };
         let theirs = shared.clone();
-        match crate::thread::spawn_with(KEEPER_STACK, move || keeper(&theirs, keeper_in, keeper_out)) {
+        match crate::thread::spawn_with(KEEPER_STACK, move || keeper(&theirs, names, keeper_in, keeper_out)) {
             // The thread runs for btd's life: its handle dropped, never
             // joined (a dropped JoinHandle leaves the thread running).
             Ok(_) => Some((to_keeper, from_keeper)),
@@ -430,18 +433,13 @@ impl Keeping {
     }
 }
 
-impl Default for Keeping {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// The keeper thread: `Kept` driven - a load at once and whenever it is
 /// due, the bonds handed over stored - waiting between on btd's "look"
 /// and keyd's answer, until `Kept`'s next try. Ends when btd's end of
 /// its channel closes.
-fn keeper(shared: &crate::sync::Mutex<Handed>, from_btd: Handle, to_btd: Handle) {
-    let mut kept = Kept::new();
+fn keeper(shared: &crate::sync::Mutex<Handed>, names: Option<Handle>, from_btd: Handle, to_btd: Handle) {
+    let mut kept = Kept::new(names);
     let mut load = true;
     let mut le = [None; le::BONDS];
     let mut classic = [None; classic::BONDS];

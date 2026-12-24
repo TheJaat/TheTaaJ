@@ -157,6 +157,13 @@ impl Keyring {
         Keyring::named("keyring.bluetooth")
     }
 
+    /// keyring.bluetooth through a registry channel given to the program
+    /// as a startup handle of its own (btd's 6), not the SERVICES slot.
+    pub fn bluetooth_in(services: &crate::services::Services) -> Option<Keyring> {
+        let channel = services.lookup("keyring.bluetooth").ok()?;
+        Some(Keyring { channel })
+    }
+
     fn named(name: &str) -> Option<Keyring> {
         let channel = crate::services()?.lookup(name).ok()?;
         Some(Keyring { channel })

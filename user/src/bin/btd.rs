@@ -1950,7 +1950,7 @@ fn main() -> i64 {
     // The bonds, kept for the run across radios' drives, and across
     // boots (bt-keyring-1): read now if the ring is unlocked, else once
     // it is.
-    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new() };
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new(taaj::startup_handle(6)) };
     take_kept(&mut bonds, taaj::ticks());
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
