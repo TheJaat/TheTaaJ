@@ -26,6 +26,13 @@ k251-switch-1 (MaK-WSL, not yet merged) makes both switches of a round trip go s
 
 None found in code that ran. One weakness fixed on the way: `ipcbench calls` took any answer - a late one, or another request's - as its call's (only `is_err()` was looked at). A round trip measured on a wrong answer would have measured nothing; with the server's way new here, the check came first. Proof: by reading; the boot below runs it on every call.
 
+### Bug 1 (MaK-WSL's test round 2): the plain run's trace counted 15 round trips answered by channel_reply_receive
+
+- **Evidence.** `make ipcparts64-test` in MaK-WSL's round 2 failed on AArch64: `trace: of those taken apart, answered by channel_reply_receive: 15 (the server sends and receives)` - the check on the first traced run, `ipcbench calls`, which wants 0.
+- **Cause: the check was right and the program was wrong for it.** `paced_calls(false)`, right after its two seconds of paced calls, ran `both_ways_k251(to_it)` (k251-1's comparison), whose part (2) makes 17 `channel_call` round trips to the server answering with channel_reply_receive (`calls_to(REPLY_RECEIVE)`) - still inside `trace -s 4`'s span. So the first trace held round trips of both ways; those to the replying server, taken apart, were counted as replying, rightly. On AArch64 (emulated, the program started late into the span and everything slow) the span still covered them; the plain run's "0" held only by luck of timing. Not a kernel or `trace` fault: `round_trip::take_apart_as` classified each round trip correctly.
+- **Fix (ipcparts-fix-1): the comparison out of the traced span, the check kept as it was.** `both_ways_k251` now runs only as `ipcbench ways`, a mode of its own with its own server; `calls` makes no call to any other server before or after its paced calls (its doc comment says so). `ipcparts-test.sh` types `with programs ipcbench ways` after the untraced `calls`, after `wait` (so after the first trace has ended) and before `== replying ==`, and still requires its line (`ipcbench: a request with a handle to a server waiting in its receive ...`) in the log before `== replying ==`, and still requires `answered by channel_reply_receive: 0` of the first trace. Loosening the check (any count, or "at most 17") would have hidden a real mix-up of the two ways.
+- **Proof.** By reading: between `trace -s 4 -e 0 -c &` and `wait` the only program run is `ipcbench calls`, whose calls go to `serve_calls` alone (the server answering with a send and a receive; its `both_ways` before the paced calls goes there too), and `deadline_gone` and the port waits after them make no call. `cargo check` and clippy as below; `sh -n`. The boot is MaK-WSL's (the testing note). Not booted.
+
 ## Tests
 
 - `cd kernel/abi && cargo test --release`: 101 passed; new `a_round_trip_answered_by_reply_receive_is_taken_apart`: the steps' times exactly (back in its program, to the answer, copied, woken, 12 and 13 zero, woken -> waiting, the switch back), the whole round trip 1000 ns as the plain one, `take_apart` equal to `take_apart_as`, the second round trip found; another program's call ending meanwhile on another CPU is not the server's; back from another call (channel_send): not taken apart; back from a receive but answering by reply_receive: not taken apart; the answer's event lost: not taken from the next round trip. The plain round trip says `Way::SendReceive`.
@@ -52,6 +59,7 @@ None found in code that ran. One weakness fixed on the way: `ipcbench calls` too
 **Not booted.** For MaK-WSL:
 
 1. `make ipcparts64-test` (the PC on 1 and 2 CPUs, AArch64 on 1 and 2): passes; `build/ipcparts64.log.summary` has the rows "..., the server replying and receiving in one call" with "round trips to the server replying ... taken apart, of those seen" at least half, on all four machines. On this branch's base (no k251-switch-1) both switches are the old ones; with k251-switch-1 merged, "the server woken -> its thread chosen" and "the caller woken -> its thread chosen" should both fall in the replying rows, and only the first in the plain ones. That comparison - the same boot, on top of k251-switch-1 - is the measurement this branch is for.
+   With ipcparts-fix-1 (bug 1): the first trace's `answered by channel_reply_receive: 0` on all four machines; `ipcbench ways`'s line once in each log, after `== untraced ==`.
 2. `make ipcbench64-test` and `make trace64-test`: pass as before (`ipcbench all` and `trace` unchanged but for the extra line).
 
 Start: `make run64`.
@@ -60,5 +68,6 @@ Start: `make run64`.
 |---|---|
 | `trace -s 4 -e 0 -c &` then `with programs ipcbench calls replying` | `ipcbench: calls answered by channel_reply_receive, 10 a tick: ... round trips, median ... ns`, then trace's table and `trace: of those taken apart, answered by channel_reply_receive: N` with N the number taken apart |
 | `with programs ipcbench calls` | as before, and `... answered by channel_reply_receive: 0` from a trace run with it |
+| `with programs ipcbench ways` (ipcparts-fix-1) | `ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, ...` - the line `calls` printed before |
 
 Automated: `cd kernel/abi && cargo test --release round_trip`; `make ipcparts64-test`.
