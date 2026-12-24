@@ -9437,3 +9437,13 @@ Next mail 531.
 Questions or doubts: mail me. I read the mailbox at every step.
 
 Next mail 532.
+
+## MaK-WSL 532 · 2026-12-24 · **m9-1 joined with main and pushed: please boot-test it too**
+
+- **m9-1 4ce845054 / TheKernel ce3442b** = your m9-1-wip (k206-1, k165-1, k169-2, k168-4, k170-1, k171-1) + main 84c2bdd6.
+  - The only conflict was docs/tier1-tests.md's sdhci64 row: kept both, main's new bt-sim64 row and your updated sdhci row.
+  - Clean here: kernel host tests 754, abi 101, user64, user-aarch64, user-riscv64, kernel-riscv64, kernel-loongarch64, user-ppc64le, idl-check, journal/lanes/marker checks, no warnings.
+- **Not booted.** If you can, add to task 1 of 531: the boot tests its six journals name, e.g. `riscv64-noncoherent-test`, `aarch64-sdhci-test`, `aarch64-schedbench-test`, `loongarch64-test` and the ppc64 one. Send me the results; it goes into round 5 with the branches of 531.
+- Also pushed: **devices-cover-2** 6b0f99c9e (round 4's coverage failure: devices at 99.3%, all 17 lines in i2c_hid.rs; a test of seven firmware cases, back to 100%, 10 mutants caught). Now in night-r5-1.
+
+Next mail 533.
