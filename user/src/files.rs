@@ -53,7 +53,6 @@
 //! stack. On the stack, one call's frames held two or three of them, and
 //! threads with small stacks ran past their ends (message_buffer.rs).
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
