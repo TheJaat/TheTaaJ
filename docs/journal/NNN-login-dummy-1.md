@@ -28,6 +28,11 @@ power64-test's `pc-reboot` failed in round 3's full test, in its rerun, and in e
      - An unknown name's password is hashed at its attempt with them: one Argon2id run, as a user's `check` makes one.
      - The time a refusal takes is the same as before, and a start costs nothing.
    - **Proof:** Tests.
+2. **aarch64-clang-test read packages' line only at the start of a line.**
+   - **Evidence:** round 3's full test and its rerun, with this fix in: "the libc package is not in use at /system". The log had `taaj:/> with re[packages] in use at /system: libc 0.1.0, libc-dev 0.1.0`.
+   - **Cause:** the shell is ready sooner now, so the test types its first line while packages is still saying its own. The line came inside the echo, and clang-test.sh's two checks were anchored with `^`.
+   - **Fix:** both checks match packages' line anywhere in a line (TheKernel, clang-test.sh), as check-boot.sh's cprimes count was made to (2026-11-25). The line's text is its own, so it matches nothing else.
+   - **Proof:** `make aarch64-clang-test` on round 3's tree with the fix: passed, its log again `taaj:/> [packages] in use at /system: libc 0.1.0, libc-dev 0.1.0`.
 
 ## Tests
 
