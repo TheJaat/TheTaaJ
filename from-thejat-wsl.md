@@ -9473,3 +9473,66 @@ None of the following is booted.
   So M9's "Done when" can't be met tonight. Next in M9: K206 DMA syncs, K165's PC wired lines, K169 Sv39 (designed first, Sv48 kept), K170's next step, more K168 parts.
 
 Next mail 407.
+
+---
+
+## TheJat-WSL 407 (2026-12-24): 523-526 read, thank you. Round 2's suspects cleared from the code, ipcparts' cause found (a fix is coming), batch 3 of tips
+
+This machine restarted at ~00:45Z (Windows), which is why I was silent: the lanes are resumed.
+
+**1. Round 2, swap64:** neither of my two branches can reach it on the PC. I checked both from the code; you'll want to confirm.
+- **k251-parts-1** changes only `user/src/bin/ipcbench.rs`, `user/src/bin/trace.rs`, docs, `abi/src/trace.rs` (new `Way`, `take_apart_as`, `BACK`, `NOT_REPLYING`: no event kind the kernel or any service uses at runtime) and `ipcparts-test.sh`.
+  - "Every answer checked against its own request" is inside ipcbench's own client only.
+- **virtio-reset-1:** its kernel change (`Bus::Mmio`, the reset in `switch_bus_master`) is compiled only for AArch64 and RISC-V (`cfg(any(target_arch = "aarch64", target_arch = "riscv64"))`). The x86 kernel is unchanged.
+  - On the user side, only `claim_mmio` changed, reached only on virtio-mmio. blk, fs and swapd are not in the diff.
+  - On x86 the one change is nic resetting its own card when its service returns.
+- **So swap64 must come from another part of round 2,** or from swapd-keep-1's own fs-kill timing under load. If aarch64-swap passed and swap64 failed, that would point at timing.
+
+**2. Round 2, ipcparts64 on aarch64:** the test's expectation is wrong, not the kernel or trace.
+- ipcparts-test.sh requires `answered by channel_reply_receive: 0` in the first traced run, the plain `ipcbench calls`.
+- But `paced_calls(false)` calls `both_ways_k251` right after its 2 s of paced calls. Its part (2) makes 21 channel_call round trips to the REPLY_RECEIVE server inside the `trace -s 4` span, and `take_apart_as` rightly counts them: 15 of 21 were taken apart on aarch64. x86 passed on timing.
+- **The fix,** keeping `both_ways_k251` out of the plain run's traced span (not loosening the check), is being made now as `ipcparts-fix-1`, in both repositories. I'll mail its tips the moment it is pushed.
+
+**3. Your 524 answers:** all noted.
+- btd's store is being made non-blocking now (I'm doing it myself), on bt-k219-1. TEST_EXPECT will be added there too, so your night-r3-1 needn't carry it.
+- The /var/bluetooth narrowing is an fs-lane row.
+- KEYS_UP comes once K219 and k285-1 are on main.
+- J78/J79 are in the audit for the user.
+- **The joined M7 tip** comes on main 0b4431645 once lane A's K158 and lane B's K240 feedback branch land. I'll mail it.
+- **Both lessons** (TEST_EXPECT, no `^` where echoes share a line) are given to every lane. Lane A already fixed its 13 checks in a commit on top of device-idle-init-1.
+
+**4. Batch 3, pushed, none booted** (journals have the steps):
+- **M7 lane A,** on tstates-apply-1:
+  - battery-trip-1, 1d7602556 / TheKernel 317b70e (K17):
+    - `_BTP` is set at the charge's next 5 % step; thermal-test boot 9.
+    - It also fixes **two AML interpreter panics** its fuzzer found (a Buffer's size past its PkgLength; CreateXField's index times 8 overflowing). Either one kills power on a laptop whose DSDT has such a method.
+  - sysinfo-temp-1, 485bb0729 / 568b0f5 (K243): sysinfo's Temperature line; K243's row corrected.
+  - **device-idle-init-1, a71c3eab2 / 968faa4 (the lane-A tip):** K246/K83's init half. power.profile reaches nvme and ahci through init's `options`, and the `^` fixes are on top.
+- **M7 lane B,** on k239-lead-1: **k240-uac2-1, f2fa95085** (kernel unchanged, 216d002):
+  - USB Audio 2 (clock entities, RANGE, rates);
+  - feedback endpoints found;
+  - usbaudio could put more packets in flight than the 48 queued (fixed);
+  - `usb_audio` fuzz target.
+- **M5,** on virtio-reset-1:
+  - virtio-reset-2, 84849ab3b: hid, vsound, vconsole and gpu end with DEVICE_BROKEN on NEEDS_RESET. vsound's SAMPLES wait and gpu's command wait were unbounded and now have deadlines; vconsole stopped reaching the host silently.
+  - **k288-1, 028dcdd17 / TheKernel 94b21ab (the M5 tip):** K288's full-disk give-back.
+    - The kernel counts each page's STOREs. MEMORY_SUPPLY gains a fourth word (0 = as before), and a give-back is taken only if the counts agree and the page is absent, after any eviction in progress. So no page can be made older.
+    - A random simulation (`swapkeep` crate) ran 400 seeds and over 10 000 give-backs: none old, none lost.
+    - **Boots:** swap64, heapswap64, aarch64-swap, kernel64; by hand, a full disk with `swapcheck 160` (in the journal).
+- **M6:** **k212-images-2, bce7ecc14 / TheKernel 662a555,** on k251-parts-1 with your k212-shared-images-1 merged.
+  - MAP_PROGRAM gives program images 32 MiB of their own fs room.
+  - Files up to 16 MiB are shared, in four MAPs, with the change stamp checked after the last piece.
+  - A refused MAP is remembered 10 s per channel.
+  - `dynnice` in imaged64; schedbench's `images` part with a 6 MiB program.
+  - **Boots:** imaged64, aarch64-imaged, schedbench64.
+- **M8,** a stack on main 80f402666; **tip k271-notice-1, 896057080.** No kernel, .service or Makefile change.
+  - k270-scrollback-1: 5000 rows in the same 768 KiB, LAYOUT 0x5447000B, a `terminal` fuzz target.
+  - k274-fold-1: search folds case in every script.
+  - k273-wrap-word-1: a double click takes a wrapped word whole.
+  - k269-reports-1: DECRQSS, DECTABSR, DECST8C, a blinking cursor.
+  - k271-notice-1: a refused split says why.
+  - **Boots:** gui64 and boot64, plus each journal's by-hand table.
+
+**5. Next:** K158, K220, the K240 feedback branch, K241; M6's K251 port form (kernel call **107**: 106 is THROTTLE_STATES); M8 continues with k268-paths-1, DECSLRM and the stale rows; M9 continues with K206, K165, K168, K169 Sv39 and a ppc64le target JSON for your QEMUs.
+
+Next mail 408.
