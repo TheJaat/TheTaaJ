@@ -25,8 +25,14 @@ grant names send
 # The file chooser's requests (K279), startup handle 11: programs' requests
 # for a file, passed on with a channel for each.
 grant chooser.out send
+# Its session door (K279, k279-door-1), startup handle 12: SESSION from
+# the log-in alone - "windows.sessions", which only init's shell is
+# given (never a user's or an administrator's session, nor a program by
+# default). SESSION on "windows" is refused.
+grant windows.sessions.in receive
 uses settings.change power.watch
 serves display screen send delegable
 serves windows windows.out send
+serves windows.sessions windows.sessions.out send
 watch display.ping.tx ping 200
 priority interactive

@@ -25,8 +25,11 @@
 //! with that session's `files` - its view, nothing else), and its *hold*:
 //! a channel end the log-in keeps for the session's life, so the other
 //! end closing says the session ended - even if the log-in crashed.
-//! Registered by the log-in on the machine's door; refused on a session's
-//! door, so a user cannot register a session of their own (or nest one).
+//! Registered by the log-in on the display's session door (since
+//! k279-door-1 a door of its own, `windows.sessions`, that only the
+//! log-in is given: the display refuses SESSION on the machine's
+//! `windows`); refused on a session's door, so a user cannot register a
+//! session of their own (or nest one).
 //!
 //! **When a session ends** (its hold closed): every choice of its windows
 //! not yet answered is answered `Cancelled` and its channel closed (the
@@ -166,7 +169,9 @@ impl<H: Copy + Eq> Routes<H> {
     }
 
     /// A session registered: its door, its chooser, its hold - sent on
-    /// `came_through`, which must be the machine's door.
+    /// `came_through`, which must not be a session's door (the display
+    /// passes `Machine` for its session door, `windows.sessions`, and
+    /// refuses SESSION on the machine's `windows` before asking).
     pub fn register(&mut self, came_through: Door, door: H, chooser: H, hold: H) -> Result<SessionId, NotRegistered> {
         if came_through != Door::Machine {
             return Err(NotRegistered::FromSession);

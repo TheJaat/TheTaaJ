@@ -640,7 +640,7 @@ impl Shell {
     /// receiving end the chooser's standard input, its sending end the
     /// display's), and the hold. The chooser is started through init as a
     /// program, with the user's view of the disk as its only name. Then
-    /// SESSION goes on the machine's `windows`, and the display's answer
+    /// SESSION goes on the display's session door (`windows.sessions`), and the answer
     /// is waited for on the hold - at most SESSION_PATIENCE_TICKS: the
     /// hold closed, a refusal or no answer refuse the session. None on a
     /// machine with no display: the session has no `windows` at all.
@@ -653,7 +653,10 @@ impl Shell {
         if self.files.is_none() {
             return Err("no file service");
         }
-        let windows = self.services.lookup("windows").map_err(|_| "the display's door could not be found")?;
+        // The display's session door (k279-door-1), the log-in's alone:
+        // SESSION on the machine's `windows` is refused. With a display
+        // but not this door, the session is not started (fail closed).
+        let windows = self.services.lookup("windows.sessions").map_err(|_| "the display's session door could not be found")?;
         // Made if an administrator took it away: the view needs it. Not
         // made, the display's door is closed too (k279-restart-1: `?`
         // here left it open in the shell for ever).
@@ -686,7 +689,7 @@ impl Shell {
             Ok(chooser) => chooser,
             Err(why) => return refuse(why, &[door, door_rx, requests_tx, hold, hold_theirs], None),
         };
-        // Registered on the machine's door only.
+        // Registered on the session door only.
         if taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]).is_err() {
             return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
         }

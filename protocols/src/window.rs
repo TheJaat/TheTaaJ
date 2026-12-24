@@ -642,7 +642,7 @@ impl<'a> Notify<'a> {
     }
 }
 
-/// Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+/// Log-in to server, on "windows.sessions" - the display's session door, which only the log-in is given (K279, chooser-session-2; its own door since k279-door-1): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On the machine's "windows" (refused, 5), on a session's door (refused, 1), or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
 ///
 /// Its handles, in order: channel, channel, channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,7 +721,7 @@ impl SessionRegistered {
     }
 }
 
-/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live.
+/// Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live, 5 it came on the machine's "windows", not the session door.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionRefused {
     pub kind: u8,

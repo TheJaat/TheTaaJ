@@ -11,10 +11,8 @@
 //!      the terminal's bytes itself, from the keys (K116); the drivers'
 //!      are for the serial terminal, where there is no display
 //!   5  the window server's channel (the registry's "windows"): OPEN
-//!      requests from programs (gui::protocol) - the machine's door;
-//!      and SESSION from the log-in (K279, chooser-session-2): a user's
-//!      session's own door, chooser and hold, so that its windows'
-//!      choices go to its own chooser (`gui::choosers::Routes`)
+//!      requests from programs (gui::protocol) - the machine's door.
+//!      SESSION there is refused since k279-door-1 (handle 13)
 //!   6  the link from the terminal (`term`, K115): the terminal's OPEN
 //!      comes on it, and what the shell asks of the display (STALL,
 //!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
@@ -27,6 +25,12 @@
 //!      taken back by a display started again (`restore_windows`)
 //!  11  its names (`taaj::startup_handle(10)`): settingsd's
 //!      "settings.change", where reduce motion is kept (K231)
+//!  12  the machine's file chooser's requests (K279, `startup_handle(11)`)
+//!  13  its session door (`startup_handle(12)`, the registry's
+//!      "windows.sessions", k279-door-1): SESSION from the log-in alone
+//!      (K279, chooser-session-2) - a user's session's own door, chooser
+//!      and hold, so that its windows' choices go to its own chooser
+//!      (`gui::choosers::Routes`). Only init's shell is given the name.
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -743,7 +747,8 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// have overflowed its array (many-windows-1, which made it 12;
 /// theme-2's and power's waits make it 15 here). And the GPU's driver's
 /// answer about its cursor plane (k229-1): 16. Keyboard access's: 18.
-const FIXED: usize = 6 + 2 * 5 + 1 + 1;
+/// The session door (k279-door-1): 19.
+const FIXED: usize = 6 + 2 * 5 + 1 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -3899,8 +3904,8 @@ impl Server {
 
     /// SESSION (chooser-session-2): a user's session registered by the
     /// log-in - its door, its chooser's requests, its hold - when it came
-    /// through the machine's door (`came_through`), with exactly those
-    /// three handles. Answered on the hold: registered, with its number,
+    /// on the session door (`came_through` Machine; a session's door is
+    /// refused), with exactly those three handles. Answered on the hold: registered, with its number,
     /// or why not; refused, all three are closed.
     fn register_session(&mut self, came_through: Door, handles: &[Handle]) {
         let &[door, chooser, hold_end] = handles else {
@@ -3929,15 +3934,24 @@ impl Server {
 
                 println!("[display] session {id} registered: its windows choose through its own file chooser");
             }
-            Err(why) => {
-                let n = SessionAnswer::Refused(why.why()).encode(&mut answer);
-                let _ = taaj::send(hold_end, &answer[..n], &[]);
-                for handle in [door, chooser, hold_end] {
-                    let _ = taaj::close(handle);
-                }
-                println!("[display] a session refused: {}", SessionAnswer::why(why.why()));
-            }
+            Err(why) => self.refuse_session(&[door, chooser, hold_end], why.why()),
         }
+    }
+
+    /// A SESSION refused (`why`, gui::protocol's byte): answered on its
+    /// hold if it came with the three handles, and every handle it
+    /// brought closed - so its log-in sees the hold closed, and its
+    /// chooser its requests end.
+    fn refuse_session(&mut self, handles: &[Handle], why: u8) {
+        if let &[_, _, hold_end] = handles {
+            let mut answer = [0u8; 5];
+            let n = SessionAnswer::Refused(why).encode(&mut answer);
+            let _ = taaj::send(hold_end, &answer[..n], &[]);
+        }
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        println!("[display] a session refused: {}", SessionAnswer::why(why));
     }
 
     /// A session ended - its hold closed by the log-in (or by the kernel,
@@ -4878,6 +4892,13 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(2);
+    // The session door (K279, k279-door-1): a channel, or none - then no
+    // session is registered at all (fail closed), as with an older
+    // display.service.
+    let mut registration = taaj::startup_handle(12).filter(|&handle| taaj::memory_size(handle).is_err());
+    if registration.is_none() {
+        println!("[display] no session door: users' sessions cannot be registered");
+    }
     // The window manager's channels (K?-window-manager): without them,
     // nothing the pointer does moves a window.
     let (wm, decisions) = (taaj::startup_handle(6), taaj::startup_handle(7));
@@ -5133,6 +5154,7 @@ fn main() -> i64 {
         Messages,
         KeysIn,
         Windows,
+        Registration,
         Link,
         Decisions,
         Pings,
@@ -5169,6 +5191,9 @@ fn main() -> i64 {
         wait_on(keys_in, From::KeysIn);
         wait_on(windows, From::Windows);
         wait_on(link, From::Link);
+        if let Some(channel) = registration {
+            wait_on(channel, From::Registration);
+        }
         if let Some(channel) = decisions {
             wait_on(channel, From::Decisions);
         }
@@ -5311,11 +5336,11 @@ fn main() -> i64 {
                         // On the windows channel, with no handles: a
                         // notification (K126).
                         Ok((n, 0)) => server.notice(&message[..n]),
-                        // A user's session, from the log-in
-                        // (chooser-session-2): its waits added.
+                        // SESSION on the machine's door: refused since
+                        // k279-door-1 - the log-in registers on the
+                        // session door, which no other program has.
                         Ok((n, given)) if !on_link && gui::protocol::is_session(&message[..n]) => {
-                            server.register_session(Door::Machine, &handles[..given]);
-                            break;
+                            server.refuse_session(&handles[..given], gui::protocol::SESSION_NOT_REGISTRATION);
                         }
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], on_link, Door::Machine);
@@ -5323,6 +5348,32 @@ fn main() -> i64 {
                             break;
                         }
                         Err(_) => return 5,
+                    }
+                }
+                // The session door (K279, k279-door-1): a user's
+                // session, from the log-in - its waits added. Nothing
+                // else is taken there.
+                From::Registration => {
+                    let Some(channel) = registration else { continue };
+                    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                    match taaj::receive(channel, &mut message, &mut handles) {
+                        Ok((n, given)) if gui::protocol::is_session(&message[..n]) => {
+                            server.register_session(Door::Machine, &handles[..given]);
+                            break;
+                        }
+                        Ok((_, given)) => {
+                            for &handle in &handles[..given] {
+                                let _ = taaj::close(handle);
+                            }
+                            println!("[display] the session door: a message that is not SESSION dropped");
+                        }
+                        // init keeps its far end, so this is not to be;
+                        // not waited on again rather than woken for ever.
+                        Err(error) => {
+                            println!("[display] the session door could not be read ({error:?}): no more sessions are registered");
+                            registration = None;
+                            break;
+                        }
                     }
                 }
                 // What the window manager decided (K?-window-manager).

@@ -14,9 +14,10 @@
 //!
 //! `session` (chooser-session-2): plays the log-in, to test the display's
 //! routing by door (`gui::choosers`) - it registers a session of its own
-//! on the machine's door (SESSION: a door, a chooser channel it reads
-//! itself, a hold), and checks: SESSION sent on a session's door is
-//! refused; a window opened through the session's door has its choice
+//! on the display's session door, `windows.sessions` (SESSION: a door, a
+//! chooser channel it reads itself, a hold), and checks: SESSION sent on
+//! the machine's `windows` is refused (k279-door-1), and on a session's
+//! door too; a window opened through the session's door has its choice
 //! passed to the session's chooser, never the machine's; the hold closed
 //! (the session ended), the open choice is answered Cancelled, the
 //! chooser told ABANDONED, and a new choice refused. Then a second
@@ -93,10 +94,20 @@ fn forwarded(chooser: Handle) -> Option<(u32, Handle)> {
 }
 
 fn sessions() -> i64 {
-    let Some(windows) = taaj::services().and_then(|names| names.lookup("windows").ok()) else {
-        log!("session: no windows");
+    let names = taaj::services();
+    let (Some(machine), Some(windows)) = (names.as_ref().and_then(|names| names.lookup("windows").ok()), names.as_ref().and_then(|names| names.lookup("windows.sessions").ok())) else {
+        log!("session: no windows, or no session door");
         return 1;
     };
+    // Not on the machine's door (k279-door-1): only the log-in, which
+    // alone has the session door, registers sessions.
+    match session(machine).map(|(_, _, _, answer)| answer) {
+        Some(Some(SessionAnswer::Refused(why))) => log!("a session through the machine's windows: refused ({why})"),
+        other => {
+            log!("a session through the machine's windows: not refused ({other:?})");
+            return 1;
+        }
+    }
     let Some((door, chooser, hold, registered)) = session(windows) else {
         log!("session: could not send");
         return 1;
