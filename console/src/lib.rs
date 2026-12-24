@@ -2647,6 +2647,11 @@ impl Grid {
                         self.modes &= !MARGIN_WRAP;
                         self.reverse_index(damage);
                     }
+                    // Back and forward index (DECBI, DECFI; k269-columns-1):
+                    // a column left or right, or at the margin the columns
+                    // between the margins scroll sideways instead.
+                    b'6' => self.column_index(true, damage),
+                    b'9' => self.column_index(false, damage),
                     // A full reset: as new, but for the history.
                     b'c' => {
                         self.leave_alternate();
@@ -2714,6 +2719,9 @@ impl Grid {
                     // CSI Ps $ p; k269-decrqm-1): the first number only.
                     let private = self.private == u32::from(b'?');
                     let mode_asked = self.escape == CSI && (self.private == 0 || private) && self.intermediate == u32::from(b'$') && byte == b'p';
+                    // Columns in or out (DECIC, CSI Pn ' }; DECDC,
+                    // CSI Pn ' ~; k269-columns-1).
+                    let columns_moved = plain && self.intermediate == u32::from(b'\'') && matches!(byte, b'}' | b'~');
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
@@ -2734,6 +2742,19 @@ impl Grid {
                         }
                         if mode_asked {
                             self.report_mode(self.params[0], private);
+                        }
+                        if columns_moved {
+                            // Only the first number; 0 or none is 1, as
+                            // xterm. At most the screen's width (no row
+                            // has more columns to move).
+                            // A wrap due ends only if they act: ignored,
+                            // they change nothing, as in xterm.
+                            let n = self.param(0, 1).min(MAX_COLUMNS);
+                            let at = self.last_column();
+                            if self.scroll_sideways(at, at, n, byte == b'}') {
+                                self.wrap_column();
+                                damage(Damage::Scrolled);
+                            }
                         }
                     }
                 }
@@ -2999,11 +3020,11 @@ impl Grid {
             // Characters in or out: up to the right margin from inside
             // the margins (k269-margins-1), else the screen's edge.
             b'@' => {
-                self.insert_blanks(column, n, if inside { right + 1 } else { columns });
+                self.insert_blanks(self.row, column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'P' => {
-                self.delete_cells(column, n, if inside { right + 1 } else { columns });
+                self.delete_cells(self.row, column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'X' => {
@@ -3589,6 +3610,85 @@ impl Grid {
         (left..=right).contains(&self.column.min(self.columns - 1)) || self.modes & MARGIN_WRAP != 0
     }
 
+    /// The cursor's column for a sequence that may move it or act at it
+    /// (k269-columns-1): a cursor about to wrap is on its last column -
+    /// the right margin's, or the screen's - as in xterm, which keeps it
+    /// there with a flag; and the wrap is no longer due.
+    fn wrap_column(&mut self) -> usize {
+        let column = self.last_column();
+        self.modes &= !MARGIN_WRAP;
+        self.column = column;
+        column
+    }
+
+    /// The column `wrap_column` puts the cursor on, the cursor left as it is.
+    fn last_column(&self) -> usize {
+        if self.modes & MARGIN_WRAP != 0 {
+            self.column.min(self.margins().1)
+        } else {
+            self.column.min(self.columns - 1)
+        }
+    }
+
+    /// DECBI (`back`, ESC 6) and DECFI (ESC 9), as xterm's
+    /// `xtermColIndex` (k269-columns-1): the cursor a column left (right);
+    /// at the left (right) margin, the columns between the margins move
+    /// right (left) by one instead - a blank column in at the left
+    /// margin, or the left margin's column out and a blank in at the
+    /// right one - in the scrolling region's rows, the cursor staying.
+    /// Exactly at the margin: a cursor outside the margins moves, up to
+    /// the screen's edge, and never scrolls them.
+    fn column_index(&mut self, back: bool, damage: &mut impl FnMut(Damage)) {
+        let column = self.wrap_column();
+        let (left, right) = self.margins();
+        if back {
+            if column == left {
+                if self.scroll_sideways(column, left, 1, true) {
+                    damage(Damage::Scrolled);
+                }
+            } else if column > 0 {
+                self.column = column - 1;
+            }
+        } else if column == right {
+            if self.scroll_sideways(column, left, 1, false) {
+                damage(Damage::Scrolled);
+            }
+        } else if column + 1 < self.columns {
+            self.column = column + 1;
+        }
+    }
+
+    /// `n` blank columns in at column `at` (`insert`), or `n` columns out
+    /// there, in every row of the scrolling region, up to the right margin
+    /// (k269-columns-1): xterm's `xtermColScroll`, which DECIC, DECDC,
+    /// DECBI and DECFI share. Each row as ICH or DCH would do it at `at`,
+    /// so wide characters and marks are kept or cut the same way. Only
+    /// while the cursor (its row, and `column`: its column, a wrap due
+    /// counted as on the last) is inside the region and the margins: from
+    /// outside either, nothing (xterm ignores it). The cursor does not
+    /// move. Returns whether anything moved.
+    fn scroll_sideways(&mut self, column: usize, at: usize, n: usize, insert: bool) -> bool {
+        let (left, right) = self.margins();
+        let (top, bottom) = (self.top as usize, (self.bottom as usize).min(self.rows - 1));
+        // `at` needs no check of its own: it is the cursor's column
+        // (DECIC, DECDC) or the left margin (DECBI, DECFI).
+        if !(top..=bottom).contains(&self.row) || !(left..=right).contains(&column) {
+            return false;
+        }
+        for row in top..=bottom {
+            if insert {
+                self.insert_blanks(row, at, n, right + 1);
+            } else {
+                self.delete_cells(row, at, n, right + 1);
+            }
+            // The rows' text moved apart across them: none goes on into
+            // the next as one line any more, else `reflow` would join a
+            // line with a column cut out of it (as `scroll_columns`).
+            self.wrapped[row] = 0;
+        }
+        true
+    }
+
     fn blank_rows(&mut self, from: usize, to: usize) {
         let attr = self.erase_attr();
         for row in from..to {
@@ -3688,11 +3788,11 @@ impl Grid {
         self.full_margins();
     }
 
-    /// `n` blanks in at `column`, what was there moved right (and off at
-    /// `columns`: the screen's edge, or one past the right margin,
+    /// `n` blanks in at `column` of `row` (the cursor's, or each row of a
+    /// column scroll, k269-columns-1), what was there moved right (and
+    /// off at `columns`: the screen's edge, or one past the right margin,
     /// k269-margins-1).
-    fn insert_blanks(&mut self, column: usize, n: usize, columns: usize) {
-        let row = self.row;
+    fn insert_blanks(&mut self, row: usize, column: usize, n: usize, columns: usize) {
         let n = n.min(columns - column);
         // A wide character the cursor is on the second half of is cut;
         // one that would go off half is blank. The rest move whole, with
@@ -3711,11 +3811,10 @@ impl Grid {
         self.mend(row);
     }
 
-    /// `n` cells out at `column`, what was right of them moved left,
+    /// `n` cells out at `column` of `row`, what was right of them moved left,
     /// blanks in at `columns` (the screen's edge, or the right margin's,
     /// k269-margins-1).
-    fn delete_cells(&mut self, column: usize, n: usize, columns: usize) {
-        let row = self.row;
+    fn delete_cells(&mut self, row: usize, column: usize, n: usize, columns: usize) {
         let n = n.min(columns - column);
         self.clear(column, row);
         self.clear(column + n - 1, row);
@@ -3800,7 +3899,7 @@ impl Grid {
         if self.modes & INSERT != 0 {
             let cells = width.max(1);
             let end = if column <= right { right + 1 } else { self.columns };
-            self.insert_blanks(column, cells.min(end - column), end);
+            self.insert_blanks(row, column, cells.min(end - column), end);
             for c in column + cells..end {
                 damage(Damage::Cell { column: c, row, character: self.at(c, row) });
             }
@@ -6099,6 +6198,191 @@ mod tests {
         let mut g = grid(6, 2);
         write(&mut g, "\x1b[?7l\x1b[?69h\x1b[1;4s\x1b[1;1Habcdef");
         assert_eq!((cells_text(&g)[0].as_str(), g.cursor().1), ("abcf  ", 0));
+    }
+
+    #[test]
+    fn columns_go_in_and_out_decic_decdc() {
+        // k269-columns-1: DECIC (CSI Pn ' }) and DECDC (CSI Pn ' ~), as
+        // xterm's xtermColScroll: columns in or out at the cursor's, in
+        // every row of the scrolling region, up to the right margin; the
+        // cursor stays. 0 or none is 1.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[1;3H\x1b['}");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["AB CDE".to_string(), "GH IJK".into(), "MN OPQ".into()], (2, 0)));
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[2;3H\x1b[0'~");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ABDEF ".to_string(), "GHJKL ".into(), "MNPQR ".into()], (2, 1)));
+        write(&mut g, "\x1b[2'}");
+        assert_eq!(cells_text(&g), ["AB  DE", "GH  JK", "MN  PQ"]);
+        // A huge count: the rest of each row, no more.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;5H\x1b[4294967295'}");
+        assert_eq!(cells_text(&g), ["ABCD  ", "GHIJ  "]);
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;2H\x1b[99999'~");
+        assert_eq!(cells_text(&g), ["A     ", "G     "]);
+        // At the last column.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;6H\x1b['~");
+        assert_eq!(cells_text(&g), ["ABCDE "]);
+        // Between the margins: their columns only, up to the right one.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;3H\x1b['}");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["AB CEF".to_string(), "GH IKL".into(), "MN OQR".into()], (2, 0)));
+        write(&mut g, "\x1b[2'~");
+        assert_eq!(cells_text(&g), ["AB  EF", "GH  KL", "MN  QR"]);
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b['~");
+        assert_eq!(cells_text(&g), ["ACD EF"], "at the left margin");
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;4H\x1b['}");
+        assert_eq!(cells_text(&g), ["ABC EF"], "at the right margin");
+        // Outside the margins, right or left of them: nothing (xterm
+        // ignores it), the cursor where it was.
+        for at in ["\x1b[1;5H", "\x1b[1;1H", "\x1b[1;6H"] {
+            for code in ["\x1b['}", "\x1b['~"] {
+                let mut g = lettered(6, 2);
+                write(&mut g, "\x1b[?69h\x1b[2;4s");
+                write(&mut g, at);
+                let cursor = g.cursor();
+                write(&mut g, code);
+                assert_eq!((cells_text(&g), g.cursor()), (vec!["ABCDEF".to_string(), "GHIJKL".into()], cursor), "{at:?} {code:?}");
+            }
+        }
+        // The scrolling region's rows only; from outside it, nothing.
+        let mut g = lettered(6, 4);
+        write(&mut g, "\x1b[2;3r\x1b[3;2H\x1b['}");
+        assert_eq!(cells_text(&g), ["ABCDEF", "G HIJK", "M NOPQ", "STUVWX"]);
+        write(&mut g, "\x1b[4;2H\x1b['~\x1b[1;2H\x1b['~");
+        assert_eq!(cells_text(&g), ["ABCDEF", "G HIJK", "M NOPQ", "STUVWX"], "from outside the region");
+        // A wrap due at the screen's edge: at the last column, as xterm.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b['~");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("abc ", (3, 0)));
+        write(&mut g, "x");
+        assert_eq!(cells_text(&g), ["abcx", "    "], "the wrap ended: written over, not on the next row");
+        // A wrap due at the right margin: at the margin's column, which is
+        // inside them.
+        let mut g = grid(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2Habc\x1b['}");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), (" ab   ", (3, 0)));
+        // Ignored: a wrap due stays due.
+        let mut g = grid(4, 3);
+        write(&mut g, "\x1b[2;3r\x1b[1;1Habcd\x1b['}x");
+        assert_eq!(cells_text(&g), ["abcd", "x   ", "    "]);
+        // Wide characters move whole, and one the move would cut is blank;
+        // marks stay with their character.
+        let mut g = grid(5, 1);
+        write(&mut g, "\u{4e2d}e\u{301}\x1b[1;1H\x1b['}");
+        assert_eq!((g.at(1, 0), g.at(3, 0)), ('\u{4e2d}', 'e'));
+        assert_eq!(g.cell(3, 0).chars().collect::<String>(), "e\u{301}");
+        write(&mut g, "\x1b[2'}");
+        assert_eq!(cells_text(&g), ["   \u{4e2d} "], "its tail pushed off: blank");
+        let mut g = grid(5, 1);
+        write(&mut g, "a\u{4e2d}bc\x1b[1;3H\x1b['~");
+        assert_eq!(cells_text(&g)[0], "a bc ", "cut at its tail: both halves blank");
+        // A row that went on into the next no longer does.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcdef\x1b[1;2H\x1b['}");
+        assert_eq!((cells_text(&g), g.wrapped[0]), (vec!["a bc".to_string(), "e f ".into()], 0));
+        // What moved is redrawn; nothing, when ignored.
+        let mut g = lettered(6, 2);
+        assert_eq!(write(&mut g, "\x1b[1;2H\x1b['}"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b['~"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;6H\x1b['}\x1b['~"), []);
+        // Near misses: another final, another intermediate, a marker.
+        for code in ["\x1b['|", "\x1b[\"}", "\x1b[?'}", "\x1b[>'~", "\x1b[$~"] {
+            let mut g = lettered(6, 1);
+            write(&mut g, "\x1b[1;3H");
+            write(&mut g, code);
+            assert_eq!(cells_text(&g)[0], "ABCDEF", "{code:?}");
+        }
+        // Cancelled (CAN): the final byte is text.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;3H\x1b['\x18}");
+        assert_eq!(cells_text(&g)[0], "AB}DEF");
+        // Written a byte at a time: the same.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;3H");
+        for b in "\x1b[2'}".bytes() {
+            g.write(b, &mut |_| {});
+        }
+        assert_eq!(cells_text(&g)[0], "AB  CD");
+    }
+
+    #[test]
+    fn back_and_forward_index_decbi_decfi() {
+        // k269-columns-1: DECBI (ESC 6) and DECFI (ESC 9), as xterm's
+        // xtermColIndex: a column left or right; at the left (right)
+        // margin the columns between the margins move right (left) by
+        // one, in the region's rows, and the cursor stays.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;4H\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (2, 0)));
+        write(&mut g, "\x1b9\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (4, 0)));
+        // At the screen's edges (the margins while none are set): scrolls.
+        write(&mut g, "\x1b[1;1H\x1b6");
+        assert_eq!((cells_text(&g), g.cursor()), (vec![" ABCDE".to_string(), " GHIJK".into()], (0, 0)));
+        write(&mut g, "\x1b[2;6H\x1b9\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["BCDE  ".to_string(), "HIJK  ".into()], (5, 1)));
+        // A wrap due at the edge: the cursor is on the last column, so
+        // DECFI scrolls, and the wrap is no longer due.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("bcd ", (3, 0)));
+        write(&mut g, "x");
+        assert_eq!(cells_text(&g), ["bcdx", "    "]);
+        // DECBI with a wrap due: from the last column.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("abcd", (2, 0)));
+        // With margins (columns 2 to 4): scrolls between them only.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b6");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["A BCEF".to_string(), "G HIKL".into()], (1, 0)));
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[2;4H\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ACD EF".to_string(), "GIJ KL".into()], (3, 1)));
+        // Inside them, away from the margin: a move.
+        write(&mut g, "\x1b[1;3H\x1b9");
+        assert_eq!(g.cursor(), (3, 0));
+        write(&mut g, "\x1b6\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ACD EF", (1, 0)));
+        // A wrap due at the right margin: on its column, so DECFI scrolls.
+        let mut g = grid(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2Habc\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), (" bc   ", (3, 0)));
+        // Outside the margins: moves, up to the screen's edge, never a
+        // scroll (xterm compares the column with the margin exactly).
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;1H\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (0, 0)), "left of the left margin, at the edge");
+        write(&mut g, "\x1b9");
+        assert_eq!(g.cursor(), (1, 0), "into the margins");
+        write(&mut g, "\x1b[1;6H\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (5, 0)), "right of the right margin, at the edge");
+        write(&mut g, "\x1b6\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (3, 0)), "back into the margins, no scroll");
+        // The scrolling region's rows only; at the margin from a row
+        // outside the region, nothing at all.
+        let mut g = lettered(6, 4);
+        write(&mut g, "\x1b[2;3r\x1b[2;1H\x1b6");
+        assert_eq!(cells_text(&g), ["ABCDEF", " GHIJK", " MNOPQ", "STUVWX"]);
+        write(&mut g, "\x1b[3;6H\x1b9");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GHIJK ", "MNOPQ ", "STUVWX"]);
+        write(&mut g, "\x1b[4;1H\x1b6\x1b[1;6H\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ABCDEF".to_string(), "GHIJK ".into(), "MNOPQ ".into(), "STUVWX".into()], (5, 0)));
+        // What moved is redrawn; a move alone, or nothing, is not a scroll.
+        let mut g = lettered(6, 3);
+        assert_eq!(write(&mut g, "\x1b[1;1H\x1b6"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b[1;6H\x1b9"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b6"), []);
+        assert_eq!(write(&mut g, "\x1b[2;3r\x1b[1;1H\x1b6"), []);
+        // Erased columns take the pen's background (bce), as ICH's.
+        let mut g = lettered(3, 1);
+        write(&mut g, "\x1b[44m\x1b[1;1H\x1b6");
+        assert_eq!((g.background(g.attr(0, 0)), g.background(g.attr(1, 0))), (Colour::Index(4), Colour::Default));
     }
 
     #[test]
