@@ -29,6 +29,7 @@ Init and power are unchanged: init still holds only the pin-only drivers and goe
 ## Bugs
 
 - **`bridge_above` scanned every slot of every bus at each call (since K14's bridges):** 8160 configuration reads, ~100 ms under KVM, called twice per held driver by init before its loop - 0.2 s of every boot of a PC with a pin-only device (QEMU's `pc` e1000), and every service that asked init anything at start waited for it. Fixed as above.
+- **boot64-test's `dev stopped` and `dev started` checks failed on a joined line (older than this branch):** the restarted dev service's own `[dev] ready: ...` came out on the shell's line, so `^dev started\s*$` did not match `dev started[dev] ready: ...`; the other lines that race on the serial port were unanchored the same way in k168-5. Now `(^|> )dev started(\s*$|\[)` (and `dev stopped` alike) in EXPECT_SERVICE: still the shell's own line - at its start, after the prompt, and ending there or where a system line begins.
 
 ## Tests
 
@@ -39,6 +40,7 @@ Booted, on this branch's ISO (TheKernel boot-12):
 - `make e1000-64-test`: passed.
 - `make power64-test`: passed.
 - `make boot64-test` (smp64-test passed before it): the first run failed one EXPECT_SERVICE line, `^dev started`, the line having come out as `dev started[dev] ready: ...` - the restarted dev service's own line joined to the shell's on the serial port, the race sigqueue-1's journal (entry 1165) met; nothing of the PCI lookup's. Booted again: `boot64-test passed`.
+- `make boot64-test` with EXPECT_SERVICE's `dev stopped`/`dev started` unanchored (the bug above): passed.
 - Host: `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu pci::` - 27 passed, `a_pin_behind_bridges_is_swizzled_up_to_the_root_bus` and `a_loop_of_bridges_ends` with the scan's bridges.
 
 **Before and after**, the same command, 3 boots each, medians (`python3 tools/boot-timeline.py build/boot-timeline/quick.iso --disk build/boot-timeline.disk --runs 3 --uefi --boot-from virtio`):
