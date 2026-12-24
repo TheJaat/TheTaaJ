@@ -248,6 +248,11 @@ open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p i
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
+    fat)
+        # The first byte picks the volume (FAT12, FAT16, FAT32, exFAT); no
+        # edits yet: each made volume mounted, walked and written as is.
+        for k in 0 1 2 3; do printf "\\$(printf %o $k)" > "$2/kind-$k"; done
+        ;;
     esac
 }
 

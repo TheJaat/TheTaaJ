@@ -19,6 +19,9 @@ hid = { path = "../hid" }
 net = { path = "../net" }
 taajfs = { path = "../taajfs" }
 fileserver = { path = "../fileserver" }
+# FAT and exFAT (fat-fuzz-1): a stick or card is whatever made it; `make`
+# is the exFAT builder the target starts from.
+fat = { path = "../fat", features = ["make"] }
 image = { path = "../image" }
 # The editor's patterns (edit-8): typed by a person, compiled and run.
 pattern = { path = "../pattern" }
