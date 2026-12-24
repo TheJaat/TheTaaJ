@@ -84,8 +84,11 @@ dependencies = [
  "net",
  "opus",
  "pattern",
+ "pkg",
  "ssh",
  "taajfs",
+ "tls",
+ "ttf",
  "usb",
  "virtio",
  "vorbis",
@@ -167,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkg"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "script"
 version = "0.1.0"
 
@@ -180,6 +190,20 @@ dependencies = [
 [[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"
