@@ -65,9 +65,13 @@ const RECEIVE_QUEUE: usize = 0;
 const TRANSMIT_QUEUE: usize = QUEUE_AREA;
 const BUFFER: usize = 2048;
 const RECEIVE_BUFFERS: usize = 32;
-/// 16 (K58): a segment the card cuts up (TSO) takes up to 9 of them,
-/// chained - and 40 pages of DMA memory hold exactly this many.
-const TRANSMIT_BUFFERS: usize = 16;
+/// 64 (K228 step 1, 2026-12-23; 16 since K58): a segment the card cuts
+/// up (TSO) takes up to 9 of them, chained, so with 16 only one segment
+/// was ever in the card and the next waited until it had all gone - TCP
+/// out 333-374 MB/s, against 461-522 with 27 (k228-1's experiment). 64,
+/// a bit each in a `u64`, holds seven. 64 pages of DMA memory hold the
+/// queues, the receive buffers and these (devices' table).
+const TRANSMIT_BUFFERS: usize = 64;
 /// The most buffers one frame to send takes: a HINT's segment of up
 /// to SEGMENTED_MAX bytes, with the header in front.
 const BUFFERS_PER_FRAME: usize = (HEADER_SIZE_MODERN + nic::SEGMENTED_MAX).div_ceil(BUFFER);
@@ -78,6 +82,8 @@ const DMA_NEEDED: u64 = (TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER) as u64;
 const DESCRIPTORS_MAX: usize = 1024;
 
 // A frame and its note fit a buffer.
+// Each transmit buffer is a bit of `transmit_free` (a u64).
+const _: () = assert!(TRANSMIT_BUFFERS <= 64 && TRANSMIT_BUFFERS >= BUFFERS_PER_FRAME);
 const _: () = assert!(HEADER_SIZE + nic::FRAME_MAX <= BUFFER && HEADER_SIZE_MODERN + nic::FRAME_MAX <= BUFFER);
 
 /// How the card's registers are reached.
@@ -200,7 +206,7 @@ impl Carried {
 
 /// Which transmit buffers each chain sent holds, by its first
 /// descriptor: a bit each (K58: a frame may take several).
-struct Sent([u32; DESCRIPTORS_MAX]);
+struct Sent([u64; DESCRIPTORS_MAX]);
 
 struct Card {
     registers: Registers,
@@ -212,7 +218,7 @@ struct Card {
     /// offloads).
     accepted: u32,
     /// Transmit buffers not in the card's hands: a bit each.
-    transmit_free: u32,
+    transmit_free: u64,
     /// Where the DMA memory is mapped here, and where it is for the card.
     memory: *mut u8,
     physical: u64,
@@ -249,7 +255,8 @@ impl Card {
             received_in: Carried([0; DESCRIPTORS_MAX]),
             sent_in: Sent([0; DESCRIPTORS_MAX]),
             accepted,
-            transmit_free: (1 << TRANSMIT_BUFFERS) - 1,
+            // Every buffer free (all 64 bits: `1 << 64` would overflow).
+            transmit_free: u64::MAX >> (64 - TRANSMIT_BUFFERS),
             memory,
             physical,
             address,
@@ -615,7 +622,7 @@ impl Card {
         // chained.
         let mut buffers = [Buffer { physical: 0, length: 0, device_writes: false }; BUFFERS_PER_FRAME];
         let mut free = self.transmit_free;
-        let mut held = 0u32;
+        let mut held = 0u64;
         for (n, chunk) in buffers.iter_mut().enumerate().take(needed) {
             let buffer = free.trailing_zeros() as usize;
             free &= !(1 << buffer);

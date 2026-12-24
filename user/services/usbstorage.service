@@ -2,6 +2,8 @@
 # bulk transfers. When a stick is the disk (no other), the disk's
 # request channels come here, and it is watched and finished as the
 # disk's driver.
+# Its heap is never swapped (K292, the M5 review):
+swap no when the disk is a USB stick, this is its driver: its heap waiting on swap would wait on itself
 when usb
 grant usbstorage.link send receive
 grant usbstorage.ping.rx receive

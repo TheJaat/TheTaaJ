@@ -1,6 +1,8 @@
 # /mnt (J67): the FAT volume on a disk besides the system's - a second
 # disk, or a FAT partition on it, made elsewhere - on J68's FatStore.
 # The same program as fs's request loop, on another store.
+# Its heap is never swapped (K292, the M5 review):
+swap no it unwraps and holds encrypted volumes' keys (keyring.volumes): a key in swap outlives the boot's key in a hibernate image (keyd's reason)
 grant mnt.in receive
 grant mnt.look.in receive
 grant names send

@@ -33,6 +33,8 @@
 # an administrator can turn it on. The run disk (`make run64`) and
 # sshusers64-test's disk are made with it on (tools/put-enabled.sh); an
 # installed system copies no /etc/init/enabled, so it starts off.
+# Its heap is never swapped (K292, the M5 review):
+swap no it holds the host key's use and every connection's session keys: a key in swap outlives the boot's key in a hibernate image (keyd's reason)
 grant names send
 uses net.ssh login.remote keyring.host
 start when-asked

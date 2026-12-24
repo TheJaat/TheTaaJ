@@ -24,6 +24,15 @@
 //!                                  ended (`service kill swapd`), another
 //!                                  8 MiB block - from the swapd started
 //!                                  again - and the first read back
+//!   heapswap zero                  a swap object made with ZERO, this
+//!                                  program its pager: its pages the
+//!                                  kernel's zeros, never asked of the
+//!                                  pager, counted, and given back by
+//!                                  MEMORY_DISCARD (k208-zero-1)
+//!   heapswap limit                 a swap object's pages touched past
+//!                                  this program's limit: it is ended
+//!                                  "out of memory", not left waiting
+//!                                  (supply-limit-1)
 //!
 //! Each turns the heap's switch on (`taaj::heap_from_swap`) unless
 //! `reserve` is said, and says how many of its regions were swap pieces.
@@ -35,6 +44,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use taaj::println;
 
@@ -59,8 +69,10 @@ fn main() -> i64 {
         Some("survive") => survive(number(1, 10)),
         Some("hostile") => hostile(),
         Some("deaf") => deaf(),
+        Some("zero") => zero(),
+        Some("limit") => limit(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | limit");
             2
         }
     }
@@ -223,6 +235,18 @@ fn answered(answer: taaj::Handle) -> Option<(u8, Option<taaj::Handle>)> {
     Some((given.status, (count == 1).then_some(handles[0])))
 }
 
+/// The status of a `Kept` on `answer` (swap 2) within three seconds,
+/// and its two handles; None if none came (or it closed).
+fn answered_kept(answer: taaj::Handle) -> Option<(u8, Option<(taaj::Handle, taaj::Handle)>)> {
+    let mut reply = [0u8; 8];
+    let mut handles = [0u64; 2];
+    let got = taaj::receive_until(answer, &mut reply, &mut handles, taaj::ticks() + 300);
+    let _ = taaj::close(answer);
+    let (n, count) = got.ok()?;
+    let kept = protocols::swap::Kept::decode(&reply[..n])?;
+    Some((kept.status, (count == 2).then_some((handles[0], handles[1]))))
+}
+
 /// Sends `message` with an answer channel first and `more` after it on
 /// `to`: the answer's end, or None if it could not be sent.
 fn ask(to: taaj::Handle, message: &[u8], more: &[taaj::Handle]) -> Option<taaj::Handle> {
@@ -243,18 +267,40 @@ fn alive(service: taaj::Handle) -> bool {
     ask(service, &out[..length], &[]).and_then(answered).is_some_and(|(status, _)| status == 0)
 }
 
-/// A session: (its end, the pager channel's sending end).
+/// A session (HeapSession, swap 2): (its sending end, the pager
+/// channel's sending end) - both made by swapd.
 fn session(service: taaj::Handle) -> Option<(taaj::Handle, taaj::Handle)> {
-    let (ours, theirs) = taaj::channel_create().ok()?;
     let mut out = [0u8; 4];
-    let length = protocols::swap::Heap.encode(&mut out)?;
-    match ask(service, &out[..length], &[theirs]).and_then(answered) {
-        Some((0, Some(pager))) => Some((ours, pager)),
-        _ => {
-            let _ = taaj::close(ours);
-            None
-        }
+    let length = protocols::swap::HeapSession.encode(&mut out)?;
+    match ask(service, &out[..length], &[]).and_then(answered_kept) {
+        Some((0, Some((pager, channel)))) => Some((channel, pager)),
+        _ => None,
     }
+}
+
+/// Swap memory (LiveMemory, swap 2): (the memory, its life's sending
+/// end), or the status refused with.
+fn live_memory(service: taaj::Handle, size: u64) -> Result<(taaj::Handle, taaj::Handle), u8> {
+    let mut out = [0u8; 16];
+    let length = protocols::swap::LiveMemory { size }.encode(&mut out).unwrap_or(0);
+    match ask(service, &out[..length], &[]).and_then(answered_kept) {
+        Some((0, Some(two))) => Ok(two),
+        Some((status, _)) => Err(status),
+        None => Err(u8::MAX),
+    }
+}
+
+/// Whether the session's channel was closed by swapd within three
+/// seconds: a send on its end then says PeerClosed. (This program holds
+/// only a sending end, so it cannot wait for the close.)
+fn closed_by_swapd(channel: taaj::Handle) -> bool {
+    for _ in 0..300 {
+        if taaj::send(channel, &[], &[]) == Err(taaj::Error::PeerClosed) {
+            return true;
+        }
+        taaj::sleep(1);
+    }
+    false
 }
 
 /// A piece of `size` registered on `session` with `key`: its status, and
@@ -296,21 +342,19 @@ fn hostile() -> i64 {
     let served = later.and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0);
     check(served, "a session after one with a message too big");
     // The bad one was ended: its channel closed by swapd.
-    let ended = bad.is_some_and(|(channel, _)| {
-        let mut byte = [0u8; 1];
-        matches!(taaj::receive_until(channel, &mut byte, &mut [], taaj::ticks() + 300), Err(taaj::Error::PeerClosed))
-    });
+    let ended = bad.is_some_and(|(channel, _)| closed_by_swapd(channel));
     check(ended, "the session with a message too big ended");
 
-    // 2. A Memory object's life channel sent two bytes: the object is
-    // given back, and the sessions are still served.
-    let mut out = [0u8; 16];
-    let length = protocols::swap::Memory { size: mib }.encode(&mut out).unwrap_or(0);
-    let (life, life_theirs) = taaj::channel_create().unwrap_or((0, 0));
-    let memory = ask(service, &out[..length], &[life_theirs]).and_then(answered);
-    check(matches!(memory, Some((0, Some(_)))), "swap memory asked for");
-    let _ = taaj::send(life, &[1, 2], &[]);
-    check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after a life channel's message");
+    // 2. LiveMemory, whose object swapd made - counted against swapd, not
+    // the asker - is refused (K289); swap memory is a session's piece
+    // the asker makes (`taaj::swap::Swap`). Sessions still served after.
+    let memory = live_memory(service, mib);
+    if let Ok((memory, life)) = memory {
+        let _ = taaj::close(memory);
+        let _ = taaj::close(life);
+    }
+    check(memory == Err(2), "LiveMemory refused - swap memory counted against swapd, not its asker (K289)");
+    check(session(service).and_then(|later| piece(later, 1, mib)).is_some_and(|(status, _)| status == 0), "a session after LiveMemory refused");
 
     // 3. Pieces of a page, then as many 1 MiB pieces as a session takes:
     // refused past the limits, every one answered.
@@ -344,17 +388,16 @@ fn hostile() -> i64 {
     // 5. Answers nobody waits for: 1100 sessions asked for with the
     // answer's end closed first. None may stay in swapd's table.
     for _ in 0..1100 {
-        let (Ok((answer, answer_theirs)), Ok((ours, theirs))) = (taaj::channel_create(), taaj::channel_create()) else { break };
+        let Ok((answer, answer_theirs)) = taaj::channel_create() else { break };
         let _ = taaj::close(answer);
-        let _ = taaj::close(ours);
         let mut out = [0u8; 4];
-        let length = protocols::swap::Heap.encode(&mut out).unwrap_or(0);
+        let length = protocols::swap::HeapSession.encode(&mut out).unwrap_or(0);
         // Sent for certain: a full channel is tried again a tick later
         // (swapd reads as fast as it can). Not sent, the ends are still
         // heapswap's, and closed.
         let mut sent = false;
         for _ in 0..500 {
-            match taaj::send(service, &out[..length], &[answer_theirs, theirs]) {
+            match taaj::send(service, &out[..length], &[answer_theirs]) {
                 Ok(()) => {
                     sent = true;
                     break;
@@ -365,7 +408,6 @@ fn hostile() -> i64 {
         }
         if !sent {
             let _ = taaj::close(answer_theirs);
-            let _ = taaj::close(theirs);
         }
     }
     check(session(service).is_some(), "a session after 1100 answers nobody waited for");
@@ -382,39 +424,45 @@ fn hostile() -> i64 {
     let _ = taaj::send(service, &[2u8; 9], &eight);
     check(alive(service), "swapd after a request too big and one with eight handles");
 
-    // 7. Sessions and swap memory until swapd says FULL: it must refuse,
-    // not end.
+    // 7. Sessions until swapd says FULL: it must refuse,
+    // not end. Since swapd-port-1 it waits on a port, not on 256 handles
+    // at most: more than the 90 sessions it took before, 256 at most.
     let mut sessions = Vec::new();
     while let Some(one) = session(service) {
         sessions.push(one);
-        if sessions.len() > 200 {
+        if sessions.len() > 300 {
             break;
         }
     }
-    let mut objects = 0;
-    for _ in 0..200 {
-        let (life, theirs) = taaj::channel_create().unwrap_or((0, 0));
-        match ask(service, &out[..length], &[theirs]).and_then(answered) {
-            Some((0, Some(memory))) => {
-                objects += 1;
-                let _ = taaj::close(memory);
-                let _ = life; // kept open, not closed: the object lives
-            }
-            _ => {
-                let _ = taaj::close(life);
-                break;
-            }
-        }
-    }
     let opened = sessions.len();
-    check(opened < 100 && objects <= 64, "sessions and swap memory refused at their limits");
+    check((128..=256).contains(&opened), "sessions refused at their limit");
     check(alive(service), "swapd at its limits");
+
+    // 8. swapd-hostile-1: version 1's Memory and Heap, which handed
+    // swapd an end the asker could keep a copy of and read from under
+    // swapd, are refused; and the ends swapd gives cannot be read.
+    let mut out = [0u8; 16];
+    let length = protocols::swap::Heap.encode(&mut out).unwrap_or(0);
+    let (old_ours, old_theirs) = taaj::channel_create().unwrap_or((0, 0));
+    let old_heap = ask(service, &out[..length], &[old_theirs]).and_then(answered);
+    let _ = taaj::close(old_ours);
+    let length = protocols::swap::Memory { size: mib }.encode(&mut out).unwrap_or(0);
+    let (old_life, old_life_theirs) = taaj::channel_create().unwrap_or((0, 0));
+    let old_memory = ask(service, &out[..length], &[old_life_theirs]).and_then(answered);
+    let _ = taaj::close(old_life);
+    check(matches!(old_heap, Some((2, None))) && matches!(old_memory, Some((2, None))), "version 1's Heap and Memory refused");
+    let unreadable = |end: taaj::Handle| {
+        let mut byte = [0u8; 1];
+        matches!(taaj::receive_until(end, &mut byte, &mut [], taaj::ticks()), Err(taaj::Error::AccessDenied))
+    };
+    let readable_session = sessions.first().is_some_and(|&(channel, pager)| !unreadable(channel) || !unreadable(pager));
+    check(!sessions.is_empty() && !readable_session, "a session's ends, as given, cannot be read");
     for (channel, pager) in sessions {
         let _ = taaj::close(channel);
         let _ = taaj::close(pager);
     }
     println!(
-        "heapswap: hostile: {opened} more sessions then FULL, {objects} swap memory objects then FULL; {}",
+        "heapswap: hostile: {opened} more sessions then FULL, LiveMemory refused; {}",
         if failed.is_empty() { "swapd answered every step and served the others".into() } else { alloc::format!("FAILED: {}", failed.join("; ")) }
     );
     i64::from(!failed.is_empty())
@@ -444,4 +492,144 @@ fn deaf() -> i64 {
         if right && second[0] == 1 { "every page as written" } else { "pages WRONG" }
     );
     i64::from(!(right && (900..=1300).contains(&waited) && waited_again < 100))
+}
+
+/// FILLs the kernel sent `zero`'s object: none, with ZERO.
+static ZERO_FILLS: AtomicU64 = AtomicU64::new(0);
+static ZERO_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A swap object made with ZERO (k208-zero-1), this program its pager:
+/// each page is the kernel's zeros at its first touch - never asked of
+/// the pager - and counted against this program; MEMORY_DISCARD gives a
+/// page's memory back, and the page is zeros again at its next touch.
+/// ZERO without SWAP is refused. A kernel without ZERO asks the pager
+/// for every page: the pager thread answers with zeros, so that such a
+/// kernel fails this by its count, not by a wait.
+fn zero() -> i64 {
+    const PAGES: u64 = 256;
+    let page = taaj::page_size();
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let alone = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::ZERO);
+    if let Ok(memory) = alone {
+        let _ = taaj::close(memory);
+    }
+    let Ok(memory) = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::SWAP | abi::pager::ZERO) else {
+        println!("heapswap: zero: the kernel refused SWAP | ZERO");
+        return 4;
+    };
+    let Ok(pager) = taaj::thread::spawn(move || {
+        let mut message = alloc::vec![0u8; abi::pager::HEADER + page as usize];
+        let zeros = alloc::vec![0u8; page as usize];
+        while !ZERO_DONE.load(Ordering::Relaxed) {
+            if !matches!(taaj::object_wait_until(&[ours], taaj::ticks() + 10), Ok(Some(_))) {
+                continue;
+            }
+            let Ok((n, _)) = taaj::receive(ours, &mut message, &mut []) else { return };
+            if let Some((abi::pager::FILL, _, offset)) = abi::pager::decode(&message[..n]) {
+                ZERO_FILLS.fetch_add(1, Ordering::SeqCst);
+                let _ = taaj::memory_supply(memory, offset, &zeros);
+            }
+        }
+    }) else {
+        return 5;
+    };
+    let Ok(base) = taaj::memory_map(memory, true) else { return 6 };
+    let word = |n: u64| 0x5a5a_0000_0000_0000 | n;
+    let read = |n: u64, at: u64| {
+        // SAFETY: n < PAGES and at < page: inside the mapping, which is
+        // unmapped only at the end.
+        unsafe { (base.add((n * page + at) as usize) as *const u64).read_volatile() }
+    };
+    let before = taaj::memory_used();
+    let mut wrong = 0u64;
+    for n in 0..PAGES {
+        for at in [0, page - 8] {
+            if read(n, at) != 0 {
+                wrong += 1;
+            }
+        }
+    }
+    let touched = (taaj::memory_used() - before) / page;
+    for n in 0..PAGES {
+        for at in [0, page - 8] {
+            // SAFETY: as `read`; the mapping is writable.
+            unsafe { (base.add((n * page + at) as usize) as *mut u64).write_volatile(word(n)) };
+        }
+    }
+    let written = taaj::memory_used();
+    let half = PAGES / 2;
+    let discarded = taaj::memory_discard(base, half * page).is_ok();
+    let dropped = written.saturating_sub(taaj::memory_used()) / page;
+    for n in 0..PAGES {
+        let want = if n < half { 0 } else { word(n) };
+        for at in [0, page - 8] {
+            if read(n, at) != want {
+                wrong += 1;
+            }
+        }
+    }
+    let fills = ZERO_FILLS.load(Ordering::SeqCst);
+    ZERO_DONE.store(true, Ordering::Relaxed);
+    let _ = pager.join();
+    let _ = taaj::memory_unmap(base);
+    let _ = taaj::close(memory);
+    let _ = taaj::close(theirs);
+    let _ = taaj::close(ours);
+    // A page's own count is exact; the mapping's page tables may add a
+    // few to the first touch's.
+    let right = alone.is_err() && fills == 0 && (PAGES..=PAGES + 8).contains(&touched) && discarded && dropped == half && wrong == 0;
+    println!(
+        "heapswap: zero: {PAGES} pages touched, {fills} asked of the pager, {touched} counted; {} of {half} discarded given back; ZERO alone {}; {}",
+        if discarded { alloc::format!("{dropped}") } else { "none (refused)".into() },
+        if alone.is_err() { "refused" } else { "TAKEN" },
+        if wrong == 0 { "every page zeros at its first touch, as written, and zeros again once discarded".into() } else { alloc::format!("{wrong} words WRONG") }
+    );
+    i64::from(!right)
+}
+
+/// Supplies refused at `limit`'s limit, counted by its pager thread.
+static LIMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// A swap object (no ZERO), this program its pager, touched past the
+/// program's own memory limit (supply-limit-1): the pager's answer is
+/// refused, and the toucher must be ended "out of memory" - as at a
+/// first touch of reserved memory - not left waiting for ever for a page
+/// that will not come (k208-1's hang, entry 1136). This program ends so;
+/// the line after the touch is never said.
+fn limit() -> i64 {
+    const PAGES: u64 = 256;
+    let page = taaj::page_size();
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let Ok(memory) = taaj::memory_paged_flags(PAGES * page, theirs, 1, abi::pager::SWAP) else { return 4 };
+    let Ok(_pager) = taaj::thread::spawn(move || {
+        let mut message = alloc::vec![0u8; abi::pager::HEADER + page as usize];
+        let bytes = alloc::vec![0x77u8; page as usize];
+        loop {
+            if !matches!(taaj::object_wait_until(&[ours], taaj::ticks() + 10), Ok(Some(_))) {
+                continue;
+            }
+            let Ok((n, _)) = taaj::receive(ours, &mut message, &mut []) else { return };
+            if let Some((abi::pager::FILL, _, offset)) = abi::pager::decode(&message[..n]) {
+                if taaj::memory_supply(memory, offset, &bytes) == Err(taaj::Error::OutOfMemory) {
+                    LIMIT_REFUSED.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }) else {
+        return 5;
+    };
+    let Ok(base) = taaj::memory_map(memory, false) else { return 6 };
+    // Room for 16 of its pages (and a little for the rest), no more.
+    let limit = taaj::memory_limit(taaj::memory_used() + 16 * page);
+    println!("heapswap: limit: {} KiB, {} KiB used; touching {PAGES} pages of a swap object", limit >> 10, taaj::memory_used() >> 10);
+    let mut sum = 0u64;
+    for n in 0..PAGES {
+        // SAFETY: n < PAGES: inside the mapping, never unmapped.
+        sum += u64::from(unsafe { base.add((n * page) as usize).read_volatile() });
+    }
+    println!(
+        "heapswap: limit: WRONG: {PAGES} pages touched past the limit ({sum}), {} supplies refused",
+        LIMIT_REFUSED.load(Ordering::SeqCst)
+    );
+    1
 }

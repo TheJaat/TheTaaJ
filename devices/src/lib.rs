@@ -216,14 +216,15 @@ pub const DRIVERS: &[Driver] = &[
     // An SD card reader (K220): any interface - "DMA or not" is said
     // again, more precisely, by its capabilities.
     Driver { name: "sdhci", kind: Kind::Disk, dma_pages: SDHCI_DMA_PAGES, matches: Match::PciSubclass(sdhci::CLASS, sdhci::SUBCLASS) },
-    // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
+    // Two queues (16 pages), 32 receive buffers and 64 transmit buffers
+    // of 2048 bytes (16 + 32 pages): user/src/bin/nic.rs, K228 step 1.
     Driver {
         name: "nic",
         kind: Kind::Card,
-        dma_pages: 40,
+        dma_pages: 64,
         matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_NETWORK, virtio::modern::PCI_DEVICE_NETWORK]),
     },
-    Driver { name: "nic", kind: Kind::Card, dma_pages: 40, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
+    Driver { name: "nic", kind: Kind::Card, dma_pages: 64, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
     // Two descriptor rings (a page each), 32 receive and 16 transmit
     // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
     Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },

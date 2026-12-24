@@ -69,9 +69,11 @@
 //! filled with 0xaa and freed ones with 0xdd, so a program that reads
 //! memory it never wrote, or has given back, sees nonsense at once.
 //!
-//! With TAAJ_HEAP=swap, the heap's regions are made of swap (K208,
-//! user/src/allocator.rs): its pages go to /var/swap when memory runs
-//! short - if the program's manifest says `uses swap`.
+//! The heap's regions are made of swap (K208, user/src/allocator.rs; by
+//! default since swap-default-1): its pages go to /var/swap when memory
+//! runs short - if the program was given "swap", as every program is but
+//! those whose manifest says `swap no`. TAAJ_HEAP=reserved in the
+//! environment turns it off; TAAJ_HEAP=swap, as before, on.
 
 use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
@@ -86,6 +88,23 @@ use heap::pieces::{self, Cache, Pieces};
 #[no_mangle]
 pub extern "C" fn __taaj_reserve(size: usize) -> *mut c_void {
     taaj::memory_reserve(size as u64, true).map_or(ptr::null_mut(), |start| start.cast())
+}
+
+/// `__taaj_heap_regions(out)` (K208, for tests such as heapswapc): the
+/// heap's regions so far - `out[0]` swap pieces, `out[1]` reserved
+/// regions, `out[2]` sessions swapd gave. Nothing if `out` is null.
+#[no_mangle]
+pub extern "C" fn __taaj_heap_regions(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let (swap, reserved, sessions) = taaj::heap_regions();
+    // SAFETY: the caller gives three u64s (heapswapc.c's declaration).
+    unsafe {
+        *out = swap;
+        *out.add(1) = reserved;
+        *out.add(2) = sessions;
+    }
 }
 
 /// `__taaj_unmap(start)` (for mmap.c): gives reserved memory back,
@@ -325,6 +344,9 @@ pub(crate) fn note_environment(entry: &[u8]) {
     // paged memory, if the program has "swap" among its names.
     if entry == b"TAAJ_HEAP=swap" {
         taaj::heap_from_swap(true);
+    }
+    if entry == b"TAAJ_HEAP=reserved" {
+        taaj::heap_from_swap(false);
     }
 }
 

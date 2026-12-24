@@ -267,6 +267,10 @@ pub struct Service<'a> {
     /// Its `config-window` lines (K14, device-config-1): windows on PCI
     /// functions' configuration space, sent on `config.windows`.
     pub config_windows: Vec<config::Window<'a>>,
+    /// Whether its heap may be swapped (K208's default, swap-default-1):
+    /// given "swap" among its names - not among `uses`, which also
+    /// orders restarts after a resume. `swap no REASON...` says why not.
+    pub swap: bool,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -404,8 +408,10 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         stop_grace: STOP_GRACE_DEFAULT,
         when_asked: false,
         config_windows: Vec::new(),
+        swap: true,
     };
     let mut program = false;
+    let mut swap_said = false;
     for (line, words) in lines(text) {
         let fail = |what| Error { line, what };
         match words[0] {
@@ -432,6 +438,10 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 }
             }
             "uses" if words.len() > 1 => service.uses.extend_from_slice(&words[1..]),
+            "swap" => {
+                no_swap(&words, &mut swap_said).map_err(fail)?;
+                service.swap = false;
+            }
             "uses" => return Err(fail("uses NAME...")),
             "serves" => service.serves.push(serve(&words).map_err(fail)?),
             "watch" => {
@@ -541,17 +551,44 @@ pub fn init(text: &str) -> Result<Init<'_>, Error> {
     Ok(init)
 }
 
+/// A `swap no REASON...` line (swap-default-1): a heap that may not be
+/// swapped says why, once.
+fn no_swap(words: &[&str], said: &mut bool) -> Result<(), &'static str> {
+    match words {
+        ["swap", "no", _, ..] if !*said => {
+            *said = true;
+            Ok(())
+        }
+        ["swap", "no", _, ..] => Err("a second swap line"),
+        _ => Err("swap no REASON..."),
+    }
+}
+
 /// Reads a program's manifest (K105): the names it is given, each as
-/// (the program's name for it, the registry's).
+/// (the program's name for it, the registry's). A `swap no REASON...`
+/// line is read here too (checked; what it means is `swaps`).
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
+    let mut swap_said = false;
     for (line, words) in lines(text) {
         match words[..] {
             ["uses", name] => uses.push((name, name)),
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
+            ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
     Ok(uses)
 }
+
+/// Whether a program whose manifest is `text` is given "swap" for its
+/// heap (swap-default-1): yes unless it says `swap no REASON...`. Given
+/// by whoever starts it, beside the manifest's names - not one of them,
+/// so a developer's signed list (devsign, K106) need not name it.
+pub fn swaps(text: &str) -> bool {
+    !lines(text).any(|(_, words)| words.first() == Some(&"swap"))
+}
+
+/// The name a heap that may be swapped is given (swap-default-1).
+pub const SWAP_NAME: (&str, &str) = ("swap", "swap");

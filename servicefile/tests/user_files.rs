@@ -78,3 +78,26 @@ fn the_shell_reads_every_manifest() {
         }
     }
 }
+
+/// What must never be swapped says so (K292, the M5 review): the services
+/// on swap's own path - swapd writes through fs to the disk, through usb
+/// and usbstorage when the disk is a stick, keyd and tpmd unlock it, and
+/// those whose heaps are never swapped wait on auditd and settingsd - and
+/// every service and program that holds keys or passphrases, which in swap
+/// would outlive the boot's key in a hibernate image (keyd's reason).
+/// Dropping a line here is a choice to make in this list, not by accident.
+#[test]
+fn what_must_not_swap_says_so() {
+    let services = [
+        "auditd", "disk", "fs", "keyd", "logd", "logind", "memd", "mnt", "power", "registry", "settingsd", "sshd", "swapd", "tpmd", "usb", "usbstorage",
+    ];
+    for name in services {
+        let (_, text) = services::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.service"));
+        let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        assert!(!service.swap, "{name}.service must say `swap no` (K292)");
+    }
+    for name in ["keyring", "mkvol", "ssh", "tfscrypt"] {
+        let (_, text) = manifests::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.manifest"));
+        assert!(!servicefile::swaps(text), "{name}.manifest must say `swap no` (K292)");
+    }
+}

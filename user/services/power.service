@@ -1,5 +1,7 @@
 # Switching off and resetting, when init asks: nobody else can. It is
 # what switches off, so it runs to the end.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no it drives suspend and hibernate, which writes memory out through swap
 when power
 grant power.asked receive send
 grant power.info.rx receive
@@ -34,3 +36,7 @@ uses settings
 config-window isa-bridge 0x60-0x63
 config-window 00:1f.0 0x68-0x6b
 grant config.windows receive
+# The power profile (device-idle-2, K246): one byte on each change -
+# init turns it into the disk drivers' options. Handle 7
+# (devices::power::PROFILE_HANDLE), after config.windows.
+grant power.profile send

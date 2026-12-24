@@ -241,11 +241,9 @@ mod tests {
 
     #[test]
     fn power_reads_the_profile_channel_where_the_service_file_puts_it() {
-        // Not granted yet (init's side, TheJat-WSL's): power sends
-        // nothing - but once it is, the place must be PROFILE_HANDLE.
-        if let Some(place) = grant_place("power", "power.profile") {
-            assert_eq!(place, PROFILE_HANDLE, "power.service's grant power.profile");
-        }
+        // Granted since k246-init-1: the place must be PROFILE_HANDLE.
+        let place = grant_place("power", "power.profile").expect("power.service grants power.profile (k246-init-1)");
+        assert_eq!(place, PROFILE_HANDLE, "power.service's grant power.profile");
     }
 
     #[test]

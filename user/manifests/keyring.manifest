@@ -1,4 +1,6 @@
 # keyring: the keyring (K182) from the shell - unlocked, locked, its kept keys.
+# Its heap is never swapped (K292, the M5 review):
+swap no it reads the passphrase that unlocks the ring: a secret in swap outlives the boot's key in a hibernate image (keyd's reason)
 uses keyring.admin
 # In a user's session (users-4): their own ring, which the log-in unlocked.
 uses keyring
