@@ -239,8 +239,10 @@ const DIRECT_PROBES: usize = 32;
 /// new layout, and no empty screen after an update.) 11
 /// (k270-scrollback-1): the history's rows a look a change, not a cell,
 /// and room for 5000 of them - a terminal started after an update finds
-/// its old grid unlike its own, and starts empty, once.
-pub const LAYOUT: u32 = 0x5447_000B;
+/// its old grid unlike its own, and starts empty, once. 12
+/// (k269-margins-1): the left and right margins (DECSLRM), after the
+/// scrolling region's rows.
+pub const LAYOUT: u32 = 0x5447_000C;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -537,7 +539,19 @@ const SAVED_ORIGIN: u32 = 1 << 16;
 /// (k269-reports-1): xterm saves it as DECSC does, and leaving the
 /// alternate screen sets it back. A mode bit, as SAVED_ORIGIN is.
 const MAIN_ORIGIN: u32 = 1 << 17;
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT | ORIGIN | SHAPE | SAVED_ORIGIN | MAIN_ORIGIN;
+/// Left and right margins on (DECLRMM, `CSI ? 69 h`; k269-margins-1):
+/// `CSI Pl ; Pr s` sets them (DECSLRM) instead of saving the cursor, and
+/// `left` and `right` hold - text wraps, scrolls, and lines and
+/// characters go in and out between them. Off, the margins are the
+/// screen's edges whatever the two words say.
+const MARGINS: u32 = 1 << 18;
+/// A character was just put in the right margin's column (k269-margins-1):
+/// the cursor, one column past it, is about to wrap to the left margin -
+/// as it is at the screen's edge when its column is `columns`. Gone at
+/// any control code or sequence that may move the cursor (SGR does not:
+/// a colour between two characters keeps the wrap, as xterm's).
+const MARGIN_WRAP: u32 = 1 << 19;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR | CURSOR_KEYS | KEYPAD | PASTE | FOCUS | MOUSE_MOTION | INSERT | ORIGIN | SHAPE | SAVED_ORIGIN | MAIN_ORIGIN | MARGINS | MARGIN_WRAP;
 /// Room for the answers to reports asked for (term-6) between two looks
 /// by the terminal: a few dozen bytes each, so a program that asks many
 /// times in one write loses the last ones, not the terminal its memory.
@@ -993,6 +1007,11 @@ pub struct Grid {
     /// The scrolling region (DECSTBM): its first and last rows.
     top: u32,
     bottom: u32,
+    /// The left and right margins (DECSLRM, k269-margins-1): their first
+    /// and last columns. Only while MARGINS is on, and only if they make
+    /// sense (`margins`): left < right < columns.
+    left: u32,
+    right: u32,
     /// ALTERNATE, HIDDEN, NO_WRAP.
     modes: u32,
     /// The cursor saved by ESC 7 or CSI s: column, row, pen.
@@ -1248,6 +1267,8 @@ impl Grid {
             pen: 0,
             top: 0,
             bottom: 0,
+            left: 0,
+            right: 0,
             modes: 0,
             saved: [0; 3],
             escape: GROUND,
@@ -1306,6 +1327,7 @@ impl Grid {
         }
         self.next_entry = 0;
         (self.pen, self.top, self.bottom, self.modes, self.saved) = (0, 0, (rows - 1) as u32, 0, [0; 3]);
+        (self.left, self.right) = (0, (columns - 1) as u32);
         self.replied = 0;
         self.direct = [0; DIRECT_COLOURS];
         self.direct_taken = 0;
@@ -1445,6 +1467,7 @@ impl Grid {
             self.reflow(columns, rows);
             (self.columns, self.rows) = (columns, rows);
             (self.top, self.bottom) = (0, (rows - 1) as u32);
+            self.full_margins();
             self.last = (NOWHERE, NOWHERE);
             return;
         }
@@ -1473,6 +1496,7 @@ impl Grid {
         self.column = self.column.min(columns);
         (self.columns, self.rows) = (columns, rows);
         (self.top, self.bottom) = (0, (rows - 1) as u32);
+        self.full_margins();
         self.last = (NOWHERE, NOWHERE);
     }
 
@@ -1482,6 +1506,11 @@ impl Grid {
     }
 
     pub fn cursor(&self) -> (usize, usize) {
+        // About to wrap at the right margin (k269-margins-1): shown on
+        // the margin's column, as xterm, not one past it outside.
+        if self.modes & MARGIN_WRAP != 0 {
+            return (self.column.min(self.margins().1), self.row);
+        }
         (self.column, self.row)
     }
 
@@ -1599,6 +1628,16 @@ impl Grid {
                 put(b";");
                 put(decimal(bottom, &mut [0; 20]));
                 put(b"r");
+            }
+            // The left and right margins (k269-margins-1): the screen's
+            // edges while DECLRMM is off, as xterm.
+            b"s" => {
+                put(b"\x1bP1$r");
+                let (left, right) = self.margins();
+                put(decimal(left as u64 + 1, &mut [0; 20]));
+                put(b";");
+                put(decimal(right as u64 + 1, &mut [0; 20]));
+                put(b"s");
             }
             _ => put(b"\x1bP0$r"),
         }
@@ -2461,16 +2500,24 @@ impl Grid {
     /// sequence, where a terminal acts on it as anywhere else.
     fn control(&mut self, byte: u8, damage: &mut impl FnMut(Damage)) {
         self.last = (NOWHERE, NOWHERE);
+        // Where a wrap at the right margin was due (k269-margins-1): the
+        // margin's column, for a backspace; and no longer due after a
+        // code that moves the cursor (a bell keeps it, as xterm).
+        if self.modes & MARGIN_WRAP != 0 && matches!(byte, b'\n' | 0x0B | 0x0C | b'\r' | 0x08 | b'\t') {
+            self.column = self.column.min(self.margins().1);
+            self.modes &= !MARGIN_WRAP;
+        }
         match byte {
             // A line's end: to the start of the next (the shell's "\n"
-            // means both, as a terminal's line discipline makes it).
+            // means both, as a terminal's line discipline makes it) - the
+            // left margin's column (k269-margins-1).
             b'\n' => {
-                self.column = 0;
+                self.carriage_return();
                 self.linefeed(damage);
             }
             // Vertical tab: down a line, as xterm.
             0x0B => self.linefeed(damage),
-            b'\r' => self.column = 0,
+            b'\r' => self.carriage_return(),
             0x0C => {
                 // Form feed: a new page - clear, cursor home.
                 for row in 0..self.rows {
@@ -2480,7 +2527,12 @@ impl Grid {
                 (self.column, self.row) = (0, 0);
                 damage(Damage::Scrolled);
             }
-            0x08 => self.column = self.column.saturating_sub(1),
+            // Not left of the left margin from inside the margins
+            // (k269-margins-1), as xterm.
+            0x08 => {
+                let left = self.margins().0;
+                self.column = if self.column == left { left } else { self.column.saturating_sub(1) };
+            }
             // A tab moves the cursor to the next stop, writing nothing
             // (term-25): before, it wrote spaces up to it, which wiped
             // what was there - and curses, told `it#8` by xterm-256color,
@@ -2511,22 +2563,32 @@ impl Grid {
                     b'X' | b'^' | b'_' => self.escape = STRING,
                     b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' | b'%' | b' ' => self.escape = DESIGNATE,
                     b'7' => self.save_cursor(),
-                    b'8' => self.restore_cursor(),
+                    b'8' => {
+                        self.modes &= !MARGIN_WRAP;
+                        self.restore_cursor();
+                    }
                     // The keypad's forms (term-6): application, numeric.
                     b'=' => self.modes |= KEYPAD,
                     b'>' => self.modes &= !KEYPAD,
                     // Index, next line, reverse index.
-                    b'D' => self.linefeed(damage),
-                    b'E' => {
-                        self.column = 0;
+                    b'D' => {
+                        self.modes &= !MARGIN_WRAP;
                         self.linefeed(damage);
                     }
-                    b'M' => self.reverse_index(damage),
+                    b'E' => {
+                        self.carriage_return();
+                        self.linefeed(damage);
+                    }
+                    b'M' => {
+                        self.modes &= !MARGIN_WRAP;
+                        self.reverse_index(damage);
+                    }
                     // A full reset: as new, but for the history.
                     b'c' => {
                         self.leave_alternate();
                         (self.pen, self.modes, self.saved, self.link_open) = (0, 0, [0; 3], 0);
                         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
+                        self.full_margins();
                         self.stops = DEFAULT_STOPS;
                         self.control(0x0C, damage);
                     }
@@ -2701,8 +2763,17 @@ impl Grid {
         // than that, whatever number was sent).
         let n = self.param(0, 1).min(MAX_COLUMNS.max(MAX_ROWS));
         // Moves start from the last column when the cursor is past it,
-        // about to wrap.
-        let column = self.column.min(columns - 1);
+        // about to wrap - at the screen's edge, or at the right margin
+        // (k269-margins-1), whose wrap any sequence but SGR ends.
+        let column = if self.modes & MARGIN_WRAP != 0 { self.column.min(self.margins().1) } else { self.column.min(columns - 1) };
+        if !matches!(last, b'm' | b'b') && self.modes & MARGIN_WRAP != 0 {
+            self.modes &= !MARGIN_WRAP;
+            self.column = column;
+        }
+        let (left, right) = self.margins();
+        // Inside the left and right margins: what lines and characters
+        // going in and out, and moves sideways, keep to (k269-margins-1).
+        let inside = (left..=right).contains(&column);
         // Where the last character was put, for REP (`b`) below.
         let previous = self.last;
         self.last = (NOWHERE, NOWHERE);
@@ -2739,8 +2810,9 @@ impl Grid {
                 let ceiling = if self.row <= bottom { bottom } else { rows - 1 };
                 (self.column, self.row) = (column, (self.row + n).min(ceiling));
             }
-            b'C' | b'a' => self.column = (column + n).min(columns - 1),
-            b'D' => self.column = column.saturating_sub(n),
+            // Not past a margin from inside the margins (k269-margins-1).
+            b'C' | b'a' => self.column = (column + n).min(if column <= right { right } else { columns - 1 }),
+            b'D' => self.column = column.saturating_sub(n).max(if column >= left { left } else { 0 }),
             // Tabs forward and back (CHT, CBT; term-25): xterm-256color's
             // `cbt` is `CSI Z`, which curses uses to move left.
             b'I' => self.column = self.tab_forward(self.column, n),
@@ -2749,7 +2821,7 @@ impl Grid {
                 for _ in 0..n {
                     to = self.stop_before(to);
                 }
-                self.column = to;
+                self.column = if column >= left { to.max(left) } else { to };
             }
             // Tab stops cleared (TBC, term-26): 0 the one at the cursor,
             // 3 every one; other numbers nothing (xterm's).
@@ -2787,16 +2859,24 @@ impl Grid {
                     }
                 }
             }
-            b'E' => (self.column, self.row) = (0, (self.row + n).min(if self.row <= bottom { bottom } else { rows - 1 })),
-            b'F' => (self.column, self.row) = (0, self.row.saturating_sub(n).max(if self.row >= top { top } else { 0 })),
-            b'G' | b'`' => self.column = (n - 1).min(columns - 1),
+            b'E' => {
+                self.row = (self.row + n).min(if self.row <= bottom { bottom } else { rows - 1 });
+                self.carriage_return();
+            }
+            b'F' => {
+                self.row = self.row.saturating_sub(n).max(if self.row >= top { top } else { 0 });
+                self.carriage_return();
+            }
+            // Columns from the left margin in origin mode
+            // (k269-margins-1), as rows from the region's top.
+            b'G' | b'`' => self.column = self.column_named(n),
             // Rows named from the screen's top, or in origin mode
             // (DECOM, term-27) from the scrolling region's, and then kept
             // inside it, as xterm and the VT100: a program that set a
             // region and origin mode moves inside the region as if it
             // were the whole screen.
             b'd' => (self.column, self.row) = (column, self.row_named(n)),
-            b'H' | b'f' => (self.row, self.column) = (self.row_named(self.param(0, 1)), (self.param(1, 1) - 1).min(columns - 1)),
+            b'H' | b'f' => (self.row, self.column) = (self.row_named(self.param(0, 1)), self.column_named(self.param(1, 1))),
             b'J' => {
                 let (from, to) = match self.param(0, 0) {
                     0 => {
@@ -2832,24 +2912,27 @@ impl Grid {
                 self.erase(self.row, from, to);
                 damage(Damage::Scrolled);
             }
-            // Lines in or out at the cursor's, inside the region.
+            // Lines in or out at the cursor's, inside the region - and
+            // between the margins, from inside them (k269-margins-1).
             b'L' | b'M' => {
-                if (top..=bottom).contains(&self.row) {
+                if (top..=bottom).contains(&self.row) && inside {
                     if last == b'L' {
                         self.scroll_down(self.row, bottom, n);
                     } else {
                         self.scroll_up(self.row, bottom, n, false);
                     }
-                    self.column = 0;
+                    self.column = left;
                     damage(Damage::Scrolled);
                 }
             }
+            // Characters in or out: up to the right margin from inside
+            // the margins (k269-margins-1), else the screen's edge.
             b'@' => {
-                self.insert_blanks(column, n);
+                self.insert_blanks(column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'P' => {
-                self.delete_cells(column, n);
+                self.delete_cells(column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'X' => {
@@ -2868,11 +2951,23 @@ impl Grid {
                 let (first, end) = (self.param(0, 1) - 1, self.param(1, rows).min(rows) - 1);
                 if first < end {
                     (self.top, self.bottom) = (first as u32, end as u32);
-                    // Home: the region's top in origin mode (term-27).
-                    (self.column, self.row) = (0, self.row_named(1));
+                    // Home: the region's top in origin mode (term-27),
+                    // and its left margin (k269-margins-1).
+                    (self.column, self.row) = (self.column_named(1), self.row_named(1));
                 }
             }
             b'm' => self.select_graphic_rendition(),
+            // The left and right margins (DECSLRM, k269-margins-1) while
+            // DECLRMM is on - at least two columns, else nothing - and
+            // the cursor home; the saved cursor (SCOSC) while it is off,
+            // as xterm. `CSI s` alone, with DECLRMM on, is the whole width.
+            b's' if self.modes & MARGINS != 0 => {
+                let (first, end) = (self.param(0, 1) - 1, self.param(1, columns).min(columns) - 1);
+                if first < end {
+                    (self.left, self.right) = (first as u32, end as u32);
+                    (self.column, self.row) = (self.column_named(1), self.row_named(1));
+                }
+            }
             b's' => self.save_cursor(),
             b'u' => self.restore_cursor(),
             // Reports (term-6), answered through `take_replies`: the
@@ -2886,8 +2981,8 @@ impl Grid {
                 5 => self.reply(b"\x1b[0n"),
                 6 => {
                     let mut answer = [0u8; 16];
-                    let from = if self.modes & ORIGIN != 0 { top } else { 0 };
-                    let n = report_position(&mut answer, self.row.saturating_sub(from) + 1, column + 1);
+                    let (from, start) = if self.modes & ORIGIN != 0 { (top, left) } else { (0, 0) };
+                    let n = report_position(&mut answer, self.row.saturating_sub(from) + 1, column.saturating_sub(start) + 1);
                     self.reply(&answer[..n]);
                 }
                 _ => {}
@@ -2912,7 +3007,15 @@ impl Grid {
             // home - the region's top-left, or the screen's.
             6 => {
                 flag(&mut self.modes, ORIGIN, set);
-                (self.column, self.row) = (0, self.row_named(1));
+                (self.column, self.row) = (self.column_named(1), self.row_named(1));
+            }
+            // Left and right margins (DECLRMM, k269-margins-1): reset,
+            // they are the screen's edges again, as xterm.
+            69 => {
+                flag(&mut self.modes, MARGINS, set);
+                if !set {
+                    self.full_margins();
+                }
             }
             7 => flag(&mut self.modes, NO_WRAP, !set),
             25 => flag(&mut self.modes, HIDDEN, !set),
@@ -3025,6 +3128,50 @@ impl Grid {
         } else {
             n.min(self.rows - 1)
         }
+    }
+
+    /// The column `n` (from 1) names (k269-margins-1): from the screen's
+    /// left, or in origin mode from the left margin, kept inside the
+    /// margins - as `row_named` with the scrolling region.
+    fn column_named(&self, n: usize) -> usize {
+        let n = n.max(1) - 1;
+        if self.modes & ORIGIN != 0 {
+            let (left, right) = self.margins();
+            left.saturating_add(n).min(right)
+        } else {
+            n.min(self.columns - 1)
+        }
+    }
+
+    /// The left and right margins' columns (k269-margins-1): the screen's
+    /// edges unless DECLRMM is on and the two make sense - a grid adopted
+    /// from memory may hold any numbers.
+    fn margins(&self) -> (usize, usize) {
+        let (left, right) = (self.left as usize, self.right as usize);
+        if self.modes & MARGINS != 0 && left < right && right < self.columns {
+            (left, right)
+        } else {
+            (0, self.columns - 1)
+        }
+    }
+
+    /// Whether margins narrower than the screen are set (k269-margins-1).
+    fn narrowed(&self) -> bool {
+        self.margins() != (0, self.columns - 1)
+    }
+
+    /// The margins the screen's edges (k269-margins-1).
+    fn full_margins(&mut self) {
+        (self.left, self.right) = (0, (self.columns - 1) as u32);
+        self.modes &= !MARGIN_WRAP;
+    }
+
+    /// CR: to the left margin's column (k269-margins-1), or the screen's
+    /// first if the cursor is left of the margin, as xterm.
+    fn carriage_return(&mut self) {
+        self.modes &= !MARGIN_WRAP;
+        let left = self.margins().0;
+        self.column = if self.column >= left { left } else { 0 };
     }
 
     /// DECSC: the cursor's place, the pen, and origin mode (term-27:
@@ -3229,9 +3376,13 @@ impl Grid {
 
     /// Down a line - at the scrolling region's bottom, the region up.
     fn linefeed(&mut self, damage: &mut impl FnMut(Damage)) {
+        // Outside the left and right margins (k269-margins-1), the region
+        // does not scroll: the cursor stays on its last row, as xterm.
         if self.row == self.bottom as usize {
-            self.scroll_up(self.top as usize, self.bottom as usize, 1, true);
-            damage(Damage::Scrolled);
+            if self.column_inside() {
+                self.scroll_up(self.top as usize, self.bottom as usize, 1, true);
+                damage(Damage::Scrolled);
+            }
         } else if self.row + 1 < self.rows {
             self.row += 1;
         }
@@ -3240,8 +3391,10 @@ impl Grid {
     /// Up a line - at the region's top, the region down.
     fn reverse_index(&mut self, damage: &mut impl FnMut(Damage)) {
         if self.row == self.top as usize {
-            self.scroll_down(self.top as usize, self.bottom as usize, 1);
-            damage(Damage::Scrolled);
+            if self.column_inside() {
+                self.scroll_down(self.top as usize, self.bottom as usize, 1);
+                damage(Damage::Scrolled);
+            }
         } else {
             self.row = self.row.saturating_sub(1);
         }
@@ -3256,6 +3409,12 @@ impl Grid {
             return;
         }
         let n = n.min(bottom + 1 - top);
+        // Between the left and right margins only (k269-margins-1): no
+        // line leaves the screen whole, so none goes into the history.
+        if self.narrowed() {
+            self.scroll_columns(top, bottom, n, true);
+            return;
+        }
         if keep && top == 0 && bottom + 1 == self.rows && !self.alternate() {
             for row in 0..n {
                 self.keep_line(row);
@@ -3283,6 +3442,10 @@ impl Grid {
             return;
         }
         let n = n.min(bottom + 1 - top);
+        if self.narrowed() {
+            self.scroll_columns(top, bottom, n, false);
+            return;
+        }
         for row in bottom + 1 - n..=bottom {
             self.free_row(row);
         }
@@ -3291,6 +3454,68 @@ impl Grid {
         self.wrapped.copy_within(top..bottom + 1 - n, top + n);
         self.blank_rows(top, top + n);
         self.moved(top, bottom, n as isize);
+    }
+
+    /// Rows `top..=bottom` up (or down) by `n` (at most their count)
+    /// between the left and right margins only (k269-margins-1), blanks
+    /// in where they leave. A wide character cut by a margin is blank
+    /// (`mend`, and `clear` at the edges); the rows no longer go on into
+    /// the next as a line (`wrapped`), their text having moved apart.
+    fn scroll_columns(&mut self, top: usize, bottom: usize, n: usize, up: bool) {
+        let (left, right) = self.margins();
+        for row in top..=bottom {
+            self.split_wide(row, left);
+            self.split_wide(row, right + 1);
+            self.wrapped[row] = 0;
+        }
+        let (gone, kept) = if up { (top..top + n, top + n..bottom + 1) } else { (bottom + 1 - n..bottom + 1, top..bottom + 1 - n) };
+        for row in gone {
+            for column in left..=right {
+                self.free(self.cells[row][column]);
+            }
+        }
+        let attr = self.erase_attr();
+        // Row by row, in the order that never reads a row already written.
+        let count = kept.len();
+        for k in 0..count {
+            let row = if up { kept.start + k } else { kept.end - 1 - k };
+            let to = if up { row - n } else { row + n };
+            let (cells, attrs) = (self.cells[row], self.attrs[row]);
+            self.cells[to][left..=right].copy_from_slice(&cells[left..=right]);
+            self.attrs[to][left..=right].copy_from_slice(&attrs[left..=right]);
+        }
+        let blank = if up { bottom + 1 - n..bottom + 1 } else { top..top + n };
+        for row in blank {
+            self.cells[row][left..=right].fill(BLANK);
+            self.attrs[row][left..=right].fill(attr);
+        }
+        for row in top..=bottom {
+            self.mend(row);
+        }
+        // The last character put moves with them only if it was between
+        // the margins.
+        if (left..=right).contains(&(self.last.0 as usize)) {
+            self.moved(top, bottom, if up { -(n as isize) } else { n as isize });
+        }
+    }
+
+    /// A wide character across the line between `at - 1` and `at` (a
+    /// margin, or where cells move apart) made blank, both halves, its
+    /// entry freed (k269-margins-1). Nothing if none crosses there.
+    fn split_wide(&mut self, row: usize, at: usize) {
+        if (1..MAX_COLUMNS).contains(&at) && self.cells[row][at] == WIDE && self.cells[row][at - 1] != WIDE {
+            self.free(self.cells[row][at - 1]);
+            self.cells[row][at - 1] = BLANK;
+            self.cells[row][at] = BLANK;
+        }
+    }
+
+    /// Whether the cursor is between the left and right margins
+    /// (k269-margins-1): where a line feed at the region's bottom
+    /// scrolls it.
+    fn column_inside(&self) -> bool {
+        let (left, right) = self.margins();
+        (left..=right).contains(&self.column.min(self.columns - 1)) || self.modes & MARGIN_WRAP != 0
     }
 
     fn blank_rows(&mut self, from: usize, to: usize) {
@@ -3335,13 +3560,15 @@ impl Grid {
     /// The column `n` tab stops right of `column` (term-25): at most the
     /// last one; a cursor past it, about to wrap, stays where it is.
     fn tab_forward(&self, column: usize, n: usize) -> usize {
-        let last = self.columns - 1;
+        // Not past the right margin from inside it (k269-margins-1).
+        let right = self.margins().1;
+        let last = if column <= right { right } else { self.columns - 1 };
         if column >= last {
             return column;
         }
         let mut at = column;
         for _ in 0..n.min(self.columns) {
-            match (at + 1..self.columns).find(|&c| self.stop_at(c)) {
+            match (at + 1..=last).find(|&c| self.stop_at(c)) {
                 Some(stop) => at = stop,
                 // No stop further on: the last column, as a VT100.
                 None => return last,
@@ -3386,14 +3613,22 @@ impl Grid {
         self.modes &= !(INSERT | HIDDEN | NO_WRAP | KEYPAD | CURSOR_KEYS | ORIGIN | SAVED_ORIGIN | SHAPE);
         (self.pen, self.saved) = (0, [0; 3]);
         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
+        // The left and right margins too (k269-margins-1); DECLRMM stays.
+        self.full_margins();
     }
 
-    /// `n` blanks in at `column`, what was there moved right (and off the
-    /// right edge).
-    fn insert_blanks(&mut self, column: usize, n: usize) {
-        let (row, columns) = (self.row, self.columns);
+    /// `n` blanks in at `column`, what was there moved right (and off at
+    /// `columns`: the screen's edge, or one past the right margin,
+    /// k269-margins-1).
+    fn insert_blanks(&mut self, column: usize, n: usize, columns: usize) {
+        let row = self.row;
         let n = n.min(columns - column);
-        self.clear(column, row);
+        // A wide character the cursor is on the second half of is cut;
+        // one that would go off half is blank. The rest move whole, with
+        // their marks (Bugs: `clear` here freed the marks of the
+        // character at the cursor, which moves right and is kept).
+        self.split_wide(row, column);
+        self.split_wide(row, columns - n);
         for c in columns - n..columns {
             self.free(self.cells[row][c]);
         }
@@ -3406,12 +3641,17 @@ impl Grid {
     }
 
     /// `n` cells out at `column`, what was right of them moved left,
-    /// blanks in at the right edge.
-    fn delete_cells(&mut self, column: usize, n: usize) {
-        let (row, columns) = (self.row, self.columns);
+    /// blanks in at `columns` (the screen's edge, or the right margin's,
+    /// k269-margins-1).
+    fn delete_cells(&mut self, column: usize, n: usize, columns: usize) {
+        let row = self.row;
         let n = n.min(columns - column);
         self.clear(column, row);
         self.clear(column + n - 1, row);
+        // One across the right margin is cut (k269-margins-1).
+        if columns < self.columns {
+            self.split_wide(row, columns);
+        }
         for c in column..column + n {
             self.free(self.cells[row][c]);
         }
@@ -3445,16 +3685,25 @@ impl Grid {
             }
             // Nothing to go with: a cell of its own.
         }
+        // Where the line ends (k269-margins-1): one past the right margin
+        // for a cursor inside the margins - or about to wrap at it - else
+        // the screen's edge.
+        let (left, right) = self.margins();
+        let pending = self.modes & MARGIN_WRAP != 0;
+        self.modes &= !MARGIN_WRAP;
+        let edge = if self.column <= right || pending { right + 1 } else { self.columns };
+        // Where a wrap goes on: the left margin's column, at the margin.
+        let start = if edge == right + 1 { left } else { 0 };
         // Not wrapping (7): the last column written over.
         if self.modes & NO_WRAP != 0 {
-            self.column = self.column.min(self.columns.saturating_sub(width.max(1)));
+            self.column = self.column.min(edge.saturating_sub(width.max(1)));
         }
         // Where the row's text ends if it wraps here (term-19): before any
         // blanks a wide character leaves when it does not fit.
         let text_end = self.column;
         // A wide character that would not fit: on the next line.
-        if width == 2 && self.column + 1 >= self.columns && self.columns >= 2 && self.modes & NO_WRAP == 0 {
-            while self.column < self.columns {
+        if width == 2 && self.column + 1 >= edge && edge - start >= 2 && self.modes & NO_WRAP == 0 {
+            while self.column < edge {
                 self.clear(self.column, self.row);
                 self.cells[self.row][self.column] = BLANK;
                 self.attrs[self.row][self.column] = self.pen;
@@ -3462,10 +3711,15 @@ impl Grid {
                 self.column += 1;
             }
         }
-        if self.column >= self.columns {
-            // Wrap: this row goes on in the next (term-19).
-            self.wrapped[self.row] = (text_end.min(self.columns) + 1) as u32;
-            self.column = 0;
+        if self.column >= edge {
+            // Wrap: this row goes on in the next (term-19) - unless the
+            // margins are narrower than the screen (k269-margins-1): then
+            // the text is a column of the screen, not a line of it, and
+            // to the left margin's column of the next row.
+            if edge == self.columns && left == 0 {
+                self.wrapped[self.row] = (text_end.min(self.columns) + 1) as u32;
+            }
+            self.column = start;
             self.linefeed(damage);
         }
         let (column, row) = (self.column, self.row);
@@ -3474,8 +3728,9 @@ impl Grid {
         // redrawn.
         if self.modes & INSERT != 0 {
             let cells = width.max(1);
-            self.insert_blanks(column, cells);
-            for c in column + cells..self.columns {
+            let end = if column <= right { right + 1 } else { self.columns };
+            self.insert_blanks(column, cells.min(end - column), end);
+            for c in column + cells..end {
                 damage(Damage::Cell { column: c, row, character: self.at(c, row) });
             }
         }
@@ -3490,6 +3745,11 @@ impl Grid {
             self.attrs[row][self.column] = self.ink();
             damage(Damage::Cell { column: self.column, row, character: ' ' });
             self.column += 1;
+        }
+        // The right margin's column filled, short of the screen's edge
+        // (k269-margins-1): the next character wraps to the left margin.
+        if self.column == right + 1 && right + 1 < self.columns && column <= right {
+            self.modes |= MARGIN_WRAP;
         }
         self.last = (column as u32, row as u32);
     }
@@ -5545,5 +5805,216 @@ mod tests {
         write(&mut g, "\x1b]52;c;YQ==\x07");
         g.reset(20, 3);
         assert_eq!(g.take_clipboard(), None);
+    }
+    #[test]
+    fn the_left_and_right_margins_bound_text_and_its_wraps() {
+        // k269-margins-1 (K269): DECLRMM (CSI ? 69 h) and DECSLRM (CSI
+        // Pl ; Pr s), as xterm. Text put inside the margins wraps at the
+        // right one to the left one of the next row, and the row is no
+        // line that goes on (reflow must not join a column of text).
+        let mut g = grid(10, 5);
+        write(&mut g, "\x1b[?69h\x1b[3;6s");
+        assert_eq!((g.margins(), g.cursor()), ((2, 5), (0, 0)), "set, and the cursor home");
+        write(&mut g, "\x1b[1;3Habcdefg");
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("  abcd".into(), "  efg".into()));
+        assert_eq!((g.wrapped[0], g.wrapped[1]), (0, 0));
+        // A colour between two characters keeps the wrap that is due.
+        write(&mut g, "\x1b[3;3Hwxyz\x1b[1mQ");
+        assert_eq!((row_text(&g, 2), row_text(&g, 3)), ("  wxyz".into(), "  Q".into()));
+        // Any move ends it: CR, then the next character at the left margin.
+        write(&mut g, "\x1b[5;3Hwxyz\rR");
+        assert_eq!(row_text(&g, 4), "  Rxyz");
+        // Backspace stops at the left margin; from the wrap due, it goes
+        // back from the margin's column.
+        write(&mut g, "\x1b[1;3H\x08\x08");
+        assert_eq!(g.cursor(), (2, 0));
+        write(&mut g, "\x1b[1;3Habcd");
+        assert_eq!(g.cursor(), (5, 0), "the wrap due: shown on the margin's column");
+        write(&mut g, "\x08");
+        assert_eq!(g.cursor(), (4, 0));
+        // Right of the right margin: text goes to the screen's edge.
+        write(&mut g, "\x1b[2;8HAB");
+        assert_eq!(row_text(&g, 1), "  efg  AB");
+        // Fewer than two columns, or the left past the right: nothing.
+        write(&mut g, "\x1b[5;5s");
+        assert_eq!(g.margins(), (2, 5));
+        write(&mut g, "\x1b[7;3s");
+        assert_eq!(g.margins(), (2, 5));
+        // CSI s alone, DECLRMM on: the whole width.
+        write(&mut g, "\x1b[s");
+        assert_eq!(g.margins(), (0, 9));
+        // Setting them homes the cursor: the left margin's column in
+        // origin mode.
+        write(&mut g, "\x1b[3;5H\x1b[4;8s");
+        assert_eq!(g.cursor(), (0, 0));
+        write(&mut g, "\x1b[2;4r\x1b[?6h\x1b[3;5H\x1b[3;6s");
+        assert_eq!(g.cursor(), (2, 1));
+    }
+
+    #[test]
+    fn without_declrmm_csi_s_saves_the_cursor() {
+        // k269-margins-1: DECSLRM only while DECLRMM is on; else CSI s is
+        // SCOSC as before, and the margins are the screen's edges.
+        let mut g = grid(10, 5);
+        write(&mut g, "\x1b[2;3H\x1b[3;6s\x1b[5;5H\x1b[u");
+        assert_eq!((g.cursor(), g.margins()), ((2, 1), (0, 9)), "CSI 3;6 s saved the cursor");
+        // Margins set, then DECLRMM reset: the edges again, and they stay
+        // so when it is set again.
+        write(&mut g, "\x1b[?69h\x1b[3;6s\x1b[?69l");
+        assert_eq!(g.margins(), (0, 9));
+        write(&mut g, "\x1b[?69h");
+        assert_eq!(g.margins(), (0, 9));
+        // The soft reset, the full reset and a resize: the edges.
+        write(&mut g, "\x1b[3;6s\x1b[!p");
+        assert_eq!(g.margins(), (0, 9));
+        write(&mut g, "\x1b[3;6s\x1bc\x1b[?69h");
+        assert_eq!(g.margins(), (0, 9));
+        write(&mut g, "\x1b[3;6s");
+        g.resize(12, 5);
+        assert_eq!(g.margins(), (0, 11), "a new width");
+        write(&mut g, "\x1b[3;6s");
+        g.resize(12, 6);
+        assert_eq!(g.margins(), (0, 11), "new rows only");
+        // A grid from memory with margins that make no sense: the edges.
+        for (left, right) in [(7, 3), (3, 3), (2, 12), (2, 99)] {
+            (g.left, g.right) = (left, right);
+            assert_eq!(g.margins(), (0, 11), "{left}..{right}");
+        }
+        // Sound ones while DECLRMM is off: the edges too.
+        (g.left, g.right) = (2, 5);
+        write(&mut g, "\x1b[?69l");
+        (g.left, g.right) = (2, 5);
+        assert_eq!(g.margins(), (0, 11), "DECLRMM off");
+    }
+
+    /// The rows of a grid as text, for the margins' tests.
+    fn cells_text(g: &Grid) -> Vec<String> {
+        (0..g.size().1).map(|r| (0..g.size().0).map(|c| g.at(c, r)).collect()).collect()
+    }
+
+    fn lettered(columns: usize, rows: usize) -> Box<Grid> {
+        let mut g = grid(columns, rows);
+        let text: Vec<String> = (0..rows).map(|r| (0..columns).map(|c| char::from(b'A' + ((r * columns + c) % 26) as u8)).collect()).collect();
+        write(&mut g, &text.join("\r\n"));
+        g
+    }
+
+    #[test]
+    fn the_margins_scroll_only_what_is_between_them() {
+        // k269-margins-1: a line feed at the region's bottom, SU, SD and
+        // RI move the rows' cells between the margins only; none goes to
+        // the history.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[3;2H\n");
+        assert_eq!(cells_text(&g), ["AHIJEF", "GNOPKL", "M   QR"]);
+        assert_eq!((g.history_len(), g.cursor()), (0, (1, 2)));
+        // Outside the margins at the bottom: no scroll, the cursor stays.
+        write(&mut g, "\x1b[3;6H\x1bD");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("AHIJEF", (5, 2)));
+        // RI at the top, inside: down.
+        write(&mut g, "\x1b[1;3H\x1bM");
+        assert_eq!(cells_text(&g), ["A   EF", "GHIJKL", "MNOPQR"]);
+        // SU and SD.
+        write(&mut g, "\x1b[S");
+        assert_eq!(cells_text(&g), ["AHIJEF", "GNOPKL", "M   QR"]);
+        write(&mut g, "\x1b[2T");
+        assert_eq!(cells_text(&g), ["A   EF", "G   KL", "MHIJQR"]);
+        // With a region too: only its rows.
+        let mut g = lettered(6, 4);
+        write(&mut g, "\x1b[2;3r\x1b[?69h\x1b[2;4s\x1b[S");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GNOPKL", "M   QR", "STUVWX"]);
+    }
+
+    #[test]
+    fn lines_and_characters_go_in_and_out_between_the_margins() {
+        // k269-margins-1: IL and DL from inside the margins move their
+        // columns only, the cursor to the left margin; from outside,
+        // nothing. ICH and DCH stop at the right margin from inside.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;3H\x1b[L");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["A   EF".to_string(), "GBCDKL".into(), "MHIJQR".into()], (1, 0)));
+        write(&mut g, "\x1b[M");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GHIJKL", "M   QR"]);
+        write(&mut g, "\x1b[1;6H\x1b[L");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GHIJKL", "M   QR"], "outside the margins: nothing");
+        write(&mut g, "\x1b[1;1H\x1b[M");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GHIJKL", "M   QR"], "nor left of them");
+        write(&mut g, "\x1b[1;2H\x1b[@");
+        assert_eq!(cells_text(&g)[0], "A BCEF");
+        write(&mut g, "\x1b[2;2H\x1b[P");
+        assert_eq!(cells_text(&g)[1], "GIJ KL");
+        // Outside them, to the screen's edge, as before.
+        write(&mut g, "\x1b[3;5H\x1b[P");
+        assert_eq!(cells_text(&g)[2], "M   R ");
+        // Insert mode: the row moves right up to the margin only.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[4h\x1b[1;2Hx");
+        assert_eq!(cells_text(&g)[0], "AxBCEF");
+        // No wrapping (DECAWM off): the margin's column written over.
+        let mut g = grid(6, 2);
+        write(&mut g, "\x1b[?7l\x1b[?69h\x1b[1;4s\x1b[1;1Habcdef");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor().1), ("abcf  ", 0));
+    }
+
+    #[test]
+    fn origin_mode_counts_columns_from_the_left_margin() {
+        // k269-margins-1: CUP, HVP and CHA name columns from the left
+        // margin in origin mode, kept inside the margins; the place is
+        // reported so. CUF, CUB and tabs stop at the margins from inside.
+        let mut g = grid(10, 5);
+        write(&mut g, "\x1b[?69h\x1b[3;6s\x1b[?6h");
+        assert_eq!(g.cursor(), (2, 0), "home: the left margin");
+        write(&mut g, "\x1b[1;99H");
+        assert_eq!(g.cursor(), (5, 0));
+        write(&mut g, "\x1b[6n");
+        assert_eq!(replies(&mut g), b"\x1b[1;4R");
+        write(&mut g, "\x1b[2G");
+        assert_eq!(g.cursor(), (3, 0));
+        write(&mut g, "\x1b[?6l\x1b[1;4H\x1b[99C");
+        assert_eq!(g.cursor(), (5, 0), "CUF: to the right margin");
+        write(&mut g, "\x1b[99D");
+        assert_eq!(g.cursor(), (2, 0), "CUB: to the left margin");
+        write(&mut g, "\x1b[1;9H\x1b[99C");
+        assert_eq!(g.cursor(), (9, 0), "from outside: to the edge");
+        write(&mut g, "\x1b[1;3H\t");
+        assert_eq!(g.cursor(), (5, 0), "a tab: not past the right margin");
+        write(&mut g, "\x1b[1;6H\x1b[Z");
+        assert_eq!(g.cursor(), (2, 0), "CBT: not past the left margin");
+    }
+
+    #[test]
+    fn decrqss_reports_the_margins() {
+        // k269-margins-1: DCS $ q s ST.
+        let mut g = grid(10, 5);
+        write(&mut g, "\x1bP$qs\x1b\\");
+        assert_eq!(replies(&mut g), b"\x1bP1$r1;10s\x1b\\", "DECLRMM off: the edges");
+        write(&mut g, "\x1b[?69h\x1b[3;6s\x1bP$qs\x1b\\");
+        assert_eq!(replies(&mut g), b"\x1bP1$r3;6s\x1b\\");
+    }
+
+    #[test]
+    fn wide_characters_and_marks_at_the_margins() {
+        // k269-margins-1: a wide character that does not fit before the
+        // right margin goes to the left one on the next row; one cut by
+        // a margin as the rows scroll is blank, both halves.
+        let mut g = grid(6, 3);
+        write(&mut g, "\x1b[?69h\x1b[1;4s\x1b[1;4H中");
+        assert_eq!((g.at(3, 0), g.at(0, 1), g.cell(1, 1)), (' ', '中', Cell::WideTail));
+        let mut g = grid(6, 2);
+        write(&mut g, "\x1b[2;3H中\x1b[?69h\x1b[1;3s\x1b[2;1H\x1b[S");
+        assert_eq!((g.at(2, 0), g.at(2, 1), g.at(3, 1)), (' ', ' ', ' '), "中 across the right margin: cut, blank");
+        // A character with marks moved right by ICH keeps them (Bugs 1).
+        let mut g = grid(6, 1);
+        write(&mut g, "e\u{301}x\x1b[1G\x1b[@");
+        let chars = |g: &Grid, column: usize| g.cell(column, 0).chars().collect::<String>();
+        assert_eq!((chars(&g, 0), chars(&g, 1), chars(&g, 2)), (" ".into(), "e\u{301}".into(), "x".into()));
+        // A wide character pushed half off by ICH: blank, both halves.
+        let mut g = grid(4, 1);
+        write(&mut g, "ab中\x1b[1G\x1b[@");
+        assert_eq!(cells_text(&g)[0], " ab ");
+        // ICH at a wide character's head moves it whole (Bugs 1).
+        let mut g = grid(4, 1);
+        write(&mut g, "中b\x1b[1G\x1b[@");
+        assert_eq!((g.at(1, 0), g.cell(2, 0), g.at(3, 0)), ('中', Cell::WideTail, 'b'));
     }
 }
