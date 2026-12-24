@@ -4621,7 +4621,10 @@ fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
     // keeps the request and its answer on the stack, 16 KiB each, under
     // the reader's own frames - 64 KiB left too little, and one more
     // buffer on that path (the in-place probe) ran this thread past its
-    // stack's end, init killed by a page fault at every boot.
+    // stack's end, init killed by a page fault at every boot. Since
+    // files-heap-1 (K295) those buffers are on the heap
+    // (taaj::message_buffer); the 256 KiB stays until a full test has
+    // shown less is enough.
     match taaj::thread::spawn_with(256 * 1024, move || {
         let said = enabled_text(files);
         let _ = taaj::send(tell, &said, &[]);
