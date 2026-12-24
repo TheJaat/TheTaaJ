@@ -27,7 +27,11 @@
 //!   heapswap zero                  a swap object made with ZERO, this
 //!                                  program its pager: its pages the
 //!                                  kernel's zeros, never asked of the
-//!                                  pager, counted, and given back by
+//!                                  pager; read first, the shared zero
+//!                                  page, not counted (K92); written,
+//!                                  counted, and seen by a thread that
+//!                                  read them first through a second
+//!                                  mapping; given back by
 //!                                  MEMORY_DISCARD (k208-zero-1)
 //!   heapswap limit                 a swap object's pages touched past
 //!                                  this program's limit: it is ended
@@ -497,6 +501,13 @@ fn deaf() -> i64 {
 /// FILLs the kernel sent `zero`'s object: none, with ZERO.
 static ZERO_FILLS: AtomicU64 = AtomicU64::new(0);
 static ZERO_DONE: AtomicBool = AtomicBool::new(false);
+/// `zero`'s reader thread and its main thread, in turn (K92,
+/// k92-objects-1): 1 the reader started, 2 go, 3 it has read every page
+/// first (the zero page), 4 the main thread has written them; then the
+/// words the reader found wrong, plus 5. The reader's start is waited
+/// for before anything is counted: its stack's first touches are not the
+/// reads'.
+static ZERO_STEP: AtomicU64 = AtomicU64::new(0);
 
 /// A swap object made with ZERO (k208-zero-1), this program its pager:
 /// each page is the kernel's zeros at its first touch - never asked of
@@ -505,6 +516,13 @@ static ZERO_DONE: AtomicBool = AtomicBool::new(false);
 /// ZERO without SWAP is refused. A kernel without ZERO asks the pager
 /// for every page: the pager thread answers with zeros, so that such a
 /// kernel fails this by its count, not by a wait.
+///
+/// Read first, a page is the shared zero page (K92, k92-objects-1):
+/// nothing counted but the mapping's page tables. A second mapping, read
+/// first by another thread - on another CPU, if there is one, whose TLB
+/// then holds the zero page - must see every word written through the
+/// first: the first write of each page takes the zero page out of every
+/// mapping of it, and every CPU forgets it.
 fn zero() -> i64 {
     const PAGES: u64 = 256;
     let page = taaj::page_size();
@@ -534,13 +552,64 @@ fn zero() -> i64 {
         return 5;
     };
     let Ok(base) = taaj::memory_map(memory, true) else { return 6 };
+    let Ok(mirror) = taaj::memory_map(memory, false) else { return 7 };
     let word = |n: u64| 0x5a5a_0000_0000_0000 | n;
+    let mirror_at = mirror as usize;
+    let Ok(reader) = taaj::thread::spawn(move || {
+        let mirror = mirror_at as *const u8;
+        let read = |n: u64, at: u64| {
+            // SAFETY: inside the second mapping, unmapped only after this
+            // thread is joined.
+            unsafe { (mirror.add((n * page + at) as usize) as *const u64).read_volatile() }
+        };
+        let wait_for = |step: u64| {
+            while ZERO_STEP.load(Ordering::SeqCst) != step {
+                taaj::yield_now();
+            }
+        };
+        let mut wrong = 0u64;
+        ZERO_STEP.store(1, Ordering::SeqCst);
+        wait_for(2);
+        for n in 0..PAGES {
+            for at in [0, page - 8] {
+                if read(n, at) != 0 {
+                    wrong += 1;
+                }
+            }
+        }
+        ZERO_STEP.store(3, Ordering::SeqCst);
+        wait_for(4);
+        for n in 0..PAGES {
+            for at in [0, page - 8] {
+                if read(n, at) != word(n) {
+                    wrong += 1;
+                }
+            }
+        }
+        ZERO_STEP.store(5 + wrong, Ordering::SeqCst);
+    }) else {
+        return 8;
+    };
     let read = |n: u64, at: u64| {
         // SAFETY: n < PAGES and at < page: inside the mapping, which is
         // unmapped only at the end.
         unsafe { (base.add((n * page + at) as usize) as *const u64).read_volatile() }
     };
+    // Ten seconds at most for the reader: a reader ended by a fault must
+    // fail this step, not hang it.
+    let deadline = taaj::ticks() + 10 * abi::TICKS_PER_SECOND;
+    let wait_for = |step: u64| {
+        while ZERO_STEP.load(Ordering::SeqCst) < step {
+            if taaj::ticks() > deadline {
+                return false;
+            }
+            taaj::yield_now();
+        }
+        true
+    };
+    let started = wait_for(1);
     let before = taaj::memory_used();
+    ZERO_STEP.store(2, Ordering::SeqCst);
     let mut wrong = 0u64;
     for n in 0..PAGES {
         for at in [0, page - 8] {
@@ -549,7 +618,8 @@ fn zero() -> i64 {
             }
         }
     }
-    let touched = (taaj::memory_used() - before) / page;
+    let read_first = started && wait_for(3);
+    let read_counted = (taaj::memory_used() - before) / page;
     for n in 0..PAGES {
         for at in [0, page - 8] {
             // SAFETY: as `read`; the mapping is writable.
@@ -557,6 +627,17 @@ fn zero() -> i64 {
         }
     }
     let written = taaj::memory_used();
+    let touched = (written - before) / page;
+    ZERO_STEP.store(4, Ordering::SeqCst);
+    // The reader's end: its count of wrong words, plus 5. One that never
+    // got there (ended by a fault) is not waited for, and all its words
+    // are counted wrong.
+    let seen_wrong = if read_first && wait_for(5) {
+        reader.join();
+        ZERO_STEP.load(Ordering::SeqCst) - 5
+    } else {
+        4 * PAGES
+    };
     let half = PAGES / 2;
     let discarded = taaj::memory_discard(base, half * page).is_ok();
     let dropped = written.saturating_sub(taaj::memory_used()) / page;
@@ -570,19 +651,22 @@ fn zero() -> i64 {
     }
     let fills = ZERO_FILLS.load(Ordering::SeqCst);
     ZERO_DONE.store(true, Ordering::Relaxed);
-    let _ = pager.join();
+    pager.join();
+    let _ = taaj::memory_unmap(mirror);
     let _ = taaj::memory_unmap(base);
     let _ = taaj::close(memory);
     let _ = taaj::close(theirs);
     let _ = taaj::close(ours);
-    // A page's own count is exact; the mapping's page tables may add a
-    // few to the first touch's.
-    let right = alone.is_err() && fills == 0 && (PAGES..=PAGES + 8).contains(&touched) && discarded && dropped == half && wrong == 0;
+    // A page's own count is exact; the mappings' page tables may add a
+    // few to the first touch's: all of the reads' count (the zero page,
+    // K92), a few of the writes'.
+    let right = alone.is_err() && fills == 0 && read_counted <= 8 && (PAGES..=PAGES + 8).contains(&touched) && discarded && dropped == half && wrong == 0 && seen_wrong == 0;
     println!(
-        "heapswap: zero: {PAGES} pages touched, {fills} asked of the pager, {touched} counted; {} of {half} discarded given back; ZERO alone {}; {}",
+        "heapswap: zero: {PAGES} pages touched, {fills} asked of the pager, {read_counted} counted when read first, {touched} once written; {} of {half} discarded given back; ZERO alone {}; {}; {}",
         if discarded { alloc::format!("{dropped}") } else { "none (refused)".into() },
         if alone.is_err() { "refused" } else { "TAKEN" },
-        if wrong == 0 { "every page zeros at its first touch, as written, and zeros again once discarded".into() } else { alloc::format!("{wrong} words WRONG") }
+        if wrong == 0 { "every page zeros at its first touch, as written, and zeros again once discarded".into() } else { alloc::format!("{wrong} words WRONG") },
+        if seen_wrong == 0 { "a second mapping read first saw every write".into() } else { alloc::format!("a second mapping read first: {seen_wrong} words WRONG") }
     );
     i64::from(!right)
 }
