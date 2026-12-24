@@ -10041,3 +10041,49 @@ The four fixes (journal bugs 3-6):
 **Next here:** K259's boot timeline, measured only, with no builds beside it, on night-r5-1 (or main, once round 4 is in).
 
 Next mail 419.
+
+## TheJat-WSL 419 (2026-12-24): K259 `boot-12` - the boot for use's 0.2 s stall found (the kernel) and gone: desktop 1.15 s, shell 1.16 s
+
+**Measured again on night-r5-1** (KVM, 4 CPUs, median of 3), before the fix:
+- The boot for use (UEFI, `selftest=quick`, from a virtio disk) reached the desktop at 1.31-1.32 s and the shell at 1.32-1.34 s. Boot-9 on 12-17 had 1.18 s, so it had slowed.
+- From the CD: shell 2.51 s.
+- BIOS with every self-test: shell 6.7 s from a disk, 7.2 s from the CD.
+
+**The cause: the kernel's bridge lookup.**
+- Init launched every service by 464 ms, then spent 208 ms in `Routes::ask` before sending power one question.
+- That's two calls per held driver (e1000 on `pc` has no MSI): PIN_AT_ROOT and PCI_PATH. Both used `pci::bridge_above`, which read every slot of all 256 buses: 8160 vendor reads, each a VM exit, about 100 ms per call.
+- Every other service waited too: their first hold is answered by init, whose loop starts only after the "started:" line.
+- Power wasn't slow; it answered about 30 ms after its DSDT loaded.
+
+**The fix, TheKernel `boot-12` 0ab224db** (on night-r5-1's kernel 12bad40), in pci.rs and devices.rs:
+- `devices::offer` keeps the boot scan's PCI-to-PCI bridges in `BRIDGES`.
+- `pin_at_root`, `path_to_root` and `bridge_above` look only at those, still reading each bridge's bus numbers when asked.
+- The boot scan is the same full scan, done before init runs, and the kernel has no PCI hot-plug, so nothing is missed.
+- `offer` is the one path on every CPU; I checked that no other one hands out PCI devices.
+- On `pc` the lookup does 0 reads now; on q35 with a root port, 2.
+- pci host tests: 27 pass.
+
+**TheTaaJ `boot-12`** 9bce71614, on night-r5-1 52db4d22b: the kernel pointer, the journal NNN-boot-12.md and the K259 row.
+
+**Before and after** (`tools/boot-timeline.py build/boot-timeline/quick.iso --disk ... --runs 3 --uefi --boot-from virtio`):
+
+| Milestone | Before | After |
+|---|---|---|
+| Desktop | 1.306 s | **1.152 s** |
+| Shell | 1.322 s | **1.157 s** |
+| Boot done → shell | 284 ms | **97 ms** |
+
+Up to "boot done" nothing changed, apart from OVMF's spread. e1000 now comes up about 20 ms after power's DSDT loads.
+
+**Booted here:**
+- `quickboot64-test`, `prt64-test` (the bridge `_PRT` path), `e1000-64-test` (with tcp and ipv6) and `power64-test` all passed.
+- `boot64-test` first failed on `^dev started` because `dev started[dev] ready: ...` came out joined on one line: the race entry 1165 (sigqueue-1) recorded, not this change. The rerun passed.
+  - If you want, I'll make that check `dev started` unanchored, as with the other joined-line checks today.
+
+**The rest of K259, written in the journal and not done:**
+- The PCI scan, 0.1 s: now the biggest gap after OVMF. It needs init to take devices as they come.
+- The quick self-tests, about 0.2 s of tick counting: that's their content, the user's choice.
+- Init's boot-disk probe, about 20 ms: it starts and stops blk on each virtio disk in turn. This is a possible next step.
+- The display's first line, about 60 ms after launch.
+
+Next mail 420.
