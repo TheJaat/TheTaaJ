@@ -47,4 +47,4 @@ Run on the build machine, the same whatever TheTaaJ runs on: `kernel64-test` (th
 | `deskbench64-test`, `schedbench64-test` | The desktop's and the scheduler's measurements, on emulated AArch64: only that they were measured, as on the PC | `arch` (next) |
 | `users64-test` (until `aarch64-users-test` passes), `logspace64-test` (until `aarch64-logspace-test` passes) | See above | TheJat-WSL |
 
-AArch64-only parts, no PC twin needed: `aarch64-test`, `aarch64-pci-test`, `aarch64-noncoherent-test`, `aarch64-its-test`, `aarch64-smmu-test`, `aarch64-sound-test`, `aarch64-touch-test`, `aarch64-crashrec-test`, `aarch64-secureboot-test`. RISC-V's three (`riscv64-*`) are K169's, not Tier 1.
+AArch64-only parts, no PC twin needed: `aarch64-test`, `aarch64-pci-test`, `aarch64-noncoherent-test`, `aarch64-its-test`, `aarch64-smmu-test`, `aarch64-sound-test`, `aarch64-touch-test`, `aarch64-crashrec-test`, `aarch64-secureboot-test`. RISC-V's parts (`riscv64-*`, `riscv64-noncoherent-test` among them since k206-1) are K169's, not Tier 1.

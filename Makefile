@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3662,6 +3662,17 @@ ifeq ($(HAVE_RV64),yes)
 	$(KERNEL64_DIR)/scripts/riscv64-pci-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
 else
 	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the PCI boot is not run"
+endif
+
+# The same on a board whose PCI bridge's devices do not see the caches
+# (k206-1, K206): the tree's bridge says "dma-noncoherent", the CPU has
+# Svpbmt and Zicbom - NVMe's and the network card's DMA memory uncached,
+# the virtio card's syncs through cbo.clean and cbo.flush.
+riscv64-noncoherent-test: kernel-riscv64 riscv64-disk
+ifeq ($(HAVE_RV64),yes)
+	NONCOHERENT=1 $(KERNEL64_DIR)/scripts/riscv64-pci-test.sh $(KERNEL_RV64_IMAGE) $(RV64_DISK)
+else
+	@echo "qemu-system-riscv64 not found: the RISC-V kernel and disk were made, the non-coherent boot is not run"
 endif
 
 # RISC-V on the network (K169, k169-1): a virtio-net-device in memory,
@@ -8150,6 +8161,7 @@ TEST64_PARTS = \
 	riscv64-test \
 	riscv64-disk-test \
 	riscv64-pci-test \
+	riscv64-noncoherent-test \
 	riscv64-net-test \
 	net64-test \
 	virtio-modern64-test \
