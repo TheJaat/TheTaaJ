@@ -58,6 +58,13 @@ pub struct Sim {
     /// only while started, as QEMU (buffers given before START wait).
     pub plays_per_pause: usize,
     pub active: bool,
+    /// The device plays only at pauses whose time is a multiple of this
+    /// (0: at every pause) - a slow one (virtio-reset-2).
+    pub play_every: u64,
+    /// It says it needs a reset; and the times it was asked, and when
+    /// (virtio-reset-2).
+    pub needs_reset: bool,
+    pub asked: Vec<u64>,
 }
 
 pub fn ok_status() -> [u8; PCM_STATUS] {
@@ -172,13 +179,19 @@ impl Transport for Sim {
 
     fn pause(&mut self) {
         self.time += 1;
-        for _ in 0..if self.active { self.plays_per_pause } else { 0 } {
+        let now = self.play_every == 0 || self.time.is_multiple_of(self.play_every);
+        for _ in 0..if self.active && now { self.plays_per_pause } else { 0 } {
             self.play_one();
         }
     }
 
     fn ticks(&mut self) -> u64 {
         self.time
+    }
+
+    fn gone_wrong(&mut self) -> bool {
+        self.asked.push(self.time);
+        self.needs_reset
     }
 }
 
@@ -298,20 +311,10 @@ fn requests_are_laid_out_as_the_specification_says() {
     assert_eq!(event(&[0, 0x10, 0, 0, 1, 0, 0, 0], 7), None, "not all of it written");
 }
 
-/// Plays `samples` as the program does: feed, and while not all of it
-/// was taken, poll and wait; then drain.
+/// Plays `samples` as the program does: all of it fed (`feed_all`),
+/// then drained.
 fn play(sound: &mut Sound<Sim>, samples: &[u8]) -> Result<(), Failure> {
-    let mut done = 0;
-    let mut waits = 0;
-    while done < samples.len() {
-        done += sound.feed(&samples[done..]);
-        sound.poll()?;
-        if done < samples.len() {
-            sound.transport.pause();
-            waits += 1;
-            assert!(waits < 10_000, "fed for ever");
-        }
-    }
+    sound.feed_all(samples)?;
     sound.drain()
 }
 
@@ -336,6 +339,8 @@ fn a_second_of_sound_is_played_whole_in_order_a_lead_ahead() {
     assert_eq!(codes(&sound.transport)[params..], [code::PCM_SET_PARAMS, code::PCM_PREPARE, code::PCM_START, code::PCM_STOP, code::PCM_RELEASE]);
     assert_eq!(sound.played, 192_000);
     assert_eq!((sound.pending(), sound.dropped, sound.running()), (0, 0, false));
+    // A device that plays: never asked whether it has gone wrong.
+    assert!(sound.transport.asked.is_empty());
 }
 
 #[test]
@@ -608,4 +613,79 @@ fn recording_without_an_input_or_in_a_form_it_does_not_take_is_refused() {
     sound.record(48000, 2, 24).unwrap();
     sound.start(48000, 2, 16).unwrap();
     assert!(sound.recording() && sound.running());
+}
+
+#[test]
+fn a_device_that_stops_is_asked_after_a_second_and_given_up_on_after_two() {
+    // virtio-reset-2: before it, the driver's loop waited for ever here.
+    let mut sim = Sim::qemu();
+    sim.plays_per_pause = 0;
+    let mut sound = Sound::new(sim, 0, 2).expect("found");
+    sound.start(48000, 2, 16).unwrap();
+    let start = sound.transport.time;
+    assert_eq!(sound.feed_all(&tone(100_000)), Err(Failure::Device));
+    assert_eq!(sound.transport.time - start, FEED_WAIT);
+    // Asked at one second, and at two: never before, never more.
+    let asked: Vec<u64> = sound.transport.asked.iter().map(|at| at - start).collect();
+    assert_eq!(asked, std::vec![GONE_WRONG_AFTER, 2 * GONE_WRONG_AFTER]);
+    // What it held is still its: a stop gives it back.
+    assert_eq!(sound.transport.tx.len(), PERIODS);
+    sound.stop();
+    assert!(!sound.running());
+}
+
+#[test]
+fn a_device_that_says_it_needs_a_reset_is_found_broken_at_the_first_ask() {
+    let mut sim = Sim::qemu();
+    sim.plays_per_pause = 0;
+    sim.needs_reset = true;
+    let mut sound = Sound::new(sim, 0, 2).expect("found");
+    sound.start(48000, 2, 16).unwrap();
+    let start = sound.transport.time;
+    assert_eq!(sound.feed_all(&tone(100_000)), Err(Failure::Broken));
+    assert_eq!(sound.transport.time - start, GONE_WRONG_AFTER);
+    assert_eq!(sound.transport.asked.len(), 1);
+    // A drain that fails asks too: Broken, not Device.
+    let mut sim = Sim::qemu();
+    sim.plays_per_pause = 0;
+    let mut sound = Sound::new(sim, 0, 2).expect("found");
+    sound.start(48000, 2, 16).unwrap();
+    sound.feed(&tone(3 * 1920));
+    sound.transport.needs_reset = true;
+    assert_eq!(sound.drain(), Err(Failure::Broken));
+}
+
+#[test]
+fn a_slow_device_that_keeps_playing_is_waited_for_and_each_stretch_counts_alone() {
+    // A buffer back every 1.5 s: each stretch is over GONE_WRONG_AFTER
+    // (asked once, it says no) but under FEED_WAIT, and each buffer back
+    // starts the count again - so all of it is played.
+    let mut sim = Sim::qemu();
+    sim.play_every = 150;
+    let mut sound = Sound::new(sim, 0, 2).expect("found");
+    sound.start(48000, 2, 16).unwrap();
+    let samples = tone(8 * 1920);
+    assert_eq!(sound.feed_all(&samples), Ok(()));
+    assert!(!sound.transport.asked.is_empty());
+    // Each ask a second after the last progress - the buffer back at a
+    // multiple of 150, or the piece taken in its place a tick later: the
+    // count starts again at each, the asks' too.
+    for &at in &sound.transport.asked {
+        assert!((GONE_WRONG_AFTER..=GONE_WRONG_AFTER + 1).contains(&(at % 150)), "asked at {at}: {:?}", sound.transport.asked);
+    }
+    // Every byte taken.
+    assert_eq!(sound.pending() as usize + sound.played as usize, samples.len());
+}
+
+#[test]
+fn a_bad_status_ends_feed_all_at_once_and_nothing_is_fed_for_nothing() {
+    let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
+    sound.start(48000, 2, 16).unwrap();
+    assert_eq!(sound.feed_all(&[]), Ok(()));
+    sound.feed(&tone(3 * 1920));
+    sound.transport.tx.pop_front();
+    sound.transport.played_back.push_back((3, ok_status()));
+    let start = sound.transport.time;
+    assert_eq!(sound.feed_all(&tone(10 * 1920)), Err(Failure::Device));
+    assert_eq!(sound.transport.time, start, "no wait before the failure was seen");
 }

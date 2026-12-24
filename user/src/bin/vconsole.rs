@@ -97,6 +97,26 @@ impl Device {
     }
 }
 
+/// Why this driver gives up on its device.
+#[derive(Clone, Copy)]
+enum Gone {
+    /// It was reset under this driver and would not start again.
+    NotAgain(&'static str),
+    /// It says it needs a reset (virtio-reset-2): it found an error in
+    /// what it was given and stopped its queue. Its status still has
+    /// DRIVER_OK, so before this every buffer stayed with it, each
+    /// message waited three seconds for one and was dropped, and the
+    /// log reached the host no more. Not set up again in place: a
+    /// buffer it refused may be among those it holds.
+    NeedsReset,
+}
+
+impl From<&'static str> for Gone {
+    fn from(why: &'static str) -> Gone {
+        Gone::NotAgain(why)
+    }
+}
+
 /// A buffer in the device's queue, not yet given back: kept to give it
 /// again if the device is reset before it takes it.
 #[derive(Clone, Copy)]
@@ -147,7 +167,7 @@ impl Console {
     /// `bytes` (at most SLOT_SIZE) into a free buffer and the queue; the
     /// device is told later (`notify`), once for the batch. False if no
     /// buffer came free in three seconds: the bytes are dropped.
-    fn put(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
+    fn put(&mut self, bytes: &[u8]) -> Result<bool, Gone> {
         let bytes = &bytes[..bytes.len().min(SLOT_SIZE)];
         if bytes.is_empty() {
             return Ok(true);
@@ -230,8 +250,13 @@ impl Console {
     /// top), it is set up again and given every buffer it had not given
     /// back. One register read when it was not: a VM exit under a
     /// hypervisor, two a batch - against the one a batch's notify costs.
-    fn again_if_reset(&mut self) -> Result<(), &'static str> {
-        if self.device.status() & legacy::DRIVER_OK != 0 {
+    /// The same read says whether it needs a reset (virtio-reset-2).
+    fn again_if_reset(&mut self) -> Result<(), Gone> {
+        let status = self.device.status();
+        if modern::needs_reset(status) {
+            return Err(Gone::NeedsReset);
+        }
+        if status & legacy::DRIVER_OK != 0 {
             return Ok(());
         }
         // What the device gave back before its reset is in the used ring
@@ -246,7 +271,7 @@ impl Console {
         // The same queue as at the start, or the notify register and
         // the buffers' room checked then are not this queue's.
         if given[0] != self.first {
-            return Err("the device came back with another transmit queue");
+            return Err(Gone::NotAgain("the device came back with another transmit queue"));
         }
         // SAFETY: the queue's place, zeroed again by `wanted`, at the
         // address the device was just given.
@@ -394,9 +419,17 @@ fn main() -> i64 {
     let mut said_dropped = 0;
     // Set up again or not at all: the device's queue cannot be trusted,
     // and init starts a driver that ended again.
-    let given_up = |why: &str| {
-        println!("[vconsole] the device was reset and would not start again: {why}");
-        3
+    // One that says it needs a reset ends this driver likewise
+    // (DEVICE_BROKEN, virtio-reset-2): the next one's start resets it.
+    let given_up = |why: Gone| match why {
+        Gone::NotAgain(why) => {
+            println!("[vconsole] the device was reset and would not start again: {why}");
+            3
+        }
+        Gone::NeedsReset => {
+            println!("[vconsole] the device will write nothing more: it says it needs a reset; ending, to be started afresh");
+            taaj::device::DEVICE_BROKEN
+        }
     };
     loop {
         // One message waited for, then every one already there: a batch,
