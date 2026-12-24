@@ -1647,6 +1647,70 @@ impl Grid {
         }
     }
 
+    /// A mode's state as DECRQM reports it (k269-decrqm-1): `private`
+    /// for `CSI ? Ps $ p`, else an ANSI mode (`CSI Ps $ p`). 1 set, 2
+    /// reset, 3 set for good, 4 reset for good, 0 a mode this terminal
+    /// does not know. Every mode `private_mode` and ANSI's `h`/`l`
+    /// change is answered with what it is now; the ANSI ones it never
+    /// changes are answered with what it always does.
+    fn mode_state(&self, mode: u32, private: bool) -> u8 {
+        let on = |bit: u32| if self.modes & bit != 0 { 1 } else { 2 };
+        let off = |bit: u32| if self.modes & bit != 0 { 2 } else { 1 };
+        let tracking = self.modes & (MOUSE_PRESS | MOUSE_DRAG | MOUSE_MOTION);
+        let is = |yes: bool| if yes { 1 } else { 2 };
+        if !private {
+            return match mode {
+                // Keyboard action (KAM): the keyboard is never locked.
+                2 => 4,
+                4 => on(INSERT),
+                // Send/receive (SRM): set is no local echo, and this
+                // terminal never echoes what is typed itself.
+                12 => 3,
+                // Line feed/new line (LNM): a line feed never returns
+                // the carriage here.
+                20 => 4,
+                _ => 0,
+            };
+        }
+        match mode {
+            1 => on(CURSOR_KEYS),
+            6 => on(ORIGIN),
+            7 => off(NO_WRAP),
+            25 => off(HIDDEN),
+            47 | 1047 | 1049 => on(ALTERNATE),
+            69 => on(MARGINS),
+            // Saving the cursor is an action, not a state: as xterm
+            // answers it when nothing is saved for the screen in use.
+            1048 => 2,
+            // One tracking mode at a time (`private_mode`): 1000 is
+            // presses alone, 1002 presses and drags, 1003 any motion.
+            1000 => is(tracking == MOUSE_PRESS),
+            1002 => is(tracking == MOUSE_PRESS | MOUSE_DRAG),
+            1003 => on(MOUSE_MOTION),
+            1004 => on(FOCUS),
+            1006 => on(MOUSE_SGR),
+            2004 => on(PASTE),
+            _ => 0,
+        }
+    }
+
+    /// DECRQM's answer (DECRPM, k269-decrqm-1): `CSI ? Ps ; Pm $ y` for
+    /// a private mode, `CSI Ps ; Pm $ y` for an ANSI one.
+    fn report_mode(&mut self, mode: u32, private: bool) {
+        let mut out = [0u8; 32];
+        let mut n = 0;
+        let mut put = |bytes: &[u8]| {
+            out[n..n + bytes.len()].copy_from_slice(bytes);
+            n += bytes.len();
+        };
+        put(if private { b"\x1b[?" } else { b"\x1b[" });
+        put(decimal(u64::from(mode), &mut [0; 20]));
+        put(b";");
+        put(&[b'0' + self.mode_state(mode, private)]);
+        put(b"$y");
+        self.reply(&out[..n]);
+    }
+
     /// The tab stops' report (DECTABSR, `DCS 2 $ u Pt ST`, k269-reports-1)
     /// to `CSI 2 $ w`: each stop's column from 1, between slashes, within
     /// the screen's width. Not answered if it does not fit the replies'
@@ -2646,6 +2710,10 @@ impl Grid {
                     // The tab stops' report asked (DECTABSR's request,
                     // CSI 2 $ w; k269-reports-1).
                     let stops_asked = plain && self.intermediate == u32::from(b'$') && byte == b'w' && self.params[0] == 2 && self.count == 0;
+                    // A mode's state asked (DECRQM, CSI ? Ps $ p and
+                    // CSI Ps $ p; k269-decrqm-1): the first number only.
+                    let private = self.private == u32::from(b'?');
+                    let mode_asked = self.escape == CSI && (self.private == 0 || private) && self.intermediate == u32::from(b'$') && byte == b'p';
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
@@ -2663,6 +2731,9 @@ impl Grid {
                         }
                         if stops_asked {
                             self.report_stops();
+                        }
+                        if mode_asked {
+                            self.report_mode(self.params[0], private);
                         }
                     }
                 }
@@ -4855,6 +4926,80 @@ mod tests {
         write(&mut g, "\x1bP$qm\x1b[31md");
         assert_eq!((replies(&mut g), g.at(3, 0)), (Vec::new(), 'd'));
         assert!(matches!(g.foreground(g.attr(3, 0)), Colour::Index(1)));
+    }
+
+    #[test]
+    fn a_program_may_ask_a_modes_state_decrqm() {
+        // k269-decrqm-1: DECRQM (CSI ? Ps $ p, CSI Ps $ p), answered
+        // DECRPM (CSI ? Ps ; Pm $ y): 1 set, 2 reset, 3 and 4 for good,
+        // 0 not known - as tmux, vim and notcurses ask before they use a
+        // mode.
+        let mut g = grid(80, 24);
+        let ask = |g: &mut Grid, mode: &str| {
+            write(g, &format!("\x1b[{mode}$p"));
+            String::from_utf8(replies(g)).unwrap()
+        };
+        let state = |g: &mut Grid, mode: u32| {
+            let answer = ask(g, &format!("?{mode}"));
+            let prefix = format!("\x1b[?{mode};");
+            assert!(answer.starts_with(&prefix) && answer.ends_with("$y") && answer.len() == prefix.len() + 3, "{answer:?}");
+            answer.as_bytes()[prefix.len()] - b'0'
+        };
+        // At power-on: wrapping and the cursor shown are set, the rest
+        // reset.
+        let private = [1, 6, 7, 25, 47, 69, 1000, 1002, 1003, 1004, 1006, 1047, 1048, 1049, 2004];
+        let start: Vec<u8> = private.iter().map(|&m| state(&mut g, m)).collect();
+        assert_eq!(start, [2, 2, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
+        // Each one set, then reset, follows (1048 is an action: always 2).
+        for &mode in private.iter().filter(|&&m| m != 1048) {
+            write(&mut g, &format!("\x1b[?{mode}h"));
+            assert_eq!(state(&mut g, mode), 1, "{mode} set");
+            write(&mut g, &format!("\x1b[?{mode}l"));
+            assert_eq!(state(&mut g, mode), 2, "{mode} reset");
+        }
+        // The alternate screen: all three names answer alike.
+        write(&mut g, "\x1b[?1049h");
+        assert_eq!([47, 1047, 1049].map(|m| state(&mut g, m)), [1, 1, 1]);
+        write(&mut g, "\x1b[?1049l");
+        // One mouse tracking mode at a time: setting 1002 replaces 1000.
+        write(&mut g, "\x1b[?1000h");
+        assert_eq!([1000, 1002, 1003].map(|m| state(&mut g, m)), [1, 2, 2]);
+        write(&mut g, "\x1b[?1002h");
+        assert_eq!([1000, 1002, 1003].map(|m| state(&mut g, m)), [2, 1, 2]);
+        write(&mut g, "\x1b[?1003h");
+        assert_eq!([1000, 1002, 1003].map(|m| state(&mut g, m)), [2, 2, 1]);
+        write(&mut g, "\x1b[?1003l");
+        // Not known: 0 (2026, synchronized output, which tmux asks
+        // about; 5, reverse video; 0 and a huge number).
+        assert_eq!(ask(&mut g, "?2026"), "\x1b[?2026;0$y");
+        assert_eq!(ask(&mut g, "?5"), "\x1b[?5;0$y");
+        assert_eq!(ask(&mut g, "?"), "\x1b[?0;0$y");
+        assert_eq!(ask(&mut g, "?4294967295"), "\x1b[?65535;0$y", "numbers stop at 65535");
+        // ANSI modes: insert (4) follows; keyboard lock (2) and new line
+        // (20) are reset for good, send/receive (12) set for good; other
+        // numbers not known.
+        assert_eq!(ask(&mut g, "4"), "\x1b[4;2$y");
+        write(&mut g, "\x1b[4h");
+        assert_eq!(ask(&mut g, "4"), "\x1b[4;1$y");
+        write(&mut g, "\x1b[4l");
+        assert_eq!(ask(&mut g, "4"), "\x1b[4;2$y");
+        assert_eq!((ask(&mut g, "2"), ask(&mut g, "12"), ask(&mut g, "20")), ("\x1b[2;4$y".into(), "\x1b[12;3$y".into(), "\x1b[20;4$y".into()));
+        assert_eq!(ask(&mut g, "7"), "\x1b[7;0$y", "7 is a private mode, not an ANSI one");
+        // Only the first number is answered; another marker, another
+        // intermediate, or another final byte asks nothing.
+        write(&mut g, "\x1b[?25h\x1b[?7l");
+        assert_eq!(ask(&mut g, "?25;7"), "\x1b[?25;1$y");
+        for other in ["\x1b[>25$p", "\x1b[?25!p", "\x1b[?25$q", "\x1b[?25p", "\x1b[?25$\x18p"] {
+            write(&mut g, other);
+            assert_eq!(replies(&mut g), b"", "{other:?}");
+        }
+        // Split anywhere, as a pipe may; nothing shown, the text goes on.
+        let mut g = grid(20, 2);
+        for piece in ["a", "\x1b", "[", "?", "2", "5", "$", "p", "b"] {
+            write(&mut g, piece);
+        }
+        assert_eq!(replies(&mut g), b"\x1b[?25;1$y");
+        assert_eq!((g.at(0, 0), g.at(1, 0), g.at(2, 0)), ('a', 'b', ' '));
     }
 
     #[test]
