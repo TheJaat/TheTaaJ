@@ -92,6 +92,39 @@ Nothing about it was decided before (MaK-WSL 503), so this is the design, follow
   - no `[i2chid]` line.
 - Not booted.
 
+## Coverage (round 4)
+
+Found in the full test of `night-r5-1` (round 4), which merges this branch with M7's others. Written on MaK-WSL, branch `devices-cover-2`.
+
+- **Evidence**: `make coverage` failed with `devices 99.3% 96.7% 2391 100 16 BELOW ITS FLOOR` (tools/coverage-floor: devices 100).
+- **Cause**: 17 lines of `devices/src/i2c_hid.rs` that no host test ran, all ways the firmware can describe a touchpad by halves. The fake SSDT has only a good touchpad and one switched off, so none of these happened:
+  - `find`'s three reasons for leaving a device out: no `I2cSerialBus` in its `_CRS` (and the `find_map` arm for other resources), a 10-bit address, and a `_DSM` that gives no register;
+  - the register given as a buffer of one or two bytes;
+  - `kind`, which names what a bad `_DSM` answered;
+  - a count in `SSCN`/`FMCN` that is not an integer.
+
+  Lines 125 and 145 were reported as uncovered even though they are reached; llvm-cov counts each `match` arm and its guard as a region of its own.
+- **Fix**: tests only, with no change to the code. `odd_tables.rs` gets `touchpads_the_firmware_describes_by_halves`, which builds the firmware byte by byte, as the file's other tests do (new helpers `buffer`, `returning`, `i2c_bus`). One controller has no `_ADR`, an `SSCN` holding a string, and a good `FMCN`. Seven `PNP0C50` devices hang off it:
+  - an I/O port only;
+  - a 10-bit address;
+  - a `_DSM` answering a two-byte buffer, which is taken as register 0x120;
+  - a `_DSM` answering a string;
+  - a `_DSM` answering a package;
+  - a `_DSM` answering a one-byte buffer holding 0;
+  - a `_DSM` answering a `RefOf` the controller.
+
+  The test checks the one touchpad found field by field (no PCI, register 0x120, `standard` None, `fast` as given) and each of the six problem lines word for word.
+- **Proof**: `python3 tools/coverage.py devices` gives `devices 100.0% 97.1% 2391 100`, so every line now runs. Ten hand mutations on the newly covered lines were each caught by the new test:
+  - `if ten_bit` changed to `if false`;
+  - the buffer's high byte dropped;
+  - the buffer's non-zero check removed;
+  - each of `kind`'s three names swapped;
+  - a non-integer count taken as 2;
+  - each of the three problem lines removed or turned into a register of 0.
+
+  All 171 devices tests pass.
+- **Seen on the way, not changed**: a `_DSM` with no `Return` gives Integer 0 here, and `find` takes 0 as the descriptor register. A buffer of zeros is refused, so the two forms of 0 are handled differently. Linux's i2c-hid-acpi also takes any integer. This is left as it is, and the test does not use that form.
+
 ## What is still missing
 
 - **Real hardware**: none of this has met a touchpad. The places most likely to need a fix on the first laptop:
@@ -111,6 +144,7 @@ Not booted.
 
 - Host:
   - `cd hid && cargo test`; `cd devices && cargo test`; `cd servicefile && cargo test`;
+  - `python3 tools/coverage.py devices`: 100% of lines (devices-cover-2);
   - `make idl` leaves no change (protocols/ is as generated);
   - `tools/fuzz.sh run 300 touchpad i2c_hid`.
 - Boots:

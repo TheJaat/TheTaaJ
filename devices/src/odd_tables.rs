@@ -6,7 +6,7 @@
 
 extern crate std;
 
-use crate::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_pstate, acpi_thermal, hibernate};
+use crate::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_pstate, acpi_thermal, hibernate, i2c_hid};
 use alloc::string::String;
 use alloc::vec::Vec;
 use aml::{Host, Interpreter, Object};
@@ -1040,4 +1040,90 @@ fn four_fan_states_across_three_active_levels() {
     // Fine grain over the same three levels: 100 x (levels - index) / levels.
     let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new() };
     assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fine.level(d)), [0, 34, 67, 100]);
+}
+
+fn buffer(bytes: &[u8]) -> Vec<u8> {
+    let mut out = std::vec![0x11];
+    out.extend(sized([int(bytes.len() as u64).as_slice(), bytes].concat()));
+    out
+}
+
+/// `Method (n, args) { Return (value) }`.
+fn returning(n: &str, args: u8, value: Vec<u8>) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([n.as_bytes(), &[args], &[0xA4], &value].concat()));
+    out
+}
+
+/// I2cSerialBusV2 (ADDRESS, ControllerInitiated, 400 kHz, 7- or 10-bit,
+/// CONTROLLER) as the resource template's bytes (ACPI 6.5, 6.4.3.8.2.1).
+fn i2c_bus(address: u16, ten_bit: bool, controller: &str) -> Vec<u8> {
+    let mut d = std::vec![0x8E, 0, 0, 2, 0, 1, 0x02, u8::from(ten_bit), 0, 1, 6, 0];
+    d.extend(400_000u32.to_le_bytes());
+    d.extend(address.to_le_bytes());
+    d.extend(controller.as_bytes());
+    d.push(0);
+    let length = (d.len() - 3) as u16;
+    d[1..3].copy_from_slice(&length.to_le_bytes());
+    d
+}
+
+#[test]
+fn touchpads_the_firmware_describes_by_halves() {
+    // devices-cover-1 (round 4): i2c-hid-1's reasons for leaving a
+    // HID-over-I2C device out, and the _DSM and SSCN answers the fake
+    // SSDT's one good touchpad never gives.
+    let end = [0x79, 0x00];
+    let crs = |parts: &[&[u8]]| name("_CRS", buffer(&[parts.concat().as_slice(), &end].concat()));
+    let pad = |n: &str, resources: Vec<u8>, dsm: Vec<u8>| device(n, &[name("_HID", string("PNP0C50")), resources, returning("_DSM", 4, dsm)]);
+    let seven_bit = i2c_bus(0x2C, false, "\\_SB.I2C2");
+    // An I/O port, no I2cSerialBus.
+    let port = [0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01];
+    let mut aml = firmware(&[
+        // The controller: not on PCI (no _ADR), its SSCN holding a string
+        // where a count goes, its FMCN good.
+        device(
+            "I2C2",
+            &[
+                returning("SSCN", 0, package(&[int(1), string("2"), int(3)])),
+                returning("FMCN", 0, package(&[int(0x6E), int(0xD0), int(0x3E)])),
+            ],
+        ),
+        pad("PADA", crs(&[&port]), int(0x20)),
+        pad("PADB", crs(&[&i2c_bus(0x2C, true, "\\_SB.I2C2")]), int(0x20)),
+        // The register as a buffer of two bytes, as some firmware has it.
+        pad("PADC", crs(&[&port, &seven_bit]), buffer(&[0x20, 0x01])),
+        pad("PADD", crs(&[&seven_bit]), string("0x20")),
+        pad("PADE", crs(&[&seven_bit]), package(&[int(0x20)])),
+        // One byte, but 0: no register.
+        pad("PADF", crs(&[&seven_bit]), buffer(&[0])),
+        // A reference to the controller: neither a number nor data.
+        pad("PADG", crs(&[&seven_bit]), [&[0x71][..], b"I2C2"].concat()),
+    ]);
+    let (found, mut problems) = i2c_hid::find(&mut aml, &mut Nothing);
+    assert_eq!(
+        found,
+        [i2c_hid::Touchpad {
+            path: "\\_SB_.PADC".into(),
+            pci: None,
+            address: 0x2C,
+            speed: 400_000,
+            descriptor_register: 0x120,
+            gpio: None,
+            standard: None,
+            fast: Some((0x6E, 0xD0, 0x3E)),
+        }]
+    );
+    problems.sort();
+    assert_eq!(
+        problems,
+        [
+            "\\_SB_.PADA: no I2cSerialBus in its _CRS",
+            "\\_SB_.PADB: a 10-bit address (0x2c) - not driven",
+            "\\_SB_.PADD: its _DSM gave no HID descriptor register (it answered a string)",
+            "\\_SB_.PADE: its _DSM gave no HID descriptor register (it answered a package)",
+            "\\_SB_.PADF: its _DSM gave no HID descriptor register (it answered a buffer)",
+            "\\_SB_.PADG: its _DSM gave no HID descriptor register (it answered something else)",
+        ]
+    );
 }
