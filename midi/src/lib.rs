@@ -10,8 +10,13 @@
 //!   sound for each of General MIDI's sixteen families (a sine, square,
 //!   triangle, saw or organ wave with an ADSR envelope), velocity, the
 //!   channel's volume, expression and pan, the sustain pedal, pitch
-//!   bend (two semitones either way), and channel 10 as drums - noise
-//!   bursts and pitched thumps, one-shot.
+//!   bend, and channel 10 as drums - noise bursts and pitched thumps,
+//!   one-shot. k242-midi-3: RPN 0 (the bend's range, two semitones
+//!   until set), RPNs 1 and 2 (fine and coarse tuning), vibrato from
+//!   the modulation wheel (CC1), the channel's pressure and a key's
+//!   (aftertouch), and a reverb (Schroeder's: four combs, two
+//!   all-passes) each channel sends to by CC91 - none until a song
+//!   sets it, its tail rung out after the last note (at most 4 s).
 //!
 //! Integer arithmetic only, as the mixer's resampler: the same file
 //! gives the same samples on every machine. No allocation the file

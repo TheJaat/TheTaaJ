@@ -250,6 +250,18 @@ eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 
 pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
 open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
+    midi)
+        # k242-midi-3: a song using what the synthesizer plays - a
+        # program, RPN 0 and 2, the wheel, both pressures, the reverb
+        # send, the pedal, a bend, a drum - in running status too.
+        python3 -I -c '
+import sys
+events = bytes([0, 0xC0, 72, 0, 0xB0, 101, 0, 0, 100, 0, 0, 6, 12, 0, 91, 100, 0, 1, 64, 0, 64, 127,
+                0, 0x90, 69, 100, 0, 72, 90, 10, 0xD0, 80, 10, 0xA0, 69, 60, 20, 0xE0, 0, 0x60,
+                0, 0x99, 36, 120, 0x60, 0x80, 69, 0, 0, 72, 0, 0, 0xB0, 64, 0, 0, 121, 0, 0, 0xFF, 0x2F, 0])
+song = b"MThd" + (6).to_bytes(4, "big") + bytes([0, 0, 0, 1, 0, 96]) + b"MTrk" + len(events).to_bytes(4, "big") + events
+open(sys.argv[1] + "/controls.mid", "wb").write(song)' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
