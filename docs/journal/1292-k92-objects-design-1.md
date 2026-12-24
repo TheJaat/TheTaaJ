@@ -38,7 +38,7 @@ Entry 273 gave reserved memory (a program's own heap and stack) the shared zero 
 
 ## What changed
 
-- `docs/journal/NNN-k92-objects-design-1.md`: this design.
+- `docs/journal/1292-k92-objects-design-1.md`: this design.
 - `docs/items/era-16.md`: K92's row points here.
 
 ## Bugs
