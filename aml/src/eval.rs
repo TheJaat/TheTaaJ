@@ -845,7 +845,9 @@ impl Interpreter {
         let Some(Object::Region(r)) = self.get(region).cloned() else {
             return Err(Error::NotFound(region.to_owned()).into());
         };
-        let mut address = r.offset + offset;
+        // A region near the top of its space, and a field past its end
+        // (aml-fuzz-1: the addition overflowed): refused, not wrapped.
+        let mut address = r.offset.checked_add(offset).ok_or(Error::Type("a field's address past its space"))?;
         if r.space == crate::space::PCI_CONFIG {
             // The device's own configuration: its _ADR, the bus its root
             // bridge's _BBN (0 if none).
@@ -916,10 +918,25 @@ impl Interpreter {
         }
     }
 
+    /// The access units a field spans, first and last; None for a field
+    /// of no bits (aml-fuzz-1: `bits - 1` overflowed), which reads as
+    /// nothing and writes nothing. A field ending past 2^63 bits is no
+    /// field of any region - refused, so that no bit arithmetic below
+    /// can overflow.
+    fn units(field: &Field, width: u64) -> Run<Option<(u64, u64)>> {
+        if field.bits == 0 {
+            return Ok(None);
+        }
+        let end = field.bit.checked_add(field.bits).filter(|end| *end <= 1 << 63).ok_or(Error::Type("a field past any region"))?;
+        Ok(Some((field.bit / width, (end - 1) / width)))
+    }
+
     fn read_field(&mut self, field: &Field, host: &mut dyn Host) -> Run<Object> {
         let width = Self::access_bits(field);
+        let Some((first, last)) = Self::units(field, width)? else {
+            return Ok(self.from_bits(&[], 0, 0));
+        };
         let mut bytes = vec![0u8; field.bits.div_ceil(8) as usize];
-        let (first, last) = (field.bit / width, (field.bit + field.bits - 1) / width);
         for unit in first..=last {
             self.budget = self.budget.checked_sub(1).ok_or(Error::Budget)?;
             let value = self.unit(field, unit * width / 8, width, None, host)?;
@@ -937,7 +954,7 @@ impl Interpreter {
 
     fn write_field(&mut self, field: &Field, value: &[u8], host: &mut dyn Host) -> Run<()> {
         let width = Self::access_bits(field);
-        let (first, last) = (field.bit / width, (field.bit + field.bits - 1) / width);
+        let Some((first, last)) = Self::units(field, width)? else { return Ok(()) };
         for unit in first..=last {
             self.budget = self.budget.checked_sub(1).ok_or(Error::Budget)?;
             let whole = field.bit <= unit * width && field.bit + field.bits >= (unit + 1) * width;
