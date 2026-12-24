@@ -552,3 +552,153 @@ fn the_merge_keeps_the_order_a_stable_sort_gives() {
         assert_eq!(merged, expected, "round {round}");
     }
 }
+
+// k242-midi-3: RPNs (the bend's range, tuning), vibrato from the
+// modulation wheel and pressure, the reverb send.
+
+/// A held pipe (program 72, a sine) on A4 for a second, after `setup`.
+fn a4_after(setup: &[&[u8]]) -> Vec<i16> {
+    let mut events: Vec<(u32, &[u8])> = std::vec![(0, &[0xC0, 72][..])];
+    events.extend(setup.iter().map(|b| (0u32, *b)));
+    events.push((0, &[0x90, 69, 100]));
+    events.push((960, &[0x80, 69, 0]));
+    render(&file(0, 480, &[track(&events)]), RATE, 2 * u64::from(RATE)).unwrap()
+}
+
+#[test]
+fn rpn_0_sets_the_bends_range_and_rpns_1_and_2_tune() {
+    // A full bend up with the range at 12 semitones: an octave.
+    let octave = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 6, 12], &[0xE0, 0x7F, 0x7F]]);
+    let f = frequency(&octave, 4800, 40000);
+    assert!((f - 880.0).abs() < 3.0, "a 12-semitone bend at {f} Hz");
+    // The range in cents too (LSB): 1 semitone and 50 cents, bent down.
+    let down = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 6, 1], &[0xB0, 38, 50], &[0xE0, 0, 0]]);
+    let f = frequency(&down, 4800, 40000);
+    assert!((f - 440.0 / 2f64.powf(1.5 / 12.0)).abs() < 1.5, "150 cents down at {f} Hz");
+    // Coarse tuning (RPN 2) up a fifth; fine tuning (RPN 1) up 50 cents
+    // (14 bits: 8192 + 4096 is 0x60 0x00).
+    let fifth = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 2], &[0xB0, 6, 64 + 7]]);
+    let f = frequency(&fifth, 4800, 40000);
+    assert!((f - 659.26).abs() < 2.0, "a fifth up at {f} Hz");
+    let fine = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 1], &[0xB0, 6, 0x60], &[0xB0, 38, 0]]);
+    let f = frequency(&fine, 4800, 40000);
+    assert!((f - 452.89).abs() < 1.0, "50 cents up at {f} Hz");
+    // The cents first, then the semitones: 150 cents still.
+    let later = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 38, 50], &[0xB0, 6, 1], &[0xE0, 0, 0]]);
+    let f = frequency(&later, 4800, 40000);
+    assert!((f - 440.0 / 2f64.powf(1.5 / 12.0)).abs() < 1.5, "150 cents down at {f} Hz");
+    // Data entry with no RPN chosen, after the null RPN, to an NRPN
+    // chosen after RPN 0, or to an RPN not kept (1/0, whose low 7 bits
+    // are RPN 0's): nothing changes - the bend still two semitones.
+    for setup in [
+        &[&[0xB0u8, 6, 12][..], &[0xE0, 0x7F, 0x7F]][..],
+        &[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 101, 127], &[0xB0, 100, 127], &[0xB0, 6, 12], &[0xE0, 0x7F, 0x7F]],
+        &[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 99, 0], &[0xB0, 98, 0], &[0xB0, 6, 12], &[0xE0, 0x7F, 0x7F]],
+        &[&[0xB0, 101, 1], &[0xB0, 100, 0], &[0xB0, 6, 12], &[0xE0, 0x7F, 0x7F]],
+    ] {
+        let f = frequency(&a4_after(setup), 4800, 40000);
+        assert!((f - 493.88).abs() < 2.0, "two semitones, at {f} Hz");
+    }
+    // Reset all controllers leaves the range set (and the bend at 0),
+    // and forgets the RPN chosen.
+    let kept = a4_after(&[&[0xB0, 101, 0], &[0xB0, 100, 0], &[0xB0, 6, 12], &[0xB0, 121, 0], &[0xB0, 6, 2], &[0xE0, 0x7F, 0x7F]]);
+    let f = frequency(&kept, 4800, 40000);
+    assert!((f - 880.0).abs() < 3.0, "still a 12-semitone range at {f} Hz");
+    // Set while the note sounds: it moves at once.
+    let bytes = file(0, 480, &[track(&[(0, &[0xC0, 72]), (0, &[0xE0, 0x7F, 0x7F]), (0, &[0x90, 69, 100]), (480, &[0xB0, 101, 0]), (0, &[0xB0, 100, 0]), (0, &[0xB0, 6, 12]), (480, &[0x80, 69, 0])])]);
+    let samples = render(&bytes, RATE, 2 * u64::from(RATE)).unwrap();
+    assert!((frequency(&samples, 2400, 22000) - 493.88).abs() < 2.0);
+    assert!((frequency(&samples, 26400, 46000) - 880.0).abs() < 3.0);
+}
+
+/// The shortest and longest periods (frames between rising zero
+/// crossings) of the left channel over `from..to`.
+fn periods(samples: &[i16], from: usize, to: usize) -> (usize, usize) {
+    let left: Vec<i16> = samples.chunks(2).map(|f| f[0]).collect();
+    let crossings: Vec<usize> = (from + 1..to).filter(|&n| left[n - 1] < 0 && left[n] >= 0).collect();
+    let gaps: Vec<usize> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
+    (*gaps.iter().min().unwrap(), *gaps.iter().max().unwrap())
+}
+
+#[test]
+fn the_modulation_wheel_and_pressure_bring_vibrato() {
+    // Plain: every period of 440 Hz at 48 kHz is 109 or 110 frames.
+    let (short, long) = periods(&a4_after(&[]), 4800, 40000);
+    assert!(long - short <= 1, "steady: {short}..{long}");
+    // The wheel at 127: 50 cents either way, about 3% - 106 to 113.
+    for setup in [&[0xB0u8, 1, 127][..], &[0xD0, 127], &[0xA0, 69, 127]] {
+        // (A key's pressure is sent after its note on, to find its voice.)
+        let samples = if setup[0] == 0xA0 {
+            render(&file(0, 480, &[track(&[(0, &[0xC0, 72]), (0, &[0x90, 69, 100]), (0, setup), (960, &[0x80, 69, 0])])]), RATE, 2 * u64::from(RATE)).unwrap()
+        } else {
+            a4_after(&[setup])
+        };
+        let (short, long) = periods(&samples, 4800, 40000);
+        assert!(short <= 107 && long >= 112, "vibrato from {setup:?}: {short}..{long}");
+        // About A4 still, on average.
+        let f = frequency(&samples, 4800, 40000);
+        assert!((f - 440.0).abs() < 2.0, "{f} Hz");
+    }
+    // A pressure on another key: no vibrato on this one.
+    let other = render(&file(0, 480, &[track(&[(0, &[0xC0, 72]), (0, &[0x90, 69, 100]), (0, &[0xA0, 70, 127]), (960, &[0x80, 69, 0])])]), RATE, 2 * u64::from(RATE)).unwrap();
+    let (short, long) = periods(&other, 4800, 40000);
+    assert!(long - short <= 1);
+    // Reset all controllers ends it - a key's pressure too.
+    let reset = a4_after(&[&[0xB0, 1, 127], &[0xD0, 127], &[0xB0, 121, 0]]);
+    let (short, long) = periods(&reset, 4800, 40000);
+    assert!(long - short <= 1);
+    let reset = render(&file(0, 480, &[track(&[(0, &[0xC0, 72]), (0, &[0x90, 69, 100]), (0, &[0xA0, 69, 127]), (0, &[0xB0, 121, 0]), (960, &[0x80, 69, 0])])]), RATE, 2 * u64::from(RATE)).unwrap();
+    let (short, long) = periods(&reset, 4800, 40000);
+    assert!(long - short <= 1, "a key's pressure kept after the reset: {short}..{long}");
+    // Drums are not wobbled: the kick the same with the wheel.
+    let kick = |wheel: u8| render(&file(0, 480, &[track(&[(0, &[0xB9, 1, wheel]), (0, &[0x99, 36, 120])])]), RATE, u64::from(RATE)).unwrap();
+    assert_eq!(kick(0), kick(127));
+}
+
+#[test]
+fn the_reverb_send_rings_after_the_note_and_then_ends() {
+    // A short organ note (a 60 ms release), dry and with the send.
+    let note = |send: Option<u8>| {
+        let mut events: Vec<(u32, Vec<u8>)> = std::vec![(0, std::vec![0xC0, 16])];
+        if let Some(send) = send {
+            events.push((0, std::vec![0xB0, 91, send]));
+        }
+        events.push((0, std::vec![0x90, 69, 100]));
+        events.push((240, std::vec![0x80, 69, 0]));
+        let events: Vec<(u32, &[u8])> = events.iter().map(|(d, b)| (*d, b.as_slice())).collect();
+        render(&file(0, 480, &[track(&events)]), RATE, 10 * u64::from(RATE)).unwrap()
+    };
+    let dry = note(None);
+    // A send of 0 is dry: the same samples (no reverb made).
+    assert_eq!(note(Some(0)), dry);
+    let wet = note(Some(127));
+    let (dry_frames, wet_frames) = (dry.len() / 2, wet.len() / 2);
+    // The note is a quarter second, its release 60 ms: dry, it ends by
+    // then (the render runs on to its buffer's end, at most 4096 more).
+    assert!(dry_frames < 12_000 + 3000 + 4096, "{dry_frames}");
+    // Wet, it rings on past the dry end, then stops - within the tail's
+    // bound, not at the limit.
+    assert!(wet_frames > dry_frames + 4800, "the tail: {wet_frames} frames, dry {dry_frames}");
+    // It dies away by itself, well before the 4 s bound (some 1.6 s:
+    // a feedback loop rounding toward minus infinity rang to the bound).
+    assert!(wet_frames < 15_000 + 3 * 48_000, "{wet_frames}");
+    // A smaller send, a quieter tail.
+    let low = note(Some(30));
+    assert!(loudness(&low, 15_000, 20_000) * 2.0 < loudness(&wet, 15_000, 20_000));
+    assert!(loudness(&wet, 15_000, 20_000) > 20.0, "heard after the note: {}", loudness(&wet, 15_000, 20_000));
+    // While the note sounds, the wet one is louder (the echoes added),
+    // and the two sides differ.
+    let left: Vec<i16> = wet.chunks(2).map(|f| f[0]).collect();
+    let right: Vec<i16> = wet.chunks(2).map(|f| f[1]).collect();
+    assert_ne!(left[15_000..20_000], right[15_000..20_000]);
+    // The same file, the same samples.
+    assert_eq!(note(Some(127)), wet);
+}
+
+#[test]
+fn pressure_events_are_read() {
+    // The channel's pressure, a key's, and a key's again by running status.
+    let bytes = file(0, 480, &[track(&[(0, &[0xD3, 90]), (10, &[0xA3, 60, 70]), (0, &[45, 5])])]);
+    let kinds: Vec<Kind> = smf::read(&bytes).unwrap().events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, std::vec![Kind::Pressure(3, 90), Kind::KeyPressure(3, 60, 70), Kind::KeyPressure(3, 45, 5)]);
+}

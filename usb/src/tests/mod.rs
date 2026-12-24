@@ -1204,7 +1204,7 @@ fn a_speaker_is_set_up_and_played_to() {
     let attached = device::attach(&mut controller, 1).expect("enumerated");
     let playing = attached.speaker.expect("a speaker set up");
     assert_eq!(attached.speaker_problem, None);
-    assert_eq!((playing.dci, playing.rate), (2, 48_000));
+    assert_eq!((playing.dci, playing.rate, playing.feedback_dci), (2, 48_000, 0), "QEMU's has no feedback");
     assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&1), "interface 1 in alternate 1");
     // QEMU's says it takes no SET_CUR of its rate: none asked.
     assert!(!sim.0.borrow().devices[n].requests.iter().any(|r| r.request_type == 0x22));
@@ -1226,6 +1226,83 @@ fn a_speaker_is_set_up_and_played_to() {
     let s = sim.0.borrow();
     assert_eq!(s.devices[n].packets, std::vec![192; 400]);
     assert!(s.devices[n].played.as_ref().unwrap() == &sent, "every byte, in order");
+}
+
+/// k240-uac2-1: a UAC2 DAC at high speed is set up - configured, its
+/// clock asked for its rates (RANGE) and set to 48 kHz (CUR, four
+/// bytes) before its streaming setting (16 bits: alternate 2) - and
+/// plays a batch of 125 us packets; a clock that answers no RANGE is
+/// read with CUR and played at that rate (set to it, as it is
+/// programmable); a clock that says no rate is no speaker.
+#[test]
+fn a_uac2_speaker_is_set_up_by_its_clock() {
+    let sim = Sim::new(4, 2);
+    let n = sim.plug(1, make::uac2_speaker());
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    let playing = attached.speaker.expect("a speaker set up");
+    assert_eq!(attached.speaker_problem, None);
+    assert_eq!((playing.rate, playing.speaker.version, playing.speaker.alternate), (48_000, 2, 2));
+    {
+        let s = sim.0.borrow();
+        let d = &s.devices[n];
+        assert_eq!(d.clock_set, Some(48_000));
+        assert_eq!(d.alternates.get(&1), Some(&2));
+        let asked: Vec<(u8, u8)> = d.requests.iter().map(|r| (r.request_type, r.request)).filter(|r| r.0 & 0x60 == 0x20).collect();
+        assert_eq!(asked, std::vec![(0xA1, 2), (0x21, 1)], "RANGE, then CUR set; no endpoint SET_CUR");
+    }
+    let _ = events(&mut controller);
+    // Eight packets of six frames (24 bytes) each: a millisecond.
+    let bytes: Vec<u8> = (0..8 * 24).map(|i| i as u8).collect();
+    controller_write(&sim, layout::STORAGE_DATA, &bytes);
+    let last = controller.queue_isoch(attached.slot, playing.dci, PHYSICAL + layout::STORAGE_DATA as u64, &[24; 8]).unwrap();
+    assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb: last, code: 1, remaining: 0, slot: attached.slot, endpoint: playing.dci }]);
+    assert!(sim.0.borrow().devices[n].played.as_ref().unwrap() == &bytes);
+    // Its feedback endpoint (k240-feedback-1), IN 0x81: DCI 3, with the
+    // OUT one; read once, it says 6 frames a microframe in 16.16.
+    assert_eq!(playing.feedback_dci, 3);
+    let trb = controller.queue_feedback(attached.slot, 3, 4).unwrap();
+    assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb, code: 1, remaining: 0, slot: attached.slot, endpoint: 3 }]);
+    assert_eq!(controller.feedback(attached.slot, 4), &(6u32 << 16).to_le_bytes());
+    assert_eq!(crate::audio::feedback_rate(controller.feedback(attached.slot, 4), true, 48_000), Some(48_000_000));
+    assert_eq!(sim.0.borrow().devices[n].feedback_reads, 1);
+    // A read of an OUT endpoint is refused, and so is a feedback
+    // endpoint that is not IN.
+    assert!(controller.queue_feedback(attached.slot, 2, 4).is_err());
+    assert_eq!(controller.configure_isoch(attached.slot, (0x01, 32, 1), Some((0x02, 4, 4))), Err("a feedback endpoint that is not IN"));
+
+    // No RANGE: CUR read - 44.1 kHz, the one rate.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    dac.clock_ranges = None;
+    let n = sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let playing = device::attach(&mut controller, 1).expect("enumerated").speaker.expect("a speaker set up");
+    assert_eq!(playing.rate, 44_100);
+    assert_eq!(sim.0.borrow().devices[n].clock_set, Some(44_100), "a programmable clock is set to the rate it said");
+
+    // A clock with no rate at all: not a speaker, said why.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    dac.clock_ranges = Some(crate::audio::tests::range_answer(&[]));
+    dac.clock_rate = 0;
+    sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let attached = device::attach(&mut controller, 1).expect("enumerated");
+    assert!(attached.speaker.is_none());
+    assert_eq!(attached.speaker_problem, Some("its clock said no rate"));
+
+    // A fixed clock: its rates asked, its rate not set.
+    let sim = Sim::new(4, 2);
+    let mut dac = make::uac2_speaker();
+    let at = dac.config.windows(4).position(|w| w == [8, 0x24, 0x0A, 0x29]).unwrap();
+    dac.config[at + 4] = 0x01; // internal fixed
+    dac.config[at + 5] = 0x05; // its frequency read only, its validity read
+    let n = sim.plug(1, dac);
+    let mut controller = start(&sim).unwrap();
+    let playing = device::attach(&mut controller, 1).expect("enumerated").speaker.expect("a speaker set up");
+    assert_eq!(playing.rate, 48_000);
+    assert_eq!(sim.0.borrow().devices[n].clock_set, None, "a fixed clock is not set");
 }
 
 fn controller_write(sim: &Sim, at: usize, bytes: &[u8]) {

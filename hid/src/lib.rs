@@ -27,17 +27,21 @@
 //! so none of this has a boot test; the parsing is checked against
 //! descriptors as real touchpads give them.
 //!
-//! Not yet (written as "left" in the journal entry): reading the ACPI
-//! namespace's `_CRS` and `_DSM` for the device's address and descriptor
-//! register (TheTaaJ's AML interpreter reads only `_S5` today), the
-//! GPIO interrupt the touchpad raises (on the chipset's GPIO controller,
-//! another driver), and the program that drives a touchpad.
+//! Since i2c-hid-1: `touchpad`, a precision touchpad's fingers as a
+//! mouse's motion, wheel and clicks, and its Input Mode feature report;
+//! `designware::lpss`, Intel's Serial IO controllers by PCI ID with
+//! their clocks, and counts given by the firmware (`SSCN`/`FMCN`). The
+//! namespace's part is devices::i2c_hid, run by power; the program that
+//! drives a touchpad is user/src/bin/i2chid.rs. Still not: the GPIO
+//! interrupt the touchpad raises (on the chipset's GPIO controller,
+//! another driver) - the driver polls.
 
 #![cfg_attr(not(test), no_std)]
 
 pub mod designware;
 pub mod i2c;
 pub mod report;
+pub mod touchpad;
 
 #[cfg(test)]
 mod tests;

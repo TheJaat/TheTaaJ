@@ -35,6 +35,9 @@ ssh = { path = "../ssh" }
 # The SSH session's terminal (pty-1): the client's bytes, the screen's messages.
 input = { path = "../input" }
 abi = { path = "../kernel/abi" }
+# The power service's battery reading (battery-trip-1): the firmware's AML.
+aml = { path = "../aml" }
+devices = { path = "../devices" }
 # virtio-net's merged receive buffers (K228 step 3).
 virtio = { path = "../virtio" }
 

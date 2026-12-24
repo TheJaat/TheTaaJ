@@ -199,6 +199,11 @@ pub enum Message {
     Iso { seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8 },
     /// The answer to the request `seq`: the bytes moved, or why not.
     Done { seq: u32, result: Result<u32, Failure> },
+    /// usbaudio's (k240-feedback-1): the rate the speaker in `slot`
+    /// wants, as its feedback endpoint last said, in thousandths of a
+    /// frame a second - within an eighth of the rate it plays
+    /// (`audio::feedback_rate`; checked again where it is taken).
+    Feedback { slot: u8, millihertz: u32 },
     /// usbserial's: `length` bytes out of the adapter in `slot` (one bulk
     /// OUT, from the bus driver's own memory - no buffer is shared).
     SerialOut { seq: u32, slot: u8, length: u8, data: [u8; SERIAL_OUT_MAX] },
@@ -256,6 +261,9 @@ const DUMP: u8 = 18;
 const LEND: u8 = 19;
 const BULK_LENT: u8 = 20;
 const UNLEND: u8 = 21;
+// k240-feedback-1: no branch on origin numbered a message 22 when this
+// was (2026-12-23).
+const FEEDBACK: u8 = 22;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -320,6 +328,7 @@ impl Message {
             | Message::BulkLent { slot, .. }
             | Message::Unlend { slot, .. }
             | Message::Iso { slot, .. }
+            | Message::Feedback { slot, .. }
             | Message::SerialOut { slot, .. }
             | Message::NetIn { slot, .. }
             | Message::NetOut { slot, .. }
@@ -530,6 +539,11 @@ impl Message {
                 put.u32(frames);
                 put.u8(frame);
                 put.u8(packets);
+            }
+            Message::Feedback { slot, millihertz } => {
+                put.u8(FEEDBACK);
+                put.u8(slot);
+                put.u32(millihertz);
             }
             Message::ClearStall { seq, slot, dci } => {
                 put.u8(CLEAR_STALL);
@@ -747,6 +761,7 @@ impl Message {
                 packets: *b.get(16)?,
             },
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
+            FEEDBACK => Message::Feedback { slot: *b.get(1)?, millihertz: u32_at(b, 2)? },
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
             LEND => Message::Lend {
                 seq: u32_at(b, 1)?,
@@ -900,6 +915,7 @@ mod tests {
             Message::Attached(device(What::Serial { pipes, flavour: crate::serial::Flavour::CdcAcm, packet: 512 })),
             Message::Attached(device(What::Speaker(sound()))),
             Message::Iso { seq: 77, slot: 7, dci: 2, at: 0x3000, frames: 240, frame: 4, packets: 5 },
+            Message::Feedback { slot: 7, millihertz: 48_008_056 },
             Message::Detached { slot: 7 },
             Message::NetDropped { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },

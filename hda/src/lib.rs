@@ -122,6 +122,20 @@ pub mod verb {
     /// line in.
     pub const PIN_IN: u32 = 0x20;
     pub const SET_EAPD: u32 = 0x70C;
+    /// EAPD's bit in SET_EAPD's payload (bit 1: the external amplifier
+    /// powered; bit 0 is BTL, bit 2 L-R swap).
+    pub const EAPD: u8 = 0x02;
+    /// The function group's subsystem id (K241, k241-codecs-1): the
+    /// PC maker's, as its BIOS wrote it - 32 bits, like PCI's.
+    pub const GET_SUBSYSTEM_ID: u32 = 0xF20;
+    /// The function group's GPIO lines (K241): which are used, which
+    /// are outputs, and what they say - an external amplifier's enable
+    /// on some machines.
+    pub const SET_GPIO_DATA: u32 = 0x715;
+    pub const SET_GPIO_MASK: u32 = 0x716;
+    pub const SET_GPIO_DIRECTION: u32 = 0x717;
+    /// A pin's capabilities (PIN_CAPS): bit 16, it has an EAPD.
+    pub const PIN_CAP_EAPD: u32 = 1 << 16;
     /// The 4-bit verbs, with a 16-bit payload.
     pub const SET_FORMAT: u32 = 0x2;
     pub const SET_AMP: u32 = 0x3;
@@ -296,13 +310,15 @@ pub struct Controller<B: Bus> {
     /// The codecs known and their fixes (K241): `quirks::QUIRKS`; a
     /// test gives its own.
     pub quirks: &'static [quirks::Quirk],
+    /// Each codec's vendor id and subsystem id, once read (k241-codecs-1).
+    ids: [Option<(u32, u32)>; 15],
 }
 
 impl<B: Bus> Controller<B> {
     /// Resets the controller and its link: CRST 0, then 1, then a wait
     /// for the codecs to say they are there (STATESTS).
     pub fn start(bus: B) -> Result<Controller<B>, Failure> {
-        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0, interrupting: false, quirks: quirks::QUIRKS };
+        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0, interrupting: false, quirks: quirks::QUIRKS, ids: [None; 15] };
         let gctl = c.bus.read32(reg::GCTL);
         c.bus.write32(reg::GCTL, gctl & !reg::GCTL_RUN);
         if !c.wait(RESET_WAIT, |bus| bus.read32(reg::GCTL) & reg::GCTL_RUN == 0) {
@@ -368,10 +384,34 @@ impl<B: Bus> Controller<B> {
         self.parameter(codec, 0, verb::VENDOR_ID)
     }
 
-    /// The codec's entry in the quirk table, if it has one.
+    /// A codec's vendor id and its audio function group's subsystem id
+    /// (k241-codecs-1; 0 if it has none or says none), read once.
+    pub fn ids(&mut self, codec: u8) -> Option<(u32, u32)> {
+        let slot = usize::from(codec);
+        if let Some(known) = self.ids.get(slot).copied().flatten() {
+            return Some(known);
+        }
+        let vendor = self.vendor(codec).ok()?;
+        let mut subsystem = 0;
+        if let Ok((first, count)) = self.children(codec, 0) {
+            for group in first..first.saturating_add(count) {
+                if self.parameter(codec, group, verb::GROUP_TYPE).is_ok_and(|t| t & 0xFF == 1) {
+                    subsystem = self.command(verb::command(codec, group, verb::GET_SUBSYSTEM_ID, 0)).unwrap_or(0);
+                    break;
+                }
+            }
+        }
+        if let Some(cache) = self.ids.get_mut(slot) {
+            *cache = Some((vendor, subsystem));
+        }
+        Some((vendor, subsystem))
+    }
+
+    /// The codec's entry in the quirk table, if it has one: the one for
+    /// its machine (subsystem id) first, else the codec's own.
     pub fn quirk(&mut self, codec: u8) -> Option<&'static quirks::Quirk> {
-        let id = self.vendor(codec).ok()?;
-        quirks::find(self.quirks, id)
+        let (id, subsystem) = self.ids(codec)?;
+        quirks::find(self.quirks, id, subsystem)
     }
 
     /// A pin's default configuration: the quirk table's, if it has one
@@ -599,7 +639,33 @@ impl<B: Bus> Controller<B> {
             self.unmute(c, node, index)?;
         }
         self.command(verb::command(c, path.pin, verb::SET_PIN_CONTROL, verb::PIN_OUT as u8))?;
-        self.command(verb::command(c, path.pin, verb::SET_EAPD, 0x02))?;
+        self.command(verb::command(c, path.pin, verb::SET_EAPD, verb::EAPD))?;
+        self.amplifiers(path)
+    }
+
+    /// The codec's entry's amplifiers on (K241, k241-codecs-1): EAPD on
+    /// the pins it names - or on every pin of the group, for an entry
+    /// that says so - each only if it is a pin with an EAPD (an EAPD
+    /// verb to anything else is not sent); then its GPIO lines, if it
+    /// has some, set on the function group: mask, direction, data.
+    fn amplifiers(&mut self, path: &Path) -> Result<(), Failure> {
+        let Some(q) = self.quirk(path.codec) else { return Ok(()) };
+        let c = path.codec;
+        let (first, count) = if q.eapd_all { self.children(c, path.group)? } else { (0, 0) };
+        for node in q.eapd.iter().copied().chain(first..first.saturating_add(count)) {
+            if node == path.pin {
+                continue;
+            }
+            let caps = self.parameter(c, node, verb::WIDGET_CAPS)?;
+            if widget::kind(caps) == widget::PIN && self.parameter(c, node, verb::PIN_CAPS)? & verb::PIN_CAP_EAPD != 0 {
+                self.command(verb::command(c, node, verb::SET_EAPD, verb::EAPD))?;
+            }
+        }
+        if let Some(g) = q.gpio {
+            self.command(verb::command(c, path.group, verb::SET_GPIO_MASK, g.mask))?;
+            self.command(verb::command(c, path.group, verb::SET_GPIO_DIRECTION, g.direction))?;
+            self.command(verb::command(c, path.group, verb::SET_GPIO_DATA, g.data))?;
+        }
         Ok(())
     }
 
@@ -868,11 +934,19 @@ pub struct Player<B: Bus> {
     per_second: u32,
     /// How far ahead of the controller what is fed may be, in bytes:
     /// `feed` takes no more (K239). Starts at `LEAD_MS`, and grows by
-    /// `LEAD_STEP_MS` with each underrun, to `LEAD_MOST_MS`.
+    /// `LEAD_STEP_MS` with each underrun, to `LEAD_MOST_MS`; after
+    /// `RELAX_MS` played with none, it is a step shorter again
+    /// (k239-lead-1), down to `LEAD_MS`.
     lead: u32,
     /// Underruns since `start`: the controller caught up with what was
     /// fed while the sound went on.
     pub underruns: u32,
+    /// The longest the lead was since `start`, in bytes (k239-lead-1:
+    /// for the driver's line, as the lead may have grown and shrunk).
+    pub lead_most: u32,
+    /// Where the controller was at the last underrun or the last step
+    /// back: the lead steps back once `RELAX_MS` more is played.
+    steady_since: u64,
     /// Bytes played and made silent again behind the controller.
     cleared: u64,
     /// Asked to start whatever is fed so far (`begin`).
@@ -883,16 +957,25 @@ pub struct Player<B: Bus> {
 
 /// How far ahead of the controller sound is kept at first, in
 /// milliseconds: the delay from a sample's arrival to its being read
-/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top. The
-/// stream starts on its own once this much is fed; a drain starts it
-/// sooner (`begin`).
-pub const LEAD_MS: u32 = 20;
+/// (K239). It was 100 ms (ten ticks), the mixer's own lead on top;
+/// sound-3 made it 20, k239-lead-1 10 - two of the output's segments
+/// (5.3 ms each at 48 kHz stereo), each one's interrupt waking the
+/// mixer. The stream starts on its own once this much is fed; a drain
+/// starts it sooner (`begin`).
+pub const LEAD_MS: u32 = 10;
 /// An underrun - the feeding fell behind the controller - makes the
 /// lead this much longer, up to `LEAD_MOST_MS` (the old 100 ms): a
 /// machine that cannot keep up with 20 ms gets the lead it can keep,
 /// with one gap per step, not a gap every few milliseconds.
 pub const LEAD_STEP_MS: u32 = 10;
 pub const LEAD_MOST_MS: u32 = 100;
+/// After this much sound played with no underrun, a lead that grew is a
+/// step (`LEAD_STEP_MS`) shorter again, down to `LEAD_MS` (k239-lead-1):
+/// a stall of the machine's (another program's burst) costs a longer
+/// delay for a while, not for the rest of the sound. Long enough that a
+/// machine that cannot keep the short lead gets an underrun only every
+/// few seconds, not each time the lead steps back.
+pub const RELAX_MS: u32 = 5000;
 /// The first this many milliseconds of a stream do not count as
 /// underruns: a device first fills a buffer of its own at once (QEMU's
 /// `hda-output` takes 8 KiB, 46 ms at 44.1 kHz stereo), and catches up
@@ -971,6 +1054,8 @@ impl<B: Bus> Player<B> {
             per_second: 176_400,
             lead: bytes_for(LEAD_MS, 176_400),
             underruns: 0,
+            lead_most: bytes_for(LEAD_MS, 176_400),
+            steady_since: 0,
             cleared: 0,
             begun: false,
             recorder,
@@ -990,6 +1075,8 @@ impl<B: Bus> Player<B> {
         self.per_second = bytes_per_second(format).unwrap_or(176_400);
         self.lead = bytes_for(LEAD_MS, self.per_second).min(size / 2);
         self.underruns = 0;
+        self.lead_most = self.lead;
+        self.steady_since = 0;
         self.cleared = 0;
         self.controller.open(&self.path, TAG, format)?;
         let entries = (size as usize / SEGMENT) as u16;
@@ -1012,8 +1099,16 @@ impl<B: Bus> Player<B> {
                 self.underruns += 1;
                 let most = bytes_for(LEAD_MOST_MS, self.per_second).min(self.ring.size / 2);
                 self.lead = (self.lead + bytes_for(LEAD_STEP_MS, self.per_second)).min(most);
+                self.lead_most = self.lead_most.max(self.lead);
+                self.steady_since = self.ring.played;
             }
             self.ring.written = self.ring.played + u64::from(AHEAD_OF_CONTROLLER);
+        }
+        // A lead that grew, steady for RELAX_MS since: a step back.
+        let shortest = bytes_for(LEAD_MS, self.per_second).min(self.ring.size / 2);
+        if self.lead > shortest && self.ring.played >= self.steady_since + u64::from(bytes_for(RELAX_MS, self.per_second)) {
+            self.lead = self.lead.saturating_sub(bytes_for(LEAD_STEP_MS, self.per_second)).max(shortest);
+            self.steady_since = self.ring.played;
         }
         let ahead = self.ring.written.saturating_sub(self.ring.played);
         let within = u64::from(self.lead).saturating_sub(ahead) as usize;

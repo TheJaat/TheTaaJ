@@ -15,6 +15,14 @@ name = "acpi"
 version = "0.1.0"
 
 [[package]]
+name = "ahci"
+version = "0.1.0"
+
+[[package]]
+name = "aml"
+version = "0.1.0"
+
+[[package]]
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
@@ -36,6 +44,23 @@ version = "0.1.0"
 [[package]]
 name = "crypto"
 version = "0.1.0"
+
+[[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "aml",
+ "e1000",
+ "hda",
+ "hid",
+ "nvme",
+ "rtl8168",
+ "sdhci",
+ "usb",
+ "virtio",
+]
 
 [[package]]
 name = "e1000"
@@ -71,8 +96,10 @@ dependencies = [
  "aac",
  "abi",
  "acpi",
+ "aml",
  "bluetooth",
  "crypto",
+ "devices",
  "fileserver",
  "flac",
  "hid",
@@ -91,6 +118,10 @@ dependencies = [
  "vorbis",
  "wav",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
@@ -156,6 +187,10 @@ name = "ntfs"
 version = "0.1.0"
 
 [[package]]
+name = "nvme"
+version = "0.1.0"
+
+[[package]]
 name = "opus"
 version = "0.1.0"
 
@@ -167,7 +202,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtl8168"
+version = "0.1.0"
+
+[[package]]
 name = "script"
+version = "0.1.0"
+
+[[package]]
+name = "sdhci"
 version = "0.1.0"
 
 [[package]]

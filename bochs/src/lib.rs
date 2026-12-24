@@ -231,6 +231,55 @@ impl<R: Registers> Dispi<R> {
     }
 }
 
+/// The request that asks for a mode by its size, "WxH" - as `mode`
+/// types it, and as `parse_size` reads it. init asks for the screen it
+/// had so after an S3 wake (screen-after-wake-1, K158): QEMU's wake is
+/// a reset, which clears the DISPI registers, and SeaBIOS does not run
+/// the VGA ROM again - the started-again driver finds no mode, and
+/// only init knows which there was.
+pub fn size_request(width: u32, height: u32) -> SizeRequest {
+    let mut request = SizeRequest { bytes: [0; SIZE_REQUEST_MAX], length: 0 };
+    let mut push = |text: &[u8]| {
+        for &byte in text {
+            request.bytes[request.length] = byte;
+            request.length += 1;
+        }
+    };
+    let (mut w, mut h) = ([0u8; 10], [0u8; 10]);
+    push(decimal(width, &mut w));
+    push(b"x");
+    push(decimal(height, &mut h));
+    request
+}
+
+/// Two u32s and an x: at most 21 bytes.
+const SIZE_REQUEST_MAX: usize = 21;
+
+/// `size_request`'s text, without the heap.
+pub struct SizeRequest {
+    bytes: [u8; SIZE_REQUEST_MAX],
+    length: usize,
+}
+
+impl SizeRequest {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// `value`'s decimal digits, in the end of `buffer`.
+fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[start..];
+        }
+    }
+}
+
 /// "800x600" as (800, 600).
 pub fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.trim().split_once(['x', 'X'])?;

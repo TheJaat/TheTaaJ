@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--pts 1] [--backlight 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -13,6 +13,13 @@ chooses them by making the table:
               with _STA/_ON/_OFF over a name (FONN) the test can see
               through the log;
   \\_SB.BAT0   a battery (PNP0C0A): _STA, _BIF, _BST (mWh, mW);
+  \\_SB.BAT0   with --drain MWH,FLOOR (battery-trip-1, K17): a battery
+              that notifies - _BST a method whose remaining capacity
+              falls by MWH at each read, down to FLOOR, and _BTP a
+              method keeping its trip in BTPV; when the remaining
+              capacity falls under a trip set, _BST does Notify
+              (\\_SB.BAT0, 0x80) and clears the trip, as firmware does
+              when the charge passes the level it was asked to tell;
   \\_SB.ADP0   an AC adapter (ACPI0003): _PSR;
   \\_SB.EC0    with --ec (ec-1): an embedded controller (PNP0C09), _CRS
               ports 0x62/0x66, _GPE 0x17, an EmbeddedControl region
@@ -30,6 +37,21 @@ chooses them by making the table:
               Intel's fixed hardware: the MSRs), _PSS with 2400, 1800 and
               800 MHz (35, 20 and 6 W, 10 us), and _PPC a method returning
               1 (the top state not allowed).
+  \\_SB.CPX0   with --tss 1 (tstates-apply-1, K157) too: _PTC (both
+              registers Intel's fixed hardware), _TSS with 100, 75, 50
+              and 25 % of the clock (IA32_CLOCK_MODULATION 0, 0x1C,
+              0x18, 0x14: bit 4 and the duty cycle in eighths; 4000,
+              3000, 2000 and 1000 mW, 5 us), and _TPC a method returning
+              1 (at most 75 %).
+  \\_SB.PCI0.I2C1  with --touchpad 1 (i2c-hid-1, K220): an I2C
+              controller on PCI (_ADR 0x00150001: 00:15.1, as Intel's
+              first Serial IO I2C is), its counts in FMCN and SSCN, and
+              under it TPD0, a HID-over-I2C touchpad (ELAN0001, _CID
+              PNP0C50): _CRS an I2cSerialBusV2 at 0x15, 400 kHz, and a
+              GpioInt on pin 0x55 of \\_SB.GPO0; _DSM answering the
+              HID-over-I2C GUID's function 1 with its HID descriptor's
+              register, 0x20. And TPD1, a second one switched off (_STA
+              0) - QEMU has no I2C controller a PC would, nor a touchpad.
   \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
               stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
               none, so the power test gives it one to see power run it
@@ -227,11 +249,40 @@ def pss_states():
                     for f, p, l, b in states])
 
 
+def tss_states():
+    # tstates-apply-1 (K157's T-states): four throttling states, each
+    # (percent, power mW, latency us, control, status) - the control
+    # IA32_CLOCK_MODULATION's value: bit 4 on, the duty cycle in
+    # eighths in bits 3:1 (0 for the full clock).
+    states = [(100, 4000, 0), (75, 3000, 0x1C), (50, 2000, 0x18), (25, 1000, 0x14)]
+    return package([package([integer(t), integer(p), integer(5), integer(c), integer(c)]) for t, p, c in states])
+
+
 def pct():
     # _PCT: the control and status registers, both Intel's fixed hardware
     # (the MSRs): Register(FFixedHW, 0, 0, 0).
     fixed = 0x7F
     return package([buffer(generic_register(fixed, 0, 0, 0, 0)), buffer(generic_register(fixed, 0, 0, 0, 0))])
+
+
+def if_(predicate, body):
+    return b"\xA0" + pkg_length(len(predicate) + len(body)) + predicate + body
+
+
+def subtract(a, b, target):
+    return b"\x74" + a + b + namestring(target)
+
+
+def l_greater(a, b):
+    return b"\x94" + a + b
+
+
+def l_less(a, b):
+    return b"\x95" + a + b
+
+
+def l_and(a, b):
+    return b"\x90" + a + b
 
 
 def add(a, b):
@@ -242,7 +293,44 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, pts=None, backlight=None):
+ARG2 = b"\x6A"
+# HID over I2C's _DSM GUID, as ToUUID lays it out.
+HID_I2C_GUID = bytes.fromhex("F7F6DF3C67425545AD05B30A3D8938DE")
+
+
+def i2c_serial_bus(address, speed, controller):
+    """I2cSerialBusV2 (ADDRESS, ControllerInitiated, SPEED, 7-bit, CONTROLLER)."""
+    d = bytearray([0x8E, 0, 0, 2, 0, 1, 0x02, 0, 0, 1, 6, 0])
+    d += struct.pack("<IH", speed, address) + controller.encode() + b"\x00"
+    d[1:3] = struct.pack("<H", len(d) - 3)
+    return bytes(d)
+
+
+def gpio_int(pin, controller):
+    """GpioInt (Level, ActiveLow, ExclusiveAndWake, PullUp, 0, CONTROLLER) { PIN }."""
+    d = bytearray([0x8C, 0, 0, 1, 0, 0, 0, 0x0A, 0, 1, 0, 0, 0, 0])
+    pins_at = 23
+    name_at = pins_at + 2
+    d += struct.pack("<HBHH", pins_at, 0, name_at, name_at + len(controller) + 1) + b"\x00\x00"
+    d += struct.pack("<H", pin) + controller.encode() + b"\x00"
+    d[1:3] = struct.pack("<H", len(d) - 3)
+    return bytes(d)
+
+
+def touchpads():
+    crs = i2c_serial_bus(0x15, 400000, "\\_SB.PCI0.I2C1") + gpio_int(0x55, "\\_SB.GPO0") + b"\x79\x00"
+    # Method (_DSM, 4) { If (LEqual (Arg0, ToUUID (...))) { If (LEqual (Arg2, 1)) { Return (0x20) } } Return (Buffer () { 0 }) }
+    dsm = if_(b"\x93" + ARG0 + buffer(HID_I2C_GUID), if_(b"\x93" + ARG2 + integer(1), ret(integer(0x20)))) + ret(buffer(b"\x00"))
+    pad = lambda n, sta: device(n, name("_HID", string("ELAN0001")) + name("_CID", eisa_id("PNP0C50")) + name("_UID", integer(1))
+                                + method("_STA", 0, ret(integer(sta))) + name("_CRS", buffer(crs)) + method("_DSM", 4, dsm))
+    controller = (name("_ADR", integer(0x00150001))
+                  + method("SSCN", 0, ret(package([integer(0x1B0), integer(0x1FB), integer(0x3E)])))
+                  + method("FMCN", 0, ret(package([integer(0x6E), integer(0xD0), integer(0x3E)])))
+                  + pad("TPD0", 0x0F) + pad("TPD1", 0))
+    return scope("\\_SB.PCI0", device("I2C1", controller))
+
+
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -253,7 +341,7 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         lcd = (name("_ADR", integer(0x400)) + name("BLVL", integer(70)) + name("_BCL", bcl)
                + method("_BCM", 1, store(ARG0, "BLVL")) + method("_BQC", 0, ret(namestring("BLVL"))))
         sb += device("GFX0", name("_ADR", integer(0x00020000)) + device("LCD0", lcd))
-    if cst or pss:
+    if cst or pss or tss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
         if cst:
             cpu += name("_CST", cst_states())
@@ -267,6 +355,10 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             # processor's _PPC (0x80) or _CST (0x81) changed; the host
             # test runs it.
             cpu += method("NTFY", 1, b"\x86" + namestring("\\_SB.CPX0") + ARG0)
+        if tss:
+            # tstates-apply-1: _PTC (the MSRs, as _PCT), _TSS, and _TPC
+            # a method saying 1 - the full clock not allowed.
+            cpu += name("_PTC", pct()) + name("_TSS", tss_states()) + method("_TPC", 0, ret(integer(1)))
         sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
@@ -334,12 +426,29 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
             index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
             bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
                    + method("_BST", 0, b"\x70" + namestring("\\_SB.EC0.BRMC") + index + ret(namestring("PBST"))))
+        elif drain:
+            # battery-trip-1: Method (_BST) { If (LGreater (BREM, FLOOR))
+            # { Subtract (BREM, MWH, BREM) } If (LAnd (BTPV, LLess (BREM,
+            # BTPV))) { Notify (\_SB.BAT0, 0x80) Store (0, BTPV) }
+            # Store (BREM, Index (PBST, 2)) Return (PBST) }, and
+            # Method (_BTP, 1) { Store (Arg0, BTPV) }.
+            step, floor = drain
+            index = b"\x88" + namestring("PBST") + integer(2) + b"\x00"
+            body = (if_(l_greater(namestring("BREM"), integer(floor)), subtract(namestring("BREM"), integer(step), "BREM"))
+                    + if_(l_and(namestring("BTPV"), l_less(namestring("BREM"), namestring("BTPV"))),
+                          b"\x86" + namestring("\\_SB.BAT0") + integer(0x80) + store(integer(0), "BTPV"))
+                    + b"\x70" + namestring("BREM") + index + ret(namestring("PBST")))
+            bst = (name("PBST", package([integer(state), integer(rate), integer(0), integer(11100)]))
+                   + name("BREM", integer(remaining)) + name("BTPV", integer(0))
+                   + method("_BST", 0, body) + method("_BTP", 1, store(ARG0, "BTPV")))
         else:
             bst = name("_BST", package([integer(state), integer(rate), integer(remaining), integer(11100)]))
         sb += device("BAT0", name("_HID", eisa_id("PNP0C0A")) + name("_UID", integer(1)) + name("_STA", integer(0x1F)) + name("_BIF", bif) + bst)
     if ac is not None:
         sb += device("ADP0", name("_HID", string("ACPI0003")) + name("_PSR", integer(ac)))
     body = (scope("\\_SB", sb) if sb else b"") + tz
+    if touchpad:
+        body += touchpads()
     if pts:
         body += name("\\PTSA", integer(0xFF)) + method("\\_PTS", 1, store(b"\x68", "\\PTSA"))
     return table(body)
@@ -355,6 +464,8 @@ def main(argv):
         i += 2
         if k == "--battery":
             kw["battery"] = tuple(int(x) for x in v.split(","))
+        elif k == "--drain":
+            kw["drain"] = tuple(int(x) for x in v.split(","))
         elif k == "--ac":
             kw["ac"] = int(v)
         elif k == "--ec":
@@ -365,6 +476,10 @@ def main(argv):
             kw["cst"] = int(v)
         elif k == "--pss":
             kw["pss"] = int(v)
+        elif k == "--tss":
+            kw["tss"] = int(v)
+        elif k == "--touchpad":
+            kw["touchpad"] = int(v)
         elif k == "--pts":
             kw["pts"] = int(v)
         elif k == "--backlight":
