@@ -144,10 +144,16 @@ const _: () = assert!(ANSWER_AT + gpu::EDID_ANSWER_SIZE <= COMMAND_AREA as usize
 /// I and II, standard, then established III - the first 64 hold every
 /// detailed and standard timing, the ones a monitor lists for itself.
 const MONITOR_MODES: usize = 64;
+/// How long a command may wait before the device is asked whether it has
+/// gone wrong, and how often after (virtio-reset-2): a second.
+const GONE_WRONG_AFTER: u64 = abi::TICKS_PER_SECOND;
 
 struct Gpu {
     queue: Queue,
     notify: *mut u16,
+    /// Its common configuration: its status read there, to see whether
+    /// it needs a reset (virtio-reset-2).
+    common: modern::Pci<Mapped>,
     interrupt: Option<Handle>,
     /// On its pin (K14, gpu-pin-1): its interrupt status byte, where its
     /// capability says - read after each interrupt to let the pin down.
@@ -303,10 +309,21 @@ impl Gpu {
         unsafe { self.notify.write_volatile(0) };
     }
 
+    /// Whether the device says it needs a reset (virtio-reset-2): it
+    /// found an error in a command and stopped its queues. One register
+    /// read: asked only once a command has been waited on for a second.
+    fn gone_wrong(&mut self) -> bool {
+        modern::needs_reset(modern::Transport::status(&mut self.common))
+    }
+
     /// `count` commands answered; false if the device stopped answering.
+    /// One that says it needs a reset ends this driver (DEVICE_BROKEN,
+    /// virtio-reset-2): init starts it afresh, and its start resets the
+    /// device.
     fn wait(&mut self, count: usize) -> bool {
         let started = taaj::ticks();
         let mut answered = 0;
+        let mut stuck = virtio::Stuck::new(GONE_WRONG_AFTER);
         loop {
             while self.queue.take_used().is_some() {
                 answered += 1;
@@ -316,11 +333,24 @@ impl Gpu {
             }
             // virtio-used-1: what the device gave back, checked.
             taaj::device::check_queue("gpu", "control", &self.queue);
-            if taaj::ticks() - started > 300 {
+            let now = taaj::ticks();
+            if stuck.ask(now, true) && self.gone_wrong() {
+                println!("[gpu] the device will show nothing more: it says it needs a reset (it found an error in a command, and stopped); ending, to be started afresh");
+                taaj::exit(taaj::device::DEVICE_BROKEN);
+            }
+            if now - started > 300 {
                 return false; // three seconds: the device is not answering
             }
             match self.interrupt {
                 Some(line) => {
+                    // At most GONE_WRONG_AFTER (virtio-reset-2): a device
+                    // that stopped raises nothing on the queue's vector,
+                    // and the wait here was for ever - the three seconds
+                    // above were only a polled driver's - and every flush
+                    // after it with it.
+                    if !matches!(taaj::object_wait_until(&[line], now + GONE_WRONG_AFTER), Ok(Some(_))) {
+                        continue;
+                    }
                     let _ = taaj::interrupt_wait(line);
                     if let Some(isr) = self.isr {
                         // SAFETY: the ISR byte inside the BAR (`isr_at`
@@ -680,7 +710,8 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
     let edid = accepted & gpu::FEATURE_EDID != 0;
-    Ok((Gpu { queue, notify, interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
+    let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
 }
 
 fn main() -> i64 {
