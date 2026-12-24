@@ -5526,11 +5526,16 @@ endif
 # Mesa's libraries under it, and the first program, osmesa-test (a
 # triangle drawn and checked). mesa-host builds the same for this
 # machine and runs osmesa-test there: the picture TheTaaJ's must equal.
-# tools/build-mesa.sh says how. Not in run-disk or a boot test yet
-# (mesa-1's journal entry: what boot test it needs).
-.PHONY: mesa64 mesa-host
+# tools/build-mesa.sh says how. mesa-aarch64 (mesa-2) is the same for
+# AArch64. Mesa's build is long (878 steps, ~900 MB) but is done once:
+# again only when ports/mesa's patches or taaj-cc change (the whole
+# tree), or the C library does (configured again, little recompiled).
+.PHONY: mesa64 mesa-aarch64 mesa-host mesa64-test aarch64-mesa-test
 MESA_X86_DIR  = $(BUILD_DIR)/mesa/x86_64
+MESA_A64_DIR  = $(BUILD_DIR)/mesa/aarch64
 MESA_HOST_DIR = $(BUILD_DIR)/mesa/host
+MESA64_LOG    = $(BUILD_DIR)/mesa64.log
+MESA_A64_LOG  = $(BUILD_DIR)/aarch64/mesa.log
 mesa64: cxx64
 ifeq ($(HAVE_CC),yes)
 	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
@@ -5538,8 +5543,37 @@ else
 	@echo "Clang or lld not found: no Mesa (sudo apt install clang lld)"
 endif
 
+mesa-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-mesa.sh aarch64 $(MESA_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_CXXFLAGS)" "$(TAAJ_A64_LDFLAGS)" "$(TAAJ_A64_CXX_LDFLAGS)" $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no Mesa for AArch64 (sudo apt install clang lld)"
+endif
+
 mesa-host: host-llvm
 	@tools/build-mesa.sh host $(MESA_HOST_DIR)
+
+# Mesa on TheTaaJ (mesa-2): osmesa-test run in a boot, its picture's
+# hash the host's (ports/mesa/mesa-test.sh). Not in test64 by default:
+# Mesa's first build is long (17 minutes on one core, 4 on four), so,
+# as for LLVM and rustc for AArch64, test64 runs these only where Mesa
+# is built already (TEST64_MESA below); the boot itself is seconds.
+mesa64-test: iso64 mesa64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh x86_64 $(ISO64_IMG) $(MESA64_LOG).disk $(MESA64_LOG) $(MESA_X86_DIR)/osmesa-test
+	@echo "mesa64-test passed"
+else
+	@echo "FAIL: Mesa needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-mesa-test: kernel-aarch64 mesa-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MESA_A64_LOG).disk $(MESA_A64_LOG) $(MESA_A64_DIR)/osmesa-test
+	@echo "aarch64-mesa-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Mesa boot is not run"
+endif
 
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
 # (cmake-3): cmake finds and identifies clang++ by itself
@@ -8192,6 +8226,7 @@ TEST64_PARTS = \
 	rustc64-test \
 	llvm64-test \
 	$(TEST64_A64_TOOL_PARTS) \
+	$(TEST64_MESA_PARTS) \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -8393,6 +8428,8 @@ TEST64_PARTS = \
 # others (smp64-test included), and what failed is written down for
 # make test64-again, which runs only that (journal entry 137).
 test64:
+	@$(if $(TEST64_MESA_X86),,echo "test64: mesa64-test skipped: Mesa is not built (make mesa64, or TEST64_MESA=yes)")
+	@$(if $(TEST64_MESA_A64),,echo "test64: aarch64-mesa-test skipped: Mesa for AArch64 is not built (make mesa-aarch64, or TEST64_MESA=yes)")
 	@$(if $(TEST64_A64_LLVM),,echo "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
@@ -8433,9 +8470,17 @@ TEST64_A64_TOOLS ?= auto
 TEST64_A64_LLVM = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(LLVM_A64_DIR)/bin/clang),yes)))
 TEST64_A64_RUSTC = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(RUSTC_TAAJ_A64)),yes)))
 TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-test) $(if $(TEST64_A64_RUSTC),aarch64-rustc-test)
+# Mesa's boots (mesa-2), the same way: run where Mesa is built already
+# (a first build is 4-17 minutes per machine, and ~900 MB each); then
+# only what changed is built. TEST64_MESA=yes builds and runs them
+# anyway, =no leaves them out.
+TEST64_MESA ?= auto
+TEST64_MESA_X86 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_X86_DIR)/osmesa-test),yes)))
+TEST64_MESA_A64 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_A64_DIR)/osmesa-test),yes)))
+TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_A64),aarch64-mesa-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64)
 
 test64-shared: $(TEST64_SHARED)
 

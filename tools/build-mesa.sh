@@ -5,7 +5,7 @@
 #   usage: build-mesa.sh ARCH OUT CFLAGS CXXFLAGS LDFLAGS CXX_LDFLAGS LIBCXX_A LIBC_A
 #          build-mesa.sh host OUT
 #
-#   ARCH         x86_64 (AArch64 once x86_64 renders on TheTaaJ); or
+#   ARCH         x86_64 or aarch64 (mesa-2); or
 #                host: the same Mesa, options and patches built for the
 #                machine this runs on (Linux), and its osmesa-test run
 #                there - the picture TheTaaJ's must equal (the hash in
@@ -38,9 +38,12 @@
 # to link, so that the links Meson tries while it configures find what
 # TheTaaJ's libc.a has and nothing of the host's.
 #
-# A new patch, or a change to this script, unpacks the release again; a
-# newer C library configures Mesa again (what its checks find may have
-# changed).
+# A new patch, or a change to taaj-cc, unpacks the release again (and
+# so builds all of Mesa again); a change to the cross file or the
+# options configures it afresh; a newer C library configures it again,
+# keeping what is compiled (what its checks find may have changed). A
+# change to this script alone does neither (mesa-2): the 878 steps are
+# long, and what the script makes is compared by itself.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 absolute() { # the Makefile's relative -isystem and -T paths, from ROOT
@@ -90,8 +93,8 @@ MAKO_SHA256=723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f
 MAKO_WHL=$ROOT/host-tools/mako-$MAKO_VERSION-py3-none-any.whl
 
 case $ARCH in
-    x86_64 | host) ;;
-    *) echo "build-mesa: no such machine: $ARCH (x86_64, or host)" >&2; exit 2 ;;
+    x86_64 | aarch64 | host) ;;
+    *) echo "build-mesa: no such machine: $ARCH (x86_64, aarch64, or host)" >&2; exit 2 ;;
 esac
 for tool in python3 ld.lld clang clang++ llvm-ar llvm-strip bison flex; do
     command -v "$tool" > /dev/null || { echo "build-mesa: no $tool on this host" >&2; exit 1; }
@@ -168,7 +171,9 @@ export NINJA
 # The source, changed for TheTaaJ by ports/mesa/patches, in order.
 SRC=$OUT/mesa-$VERSION
 BUILD=$OUT/build
-stamp=$(cat "$PORT"/patches/*.patch "$PORT/taaj-cc" "$0" | sha256sum | cut -d' ' -f1)
+# Not the script itself (mesa-2): a script change made the whole tree,
+# and so the whole build, again. The release's version is in it.
+stamp=$( (echo "$VERSION"; cat "$PORT"/patches/*.patch "$PORT/taaj-cc") | sha256sum | cut -d' ' -f1)
 if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; then
     echo "build-mesa: making the tree in $SRC..."
     rm -rf "$SRC" "$BUILD"
