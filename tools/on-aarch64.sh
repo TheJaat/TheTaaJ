@@ -18,7 +18,8 @@
 # it is, with TEST_SCRIPTS set to SHIM in its environment, and must
 # find qemu-boot.sh and its other helpers through $TEST_SCRIPTS
 # (k168-3). A test that boots through another script, or gives
-# QEMU the PC's devices (a VGA, AHCI, e1000), does not fit: it needs an
+# QEMU the PC's own devices (a VGA, the q35's AHCI, the PC's firmware) or
+# monitor steps, does not fit: it needs an
 # AArch64 part of its own (docs/tier1-tests.md says which).
 
 set -eu

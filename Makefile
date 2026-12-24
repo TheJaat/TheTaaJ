@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -7719,6 +7719,112 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(SDHCI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(TEST_DISK_BLOCKS))
 	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-sdhci sdhci-test.sh $(KERNEL_A64_IMAGE) $(SDHCI_A64_LOG).disk $(SDHCI_A64_LOG)
 	@echo "aarch64-sdhci-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# K168 (k168-5): more of the PC's tests on AArch64, each script
+# unchanged and booted through tools/on-aarch64.sh (aarch64-smp-test,
+# which has no script, as smp64-test is written). Not in test64 until
+# each passes (docs/tier1-tests.md).
+# aarch64-crypt-root-test: crypt-root64-test's encrypted system disk.
+# Its next~~: steps are serial-type.py's since swapd-keep-1; its
+# variables are by it, as aarch64-crypt-restart-test's.
+CRYPT_ROOT_A64_LOG = $(BUILD_DIR)/aarch64/crypt-root.log
+aarch64-crypt-root-test: export TFSTOOL_USER = ann
+aarch64-crypt-root-test: export TFSTOOL_PASSWORD_FILE = $(CRYPT_ROOT_A64_LOG).pw
+aarch64-crypt-root-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@printf 'sesame-ann-7\n' > $(CRYPT_ROOT_A64_LOG).pw
+	$(call make-test-disk-from,$(CRYPT_ROOT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),,,--encrypt=users)
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-crypt-root crypt-root-test.sh $(KERNEL_A64_IMAGE) $(CRYPT_ROOT_A64_LOG).disk $(CRYPT_ROOT_A64_LOG)
+	@rm -f $(CRYPT_ROOT_A64_LOG).pw
+	@echo "aarch64-crypt-root-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# aarch64-discard-test: discard64-test's three disks - virtio-blk-pci,
+# NVMe and AHCI, as the script gives them - on the virt machine's PCIe;
+# the system's disk on virtio-mmio.
+DISCARD_A64_LOG = $(BUILD_DIR)/aarch64/discard.log
+aarch64-discard-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DISCARD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-discard discard-test.sh $(KERNEL_A64_IMAGE) $(DISCARD_A64_LOG).disk $(DISCARD_A64_LOG)
+	@echo "aarch64-discard-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# aarch64-kill-test: kill64-test's six machines - each disk driver
+# (virtio-mmio, AHCI, NVMe, a USB stick on xHCI: the last three on
+# PCIe) and the network card's (virtio-net-pci) killed mid-I/O.
+KILL_A64_LOG = $(BUILD_DIR)/aarch64/kill.log
+aarch64-kill-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(KILL_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	$(call make-test-disk-from,$(KILL_A64_LOG).net.disk,$(A64_USER_BIN),$(C_A64_BIN),$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(KILL_A64_LOG).net.disk)
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-kill kill-test.sh $(KERNEL_A64_IMAGE) $(KILL_A64_LOG).disk $(KILL_A64_LOG) \
+	    $(KILL_A64_LOG).net.disk $(KILL_A64_LOG).net.disk.big
+	@echo "aarch64-kill-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# aarch64-usbaudio-test: usbaudio64-test's USB speaker (QEMU's
+# usb-audio on xHCI, on the virt machine's PCIe), its sound written to
+# a WAV file and measured.
+USBAUDIO_A64_LOG = $(BUILD_DIR)/aarch64/usbaudio.log
+aarch64-usbaudio-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(USBAUDIO_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-usbaudio usbaudio-test.sh $(KERNEL_A64_IMAGE) $(USBAUDIO_A64_LOG).disk $(USBAUDIO_A64_LOG)
+	@echo "aarch64-usbaudio-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# aarch64-inithang-test: inithang64-test's hung init, on one CPU. The
+# script asks for a q35, which aarch64-as-qemu-boot.sh takes for the
+# virt machine (k168-5).
+INITHANG_A64_LOG = $(BUILD_DIR)/aarch64/inithang.log
+aarch64-inithang-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(INITHANG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-inithang init-hang-test.sh $(KERNEL_A64_IMAGE) $(INITHANG_A64_LOG).disk $(INITHANG_A64_LOG)
+	@echo "aarch64-inithang-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# aarch64-smp-test: smp64-test's 20, 2 and 1 CPUs, checked by the same
+# check-boot.sh (ARCH=aarch64). On a GICv3 virt machine: GICv2 takes 8
+# CPUs at most, and the GIC is not what the test is about (aarch64-its-
+# test boots GICv3). 90 s of silence rather than 40: twenty emulated
+# CPUs (TCG). No disk, as on the PC; the boot is watched until init has
+# started the shell, which check-boot.sh looks for.
+SMP_A64_LOG = $(BUILD_DIR)/aarch64/smp
+aarch64-smp-test: kernel-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@for cpus in 20 2 1; do \
+	    echo "Booting the AArch64 kernel with $$cpus CPU(s) on a GICv3 machine (serial log: $(SMP_A64_LOG)-$$cpus.log)..."; \
+	    MACHINE=,gic-version=3 SLOTS=$$cpus UNTIL='\[init\] started:.* shell serial' QEMU_ARGS="-smp $$cpus" \
+	        $(KERNEL64_DIR)/scripts/aarch64-boot.sh $(KERNEL_A64_IMAGE) $(SMP_A64_LOG)-$$cpus.log 90 \
+	        || { echo "FAIL: with $$cpus CPU(s): the boot did not finish (log: $(SMP_A64_LOG)-$$cpus.log)"; exit 1; }; \
+	    ARCH=aarch64 SMP=$$cpus $(KERNEL64_DIR)/scripts/check-boot.sh $(SMP_A64_LOG)-$$cpus.log > $(SMP_A64_LOG)-$$cpus.out \
+	        || { tail -5 $(SMP_A64_LOG)-$$cpus.out; echo "FAIL: with $$cpus CPU(s) (all of it in $(SMP_A64_LOG)-$$cpus.out)"; exit 1; }; \
+	done
+	@! grep -q "left asleep" $(SMP_A64_LOG)-20.log \
+	    || { echo "FAIL: 20 CPUs: the kernel left some asleep (it uses up to 256 since K74)"; exit 1; }
+	@echo "aarch64-smp-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
