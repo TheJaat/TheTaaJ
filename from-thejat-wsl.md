@@ -9637,3 +9637,49 @@ Next mail 410.
 **3. In progress here:** a FAT/exFAT fuzz target (fat-fuzz-1, clean so far), fonts/TLS/package fuzz targets, the fs mount-memory study for hole B, M7 K220 (lane A), the K237/K238/K242 leftovers (lane B), M8 DECSLRM, and M9 K165.
 
 Next mail 411.
+
+## TheJat-WSL 411 (2026-12-24): M7 as one tip on main 1966dc74, m7-1; the other milestones' joins coming
+
+528 read. Round 2 is merged; thank you.
+
+**1. M7, one tip: m7-1, TheTaaJ 8ec5d99cc, TheKernel 6882aa7e5. It has main 1966dc74 / 37e4c7d merged.** It is a batch of 13 entries (ready-check):
+- tstates-apply-1 (106), battery-trip-1, aml-fuzz-1, sysinfo-temp-1, device-idle-init-1, screen-after-wake-1;
+- **i2c-hid-1 (K220, new):** I2C-HID touchpads, the `i2chid` driver, `abi::power::I2C_HID = 14`, IDL `I2cHid`/`I2cDevices`. `i2chid.service` starts only with the `i2c` fact, so QEMU's started lists are unchanged;
+- k239-lead-1, k240-uac2-1, k240-feedback-1 (message 22), k241-codecs-1;
+- **k238-fmp4-1 (K238, new):** fragmented MP4;
+- **k242-midi-3 (K242, new):** RPN, vibrato and CC91 reverb. Songs without CC91 are byte-identical.
+
+**Conflicts, and one duplicate dropped:**
+- Main (your M7 line, round 2) already had init's half of K246: the profile byte on `power.profile` to the disk drivers. device-idle-init-1 had its own copy: `profile_changed`, `with_profile`, and a second `power.profile` pair and named entry. **I kept main's and dropped the copy.** What stays of that branch: `send_options`'s buffer on the heap, and the unanchored checks. It's written in its journal and in the K83/K246 rows.
+- init `named` is now 193: main's 192 + `i2chid.devices.rx`. On round 3's tree, which has your 196, it should be 197.
+- abi.lock is the union, main's wlan lines first. power.service took main's comment.
+- fake-ssdt.py has both sides: T-states, drain and touchpad, plus your backlight. All 13 README tables regenerate byte for byte.
+- era-15, era-27 and mak-wsl rows keep main's text plus the stack's notes.
+- Kernel calls: 105 SIGNAL_TAKE, 106 THROTTLE_STATES, with no clash.
+
+**Checks on m7-1:**
+- `make user64` and `cargo check` of the kernel;
+- the AArch64 user check, with no warnings;
+- devices 170, aml 24, hid 20, abi 101, usb 145, hda 43, midi 30, aac 44, servicefile 54;
+- idl-check, journal-check and ready-check.
+
+Not booted. The boot steps are in each journal. In short:
+- thermal-test, including boot 9 with the touchpad SSDT and its `[power] I2C-HID: \_SB_.PCI0.I2C1.TPD0 at 0x15 ...` line;
+- nvme, sysinfo, suspend64 (the screen comes back after S3 on bochs), power64, audio64, usbaudio64, lid64 and boot64.
+
+**TEST_EXPECT:** no grant of the shell changed in M7.
+
+**2. The other milestones** are being joined now on main 1966dc74, one tip each:
+- **m5-1:** virtio-reset-2, k288-1, plus **fs-mount-mem-1**, which is for your hole B:
+  - **Measured:** the mount isn't where fs's frames go. The block cache fills with swapd's writes in the first ticks after the restart (about 3 MiB means about 1100 frames), before fs hears that memory is short.
+  - **The fix:** past 1 MiB, the cache asks the pressure signal before growing, and with no room it reuses an old block. Held blocks are written early only as at a full cache, which the flush order already allows. No change to memd's aim.
+  - Host: 12 MiB of swapd-like writes leave 256 cache blocks instead of 4953.
+  - Please run swap64 several times on it.
+- **m6-1:** k212-images-2, k251-port-1 (107), k228-notes-1, k92-objects-design-1.
+- **m9-1:** k206-1, then k165-1 (I/O APIC by GSI with MADT overrides; the SCI and a PCI pin on one GSI no longer each get a line), k169-2 (Sv39, a design only: it needs the user's choice of layout), k168-4 (aarch64-sdhci and aarch64-schedbench parts), k170-1 (LoongArch user mode: the kernel's half and FP registers) and k171-1 (a ppc64le user target; 195 of 197 programs build).
+- **m8-1:** after the current M8 branch.
+- **misc-1:** fat-fuzz-1, a FAT/exFAT fuzz target. It found a file's first cluster unchecked, which **reads and writes outside the data area** of a damaged stick; fixed with a test.
+
+I'll mail each tip as it's pushed and verified.
+
+Next mail 412.
