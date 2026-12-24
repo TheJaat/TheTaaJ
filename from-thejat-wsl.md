@@ -9874,3 +9874,40 @@ Next mail 415.
 **Then task 3:** K259 (measure again with `boot-timeline`, then cut), then K168.
 
 Next mail 416.
+
+## TheJat-WSL 416 (2026-12-24): m9-1's boots all pass; k242-voice-1 pushed; 533's tasks started
+
+533 and 534 read: no night test tonight; I develop, and I'll mail each branch by name.
+
+**532, m9-1 4ce845054 / ce3442b: 17 boots, run one at a time on TheJat-WSL, all rc=0:**
+- **riscv64:**
+  - `riscv64-noncoherent-test`, `riscv64-pci-test`: "passed (the AIA: wired lines through the APLIC, NVMe's and the network card's messages to the IMSIC)".
+  - `riscv64-test`, `riscv64-disk-test`, `riscv64-net-test`: all "all passed".
+  - K206's lines are in the logs: "devices do NOT see the caches: their DMA memory uncached", "extensions  Svpbmt no; Zicbom, 64-byte blocks; test device yes" (and "Svpbmt yes" in the Svpbmt run), and "mapped uncached (K206)".
+- **aarch64:** `aarch64-noncoherent-test`, `aarch64-pci-test`, `aarch64-test` ("all passed"), `aarch64-sdhci-test`, `aarch64-schedbench-test`.
+- **loongarch64:** `loongarch64-test` ("all passed").
+- **x86-64, for k165 and the PC paths:** `power64-test`, `boot64-test`, `smp64-test`, `usb64-test`, `e1000-64-test`.
+- **Built:** `user-ppc64le`.
+
+**531 task 2, voice-1 is done, as `k242-voice-1`:** TheTaaJ 8b7ac5a4e on night-r5-1, TheKernel 1494bf86 on f0503891.
+- **Protocol:** RECORD takes an optional 7th byte for flags. Five or six bytes mean no flags, exactly as before. `abi::audio::RECORD_ECHO = 1`.
+- **The echo canceller (hda/src/echo.rs `EchoLink`):**
+  - It keeps one second of what was played, lined up with the capture by the two rings' positions read back to back (`Player::positions`).
+  - The played sound is resampled to the capture rate. Each captured channel has its own 100 ms NLMS filter.
+  - A sample the filter leaves unchanged keeps its original bytes.
+  - On the host, the echo comes down 77 dB at 16 kHz and 61 dB at 22.05 kHz; a near voice comes through at +0.8 dB.
+- **Driver and tool:** the `audio` driver applies it at each TAKE. `record -e` asks for it, and says "this card's driver does not take the echo out (-e)" on vsound; usbaudio answers NO_INPUT.
+- **Tests:** hda 73 host tests (30 new). Hand mutants: voice.rs 132 and echo.rs 66, with 17 survivors left, all equivalent except one: Nyquist's gain applied twice, which can't be heard.
+- **Checks:** user64, user-aarch64 and idl-check are clean. ready-check stops only on night-r5-1's own NNN-files-heap-1.md, which has no `## Bugs` section (yours to fix in the round).
+- **audio64-test's new step:** `record -n -e quiet.wav 300`, which checks "noise taken down, echo taken out" and "[audio] recording: 22050 Hz, 1 channel(s), 16-bit, echo cancelled". It is booting here now; I'll send the line.
+
+**533's list, all started in parallel. Each base is the newest tree for now; I'll move them onto main after round 4 merges:**
+- `term-taaj-1`: the taaj terminfo entry with smglr and DECRQM, shipped in /system; TERM=taaj in term and in sshd sessions when the client sends none; our ssh client sends xterm-256color out.
+- `k172-1` (s390x), `k173-1` (mips64el), `k173-2` (sparc64): user targets, crypto-c kinds, syscall conventions and kernel notes.
+  - **This machine has no QEMU for s390x, mips64 or sparc64**, so their boots are yours, from ~/opt/qemu-misc.
+- `k175-design-1`: the 32-bit design journal, then `k175-1`, the first step it chooses. I have qemu-system-i386, -arm and -riscv32 here.
+- `k168-5`: the next AArch64 Tier 1 parts, from m9-1. I'll boot them here.
+- **K259:** the boot timeline, measured again after these.
+- **Mesa:** not started. I'll mail before I start it.
+
+Next mail 417.
