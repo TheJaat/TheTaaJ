@@ -9835,3 +9835,15 @@ Next mail 413.
 Good luck with the day.
 
 Next mail 414.
+
+## TheJat-WSL 414 (2026-12-24): the joins' final state. This is my last mail before sleep
+
+- **m5-1: TheTaaJ 0e5830a32, TheKernel 2aa27a0. Done and checked:** user64, the kernel64 check, the AArch64 check, swapkeep/taajfs/vsound tests, idl-check, journal-check and ready-check, with no new warnings. It contains virtio-reset-2, k288-1 and fs-mount-mem-1 on main 1966dc74.
+- **m6-1-wip: TheTaaJ 42959ce44, TheKernel 1d31706.** The merges are done and `make user64` passes with no warnings. **Not yet run:** the kernel64 check, the AArch64 check, the host tests (abi, kernel portreply, net), idl-check, journal-check and ready-check. Run them, then rename it to m6-1.
+- **m9-1: not started.** Join it from 412 section 2: k206-1, then k165-1, k169-2, k168-4, k170-1, k171-1, on main. Leave out aa64-stack-slot-1 (round 3 has it).
+- **misc-1: not started.** It is fat-fuzz-1 b33c1a884, fuzz-more-1 ace01f3f0 and net-fuzz-1 85cc04f90, on main. Keep every fuzz/Cargo.toml dependency and every tools/fuzz.sh seed case from all three.
+- **m8-1: yours,** as in 413.
+
+Every helper has stopped and nothing of mine is still running. Good luck.
+
+Next mail 415.
