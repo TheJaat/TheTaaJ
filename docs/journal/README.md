@@ -1263,6 +1263,23 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1253 | [k228-rx-1 (K228 steps 3 and 4): segments the host joined, taken whole - GUEST_TSO4 with merged receive buffers](1253-k228-rx-1.md) | written | `dffb3f38` (TheKernel `37e4c7d`) |
 | 1254 | [k251-parts-1 (K251): the round trip to a server answering with channel_reply_receive, taken apart](1254-k251-parts-1.md) | written | `614f51f9` (TheKernel `37e4c7d`) |
 | 1255 | [r2-test-1: night-r2-1's full test - a pager behind its file service, an NMI with a program's tables, ipcparts' own calls, and an AArch64 crash not yet explained](1255-r2-test-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1256 | [bt-smp-1 (M7, K219): LE Secure Connections pairing, the security manager](1256-bt-smp-1.md) | written | `a9aa3d29` (TheKernel `3b670d7`) |
+| 1257 | [bt-le-1 (M7, K219): btd connects to the LE device the user names, pairs with it, and keeps the bond](1257-bt-le-1.md) | written | `4f3ce213` (TheKernel `3b670d7`) |
+| 1258 | [bt-att-1 (M7, K219): the ATT client, GATT discovery and HID over GATT](1258-bt-att-1.md) | written | `473a9643` (TheKernel `3b670d7`) |
+| 1259 | [bt-hogp-1 (M7, K219): a paired LE keyboard types, and comes back by itself](1259-bt-hogp-1.md) | written | `640a8398` (TheKernel `3b670d7`) |
+| 1260 | [bt-classic-1 (M7, K219): btd pairs with a classic Bluetooth device, Secure Connections only](1260-bt-classic-1.md) | written | `ddfe31b6` (TheKernel `3b670d7`) |
+| 1261 | [bt-sim-1 (M7, K219): a Bluetooth keyboard pairs and types in a boot, with no radio](1261-bt-sim-1.md) | written | `37046dd5` (TheKernel `3b670d7`) |
+| 1262 | [bt-classic-hid-1 (M7, K219): a classic Bluetooth keyboard types](1262-bt-classic-hid-1.md) | written | `53525177` (TheKernel `3b670d7`) |
+| 1263 | [bt-classic-again-1 (M7, K219): a bonded classic keyboard comes back by itself](1263-bt-classic-again-1.md) | written | `fe8fe3fb` (TheKernel `3b670d7`) |
+| 1264 | [bt-bond-1-format (M7, K219): the bond table's form on disk](1264-bt-bond-1-format.md) | written | `7c9c2cd9` (TheKernel `3b670d7`) |
+| 1265 | [bt-keyring-1 (M7, K219): btd keeps its Bluetooth bonds across boots, sealed by the keyring](1265-bt-keyring-1.md) | written | `a29a653b` (TheKernel `3b670d7`) |
+| 1266 | [k235-window-1 (K235, step 2): NetSurf draws in a TheTaaJ window, and takes its keys, pointer, wheel, resizes and close box](1266-k235-window-1.md) | written | `85b1bdfc` (TheKernel `3b670d7`) |
+| 1267 | [k235-web-1 (K235, step 3): NetSurf fetches http and https over TheTaaJ's own TCP and TLS, and shows PNG and JPEG by the image crate](1267-k235-web-1.md) | written | `c58891be` (TheKernel `3b670d7`) |
+| 1268 | [k235-fonts-1 (K235, step 4): NetSurf draws its text with TheTaaJ's TrueType rasteriser](1268-k235-fonts-1.md) | written | `9da19493` (TheKernel `3b670d7`) |
+| 1269 | [k235-fonts-2 (K235): NetSurf's sans-serif and serif in DejaVu Sans and DejaVu Serif, and TrueType text in every NetSurf boot test](1269-k235-fonts-2.md) | written | `126e0e81` (TheKernel `3b670d7`) |
+| 1270 | [aa64-stack-slot-1: an exited thread's stack freed while its CPU was still on it - `reap` read the `leaving` flag before asking whether the thread was off its CPU](1270-aa64-stack-slot-1.md) | written | `2f33bcc3` (TheKernel `3b670d7`) |
+| 1271 | [nmi-tables-1: an NMI on the kernel's own tables loads nothing - the machine resets that round 3's fault tests met](1271-nmi-tables-1.md) | written | `67473588` (TheKernel `3b670d7`) |
+| 1272 | [login-dummy-1: a shell's start hashes nothing for the log-in - power64's second boot ran out of its minute](1272-login-dummy-1.md) | written | `c9f120d9` (TheKernel `3b670d7`) |
 
 ## How to run what the entries describe
 
