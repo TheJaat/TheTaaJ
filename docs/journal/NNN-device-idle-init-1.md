@@ -33,6 +33,7 @@ device-idle-2 (MaK-WSL) made power send the profile in force as one byte on `pow
 - **init's own command line was shadowed in its main loop**: `line` there is a log line's `Buffer<512>`, not the command line. The first build passed the buffer where the words were meant, and the compiler refused it. The command line is now kept as `command_words` for the loop.
 - **`init`'s named-handle table had a fixed length** (187). One more name needed 188, and the build said so.
 - **A wrong message on power.profile would have looped init.** A message too long for a small buffer stays queued, and the wait returns at once forever. The receive takes up to MESSAGE_MAX, on the heap, so any message is taken off the channel, dropped and said.
+- **The new checks matched from the start of a line** (`^`), and so did tstates-apply-1's, battery-trip-1's and sysinfo-temp-1's. A service's line can come on the line of a typed echo (MaK's lesson from a failed round, mail 523-526). They now match anywhere in the line: nvme-test, thermal-test (boots 3 and 9) and sysinfo-test, in one commit on top of the stack.
 - None in device-idle-2's code: power's sender, the byte, and the drivers' runtime `options` are used as they were built.
 
 ## Tests
