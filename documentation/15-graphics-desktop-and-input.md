@@ -2103,14 +2103,14 @@ Of each kind only the newest waits. The rule is `user/src/speaker_queue.rs`, tes
 
 ### Keys for hands that cannot chord, keep still or steer a mouse
 
-X11's AccessX and Windows have four keyboard aids; TheTaaJ has all four, in `input::access` and `input::mousekeys`, pure state machines tested on the host with the time passed in. Each is off until turned on, and off it changes no key.
+X11's AccessX and Windows have four keyboard aids; TheTaaJ has all four, in `input::access` and `input::mousekeys`, pure state machines tested on the host with the time passed in. Each is off until turned on, and off it changes no key. Once turned on - from the shell, from the settings window's "Keyboard access" page, or by its keyboard shortcut - it stays on across boots (k127-settings-1): the display keeps the four in the machine's settings as one value, `desktop.access` (`off`, or for example `sticky,slow-300,mousekeys`; delays in milliseconds), and reads it back when it starts. A value that does not read exactly - the file is anyone's who may change settings - is refused whole and the aids are left as they are.
 
 | Aid | What it does | Turned on by |
 |---|---|---|
-| Sticky keys (access-keys-1) | A modifier pressed and let go alone holds for the next key; twice locks it | `display sticky on`, Shift five times |
-| Slow keys (access-keys-1) | A key counts only once held 300 ms | `display slowkeys on\|MS`, the right Shift held 8 s |
-| Bounce keys (bounce-mouse-keys-1) | A key pressed again within 300 ms of its own release is ignored, press and release (X's `debounce_delay`) | `display bouncekeys on\|MS` |
-| Mouse keys (bounce-mouse-keys-1) | The keypad moves the pointer: 8 2 4 6 and the diagonals 7 9 1 3, 5 clicks, + clicks twice, / * - choose left, middle, right, 0 holds the button, . lets go | `display mousekeys on`, Shift+Alt+NumLock |
+| Sticky keys (access-keys-1) | A modifier pressed and let go alone holds for the next key; twice locks it | `display sticky on`, Shift five times, `settings` |
+| Slow keys (access-keys-1) | A key counts only once held 300 ms | `display slowkeys on\|MS`, the right Shift held 8 s, `settings` |
+| Bounce keys (bounce-mouse-keys-1) | A key pressed again within 300 ms of its own release is ignored, press and release (X's `debounce_delay`) | `display bouncekeys on\|MS`, `settings` |
+| Mouse keys (bounce-mouse-keys-1) | The keypad moves the pointer: 8 2 4 6 and the diagonals 7 9 1 3, 5 clicks, + clicks twice, / * - choose left, middle, right, 0 holds the button, . lets go | `display mousekeys on`, Shift+Alt+NumLock, `settings` |
 
 The search finds all four ("mouse keys on"). Mouse keys moves the pointer one pixel at once, then after 160 ms every 40 ms, faster each time along X's curve (`max_speed * (n / time_to_max) ^ 1.5`), up to 30 pixels a move after 30 moves: X's `MouseKeysAccel` with its defaults. Its moves and clicks go through the same path as a mouse's reports, so windows see ordinary pointer events. While it is on, the keypad no longer types digits.
 

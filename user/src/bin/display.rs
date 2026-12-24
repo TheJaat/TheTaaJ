@@ -730,9 +730,11 @@ const WM_HELD: usize = 2 * WINDOWS_MAX + 16;
 const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 
 /// The waits before the windows': messages, keys, windows, the link,
-/// the manager's decisions, pings (6), two each for the four settings
+/// the manager's decisions, pings (6), two each for the five settings
 /// watched (a watch's changes and a read's answer): reduce motion, the
-/// screen-off time (K244), the volume (K237) and the theme (theme-2);
+/// screen-off time (K244), the volume (K237), the theme (theme-2) and
+/// sticky, slow, bounce and mouse keys (K127, k127-settings-1: one
+/// setting for the four, so two waits, not eight);
 /// and the power events (K159). Counted, not rounded: the windows' and
 /// choices' waits fill the rest exactly, and one short `waited[count]`
 /// overruns once every channel is open. It was 10, written for two
@@ -740,8 +742,8 @@ const _: () = assert!(WM_HELD >= 2 * WINDOWS_MAX + 2 + 8);
 /// the choosers' four and all the settings mid-read, the wait list would
 /// have overflowed its array (many-windows-1, which made it 12;
 /// theme-2's and power's waits make it 15 here). And the GPU's driver's
-/// answer about its cursor plane (k229-1): 16.
-const FIXED: usize = 6 + 2 * 4 + 1 + 1;
+/// answer about its cursor plane (k229-1): 16. Keyboard access's: 18.
+const FIXED: usize = 6 + 2 * 5 + 1 + 1;
 /// Each user's session's waits (K279, chooser-session-2): its door, its
 /// hold (closed: the session ended) and its chooser's requests (closed:
 /// its chooser ended, review point 3).
@@ -1018,6 +1020,14 @@ struct Server {
     /// display shows the theme it has (the session kept across a
     /// restart, or dark), so a boot may show dark for a moment.
     theme_setting: Option<taaj::settings::Watched>,
+    /// Sticky, slow, bounce and mouse keys in settingsd (K127,
+    /// k127-settings-1: `desktop.access`, `input::access_kept`), the same
+    /// way: read and watched, written whenever the user turns one on or
+    /// off. Until it answers, all four are off, as they always were.
+    access_setting: Option<taaj::settings::Watched>,
+    /// Its own writes of it not yet told back (`input::access_kept::Echoes`):
+    /// not applied again when they are.
+    access_echoes: input::access_kept::Echoes,
     /// A touchscreen's fingers, read as gestures (K232).
     gestures: Gestures,
     /// Super is down and no other key has been since (K233): let go, it
@@ -1396,8 +1406,16 @@ impl Server {
                         self.press(press);
                     }
                 }
-                AccessOut::StickyKeys(on) => self.access_said("Sticky keys", on, "Shift pressed five times"),
-                AccessOut::SlowKeys(on) => self.access_said("Slow keys", on, "The right Shift held 8 seconds"),
+                // The keyboard's own shortcuts: the user's change too,
+                // kept as one made in the settings (k127-settings-1).
+                AccessOut::StickyKeys(on) => {
+                    self.access_said("Sticky keys", on, "Shift pressed five times");
+                    self.keep_access();
+                }
+                AccessOut::SlowKeys(on) => {
+                    self.access_said("Slow keys", on, "The right Shift held 8 seconds");
+                    self.keep_access();
+                }
             }
         }
         // Alt+Shift switched to US or back (layouts-2): said once - in the
@@ -1423,6 +1441,7 @@ impl Server {
                     // either way of turning it on or off.
                     println!("[display] mouse keys {}", if on { "on" } else { "off" });
                     self.access_said("Mouse keys", on, "Shift+Alt+NumLock");
+                    self.keep_access();
                     continue;
                 }
                 // Without the mouse's acceleration: mouse keys has its own.
@@ -2332,6 +2351,78 @@ impl Server {
         }
     }
 
+    /// Asks settingsd for sticky, slow, bounce and mouse keys as kept
+    /// (K127, k127-settings-1), and to be told when they change: the
+    /// answers come in the loop.
+    fn ask_access(&mut self, names: Option<Handle>) {
+        let settings = names.and_then(|names| taaj::services::Services::new(names).lookup("settings.change").ok());
+        let Some(settings) = settings else {
+            println!("[display] keyboard access: no settings to keep it in");
+            return;
+        };
+        let name = input::access_kept::SETTING;
+        let watched = taaj::settings::Watched::start(settings, name, name);
+        if watched.reading() {
+            println!("[display] keyboard access: asked settingsd ({name})");
+        }
+        self.access_setting = Some(watched);
+    }
+
+    /// Something from settingsd for keyboard access: kept, changed, none
+    /// kept (all four stay as they are: off at a start), or refused as
+    /// untrusted text - left as they are, and said. Applied without being
+    /// written back: only the user's own change is kept (`keep_access`).
+    fn access_setting_event(&mut self, channel: Handle) {
+        let Some(watched) = self.access_setting.as_mut() else { return };
+        let name = input::access_kept::SETTING;
+        let read = match watched.event(channel) {
+            taaj::settings::Event::Value(Some(text)) => Some((input::access_kept::read(&text), text)),
+            taaj::settings::Event::Value(None) => {
+                println!("[display] keyboard access: none kept");
+                None
+            }
+            // The display's own write told back: applied already.
+            taaj::settings::Event::Changed(text) if text.split_once('=').is_some_and(|(n, v)| n == name && self.access_echoes.echo(v)) => None,
+            taaj::settings::Event::Changed(text) => input::access_kept::changed(&text).map(|read| (read, text)),
+            taaj::settings::Event::Gone => {
+                let gap = watched.retry_at().map_or(0, |at| at.saturating_sub(taaj::ticks()));
+                println!("[display] keyboard access: settingsd went - looking again in {} s", gap / abi::TICKS_PER_SECOND);
+                None
+            }
+            taaj::settings::Event::Nothing => None,
+        };
+        match read {
+            Some((Ok(kept), _)) => {
+                println!("[display] keyboard access: {name} says {}", kept.describe());
+                self.set_sticky(kept.sticky);
+                self.set_slow(input::access_kept::Kept::ticks(kept.slow_ms, abi::TICKS_PER_SECOND));
+                self.set_bounce(input::access_kept::Kept::ticks(kept.bounce_ms, abi::TICKS_PER_SECOND));
+                // A button mouse keys held, let go by turning it off, is
+                // flushed by the loop's `mouse_keys_tick`.
+                self.set_mouse_keys(kept.mouse_keys);
+            }
+            Some((Err(why), text)) => println!("[display] keyboard access: {text:?} refused ({why:?}): kept as it is"),
+            None => {}
+        }
+    }
+
+    /// Sticky, slow, bounce and mouse keys as they are now, kept in
+    /// settingsd (K127, k127-settings-1) - called when the user changed
+    /// one: from the shell or a window (`abi::display::STICKY_KEYS` and
+    /// the rest), or by the keyboard's own shortcuts. Not when settingsd
+    /// said it. The user's choice wins over a read still on its way.
+    fn keep_access(&mut self) {
+        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND);
+        let Some(watched) = self.access_setting.as_mut() else { return };
+        watched.forget_read();
+        let value = kept.value();
+        if watched.set(&format!("{}={value}", input::access_kept::SETTING)) {
+            self.access_echoes.wrote(value);
+        } else {
+            println!("[display] keyboard access: settingsd did not take it - not kept");
+        }
+    }
+
     /// Something from settingsd on `channel`: the read's answer, read
     /// untrusted (none kept: animations; not on or off: motion stays
     /// off), a watched change read the same way, or settingsd gone.
@@ -2379,6 +2470,11 @@ impl Server {
         if let Some(watched) = self.theme_setting.as_mut() {
             if watched.retry(now) {
                 println!("[display] the theme: settingsd asked again ({} watched, read back)", gui::theme::SETTING);
+            }
+        }
+        if let Some(watched) = self.access_setting.as_mut() {
+            if watched.retry(now) {
+                println!("[display] keyboard access: settingsd asked again ({} watched, read back)", input::access_kept::SETTING);
             }
         }
         let Some(watched) = self.reduce_setting.as_mut() else { return };
@@ -4911,6 +5007,8 @@ fn main() -> i64 {
         volume_setting: None,
         volume: None,
         theme_setting: None,
+        access_setting: None,
+        access_echoes: input::access_kept::Echoes::new(),
         gestures: Gestures::default(),
         super_alone: false,
         copy_asked: None,
@@ -4978,6 +5076,7 @@ fn main() -> i64 {
     // The theme as kept (theme-2): after the session's restore, so that
     // what settingsd keeps - the user's last choice, across boots - wins.
     server.ask_theme(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
+    server.ask_access(taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err()));
     // The batteries' charge and the source, for the panel (K159): asked
     // now, and again each minute while there is none (`tick`); without
     // `power.watch` in the manifest, or with no power service, None, and
@@ -5042,6 +5141,7 @@ fn main() -> i64 {
         VolumeSetting,
         Power,
         ThemeSetting,
+        AccessSetting,
         Plane,
         Client(usize),
         Choice(usize),
@@ -5101,6 +5201,11 @@ fn main() -> i64 {
                 wait_on(channel, From::ThemeSetting);
             }
         }
+        if let Some(watched) = &server.access_setting {
+            for channel in watched.waits() {
+                wait_on(channel, From::AccessSetting);
+            }
+        }
         for (slot, client) in server.clients.iter().enumerate() {
             if let Some(client) = client {
                 wait_on(client.channel, From::Client(slot));
@@ -5148,6 +5253,7 @@ fn main() -> i64 {
         let due = server.blank_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.volume_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         let due = server.theme_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
+        let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
@@ -5247,6 +5353,9 @@ fn main() -> i64 {
                 }
                 // The theme, as kept or as changed (K231, theme-2).
                 From::ThemeSetting => server.theme_setting_event(waited[ready]),
+                // Sticky, slow, bounce and mouse keys, as kept or as
+                // changed (K127, k127-settings-1).
+                From::AccessSetting => server.access_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
                     if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
@@ -5648,11 +5757,22 @@ impl Server {
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
             [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
-            [abi::display::STICKY_KEYS, on] if on <= 1 => self.set_sticky(on == 1),
-            [abi::display::SLOW_KEYS, ticks] => self.set_slow(ticks),
-            [abi::display::BOUNCE_KEYS, ticks] => self.set_bounce(ticks),
+            // Kept for the next boot (K127, k127-settings-1).
+            [abi::display::STICKY_KEYS, on] if on <= 1 => {
+                self.set_sticky(on == 1);
+                self.keep_access();
+            }
+            [abi::display::SLOW_KEYS, ticks] => {
+                self.set_slow(ticks);
+                self.keep_access();
+            }
+            [abi::display::BOUNCE_KEYS, ticks] => {
+                self.set_bounce(ticks);
+                self.keep_access();
+            }
             [abi::display::MOUSE_KEYS, on] if on <= 1 => {
                 self.set_mouse_keys(on == 1);
+                self.keep_access();
                 self.mouse_keys_flush(mouse, batch);
             }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
