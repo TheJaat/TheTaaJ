@@ -52,7 +52,9 @@ btd parses what radios send, so it must never hold keyring.admin, which opens ev
 
 1. **A file gone bad while the keeper waited was not written again** (a mutant found it). After a load, the ring locked again and the file changed meanwhile. It was set aside at the next load, but the keeper still took it to hold the table it had read before, so a store of that same table wrote nothing, and the disk was left with no file. Setting aside now forgets what the file held. There is a test for it.
 2. **An error from keyd's wait would have ended btd.** btd's idle wait answers any error with an exit (the link's PeerClosed means the system is going down). With keyd's answer channel in that wait, a keyd that stopped would have stopped btd too. That arm now asks `due` first. It is checked by reading only: it is not reached on the host, and not booted.
-3. bt-bond-1-format's merge into bt-classic-1 conflicted in bluetooth/src/lib.rs (both added a module) and in tools/fuzz.sh (both added a seed case). Both were kept, with the `;;` between the cases.
+3. **A store during someone's unlock could have had btd restarted** (bt-store-1, asked by MaK-WSL in 524). keyd answers nothing while another program's `keyring unlock` runs Argon2id, and `Kept` waits up to keyring.rs's 30 s for its answer, on btd's own loop. btd's ping watch is 2 s, so init would have taken btd for hung and started it again, dropping its links. `Kept` now runs on a thread of its own (`bonds_kept::Keeping`). btd's loop only hands the bonds over (the latest wins; an older one not yet written is wiped) and takes what a load read; the two talk through a lock and a channel each way, whose byte means "look". The keeper thread loads first, so no store can reach the disk before the file was read, as before (the keep crate's phases). If the thread cannot start, or ends, btd says so and keeps its bonds for the run alone; the idle wait's error arm still asks `due` first, which now notices the thread's end. Checked by building (user64, AArch64, clippy clean), not booted.
+4. **boot64's expected handle list missed `bluetooth.admin`** (MaK-WSL 526): shell.service gained it (bt-classic-1's pairing admin), but the Makefile's EXPECT_NAMES still listed `tpm.check bluetooth power.watch`, so boot64, boot64-uefi, intremap64 and aarch64-keys would fail. Now `tpm.check bluetooth bluetooth.admin power.watch`; on a tree with k218-sim-1, `wlan` follows `bluetooth.admin`.
+5. bt-bond-1-format's merge into bt-classic-1 conflicted in bluetooth/src/lib.rs (both added a module) and in tools/fuzz.sh (both added a seed case). Both were kept, with the `;;` between the cases.
 
 ## Tests
 
@@ -89,7 +91,8 @@ Not booted: this branch was built and host-tested only. The boot steps for MaK-W
 3. Any boot with `usb`: btd now asks the registry for `files` and `keyring.bluetooth` at its start (its names grant is new). Watch its first lines for "no file service" or "no keyring.bluetooth".
 
 To look at, on a boot:
-- While another program's `keyring unlock` runs Argon2id, keyd answers nothing, and a store of btd's waits for keyd for up to keyring.rs's 30 s. btd's ping watch is 200 ticks, so init could take btd for hung if a pairing ends during someone's unlock. btd only asks keyd after a change or after keyd's own wake-up, so this should be rare.
+- A pairing that ends during someone's `keyring unlock`: btd must keep answering pings (no "btd hung" from init), and the bond is written once the unlock is over (bug 3, bt-store-1).
+- btd's first lines should not say "no thread for the kept bonds"; it starts one more thread (64 KiB stack).
 - btd now holds the file service that can change files, as settingsd and keyd do. The table on disk is sealed, so its confidentiality is keyd's. But a btd taken over through a radio parser could write other files. A file channel narrowed to /var/bluetooth would need the file service's help: there is no such grant today.
 
 **Merged with bt-classic-again-1, on branch bt-k219-1** (K219's one tip, TheKernel bt-k219-1).

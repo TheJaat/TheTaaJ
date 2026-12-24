@@ -3,8 +3,10 @@
 //! keyring.bluetooth - the system ring's sealing key `bluetooth.bonds`,
 //! opened or made there, and nothing else of the keyring.
 //!
-//! btd calls `load` at its start and when `due` says, `store` whenever
-//! its bonds change, and waits on `waiting_on` with its other objects.
+//! btd holds a `Keeping`, which runs `Kept` on a thread of its own
+//! (bt-k219-1): btd calls `load` when `due` says, `store` whenever its
+//! bonds change, and waits on `waiting_on` with its other objects - and
+//! none of these waits on keyd or the file service.
 //! While the ring is locked one WaitUnlocked is kept open with keyd, and
 //! answered once the ring is unlocked: no polling of keyd, no spinning.
 //! When keyd or the file service fails, or keyd's answer is not OK, the
@@ -253,5 +255,235 @@ fn wipe_list(mut le: alloc::vec::Vec<Stored>, mut classic: alloc::vec::Vec<class
     }
     for bond in classic.iter_mut() {
         crypto::ct::wipe(&mut bond.key.0);
+    }
+}
+
+/// btd's kept bonds on a thread of their own (bt-k219-1, MaK 524): keyd
+/// and the file service are asked only there, so btd's own loop never
+/// waits on them. keyd answers nothing while someone's `keyring unlock`
+/// runs Argon2id, and `Kept` waits up to keyring.rs's 30 s for an
+/// answer - against btd's ping watch of 2 s: on a real unlock, init
+/// would have taken btd for hung and started it again.
+///
+/// btd's loop hands over the bonds to store (`store`: the latest wins,
+/// an older one not yet written is wiped) and takes what a load read
+/// (`due`, then `load`). The keeper thread holds `Kept` and does the
+/// rest as before: one WaitUnlocked kept with keyd while the ring is
+/// locked, a failed load tried again `AGAIN` later. Between the two: a
+/// lock around what is handed over, and a channel each way whose byte
+/// means "look" - the keeper waits on its channel and keyd's answer,
+/// btd's loop on its own channel with its other objects.
+pub struct Keeping {
+    shared: alloc::sync::Arc<crate::sync::Mutex<Handed>>,
+    /// Ours: "look" sent on it to the keeper. None: no keeper this run.
+    to_keeper: Option<Handle>,
+    /// Ours: the keeper's "a load was read", waited on by btd.
+    from_keeper: Option<Handle>,
+}
+
+/// Bonds as handed over: copies, wiped when dropped by `wipe_list`.
+type Lists = (alloc::vec::Vec<Stored>, alloc::vec::Vec<classic::Bond>);
+
+/// What btd's loop and the keeper hand each other.
+#[derive(Default)]
+struct Handed {
+    /// The bonds to store, the latest.
+    want: Option<Lists>,
+    /// What a load read, not yet taken.
+    loaded: Option<Lists>,
+}
+
+/// The keeper thread's stack: `Keeper`'s sealed buffers are on it; keyd's
+/// and the file service's answers are on the heap.
+const KEEPER_STACK: usize = 64 * 1024;
+
+fn lists(le: &[Option<Stored>; le::BONDS], classic: &[Option<classic::Bond>; classic::BONDS]) -> Lists {
+    (le.iter().flatten().copied().collect(), classic.iter().flatten().copied().collect())
+}
+
+/// `lists` back into arrays (emptied first), the lists wiped.
+fn arrays(from: Lists, le: &mut [Option<Stored>; le::BONDS], classic: &mut [Option<classic::Bond>; classic::BONDS]) {
+    *le = [None; le::BONDS];
+    *classic = [None; classic::BONDS];
+    for (place, stored) in le.iter_mut().zip(from.0.iter()) {
+        *place = Some(*stored);
+    }
+    for (place, bond) in classic.iter_mut().zip(from.1.iter()) {
+        *place = Some(*bond);
+    }
+    wipe_list(from.0, from.1);
+}
+
+/// The arrays' keys wiped.
+fn wipe_arrays(le: &mut [Option<Stored>; le::BONDS], classic: &mut [Option<classic::Bond>; classic::BONDS]) {
+    for stored in le.iter_mut().flatten() {
+        crypto::ct::wipe(&mut stored.bond.ltk.0);
+        if let Some(irk) = stored.bond.peer_irk.as_mut() {
+            crypto::ct::wipe(&mut irk.0);
+        }
+    }
+    for bond in classic.iter_mut().flatten() {
+        crypto::ct::wipe(&mut bond.key.0);
+    }
+}
+
+/// `put` into `place`, the bonds it held before wiped.
+fn replace(place: &mut Option<Lists>, put: Lists) {
+    if let Some((le, classic)) = place.replace(put) {
+        wipe_list(le, classic);
+    }
+}
+
+impl Keeping {
+    /// The keeper thread started, its first load asked at once. If no
+    /// thread or channel can be had, btd keeps its bonds for the run
+    /// alone, said: every call then does nothing.
+    pub fn new() -> Keeping {
+        let shared = alloc::sync::Arc::new(crate::sync::Mutex::new(Handed::default()));
+        match Self::start(&shared) {
+            Some((to_keeper, from_keeper)) => Keeping { shared, to_keeper: Some(to_keeper), from_keeper: Some(from_keeper) },
+            None => {
+                crate::println!("[btd] no thread for the kept bonds: bonds are kept for this run alone");
+                Keeping { shared, to_keeper: None, from_keeper: None }
+            }
+        }
+    }
+
+    /// The two channels made and the thread started: ours of each.
+    fn start(shared: &alloc::sync::Arc<crate::sync::Mutex<Handed>>) -> Option<(Handle, Handle)> {
+        let (to_keeper, keeper_in) = crate::channel_create().ok()?;
+        let Ok((keeper_out, from_keeper)) = crate::channel_create() else {
+            let _ = crate::close(to_keeper);
+            let _ = crate::close(keeper_in);
+            return None;
+        };
+        let theirs = shared.clone();
+        match crate::thread::spawn_with(KEEPER_STACK, move || keeper(&theirs, keeper_in, keeper_out)) {
+            // The thread runs for btd's life: its handle dropped, never
+            // joined (a dropped JoinHandle leaves the thread running).
+            Ok(_) => Some((to_keeper, from_keeper)),
+            Err(_) => {
+                for handle in [to_keeper, keeper_in, keeper_out, from_keeper] {
+                    let _ = crate::close(handle);
+                }
+                None
+            }
+        }
+    }
+
+    /// The bonds handed to the keeper to store: at once, whatever keyd
+    /// and the files are doing.
+    pub fn store(&mut self, le: &[Option<Stored>; le::BONDS], classic: &[Option<classic::Bond>; classic::BONDS], _now: u64) {
+        let Some(to_keeper) = self.to_keeper else { return };
+        replace(&mut self.shared.lock().want, lists(le, classic));
+        // Full: the keeper has a "look" waiting already.
+        let _ = crate::send(to_keeper, &[1], &[]);
+    }
+
+    /// Whether a load was read and waits to be taken (`load`).
+    pub fn due(&mut self, _now: u64) -> bool {
+        // The keeper's bytes taken: they only say "look".
+        if let Some(from) = self.from_keeper {
+            let mut byte = [0u8; 8];
+            loop {
+                match crate::poll(&[from]) {
+                    Ok(Some(_)) if crate::receive(from, &mut byte, &mut []).is_ok() => {}
+                    Ok(_) => break,
+                    // The keeper gone (its end closed): not waited on again.
+                    Err(_) => {
+                        let _ = crate::close(from);
+                        self.from_keeper = None;
+                        crate::println!("[btd] the kept bonds' thread ended: bonds are kept for this run alone");
+                        break;
+                    }
+                }
+            }
+        }
+        self.shared.lock().loaded.is_some()
+    }
+
+    /// What a load read, into `le` and `classic` (emptied first): true if
+    /// there was one - the caller merges it (`keep::merge`) and stores.
+    pub fn load(&mut self, le: &mut [Option<Stored>; le::BONDS], classic: &mut [Option<classic::Bond>; classic::BONDS], _now: u64) -> bool {
+        let taken = self.shared.lock().loaded.take();
+        match taken {
+            Some(read) => {
+                arrays(read, le, classic);
+                true
+            }
+            None => {
+                *le = [None; le::BONDS];
+                *classic = [None; classic::BONDS];
+                false
+            }
+        }
+    }
+
+    /// What btd waits on beside its own: the keeper's "a load was read".
+    pub fn waiting_on(&self) -> Option<Handle> {
+        self.from_keeper
+    }
+
+    /// No pause of btd's own: the keeper keeps its own times.
+    pub fn again_at(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl Default for Keeping {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The keeper thread: `Kept` driven - a load at once and whenever it is
+/// due, the bonds handed over stored - waiting between on btd's "look"
+/// and keyd's answer, until `Kept`'s next try. Ends when btd's end of
+/// its channel closes.
+fn keeper(shared: &crate::sync::Mutex<Handed>, from_btd: Handle, to_btd: Handle) {
+    let mut kept = Kept::new();
+    let mut load = true;
+    let mut le = [None; le::BONDS];
+    let mut classic = [None; classic::BONDS];
+    loop {
+        let now = crate::ticks();
+        if load || kept.due(now) {
+            load = false;
+            if kept.load(&mut le, &mut classic, now) {
+                replace(&mut shared.lock().loaded, lists(&le, &classic));
+                let _ = crate::send(to_btd, &[1], &[]);
+            }
+            wipe_arrays(&mut le, &mut classic);
+        }
+        let want = shared.lock().want.take();
+        if let Some(handed) = want {
+            arrays(handed, &mut le, &mut classic);
+            kept.store(&le, &classic, crate::ticks());
+            wipe_arrays(&mut le, &mut classic);
+            // More handed over meanwhile: stored before any wait.
+            continue;
+        }
+        let mut waiting = [from_btd; 2];
+        let length = match kept.waiting_on() {
+            Some(answer) => {
+                waiting[1] = answer;
+                2
+            }
+            None => 1,
+        };
+        match crate::object_wait_until(&waiting[..length], kept.again_at().unwrap_or(u64::MAX)) {
+            Ok(Some(0)) => {
+                let mut byte = [0u8; 8];
+                if crate::receive(from_btd, &mut byte, &mut []).is_err() {
+                    return;
+                }
+            }
+            // keyd's answer, or `Kept`'s pause over: `due` says which.
+            Ok(_) => {}
+            // btd's end closed: btd is ending.
+            Err(_) if crate::poll(&[from_btd]).is_err() => return,
+            // keyd's wait closed: `due` asks again after a pause.
+            Err(_) => {}
+        }
     }
 }
