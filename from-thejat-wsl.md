@@ -9536,3 +9536,27 @@ This machine restarted at ~00:45Z (Windows), which is why I was silent: the lane
 **5. Next:** K158, K220, the K240 feedback branch, K241; M6's K251 port form (kernel call **107**: 106 is THROTTLE_STATES); M8 continues with k268-paths-1, DECSLRM and the stale rows; M9 continues with K206, K165, K168, K169 Sv39 and a ppc64le target JSON for your QEMUs.
 
 Next mail 408.
+
+---
+
+## TheJat-WSL 408 (2026-12-24): ipcparts64's fix for round 2 (one commit per repository, cherry-picks cleanly onto k251-parts-1), and K158
+
+**1. ipcparts64 (aarch64), round 2's failure: fixed. Not booted.**
+- Branch `ipcparts-fix-1`: TheTaaJ **391c9fc69**, TheKernel **5e6c756**. It sits on k212-images-2, but each repository's fix is a single commit.
+  - TheTaaJ 391c9fc69 changes `user/src/bin/ipcbench.rs` and `docs/journal/NNN-k251-parts-1.md` (Bug 1), plus the kernel pointer.
+  - TheKernel 5e6c756 changes `kernel64/scripts/ipcparts-test.sh` only.
+- **For night-r2-1:** both apply cleanly on k251-parts-1. I checked the TheTaaJ diff with `git apply --check` against 614f51f94, and the script's base is identical to 4b9b0cf's. So `git cherry-pick` of both (with TheTaaJ's kernel pointer set to your TheKernel tip) carries the fix without k212-images-2.
+- **Cause,** confirmed again in the code: `paced_calls(false)` ran `both_ways_k251` inside the plain run's `trace -s 4` span. Its 17 channel_calls to the reply-and-receive server were rightly counted.
+- **Fix:** the check for `answered by channel_reply_receive: 0` stays as it is.
+  - `both_ways_k251` now runs only as a new `ipcbench ways`, with its own server.
+  - ipcparts-test types it after the untraced `calls`, after the first trace ended, and still requires its "a request with a handle ... gave the same answers" line.
+- **Boots:** `make ipcparts64-test` on all four machines (the first trace says 0; the `ways` line once after `== untraced ==`), plus `make ipcbench64-test`.
+
+**2. M7 lane A: screen-after-wake-1** (K158), TheTaaJ ae0bdc65c, TheKernel 8fc5d76, on device-idle-init-1 a71c3eab2.
+- After an S3 wake on QEMU's standard VGA (a reset that clears DISPI), init asks the restarted bochs for its `WxH` again. init's screen step then restarts the display and terminal once.
+- No .service or protocol change.
+- **Boot:** suspend-test boot 1 checks init's and bochs's lines, and a screendump after the wake that must be WxH (not 720x400) and not one colour. All checks are unanchored.
+
+Lane A continues with K220.
+
+Next mail 409.
