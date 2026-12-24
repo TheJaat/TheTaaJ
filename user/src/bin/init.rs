@@ -967,6 +967,16 @@ fn stick_names(keeper: &Keeper, tell: &impl Fn(&[u8], Handle, u32) -> Result<(),
 /// made with TRANSFER (needed to hand it over) and then handed over with
 /// only the rights in the grant - so the service cannot pass it on.
 fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
+    start_weighed(launcher, name, grants, argument, abi::sched::WEIGHT_DEFAULT)
+}
+
+/// `start`, its group given the weight `weight` (its file's `weight N`,
+/// K100, k100-weight-1) before the program starts in it. init holds the
+/// services' group, so it may weigh the groups it makes there; the
+/// service itself is handed its group without WRITE (the kernel strips
+/// it too), so it cannot weigh itself up. A weight that cannot be set
+/// leaves the default: the service starts all the same.
+fn start_weighed(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64, weight: u64) -> Result<Handle, Error> {
     let mut copies = [(0u64, 0u32); servicefile::GRANTS_MAX];
     for (n, &(handle, rights)) in grants.iter().enumerate() {
         match taaj::duplicate(handle, rights | TRANSFER) {
@@ -985,6 +995,11 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
     let mut argument = argument;
     if length < copies.len() {
         if let Some(group) = group_for(name, false) {
+            if weight != abi::sched::WEIGHT_DEFAULT {
+                if let Err(error) = taaj::sched_group_set_weight(group, weight) {
+                    println!("[init] could not give {name} weight {weight}: {error:?}");
+                }
+            }
             copies[length] = (group, DUPLICATE | TRANSFER);
             length += 1;
             argument |= abi::startup::GROUP;
@@ -3129,7 +3144,7 @@ fn main() -> i64 {
             }
         }
         // (tmp is the fs program, under another name: its file says so.)
-        let process = start(launcher, service.program, &service.grants, 0)?;
+        let process = start_weighed(launcher, service.program, &service.grants, 0, service.file.weight)?;
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
         let told = match service.name {

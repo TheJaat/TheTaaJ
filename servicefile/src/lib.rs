@@ -58,6 +58,12 @@
 //!   An administrator may keep one on at boot (`service enable NAME`,
 //!   sshd-boot-1): init lists it in `/etc/init/enabled` (`enabled`) and
 //!   starts it at each boot until `service disable NAME`.
+//! - `weight N`: its group's weight (K100, k100-weight-1), 1 to 10000,
+//!   100 if not said - as Linux's `cpu.weight`. The services share the
+//!   services' group of processes in proportion to their weights: a
+//!   service of weight 200 gets twice what one of 100 gets while both
+//!   are busy. Only between services: their group as a whole still gets
+//!   one share against the sessions'.
 //!
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
@@ -279,6 +285,9 @@ pub struct Service<'a> {
     /// given "swap" among its names - not among `uses`, which also
     /// orders restarts after a resume. `swap no REASON...` says why not.
     pub swap: bool,
+    /// Its group's weight (`weight N`, k100-weight-1):
+    /// abi::sched::WEIGHT_DEFAULT unless said.
+    pub weight: u64,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -417,6 +426,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         when_asked: false,
         config_windows: Vec::new(),
         swap: true,
+        weight: abi::sched::WEIGHT_DEFAULT,
     };
     let mut program = false;
     let mut swap_said = false;
@@ -509,6 +519,13 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 }
                 _ => return Err(fail("stop never, or stop after SECONDS")),
             },
+            "weight" => {
+                let [_, weight] = words[..] else { return Err(fail("weight N")) };
+                service.weight = number(weight).map_err(fail)?;
+                if !(abi::sched::WEIGHT_MIN..=abi::sched::WEIGHT_MAX).contains(&service.weight) {
+                    return Err(fail("weight: 1 to 10000"));
+                }
+            }
             "start" => match words[..] {
                 [_, "when-asked"] => service.when_asked = true,
                 _ => return Err(fail("start when-asked")),

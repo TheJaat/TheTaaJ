@@ -658,6 +658,8 @@ The line kinds, from the `servicefile` crate's documentation:
 
 Notice how the capability ideas of chapter 07 appear as words: `grant` lines are startup handles with rights, in order (what a service **works on**); `uses` lines are its registry namespace (what it **uses of other services**); `serves` lines tell the registry what to hand out, and `delegable` (DUPLICATE and TRANSFER) says whether a client may pass its copy on.
 
+A later line kind, `weight N` (K100, k100-weight-1), gives the service's group of processes a weight, 1 to 10000, 100 if not said - Linux's `cpu.weight`. init makes each service's group inside the services' group, which it holds, so it may weigh it (SCHED_GROUP_WEIGHT, chapter 05); the service is handed its group without that right, so it cannot weigh itself up. The services share their group's one share in proportion: a busy indexer with `weight 25` gets a fifth of what a busy service of 100 gets, and the sessions' share is untouched. No shipped service file says one yet.
+
 `init.conf` gives the start order:
 
 `user/services/init.conf:1-34`
