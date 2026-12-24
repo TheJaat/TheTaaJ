@@ -28,6 +28,14 @@ Since chooser-session-2 (entry 1110) the log-in registers each user's session wi
    - **Fix:** the door of its own above; SESSION on `windows` refused.
    - **Proof:** by type-checking and reading: init's names, the two service files (read by `servicefile`'s `user_files` test, as init and the shell will), the display's waits, the log-in's lookup. The host test checks the new refusal byte and its words (two mutations below). The boot proof is chooser64-test step 6b's new lines (`a session through the machine's windows: refused (5)` and the display's `it was not asked on the display's session door`) and its second boot's real log-ins, which now register on the new door. Not booted.
 
+## Review (MaK-WSL)
+
+1. **The shell's expected handle list was not updated.**
+   - **Evidence:** the Makefile's `EXPECT_NAMES` (boot64, boot64-uefi, intremap64, aarch64-keys and others read it) ended `... files.unlock files.slots`. With `uses windows.sessions` in shell.service, the registry's line for the shell ends `... files.slots windows.sessions`.
+   - **Cause:** the same miss as k218-sim-1's `wlan` (r2-test-1), which failed four boot tests in a full test.
+   - **Fix:** `windows.sessions` added at the end of the expected list, in shell.service's order.
+   - **Proof:** the full test's boot tests.
+
 ## Tests
 
 All on the host; nothing booted (a full test was running on this machine). Every cargo command capped (`systemd-run --user --scope -p CPUQuota=100% ... nice -n 19`, `-j 1`).
