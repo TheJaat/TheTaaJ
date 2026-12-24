@@ -117,8 +117,14 @@ on black, whatever colours it asked for; inverse is kept.
 
 ## The history
 
-The last 1000 lines that scrolled off the top of the main screen
-(`console::HISTORY_LINES`), fewer if they are long - they share 768 KiB.
+The last 20,000 lines that scrolled off the top of the main screen
+(`console::HISTORY_LINES`), fewer if they are long - they share 960 KiB
+(`console::HISTORY_BYTES`; k270-budget-1, 768 KiB and 5000 lines
+before). A row costs eight bytes, a byte a character for ASCII and
+Latin-1 (four more for any other character), and six bytes a change of
+colour or style: about 20,000 rows of a build's output, 11,000 plain
+rows of 80 characters, 3000 of 320, 3000 of 60 Cyrillic or Devanagari
+letters, 4000 rows of 39 Chinese characters.
 Shift+Page Up and Shift+Page Down move a page (the window's rows less
 one), the wheel three lines a click; any key typed, or any text shown,
 goes back to the bottom. The history is kept through a crash of the
@@ -247,7 +253,8 @@ view, selection and search, and `stty size` in it says its own size.
 Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 
 - **At most four shells** in one window (`PANES_MAX`): a pane's grid
-  with its history is 1.4 MiB, what it shows 0.3 MiB more.
+  with its history is 1.7 MiB (k270-budget-1), what it shows 0.3 MiB
+  more.
 - **How a pane's shell is started**: the terminal sends `\0pane\0`
   (`abi::stream::PANE`) on the keys of the shell with the keys, which
   starts a shell as `terminal` does and sends the terminal its screen

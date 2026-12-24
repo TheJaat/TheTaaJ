@@ -1408,7 +1408,9 @@ const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADE
 /// a grid that grows past it fails the build, here, and not a boot -
 /// with time to decide (a bigger KEPT_SIZE, smaller slots) before the
 /// room is gone. With term-24 (a grid of 1,543,680 bytes, 3 slots of
-/// 64 KiB) about 348 KiB is free; 64 KiB must stay.
+/// 64 KiB) about 348 KiB was free; k270-budget-1 gave 251 KiB of it to
+/// the history (a grid of 1,816,312 bytes), so 82 KiB is free now, and
+/// 64 KiB must stay.
 const KEPT_MARGIN: usize = 64 * 1024;
 const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
 /// Says the header and the slots are whole (and, "2", written after
@@ -1549,8 +1551,9 @@ fn zeroed<T>() -> alloc::boxed::Box<T> {
 }
 
 /// The most shells one terminal window holds, in all its tabs and panes
-/// together (K271): each pane's grid, with its history, is 1.4 MiB and
-/// what it shows 0.3 MiB more - four is 7 MiB of the terminal's memory,
+/// together (K271): each pane's grid, with its history, is 1.7 MiB
+/// (k270-budget-1; 1.5 MiB before) and what it shows 0.3 MiB more -
+/// four is 8 MiB of the terminal's memory,
 /// and more than four side by side are too narrow to read.
 const PANES_MAX: usize = 4;
 
