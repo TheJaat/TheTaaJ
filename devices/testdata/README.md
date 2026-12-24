@@ -7,6 +7,12 @@ there is no `iasl` on the machines that build TheTaaJ:
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-warm.aml --tmp 70 --crt 100 --psv 60 --ac0 40
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-critical.aml --tmp 105 --crt 100 --ac0 40
 
+For `sysinfo` (sysinfo-thermal-1): a zone below freezing (-5 °C,
+2682 tenths of a kelvin) with every trip `sysinfo` shows - `_CRT`,
+`_HOT` and `_PSV` - and no fan:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-trips.aml --tmp -5 --crt 100 --hot 95 --psv 60
+
 The boot tests make theirs the same way and give them to QEMU with
 `-acpitable file=...`.
 

@@ -46,6 +46,8 @@ const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
 const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
 // i2c-hid-1's I2cHid, sent on power.watch as Watch is.
 const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
+// sysinfo-thermal-1's Thermal, sent on power.watch as I2cHid is.
+const _: () = assert!(power::THERMAL == protocols::power::OP_THERMAL);
 
 extern crate alloc;
 
@@ -1180,6 +1182,16 @@ impl Firmware {
     }
 
     /// The EC polled, the lids and the batteries read: every LOOK_TICKS.
+    /// Every thermal zone read now, for THERMAL (sysinfo-thermal-1):
+    /// `_TMP` and the trips run in the firmware's AML when a program
+    /// asks, so `sysinfo` says this second's temperatures, and nothing
+    /// is polled for it. Only read: the zones' policies step at their
+    /// own periods (`look_zones`), and a reading here starts no fan and
+    /// slows no CPU - it acts on nothing.
+    fn zones_now(&mut self) -> alloc::vec::Vec<acpi_thermal::Zone> {
+        self.zones.iter().map(|watch| acpi_thermal::read(&mut self.aml, &watch.path, &mut self.machine)).collect()
+    }
+
     fn look(&mut self, system: Option<Handle>) {
         self.query_ec(true);
         self.look_at_lids();
@@ -2791,6 +2803,22 @@ fn main() -> i64 {
             let answer = firmware.as_ref().map_or_else(|| i2c_hid::encode(&[]), |f| i2c_hid::encode(&f.touchpads));
             let told = taaj::send(handles[0], &answer, &[]).is_ok();
             println!("[power] I2C-HID: asked - {} device(s) told{}", answer[0], if told { "" } else { " (the asker had gone)" });
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        // THERMAL (sysinfo-thermal-1, K243): `sysinfo` asks, through
+        // power.watch, what the ACPI thermal zones say - each read now,
+        // the answer on its channel, which is then closed. No ACPI (PSCI,
+        // SBI) or no zone: a count of 0, which sysinfo says. Not logged
+        // when answered: each `sysinfo` would add a line, and one written
+        // while sysinfo prints its own can land inside them on the serial
+        // console the boot tests read.
+        if n == 1 && message[0] == power::THERMAL && count == 1 {
+            let zones = firmware.as_mut().map(Firmware::zones_now).unwrap_or_default();
+            let answer = acpi_thermal::encode_zones(&zones);
+            if taaj::send(handles[0], &answer, &[]).is_err() {
+                println!("[power] thermal: asked for the zones, and the asker had gone");
+            }
             let _ = taaj::close(handles[0]);
             continue;
         }
