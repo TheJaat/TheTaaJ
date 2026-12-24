@@ -344,7 +344,7 @@ Handles, in order: answer.
 
 ## Attrs (request 90)
 
-`name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory.
+`name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none. A directory has them as a file does where the store keeps them (TaajFS version 23, /tmp; taajfs-attrs-2), the root's at the name "".
 
 | Byte | Field | Type |
 |---|---|---|

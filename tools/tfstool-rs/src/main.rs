@@ -403,8 +403,9 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A file's attributes (J111): each one's name, type (its four
-        // letters), size and - text, or hex - its value.
+        // A file's attributes (J111) - or a directory's (version 23) -
+        // each one's name, type (its four letters), size and - text, or
+        // hex - its value.
         ["attrs", image, name] => {
             let list = open(image)?.attributes(name).map_err(|e| format!("attrs: {name}: {e}"))?;
             for attribute in list {
@@ -418,7 +419,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // A string attribute (J111): the volume becomes version 10.
+        // A string attribute (J111): the volume becomes version 10 - 23
+        // if it is a directory's.
         ["setattr", image, name, attribute, text] => {
             let given = tfstool::format::Attribute::new(attribute, tfstool::format::attribute_type::STRING, text.as_bytes());
             open(image)?.set_attribute(name, given).map_err(|e| format!("setattr: {name}: {attribute}: {e}"))?;
@@ -1130,6 +1132,29 @@ mod tests {
         run(&["damage", &image.0, "d"]).unwrap();
         let mut v = open(&image.0).unwrap();
         assert_eq!(v.list_in("d").unwrap().len(), 1);
+    }
+
+    /// A directory's attributes (TaajFS version 23, taajfs-attrs-2): given
+    /// by `setattr`, read by `attrs` and the volume, checked by `fsck`.
+    #[test]
+    fn setattr_gives_a_directory_and_the_root_attributes_and_fsck_passes() {
+        let (image, file) = (super::tests::image("dir-attrs"), super::tests::image("dir-attrs-file"));
+        KEY.with(|k| k.set(None));
+        run(&["mkfs", &image.0, "512"]).unwrap();
+        run(&["mkdir", &image.0, "docs"]).unwrap();
+        fs::write(&file.0, b"x").unwrap();
+        run(&["put", &image.0, "docs/f", &file.0]).unwrap();
+        run(&["setattr", &image.0, "docs", "window", "10,10"]).unwrap();
+        run(&["setattr", &image.0, "", "volume", "home"]).unwrap();
+        run(&["attrs", &image.0, "docs"]).unwrap();
+        run(&["fsck", &image.0]).unwrap();
+        let mut v = open(&image.0).unwrap();
+        assert_eq!(v.superblock().version, tfstool::format::VERSION_DIR_ATTRIBUTES);
+        let window = tfstool::format::Attribute::new("window", tfstool::format::attribute_type::STRING, b"10,10");
+        assert_eq!(v.attributes("docs").unwrap(), [window]);
+        assert_eq!(v.attributes("").unwrap().len(), 1);
+        let f = v.lookup("docs/f").unwrap();
+        assert_eq!(v.read_all(&f).unwrap(), b"x");
     }
 
     #[test]

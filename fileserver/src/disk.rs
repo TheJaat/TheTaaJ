@@ -518,16 +518,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_changed(check_directory(path)?, |v, path| v.set_times(path, accessed, modified))
     }
 
+    // (A directory's too, the root's among them: TaajFS version 23.)
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
-        self.on(check(path)?, |v, path| v.attributes(path))
+        self.on(check_directory(path)?, |v, path| v.attributes(path))
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.on_changed(check(path)?, |v, path| v.remove_attribute(path, name))? {
+        match self.on_changed(check_directory(path)?, |v, path| v.remove_attribute(path, name))? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }

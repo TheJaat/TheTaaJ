@@ -179,8 +179,18 @@ pub const VERSION_ENCRYPTED: u32 = 21;
 /// not hold is not mounted. Code of 21 would trust such a slot's tree
 /// before all of it landed; it refuses the volume by its version.
 pub const VERSION_RECORD: u32 = 22;
+/// Version 23 (J111, taajfs-attrs-2): a directory may carry attributes
+/// as a file does. The last eight bytes of a version-8 directory's first
+/// block - its JAF8 block, or its JAH8 hashed index - were never written
+/// (63 slots of 64 bytes after a 56-byte header end at 4088; an index's
+/// 256 buckets at 3128), and now name the directory's attribute block
+/// and its CRC32 (`DIR8_ATTRIBUTES_AT`); 0 is none. Code of 22 would not
+/// know that block is in use, and give it to another file; it refuses
+/// the volume by its version. Raised only when a directory is first
+/// given an attribute: a volume whose files alone have them stays 22.
+pub const VERSION_DIR_ATTRIBUTES: u32 = 23;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_RECORD;
+pub const VERSION_NEWEST: u32 = VERSION_DIR_ATTRIBUTES;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -837,17 +847,56 @@ const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= BLOCK_SIZE);
 pub const DIR8_META_AT: usize = 4 + 4 + POINTER;
 pub const DIR8_MODIFIED_AT: usize = DIR8_META_AT + META_SIZE;
 
-/// A directory's metadata, as the header of its first block keeps it
-/// (version 8): who, what mode, the times. None from an older block.
-pub fn dir_meta(block: &Block) -> Option<(Meta, u64)> {
-    let magic = get_u32(block, 0);
-    (magic == MAGIC_DIR8 || magic == HASH_MAGIC8).then(|| (Meta::parse(block, DIR8_META_AT), get_u64(block, DIR8_MODIFIED_AT)))
+/// Where a version-8 directory's first block names its attribute block
+/// (version 23): its block number and CRC32, u32 each; (0, 0) is none.
+/// The block's last eight bytes, which no layout before wrote: a JAF8
+/// block's slots end at 4088, a JAH8 index's buckets at 3128.
+pub const DIR8_ATTRIBUTES_AT: usize = BLOCK_SIZE - 8;
+const _: () = assert!(DIR8_HEADER + DIR8_ENTRIES * DIR8_ENTRY_SIZE <= DIR8_ATTRIBUTES_AT);
+const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= DIR8_ATTRIBUTES_AT);
+
+/// What a version-8 directory keeps of itself in its first block: its
+/// metadata, the time its contents last changed, and (version 23) its
+/// attribute block. Kept together because every new copy of a first
+/// block - a name added, a hashed directory's bucket written, chmod, a
+/// repair, an upgrade, a block moved by a shrink - is written from what
+/// the old one said: so whatever keeps a directory's owner and times
+/// keeps its attributes too, with no code of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirMeta {
+    pub meta: Meta,
+    pub modified: u64,
+    /// Version 23: the directory's attribute block and its check; (0, 0)
+    /// when it has none.
+    pub attributes: (u32, u32),
 }
 
-/// Writes a directory's metadata into a version-8 first block.
-pub fn put_dir_meta(block: &mut Block, meta: &Meta, modified: u64) {
-    meta.write(block, DIR8_META_AT);
-    put_u64(block, DIR8_MODIFIED_AT, modified);
+impl DirMeta {
+    /// A directory's metadata with no attributes.
+    pub const fn new(meta: Meta, modified: u64) -> DirMeta {
+        DirMeta { meta, modified, attributes: (0, 0) }
+    }
+}
+
+/// A directory's metadata, as the header of its first block keeps it
+/// (version 8), and its attribute block (version 23; zeros before): None
+/// from an older block.
+pub fn dir_meta(block: &Block) -> Option<DirMeta> {
+    let magic = get_u32(block, 0);
+    (magic == MAGIC_DIR8 || magic == HASH_MAGIC8).then(|| DirMeta {
+        meta: Meta::parse(block, DIR8_META_AT),
+        modified: get_u64(block, DIR8_MODIFIED_AT),
+        attributes: (get_u32(block, DIR8_ATTRIBUTES_AT), get_u32(block, DIR8_ATTRIBUTES_AT + 4)),
+    })
+}
+
+/// Writes a directory's metadata into a version-8 first block, its
+/// attribute block with it.
+pub fn put_dir_meta(block: &mut Block, dir: &DirMeta) {
+    dir.meta.write(block, DIR8_META_AT);
+    put_u64(block, DIR8_MODIFIED_AT, dir.modified);
+    put_u32(block, DIR8_ATTRIBUTES_AT, dir.attributes.0);
+    put_u32(block, DIR8_ATTRIBUTES_AT + 4, dir.attributes.1);
 }
 
 /// The free map's index on a version-8 volume, "JAM8": magic, chunk
@@ -1586,7 +1635,8 @@ pub struct DirBlock {
     /// Version 8: the next block's CRC32, and - the first block's only -
     /// the directory's metadata and the time it last changed.
     pub next_check: u32,
-    pub meta: Option<(Meta, u64)>,
+    /// (Version 23: and its attribute block, with the metadata.)
+    pub meta: Option<DirMeta>,
     /// The entries in the first `min(count, DIR_ENTRIES)` slots - a
     /// long name's two slots one entry - including unused ones (inode
     /// 0), which callers skip.
@@ -1607,7 +1657,7 @@ impl DirBlock {
 
     /// A version-8 block: the next one's check too, and - for a first
     /// block - the directory's metadata.
-    pub fn new8(entries: Vec<DirEntry>, next: u32, next_check: u32, meta: Option<(Meta, u64)>) -> DirBlock {
+    pub fn new8(entries: Vec<DirEntry>, next: u32, next_check: u32, meta: Option<DirMeta>) -> DirBlock {
         DirBlock {
             magic: MAGIC_DIR8,
             count: entries.iter().map(DirEntry::slots8).sum::<usize>() as u32,
@@ -1727,8 +1777,8 @@ impl DirBlock {
         put_u32(&mut block, 0, MAGIC_DIR8);
         put_u32(&mut block, 4, slots as u32);
         put_pointer(&mut block, 8, self.next, self.next_check);
-        if let Some((meta, modified)) = &self.meta {
-            put_dir_meta(&mut block, meta, *modified);
+        if let Some(meta) = &self.meta {
+            put_dir_meta(&mut block, meta);
         }
         let mut at = DIR8_HEADER;
         for entry in &self.entries {
@@ -3088,13 +3138,16 @@ mod tests {
             DirEntry::new(&"y".repeat(40), 13, 2, TYPE_FILE).checked(4),
         ];
         let meta = Meta { owner: 1000, group: 100, mode: 0o750, changed: 123, accessed: 0, key: 1001 };
-        let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some((meta, 456)));
+        let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) }));
         assert_eq!(dir.count, 1 + 2 + 1 + 2);
         let block = dir.to_block();
         let back = DirBlock::parse(&block);
         assert_eq!(back.entries, entries);
-        assert_eq!((back.next, back.next_check, back.meta), (99, 0xBEEF, Some((meta, 456))));
-        assert_eq!(dir_meta(&block), Some((meta, 456)));
+        let kept = Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) });
+        assert_eq!((back.next, back.next_check, back.meta), (99, 0xBEEF, kept));
+        assert_eq!(dir_meta(&block), kept);
+        // (Version 23: the attribute block in the block's last 8 bytes.)
+        assert_eq!((get_u32(&block, DIR8_ATTRIBUTES_AT), get_u32(&block, BLOCK_SIZE - 4)), (77, 0xA77A));
         // Full: 63 short names fit, one more does not.
         let full: Vec<DirEntry> = (0..DIR8_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), n + 3, 0, TYPE_FILE)).collect();
         let block = DirBlock::new8(full.clone(), 0, 0, None).to_block();

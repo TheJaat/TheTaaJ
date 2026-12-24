@@ -281,7 +281,8 @@ pub unsafe extern "C" fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c
 /// `setxattr(path, name, value, size, flags)`: gives the file the
 /// attribute. ENOSPC if its attributes would no longer fit their 4 KiB,
 /// E2BIG for a value past XATTR_SIZE_MAX, ENOTSUP where the store keeps
-/// none, EPERM for a directory (none here).
+/// none, EPERM for a directory where the store keeps none for one (TaajFS
+/// and /tmp keep a directory's since taajfs-attrs-2).
 ///
 /// # Safety
 /// `path` and `name` null or strings; `value` `size` bytes.

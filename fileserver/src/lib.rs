@@ -2684,8 +2684,10 @@ mod tests {
     }
 
     /// The same for both stores that keep attributes (J111): given, read,
-    /// listed, replaced, taken; refused on a read-only channel, on a
-    /// directory, too many, of the wrong size; and kept by a rename.
+    /// listed, replaced, taken; refused on a read-only channel, too many,
+    /// of the wrong size; and kept by a rename. A directory's and the
+    /// root's too (taajfs-attrs-2, TaajFS version 23), kept by a rename
+    /// of the directory.
     fn attributes_work(store: &mut impl Store) {
         use taajfs::format::attribute_type::{INT32, STRING};
         assert_eq!(ask(store, Access::ReadWrite, WRITE, "mail", b"Hello").0, Status::Ok);
@@ -2704,8 +2706,8 @@ mod tests {
         assert_eq!(give(store, Access::ReadOnly, "mail", "x", STRING, b"1"), Status::ReadOnly);
         assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_REMOVE, "mail", b"rating").0, Status::ReadOnly);
         assert_eq!(give(store, Access::ReadWrite, "mail", "short", INT32, &[1, 2]), Status::BadRequest);
-        assert_eq!(give(store, Access::ReadWrite, "d", "x", STRING, b"1"), Status::IsDirectory);
         assert_eq!(give(store, Access::ReadWrite, "none", "x", STRING, b"1"), Status::NotFound);
+        assert_eq!(give(store, Access::ReadWrite, "none/deeper", "x", STRING, b"1"), Status::NotFound);
         assert_eq!(give(store, Access::ReadWrite, "mail", "big", STRING, &[b'a'; 4070]), Status::TooBig);
         assert_eq!(ask_number(store, Access::ReadWrite, protocol::ATTR_WRITE, "mail", 0, &[9, b'a']).0, Status::BadRequest, "a name past the data");
         assert_eq!(listed(store, "d"), vec![]);
@@ -2715,6 +2717,19 @@ mod tests {
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::Ok);
         assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::NoAttribute);
         assert_eq!(listed(store, "d/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        // A directory's, and the root's.
+        assert_eq!(listed(store, "d"), vec![]);
+        assert_eq!(give(store, Access::ReadWrite, "d", "window", STRING, b"10,10"), Status::Ok);
+        assert_eq!(give(store, Access::ReadOnly, "d", "window", STRING, b"0,0"), Status::ReadOnly);
+        assert_eq!(give(store, Access::ReadWrite, "", "volume", STRING, b"home"), Status::Ok);
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_READ, "d", b"window").1[4..], *b"10,10");
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "d", b"e").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![(String::from("window"), STRING, 5)]);
+        assert_eq!(listed(store, "e/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+        assert_eq!(listed(store, ""), vec![(String::from("volume"), STRING, 4)]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "e", b"window").0, Status::Ok);
+        assert_eq!(listed(store, "e"), vec![]);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "e", b"d").0, Status::Ok);
     }
 
     #[test]

@@ -31,8 +31,8 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::query::Indexed;
 use crate::format::{
-    CommitRecord, block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
-    valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
+    CommitRecord, block_check, dir_meta, DirMeta, VERSION_DIR_ATTRIBUTES, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
+    valid_buckets, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
@@ -110,7 +110,7 @@ pub struct Problem {
 /// What a walk meets, in order, for whoever prints it.
 pub enum Event<'a> {
     /// A hashed directory's index: its block, buckets used and in all.
-    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<(Meta, u64)> },
+    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<DirMeta> },
     /// A block of a directory (`first`: the directory's first, which on
     /// version 8 holds its metadata).
     DirBlock { depth: usize, block: u32, dir: &'a DirBlock, first: bool },
@@ -384,6 +384,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 return false;
             }
         };
+        self.dir_attributes(&block, path, depth, visit);
         let magic = get_u32(&block, 0);
         if magic != HASH_MAGIC && magic != HASH_MAGIC8 {
             return self.chain(first, Some(block), path, depth, true, visit);
@@ -414,6 +415,34 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.chain(bucket, None, path, depth, false, visit);
         }
         true
+    }
+
+    /// A directory's attribute block (version 23), named by its first
+    /// block `first`: read through its check, of its kind, and its own.
+    /// What is wrong is the directory's (Kind::Directory): repair writes
+    /// it again without the attributes that cannot be read, its names
+    /// kept - not the directory removed, as a file whose attribute block
+    /// is damaged is, which would lose all under it.
+    fn dir_attributes(&mut self, first: &Block, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
+        let Some(DirMeta { attributes: (number, check), .. }) = dir_meta(first) else { return };
+        if number == 0 {
+            return;
+        }
+        let why = if self.sb.version < VERSION_DIR_ATTRIBUTES {
+            format!("it names attribute block {number}, which a directory on a volume of version {} cannot have", self.sb.version)
+        } else if number < FIRST_DATA || number >= self.sb.total_blocks {
+            format!("its attribute block, {number}, is outside the volume")
+        } else {
+            match self.read_meta((number, check), path) {
+                Err(why) => format!("its attribute block: {why}"),
+                Ok(_) if !self.mark(number, path) => format!("its attribute block {number} is another's too"),
+                Ok(block) => match parse_attributes(&block) {
+                    Ok(_) => return,
+                    Err(why) => format!("its attribute block: {why}"),
+                },
+            }
+        };
+        self.problem(depth, path, Some(number), why, Kind::Directory, visit);
     }
 
     /// One chain of directory blocks from `start` - a plain directory

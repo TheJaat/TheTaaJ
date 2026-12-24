@@ -104,7 +104,9 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             18 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
             17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
             20 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes and a volume id",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and every block encrypted",
+            21 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id and every block encrypted",
+            22 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes of files and of directories, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas, compressed files, small files in their inodes, a volume id, every block encrypted and a record of each commit",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -231,18 +233,23 @@ fn device_of<'a, D: BlockDevice>(walker: &'a mut Walker<'_, D>) -> &'a mut D {
     walker.device()
 }
 
+/// A directory's attribute block (version 23), as a file's is shown.
+fn dir_attributes_text(dir: &taajfs::format::DirMeta) -> String {
+    if dir.attributes.0 != 0 { format!("  attributes in {}", dir.attributes.0) } else { String::new() }
+}
+
 /// One thing the walk met, as a line (or two) of the dump.
 fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
     match event {
         Event::HashIndex { depth, block, used, buckets, meta } => {
             let pad = "  ".repeat(depth);
-            let meta = meta.map_or(String::new(), |(meta, modified)| format!("{}  modified {modified}", meta_text(&meta)));
+            let meta = meta.map_or(String::new(), |dir| format!("{}  modified {}{}", meta_text(&dir.meta), dir.modified, dir_attributes_text(&dir)));
             writeln!(out, "{pad}  hashed dir block {block}: {used} of {buckets} buckets used{meta}")
         }
         Event::DirBlock { depth, block, dir, first } => {
             let pad = "  ".repeat(depth);
             let meta = match dir.meta {
-                Some((meta, modified)) if first => format!("{}  modified {modified}", meta_text(&meta)),
+                Some(meta) if first => format!("{}  modified {}{}", meta_text(&meta.meta), meta.modified, dir_attributes_text(&meta)),
                 _ => String::new(),
             };
             writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)

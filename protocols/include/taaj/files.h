@@ -445,7 +445,7 @@ static inline size_t files_map_encode(unsigned char *out, size_t room, const voi
     return at;
 }
 
-/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none. A directory has them as a file does where the store keeps them (TaajFS version 23, /tmp; taajfs-attrs-2), the root's at the name "". Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_attrs_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;

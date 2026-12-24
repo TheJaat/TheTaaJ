@@ -2,7 +2,8 @@
  * kept with it. On TaajFS they are typed (string, int32, ...); these
  * calls read and write their bytes, and a new one is of type raw. All of
  * a file's attributes together fit in 4 KiB; a name is 1 to 255 bytes.
- * Directories have none; /tmp keeps them in memory; FAT, /dev and /proc
+ * A directory has them as a file does (TaajFS version 23); /tmp keeps
+ * them in memory; FAT, /dev and /proc
  * keep none (ENOTSUP). The l- forms act on a symbolic link itself, which
  * has none here (ENODATA, and EPERM to set one, as Linux says). */
 
