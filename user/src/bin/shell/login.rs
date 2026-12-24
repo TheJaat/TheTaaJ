@@ -689,8 +689,20 @@ impl Shell {
             return refuse("the session's file chooser did not start", &[door, door_rx, requests_tx, hold, hold_theirs], None);
         };
         // Registered on the machine's door only.
-        if taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]).is_err() {
-            return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
+        match taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]) {
+            Ok(()) => {}
+            // The door's far end closed: init closes it on a machine whose
+            // terminal is the serial port (no screen, or no keyboard for
+            // it), and keeps it while a display restarts. So no display
+            // on this machine: the session has no `windows`, as when the
+            // registry has none (k168-5: QEMU's AArch64 virt machine
+            // with no ramfb). Nothing was sent: the handles are still here.
+            Err(taaj::Error::PeerClosed) => {
+                println!("[login] user {}'s session: no display on this machine - a session without windows", user.number);
+                let _ = refuse("", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser));
+                return Ok(None);
+            }
+            Err(_) => return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser)),
         }
         let _ = taaj::close(windows);
         let mut answer = [0u8; 8];
