@@ -123,10 +123,12 @@ The last 20,000 lines that scrolled off the top of the main screen
 (`console::HISTORY_LINES`), fewer if they are long - they share 960 KiB
 (`console::HISTORY_BYTES`; k270-budget-1, 768 KiB and 5000 lines
 before). A row costs eight bytes, a byte a character for ASCII and
-Latin-1 (four more for any other character), and six bytes a change of
+Latin-1, two more for any other character of the Basic Multilingual
+Plane (Cyrillic, Greek, Devanagari, Chinese, box drawing; k270-bmp-1,
+four before), four more past it (an emoji), and six bytes a change of
 colour or style: about 20,000 rows of a build's output, 11,000 plain
-rows of 80 characters, 3000 of 320, 3000 of 60 Cyrillic or Devanagari
-letters, 4000 rows of 39 Chinese characters.
+rows of 80 characters, 3000 of 320, 5200 of 60 Cyrillic or Devanagari
+letters, 6000 rows of 39 Chinese characters.
 Shift+Page Up and Shift+Page Down move a page (the window's rows less
 one), the wheel three lines a click; any key typed, or any text shown,
 goes back to the bottom. The history is kept through a crash of the

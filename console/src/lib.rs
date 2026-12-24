@@ -247,8 +247,10 @@ const DIRECT_PROBES: usize = 32;
 /// (k269-margins-1): the left and right margins (DECSLRM), after the
 /// scrolling region's rows. 13 (k270-budget-1): the history a byte a
 /// cell, in 960 KiB, with room for 20,000 rows - again a blank screen,
-/// once, after the update.
-pub const LAYOUT: u32 = 0x5447_000D;
+/// once, after the update. 14 (k270-bmp-1): the rest of the Basic
+/// Multilingual Plane in two bytes, not four (a row's characters outside
+/// Latin-1 in UTF-16, without their columns) - a blank screen, once.
+pub const LAYOUT: u32 = 0x5447_000E;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -565,13 +567,14 @@ pub const REPLIES_MAX: usize = 128;
 
 /// The lines that scrolled off the top (K270): a ring of bytes, each row
 /// in the form `put_row` writes - its header, its first look, a byte a
-/// cell, a word for each character that has no byte of its own, then a
+/// cell, the characters that have no byte of their own in UTF-16, then a
 /// (column, look) pair for each cell whose look is not the one before
 /// it - the oldest dropped when there is no room. A row's look is kept
 /// once, not once a cell (k270-scrollback-1); a plain character is one
 /// byte, not a word (k270-budget-1): a line of a build's output costs
 /// about a byte a character, and the same memory keeps four times the
-/// rows. Plain numbers, as the grid: read through `%` wherever an index
+/// rows; any other character of the BMP (Cyrillic, Greek, Devanagari,
+/// CJK, box drawing) is three bytes, not five (k270-bmp-1). Plain numbers, as the grid: read through `%` wherever an index
 /// comes from memory, so a history found after a crash is never read
 /// outside itself, whatever is in it.
 #[repr(C)]
@@ -589,29 +592,46 @@ struct History {
 pub(crate) const CONTINUES: u32 = 1 << 31;
 /// The header's cell count (at most MAX_COLUMNS, read through `min`).
 const LENGTH: u32 = 0x3FF;
-/// The header's count of characters kept in words (k270-budget-1),
-/// above LENGTH; and its count of look changes, above that. Each at
-/// most one a cell.
-const ESCAPES_SHIFT: u32 = 10;
-const CHANGES_SHIFT: u32 = 20;
-const COUNT: u32 = 0x3FF;
-const _: () = assert!(MAX_COLUMNS as u32 <= LENGTH && MAX_COLUMNS as u32 <= COUNT);
+/// The header's count of the UTF-16 units its escaped characters take
+/// (k270-bmp-1; two a cell at most), above LENGTH; and its count of look
+/// changes (one a cell at most), above that: nine bits, MAX_COLUMNS is
+/// 320.
+const UNITS_SHIFT: u32 = 10;
+const UNITS: u32 = 0x7FF;
+const CHANGES_SHIFT: u32 = 21;
+const COUNT: u32 = 0x1FF;
+/// In a history row's header: one of its escaped characters is a
+/// surrogate pair (k270-bmp-1), so an escaped cell's place in the list is
+/// not the count of those before it - `cell_at` walks the list. Without
+/// it (every row of text in the BMP) the count is the place.
+const PAIRS: u32 = 1 << 30;
+const _: () = assert!(MAX_COLUMNS as u32 <= LENGTH && 2 * MAX_COLUMNS as u32 <= UNITS && MAX_COLUMNS as u32 <= COUNT);
+const _: () = assert!(LENGTH < 1 << UNITS_SHIFT && UNITS < 1 << (CHANGES_SHIFT - UNITS_SHIFT) && COUNT << CHANGES_SHIFT < PAIRS && PAIRS < CONTINUES);
 
 /// A cell's byte (k270-budget-1): the character itself when it is ASCII
 /// or Latin-1's letters and signs (U+00A0-00FF) - nearly all of what
 /// programs write; WIDE_BYTE for a wide character's second cell; and for
-/// any other character ESCAPED, the character then in the row's list of
-/// words. 0x82-0x9F (the C1 controls, never a cell's character) are
-/// never written; read from memory after a crash, they are U+FFFD.
+/// any other character ESCAPED, the character then the row's next in its
+/// list of escaped characters. 0x82-0x9F (the C1 controls, never a cell's
+/// character) are never written; read from memory after a crash, they
+/// are U+FFFD.
+///
+/// The list is UTF-16 (k270-bmp-1), in column order, without columns: a
+/// character of the BMP is one unit, two bytes - Cyrillic, Devanagari,
+/// CJK and the rest of what a terminal shows outside Latin-1 - and one
+/// past it (an emoji) a surrogate pair, four. Before, each was a word
+/// holding its column and the character (k270-budget-1): five bytes a
+/// cell, now three. The cost: an escaped cell's place in the list is
+/// found by counting the ESCAPED bytes before it (`cell_at`), not by
+/// halving the list. A cell's cost is still its character's alone
+/// (`units_of`), whatever row it is in, so a re-wrap still works in
+/// place (reflow's sizes).
 const WIDE_BYTE: u8 = 0x80;
 const ESCAPED: u8 = 0x81;
-/// A word of a row's escaped characters: the cell's column above
-/// ESCAPE_SHIFT, the character below (21 bits hold any Unicode scalar).
-const ESCAPE_SHIFT: u32 = 21;
-const ESCAPE_CHAR: u32 = (1 << ESCAPE_SHIFT) - 1;
-const _: () = assert!(((MAX_COLUMNS as u64) << ESCAPE_SHIFT) <= u32::MAX as u64);
-/// What a character too big for an escape's 21 bits is kept as: only
-/// memory after a crash has one.
+/// What a value that is not a character is kept as - a surrogate's
+/// code point, or one past U+10FFFF: only a grid found after a crash
+/// has one in a cell (or a marked cell whose entry is gone). Read back,
+/// a broken surrogate pair is the same.
 const REPLACEMENT: u32 = 0xFFFD;
 
 /// The byte a cell's character is kept as, if it has one.
@@ -621,6 +641,49 @@ fn byte_of(c: u32) -> Option<u8> {
         WIDE => Some(WIDE_BYTE),
         _ => None,
     }
+}
+
+/// The UTF-16 units a cell's character takes in its row's list
+/// (k270-bmp-1): none for one with a byte of its own, two past the BMP,
+/// else one (what is not a character is kept as U+FFFD, one). Depends
+/// on the character alone: reflow's sizes need that.
+pub(crate) fn units_of(c: u32) -> usize {
+    match c {
+        _ if byte_of(c).is_some() => 0,
+        0x1_0000..=0x10_FFFF => 2,
+        _ => 1,
+    }
+}
+
+/// The character at unit `i` of a row's list of `units` from `at`, and
+/// the unit after it. Past the list's end, or a surrogate that is not
+/// half of a pair (memory after a crash), U+FFFD - never a read outside
+/// the row's list.
+fn unit_char(bytes: &[u8; HISTORY_BYTES], at: usize, units: usize, i: usize) -> (u32, usize) {
+    if i >= units {
+        return (REPLACEMENT, i);
+    }
+    let high = u32::from(get16(bytes, at + 2 * i));
+    match high {
+        0xD800..=0xDBFF if i + 1 < units => match u32::from(get16(bytes, at + 2 * i + 2)) {
+            low @ 0xDC00..=0xDFFF => (0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00), i + 2),
+            _ => (REPLACEMENT, i + 1),
+        },
+        0xD800..=0xDFFF => (REPLACEMENT, i + 1),
+        c => (c, i + 1),
+    }
+}
+
+/// How many of the ring's bytes `from..from + len` are `byte`: counted a
+/// slice at a time (one, or two where the range wraps), so the compiler
+/// may count many at once - `cell_at` counts up to a row's ESCAPED cells
+/// for each escaped cell it reads.
+fn count_byte(bytes: &[u8; HISTORY_BYTES], from: usize, len: usize, byte: u8) -> usize {
+    let from = from % HISTORY_BYTES;
+    let len = len.min(HISTORY_BYTES);
+    let first = len.min(HISTORY_BYTES - from);
+    let count = |slice: &[u8]| slice.iter().filter(|&&b| b == byte).count();
+    count(&bytes[from..from + first]) + count(&bytes[..len - first])
 }
 
 /// A word of the history, four bytes little-endian from `at`, each
@@ -639,40 +702,46 @@ fn get16(bytes: &[u8; HISTORY_BYTES], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at % HISTORY_BYTES], bytes[(at + 1) % HISTORY_BYTES]])
 }
 
-/// A row's shape, from its header: cells, characters kept in words,
-/// look changes, whether it goes on. Whatever the header holds, at most
-/// MAX_COLUMNS cells and at most one escape and one change a cell.
+fn put16(bytes: &mut [u8; HISTORY_BYTES], at: usize, value: u16) {
+    let [low, high] = value.to_le_bytes();
+    (bytes[at % HISTORY_BYTES], bytes[(at + 1) % HISTORY_BYTES]) = (low, high);
+}
+
+/// A row's shape, from its header: cells, the UTF-16 units of its
+/// escaped characters, look changes, whether it goes on. Whatever the
+/// header holds, at most MAX_COLUMNS cells, two units and one change a
+/// cell.
 fn row_shape(header: u32) -> (usize, usize, usize, bool) {
     let n = ((header & LENGTH) as usize).min(MAX_COLUMNS);
-    let escapes = (((header >> ESCAPES_SHIFT) & COUNT) as usize).min(n);
+    let units = (((header >> UNITS_SHIFT) & UNITS) as usize).min(2 * n);
     let changes = (((header >> CHANGES_SHIFT) & COUNT) as usize).min(n);
-    (n, escapes, changes, header & CONTINUES != 0)
+    (n, units, changes, header & CONTINUES != 0)
 }
 
-/// The bytes a row of `n` cells, `escapes` characters kept in words and
-/// `changes` look changes takes: the header and the first look, a byte
-/// a cell, four an escape, six a change (its column, its look). Every
-/// cell and every change costs the same whichever row it is in, so a
-/// line's bytes are eight a row plus what its cells and changes cost -
+/// The bytes a row of `n` cells, `units` UTF-16 units of escaped
+/// characters and `changes` look changes takes: the header and the first
+/// look, a byte a cell, two a unit, six a change (its column, its look).
+/// Every cell and every change costs the same whichever row it is in, so
+/// a line's bytes are eight a row plus what its cells and changes cost -
 /// they grow and shrink with its rows when it is wrapped again
 /// (reflow's in-place passes need that).
-pub(crate) const fn row_bytes(n: usize, escapes: usize, changes: usize) -> usize {
-    8 + n + 4 * escapes + 6 * changes
+pub(crate) const fn row_bytes(n: usize, units: usize, changes: usize) -> usize {
+    8 + n + 2 * units + 6 * changes
 }
 
-/// A row of `n` cells, `cell(k)` each: its escaped characters and its
-/// changes of look, as `put_row` writes them. `lead`: the look the row
-/// goes on from, if it goes on from one.
+/// A row of `n` cells, `cell(k)` each: the units of its escaped
+/// characters and its changes of look, as `put_row` writes them. `lead`:
+/// the look the row goes on from, if it goes on from one.
 fn row_counts(n: usize, cell: &impl Fn(usize) -> (u32, u32), lead: Option<u32>) -> (usize, usize) {
-    let (mut escapes, mut changes) = (0, 0);
+    let (mut units, mut changes) = (0, 0);
     let mut before = lead;
     for k in 0..n {
         let (c, look) = cell(k);
-        escapes += usize::from(byte_of(c).is_none());
+        units += units_of(c);
         changes += usize::from(before.is_some_and(|b| b != look));
         before = Some(look);
     }
-    (escapes, changes)
+    (units, changes)
 }
 
 /// A row of `n` cells, `cell(k)` each (character, look), written into the
@@ -682,18 +751,22 @@ fn row_counts(n: usize, cell: &impl Fn(usize) -> (u32, u32), lead: Option<u32>) 
 /// changes are the same however its rows are cut (reflow's sizes).
 fn put_row(bytes: &mut [u8; HISTORY_BYTES], start: usize, n: usize, cell: impl Fn(usize) -> (u32, u32), lead: Option<u32>, more: bool) -> usize {
     let n = n.min(MAX_COLUMNS);
-    let (escapes, changes) = row_counts(n, &cell, lead);
-    let (escapes_at, changes_at) = (start + 8 + n, start + 8 + n + 4 * escapes);
-    let (mut escaped, mut changed) = (0, 0);
+    let (units, changes) = row_counts(n, &cell, lead);
+    let (units_at, changes_at) = (start + 8 + n, start + 8 + n + 2 * units);
+    let (mut unit, mut changed, mut pairs) = (0, 0, false);
     let mut before = lead;
     for k in 0..n {
         let (c, look) = cell(k);
         bytes[(start + 8 + k) % HISTORY_BYTES] = match byte_of(c) {
             Some(byte) => byte,
             None => {
-                let c = if c <= ESCAPE_CHAR { c } else { REPLACEMENT };
-                put32(bytes, escapes_at + 4 * escaped, (k as u32) << ESCAPE_SHIFT | c);
-                escaped += 1;
+                // UTF-16, as `units_of` counts it.
+                let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);
+                pairs |= c.len_utf16() == 2;
+                for half in c.encode_utf16(&mut [0; 2]) {
+                    put16(bytes, units_at + 2 * unit, *half);
+                    unit += 1;
+                }
                 ESCAPED
             }
         };
@@ -707,8 +780,8 @@ fn put_row(bytes: &mut [u8; HISTORY_BYTES], start: usize, n: usize, cell: impl F
         before = Some(look);
     }
     put32(bytes, start + 4, if n > 0 { cell(0).1 } else { 0 });
-    put32(bytes, start, n as u32 | (escapes as u32) << ESCAPES_SHIFT | (changes as u32) << CHANGES_SHIFT | if more { CONTINUES } else { 0 });
-    row_bytes(n, escapes, changes)
+    put32(bytes, start, n as u32 | (units as u32) << UNITS_SHIFT | (changes as u32) << CHANGES_SHIFT | if pairs { PAIRS } else { 0 } | if more { CONTINUES } else { 0 });
+    row_bytes(n, units, changes)
 }
 
 impl History {
@@ -730,49 +803,49 @@ impl History {
         self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_BYTES
     }
 
-    /// The row that starts at `start`: its cells, escaped characters,
-    /// changes and whether it goes on.
+    /// The row that starts at `start`: its cells, its escaped
+    /// characters' units, changes and whether it goes on.
     fn shape_at(&self, start: usize) -> (usize, usize, usize, bool) {
         row_shape(get32(&self.bytes, start))
     }
 
     /// Where the changes of the row that starts at `start` begin.
     fn changes_at(&self, start: usize) -> usize {
-        let (n, escapes, _, _) = self.shape_at(start);
-        start + 8 + n + 4 * escapes
+        let (n, units, _, _) = self.shape_at(start);
+        start + 8 + n + 2 * units
     }
 
     /// Cell `column` (< its length) of the row that starts at `start`:
-    /// its character - its byte, or the escape for its column, found by
-    /// halving - and its look - the last change at or before it, found
-    /// by halving, else the row's first look.
+    /// its character - its byte, or the next of the row's escaped
+    /// characters after those of the cells before it - and its look - the
+    /// last change at or before it, found by halving, else the row's
+    /// first look.
     fn cell_at(&self, start: usize, column: usize) -> (u32, u32) {
-        let (n, escapes, changes, _) = self.shape_at(start);
+        let (n, units, changes, _) = self.shape_at(start);
         let c = match self.bytes[(start + 8 + column) % HISTORY_BYTES] {
             WIDE_BYTE => WIDE,
             ESCAPED => {
-                // The escapes are in column order: the first at or past
-                // `column`, which is its own if there is one.
-                let escape = |i: usize| get32(&self.bytes, start + 8 + n + 4 * i);
-                let (mut low, mut high) = (0, escapes);
-                while low < high {
-                    let middle = (low + high) / 2;
-                    if ((escape(middle) >> ESCAPE_SHIFT) as usize) < column {
-                        low = middle + 1;
-                    } else {
-                        high = middle;
+                // Its place in the list (k270-bmp-1): the escaped cells
+                // before it, counted. In a row without a surrogate pair
+                // each is one unit, and the place is that count; in one
+                // with (PAIRS) the list is walked a character at a time.
+                let before = count_byte(&self.bytes, start + 8, column, ESCAPED);
+                let at = start + 8 + n;
+                if get32(&self.bytes, start) & PAIRS == 0 {
+                    unit_char(&self.bytes, at, units, before).0
+                } else {
+                    let mut i = 0;
+                    for _ in 0..before {
+                        i = unit_char(&self.bytes, at, units, i).1;
                     }
-                }
-                match (low < escapes).then(|| escape(low)) {
-                    Some(word) if (word >> ESCAPE_SHIFT) as usize == column => word & ESCAPE_CHAR,
-                    _ => REPLACEMENT,
+                    unit_char(&self.bytes, at, units, i).0
                 }
             }
             0x82..=0x9F => REPLACEMENT,
             byte => u32::from(byte),
         };
         // The changes are in column order: the first one past `column`.
-        let at = start + 8 + n + 4 * escapes;
+        let at = start + 8 + n + 2 * units;
         let (mut low, mut high) = (0, changes);
         while low < high {
             let middle = (low + high) / 2;
@@ -788,14 +861,16 @@ impl History {
 
     /// Every cell of the row that starts at `start`, in order, to `cell`
     /// (column, (character, look)): what `cell_at` gives each, read in one
-    /// walk of the row rather than a halving a cell (a re-wrap reads every
-    /// row). The same as `cell_at` for any row this code wrote; for one
-    /// whose escapes or changes are out of order (memory after a crash)
-    /// a different character or look, still from inside the row.
+    /// walk of the row rather than a halving and a count a cell (a
+    /// re-wrap reads every row). The same as `cell_at` for any row this
+    /// code wrote; for one whose changes are out of order, or whose list
+    /// holds a surrogate pair its header does not say it has (PAIRS) -
+    /// memory after a crash - a different look or character, still from
+    /// inside the row.
     fn row_into(&self, start: usize, mut cell: impl FnMut(usize, (u32, u32))) {
-        let (n, escapes, changes, _) = self.shape_at(start);
-        let (escapes_at, changes_at) = (start + 8 + n, start + 8 + n + 4 * escapes);
-        let (mut escape, mut change) = (0, 0);
+        let (n, units, changes, _) = self.shape_at(start);
+        let (units_at, changes_at) = (start + 8 + n, start + 8 + n + 2 * units);
+        let (mut unit, mut change) = (0, 0);
         let mut look = get32(&self.bytes, start + 4);
         for column in 0..n {
             while change < changes && get16(&self.bytes, changes_at + 6 * change) as usize <= column {
@@ -805,13 +880,9 @@ impl History {
             let c = match self.bytes[(start + 8 + column) % HISTORY_BYTES] {
                 WIDE_BYTE => WIDE,
                 ESCAPED => {
-                    while escape < escapes && ((get32(&self.bytes, escapes_at + 4 * escape) >> ESCAPE_SHIFT) as usize) < column {
-                        escape += 1;
-                    }
-                    match (escape < escapes).then(|| get32(&self.bytes, escapes_at + 4 * escape)) {
-                        Some(word) if (word >> ESCAPE_SHIFT) as usize == column => word & ESCAPE_CHAR,
-                        _ => REPLACEMENT,
-                    }
+                    let (c, next) = unit_char(&self.bytes, units_at, units, unit);
+                    unit = next;
+                    c
                 }
                 0x82..=0x9F => REPLACEMENT,
                 byte => u32::from(byte),
@@ -842,8 +913,8 @@ impl History {
     fn push(&mut self, n: usize, cell: impl Fn(usize) -> (u32, u32)) {
         let n = n.min(MAX_COLUMNS);
         let lead = self.lead();
-        let (escapes, changes) = row_counts(n, &cell, lead);
-        let need = row_bytes(n, escapes, changes);
+        let (units, changes) = row_counts(n, &cell, lead);
+        let need = row_bytes(n, units, changes);
         while self.count > 0 {
             let oldest = self.starts[self.first as usize % HISTORY_LINES] as usize % HISTORY_BYTES;
             let used = (self.end as usize % HISTORY_BYTES + HISTORY_BYTES - oldest) % HISTORY_BYTES;
@@ -6126,12 +6197,24 @@ mod tests {
     #[test]
     fn every_character_is_kept_as_it_was_put_and_latin_costs_a_byte() {
         // k270-budget-1: ASCII and Latin-1 a byte a cell; a wide
-        // character's tail a byte; any other character a byte and a word.
-        // Read back exactly as put, a look a cell or not - and only memory
-        // after a crash (a character past 21 bits) reads as U+FFFD.
-        let mut g = grid(20, 2);
+        // character's tail a byte. k270-bmp-1: any other character of the
+        // BMP a byte and a UTF-16 unit (two), one past it a byte and a
+        // surrogate pair (four). Read back exactly as put, a look a cell
+        // or not, at every edge of the forms: U+00FF and U+0100, U+FFFF and
+        // U+10000, either side of the surrogates, U+10FFFF. What is not a
+        // character (a surrogate's code point, past U+10FFFF, a marked
+        // cell whose entry is gone: only memory after a crash) is kept
+        // as U+FFFD, one unit - never written as a surrogate.
+        let mut g = grid(30, 2);
         let used = |g: &Grid| (g.history.end as usize + HISTORY_BYTES - g.history.starts[g.history.first as usize] as usize) % HISTORY_BYTES;
-        let row: [u32; 12] = [u32::from(b'a'), 0x7F, 0xA0, 0xE9, 0xFF, 0x80, 0x9F, 0x436, 0x4E2D, WIDE, 0x10_FFFF, 0x1F_FFFF];
+        let row: [u32; 20] = [
+            u32::from(b'a'), 0x7F, 0xA0, 0xE9, 0xFF, 0x100, 0x80, 0x9F, 0x301, 0x436, 0x4E2D, WIDE, 0xD7FF, 0xE000, 0xFFFF, 0x1_0000, 0x1F600, WIDE, 0x10_FFFF, 0xFFFD,
+        ];
+        // a, DEL, NBSP, é, ÿ, WIDE twice: a byte each. Ā, 0x80, 0x9F, the
+        // lone combining acute, ж, 中, U+D7FF, U+E000, U+FFFF, U+FFFD: a
+        // unit. U+10000, 😀, U+10FFFF: two.
+        let units = 10 + 2 * 3;
+        assert_eq!(row.iter().map(|&c| units_of(c)).sum::<usize>(), units);
         for striped in [false, true] {
             g.history.clear();
             let look = |k: usize| if striped { 31 + k as u32 % 3 } else { 7 };
@@ -6139,19 +6222,49 @@ mod tests {
             for (k, &c) in row.iter().enumerate() {
                 assert_eq!(g.history.cell(1, k), (c, look(k)), "cell {k}, striped {striped}");
             }
-            // a, DEL, NBSP, é, ÿ, WIDE a byte each; 0x80, 0x9F, ж, 中, and the
-            // two past the BMP a byte and a word.
             let changes = if striped { row.len() - 1 } else { 0 };
-            assert_eq!(used(&g), row_bytes(row.len(), 6, changes));
+            assert_eq!(used(&g), row_bytes(row.len(), units, changes));
             let mut whole = Vec::new();
             g.history.row_into(g.history.start_back(1), |column, cell| whole.push((column, cell)));
             assert_eq!(whole, (0..row.len()).map(|k| (k, (row[k], look(k)))).collect::<Vec<_>>(), "read whole, the same");
+            // The changes found past the units (`changes_at`: the colours
+            // in use, `map_attrs`).
+            let mut seen = Vec::new();
+            g.history.looks(1, |l| seen.push(l));
+            assert_eq!(seen, if striped { (0..row.len()).map(look).collect() } else { vec![7] });
         }
+        // The BMP without a pair in the row: each escaped cell's unit found
+        // by its count alone (`cell_at`'s quick way), at every column.
+        let bmp: Vec<u32> = (0..MAX_COLUMNS as u32).map(|k| if k % 3 == 0 { u32::from(b'a') + k % 26 } else { 0x100 + k * 199 % 0xD700 }).collect();
         g.history.clear();
-        g.history.push(2, |k| ([0x8000_0005, u32::from(b'x')][k], 0));
-        assert_eq!((g.history.cell(1, 0).0, g.history.cell(1, 1).0), (REPLACEMENT, u32::from(b'x')));
+        g.history.push(bmp.len(), |k| (bmp[k], 0));
+        assert!((0..bmp.len()).all(|k| g.history.cell(1, k).0 == bmp[k]));
+        assert_eq!(get32(&g.history.bytes, g.history.start_back(1)) & PAIRS, 0, "no pair: no walk");
+        assert_eq!(used(&g), row_bytes(bmp.len(), bmp.len() - bmp.len().div_ceil(3), 0));
+        // A row across the ring's end, its cells on both sides of it: the
+        // escaped cells before each counted in both slices (`count_byte`).
+        for cut in [1, 5, 9, 12, 13, 30] {
+            g.history.clear();
+            g.history.end = (HISTORY_BYTES - cut) as u32;
+            let mixed: Vec<u32> = (0..24u32).map(|k| if k % 4 == 1 { u32::from(b'a') + k } else { 0x430 + k }).collect();
+            g.history.push(mixed.len(), |k| (mixed[k], 0));
+            let mut whole = Vec::new();
+            g.history.row_into(g.history.start_back(1), |_, (c, _)| whole.push(c));
+            assert_eq!(((0..mixed.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole), (mixed.clone(), mixed.clone()), "{cut} bytes before the end");
+        }
+        // Not characters: U+FFFD, a unit each, read either way.
+        let bad = [0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0x11_0000, 0x1F_FFFF, 0x8000_0005, u32::from(b'x')];
+        g.history.clear();
+        g.history.push(bad.len(), |k| (bad[k], 0));
+        let mut whole = Vec::new();
+        g.history.row_into(g.history.start_back(1), |_, (c, _)| whole.push(c));
+        let kept = [REPLACEMENT; 7].into_iter().chain([u32::from(b'x')]).collect::<Vec<_>>();
+        assert_eq!(((0..bad.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole), (kept.clone(), kept));
+        assert_eq!(used(&g), row_bytes(bad.len(), 7, 0), "never written as a surrogate (or two units)");
         // A byte no character is written as (memory after a crash): U+FFFD,
         // read either way.
+        g.history.clear();
+        g.history.push(2, |k| ([u32::from(b'y'), u32::from(b'x')][k], 0));
         let start = g.history.start_back(1);
         g.history.bytes[start + 9] = 0x85;
         let mut whole = Vec::new();
@@ -6162,6 +6275,83 @@ mod tests {
         write(&mut g, "plain text\r\n\r\n");
         assert_eq!(used(&g), row_bytes(10, 0, 0));
         assert_eq!(row_bytes(10, 0, 0), 18);
+        // Through the screen: a mark's base kept (its marks dropped, as
+        // before), a lone mark its own cell, a wide character's tail.
+        let mut g = grid(30, 2);
+        write(&mut g, "e\u{301}\r\n\u{301}中😀ж\r\n\r\n");
+        assert_eq!(g.history_len(), 2);
+        let line = |back: usize| (0..g.history.line_len(back)).map(|k| g.history.cell(back, k).0).collect::<Vec<_>>();
+        assert_eq!((line(2), line(1)), (vec![u32::from(b'e')], vec![0x301, 0x4E2D, WIDE, 0x1F600, WIDE, 0x436]));
+        assert_eq!(used(&g), row_bytes(1, 0, 0) + row_bytes(6, 5, 0));
+    }
+
+    #[test]
+    fn a_rows_escaped_characters_read_from_any_units_stay_inside() {
+        // k270-bmp-1: the list of a row's escaped characters holds no
+        // columns, and memory after a crash may hold anything in it: a
+        // surrogate without its other half, a pair where the header counts
+        // one unit, fewer units than escaped cells. Each such cell reads
+        // as U+FFFD or as a character of the row's own list; `cell_at`
+        // and `row_into` agree on the rows this code wrote; nothing is read
+        // past the list's units.
+        let mut g = grid(20, 2);
+        let row = [0x436u32, 0x1F600, WIDE, 0x4E2D, WIDE, u32::from(b'z'), 0x10_FFFF];
+        g.history.push(row.len(), |k| (row[k], 0));
+        let start = g.history.start_back(1);
+        let at = start + 8 + row.len();
+        let read = |g: &Grid| {
+            let mut whole = Vec::new();
+            g.history.row_into(start, |_, (c, _)| whole.push(c));
+            ((0..row.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole)
+        };
+        assert_eq!(read(&g), (row.to_vec(), row.to_vec()), "a pair in the row: the list walked");
+        // The header's PAIRS lost: each escaped cell's place taken as the
+        // count before it - a unit of the row's own list (中 one late, the
+        // low half where 中 was read as U+FFFD), nothing from outside it.
+        let header = get32(&g.history.bytes, start);
+        put32(&mut g.history.bytes, start, header & !PAIRS);
+        assert_eq!(read(&g).0, [0x436, 0x1F600, WIDE, REPLACEMENT, WIDE, u32::from(b'z'), 0x4E2D]);
+        put32(&mut g.history.bytes, start, header);
+        // The units as they are: ж, 😀's two halves, 中, U+10FFFF's two.
+        let units = |g: &Grid| (0..7).map(|i| get16(&g.history.bytes, at + 2 * i)).collect::<Vec<_>>();
+        assert_eq!(units(&g)[..6], [0x436, 0xD83D, 0xDE00, 0x4E2D, 0xDBFF, 0xDFFF]);
+        let fresh = |g: &mut Grid| {
+            g.history.clear();
+            g.history.push(row.len(), |k| (row[k], 0));
+            assert_eq!(g.history.start_back(1), start);
+        };
+        let both = |g: &Grid| {
+            let (one, whole) = read(g);
+            assert_eq!(one, whole, "cell_at and row_into read the same");
+            one
+        };
+        let (z, a) = (u32::from(b'z'), u32::from(b'A'));
+        // 😀's high half alone (its low half made a letter): U+FFFD, and
+        // the letter is the next escaped cell's - the rest move along by
+        // one unit.
+        put16(&mut g.history.bytes, at + 4, 0x41);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, a, WIDE, z, 0x4E2D]);
+        // A low half alone, first: U+FFFD, one unit (the next cell reads
+        // the next unit).
+        fresh(&mut g);
+        put16(&mut g.history.bytes, at + 2, 0xDC00);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, REPLACEMENT, WIDE, z, 0x4E2D]);
+        // The header's units cut short: escaped cells past the list's end
+        // read U+FFFD, never the units after it (here the rest of the row's
+        // own list, in memory after a crash the changes or the next row) -
+        // nor half a pair whose other half is past it.
+        let header = get32(&g.history.bytes, start);
+        assert!(header & PAIRS != 0);
+        let cut = |g: &mut Grid, to: u32| put32(&mut g.history.bytes, start, header & !(UNITS << UNITS_SHIFT) | to << UNITS_SHIFT);
+        fresh(&mut g);
+        cut(&mut g, 3);
+        assert_eq!(both(&g), [0x436, 0x1F600, WIDE, REPLACEMENT, WIDE, z, REPLACEMENT], "中 just past the end");
+        cut(&mut g, 2);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, REPLACEMENT, WIDE, z, REPLACEMENT], "😀's low half past the end");
+        // A header whose units say more than two a cell: no more than two
+        // a cell are read.
+        put32(&mut g.history.bytes, start, header | UNITS << UNITS_SHIFT);
+        assert_eq!(g.history.shape_at(start).1, 2 * row.len());
     }
 
     #[test]
