@@ -86,7 +86,9 @@ Not run: any boot. `make test64` and every QEMU test are for the full test.
 
 k268-paths-1 (K268, on m8-1) had already put five of these buffers on the heap: each request's message and `stat`'s answer, a fresh `Box` each time (MaK's bug 13 there). Merged together in round 4 (night-r5-1), those five use `MessageBuffer` too, and k268's `message_buffer()` helper is gone, unused. A kept spare instead of an allocation per request, with the same contents (`zeroed` for answers, `uncleared` where `encode` writes all it sends).
 
-## Review (MaK-WSL)
+## Bugs
+
+Found in MaK-WSL's review of the diff, and at its merge in round 4.
 
 1. **The panic line was lost out of memory.**
    - **Evidence:** reading `write_to_stream_counted`. `println!` and `eprintln!` (the panic handler's) come there, and it took a buffer with `uncleared()`, whose fresh allocation panics if the heap has no room.
@@ -98,6 +100,12 @@ k268-paths-1 (K268, on m8-1) had already put five of these buffers on the heap: 
      - A new host test, `try_uncleared_takes_a_spare_or_makes_one` (7 tests of 7 pass).
      - `make user64` and `make user-aarch64`, capped at one CPU: built, no warnings.
      - The heap running out (the None path) is not made on the host: it is checked by reading, and by the full test's boots.
+
+2. **An unused import after the merge with k268-paths-1** (round 4).
+   - **Evidence:** `make user64` on night-r5-1: "warning: unused import: `alloc::boxed::Box`" at user/src/files.rs:56.
+   - **Cause:** `Box` was used only by k268-paths-1's `message_buffer()`, which the merge replaced with `MessageBuffer`.
+   - **Fix:** the import removed (night-r5-1, "files.rs no longer imports Box").
+   - **Proof:** `make user64` on the round's tree: built, no warnings.
 
 ## Testing note
 
