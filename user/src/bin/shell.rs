@@ -178,6 +178,9 @@ const OWN_COMMANDS: &[&str] =
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
+/// The longest a path typed at the prompt is waited for (k268-paths-1),
+/// in ticks: 50 ms - a key's echo must not wait longer for a colour.
+const PATH_PATIENCE: u64 = abi::TICKS_PER_SECOND / 20;
 /// Where the lines typed are kept between sessions (J83): read at the
 /// start, written at `exit`, `poweroff` and `reboot` - what the file
 /// has then, with the lines typed here added. In the root: $HOME is not
@@ -324,6 +327,9 @@ struct Shell {
     /// The terminal moved this shell before its first line (START_IN):
     /// the prompt, drawn with the old directory, is drawn again.
     moved_at_start: Cell<bool>,
+    /// The paths typed are not looked up for the rest of this line
+    /// (k268-paths-1): a look-up was not answered in PATH_PATIENCE.
+    paths_off: Cell<bool>,
     screen: Option<Handle>,
     init: Option<Handle>,
     /// Switching off and resetting (K28): this shell's alone, never given
@@ -972,6 +978,8 @@ impl Shell {
     fn begin_line(&self, language: &mut sh::Shell<Keyboard>, more: bool) {
         // A move told before this prompt is in it (term-20).
         self.moved_at_start.set(false);
+        // Paths looked up again on a new line (k268-paths-1).
+        self.paths_off.set(false);
         let prompt = self.prompt(language, more);
         // Every key, unshown - and a paste between ESC [ 200 ~ and
         // ESC [ 201 ~ (term-16), so the editor puts its line ends in the
@@ -4707,6 +4715,33 @@ impl Shell {
         }
     }
 
+    /// What a path typed at the prompt names, for its colour
+    /// (k268-paths-1): a command named by a path red if it is missing or
+    /// a directory, an argument underlined if it is there. None if not
+    /// known - the file service did not answer, or refused for another
+    /// reason - and then the path keeps the colour it had before this
+    /// branch. A look-up waits PATH_PATIENCE at most; one not answered
+    /// in it turns them off until the next line, so a slow service never
+    /// holds the keys up for more than one wait.
+    fn path_kind(&self, name: &str) -> Option<lineedit::PathKind> {
+        if self.paths_off.get() {
+            return None;
+        }
+        let path = path::resolve(&self.directory.borrow(), name);
+        let files = self.look.as_ref().or(self.files.as_ref())?.impatient(PATH_PATIENCE);
+        match files.stat(&path) {
+            Ok((Kind::Directory, _)) => Some(lineedit::PathKind::Directory),
+            Ok((Kind::File | Kind::Symlink, _)) => Some(lineedit::PathKind::File),
+            Err(FileError::Refused(taaj::files::Status::NotFound | taaj::files::Status::NotDirectory)) => Some(lineedit::PathKind::Missing),
+            Err(FileError::Unreachable(taaj::Error::TimedOut)) => {
+                self.paths_off.set(true);
+                println!("[shell] a path's look-up took over {} ms: paths not coloured until the next line", PATH_PATIENCE * 1000 / abi::TICKS_PER_SECOND);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     /// A script's text, for `source` and `.`: SCRIPT_MAX at most, and
     /// text (UTF-8). Why not, if it cannot be had.
     fn read_file(&self, name: &str) -> Result<String, String> {
@@ -5046,6 +5081,7 @@ fn main() -> i64 {
         told_directory: RefCell::new(None),
         ran_a_line: Cell::new(false),
         moved_at_start: Cell::new(false),
+        paths_off: Cell::new(false),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
         power: service("init.power"),
@@ -5275,6 +5311,16 @@ fn main() -> i64 {
                 while at < n {
                     let mut out = Vec::new();
                     let (step, used) = shell.editor.borrow_mut().feed(&input[at..n], &mut out);
+                    // The paths the keys typed, looked up (k268-paths-1)
+                    // before what they wrote is shown, so that the line
+                    // is drawn again in the same write if a colour moved.
+                    let wanted = shell.editor.borrow().paths_wanted();
+                    if !wanted.is_empty() {
+                        let answers: Vec<_> = wanted.into_iter().filter_map(|word| Some((word.clone(), shell.path_kind(&word)?))).collect();
+                        if !answers.is_empty() {
+                            shell.editor.borrow_mut().set_paths(answers, &mut out);
+                        }
+                    }
                     shell.screen_only(&out);
                     at += used;
                     match step {

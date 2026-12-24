@@ -308,6 +308,14 @@ impl Files {
         Files { patience: ticks, ..Files::new(requests) }
     }
 
+    /// The same files - the same mounts, the same directory - giving up
+    /// on each answer after `ticks` (k268-paths-1: the shell's look-ups
+    /// while a line is typed, which must not hold the keys up for the
+    /// usual ANSWER_WAIT if a service is slow).
+    pub fn impatient(&self, ticks: u64) -> Files {
+        Files { directory: self.directory.clone(), mounts: self.mounts.clone(), borrowed: self.borrowed.clone(), patience: ticks, confined: self.confined, ..Files::new(self.requests) }
+    }
+
     /// The same files - the same mounts - with names taken from
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
@@ -799,7 +807,7 @@ impl Files {
     /// What `path` names - a file or a directory - and its size; a
     /// symbolic link followed, as `stat` does.
     pub fn stat(&self, path: &str) -> Result<(Kind, u64), FileError> {
-        let mut reply = [0u8; MESSAGE_MAX];
+        let mut reply = message_buffer();
         let n = self.call(protocol::STAT, path, protocol::STAT_FOLLOW, &[], &mut reply)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
@@ -807,7 +815,7 @@ impl Files {
     /// As `stat`, but a symbolic link the path ends in is said as itself
     /// (as `lstat`).
     pub fn lstat(&self, path: &str) -> Result<(Kind, u64), FileError> {
-        let mut reply = [0u8; MESSAGE_MAX];
+        let mut reply = message_buffer();
         let n = self.call(protocol::STAT, path, 0, &[], &mut reply)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
     }
@@ -1696,7 +1704,7 @@ fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle
 /// handles are the service's once sent; if sending fails they are
 /// closed here.
 fn send_request(channel: Handle, request: Request, more: &[Handle]) -> Result<Handle, FileError> {
-    let mut message = [0u8; MESSAGE_MAX];
+    let mut message = message_buffer();
     let Some(length) = request.encode(&mut message) else {
         close_all(more);
         return Err(FileError::Refused(Status::BadName));
@@ -1717,6 +1725,15 @@ fn send_request(channel: Handle, request: Request, more: &[Handle]) -> Result<Ha
         return Err(FileError::Unreachable(error));
     }
     Ok(answer)
+}
+
+/// A message's room, MESSAGE_MAX bytes, on the heap (k268-paths-1):
+/// every request's own message, and `stat`'s answer - the shell stats
+/// the paths typed after each batch of keys, and a program's stack may
+/// be small (MaK's bug 13). On the stack these were 16 KiB each, two
+/// deep for every `stat`.
+fn message_buffer() -> alloc::boxed::Box<[u8; MESSAGE_MAX]> {
+    alloc::vec![0u8; MESSAGE_MAX].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!("MESSAGE_MAX bytes made"))
 }
 
 /// The second half: the answer on `answer` (closed here), waited for
@@ -1763,7 +1780,7 @@ pub fn flock_on(channel: Handle, flags: u64, give_up: &mut dyn FnMut() -> bool) 
 /// Interrupted)) is returned. Otherwise it waits on, for as long as it
 /// takes.
 fn exchange_waiting(channel: Handle, request: Request, give_up: &mut dyn FnMut() -> bool, reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
-    let mut message = [0u8; MESSAGE_MAX];
+    let mut message = message_buffer();
     let length = request.encode(&mut message).ok_or(FileError::Refused(Status::BadName))?;
     let (answer, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
     if let Err(error) = crate::send(channel, &message[..length], &[theirs]) {
