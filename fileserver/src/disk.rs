@@ -553,6 +553,21 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on(dir, |v, dir| v.query_file(dir, path, text))
     }
 
+    /// The volume's (`Volume::other_names`); in a clone, from the
+    /// clone's own names map, given back under `.clones/NAME/`.
+    fn other_names(&mut self, path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        // The root too (a directory: none) - a stick's, at its mount
+        // point, is "" here.
+        let path = check_directory(path)?;
+        let prefix = match place(path) {
+            Place::Clones => return Ok(alloc::vec::Vec::new()),
+            Place::Clone { name, .. } => alloc::format!("{CLONES}/{name}/"),
+            Place::Live(_) => alloc::string::String::new(),
+        };
+        let names = self.on(path, |v, path| v.other_names(path))?;
+        Ok(names.into_iter().map(|name| alloc::format!("{prefix}{name}")).collect())
+    }
+
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
         self.volume.indexes().map_err(status)
     }

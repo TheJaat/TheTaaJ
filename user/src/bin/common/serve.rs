@@ -2539,11 +2539,14 @@ fn send_on(channel: Handle, overflowed: &mut bool, event: &[u8]) -> bool {
 /// (J113). One that cannot be answered any more hears ENDED and ends;
 /// one whose client has gone ends.
 fn tell_lives<S: Store>(lives: &mut Vec<Liver>, store: &mut S, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
-    if changes.is_empty() {
+    if changes.is_empty() || lives.is_empty() {
         return;
     }
+    // A file changed through a name outside a query's directory, told
+    // through its names inside (live-links-1): asked once for all.
+    let changes = fileserver::live::with_other_names(store, changes, lives.iter().map(|liver| &liver.live));
     lives.retain_mut(|liver| {
-        let keep = match liver.live.update(store, changes) {
+        let keep = match liver.live.update(store, &changes) {
             Ok(events) => events.iter().all(|event| send_on(liver.channel, &mut liver.overflowed, event)),
             Err(_) => {
                 let _ = send_on(liver.channel, &mut liver.overflowed, &[protocol::event::ENDED]);

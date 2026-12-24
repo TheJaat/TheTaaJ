@@ -6697,6 +6697,41 @@ impl<D: BlockDevice> Volume<D> {
         Ok(found)
     }
 
+    /// The other names of the file at `path` (J109's hard links), from
+    /// the root, for a live query (J113, live-links-1): a change made
+    /// through one name changes what a query finds at every name, and a
+    /// live query on a directory that holds only another of them must
+    /// be told. Empty for a file with one name, a directory, nothing, or
+    /// a name past a symbolic link.
+    ///
+    /// What it costs is kept to what the file is: a file with no number
+    /// (no hard link, no index) is known by its entry alone - the
+    /// lookup the change's own request has just made, from the name
+    /// cache; a numbered one by its inode's count of names; only a file
+    /// with two or more reads the names map. The map holds every
+    /// numbered file's names while there are indexes (`index_linked`);
+    /// with none there is no query, live or not, to tell.
+    pub fn other_names(&mut self, path: &str) -> Result<Vec<String>> {
+        let names = components(path)?;
+        let Some((leaf, parents)) = names.split_last() else { return Ok(Vec::new()) };
+        let entry = match self.find_name(parents, leaf) {
+            Ok(Some(entry)) => entry,
+            Ok(None) | Err(Error::NotFound | Error::NotDirectory | Error::IsLink) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        if entry.kind != TYPE_LINKED {
+            return Ok(Vec::new());
+        }
+        let root = self.root();
+        let file = self.table_entry(root, entry.inode)?;
+        if self.read_inode((file.inode, file.check))?.links < 2 {
+            return Ok(Vec::new());
+        }
+        let Some(mut indexes) = self.load_indexes(root)? else { return Ok(Vec::new()) };
+        let whole = names.join("/");
+        Ok(self.names_paths(&mut indexes, entry.inode)?.into_iter().filter(|name| *name != whole).collect())
+    }
+
     /// What `query(dir, text)` says of one file (J113: a live query's
     /// difference worked out from the changes): for the file at `path`,
     /// from `dir`, each of its names under `dir` and whether the query
@@ -13115,6 +13150,36 @@ mod tests {
         assert_eq!(v.query_file("", "ln/x", "rating > 3").unwrap(), None, "past a link");
         assert!(matches!(v.query_file("", "d", "other > 1"), Err(Error::NotIndexed)));
         assert!(matches!(v.query_file("", "d", "rating >"), Err(Error::Query(_))));
+    }
+
+    /// A file's other names, for a live query (live-links-1): every
+    /// other name, from the root, of a file with two or more; none of a
+    /// file with one - numbered or not - a directory, nothing, a name
+    /// past a symbolic link, or a volume with no indexes.
+    #[test]
+    fn other_names_are_a_files_names_but_the_one_asked() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        v.make_directory("dir").unwrap();
+        v.link("f", "dir/g").unwrap();
+        assert!(v.other_names("f").unwrap().is_empty(), "no indexes: no query to tell");
+        let mut v = mailbox();
+        v.link("mail/a", "mail/old/twin").unwrap();
+        v.link("mail/a", "d2").unwrap();
+        assert_eq!(v.other_names("mail/a").unwrap(), ["d2", "mail/old/twin"]);
+        assert_eq!(v.other_names("mail/old/twin").unwrap(), ["d2", "mail/a"]);
+        assert!(v.other_names("mail/b").unwrap().is_empty(), "numbered, one name");
+        assert!(v.other_names("mail/plain").unwrap().is_empty(), "no number");
+        v.symlink("ln", b"mail").unwrap();
+        for none in ["mail", "", "nothing", "mail/nothing", "nothing/x", "ln/a", "ln"] {
+            assert!(v.other_names(none).unwrap().is_empty(), "{none:?}");
+        }
+        // Names taken away and moved: what is left, where it is now.
+        v.delete("d2").unwrap();
+        v.rename("mail/old", "kept").unwrap();
+        assert_eq!(v.other_names("mail/a").unwrap(), ["kept/twin"]);
+        v.delete("mail/a").unwrap();
+        assert!(v.other_names("kept/twin").unwrap().is_empty(), "one name again");
     }
 
     #[test]

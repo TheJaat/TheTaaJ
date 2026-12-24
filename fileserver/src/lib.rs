@@ -442,8 +442,15 @@ pub mod protocol {
     /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
     /// it cannot be answered any more. Refused as QUERY is; Busy when
     /// the service keeps WATCHES_MAX of them. Closing the channel ends
-    /// it. A channel for reading may ask one.
+    /// it. A channel for reading may ask one. Its number is flags:
+    /// LIVE_MOVES; any other bit is BadRequest.
     pub const LIVE: u8 = LONG + 34;
+    /// LIVE's flag (live-links-1, an addition to version 3): a match
+    /// renamed in the directory that still matches is told as one
+    /// event::MOVED, not a LEFT and an ENTERED. Without it, as before:
+    /// a client of before takes an unknown event for ENDED. A service
+    /// of before never read the number, and says LEFT and ENTERED.
+    pub const LIVE_MOVES: u64 = 1;
     /// A scrub (J116, copies-2): answered when every metadata block of
     /// the volume has been read with its copy, and the bad one of each
     /// pair written again. Its answer is `scrub_counts`. (LONG + 35 is
@@ -950,6 +957,13 @@ pub mod protocol {
         /// A live query's: it cannot be answered any more - its
         /// directory gone, its index dropped - and has ended.
         pub const ENDED: u8 = 9;
+        /// A live query's, asked with LIVE_MOVES (live-links-1): a file
+        /// that matched at one path matches at another, moved there by
+        /// renames in the directory (its own, or a directory's above
+        /// it): the old path, a 0 byte, the new one, both from the
+        /// directory. Neither path is in a LEFT or ENTERED of the same
+        /// commit.
+        pub const MOVED: u8 = 10;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -1615,6 +1629,15 @@ pub trait Store {
     #[allow(clippy::type_complexity)]
     fn query_file(&mut self, _dir: &str, _path: &str, _text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
         Err(Status::NotSupported)
+    }
+    /// The other names of the file at `path`, from the root (J109's hard
+    /// links; J113, live-links-1): a change made through `path` changes
+    /// what a query finds at each of them, and a live query whose
+    /// directory holds only one of those is told through them. Empty
+    /// for a file with one name, and for a store without hard links or
+    /// queries (the default: nothing to tell).
+    fn other_names(&mut self, _path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        Ok(alloc::vec::Vec::new())
     }
     /// The attributes indexed on the store, and their types.
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {

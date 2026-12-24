@@ -446,6 +446,12 @@ pub unsafe extern "C" fn fs_open_query(directory: *const c_char, query: *const c
                 Some(LiveEvent::Entered(path)) => found.push(path),
                 Some(LiveEvent::Current) => break,
                 Some(LiveEvent::Left(path)) => found.retain(|p| *p != path),
+                // Never before Current, nor asked for (live_query, not
+                // live_query_moves): kept true all the same.
+                Some(LiveEvent::Moved(from, to)) => {
+                    found.retain(|p| *p != from);
+                    found.push(to);
+                }
                 Some(LiveEvent::Overflowed | LiveEvent::Ended) => return Err(crate::errno::EIO),
                 None => return Err(ETIMEDOUT),
             }
@@ -537,6 +543,12 @@ pub unsafe extern "C" fn fs_read_query_update(query: *mut Dir, update: *mut Quer
         Some(LiveEvent::Overflowed) => (B_QUERY_OVERFLOWED, String::new()),
         Some(LiveEvent::Current) => return 0,
         Some(LiveEvent::Ended) => (B_QUERY_ENDED, String::new()),
+        // Haiku's live query has no move (B_ENTRY_MOVED is the node
+        // monitor's), so fs_open_query asks for none (live_query, not
+        // live_query_moves, live-links-1) and none comes. Were one to,
+        // one update cannot say two paths: the caller is told to ask
+        // the whole query again, as after lost changes.
+        Some(LiveEvent::Moved(..)) => (B_QUERY_OVERFLOWED, String::new()),
     };
     // SAFETY: the caller's promise: an update, 4096 bytes of path.
     let update = unsafe { &mut *update };

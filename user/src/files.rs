@@ -1204,6 +1204,14 @@ impl Files {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
+    /// The same, and a match renamed in the directory that still
+    /// matches is told as one Moved, not a Left and an Entered
+    /// (protocol::LIVE_MOVES, live-links-1). A service of before says
+    /// Left and Entered all the same.
+    pub fn live_query_moves(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, protocol::LIVE_MOVES, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
     /// A shared memory object in the file service's /shm (J59, POSIX
     /// shm_open): `name` one name, no '/'; `flags` protocol::SHM_CREATE,
     /// SHM_EXCLUSIVE, SHM_WRITE; `mode` its permission bits if made.
@@ -2669,6 +2677,10 @@ pub enum LiveEvent {
     Entered(String),
     /// A file that matched does not, or is gone.
     Left(String),
+    /// A file that matched at the first path matches at the second,
+    /// renamed there in the directory - only for `live_query_moves`.
+    /// The first is in the answer, the second not.
+    Moved(String, String),
     /// Every file that matched when it was asked has been told.
     Current,
     /// Events were lost, the channel being full: ask `query` again for
@@ -2700,6 +2712,10 @@ impl LiveQuery {
         Some(match code {
             protocol::event::ENTERED => LiveEvent::Entered(path),
             protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::MOVED => match path.split_once('\0') {
+                Some((from, to)) => LiveEvent::Moved(String::from(from), String::from(to)),
+                None => LiveEvent::Ended,
+            },
             protocol::event::CURRENT => LiveEvent::Current,
             protocol::event::OVERFLOWED => LiveEvent::Overflowed,
             _ => LiveEvent::Ended,
