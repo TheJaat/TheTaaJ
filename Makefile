@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3627,6 +3627,26 @@ ifeq ($(HAVE_LA64),yes)
 else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
+
+# PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
+# for a fifth CPU, built and not run - no kernel boots on it yet.
+# Rust has no bare-metal PowerPC64 target ready-built (and none is
+# installed), so the target is TheTaaJ's own,
+# targets/powerpc64le-unknown-none.json (ELFv2, hard float), with core
+# and alloc from the pinned toolchain's rust-src, as user/'s every build
+# (build-std, user/.cargo/config.toml; RUSTC_BOOTSTRAP=1 is USER_CARGO's).
+# crypto's audited C by the system's clang, as RISC-V's (host LLVM has
+# X86 and AArch64 only). The same programs as AArch64's but the
+# debugger's two (debug and stepee), whose per-CPU parts - a breakpoint
+# instruction, register names, stepee's own _start - wait for the
+# kernel's (K142 on PowerPC64). The C library is next (its _start, its
+# thread pointer: r13, the per-CPU files).
+USER_PPC64LE_TARGET = powerpc64le-unknown-none
+USER_PPC64LE_BINS  := $(filter-out debug stepee,$(USER_A64_BINS))
+PPC64LE_CARGO       = CARGO_TARGET_DIR=target/ppc64le-cc $(USER_CARGO)
+user-ppc64le: PATH := $(SYSTEM_PATH)
+user-ppc64le: $(CRYPTO_C_DIR)/ppc64le/libtaaj_audited.a user-files-check
+	cd user && $(PPC64LE_CARGO) build --release --target ../targets/$(USER_PPC64LE_TARGET).json $(addprefix --bin ,$(USER_PPC64LE_BINS))
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for
