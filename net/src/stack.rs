@@ -99,7 +99,11 @@ pub const TCP_CONNECTIONS: usize = 64;
 pub const TCP_LISTENERS: usize = 16;
 pub const TCP_BACKLOG: usize = 16;
 /// In a batch (K228), data in order is acknowledged at least every this
-/// many segments: 2, as RFC 9293 (3.8.6.3) and RFC 1122 (4.2.3.2) ask.
+/// many segments: 2, as RFC 9293 (3.8.6.3) and RFC 1122 (4.2.3.2) ask -
+/// and at least every this many full-sized segments' bytes (the MSS this
+/// side said), so that a segment the card joined (k228-rx-1: up to 64
+/// KiB, some 45 full-sized ones) is answered at once, as Linux answers
+/// one of more than a full-sized segment, not held for a second.
 /// Over the tap (k228-1's journal) TCP in was about 300 MB/s with 2,
 /// 370 with 4, 420 with 8 and 485 with one acknowledgment a batch; the
 /// rule is kept, and the gain left to joined segments from the card
@@ -578,9 +582,10 @@ pub struct Stack {
     /// K228: while frames are received in a batch (`begin_batch` to
     /// `end_of_batch`), the connections that took one segment of data in
     /// order and whose answer waits for `end_of_batch`, or for their
-    /// second such segment - whichever comes first.
+    /// second such segment, or for ACK_EVERY full-sized segments' bytes -
+    /// whichever comes first: (connection, segments held, bytes held).
     batching: bool,
-    deferred: Vec<(usize, usize)>,
+    deferred: Vec<(usize, usize, usize)>,
 }
 
 impl Stack {
@@ -632,7 +637,7 @@ impl Stack {
     pub fn end_of_batch(&mut self, now: u64, wire: &mut dyn Wire) {
         self.batching = false;
         let deferred = core::mem::take(&mut self.deferred);
-        for &(n, _) in &deferred {
+        for &(n, _, _) in &deferred {
             self.tcp_flush(n, now, wire);
         }
         self.deferred = deferred;
@@ -1874,7 +1879,7 @@ impl Stack {
     fn tcp_flush(&mut self, n: usize, now: u64, wire: &mut dyn Wire) {
         // Whatever it sends answers what it held back (K228).
         if !self.deferred.is_empty() {
-            self.deferred.retain(|&(m, _)| m != n);
+            self.deferred.retain(|&(m, _, _)| m != n);
         }
         let Some(at) = self.connections[n].as_ref().map(|slot| inner_at(slot.remote)) else { return };
         let data_at = at + tcp::HEADER;
@@ -1965,16 +1970,21 @@ impl Stack {
                 slot.connection.segment(segment, now);
                 // In a batch (K228): the first segment of data in order
                 // is answered at the batch's end; the second at once,
-                // for both (`tcp_flush` takes it off the list).
+                // for both (`tcp_flush` takes it off the list) - or the
+                // first already, if it alone is ACK_EVERY full-sized
+                // segments' bytes (a joined one).
                 let in_order = !had_gap && !slot.connection.has_gap();
                 if self.batching && !segment.payload.is_empty() && slot.connection.state() == State::Established && in_order {
-                    match self.deferred.iter_mut().find(|(m, _)| *m == n) {
-                        None if ACK_EVERY > 1 => {
-                            self.deferred.push((n, 1));
+                    let bytes = segment.payload.len();
+                    let full = ACK_EVERY * usize::from(slot.connection.mss_ours());
+                    match self.deferred.iter_mut().find(|(m, _, _)| *m == n) {
+                        None if ACK_EVERY > 1 && bytes < full => {
+                            self.deferred.push((n, 1, bytes));
                             return;
                         }
-                        Some((_, held)) if *held + 1 < ACK_EVERY => {
+                        Some((_, held, held_bytes)) if *held + 1 < ACK_EVERY && *held_bytes + bytes < full => {
                             *held += 1;
+                            *held_bytes += bytes;
                             return;
                         }
                         _ => {}
@@ -2954,6 +2964,46 @@ mod tests {
         stack.end_of_batch(7, &mut wire);
         let mut all = vec![0u8; 2000];
         assert_eq!(stack.tcp_peek(n, &mut all), 1300, "every byte kept");
+    }
+
+    /// k228-notes-1: a segment the card joined - ACK_EVERY full-sized
+    /// segments' bytes or more in one - is answered at once in a batch,
+    /// not held for a second segment; one a byte shorter is held, and
+    /// two that make that many bytes between them are answered at the
+    /// second, as two segments always were.
+    #[test]
+    fn a_joined_segment_in_a_batch_is_acknowledged_at_once() {
+        let (mut stack, mut wire) = with_peer();
+        assert!(stack.tcp_listen(7));
+        let (_, first) = accepted(&mut stack, &mut wire, 4000);
+        let ours = first.wrapping_add(1);
+        let full = ACK_EVERY * usize::from(crate::tcp::MSS_OURS);
+        let mut next = 101u32;
+        let mut data = |stack: &mut Stack, wire: &mut Sink, length: usize| {
+            from_peer(stack, wire, 1, &segment(4000, 7, next, ours, tcp::ACK, &vec![3; length]));
+            next = next.wrapping_add(length as u32);
+            next
+        };
+        // Joined: at once.
+        stack.begin_batch();
+        let upto = data(&mut stack, &mut wire, full);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, upto, tcp::ACK, vec![])]);
+        stack.end_of_batch(1, &mut wire);
+        assert!(wire.0.is_empty(), "nothing more at the end");
+        // A byte short: held to the batch's end.
+        stack.begin_batch();
+        let upto = data(&mut stack, &mut wire, full - 1);
+        assert!(wire.0.is_empty(), "held");
+        stack.end_of_batch(1, &mut wire);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, upto, tcp::ACK, vec![])]);
+        // A small one held, then a joined one: both answered at once.
+        stack.begin_batch();
+        data(&mut stack, &mut wire, 10);
+        assert!(wire.0.is_empty(), "held");
+        let upto = data(&mut stack, &mut wire, full + 500);
+        assert_eq!(segments(&mut wire), [(7, 4000, ours, upto, tcp::ACK, vec![])]);
+        stack.end_of_batch(1, &mut wire);
+        assert!(wire.0.is_empty());
     }
 
     #[test]

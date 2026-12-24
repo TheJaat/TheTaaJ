@@ -274,9 +274,16 @@ pub fn image(cache: &Mutex<Images>, files: &Files, path: &str) -> Result<(Handle
     image_with(cache, files, path, true)
 }
 
-/// The most a file may be to be asked of the file service whole (one
-/// MAP, protocol::MAP_MAX), one byte more than the file asked for (below).
-const SHARED_MAX: u64 = fileserver::protocol::MAP_MAX - 1;
+/// The most MAPs one image is asked for in (k212-images-2): a file past
+/// one MAP (protocol::MAP_MAX, 4 MiB) is asked for in pieces, each a copy
+/// the service keeps of its own, and composed into one image. Four: 16
+/// MiB, as much as the service keeps of copies at once
+/// (mapcache::CACHE_MAX) - a bigger file would only push out every other
+/// copy it keeps, and be read again next time all the same.
+const SHARED_PIECES: u64 = 4;
+/// The most a file may be to be asked of the file service, one byte
+/// more than the file asked for (below).
+const SHARED_MAX: u64 = SHARED_PIECES * fileserver::protocol::MAP_MAX - 1;
 
 /// `image`, asking the file service for the image it keeps of the file
 /// (k212-shared-images-1) only if `shared` - libc's `posix_spawn` asks
@@ -296,7 +303,8 @@ const SHARED_MAX: u64 = fileserver::protocol::MAP_MAX - 1;
 /// one who could have read the file. Last, the file read here, as
 /// before - and kept here, if it may be: where the service keeps no
 /// images (NotPermitted: the memory store, ext4, FAT), holds all it may
-/// (Busy), or the file is past one MAP (TooBig, 4 MiB).
+/// (Busy), or the file is past SHARED_MAX (16 MiB, in four MAPs:
+/// k212-images-2).
 ///
 /// **Made this spawner's own.** The kernel gives a program its image's
 /// maker's priority and memory limit (ipc.rs, `spawn_from`): the
@@ -307,7 +315,8 @@ const SHARED_MAX: u64 = fileserver::protocol::MAP_MAX - 1;
 /// sealed, with the service's handle's rights less WRITE (READ,
 /// DUPLICATE, TRANSFER). Nothing is charged to the spawner for it: the
 /// pages are the service's, counted against it while any program runs
-/// from them, within its MAP budget (serve.rs, MAP_BUDGET).
+/// from them, within its MAP budget (fileserver::mapcache, MAP_BUDGET
+/// and PROGRAM_BUDGET).
 ///
 /// **Not kept here.** An image from the service is not put in `cache`:
 /// the service keeps it already, for everyone, and a spawner's cache
@@ -336,7 +345,7 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
     }
     // The file service's.
     if shared && size <= SHARED_MAX {
-        match shared_image(files, path, size) {
+        match shared_image(files, path, size, stamp) {
             Ok(memory) => {
                 cache.lock().shared += 1;
                 return Ok((memory, size));
@@ -372,25 +381,70 @@ enum Shared {
     NotGiven,
 }
 
-/// The file service's image of the whole file (protocol::MAP), made this
-/// spawner's own (MEMORY_COMPOSE: `image_with` says why).
-fn shared_image(files: &Files, path: &str, size: u64) -> Result<Handle, Shared> {
+/// The file service's image of the whole file (protocol::MAP, with
+/// MAP_PROGRAM: room of its own in the service, k212-images-2), made this
+/// spawner's own (MEMORY_COMPOSE: `image_with` says why). A file past one
+/// MAP is asked for in pieces (`mapcache::pieces`), composed in order
+/// into one object - only of a file with a change stamp, which is looked
+/// at again after the last piece: the same, and nothing changed the file
+/// between the pieces (the service forgets a copy at a change before it
+/// answers the next MAP, and keys its copies by stamp), so all are of one
+/// version. A stamp changed: read here, as for any refusal.
+fn shared_image(files: &Files, path: &str, size: u64, stamp: u64) -> Result<Handle, Shared> {
     // One byte more than the file: a file grown since the STAT then
     // answers more bytes than `size`, not exactly `size` - its first
     // bytes would be a program that never was. (A file the same size, its
     // bytes changed, is a whole file, the newer: as a read would give.)
-    let (theirs, got) = files.map(path, 0, size + 1).map_err(|error| match error {
-        FileError::Unreachable(_) => Shared::Unreachable(error),
-        _ => Shared::NotGiven,
-    })?;
-    if got != size {
-        let _ = crate::close(theirs);
-        return Err(Shared::Changed(got));
+    let pieces = fileserver::mapcache::pieces(size, fileserver::protocol::MAP_MAX, SHARED_PIECES).ok_or(Shared::NotGiven)?;
+    let mut theirs: [(Handle, u64, u64); SHARED_PIECES as usize] = [(0, 0, 0); SHARED_PIECES as usize];
+    let mut count = 0;
+    let mut more = false;
+    let close = |theirs: &[(Handle, u64, u64)]| {
+        for &(object, _, _) in theirs {
+            let _ = crate::close(object);
+        }
+    };
+    for piece in pieces {
+        if piece.offset > 0 && stamp == 0 {
+            close(&theirs[..count]);
+            return Err(Shared::NotGiven);
+        }
+        more |= piece.offset > 0;
+        let (object, got) = files.map(path, piece.offset, piece.length, fileserver::protocol::MAP_PROGRAM).map_err(|error| {
+            close(&theirs[..count]);
+            match error {
+                FileError::Unreachable(_) => Shared::Unreachable(error),
+                _ => Shared::NotGiven,
+            }
+        })?;
+        if got != piece.file_bytes {
+            let _ = crate::close(object);
+            close(&theirs[..count]);
+            return Err(Shared::Changed(piece.offset + got));
+        }
+        // The one byte more alone: zeros past the end, not composed.
+        if piece.file_bytes == 0 {
+            let _ = crate::close(object);
+            continue;
+        }
+        match crate::memory_size(object) {
+            Ok(bytes) => theirs[count] = (object, 0, bytes / crate::page_size()),
+            Err(_) => {
+                let _ = crate::close(object);
+                close(&theirs[..count]);
+                return Err(Shared::NotGiven);
+            }
+        }
+        count += 1;
     }
-    let pages = crate::memory_size(theirs).map(|bytes| bytes / crate::page_size());
-    let mine = pages.and_then(|pages| crate::memory_compose(&[(theirs, 0, pages)]));
+    // In pieces: still the version the first STAT saw.
+    if more && !files.stat_timed(path).is_ok_and(|(kind, now, again, _)| kind == Kind::File && now == size && again == stamp) {
+        close(&theirs[..count]);
+        return Err(Shared::NotGiven);
+    }
+    let mine = crate::memory_compose(&theirs[..count]);
     // The composed object holds the service's pages itself.
-    let _ = crate::close(theirs);
+    close(&theirs[..count]);
     mine.map_err(|_| Shared::NotGiven)
 }
 
