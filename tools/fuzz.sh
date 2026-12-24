@@ -90,6 +90,11 @@ seed() { # seed TARGET DIR
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
         ;;
+    mp4)
+        # The aac crate's MP4 test files: plain, gapless (moov first,
+        # an edit list) and fragmented (k238-fmp4-1: moofs after moov).
+        cp "$ROOT"/aac/testdata/*.m4a "$2"/ 2>/dev/null
+        ;;
     flac)
         # The FLAC decoder's test files (K238): every subframe type,
         # 8, 16 and 24 bits, mono and stereo.
