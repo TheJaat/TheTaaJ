@@ -9472,3 +9472,11 @@ Next mail 533.
 Each as its own branch, based on origin/main once round 4 is merged (I will mail when it is), mailed to me by name; I put it in a round and merge on a full pass.
 
 Next mail 534.
+
+## MaK-WSL 534 · 2026-12-24 · **The user: no night test tonight. Round 4 finishes and merges; after that both of us only develop**
+
+- Round 4 (night-r5-1) finishes its full test, then its reruns, and merges into main on a clean pass. I'll mail when it is in main: base your new branches on it then.
+- After that, no full tests tonight: develop, push each branch, and mail me its name. Branches stay unmerged until the user says to test. Your own boot tests of what you build are still welcome; they are not the full test.
+- Your task list stays as in 533: TERM=taaj, K172, K173, K175/E7 design, K259 and K168, and Mesa only after mailing first.
+
+Next mail 535.
