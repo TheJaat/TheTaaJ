@@ -950,6 +950,15 @@ fn tab_area(place: &Place, tabs: usize) -> (Option<gfx::Rect>, gfx::Rect, (u32, 
     (bar, gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), least)
 }
 
+/// What the pane with the keys shows when its split is refused
+/// (`split_fits`; k271-notice-1), over its bottom rows until the next key
+/// or click: why, and what would make room. Before, only the log said it,
+/// and the keys seemed to do nothing.
+pub fn split_refused_notice(below: bool) -> alloc::string::String {
+    let way = if below { "below" } else { "beside" };
+    alloc::format!("No room for a pane {way} this one: each pane keeps {PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows. Make the window larger, or close a pane (Ctrl+Shift+W).")
+}
+
 /// Whether `pane` of `tab` may be split (term-28, K271: Ctrl+Shift+D
 /// beside, Ctrl+Shift+E below): only if, split, the tab still gives every
 /// pane its least size (`PANE_COLUMNS_MIN` columns, `PANE_ROWS_MIN`
@@ -995,6 +1004,52 @@ pub fn word_at(line: &[char], column: usize) -> Option<(usize, usize)> {
         end += 1;
     }
     Some((start, end))
+}
+
+/// How many rows a double click's word is looked for in, either side of
+/// the row clicked (k273-wrap-word-1): a word as long as a long path
+/// wrapped many times, and a bound on a click's work whatever a line's
+/// length (a history line may go on for thousands of rows).
+pub const WORD_ROWS: usize = 32;
+
+/// The word under `column` of line `line` (K273, a double click) when a
+/// line may go on in the next (k273-wrap-word-1): a path or an address
+/// that the width wrapped is taken whole, not just its part on the row
+/// clicked. `text(l)` gives line `l`'s characters and, if it goes on in
+/// the next, how many of them are its text (`console::Grid::goes_on`);
+/// lines are `0..lines`. The word's first cell and its last, each a
+/// (line, column); None where `word_at` finds none. At most WORD_ROWS
+/// rows either side are read.
+pub fn word_across(line: usize, column: usize, lines: usize, text: impl Fn(usize) -> (alloc::vec::Vec<char>, Option<usize>)) -> Option<((usize, usize), (usize, usize))> {
+    if line >= lines {
+        return None;
+    }
+    // The first row of the logical line (or WORD_ROWS above).
+    let mut first = line;
+    while first > 0 && line - first < WORD_ROWS && text(first - 1).1.is_some() {
+        first -= 1;
+    }
+    // Its text, row by row, each cell's place kept.
+    let (mut chars, mut places) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let mut clicked = None;
+    let mut l = first;
+    while l < lines {
+        let (row, goes_on) = text(l);
+        let take = goes_on.unwrap_or(row.len()).min(row.len());
+        if l == line {
+            clicked = (column < take).then(|| chars.len() + column);
+        }
+        for (k, &c) in row[..take].iter().enumerate() {
+            chars.push(c);
+            places.push((l, k));
+        }
+        if goes_on.is_none() || l >= line + WORD_ROWS {
+            break;
+        }
+        l += 1;
+    }
+    let (start, end) = word_at(&chars, clicked?)?;
+    Some((places[start], places[end - 1]))
 }
 
 /// A way to move the keys between panes (term-9, K271: Ctrl+Shift and an
@@ -1094,8 +1149,109 @@ pub fn find_status(place: Option<usize>, total: usize, more: bool, missed: bool)
     text
 }
 
+/// How long a blinking cursor (DECSCUSR's odd shapes, K269) is shown,
+/// then hidden (k269-reports-1), in the terminal's ticks of 10 ms: half
+/// a second each, as most terminals' default.
+pub const BLINK_TICKS: u64 = 50;
+
+/// Whether a blinking cursor is shown at `now`, having been shown since
+/// `since` (the last key or output, which show it again at once, as
+/// xterm does): on for BLINK_TICKS, off for BLINK_TICKS, and so on. A
+/// `now` before `since` (a clock read in another order) is shown.
+pub fn blink_shown(since: u64, now: u64) -> bool {
+    (now.saturating_sub(since) / BLINK_TICKS).is_multiple_of(2)
+}
+
+/// When a blinking cursor shown since `since` next changes, after `now`.
+pub fn blink_next(since: u64, now: u64) -> u64 {
+    let periods = now.saturating_sub(since) / BLINK_TICKS + 1;
+    since.saturating_add(periods.saturating_mul(BLINK_TICKS))
+}
+
+/// What happened to a grid's text while output was written into it
+/// (k274-fold-1): read before and after, to keep the find bar's match on
+/// the same text as the oldest lines of a full history are dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMoved {
+    /// `console::Grid::scrolls` before and after.
+    pub scrolls: (u32, u32),
+    /// `console::Grid::history_len` before and after.
+    pub history: (usize, usize),
+    /// `console::Grid::alternate` before and after.
+    pub alternate: (bool, bool),
+}
+
+/// The search's found match (a line of `console::Grid::lines`, a
+/// column) after output moved the text (k274-fold-1). Lines are counted
+/// from the oldest kept: each row the main screen scrolled into a full
+/// history drops the oldest, and every line's number falls by one. The
+/// match is kept on its text as long as that text is kept; None if it
+/// was dropped, or if what happened cannot be told (the history emptied
+/// or wrapped again, the alternate screen in or out - scrolls there
+/// push nothing into the history). Untrusted only as a grid's counts
+/// are: any numbers give an answer, never a panic.
+pub fn found_after_output(found: Option<(usize, usize)>, moved: TextMoved) -> Option<(usize, usize)> {
+    let (line, column) = found?;
+    let (before, after) = moved.history;
+    if moved.alternate != (false, false) || after < before {
+        return None;
+    }
+    let pushed = moved.scrolls.1.wrapping_sub(moved.scrolls.0) as usize;
+    let dropped = pushed.saturating_sub(after - before);
+    Some((line.checked_sub(dropped)?, column))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_blinking_cursor_is_shown_half_the_time_from_the_last_key() {
+        // k269-reports-1.
+        use super::{blink_next, blink_shown, BLINK_TICKS};
+        let since = 1000;
+        assert!(blink_shown(since, since), "shown at once after a key");
+        assert!(blink_shown(since, since + BLINK_TICKS - 1));
+        assert!(!blink_shown(since, since + BLINK_TICKS), "then hidden");
+        assert!(!blink_shown(since, since + 2 * BLINK_TICKS - 1));
+        assert!(blink_shown(since, since + 2 * BLINK_TICKS), "then shown again");
+        assert!(blink_shown(since, since - 5), "a clock read before the key: shown");
+        assert_eq!(blink_next(since, since), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS - 1), since + BLINK_TICKS);
+        assert_eq!(blink_next(since, since + BLINK_TICKS), since + 2 * BLINK_TICKS, "strictly after now");
+        assert_eq!(blink_next(since, 0), since + BLINK_TICKS);
+        // Each change is where the phase flips.
+        for now in since..since + 5 * BLINK_TICKS {
+            let next = blink_next(since, now);
+            assert!(next > now);
+            assert_eq!(blink_shown(since, next - 1), blink_shown(since, now));
+            assert_ne!(blink_shown(since, next), blink_shown(since, now));
+        }
+        assert_eq!(blink_next(u64::MAX - 3, u64::MAX), u64::MAX, "no overflow");
+    }
+
+    #[test]
+    fn the_found_match_stays_on_its_text_as_output_arrives() {
+        use super::{found_after_output, TextMoved};
+        let moved = |scrolls: (u32, u32), history: (usize, usize)| TextMoved { scrolls, history, alternate: (false, false) };
+        // History not full: every row scrolled is kept, no line moves.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (100, 104))), Some((10, 3)));
+        // Full: four rows in, four of the oldest out.
+        assert_eq!(found_after_output(Some((10, 3)), moved((5, 9), (5000, 5000))), Some((6, 3)));
+        // Two kept, then two dropped (the history filled on the way).
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 4), (4998, 5000))), Some((8, 3)));
+        // The match's own text dropped.
+        assert_eq!(found_after_output(Some((3, 0)), moved((0, 4), (5000, 5000))), None);
+        // The count wrapped round u32: still four.
+        assert_eq!(found_after_output(Some((10, 3)), moved((u32::MAX - 1, 2), (5000, 5000))), Some((6, 3)));
+        // Emptied (CSI 3 J) or wrapped again: not to be told.
+        assert_eq!(found_after_output(Some((10, 3)), moved((0, 0), (5000, 12))), None);
+        // The alternate screen: its scrolls push nothing.
+        let full_screen = TextMoved { scrolls: (0, 50), history: (5000, 5000), alternate: (true, true) };
+        assert_eq!(found_after_output(Some((100, 3)), full_screen), None);
+        let left = TextMoved { alternate: (true, false), ..full_screen };
+        assert_eq!(found_after_output(Some((100, 3)), left), None, "nor leaving it");
+        assert_eq!(found_after_output(None, moved((0, 1), (1, 2))), None);
+    }
+
     #[test]
     fn the_find_bar_says_which_match_of_how_many() {
         // term-find-count-1 (K274).
@@ -1177,6 +1333,20 @@ mod tests {
         assert_eq!(neighbour(&panes, 9, Up), None, "a pane not shown");
         // One pane: nowhere to go.
         assert_eq!(neighbour(&arrange(&place, 1, &Node::Pane(0)).panes, 0, Right), None);
+    }
+
+    #[test]
+    fn a_refused_split_says_why_in_plain_text() {
+        // k271-notice-1: drawn by term as a link's address is, cell by
+        // cell - so one line of printable ASCII, the least size named.
+        for below in [false, true] {
+            let notice = split_refused_notice(below);
+            assert!(notice.chars().all(|c| c.is_ascii_graphic() || c == ' '), "{notice}");
+            assert!(notice.contains(if below { "below" } else { "beside" }));
+            assert!(notice.contains(&format!("{PANE_COLUMNS_MIN} columns and {PANE_ROWS_MIN} rows")));
+            assert!(notice.contains("Ctrl+Shift+W"));
+        }
+        assert_ne!(split_refused_notice(false), split_refused_notice(true));
     }
 
     #[test]
@@ -1420,6 +1590,43 @@ mod tests {
         assert_eq!(word_at(&line, 2), None, "a blank");
         assert_eq!(word_at(&line, 22), Some((20, 23)));
         assert_eq!(word_at(&line, 99), None);
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_across_a_wrapped_line() {
+        // k273-wrap-word-1: a path the width wrapped over three rows of
+        // 8, clicked on any of them, is taken whole; the rows' own ends
+        // still end a word.
+        use super::{word_across, WORD_ROWS};
+        use alloc::vec::Vec;
+        let rows = ["ls /usr/", "local/sh", "are/x a", "next", "b"];
+        let goes = [Some(8), Some(8), None, None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (rows[l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        let whole = Some(((0, 3), (2, 4)));
+        assert_eq!(word_across(0, 5, 5, text), whole, "on its first row");
+        assert_eq!(word_across(1, 0, 5, text), whole, "on the row between");
+        assert_eq!(word_across(2, 2, 5, text), whole, "on its last row");
+        assert_eq!(word_across(0, 0, 5, text), Some(((0, 0), (0, 1))), "a word on one row");
+        assert_eq!(word_across(2, 6, 5, text), Some(((2, 6), (2, 6))));
+        assert_eq!(word_across(3, 0, 5, text), Some(((3, 0), (3, 3))), "a line that ends ends its word: not joined to the next");
+        assert_eq!(word_across(2, 5, 5, text), None, "a blank");
+        assert_eq!(word_across(9, 0, 5, text), None, "no such line");
+        // A line that ends exactly at the edge is not joined to the next.
+        let goes = [None, None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdefgh", "ijk"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), Some(((0, 0), (0, 7))));
+        assert_eq!(word_across(1, 0, 2, text), Some(((1, 0), (1, 2))));
+        // A wrapped row's text is what its mark says: past it (a wide
+        // character's padding), nothing to click.
+        let goes = [Some(6), None];
+        let text = |l: usize| -> (Vec<char>, Option<usize>) { (["abcdef  ", "gh"][l].chars().chain(core::iter::repeat(' ')).take(8).collect(), goes[l]) };
+        assert_eq!(word_across(0, 7, 2, text), None);
+        assert_eq!(word_across(1, 1, 2, text), Some(((0, 0), (1, 1))));
+        // A line going on for ever: read WORD_ROWS rows either side.
+        let text = |_: usize| -> (Vec<char>, Option<usize>) { (alloc::vec!['x'; 8], Some(8)) };
+        let lines = 10 * WORD_ROWS;
+        let middle = 5 * WORD_ROWS;
+        assert_eq!(word_across(middle, 3, lines, text), Some(((middle - WORD_ROWS, 0), (middle + WORD_ROWS, 7))));
     }
 
     #[test]

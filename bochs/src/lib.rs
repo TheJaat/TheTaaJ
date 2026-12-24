@@ -33,8 +33,14 @@ pub const DISPI_OFFSET: usize = 0x500;
 /// byte at a time by edid-region.c), with the device's `edid` property
 /// on - its default for `-vga std` and `-device VGA` (vga-pci.c's
 /// properties). Off, nothing answers there and the bytes are no EDID. The base block
-/// is the first 128: all `edid` reads.
+/// is the first 128, its DTA (CTA-861) block the next (k217-modes-1:
+/// `edid::Monitor` reads both).
 pub const EDID_OFFSET: usize = 0;
+
+/// How many bytes of EDID QEMU serves there: three blocks (vga-pci.c's
+/// `edid[384]`) - the base block, the DTA block, and room for a
+/// DisplayID block that only a screen past 4095 pixels a side gets.
+pub const EDID_SIZE: usize = 384;
 
 /// The registers, by index (each at `DISPI_OFFSET + 2 * index`).
 pub mod index {
@@ -195,12 +201,15 @@ impl<R: Registers> Dispi<R> {
     }
 
     /// The modes offered when asked, in order: the current one; the
-    /// monitor's own (its EDID's preferred); the common ones; then the
-    /// rest of the monitor's modes. Each size once, and only what this
+    /// monitor's own (`edid::Monitor::preferred`: its base block's
+    /// preferred timing, else its CTA block's); the common ones; then the
+    /// rest of the monitor's modes - its base block's, then its CTA
+    /// block's (k217-modes-1: 3840x2160 and the other modes QEMU lists
+    /// only there by number). Each size once, and only what this
     /// device can do (`check`: its limits, a width of whole 8 pixels,
     /// the video memory) - and never an interlaced one: DISPI scans out
     /// every line. Without an EDID (`monitor` None: absent, or refused
-    /// by `edid::Edid::parse`) it is the current and the common ones, as
+    /// by `edid::Monitor::parse`) it is the current and the common ones, as
     /// before the EDID was read.
     ///
     /// Why the common ones stay with an EDID: this device scales nothing
@@ -210,13 +219,13 @@ impl<R: Registers> Dispi<R> {
     /// the monitor's modes: a size its EDID does not name may not show.)
     /// The preferred one still comes first after the current, which the
     /// loaders already chose from the same EDID (entry 227).
-    pub fn offered(&self, current: Option<Mode>, monitor: Option<&edid::Edid>) -> Offered {
+    pub fn offered(&self, current: Option<Mode>, monitor: Option<&edid::Monitor>) -> Offered {
         let mut list = Offered { modes: [Mode { width: 0, height: 0, pitch: 0 }; OFFERED_MAX], length: 0 };
         if let Some(mode) = current {
             list.push(mode);
         }
         let fits = |size: edid::Size| if size.interlaced { None } else { self.check(size.width, size.height).ok() };
-        if let Some(preferred) = monitor.and_then(edid::Edid::preferred).and_then(|t| fits(t.size())) {
+        if let Some(preferred) = monitor.and_then(edid::Monitor::preferred).and_then(fits) {
             list.push(preferred);
         }
         for mode in self.modes() {

@@ -470,6 +470,8 @@ struct Marks<'a> {
     matches: &'a Matches,
     /// The link under the pointer (term-8): row, cells `start..end`.
     link: Option<(usize, usize, usize)>,
+    /// A blinking cursor in its hidden half (k269-reports-1).
+    cursor_off: bool,
 }
 
 impl Marks<'_> {
@@ -594,9 +596,20 @@ struct Search {
     /// (term-find-count-1): counted again after each find - a key typed,
     /// Enter, Up or Down - for the bar's "3 of 12". None before anything
     /// is looked for. Output that arrives while the bar is open is
-    /// counted at the next key.
+    /// counted again RECOUNT_WAIT after it (k274-fold-1; at the next key
+    /// before).
     count: Option<console::Count>,
+    /// When the count is next to be counted again, if output came since
+    /// (k274-fold-1).
+    recount_due: Option<u64>,
 }
+
+/// How long after output arrives the find bar's count is counted again
+/// (k274-fold-1): a tenth of a second, so that a flood of output while
+/// the bar is open costs a count ten times a second, not one a piece -
+/// and the last of it is counted all the same, at the terminal's wait's
+/// deadline.
+const RECOUNT_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
 
 /// How much of the query fits on the search's bar.
 const QUERY_MAX: usize = 64;
@@ -818,7 +831,8 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, vi
     let (columns, rows) = grid.size();
     // The cursor where the program left it - not drawn if it hid it, nor
     // while the view is up in the history (K270): there it is below.
-    let cursor = if grid.cursor_shown() && view.back == 0 { grid.cursor() } else { (usize::MAX, usize::MAX) };
+    // Nor in a blinking cursor's hidden half (k269-reports-1).
+    let cursor = if grid.cursor_shown() && view.back == 0 && !marks.cursor_off { grid.cursor() } else { (usize::MAX, usize::MAX) };
     // Its shape (DECSCUSR, term-27): when it changes, the cells it was
     // drawn in and is to be drawn in are forgotten, so the comparison
     // below draws both again - the cursor may have moved in the same
@@ -1564,7 +1578,13 @@ struct Pane {
     link: Option<(usize, usize, usize)>,
     /// A program's link's whole address (term-24, OSC 8), shown over its
     /// bottom rows after a Ctrl+click on it, until the next key or click.
+    /// The terminal's own notice uses it too (k271-notice-1: a refused
+    /// split).
     link_bar: Option<Vec<char>>,
+    /// Its cursor, blinking (DECSCUSR's odd shapes, k269-reports-1), in
+    /// its hidden half: only the pane with the keys, while the window
+    /// has them, blinks.
+    cursor_off: bool,
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
@@ -1582,6 +1602,13 @@ struct Pane {
 }
 
 impl Pane {
+    /// Whether its cursor blinks now (k269-reports-1): its program asked
+    /// for a blinking shape, shows the cursor, and the window has the
+    /// keys (`window_has_keys`). Only the pane with the keys is asked.
+    fn blinks(&self, window_has_keys: bool) -> bool {
+        window_has_keys && self.grid.cursor_shown() && self.grid.cursor_style().1
+    }
+
     fn send_keys(keys: &mut Held<32, PIECE_MAX>, shell_keys: Handle, piece: &[u8]) {
         keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])));
     }
@@ -1705,6 +1732,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
@@ -1791,6 +1819,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut swallow = false;
     // The modifiers held, as the last key code said (K274: Ctrl+click).
     let mut modifiers = 0u8;
+    // A blinking cursor (k269-reports-1): whether the window has the keys
+    // (it opens with them), and since when the cursor is shown - the
+    // last key, output in the pane with the keys, or the window getting
+    // them, each showing it again at once.
+    let mut window_has_keys = true;
+    let mut blink_since = taaj::ticks();
     // A Ctrl+click on a link: the pointer is the link's until the button
     // comes up - no selection is made by it.
     let mut on_link = false;
@@ -1871,6 +1905,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             }
         }
         let deadline = if kept_dirty && kept.is_some() { deadline.min(kept_saved + KEPT_EVERY) } else { deadline };
+        // A find bar's count to be counted again (k274-fold-1).
+        let deadline = panes.iter().filter_map(|pane| pane.search.as_ref()?.recount_due).fold(deadline, u64::min);
+        // A blinking cursor's next change (k269-reports-1).
+        let deadline = if panes.get(focus).is_some_and(|pane| pane.blinks(window_has_keys)) { deadline.min(gui::terminal::blink_next(blink_since, taaj::ticks())) } else { deadline };
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
@@ -1938,7 +1976,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 // Whether this pane's tab is shown (term-tabs-1): if not,
                 // what it writes marks the tab in the bar.
                 let hidden = !tabs[current].contains(p);
-                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, title, directory, unseen, .. } = &mut panes[p];
+                let Pane { grid, keys, discipline, shell_keys, view, selection, search, place: pane_place, title, directory, unseen, .. } = &mut panes[p];
                 let shell_keys = *shell_keys;
                 // The screen reader hears the pane with the keys.
                 let mut no_voice = None;
@@ -1954,7 +1992,23 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             *view = View::default();
                             *selection = Selection::default();
                         }
+                        let before = (grid.scrolls(), grid.history_len(), grid.alternate());
                         grid.write_all(bytes, &mut |_| {});
+                        if p == focus {
+                            blink_since = taaj::ticks();
+                        }
+                        // The find bar open (k274-fold-1): its match kept
+                        // on its text as a full history drops its oldest
+                        // lines, and its count counted again soon.
+                        if let Some(open) = search.as_mut().filter(|open| open.count.is_some()) {
+                            let moved = gui::terminal::TextMoved {
+                                scrolls: (before.0, grid.scrolls()),
+                                history: (before.1, grid.history_len()),
+                                alternate: (before.2, grid.alternate()),
+                            };
+                            open.found = gui::terminal::found_after_output(open.found, moved);
+                            open.recount_due.get_or_insert(taaj::ticks() + RECOUNT_WAIT);
+                        }
                         // Written in a tab not shown (term-tabs-1): the
                         // tab marked - one repaint when it first writes,
                         // none for the rest of a flood.
@@ -2126,8 +2180,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         // Bytes right after a code the terminal took are
                         // that key's: dropped. Anything else ends that.
                         let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
-                        // A key: a link's address shown (term-24) goes.
-                        if matches!(event, Some(Event::Key(_))) {
+                        // A key: a link's address shown (term-24), or a
+                        // notice (k271-notice-1), goes - not for the bytes
+                        // of a key the terminal took itself, which come
+                        // right after the notice it may have shown.
+                        if matches!(event, Some(Event::Key(_))) && !swallowed {
                             for pane in panes.iter_mut().filter(|pane| pane.link_bar.is_some()) {
                                 set_link_bar(&mut pane.link_bar, &mut pane.shown, &pane.place, None);
                                 repaint = true;
@@ -2143,8 +2200,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             }
                             modifiers = held;
                         }
+                        if matches!(event, Some(Event::Key(_) | Event::KeyCode { down: true, .. })) {
+                            blink_since = taaj::ticks();
+                        }
                         if let Some(Event::Focus(focused)) = event {
                             modifiers = 0;
+                            (window_has_keys, blink_since) = (focused, taaj::ticks());
                             // To the program in the pane with the keys, if
                             // it asked (1004, term-6).
                             let Pane { grid, keys, shell_keys, .. } = &mut panes[focus];
@@ -2204,6 +2265,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         gui::terminal::PANE_COLUMNS_MIN,
                                         gui::terminal::PANE_ROWS_MIN
                                     );
+                                    // Shown in the pane too (k271-notice-1):
+                                    // the keys did something.
+                                    let notice = gui::terminal::split_refused_notice(code == KEY_E).chars().collect();
+                                    let Pane { link_bar, shown, place: pane_place, .. } = &mut panes[focus];
+                                    set_link_bar(link_bar, shown, pane_place, Some(notice));
+                                    repaint = true;
                                 } else {
                                     let pane = &mut panes[focus];
                                     let shell_keys = pane.shell_keys;
@@ -2518,10 +2585,21 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         on_link = buttons & 1 != 0;
                                     } else if pressed & 1 != 0 && pointer.last_click.is_some_and(|(tick, cell)| cell == at && taaj::ticks() - tick < DOUBLE_CLICK) {
                                         // A double click (K273): the word
-                                        // under it, selected and copied.
-                                        let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
-                                        if let Some((start, end)) = gui::terminal::word_at(&line, at.0) {
-                                            *selection = Selection { anchor: (start, at.1), end: (end - 1, at.1), dragging: false, any: true };
+                                        // under it, selected and copied -
+                                        // across the rows a wrapped line
+                                        // takes (k273-wrap-word-1), as far
+                                        // as the view shows them.
+                                        let top = grid.history_len().saturating_sub(view.back);
+                                        let (columns, rows) = (pane_place.columns, pane_place.rows);
+                                        let text = |line: usize| ((0..columns).map(|c| grid.line_at(line, c)).collect(), grid.goes_on(line));
+                                        if let Some((start, end)) = gui::terminal::word_across(top + at.1, at.0, grid.lines(), text) {
+                                            let in_view = |(line, column): (usize, usize), first: bool| match line.checked_sub(top) {
+                                                Some(row) if row < rows => (column, row),
+                                                Some(_) => (columns - 1, rows - 1),
+                                                None if first => (0, 0),
+                                                None => (columns - 1, rows - 1),
+                                            };
+                                            *selection = Selection { anchor: in_view(start, true), end: in_view(end, false), dragging: false, any: true };
                                             copy_selection(&window, grid, *view, selection, "double click");
                                         }
                                         pointer.word = true;
@@ -2809,6 +2887,22 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
         }
+        // The find bars whose count is due (k274-fold-1): counted again,
+        // drawn with the pane below. Not logged: output may come ten
+        // times a second.
+        let now = taaj::ticks();
+        // The cursor's blink (k269-reports-1): the pane with the keys
+        // only; the others' cursors are steady.
+        for (p, pane) in panes.iter_mut().enumerate() {
+            pane.cursor_off = p == focus && pane.blinks(window_has_keys) && !gui::terminal::blink_shown(blink_since, now);
+        }
+        for pane in panes.iter_mut() {
+            let Pane { grid, search, .. } = pane;
+            if let Some(open) = search.as_mut().filter(|open| open.recount_due.is_some_and(|due| now >= due)) {
+                open.recount_due = None;
+                open.count = Some(grid.count(&open.query, open.found, gui::terminal::FIND_COUNT_MAX));
+            }
+        }
         if repaint {
             paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
             if wrote > 0 {
@@ -2924,6 +3018,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         search: None,
         link: None,
         link_bar: None,
+        cursor_off: false,
         place: *place,
         rect: Rect::default(),
         title: None,
@@ -2996,7 +3091,7 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
     // Every match of the search in sight (term-10), highlighted; the one
     // found is the selection, inverted.
     let matches = Matches::of(&pane.grid, pane.view, pane.search.as_ref());
-    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link };
+    let marks = Marks { selection: &pane.selection, matches: &matches, link: pane.link, cursor_off: pane.cursor_off };
     let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &marks);
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));
@@ -3020,6 +3115,8 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
 /// the view moved to it, and it selected. Said in the log, for the
 /// tests and for whoever reads it.
 fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
+    // Counted here, whatever output came before the key (k274-fold-1).
+    search.recount_due = None;
     if search.query.is_empty() {
         search.missed = false;
         search.count = None;

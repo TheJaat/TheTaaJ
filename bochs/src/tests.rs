@@ -105,7 +105,7 @@ const QEMU_1024X768: [u8; 128] = [
     0x00, 0x51, 0x45, 0x4D, 0x55, 0x20, 0x4D, 0x6F, 0x6E, 0x69, 0x74, 0x6F, 0x72, 0x0A, 0x01, 0x3D, //
 ];
 
-fn listed(dispi: &Dispi<Qemu>, current: Option<Mode>, monitor: Option<&edid::Edid>) -> String {
+fn listed(dispi: &Dispi<Qemu>, current: Option<Mode>, monitor: Option<&edid::Monitor>) -> String {
     let list: Vec<String> = dispi.offered(current, monitor).as_slice().iter().map(|m| format!("{}x{}", m.width, m.height)).collect();
     list.join(" ")
 }
@@ -120,7 +120,7 @@ fn the_modes_offered_with_and_without_the_monitors_edid() {
     assert_eq!(listed(&dispi, current, None), before);
     // QEMU's EDID, preferred = current: the same start, then the
     // monitor's other modes (1366x768 never: not whole 8 pixels).
-    let monitor = edid::Edid::parse(&QEMU_1024X768).unwrap();
+    let monitor = edid::Monitor::parse(&QEMU_1024X768).unwrap();
     let with = listed(&dispi, current, Some(&monitor));
     assert_eq!(with, format!("{before} 2048x1152 1920x1200 1600x1200 1680x1050 1440x900 1280x960 1280x768 1360x768 1400x1050 1792x1344 1856x1392 1920x1440"));
     // A monitor that prefers another size: it comes right after the
@@ -129,7 +129,7 @@ fn the_modes_offered_with_and_without_the_monitors_edid() {
     other[54..72].copy_from_slice(&[0xEA, 0x29, 0x00, 0xC0, 0x51, 0x20, 0x1C, 0x30, 0x40, 0x26, 0x44, 0x40, 0x45, 0xCB, 0x10, 0x00, 0x00, 0x18]);
     other[127] = 0;
     other[127] = 0u8.wrapping_sub(other.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
-    let other = edid::Edid::parse(&other).unwrap();
+    let other = edid::Monitor::parse(&other).unwrap();
     assert!(listed(&dispi, current, Some(&other)).starts_with("1024x768 1280x800 640x480 800x600 1280x720 1280x1024 1600x900"));
     // No mode set (current None): the preferred first.
     assert!(listed(&dispi, None, Some(&other)).starts_with("1280x800 640x480"));
@@ -147,4 +147,65 @@ fn the_modes_offered_with_and_without_the_monitors_edid() {
     assert_eq!(listed(&tiny, None, Some(&monitor)), "640x480 800x600", "1024x768's 3 MiB does not fit in 2");
     // Setting a mode does not need it to be in the list.
     assert!(dispi.set(1280, 720).is_ok());
+}
+
+/// QEMU's DTA (CTA-861) block, the second 128 of the 384 bytes in BAR 2
+/// (k217-modes-1): `edid`'s tests build it from edid-generate.c; these
+/// are its bytes. Codes 125, 101, 96, 89, 31 (all at 50 Hz) and 97
+/// (3840x2160 at 60), then empty descriptors.
+fn qemu_dta() -> [u8; 128] {
+    let mut dta = [0u8; 128];
+    dta[..11].copy_from_slice(&[0x02, 0x03, 0x0B, 0x00, 0x46, 125, 101, 96, 89, 31, 97]);
+    for desc in [11, 29, 47, 65, 83, 101] {
+        dta[desc + 3] = 0x10;
+    }
+    dta[127] = 0u8.wrapping_sub(dta.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    dta
+}
+
+/// What `bochs` reads from BAR 2: the base block, the DTA block, zeros.
+fn qemu_384() -> [u8; EDID_SIZE] {
+    let mut bytes = [0u8; EDID_SIZE];
+    bytes[..128].copy_from_slice(&QEMU_1024X768);
+    bytes[128..256].copy_from_slice(&qemu_dta());
+    bytes
+}
+
+#[test]
+fn the_monitors_cta_modes_are_offered_after_its_base_blocks() {
+    // k217-modes-1: with 16 MiB, of the DTA block's codes only 2560x1080
+    // is new and fits (1920x1080 is offered already; 3840x2160's 33 MB,
+    // 4096x2160's and 5120x2160's do not fit).
+    let mut dispi = Dispi::new(Qemu::new(16), 16 << 20).unwrap();
+    let current = dispi.current();
+    let base_only = edid::Monitor::parse(&QEMU_1024X768).unwrap();
+    let monitor = edid::Monitor::parse(&qemu_384()).unwrap();
+    assert!(monitor.cta.is_some());
+    let before = listed(&dispi, current, Some(&base_only));
+    assert_eq!(listed(&dispi, current, Some(&monitor)), format!("{before} 2560x1080"));
+    // With 64 MiB (`-device VGA,vgamem_mb=64`) every one fits: the 4K
+    // ones, in the block's order, after the base block's.
+    let big = Dispi::new(Qemu::new(64), 64 << 20).unwrap();
+    let list = listed(&big, current, Some(&monitor));
+    assert!(list.starts_with(&before), "{list}");
+    assert!(list.ends_with(" 1920x1440 5120x2160 4096x2160 3840x2160 2560x1080"), "{list}");
+    // The whole list still fits in the 512 bytes `bochs` answers with.
+    assert!(list.len() < 512);
+    // A monitor whose base block has no preferred timing (QEMU's past
+    // 4095 pixels) and whose CTA block has one: that one right after the
+    // current.
+    let mut bytes = qemu_384();
+    bytes[54..72].fill(0);
+    bytes[57] = 0x10;
+    bytes[127] = 0;
+    bytes[127] = 0u8.wrapping_sub(bytes[..128].iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    let mut dta = [0u8; 128];
+    // CTA-861's own 1080p60 timing, at d = 4.
+    dta[..4].copy_from_slice(&[0x02, 0x03, 0x04, 0x00]);
+    dta[4..22].copy_from_slice(&[0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0x00, 0x40, 0x84, 0x63, 0x00, 0x00, 0x1E]);
+    dta[127] = 0u8.wrapping_sub(dta.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+    bytes[128..256].copy_from_slice(&dta);
+    let monitor = edid::Monitor::parse(&bytes).unwrap();
+    assert!(listed(&dispi, current, Some(&monitor)).starts_with("1024x768 1920x1080 640x480"));
+    assert!(listed(&dispi, None, Some(&monitor)).starts_with("1920x1080 640x480"));
 }
