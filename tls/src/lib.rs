@@ -35,6 +35,9 @@
 
 extern crate alloc;
 
+/// The C names (taaj/tls.h, k235-web-1).
+#[cfg(feature = "c")]
+pub mod c;
 pub mod codec;
 pub mod keyfile;
 pub mod keys;

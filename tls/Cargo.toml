@@ -8,6 +8,10 @@ publish = false
 [features]
 # The audited libraries (K177) as the suite, as well as ours, in tests.
 audited = ["crypto/audited"]
+# The C names (k235-web-1): a TLS client for C programs, libc's
+# include/taaj/tls.h. Over `crypto::Chosen`, the suite for real
+# secrets, which is the audited feature's.
+c = ["audited"]
 
 [dependencies]
 crypto = { path = "../crypto" }

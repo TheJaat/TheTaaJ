@@ -777,7 +777,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth wlan power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1370,7 +1370,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1417,6 +1417,16 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_DISK),git,$(GIT_X86_DIR)/git)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-http,$(USER_BIN)/git-remote-http)
 	@$(call put-signed-program,$(RUN_DISK),git-remote-https,$(USER_BIN)/git-remote-https)
+	@# NetSurf (K235, k235-window-1): `netsurf file:///PATH` in a
+	@# terminal shows the page in a window - its manifest gives it the
+	@# windows and the files to read - with its resources in
+	@# /share/netsurf, where it looks for them. About 4 MB. Only if it is
+	@# built already, or with NETSURF=1 (which builds it first): building
+	@# it downloads its source and needs gperf, too much for every run64.
+	@if [ -f $(NETSURF_X86_DIR)/netsurf ] && [ -f $(NETSURF_X86_DIR)/res/Messages ]; then \
+	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
+	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
+	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -2993,13 +3003,13 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
-	cd http && cargo test
+	cd http && cargo test --features c
 	cd cookies && cargo test
 	cd gitwire && cargo test
 	cd mail && cargo test
 	cd gdbremote && cargo test
 	cd wifi && cargo test
-	cd tls && cargo test --features audited
+	cd tls && cargo test --features audited,c
 	cd ssh && cargo test --release --features audited
 	cd pkg && cargo test --features audited
 	cd keyring && cargo test --features audited
@@ -3010,8 +3020,8 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd crypto && cargo test --release --features c,audited
 	cd crypto && TAAJ_CRYPTO_HW=portable cargo test --release --features c,audited --test vectors --test differential
 	cd gfx && cargo test
-	cd ttf && cargo test
-	cd image && cargo test --release
+	cd ttf && cargo test --features c
+	cd image && cargo test --release --features c
 	cd gui && cargo test
 	cd racecheck && cargo test
 	cd speech && cargo test --release
@@ -3978,6 +3988,22 @@ wifi64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(WIFI64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
 	@echo "wifi64-test passed"
+
+# Bluetooth LE keyboards end to end without a radio (bt-sim-1): the
+# kernel's `btsim` word starts btsim, a simulated radio with two LE
+# keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
+# shows, its keys typed into the shell; the keyboard away and back,
+# reconnected with its bond; a Just Works keyboard bonded but closed,
+# nothing it types taken; `bt bonds`; the bond kept sealed once the ring
+# is unlocked, and read back by a restarted btd (bt-keyring-1)
+# (kernel64/scripts/bt-sim-test.sh).
+# Normal boots never start btsim.
+BT_SIM64_LOG = $(BUILD_DIR)/bt-sim64.log
+.PHONY: bt-sim64-test
+bt-sim64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BT_SIM64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/bt-sim-test.sh $(ISO64_DIR) $(BT_SIM64_LOG).disk $(BT_SIM64_LOG)
+	@echo "bt-sim64-test passed"
 
 # More PCI functions than a channel holds (32): VMware's 32 root ports
 # filled the kernel's hand-off to init, and its disk was dropped. A q35
@@ -5207,10 +5233,67 @@ endif
 
 # NetSurf draws a page from the disk in a boot, into memory, and the
 # host checks the screen it wrote (kernel64/scripts/netsurf-test.sh).
+# Its text is TheTaaJ's TrueType (k235-fonts-1: ports/netsurf/taaj-font.c
+# over libc's taaj/font.h, the ttf crate's src/c.rs, host-tested by
+# kernel64-test): the disk has /fonts, and the test checks that DejaVu
+# Sans (regular, bold, oblique: k235-fonts-2's /fonts/sans), DejaVu Serif
+# and the CJK font are read from it for the page's text, bold, italic,
+# serif and Chinese, and that the heading is anti-aliased
+# (netsurf-check.py). netsurf-window64-test and netsurf-web64-test have
+# /fonts too, and check their text anti-aliased.
 netsurf64-test: iso64 netsurf64 cprogs64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/netsurf-test.sh x86_64 $(ISO64_IMG) $(NETSURF64_LOG).disk $(NETSURF64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
 	@echo "netsurf64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf in a window (k235-window-1, K235 step 2): the "taaj" surface
+# draws in a TheTaaJ window (libc's taaj/window.h) unless NSFB_TAAJ_DUMP
+# or NSFB_TAAJ_HEADLESS is set (netsurf64-test sets the first, so it
+# stays headless). netsurf-input-test checks on the host how the
+# window's events become libnsfb's (ports/netsurf/taaj-input.h: the key
+# table, the buttons, the wheel, a resize, the close box), compiled with
+# the host's cc against libnsfb_event.h from the tree netsurf64 unpacks
+# and libc's taaj/window.h (-idirafter: the host's own headers first).
+# netsurf-window64-test boots to it: a page shown in a window on the
+# desktop, scrolled by a key, resized and closed by the window manager's
+# keys, its pixels checked on QEMU's screen
+# (kernel64/scripts/netsurf-window-test.sh, netsurf-window-check.py).
+NETSURF_WINDOW64_LOG = $(BUILD_DIR)/netsurf-window64.log
+.PHONY: netsurf-input-test netsurf-window64-test
+netsurf-input-test: netsurf64
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -I $(NETSURF_X86_DIR)/netsurf-all-3.11/libnsfb/include \
+	    -idirafter $(LIBC_DIR)/include ports/netsurf/taaj-input-test.c -o $(BUILD_DIR)/netsurf-input-test
+	@$(BUILD_DIR)/netsurf-input-test
+	@echo "netsurf-input-test passed"
+
+netsurf-window64-test: iso64 netsurf64 netsurf-input-test tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/netsurf-window-test.sh $(ISO64_IMG) $(NETSURF_WINDOW64_LOG).disk $(NETSURF_WINDOW64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf-window64-test passed"
+else
+	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# NetSurf on the web (k235-web-1, K235 step 3): http: and https: fetched
+# over TheTaaJ's own TCP and TLS 1.3 (ports/netsurf/taaj-fetch.c, over
+# libc's taaj/tls.h and taaj/http.h), PNG and JPEG drawn by the image
+# crate (taaj-image.c, over taaj/image.h). netsurf-web64-test boots to
+# it: a page with a PNG and a JPEG from a server on this host, over http
+# and over https with a test CA the test makes and puts only on its own
+# disk; their pixels checked on QEMU's screen; two bad pictures refused;
+# and a certificate for another name refused, NetSurf's error page shown
+# (kernel64/scripts/netsurf-web-test.sh, netsurf-web-host.py,
+# netsurf-web-check.py). The shims' own tests are host tests: tls's
+# tests/c.rs, image's and http's src/c.rs (kernel64-test runs them).
+NETSURF_WEB64_LOG = $(BUILD_DIR)/netsurf-web64.log
+.PHONY: netsurf-web64-test
+netsurf-web64-test: iso64 netsurf64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/netsurf-web-test.sh $(ISO64_IMG) $(NETSURF_WEB64_LOG).disk $(NETSURF_WEB64_LOG) $(NETSURF_X86_DIR)/netsurf $(NETSURF_X86_DIR)/res
+	@echo "netsurf-web64-test passed"
 else
 	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
@@ -8182,6 +8265,8 @@ TEST64_PARTS = \
 	paths-check \
 	cwindow64-test \
 	netsurf64-test \
+	netsurf-window64-test \
+	netsurf-web64-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
@@ -8235,6 +8320,7 @@ TEST64_PARTS = \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	net-usb64-test \
+	bt-sim64-test \
 	manydev64-test \
 	inithang64-test \
 	stick64-test \

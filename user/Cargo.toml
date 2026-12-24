@@ -77,7 +77,10 @@ edid = { path = "../edid" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
-bluetooth = { path = "../bluetooth" }
+# The simulated radio and keyboards are btsim's (bt-sim-1; started only
+# with the kernel's `btsim` word): no other program calls it, so none
+# links it.
+bluetooth = { path = "../bluetooth", features = ["sim"] }
 # Wi-Fi above the card (K218): the station, and the simulated access
 # point the `wlan` program drives until a card's driver exists
 # (k218-sim-1; started only with the kernel's `wifisim` word).

@@ -26,6 +26,7 @@ version = "0.1.0"
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
+ "crypto",
  "hid",
 ]
 
@@ -148,6 +149,7 @@ name = "http"
 version = "0.1.0"
 dependencies = [
  "cookies",
+ "image",
 ]
 
 [[package]]
@@ -184,6 +186,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "pkg",
+ "protocols",
 ]
 
 [[package]]
@@ -304,6 +307,10 @@ dependencies = [
  "gfx",
  "gui",
  "heap",
+ "http",
+ "image",
+ "tls",
+ "ttf",
  "user",
 ]
 
