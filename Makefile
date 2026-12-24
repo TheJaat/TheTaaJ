@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -7585,6 +7585,39 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-wakeparts-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy or clang not found: the AArch64 boots are not run"
+endif
+
+# K168 (k168-4): two more of the PC's tests on AArch64, each script
+# unchanged and booted through tools/on-aarch64.sh. Not in test64 until
+# each passes (docs/tier1-tests.md).
+# aarch64-schedbench-test: schedbench64-test's benchmark on 1, 2 and 4
+# CPUs of the virt machine, schedbench built with AArch64's libc (as
+# aarch64-wakeparts-test builds it). Emulated (TCG), so its numbers are
+# only that they were measured; the checks on them are the PC's.
+SCHEDBENCH_A64_LOG = $(BUILD_DIR)/aarch64/schedbench.log
+aarch64-schedbench-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@clang $(TAAJ_A64_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_A64_BIN)/schedbench.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/schedbench.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/schedbench
+	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=tcg sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-schedbench schedbench-test.sh $(KERNEL_A64_IMAGE) $(SCHEDBENCH_A64_LOG).disk $(SCHEDBENCH_A64_LOG) $(C_A64_BIN)/schedbench
+	@echo "aarch64-schedbench-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy or clang not found: the AArch64 boots are not run"
+endif
+
+# aarch64-sdhci-test: sdhci64-test's SD card and eMMC on the virt
+# machine's PCIe (QEMU's sdhci-pci, as the script gives it). The script
+# sets no DISK, so the virt machine has no virtio disk and the card is
+# the system's disk; the test disk holds AArch64's programs.
+SDHCI_A64_LOG = $(BUILD_DIR)/aarch64/sdhci.log
+aarch64-sdhci-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SDHCI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(TEST_DISK_BLOCKS))
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-sdhci sdhci-test.sh $(KERNEL_A64_IMAGE) $(SDHCI_A64_LOG).disk $(SDHCI_A64_LOG)
+	@echo "aarch64-sdhci-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
 LONGNAMES_A64_LOG = $(BUILD_DIR)/aarch64/longnames.log
