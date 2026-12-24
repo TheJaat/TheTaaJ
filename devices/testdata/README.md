@@ -58,3 +58,11 @@ whose `_BTP` keeps its trip - `_BST` notifies (0x80) when the charge
 falls under it:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-battery-trip.aml --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000
+
+For `i2c_hid` (i2c-hid-1, K220): an I2C controller at 00:15.1 under
+`\_SB.PCI0` with `SSCN` and `FMCN`, a HID-over-I2C touchpad on it (at
+0x15, 400 kHz, `GpioInt` pin 0x55, `_DSM` function 1 answering 0x20),
+and a second one switched off. The host test gives the interpreter a
+DSDT with `\_SB.PCI0` first, as QEMU's has:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-touchpad.aml --touchpad 1

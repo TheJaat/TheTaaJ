@@ -5,6 +5,7 @@
 use crate::designware::{self, reg, Controller, Speed};
 use crate::i2c::{self, Bus, Device, Failure, HidDescriptor};
 use crate::report::{self, Descriptor, Error, Kind};
+use crate::touchpad;
 use std::collections::VecDeque;
 use std::vec::Vec;
 
@@ -403,6 +404,9 @@ impl Touchpad {
                 assert!(self.powered, "reset before power on");
                 self.reset = true;
             }
+            // SET_REPORT, a feature (type 3), report 3: the data register
+            // (0x25), the length, the ID, the data.
+            [0x24, 0x00, 0x33, 0x03, 0x25, 0x00, ..] => assert!(self.powered, "a feature set before the power is on"),
             other => panic!("write of {other:?}"),
         }
     }
@@ -570,4 +574,207 @@ fn hid_descriptors_and_commands_byte_for_byte() {
     // SCL counts at 133 MHz: 400 kHz's 0.9 and 1.6 us.
     assert_eq!(designware::scl_counts(133_000, Speed::Fast), (112, 212));
     assert_eq!(designware::scl_counts(100_000, Speed::Standard), (422, 499));
+}
+
+/// Microsoft's Device Configuration application: report 3, Input Mode
+/// (8 bits), then the surface and button switches and 6 bits of padding.
+const CONFIGURATION: &[u8] = &[
+    0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x03, 0x09, 0x22, 0xA1, 0x02, 0x09, 0x52, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01,
+    0xB1, 0x02, 0xC0, 0x09, 0x22, 0xA1, 0x00, 0x09, 0x57, 0x09, 0x58, 0x75, 0x01, 0x95, 0x02, 0x25, 0x01, 0xB1, 0x02, 0x95, 0x06, 0xB1,
+    0x03, 0xC0, 0xC0,
+];
+
+fn frame(fingers: &[(u8, i32, i32)]) -> report::Frame {
+    let mut f = report::Frame::default();
+    for &finger in fingers {
+        f.fingers[f.count] = finger;
+        f.count += 1;
+    }
+    f
+}
+
+fn events(motion: &mut touchpad::Motion, now: u64, fingers: &[(u8, i32, i32)], button: bool) -> Vec<touchpad::Event> {
+    let mut out = Vec::new();
+    motion.frame(now, &frame(fingers), button, &mut |e| out.push(e));
+    out
+}
+
+fn ev(buttons: u8, dx: i32, dy: i32, wheel: i8) -> touchpad::Event {
+    touchpad::Event { buttons, dx, dy, wheel }
+}
+
+#[test]
+fn a_touchpads_range_and_its_input_mode_report() {
+    let pad = Descriptor::parse(&touchpad_descriptor()).unwrap();
+    assert_eq!(touchpad::x_range(&pad), Some((0, 4095)));
+    assert_eq!(touchpad::x_range(&Descriptor::parse(MOUSE).unwrap()), None, "a mouse is no touchpad");
+    let mut out = [0u8; 16];
+    assert_eq!(touchpad::input_mode_report(&pad, &mut out), None, "no Input Mode feature: none");
+    let both = [touchpad_descriptor(), CONFIGURATION.to_vec()].concat();
+    let d = Descriptor::parse(&both).unwrap();
+    out = [0xAA; 16];
+    let (id, n) = touchpad::input_mode_report(&d, &mut out).unwrap();
+    assert_eq!((id, &out[..n]), (3, &[3u8, 3, 0b11][..]), "report 3: mode 3, both switches on");
+    // The touchpad's range is still found beside the configuration.
+    assert_eq!(touchpad::x_range(&d), Some((0, 4095)));
+    // A report of Input Mode alone (8 bits after the ID): 2 bytes.
+    let alone = [0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x04, 0x09, 0x52, 0x15, 0x00, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0];
+    let d = Descriptor::parse(&[touchpad_descriptor(), alone.to_vec()].concat()).unwrap();
+    assert_eq!(touchpad::input_mode_report(&d, &mut out), Some((4, 2)));
+    assert_eq!(&out[..2], [4, 3]);
+    // An X in the touch pad application but outside any finger: not the
+    // fingers' range.
+    let mut odd = vec![0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x25, 0x64, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02];
+    odd.extend_from_slice(&touchpad_descriptor()[8..]);
+    assert_eq!(touchpad::x_range(&Descriptor::parse(&odd).unwrap()), Some((0, 4095)));
+}
+
+#[test]
+fn one_finger_moves_the_pointer_and_keeps_what_is_short_of_a_pixel() {
+    // A pad 4000 units wide: 1600 pixels across it, 0.4 pixel a unit.
+    let mut m = touchpad::Motion::new(0, 4000);
+    assert_eq!(events(&mut m, 0, &[(0, 1000, 1000)], false), [], "a finger put down moves nothing");
+    assert_eq!(events(&mut m, 10, &[(0, 1100, 950)], false), [ev(0, 40, -20, 0)]);
+    // 1 unit is 0.4 pixel: nothing, nothing, then a pixel from the rest.
+    assert_eq!(events(&mut m, 20, &[(0, 1101, 950)], false), []);
+    assert_eq!(events(&mut m, 30, &[(0, 1102, 950)], false), []);
+    assert_eq!(events(&mut m, 40, &[(0, 1103, 950)], false), [ev(0, 1, 0, 0)]);
+    // Backwards too, rounded toward zero and kept.
+    assert_eq!(events(&mut m, 50, &[(0, 1000, 1050)], false), [ev(0, -41, 40, 0)]);
+    // A leap of more than a quarter of the pad (1000): a new touch, no
+    // jump - and not only past half of it.
+    assert_eq!(events(&mut m, 60, &[(0, 2500, 1050)], false), []);
+    assert_eq!(events(&mut m, 70, &[(0, 2510, 1050)], false), [ev(0, 4, 0, 0)]);
+    // A quarter exactly is still a move.
+    assert_eq!(events(&mut m, 80, &[(0, 3510, 1050)], false), [ev(0, 400, 0, 0)]);
+    // What is short of a pixel is not kept past a change of fingers: 1
+    // unit (0.4), lifted, down again, 2 units (0.8) - no pixel.
+    let mut m = touchpad::Motion::new(0, 4000);
+    events(&mut m, 0, &[(0, 1000, 1000)], false);
+    assert_eq!(events(&mut m, 10, &[(0, 1001, 1000)], false), []);
+    events(&mut m, 500, &[], false);
+    events(&mut m, 600, &[(0, 2000, 1000)], false);
+    assert_eq!(events(&mut m, 610, &[(0, 2002, 1000)], false), []);
+}
+
+#[test]
+fn two_fingers_scroll_and_a_finger_more_is_no_jump() {
+    let mut m = touchpad::Motion::new(0, 4000);
+    events(&mut m, 0, &[(0, 1000, 2000)], false);
+    // The second finger down: nothing moves, though the first did.
+    assert_eq!(events(&mut m, 300, &[(0, 1200, 2000), (1, 2000, 2000)], false), []);
+    // A step is 200 units (a twentieth); both up 300: one click away
+    // from the user, 100 kept.
+    assert_eq!(events(&mut m, 310, &[(0, 1200, 1700), (1, 2000, 1700)], false), [ev(0, 0, 0, 1)]);
+    assert_eq!(events(&mut m, 320, &[(0, 1200, 1600), (1, 2000, 1600)], false), [ev(0, 0, 0, 1)]);
+    // Down 400: two clicks toward the user.
+    assert_eq!(events(&mut m, 330, &[(0, 1200, 2000), (1, 2000, 2000)], false), [ev(0, 0, 0, -2)]);
+    // A finger lifted: the other moves nothing at once.
+    assert_eq!(events(&mut m, 340, &[(1, 2100, 2000)], false), []);
+    assert_eq!(events(&mut m, 350, &[(1, 2110, 2000)], false), [ev(0, 4, 0, 0)]);
+}
+
+#[test]
+fn the_pad_pressed_is_a_button_and_a_tap_a_click() {
+    let mut m = touchpad::Motion::new(0, 4000);
+    // Pressed with one finger: left, held while it moves, let go.
+    events(&mut m, 0, &[(0, 1000, 1000)], false);
+    assert_eq!(events(&mut m, 500, &[(0, 1000, 1000)], true), [ev(1, 0, 0, 0)]);
+    assert_eq!(events(&mut m, 510, &[(0, 1100, 1000)], true), [ev(1, 40, 0, 0)]);
+    assert_eq!(events(&mut m, 520, &[(0, 1100, 1000)], false), [ev(0, 0, 0, 0)]);
+    assert_eq!(events(&mut m, 900, &[], false), [], "a touch that clicked is no tap");
+    // Pressed with two fingers: right.
+    events(&mut m, 1000, &[(0, 1000, 1000), (1, 2000, 1000)], false);
+    assert_eq!(events(&mut m, 1100, &[(0, 1000, 1000), (1, 2000, 1000)], true), [ev(2, 0, 0, 0)]);
+    // A second finger after the press does not change the button.
+    assert_eq!(events(&mut m, 1110, &[(0, 1000, 1000), (1, 2000, 1000), (2, 3000, 1000)], true), []);
+    assert_eq!(events(&mut m, 1120, &[], false), [ev(0, 0, 0, 0)]);
+    // A tap: down and up within 180 ms, hardly moved - a click.
+    events(&mut m, 2000, &[(0, 1000, 1000)], false);
+    events(&mut m, 2050, &[(0, 1040, 1000)], false);
+    assert_eq!(events(&mut m, 2180, &[], false), [ev(1, 0, 0, 0), ev(0, 0, 0, 0)]);
+    // Too long down: no click.
+    events(&mut m, 3000, &[(0, 1000, 1000)], false);
+    assert_eq!(events(&mut m, 3181, &[], false), []);
+    // Moved too far (81 units, past a fiftieth of 4000): no click.
+    events(&mut m, 4000, &[(0, 1000, 1000)], false);
+    events(&mut m, 4010, &[(0, 1081, 1000)], false);
+    assert_eq!(events(&mut m, 4020, &[], false), []);
+    // Moved too far in all, a little each time (41 and 41): no click.
+    events(&mut m, 4200, &[(0, 1000, 1000)], false);
+    events(&mut m, 4210, &[(0, 1041, 1000)], false);
+    events(&mut m, 4220, &[(0, 1082, 1000)], false);
+    assert_eq!(events(&mut m, 4230, &[], false), []);
+    // Moved just a fiftieth (80): still a tap.
+    events(&mut m, 4500, &[(0, 1000, 1000)], false);
+    events(&mut m, 4510, &[(0, 1080, 1000)], false);
+    assert_eq!(events(&mut m, 4520, &[], false), [ev(1, 0, 0, 0), ev(0, 0, 0, 0)]);
+    // Two fingers tapped: a right click, even if one lifts first.
+    events(&mut m, 5000, &[(0, 1000, 1000)], false);
+    events(&mut m, 5010, &[(0, 1000, 1000), (1, 2000, 1000)], false);
+    events(&mut m, 5050, &[(1, 2000, 1000)], false);
+    assert_eq!(events(&mut m, 5100, &[], false), [ev(2, 0, 0, 0), ev(0, 0, 0, 0)]);
+}
+
+#[test]
+fn a_pad_with_no_width_or_wild_numbers_does_not_panic() {
+    let mut m = touchpad::Motion::new(5, 5);
+    events(&mut m, 0, &[(0, 0, 0)], false);
+    events(&mut m, 1, &[(0, 0, 0)], false);
+    let mut m = touchpad::Motion::new(i32::MIN, i32::MAX);
+    events(&mut m, 0, &[(9, i32::MIN, i32::MAX)], true);
+    events(&mut m, u64::MAX, &[(9, i32::MAX, i32::MIN)], true);
+    events(&mut m, 0, &[], false);
+}
+
+#[test]
+fn the_input_mode_is_set_with_set_report() {
+    let controller = Controller::start(Sim::new(), 133_000, Speed::Fast).unwrap();
+    let mut device = Device::start(controller, ADDRESS, DESCRIPTOR_REGISTER).unwrap();
+    let both = [touchpad_descriptor(), CONFIGURATION.to_vec()].concat();
+    let d = Descriptor::parse(&both).unwrap();
+    let mut report = [0u8; 16];
+    let (id, n) = touchpad::input_mode_report(&d, &mut report).unwrap();
+    device.set_feature(id, &report[..n]).unwrap();
+    // The command, the data register, length 5 (2 + the ID + 2 bytes of
+    // data), the ID, mode 3, both switches.
+    assert_eq!(device.bus.registers.device.commands.last().unwrap(), &vec![0x24, 0x00, 0x33, 0x03, 0x25, 0x00, 5, 0, 3, 3, 0b11]);
+    // Too long a feature is refused, not cut.
+    assert_eq!(device.set_feature(3, &[0u8; 2 + i2c::FEATURE_MAX]), Err(Failure::TooLong(1 + i2c::FEATURE_MAX as u16)));
+    // Without an ID: no ID byte in the command's type.
+    let mut bytes = [0u8; 5];
+    assert_eq!(i2c::command(0x24, i2c::opcode::SET_REPORT, i2c::REPORT_FEATURE, 0, &mut bytes), 4);
+    assert_eq!(&bytes[..4], [0x24, 0, 0x30, 3]);
+}
+
+#[test]
+fn lpss_controllers_are_known_by_id_and_given_the_firmwares_counts() {
+    use designware::lpss;
+    assert!(lpss::is_i2c(0x9d60) && lpss::is_i2c(0xa0e8) && !lpss::is_i2c(0x9d27), "0x9d27 is Sunrise Point's UART");
+    assert_eq!(lpss::clock_khz(0x9d61), 120_000);
+    assert_eq!(lpss::clock_khz(0x5aac), 133_000);
+    assert_eq!(lpss::clock_khz(0x02e8), 216_000);
+    assert_eq!(lpss::clock_khz(0x51e8), lpss::CLOCK_UNKNOWN_KHZ, "no clock known: the highest");
+    assert_eq!(lpss::clock_khz(0x1234), lpss::CLOCK_UNKNOWN_KHZ);
+    for (n, &(id, _)) in lpss::DEVICES.iter().enumerate() {
+        assert!(!lpss::DEVICES[n + 1..].iter().any(|&(other, _)| other == id), "{id:#x} twice");
+    }
+    // The firmware's counts (FMCN, SSCN) go in as they are, the hold too.
+    let counts = designware::Counts { standard: (432, 507), fast: (110, 208), sda_hold: Some(62) };
+    let c = Controller::start_counted(Sim::new(), counts, Speed::Fast).unwrap();
+    let regs = &c.registers.regs;
+    assert_eq!((regs[reg::SS_SCL_HCNT / 4], regs[reg::SS_SCL_LCNT / 4]), (432, 507));
+    assert_eq!((regs[reg::FS_SCL_HCNT / 4], regs[reg::FS_SCL_LCNT / 4]), (110, 208));
+    assert_eq!(regs[reg::SDA_HOLD / 4], 62);
+    // A hold of 0, or none: the controller's own left alone.
+    for hold in [Some(0), None] {
+        let mut sim = Sim::new();
+        sim.regs[reg::SDA_HOLD / 4] = 0x55;
+        let c = Controller::start_counted(sim, designware::Counts { sda_hold: hold, ..counts }, Speed::Fast).unwrap();
+        assert_eq!(c.registers.regs[reg::SDA_HOLD / 4], 0x55);
+    }
+    // `start` is the clock's counts.
+    let c = Controller::start(Sim::new(), 133_000, Speed::Fast).unwrap();
+    assert_eq!((c.registers.regs[reg::FS_SCL_HCNT / 4], c.registers.regs[reg::FS_SCL_LCNT / 4]), (112, 212));
+    assert_eq!((c.registers.regs[reg::SS_SCL_HCNT / 4], c.registers.regs[reg::SS_SCL_LCNT / 4]), designware::scl_counts(133_000, Speed::Standard));
 }

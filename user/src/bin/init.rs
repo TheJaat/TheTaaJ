@@ -1691,6 +1691,9 @@ fn main() -> i64 {
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
+    // Intel's Serial IO I2C controllers (i2c-hid-1, K220): each with its
+    // device handle, sent to each `i2chid` that is started.
+    let mut i2c_controllers: Vec<(PciDeviceInfo, Handle)> = Vec::new();
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
     // (Up to 8 handles: with the power button, K15, the event ports and
@@ -1806,7 +1809,9 @@ fn main() -> i64 {
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             (devices::Kind::Console, _) => console_device = Some((Device::Pci(info), kept, 2)),
-                            // Inputs arrive in memory (AArch64), not on PCI.
+                            // A touchpad's I2C controller (i2c-hid-1).
+                            (devices::Kind::Input, _) if name == "i2chid" => i2c_controllers.push((info, handles[0])),
+                            // Virtio inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
                         used = true;
@@ -2222,6 +2227,9 @@ fn main() -> i64 {
     // The input devices' driver: their descriptions and handles, a
     // message each, before it starts; and its pings.
     let Ok((hid_devices_tx, hid_devices_rx)) = keeper.pair("hid.devices.tx") else { return 2 };
+    // The I2C controllers, to i2chid (i2c-hid-1): one message each, as
+    // hid's devices.
+    let Ok((i2chid_devices_tx, i2chid_devices_rx)) = keeper.pair("i2chid.devices.tx") else { return 2 };
     let Ok((hid_ping_tx, hid_ping_rx)) = keeper.pair("hid.ping.tx") else { return 2 };
     let Ok((display_tx, display_rx)) = keeper.pair("display.tx") else { return 2 };
     // With a screen, the keyboard drivers' keys go to the window server,
@@ -2529,7 +2537,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 188] = [
+    let named: [(&str, Handle); 189] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2629,6 +2637,7 @@ fn main() -> i64 {
         ("net.ssh.in", net_ssh_in),
         ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
+        ("i2chid.devices.rx", i2chid_devices_rx),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
         ("shell.keys.in", shell_keys_in),
@@ -2794,6 +2803,7 @@ fn main() -> i64 {
         "card" => card.is_some(),
         "card2" => card2.is_some(),
         "inputs" => has_inputs,
+        "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         "log" => log_memory != 0,
@@ -3046,6 +3056,28 @@ fn main() -> i64 {
                 }
                 if made < *count || taaj::send(hid_devices_tx, &info.to_bytes(), &copies[..made]).is_err() {
                     for &copy in &copies[..made] {
+                        let _ = taaj::close(copy);
+                    }
+                }
+            }
+        }
+        // i2chid's controllers (i2c-hid-1), as hid's devices above: what
+        // an earlier one left unread thrown away, then each controller's
+        // description with a copy of its handle (i2chid asks it for BAR
+        // 0). A copy that cannot be made or sent is closed; the driver
+        // starts with what came.
+        if service.name == "i2chid" {
+            let mut stale = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[i2chid_devices_rx]) {
+                let Ok((_, count)) = taaj::receive(i2chid_devices_rx, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for (info, device) in &i2c_controllers {
+                if let Ok(copy) = taaj::duplicate(*device, READ | WRITE | TRANSFER) {
+                    if taaj::send(i2chid_devices_tx, &info.to_bytes(), &[copy]).is_err() {
                         let _ = taaj::close(copy);
                     }
                 }
@@ -3677,13 +3709,16 @@ fn main() -> i64 {
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is; anything else, or power not there, and the handle is
+            // is (and I2C_HID, below); anything else, or power not there, and the handle is
             // closed - the program sees its channel close.
             let mut asked = [0u8; 8];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
-            if n == 1 && asked[0] == abi::power::WATCH && count == 1 && running && taaj::send(power_ask, &[abi::power::WATCH], &handles[..1]).is_ok() {
+            // I2C_HID too (i2c-hid-1): the touchpads' driver asking what
+            // the firmware describes, answered by power on its channel.
+            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID);
+            if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
             }
             for &handle in &handles[..count] {

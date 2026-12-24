@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -44,6 +44,8 @@ const _: () = assert!(power::ROUTE == protocols::power::OP_ROUTE);
 // PCI_PATH says no more than the protocol's bytes8 holds.
 const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
 const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
+// i2c-hid-1's I2cHid, sent on power.watch as Watch is.
+const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
 
 extern crate alloc;
 
@@ -164,6 +166,8 @@ struct SpeedFan {
 /// the batteries and AC adapters (battery-1), and the source last told
 /// to the kernel.
 struct Firmware {
+    /// The HID-over-I2C devices (i2c-hid-1, K220), for I2C_HID.
+    touchpads: alloc::vec::Vec<i2c_hid::Touchpad>,
     aml: aml::Interpreter,
     zones: alloc::vec::Vec<ZoneWatch>,
     /// The zones' fans, each once however many zones list it, and which
@@ -461,7 +465,21 @@ impl Firmware {
                 None => {}
             }
         }
+        // K220 (i2c-hid-1): the touchpads and touchscreens on I2C, which
+        // only the namespace describes - found once, told to their
+        // driver when it asks (I2C_HID).
+        let (touchpads, problems) = i2c_hid::find(&mut aml, &mut machine);
+        for t in &touchpads {
+            let controller = t.pci.map_or(alloc::string::String::from("a controller not on PCI"), |(d, f)| alloc::format!("PCI 00:{d:02x}.{f}"));
+            let pin = t.gpio.map_or(alloc::string::String::from("no GPIO interrupt"), |p| alloc::format!("GPIO pin {p:#x}"));
+            let counts = if t.fast.is_some() || t.standard.is_some() { "the firmware's SCL counts" } else { "SCL counts from the clock" };
+            println!("[power] I2C-HID: {} at {:#x}, {} kHz, on {controller}; HID descriptor at {:#x}; {pin}; {counts}", t.path, t.address, t.speed / 1000, t.descriptor_register);
+        }
+        for problem in &problems {
+            println!("[power] I2C-HID: {problem}");
+        }
         Some(Firmware {
+            touchpads,
             aml,
             zones,
             fans: alloc::vec::Vec::new(),
@@ -2713,6 +2731,16 @@ fn main() -> i64 {
                 // Gone already: forgotten (its handle was closed by tell).
                 watchers.0.pop();
             }
+            continue;
+        }
+        // I2C_HID (i2c-hid-1, K220): the touchpads' driver asks, through
+        // power.watch, what the firmware says is on its controllers - the
+        // answer on its channel, which is then closed.
+        if n == 1 && message[0] == power::I2C_HID && count == 1 {
+            let answer = firmware.as_ref().map_or_else(|| i2c_hid::encode(&[]), |f| i2c_hid::encode(&f.touchpads));
+            let told = taaj::send(handles[0], &answer, &[]).is_ok();
+            println!("[power] I2C-HID: asked - {} device(s) told{}", answer[0], if told { "" } else { " (the asker had gone)" });
+            let _ = taaj::close(handles[0]);
             continue;
         }
         if count > 0 {

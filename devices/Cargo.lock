@@ -28,6 +28,7 @@ dependencies = [
  "aml",
  "e1000",
  "hda",
+ "hid",
  "nvme",
  "rtl8168",
  "sdhci",
@@ -41,6 +42,10 @@ version = "0.1.0"
 
 [[package]]
 name = "hda"
+version = "0.1.0"
+
+[[package]]
+name = "hid"
 version = "0.1.0"
 
 [[package]]

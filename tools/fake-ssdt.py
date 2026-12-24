@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -43,6 +43,15 @@ chooses them by making the table:
               0x18, 0x14: bit 4 and the duty cycle in eighths; 4000,
               3000, 2000 and 1000 mW, 5 us), and _TPC a method returning
               1 (at most 75 %).
+  \\_SB.PCI0.I2C1  with --touchpad 1 (i2c-hid-1, K220): an I2C
+              controller on PCI (_ADR 0x00150001: 00:15.1, as Intel's
+              first Serial IO I2C is), its counts in FMCN and SSCN, and
+              under it TPD0, a HID-over-I2C touchpad (ELAN0001, _CID
+              PNP0C50): _CRS an I2cSerialBusV2 at 0x15, 400 kHz, and a
+              GpioInt on pin 0x55 of \\_SB.GPO0; _DSM answering the
+              HID-over-I2C GUID's function 1 with its HID descriptor's
+              register, 0x20. And TPD1, a second one switched off (_STA
+              0) - QEMU has no I2C controller a PC would, nor a touchpad.
   \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
               stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
               none, so the power test gives it one to see power run it
@@ -279,7 +288,44 @@ def multiply(a, b):
     return b"\x77" + a + b + b"\x00"
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None):
+ARG2 = b"\x6A"
+# HID over I2C's _DSM GUID, as ToUUID lays it out.
+HID_I2C_GUID = bytes.fromhex("F7F6DF3C67425545AD05B30A3D8938DE")
+
+
+def i2c_serial_bus(address, speed, controller):
+    """I2cSerialBusV2 (ADDRESS, ControllerInitiated, SPEED, 7-bit, CONTROLLER)."""
+    d = bytearray([0x8E, 0, 0, 2, 0, 1, 0x02, 0, 0, 1, 6, 0])
+    d += struct.pack("<IH", speed, address) + controller.encode() + b"\x00"
+    d[1:3] = struct.pack("<H", len(d) - 3)
+    return bytes(d)
+
+
+def gpio_int(pin, controller):
+    """GpioInt (Level, ActiveLow, ExclusiveAndWake, PullUp, 0, CONTROLLER) { PIN }."""
+    d = bytearray([0x8C, 0, 0, 1, 0, 0, 0, 0x0A, 0, 1, 0, 0, 0, 0])
+    pins_at = 23
+    name_at = pins_at + 2
+    d += struct.pack("<HBHH", pins_at, 0, name_at, name_at + len(controller) + 1) + b"\x00\x00"
+    d += struct.pack("<H", pin) + controller.encode() + b"\x00"
+    d[1:3] = struct.pack("<H", len(d) - 3)
+    return bytes(d)
+
+
+def touchpads():
+    crs = i2c_serial_bus(0x15, 400000, "\\_SB.PCI0.I2C1") + gpio_int(0x55, "\\_SB.GPO0") + b"\x79\x00"
+    # Method (_DSM, 4) { If (LEqual (Arg0, ToUUID (...))) { If (LEqual (Arg2, 1)) { Return (0x20) } } Return (Buffer () { 0 }) }
+    dsm = if_(b"\x93" + ARG0 + buffer(HID_I2C_GUID), if_(b"\x93" + ARG2 + integer(1), ret(integer(0x20)))) + ret(buffer(b"\x00"))
+    pad = lambda n, sta: device(n, name("_HID", string("ELAN0001")) + name("_CID", eisa_id("PNP0C50")) + name("_UID", integer(1))
+                                + method("_STA", 0, ret(integer(sta))) + name("_CRS", buffer(crs)) + method("_DSM", 4, dsm))
+    controller = (name("_ADR", integer(0x00150001))
+                  + method("SSCN", 0, ret(package([integer(0x1B0), integer(0x1FB), integer(0x3E)])))
+                  + method("FMCN", 0, ret(package([integer(0x6E), integer(0xD0), integer(0x3E)])))
+                  + pad("TPD0", 0x0F) + pad("TPD1", 0))
+    return scope("\\_SB.PCI0", device("I2C1", controller))
+
+
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None):
     sb = b""
     if cst or pss or tss:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
@@ -387,6 +433,8 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
     if ac is not None:
         sb += device("ADP0", name("_HID", string("ACPI0003")) + name("_PSR", integer(ac)))
     body = (scope("\\_SB", sb) if sb else b"") + tz
+    if touchpad:
+        body += touchpads()
     if pts:
         body += name("\\PTSA", integer(0xFF)) + method("\\_PTS", 1, store(b"\x68", "\\PTSA"))
     return table(body)
@@ -416,6 +464,8 @@ def main(argv):
             kw["pss"] = int(v)
         elif k == "--tss":
             kw["tss"] = int(v)
+        elif k == "--touchpad":
+            kw["touchpad"] = int(v)
         elif k == "--pts":
             kw["pts"] = int(v)
         elif k == "--lid-closes-after":

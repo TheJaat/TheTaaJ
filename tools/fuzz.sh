@@ -125,6 +125,31 @@ WAV
             cp "$ROOT/devices/testdata/$t.aml" "$2/$t"
         done
         ;;
+    i2c_hid)
+        # i2c-hid-1: fake-ssdt's touchpad under its I2C controller.
+        cp "$ROOT/devices/testdata/ssdt-touchpad.aml" "$2/ssdt-touchpad"
+        ;;
+    touchpad)
+        # i2c-hid-1: a precision touchpad's descriptor (two fingers, the
+        # count and the button, report 1) with Microsoft's Device
+        # Configuration (Input Mode, report 3), padded to whole 16-byte
+        # steps with harmless globals; then two reports, one finger
+        # moving, and an empty one (lifted).
+        python3 -I -c '
+import sys
+finger = bytes.fromhex("050d0922a102150025017501950109478102094281029506810375089501250509518102050175102 6ff0f0930810226ff07093181 02c0".replace(" ", ""))
+pad = bytes.fromhex("050d0905a1018501") + finger + finger + bytes.fromhex("050d0954257f950175088102050909012501750195018102950781 03c0".replace(" ", ""))
+config = bytes.fromhex("050d090ea101850309 22a1020952150025 0a75089501b102c00922a10009570958750195022501b1029506b103c0c0".replace(" ", ""))
+d = pad + config
+d += b"\x34" * ((-len(d)) % 16)
+def piece(r):
+    return bytes([len(r)]) + r
+def report(x, touching):
+    one = bytes([0b11 if touching else 0b01, 3]) + x.to_bytes(2, "little") + (500).to_bytes(2, "little")
+    return bytes([1]) + one + bytes(6) + bytes([1 if touching else 0, 0])
+data = bytes([len(d) // 16]) + d + piece(report(1000, True)) + piece(report(1100, True)) + piece(report(1100, False))
+open(sys.argv[1] + "/pad", "wb").write(data)' "$2"
+        ;;
     throttle_table)
         # tstates-apply-1: fake-ssdt's _TSS (100, 75, 50, 25 % in
         # eighths) on an Intel CPU with clock modulation, _TPC 1; and

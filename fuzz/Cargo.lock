@@ -53,6 +53,7 @@ dependencies = [
  "aml",
  "e1000",
  "hda",
+ "hid",
  "nvme",
  "rtl8168",
  "sdhci",
