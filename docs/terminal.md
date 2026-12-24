@@ -2,12 +2,14 @@
 
 What TheTaaJ's terminal (`term`, drawing a `console::Grid`) does with the
 bytes a program writes to it - since K269 (branch term-1), a subset of
-xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
-exported: since shell-env-1 programs get the exported variables, and
-exporting TERM is a step of its own), and
-everything below is what a program told that may send. A shell given a
-TERM in its environment keeps that one instead, exported (winch-1): an
-SSH session's, the name of the client's own terminal (pty-req).
+xterm's. The shell sets `TERM=taaj` (term-taaj-1; `xterm-256color` before
+it), its own variable, not exported (since shell-env-1 programs get the
+exported variables, and exporting TERM is a step of its own). `taaj` is
+TheTaaJ's own terminfo entry (below), and everything in this file is what
+a program told that may send. A shell given a TERM in its environment
+keeps that one instead, exported (winch-1): an SSH session's, the name of
+the client's own terminal (pty-req) - or `taaj` when the client named
+none.
 
 ## Characters and control codes
 
@@ -37,7 +39,7 @@ SSH session's, the name of the client's own terminal (pty-req).
 | `ESC H` | HTS | A tab stop at the cursor's column (term-26) |
 | `ESC P $ q` setting `ESC \` (or BEL) | DECRQSS | A program asks a setting (k269-reports-1). The cursor's shape (`SP q`) is answered `ESC P 1 $ r N SP q ESC \`, the pen (`m`) `ESC P 1 $ r 0;...m ESC \` as SGR, the scrolling region (`r`) `ESC P 1 $ r T;B r ESC \`, and the left and right margins (`s`, k269-margins-1) `ESC P 1 $ r L;R s ESC \` (the screen's edges while DECLRMM is off). Any other setting gets `ESC P 0 $ r ESC \`. The answer is made of the terminal's own numbers, never of the question's bytes |
 | `ESC P` (any other), `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
-| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says; back to its own characters. The keypad's Enter and `/` reach the terminal as the main keys, so they stay `\r` and `/` |
+| `ESC =`, `ESC >` | DECKPAM, DECKPNM | The keypad in the application's form (term-6): its digits, `.`, `+`, `-` and `*` send `ESC O` and xterm's letter (`p` to `y`, `n`, `k`, `m`, `j`), whatever Num Lock says, and its Enter and `/` `ESC O M` and `ESC O o` (term-12; terminfo's `kent`, `kpDIV`); back to its own characters |
 | Any other | | Nothing |
 
 ## CSI sequences (`ESC [` ... final byte)
@@ -339,33 +341,61 @@ another path. The first Enter only says it was seen.
   opens. In rows of plain text; a row drawn whole (text beyond ASCII)
   shows no underline.
 
-## A terminfo description
+## The terminfo entry: taaj
 
-There is no terminfo database on TheTaaJ yet (no curses has been ported).
-For a port that wants one, this is the subset above, in terminfo's own
-source form:
+TheTaaJ's terminal has its own entry (term-taaj-1, the user's decision):
+`TERM=taaj`. Its source is `terminfo/taaj.ti` in the tree, which lists
+what each capability is and why the ones left out are left out; the
+compiled form, made by ncurses' `tic -x`, is kept beside it as
+`terminfo/t/taaj`, so a disk does not depend on the host's tic.
+`tools/terminfo-check.sh` compiles the source again and compares the two
+(byte for byte, or by `infocmp -d` when the host's tic writes another
+layout); `make terminfo-package64` runs it before it packs them.
 
-```
-taaj|TheTaaJ's terminal,
-	am, bce, msgr, xenl,
-	colors#256, cols#80, it#8, lines#24, pairs#65536,
-	bel=^G, bold=\E[1m, clear=\E[H\E[2J, cr=\r,
-	csr=\E[%i%p1%d;%p2%dr, cub=\E[%p1%dD, cub1=^H,
-	cud=\E[%p1%dB, cud1=\n, cuf=\E[%p1%dC, cuf1=\E[C,
-	cup=\E[%i%p1%d;%p2%dH, cuu=\E[%p1%dA, cuu1=\E[A,
-	civis=\E[?25l, cnorm=\E[?25h, dch=\E[%p1%dP, dch1=\E[P,
-	dl=\E[%p1%dM, dl1=\E[M, ech=\E[%p1%dX, ed=\E[J, el=\E[K,
-	el1=\E[1K, home=\E[H, hpa=\E[%i%p1%dG, ht=^I, ich=\E[%p1%d@,
-	il=\E[%p1%dL, il1=\E[L, ind=\n, indn=\E[%p1%dS, rev=\E[7m,
-	ri=\EM, rin=\E[%p1%dT, rc=\E8, sc=\E7, rmcup=\E[?1049l,
-	smcup=\E[?1049h, rmso=\E[27m, smso=\E[7m, rmul=\E[24m,
-	smul=\E[4m, sitm=\E[3m, ritm=\E[23m, sgr0=\E[m,
-	setaf=\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m,
-	setab=\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m,
-	op=\E[39;49m, vpa=\E[%i%p1%dd, rmam=\E[?7l, smam=\E[?7h,
-	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D, khome=\E[H,
-	kend=\E[F, kich1=\E[2~, kdch1=\E[3~, kpp=\E[5~, knp=\E[6~,
-	kbs=^H, kmous=\E[M,
-```
+On the machine both are in the `terminfo` package, which the run disks
+have in use: **`/system/share/terminfo/t/taaj`** and
+`/system/share/terminfo/taaj.ti`. That is ncurses' layout (a directory
+named by the first letter). Nothing on TheTaaJ reads terminfo yet: there
+is no curses, `tput`, `infocmp`, vim or tmux port, and libc has no
+terminfo or termcap lookup. A port of ncurses is to be built with
+`--with-terminfo-dirs=/system/share/terminfo` (or run with
+`TERMINFO=/system/share/terminfo`).
 
-There is no insert mode (`smir`): a curses library inserts with `ich`.
+What it says, in short - xterm-256color's capabilities where the grid
+does the same, and:
+
+- **added:** the left and right margins (`smglr`, `smglp`, `smgrp`,
+  `mgc`: DECLRMM and DECSLRM, k269-margins-1), which xterm-256color's
+  entry leaves out; 24-bit colour (`Tc`, `setrgbf`, `setrgbb`); the
+  title (`hs`, `tsl`, `fsl`, `dsl`: OSC 2); `U8#1` (line drawing as
+  UTF-8);
+- **as xterm-256color:** 256 colours (`setaf`, `setab`, `colors#0x100`,
+  `pairs#0x10000`), bold, italic, underline, reverse, the alternate
+  screen (`smcup` without xterm's title stack), bracketed paste (`BE`,
+  `BD`, `PS`, `PE`), SGR mouse reports (`XM`, `xm`, `kmous=\E[<`),
+  focus reports (`fe`, `fd`, `kxIN`, `kxOUT`, `XF`), the cursor's shape
+  (`Ss`; `Se` is `CSI 0 SP q`, the terminal's own shape), insert and
+  delete of lines and characters, insert mode, `ech`, `rep`, scrolling
+  regions and `indn`/`rin`, tab stops (`hts`, `tbc`, `cbt`), `E3`, the
+  reports (`u6`-`u9`, `RV`), DECSTR in `rs2`;
+- **different from xterm-256color:** `kbs=^H` (Backspace sends 0x08);
+  F1-F4 are `\E[11~`-`\E[14~`; `cud1=\E[B` and `ind=\ED`, because a line
+  feed here also returns the carriage; the modified keys are only those
+  sent (Ctrl and Alt with the arrows, Home, End and Delete - no Shift);
+- **left out**, as the grid does not do them: dim, blink, invisible and
+  crossed-out text, `acsc` (one character set), `flash`, `cvvis`, `bel`,
+  setting colours (`initc`, `ccc`, `oc`), the cursor's colour, `Smulx`
+  (SGR `4:3` is read as `4;3`), the meta key, the printer, `Ms` (OSC 52
+  is refused unless the user allows it), XTVERSION, synchronized output.
+  DECIC, DECDC, DECBI and DECFI have no terminfo capability.
+
+**Another machine does not know `taaj`.** TheTaaJ's own `ssh` is to send
+`xterm-256color` in pty-req (`ssh::REMOTE_TERM`) once it asks for a
+terminal (it runs commands only today): the far end's programs then use
+xterm's sequences, which this terminal does, except that line drawing
+(`acsc`) shows as letters - with a UTF-8 locale, `NCURSES_NO_UTF8_ACS=1`
+on the far end draws boxes as UTF-8. Someone logging in to another
+machine from a TheTaaJ terminal by another client can copy
+`/system/share/terminfo/taaj.ti` there and run `tic -x taaj.ti`. Coming
+in to TheTaaJ's sshd, a client's TERM is kept (it is the client's own
+terminal that reads the output); a client that sends none gets `taaj`.

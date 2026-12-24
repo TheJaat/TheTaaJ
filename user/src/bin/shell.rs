@@ -5248,9 +5248,14 @@ fn main() -> i64 {
     // SIGTERM caught from the start (stop-2): the session's end, passed on
     // to what the shell starts before the shell ends.
     signals::start();
-    // TERM (K269): what the terminal understands - the part of xterm's
-    // 256-colour control sequences that `console::Grid` reads (the list:
-    // docs/terminal.md). The shell's own variable, not exported. Since
+    // TERM (K269): what the terminal understands - `taaj` since
+    // term-taaj-1, TheTaaJ's own terminfo entry (/system/share/terminfo/
+    // t/taaj, terminfo/taaj.ti), which says what `console::Grid` reads
+    // (the list: docs/terminal.md) - xterm-256color's sequences where they
+    // are the same, the left and right margins (smglr) xterm-256color's
+    // entry leaves out, and none of what the grid does not draw. Every
+    // shell writes to `term`: the console's, a terminal's, a pane's. The
+    // shell's own variable, not exported. Since
     // shell-env-1 an exported one would reach every program started
     // here, and some change what they print for a terminal they know of
     // (colours): exporting it is its own step, with the tests that read
@@ -5259,7 +5264,7 @@ fn main() -> i64 {
     match &term_given {
         Some(name) => println!("[shell] TERM={name}, as the terminal said"),
         None => {
-            language.run("TERM=xterm-256color");
+            language.run(&alloc::format!("TERM={}", input::pty::OWN_TERM));
         }
     }
     // The greeting and the prompt first, then "ready" in the log: the

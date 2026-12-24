@@ -6,7 +6,8 @@
 # kill -s KILL, an INT trap with a job there, a Ctrl+C ending a wait
 # (its trap run), jobs ending during their wait (no wake-up lost), a
 # signal between wait's look and its wait (jobs-gap.sh), the
-# EXIT trap, and no process left behind (/proc).
+# EXIT trap, and no process left behind (/proc). And the keyboard's
+# shell's TERM: taaj (term-taaj-1).
 #
 #   usage: jobs-test.sh ARCH IMAGE DISK LOG
 #
@@ -50,6 +51,8 @@ put t/gap.sh "$HERE/jobs-gap.sh"
 
 steps="$(keys 'cd t') ret ~ $(keys 'with programs sh jobs.sh') ret see~~:jobs:,waiting,for,an,INT ~ ctrl-c"
 steps="$steps see~~:jobs:,done"
+# The shell's own TERM (term-taaj-1): TheTaaJ's terminal's entry, taaj.
+steps="$steps ~ $(keys 'echo the shell TERM is $TERM') ret ~"
 steps="$steps ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH to run a script's background jobs (log: $LOG)..."
@@ -88,4 +91,5 @@ has 'jobs: gap: done' 'gap.sh did not finish'
 has 'jobs: 0 ended processes left behind .*' 'processes were left behind, ended and not reaped'
 has 'jobs: the exit trap ran' 'the EXIT trap did not run'
 grep -aq '"sh" exited with code 0' "$LOG.text" || fail "sh did not exit with code 0"
-echo "jobs-test: a script's jobs started, waited for, listed and killed; none left"
+grep -aq 'the shell TERM is taaj' "$LOG.text" || fail "the shell's TERM was not taaj (echo \$TERM)"
+echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; the shell's TERM taaj"

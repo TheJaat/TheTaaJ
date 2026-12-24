@@ -1510,6 +1510,8 @@ A test request, `display crash terminal`, makes `term` panic on purpose. init re
 
 **The other panes' shells outlive it too (k271-crash-1).** A terminal window can hold up to four shells in tabs and split panes (K271). The first pane's shell writes to the terminal's own channel, whose ends init keeps, so it never noticed a crash. The other panes' channels came to the terminal alone, so before k271-crash-1 they closed with it. Their shells saw the screen gone and ended, and the new terminal asked for new shells. Now the terminal leaves a copy of each pane's two channel ends with init, in its *hold*. This is the same mechanism (K146) the file service uses for its clients' open files and the display for its windows. The new terminal takes them back: the shell, and whatever program was running in it, goes on, and what it wrote meanwhile waits in the channel. A pane closed on purpose is forgotten in the hold too; otherwise init's copy would keep the shell's keys open, and the shell would never get its hang-up.
 
+**Its name: `TERM=taaj` (term-taaj-1).** A program finds out what a terminal understands by its name, the `TERM` variable, looked up in the **terminfo** database: one compiled file per terminal, listing *capabilities* such as `cup` (move the cursor) or `smglr` (set left and right margins) and the bytes for each. TheTaaJ's terminal has an entry of its own, `terminfo/taaj.ti`: xterm-256color's capabilities where the grid does the same thing, the left and right margins that xterm-256color's entry leaves out, and none of what the grid does not draw (dim, blink, line-drawing characters). The compiled file, from ncurses' `tic`, is kept in the tree (`terminfo/t/taaj`, checked against the source by `tools/terminfo-check.sh`) and goes on the run disks in the `terminfo` package, at `/system/share/terminfo/t/taaj`. The shell says `TERM=taaj` unless it was given a TERM: an SSH session's is the client's own terminal's name, which is kept, or `taaj` when the client sent none (`input::pty::session_term`). In the other direction, TheTaaJ's `ssh` is to tell another machine `xterm-256color`, a name every machine knows (chapter 14). [docs/terminal.md](../docs/terminal.md) lists every sequence and every capability. No program on TheTaaJ reads terminfo yet; the entry is there for the first curses port.
+
 ### Why this way
 
 Entries 175 and 176 give their reasons in prose; the rows are taken from there:
@@ -1520,11 +1522,14 @@ Entries 175 and 176 give their reasons in prose; the rows are taken from there:
 | Where the text is kept | Memory init keeps and lends to each terminal | In the terminal's own memory: lost with the terminal |
 | Path of the text | The terminal's own channel (entry 176) | Through the display (entry 175's first step): one more process on every character's way, and a queue the display had to hold |
 | The serial terminal's size | 80 by 24 | Asking the far end with an escape sequence: noted as missing; the line does not tell |
+| The terminal's TERM | `taaj`, an entry of its own (term-taaj-1) | `xterm-256color`: it promises dim, blink and line drawing the grid does not draw, and has no `smglr` for the margins it does |
 
 ### See it work
 
 - **TheTaaJ:** `stty size` prints `31 81` on the PC's 1024x768 screen (the boot test accepts `31 81` or `33 102`); on AArch64's serial terminal, `24 80`.
 - **TheTaaJ:** `display crash terminal`: the terminal's window goes for a moment and comes back with the same text. The log has `[term] asked to crash`, `[init] term ended with code -2 - restarting it`, `[term] the text on the screen was kept: N lines shown again` (`EXPECT_TERMINAL` in `make boot64-test`).
+- **TheTaaJ:** `echo $TERM` prints `taaj` (`make jobs64-test` checks it). `ls /system/share/terminfo/t` lists `taaj` on a run disk.
+- **Host:** `tools/terminfo-check.sh`, then `infocmp -x -A terminfo taaj` shows the entry.
 
 ### Read more
 

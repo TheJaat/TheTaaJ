@@ -1374,7 +1374,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1396,6 +1396,8 @@ ifneq ($(RUN_DISK_BOOT),yes)
 endif
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-roots.sh $(RUN_DISK) $(ROOTS_DIR)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
+	@# TERM=taaj's entry, at /system/share/terminfo (term-taaj-1).
+	$(call put-terminfo-package,$(RUN_DISK))
 	$(call put-site,$(RUN_DISK))
 	$(call put-complete,$(RUN_DISK))
 ifeq ($(RUN_DISK_BOOT),yes)
@@ -3488,7 +3490,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots terminfo-package-aarch64
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -3506,6 +3508,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@# The machine's sshd on at boot, as on the PC's run disk (sshd-boot-1).
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-enabled.sh $(RUN_A64_DISK) sshd
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
+	$(call put-terminfo-package,$(RUN_A64_DISK))
 	$(call put-site,$(RUN_A64_DISK))
 	$(call put-complete,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
@@ -6702,6 +6705,21 @@ put-libc-package = $(call put-store-package,$(1),$(2),libc)
 # put-libc-dev-package DISK PKG: the libc-dev package; the disk must
 # have libc too, or the package service does not use it (needs libc).
 put-libc-dev-package = $(call put-store-package,$(1),$(2),libc-dev)
+# The terminfo package (term-taaj-1): the terminal's own entry, TERM=taaj,
+# at /system/share/terminfo/t/taaj (ncurses' directory layout: a letter
+# directory, as Debian's /usr/share/terminfo), and its source beside it at
+# /system/share/terminfo/taaj.ti. The compiled file is kept in the tree
+# (terminfo/t/taaj), so the disk does not depend on the host's tic;
+# tools/terminfo-check.sh compiles the source again and compares, when
+# the host has tic. One package for both CPUs: it holds no program.
+TERMINFO_PKG = $(BUILD_DIR)/terminfo-$(PACKAGE_VERSION).pkg
+terminfo-package64 terminfo-package-aarch64: tfstool-rs
+	@tools/terminfo-check.sh
+	@$(PKGTOOL) pack $(TERMINFO_PKG) --key $(SIGNING_KEY).seed --name terminfo --version $(PACKAGE_VERSION) \
+	    --summary "the terminal's terminfo entry, taaj, compiled and its source" --dir share --dir share/terminfo --dir share/terminfo/t \
+	    --file share/terminfo/t/taaj=terminfo/t/taaj --file share/terminfo/taaj.ti=terminfo/taaj.ti > /dev/null
+# put-terminfo-package DISK: the terminfo package, in use on DISK.
+put-terminfo-package = $(call put-store-package,$(1),$(TERMINFO_PKG),terminfo)
 imaged64-test: iso64 user64 cprogs64 libc-package64 tfstool-rs
 	@ld.lld $(TAAJ_FIXED_LDFLAGS) $(C_BIN)/chello.o $(LIBC_A) -o $(C_BIN)/chello-fixed
 	@SH=$(C_BIN)/sh IMAGEDASK=$(USER_BIN)/imagedask MAPLATE=$(USER_BIN)/maplate TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) C_DIR=$(C_BIN) LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub $(KERNEL64_DIR)/scripts/imaged-test.sh x86_64 $(ISO64_IMG) $(IMAGED64_LOG).disk $(IMAGED64_LOG) $(C_BIN)/chello-fixed

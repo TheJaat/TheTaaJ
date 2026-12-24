@@ -140,6 +140,20 @@ pub fn term_name(term: &[u8]) -> Option<&str> {
     (fits && named).then(|| core::str::from_utf8(term).ok()).flatten()
 }
 
+/// TheTaaJ's own terminal's terminfo name (term-taaj-1): `term`'s, the
+/// entry at /system/share/terminfo/t/taaj (terminfo/taaj.ti in the tree).
+/// What the shell says TERM is when nothing gave it one, and what an SSH
+/// session's shell is given when the client named no terminal.
+pub const OWN_TERM: &str = "taaj";
+
+/// The TERM an SSH session's shell is given (term-taaj-1): the client's
+/// own terminal's name if pty-req gave one `term_name` takes - it is the
+/// client's terminal that reads what is sent, so its name is kept -
+/// else `OWN_TERM`.
+pub fn session_term(term: &[u8]) -> &str {
+    term_name(term).unwrap_or(OWN_TERM)
+}
+
 const CTRL_C: u8 = 0x03;
 const CTRL_Z: u8 = 0x1A;
 
@@ -1064,6 +1078,18 @@ mod tests {
         assert_eq!(term_name(&long[..TERM_MAX]).map(str::len), Some(TERM_MAX));
         for bad in [&b""[..], b"xterm 256", b"TERM=x", b"x\x1b[2J", b"caf\xc3\xa9", b"a/b", b"x\n", &long[..]] {
             assert_eq!(term_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_the_clients_terminal_or_says_taaj() {
+        assert_eq!(OWN_TERM, "taaj");
+        assert_eq!(term_name(OWN_TERM.as_bytes()), Some(OWN_TERM), "the own name is one a client could send");
+        for client in ["xterm-256color", "vt220", "screen-256color", "taaj"] {
+            assert_eq!(session_term(client.as_bytes()), client, "the client's own name kept");
+        }
+        for none in [&b""[..], b"xterm 256", b"x\x1b[2J", &[b'x'; TERM_MAX + 1][..]] {
+            assert_eq!(session_term(none), "taaj", "{none:?}: no name, the own one");
         }
     }
 }
