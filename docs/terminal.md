@@ -123,15 +123,35 @@ The last 20,000 lines that scrolled off the top of the main screen
 (`console::HISTORY_LINES`), fewer if they are long - they share 960 KiB
 (`console::HISTORY_BYTES`; k270-budget-1, 768 KiB and 5000 lines
 before). A row costs eight bytes, a byte a character for ASCII and
-Latin-1 (four more for any other character), and six bytes a change of
+Latin-1, two more for any other character of the Basic Multilingual
+Plane (Cyrillic, Greek, Devanagari, Chinese, box drawing; k270-bmp-1,
+four before), four more past it (an emoji), and six bytes a change of
 colour or style: about 20,000 rows of a build's output, 11,000 plain
-rows of 80 characters, 3000 of 320, 3000 of 60 Cyrillic or Devanagari
-letters, 4000 rows of 39 Chinese characters.
+rows of 80 characters, 3000 of 320, 5200 of 60 Cyrillic or Devanagari
+letters, 6000 rows of 39 Chinese characters.
 Shift+Page Up and Shift+Page Down move a page (the window's rows less
 one), the wheel three lines a click; any key typed, or any text shown,
-goes back to the bottom. The history is kept through a crash of the
-terminal, with the rest of its text, in the memory init keeps for it.
-The alternate screen has none.
+goes back to the bottom. The alternate screen has none.
+
+**Past that, a second history in the terminal's own memory**
+(k270-more-1, `console::Deep`): the rows that leave the 960 KiB go
+there instead of away - 8 MiB a pane by default, the setting
+`terminal.scrollback` (MiB a pane, 0 for none, 256 at most; read when
+the terminal starts). With it a pane keeps about 135,000 rows of a
+build's output, 87,000 plain rows of 80, 45,000 of 60 Cyrillic letters,
+50,000 of 39 Chinese characters. Scrolling, search, a double click's
+word and a resize see one history: the newest 960 KiB, then the rest,
+oldest at the top. Rows there keep their text; a 24-bit colour becomes
+the nearest of the 256 and a link becomes plain text in its colour (the
+colour and link tables are the screen's). When the terminal is short of
+memory (its memory limit, or the heap says no) the oldest lines go
+first; the terminal never fails for it.
+
+**Through a crash of the terminal only the newest 960 KiB are kept**,
+with the rest of its text, in the memory init keeps for it; the history
+in the terminal's own memory goes with it. Every pane has its own; the
+other panes' text through a crash is what their 64 KiB slots hold, as
+before.
 
 ## A new width: the text wrapped again (term-19)
 
@@ -151,9 +171,10 @@ That holds for the history and for the screen, as in VTE's and kitty's terminals
 - **The cost is bounded:**
   - no memory is taken: the alternate screen's copy of the main one is the scratch space while the main screen is shown;
   - the history is walked a few times, and the screen once;
-  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host);
+  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host; 960 KiB since k270-budget-1: 5-20 ms);
   - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
-- **When the history does not fit** at the new width, its oldest lines are dropped. A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the history is emptied instead.
+- **When the history does not fit** at the new width, its oldest lines go to the history in the terminal's own memory (k270-more-1; before, they were dropped). A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the kept history is moved there whole instead (before, it was emptied).
+- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows, which count against its budget (8 bytes a row): the oldest lines go if they no longer fit, and do not come back when the window widens again.
 
 ## Fonts and zoom (K272)
 
@@ -256,7 +277,8 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 
 - **At most four shells** in one window (`PANES_MAX`): a pane's grid
   with its history is 1.7 MiB (k270-budget-1), what it shows 0.3 MiB
-  more.
+  more, and its history past that up to `terminal.scrollback` (8 MiB;
+  k270-more-1), taken as it fills.
 - **How a pane's shell is started**: the terminal sends `\0pane\0`
   (`abi::stream::PANE`) on the keys of the shell with the keys, which
   starts a shell as `terminal` does and sends the terminal its screen
