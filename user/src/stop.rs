@@ -109,7 +109,9 @@ fn waited(mut once: impl FnMut() -> Result<Option<usize>, Error>) -> Result<Wait
 }
 
 /// The entry's Rust half: SIGTERM came. Only atomics and system calls -
-/// it runs between any two instructions of the program.
+/// it runs between any two instructions of the program. Unused where
+/// no entry is written for the CPU yet (i686, K175: `catch` says false).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")), allow(dead_code))]
 extern "C" fn on_term() {
     ASKED.store(true, Ordering::SeqCst);
     for slot in &SERVING {

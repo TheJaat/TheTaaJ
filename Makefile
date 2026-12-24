@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap
+.PHONY: mkiso esptool rustc-remap check-i686
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3642,6 +3642,24 @@ ifeq ($(HAVE_LA64),yes)
 else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
+
+# K175 (k175-1): the 32-bit build's first step - what can be checked
+# without a 32-bit kernel, by building. abi for i686 (its layouts'
+# assertions run in that build: every repr(C) field at its 64-bit place,
+# though i686 aligns a u64 to 4) and for ARMv7-A; user's library checked
+# for i686 (the programs too, but for debug, gs and peek, which need an
+# i686 case - k175-6). The targets are TheTaaJ's own (targets/): Rust
+# has no bare-metal i686 target ready-built. By name only, as
+# kernel-loongarch64; no 32-bit kernel exists yet to boot.
+I686_CHECK_DIR = $(BUILD_DIR)/i686-check
+
+check-i686:
+	cd kernel/abi && RUSTC_BOOTSTRAP=1 cargo build --offline -q --lib -Zbuild-std=core -Zjson-target-spec \
+	    --target $(abspath targets/i686-unknown-none.json) --target-dir $(abspath $(I686_CHECK_DIR))
+	cd kernel/abi && RUSTC_BOOTSTRAP=1 cargo build --offline -q --lib -Zbuild-std=core \
+	    --target armv7a-none-eabi --target-dir $(abspath $(I686_CHECK_DIR))
+	cd user && $(USER_CARGO) check --offline -q --lib -Zjson-target-spec \
+	    --target ../targets/i686-unknown-none-hardfloat.json --target-dir $(abspath $(I686_CHECK_DIR))
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for
