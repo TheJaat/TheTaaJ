@@ -60,6 +60,35 @@ slower. No shader parser sits in the process, and nothing is thrown
 away: real GLSL comes with Mesa, next. Not a subset that is neither
 GLSL nor fast.
 
+## Mesa's softpipe behind OSMesa (mesa-1)
+
+The user's decision of 2026-12-24: port Mesa, its software renderer
+first. mesa-1 builds **Mesa 25.0.7** for TheTaaJ (`make mesa64`,
+`ports/mesa`, `tools/build-mesa.sh`): gallium's **softpipe** (Mesa's
+renderer with no JIT), Mesa's desktop-GL front end, the GLSL compiler
+and NIR, behind **OSMesa** - a program draws with real OpenGL into
+memory of its own, no window system needed. All static, by Mesa's own
+Meson build with a cross file for TheTaaJ. Its first program,
+`osmesa-test`, draws a triangle and checks its pixels against the
+picture the same Mesa draws on Linux (`make mesa-host`). Not booted yet.
+
+Which programs use which:
+
+- **`gl` (ours, Rust):** TheTaaJ's own programs and services - `gldemo`,
+  a compositor's effects - shaders written in Rust and compiled in, no
+  GLSL compiler in the process; small and fast.
+- **Mesa:** ported C and C++ programs written to OpenGL - real GLSL,
+  every GL version softpipe offers (desktop GL 4.x's API in software).
+  Large (osmesa-test is 13 MB), and slower than `gl` per pixel until
+  llvmpipe (below).
+
+Why 25.0.7 and OSMesa: 25.0 is the last Mesa with OSMesa, the shortest
+way to a first picture. The next step moves to a current release and
+an **EGL platform for TheTaaJ** - Mesa's EGL drawing into a window's
+pixels, as its X11 and Wayland software paths do (a "sw winsys"
+presenting into the display service's window buffer) - which is what
+programs that open a window need.
+
 ## The paths after it, in order
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs

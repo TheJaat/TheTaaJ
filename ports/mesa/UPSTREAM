@@ -1,0 +1,96 @@
+Mesa 25.0.7, the open-source OpenGL, GL ES and Vulkan
+(https://mesa3d.org), by the Mesa developers. The core of Mesa is
+under the MIT licence (docs/license.rst in the release), and so are
+nearly all the files built here (821 of the 849 sources Meson lists,
+by their SPDX identifiers or the MIT text); the others under their own
+permissive licences, each in the file: the C11 threads' fallback
+(src/c11/impl/threads_posix.c) under the Boost Software License 1.0,
+Berkeley SoftFloat (src/util/softfloat.c) under its BSD 3-clause
+licence, SHA-1 (src/util/sha1) public domain, BLAKE3 1.5.1
+(src/util/blake3, a copy of upstream's) CC0 1.0 or Apache-2.0, and
+files Mesa's generators write (NIR's tables, the GLSL lexers) from MIT
+sources (Google Test is listed too, but not built). The release's
+licenses/ directory holds every licence the project uses. Only its
+software renderer is built here; nothing GPL-licensed is among it
+(Mesa's GPL files are a VMware driver's and kernel headers', not
+built).
+
+  from     https://archive.mesa3d.org/mesa-25.0.7.tar.xz
+           sha256 592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+           (46,849,080 bytes; as the release notes say,
+           https://docs.mesa3d.org/relnotes/25.0.7.html - Mesa publishes
+           no .sha256sum beside the tarball, only a GPG signature)
+
+Why 25.0.7: the last release with OSMesa (25.1 removed it), the
+smallest way for a program to draw with Mesa into memory of its own -
+no window system, no EGL. It is the first step (mesa-1, K230); the
+next moves to a current release with an EGL platform for TheTaaJ
+(docs/gl.md).
+
+Mesa's build is Meson's, and it makes many of its sources with Python
+and Mako. Neither is a package of every host, so tools/build-mesa.sh
+downloads them once beside the release, each checked:
+
+  Meson 1.13.1   https://files.pythonhosted.org/packages/03/61/c3c6dffe016ccdbb39811912124207cbc184720c37db79fc16536c738038/meson-1.13.1-py3-none-any.whl
+                 sha256 a00d772ab99f1388b360f9641563927261b27856f61d0f34e3efee791967acf7
+                 (PyPI's; Apache-2.0)
+  Mako 1.4.3     https://files.pythonhosted.org/packages/6d/a0/053d6af3e8f871e0073b4a36732d9e65be77a72e5434c31b94f6af78a6bb/mako-1.4.3-py3-none-any.whl
+                 sha256 723296007c870bfd6b3f0c3230dba7198096e5269297ebf5e4eff9e7ffa39d4f
+                 (PyPI's; MIT)
+
+They run on the host only; nothing of them is in what TheTaaJ gets.
+The host's python3 needs PyYAML and packaging (Mesa's meson.build asks).
+
+Not copied into this repository: the release is 47 MB packed and 300 MB
+unpacked. tools/build-mesa.sh downloads it once into host-tools/,
+checks it, unpacks it into the build directory, applies what is here,
+and builds it with Meson and a cross file for TheTaaJ:
+
+  patches/01-osmesa-static.patch
+                 libOSMesa as Meson's `library`, which -Ddefault_library=static
+                 makes a static archive: TheTaaJ's programs are linked
+                 static, and Mesa's OSMesa target asks for a shared one
+                 by name
+  patches/02-taaj-os.patch
+                 Mesa told of TheTaaJ (util/detect_os.h's DETECT_OS_TAAJ,
+                 from __TAAJ__, which the cross file defines): a POSIX
+                 system; unistd.h where Linux has it (os_misc.c); the
+                 machine's memory unknown, as a program here cannot ask
+                 it (softpipe then reports 0 MB of video memory); no
+                 per-thread CPU clocks (util_thread_get_time_nano says 0,
+                 as on managarm) and no thread names (u_thread_setname
+                 does nothing)
+  patches/03-osmesa-test.patch
+                 osmesa-test (below) built beside libOSMesa when the
+                 build has copied it in, so that Meson works out its
+                 link: libOSMesa.a and every static library under it
+  patches/04-c11-system-once-flag.patch
+                 for the host build (build-mesa.sh host): glibc 2.41
+                 and later declare C23's once_flag and call_once in
+                 stdlib.h, and Mesa 25.0's own C11 threads then define
+                 a second once_flag ("typedef redefinition with
+                 different types"); the C library's are used when its
+                 stdlib.h has them (ONCE_FLAG_INIT defined). TheTaaJ's
+                 libc has them in threads.h only: nothing changes there
+  taaj-cc        the compiler Meson is given, for C and C++: clang to
+                 compile, ld.lld to link with TheTaaJ's C library (and
+                 libc++), as every port links - so the links Meson tries
+                 while it configures find what TheTaaJ's libc has, and
+                 nothing of the host's
+  osmesa-test.c  the first program: a triangle drawn by OSMesa and
+                 softpipe into memory, its pixels checked against the
+                 picture the same Mesa draws on the host (make
+                 mesa-host builds it there and prints its hash)
+
+What is built: gallium's softpipe driver, Mesa's GL front end (desktop
+OpenGL; the compatibility profile and the core one), the GLSL compiler,
+NIR, the draw module and OSMesa, as static libraries. Not built: llvmpipe
+(it needs LLVM's JIT in the program), GL ES (Mesa 25.0 builds it only
+with a shared glapi), EGL, GLX, GBM, Vulkan, every hardware driver,
+video, the shader cache on disk.
+
+Mesa's own C library needs found missing in TheTaaJ's, and added there
+(libc, mesa-1): static_assert (assert.h), alloca (alloca.h, and from
+stdlib.h as glibc's and musl's), Elf64_Nhdr (elf.h), open_memstream
+(stdio.c), pthread_mutex_timedlock (threads.rs) and sync
+(descriptors.rs).
