@@ -55,7 +55,9 @@ const QUIT: u8 = b'Q';
 /// until it closes (K61).
 const CALLS: u8 = b'C';
 /// Client channel ends come with it, and a byte, the threads: serve them
-/// with a pool of that many (K73), until POOL_END.
+/// with a pool of that many (K73), until POOL_END. Two bytes more
+/// (k251-port-1): 1 for a pool answering by port_reply_receive
+/// (`taaj::pool::serve_answering`), and 1 for no work a request.
 const POOL: u8 = b'P';
 const POOL_END: u8 = b'X';
 /// A channel end comes with it, shared as init's request channel is:
@@ -129,8 +131,9 @@ fn serve(requests: Handle, replies: Handle) {
             Some(NUMBERS_LOST) if count == 1 => serve_numbers_lost(handles[0]),
             Some(ANSWERS) if count == 1 => serve_answers(handles[0], false),
             Some(ANSWERS_WAIT_FIRST) if count == 1 => serve_answers(handles[0], true),
-            Some(POOL) if length == 2 && count > 0 => {
-                pool = serve_pool(&handles[..count], message[1] as usize);
+            Some(POOL) if (length == 2 || length == 4) && count > 0 => {
+                let (answering, no_work) = (length == 4 && message[2] == 1, length == 4 && message[3] == 1);
+                pool = serve_pool(&handles[..count], message[1] as usize, answering, if no_work { 0 } else { WORK_NS });
                 let _ = send(replies, b"ok", &[]);
             }
             Some(POOL_END) => {
@@ -148,10 +151,12 @@ fn serve(requests: Handle, replies: Handle) {
 }
 
 /// Serves `clients` with a pool of `threads` on one port (K73): each
-/// request is WORK_NS of work, then answered with itself. Counts the
+/// request is `work_ns` of work, then answered with itself. Counts the
 /// times a client was found being served by two threads at once - which
-/// a port's keys must never allow.
-fn serve_pool(clients: &[Handle], threads: usize) -> Option<(taaj::pool::Pool, Handle, alloc::sync::Arc<core::sync::atomic::AtomicU64>)> {
+/// a port's keys must never allow. `answering` (K251, k251-port-1): the
+/// pool's threads answer, arm the key again and take the next request in
+/// one call (`taaj::pool::serve_answering`); otherwise by four (`serve`).
+fn serve_pool(clients: &[Handle], threads: usize, answering: bool, work_ns: u64) -> Option<(taaj::pool::Pool, Handle, alloc::sync::Arc<core::sync::atomic::AtomicU64>)> {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let port = taaj::port_create().ok()?;
     let channels: alloc::sync::Arc<Vec<Handle>> = alloc::sync::Arc::new(clients.to_vec());
@@ -161,36 +166,74 @@ fn serve_pool(clients: &[Handle], threads: usize) -> Option<(taaj::pool::Pool, H
         taaj::port_bind(port, channel, key as u64, abi::wait::READY).ok()?;
     }
     let counted = alloc::sync::Arc::clone(&overlaps);
-    let pool = taaj::pool::serve(threads, port, move |key| {
-        let index = key as usize;
-        let Some(&channel) = channels.get(index) else { return };
-        if busy[index].swap(true, Ordering::AcqRel) {
-            counted.fetch_add(1, Ordering::Relaxed);
+    let work = move || {
+        let until = taaj::monotonic_ns() + work_ns;
+        while taaj::monotonic_ns() < until {
+            core::hint::spin_loop();
         }
-        let mut message = [0u8; 16];
-        let received = taaj::receive(channel, &mut message, &mut []);
-        if let Ok((length, _)) = received {
-            let until = taaj::monotonic_ns() + WORK_NS;
-            while taaj::monotonic_ns() < until {
-                core::hint::spin_loop();
+    };
+    let pool = if answering {
+        taaj::pool::serve_answering(threads, port, 16, move |key, taken, answer| {
+            let index = key as usize;
+            let Some(&channel) = channels.get(index) else { return taaj::pool::Next::default() };
+            if busy[index].swap(true, Ordering::AcqRel) {
+                counted.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = send(channel, &message[..length], &[]);
-        }
-        busy[index].store(false, Ordering::Release);
-        if received.is_ok() {
-            let _ = taaj::port_bind(port, channel, key, abi::wait::READY);
-        } else {
-            let _ = taaj::close(channel);
-        }
-    })
-    .ok()?;
+            // The request the kernel took, or the key alone: received
+            // here, as `serve`'s work does.
+            let received = match taken {
+                Some((request, handles)) => {
+                    for &handle in handles.iter() {
+                        let _ = taaj::close(handle);
+                    }
+                    answer[..request.len()].copy_from_slice(request);
+                    Ok(request.len())
+                }
+                None => taaj::receive(channel, answer, &mut []).map(|(length, _)| length),
+            };
+            if received.is_ok() {
+                work();
+            }
+            busy[index].store(false, Ordering::Release);
+            match received {
+                Ok(length) => taaj::pool::Next { answer: Some((channel, length)), rearm: Some((key, channel)) },
+                Err(_) => {
+                    let _ = taaj::close(channel);
+                    taaj::pool::Next::default()
+                }
+            }
+        })
+        .ok()?
+    } else {
+        taaj::pool::serve(threads, port, move |key| {
+            let index = key as usize;
+            let Some(&channel) = channels.get(index) else { return };
+            if busy[index].swap(true, Ordering::AcqRel) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut message = [0u8; 16];
+            let received = taaj::receive(channel, &mut message, &mut []);
+            if let Ok((length, _)) = received {
+                work();
+                let _ = send(channel, &message[..length], &[]);
+            }
+            busy[index].store(false, Ordering::Release);
+            if received.is_ok() {
+                let _ = taaj::port_bind(port, channel, key, abi::wait::READY);
+            } else {
+                let _ = taaj::close(channel);
+            }
+        })
+        .ok()?
+    };
     Some((pool, port, overlaps))
 }
 
 /// CLIENTS threads of this program, each making POOL_CALLS calls on its
 /// own channel to the other program's pool of `threads`: requests a
-/// second, and whether every reply was its own request's.
-fn pooled(to_it: Handle, from_it: Handle, threads: u8) -> Option<(u64, bool)> {
+/// second, and whether every reply was its own request's. `answering`
+/// and `no_work`: POOL's two bytes more.
+fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work: bool) -> Option<(u64, bool)> {
     let mut ours = Vec::new();
     let mut theirs = Vec::new();
     for _ in 0..CLIENTS {
@@ -198,7 +241,7 @@ fn pooled(to_it: Handle, from_it: Handle, threads: u8) -> Option<(u64, bool)> {
         ours.push(mine);
         theirs.push(other);
     }
-    send(to_it, &[POOL, threads], &theirs).ok()?;
+    send(to_it, &[POOL, threads, answering as u8, no_work as u8], &theirs).ok()?;
     let mut reply = [0u8; 16];
     taaj::receive(from_it, &mut reply, &mut []).ok()?;
     let wrong = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
@@ -729,13 +772,26 @@ fn all() -> i64 {
 
     // 5. Several clients at once, to a server with one thread and then
     // with four (K73).
-    match (pooled(to_it, from_it, 1), pooled(to_it, from_it, 4)) {
+    match (pooled(to_it, from_it, 1, false, false), pooled(to_it, from_it, 4, false, false)) {
         (Some((one, one_ok)), Some((four, four_ok))) => println!(
             "ipcbench: {CLIENTS} clients, {} us of work a request: a server with 1 thread {one} requests/s, with 4 threads {four} requests/s; every reply its own request's, no client served by two threads at once: {}",
             WORK_NS / 1000,
             if one_ok && four_ok { "yes" } else { "NO" }
         ),
         _ => println!("ipcbench: the pool: FAILED"),
+    }
+
+    // 6. The same pool with no work, its threads answering by plain calls
+    // (a send, port_bind, port_wait and a receive a request) and by one
+    // (port_reply_receive, K251's port form): what the calls cost a
+    // service, nothing else measured.
+    let runs = [(1, false), (1, true), (4, false), (4, true)].map(|(threads, answering)| pooled(to_it, from_it, threads, answering, true));
+    match runs {
+        [Some((plain_one, a)), Some((one, b)), Some((plain_four, c)), Some((four, d))] => println!(
+            "ipcbench: {CLIENTS} clients, no work: a pool answering by plain calls, 1 thread {plain_one} requests/s, 4 threads {plain_four} requests/s; by port_reply_receive, 1 thread {one} requests/s, 4 threads {four} requests/s; every reply its own request's, no client served by two threads at once: {}",
+            if a && b && c && d { "yes" } else { "NO" }
+        ),
+        _ => println!("ipcbench: the pool answering by port_reply_receive: FAILED"),
     }
 
     let _ = send(to_it, &[QUIT], &[]);
