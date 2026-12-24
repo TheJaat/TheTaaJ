@@ -248,6 +248,94 @@ open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p i
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
         ;;
+    ttf)
+        # fuzz-more-1: the small fonts the build carries - Latin with
+        # kerning, and Indic and Thai shaping tables; the big ones (CJK)
+        # would make every input as slow.
+        for f in DejaVuSans NotoSansGurmukhi-Regular NotoSansThai-Regular NotoSansTamil-Regular NotoSansDevanagari-Regular; do
+            cp "$ROOT"/fonts/$f.ttf "$ROOT"/fonts/disk/$f.ttf "$2"/ 2>/dev/null
+        done
+        ;;
+    tls)
+        # fuzz-more-1: a first byte to choose (fuzz/src/bin/tls.rs), then
+        # a ServerHello and a HelloRetryRequest for its client (0); a
+        # ClientHello for its server (1); the server's flight in the
+        # clear for it to seal (2); what comes after a handshake (3); the
+        # test chains and key files (4); extensions (5).
+        python3 -I - "$ROOT/tls/tests/certs" "$2" <<'TLS' 2>/dev/null
+import struct, sys
+certs, out = sys.argv[1], sys.argv[2]
+der = lambda name: open(f"{certs}/{name}", "rb").read()
+v8 = lambda b: bytes([len(b)]) + b
+v16 = lambda b: struct.pack(">H", len(b)) + b
+v24 = lambda b: struct.pack(">I", len(b))[1:] + b
+ext = lambda kind, data: struct.pack(">H", kind) + v16(data)
+msg = lambda kind, body: bytes([kind]) + v24(body)
+rec = lambda kind, body: bytes([kind, 3, 3]) + v16(body)
+pieces = lambda items: b"".join(bytes([len(p)]) + p for p in items)
+def write(name, data):
+    open(f"{out}/{name}", "wb").write(data)
+session = bytes((n * 37 + 11) & 0xFF for n in range(32, 64))
+share = bytes(range(1, 33))
+hello = msg(2, struct.pack(">H", 0x0303) + bytes([0x42]) * 32 + v8(session) + struct.pack(">HB", 0x1301, 0)
+            + v16(ext(43, b"\x03\x04") + ext(51, struct.pack(">H", 0x1D) + v16(share))))
+write("server-hello", bytes([0]) + pieces([rec(22, hello)]))
+retry_random = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+retry = msg(2, struct.pack(">H", 0x0303) + retry_random + v8(session) + struct.pack(">HB", 0x1301, 0)
+            + v16(ext(43, b"\x03\x04") + ext(51, struct.pack(">H", 0x17))))
+write("hello-retry", bytes([0]) + pieces([rec(22, retry), rec(21, b"\x02\x28")]))
+client_ext = (ext(0, v16(b"\x00" + v16(b"taaj.test"))) + ext(10, v16(struct.pack(">HH", 0x1D, 0x17)))
+              + ext(13, v16(struct.pack(">HHH", 0x0807, 0x0403, 0x0804))) + ext(43, v8(b"\x03\x04"))
+              + ext(51, v16(struct.pack(">H", 0x1D) + v16(share))))
+client_hello = msg(1, struct.pack(">H", 0x0303) + bytes(32) + v8(bytes(32)) + v16(struct.pack(">HH", 0x1301, 0x1303)) + v8(b"\x00") + v16(client_ext))
+record = rec(22, client_hello)
+write("client-hello", bytes([1]) + pieces([record[i:i + 200] for i in range(0, len(record), 200)]))
+chain = msg(11, v8(b"") + v24(b"".join(v24(der(n)) + v16(b"") for n in ("leaf.der", "intermediate.der"))))
+flight = msg(8, v16(b"")) + chain + msg(15, struct.pack(">H", 0x0807) + v16(bytes(64))) + msg(20, bytes(32))
+write("flight", bytes([2]) + pieces([bytes([22]) + flight[i:i + 250] for i in range(0, len(flight), 250)]))
+write("request", bytes([2]) + pieces([bytes([22]) + msg(8, v16(b"")) + msg(13, v8(b"") + v16(ext(13, v16(b"\x08\x07"))))]))
+after = [bytes([22]) + msg(4, bytes(8) + v8(b"n") + v16(b"ticket") + v16(b"")), bytes([22]) + msg(24, b"\x01"), bytes([23]) + b"hello", bytes([21, 1, 0])]
+write("connected", bytes([3]) + pieces(after))
+for name in ("leaf.der", "rsa-leaf.der", "ec-leaf.pk8.der", "ec-leaf.sec1.der", "leaf.pk8.der"):
+    write("one-" + name, bytes([4]) + der(name))
+for leaf, middle in (("leaf", "intermediate"), ("ec-leaf", "ec-intermediate"), ("rsa-leaf", "rsa-intermediate")):
+    write("chain-" + leaf, bytes([4]) + b"".join(v16(der(n + ".der")) for n in (leaf, middle)))
+write("extensions", bytes([5]) + v16(client_ext))
+TLS
+        ;;
+    pkg)
+        # fuzz-more-1: a first byte to choose (fuzz/src/bin/pkg.rs), then
+        # a package, an index and lists before the harness signs them;
+        # signature blocks naming the harness's fixed keys; the texts.
+        python3 -I - "$2" <<'PKG' 2>/dev/null
+import hashlib, struct, sys
+out = sys.argv[1]
+def write(name, data):
+    open(f"{out}/{name}", "wb").write(data)
+files = [(1, 0o755, b"bin/hello", b"\x7fELF hello"), (2, 0o755, b"share/hello", b""), (1, 0o644, b"share/hello/README", b"Hello.\n"), (3, 0o777, b"bin/hi", b"hello")]
+header = b"package hello\nversion 1.2.3\nsummary Says hello\nneeds libc 1.0.0\nneeds term\n"
+manifest = b"uses files\n"
+body = b"TAAJPKG1" + struct.pack("<I", len(header)) + header + struct.pack("<I", len(manifest)) + manifest + struct.pack("<I", len(files))
+for kind, mode, path, data in files:
+    body += bytes([kind]) + struct.pack("<HH", mode, len(path)) + path + struct.pack("<Q", len(data)) + (bytes(32) if kind == 2 else hashlib.sha256(data).digest())
+body += b"".join(data for _, _, _, data in files)
+write("package", bytes([0]) + body)
+digest = hashlib.sha256(body).hexdigest()
+index = f"TheTaaJ repository 1\nrepository main\nsequence 7\nexpires 1900000000\npackage hello 1.2.3 {len(body)} {digest}\nneeds libc 1.0.0\nneeds term\npackage libc 1.0.0 10 {'0' * 64}\n"
+write("index", bytes([1]) + index.encode())
+write("programs", bytes([2]) + f"TheTaaJ programs 1\nprogram cat 100 {'a' * 64}\nprogram ls 200 {'b' * 64}\n".encode())
+write("user-programs", bytes([2]) + f"TheTaaJ user programs 1 taaj\nprogram game 300 {'c' * 64} files=files.look,net\nprogram tool 4 {'d' * 64} -\n".encode())
+hybrid_id = b"TheTaaJ hybrid key 1\0"
+for name, version, algorithm, key_id in (("ed25519", 1, 1, hashlib.sha256(bytes([4] * 32)).digest()),
+                                         ("hybrid", 2, 2, hashlib.sha256(hybrid_id + bytes([6] * 32) + bytes([7] * 1952)).digest())):
+    tail = b"TSIG" + bytes([version, algorithm]) + key_id + bytes(range(64))
+    write("block-" + name, bytes([3]) + body + (bytes(3309) if version == 2 else b"") + tail)
+write("mldsa", bytes([4]) + bytes((n * 7) & 0xFF for n in range(3309)) + b"content")
+for n, text in enumerate([header, b"hello 1.2.3\nlibc 1.0.0\n", b"when 1700000000\nrepository main\nsequence 7\nsource https://pkg.taaj.test/main\nsnapshot pkg-update-7-1700000000\n",
+                          b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n", b"https://10.0.2.2:8443/repo", b"7 " + b"ab" * 32 + b"\n"]):
+    write(f"text-{n}", bytes([5]) + text)
+PKG
+        ;;
     esac
 }
 
