@@ -1243,6 +1243,26 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1233 | [k212-shared-images-1: a program another spawner started is not read again - the file service's image, made the spawner's own](1233-k212-shared-images-1.md) | written | `628e4879` (TheKernel `8fb4aad`) |
 | 1234 | [A call's switch made straight to the thread it wakes: `wake_and_wait` (k251-switch-1, K251)](1234-k251-switch-1.md) | written | `eb5d71fe` (TheKernel `8fb4aad`) |
 | 1235 | [m6-test-1: aarch64-imaged's package check finds its line anywhere in a line](1235-m6-test-1.md) | written | `fa673a70` (TheKernel `8fb4aad`) |
+| 1236 | [k245-smp-1 (K245): hibernate with more than one CPU - the others parked for the snapshot, put in INIT's wait for the restore, and started again by the image's kernel](1236-k245-smp-1.md) | written | `1326b2e5` (TheKernel `37e4c7d`) |
+| 1237 | [k246-kept-1 (K246): the power profile kept across boots](1237-k246-kept-1.md) | written | `95661a03` (TheKernel `37e4c7d`) |
+| 1238 | [ntp-slew-1 (K156): network time that stays right - slewed, and asked again each hour](1238-ntp-slew-1.md) | written | `6e30d68c` (TheKernel `37e4c7d`) |
+| 1239 | [brightness-1 (K220): a brightness control, kept across boots](1239-brightness-1.md) | written | `7d605eea` (TheKernel `37e4c7d`) |
+| 1240 | [lock-blank-1 (K244, K125): the screen locks as it goes off, if asked](1240-lock-blank-1.md) | written | `9daad2f7` (TheKernel `37e4c7d`) |
+| 1241 | [top-idle-1 (K157, K247): `top` says what the CPUs did while idle](1241-top-idle-1.md) | written | `c370a07d` (TheKernel `37e4c7d`) |
+| 1242 | [Wi-Fi end to end without a radio: a simulated access point, the station, `wlan`, `wifi` and a boot test (k218-sim-1)](1242-k218-sim-1.md) | written | `bd5e0f25` (TheKernel `37e4c7d`) |
+| 1243 | [k285-1 (M5, K285): a keyboard driver that starts again lets go of every key held - no key repeats for ever after kbd, hid or usbhid restarts](1243-k285-1.md) | written | `f634f6e3` (TheKernel `37e4c7d`) |
+| 1244 | [evict-race-1: an eviction freed a frame a mapping made meanwhile still mapped](1244-evict-race-1.md) | written | `28002bec` (TheKernel `37e4c7d`) |
+| 1245 | [k208-zero-1 (K208, the kernel's half): a swap object's pages never stored are the kernel's zeros](1245-k208-zero-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1246 | [rows-m5-2: six of the M5 stack's journal entries brought in (m5-all-1 has their code, not their entries); K208's and J115's rows brought up to m5-all-1](1246-rows-m5-2.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1247 | [supply-limit-1 (K208): a pager's answer refused at the maker's limit ends its toucher, not leaves it waiting](1247-supply-limit-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1248 | [swapd-hostile-1 (K208): swap 2 - swapd makes the channels it reads from, so no program can make it wait for ever](1248-swapd-hostile-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1249 | [swapd-keep-1 (E5, K208): swapd never forgets a page it could not write, nor gives zeros for one it could not read back](1249-swapd-keep-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1250 | [swapd-port-1 (K208): swapd waits on a port - 256 heap sessions, not 90](1250-swapd-port-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
+| 1251 | [virtio-reset-1 (M5, virtio-zero-1's Not done): a virtio device in memory is reset when its driver ends, whatever the way; nic resets its card as it ends and gives up on one that needs a reset](1251-virtio-reset-1.md) | written | `dc42c9f1` (TheKernel `37e4c7d`) |
+| 1252 | [k228-tso64-1 (K228 step 2): 64 KiB segments to the virtio card, as one descriptor each](1252-k228-tso64-1.md) | written | `151aae68` (TheKernel `37e4c7d`) |
+| 1253 | [k228-rx-1 (K228 steps 3 and 4): segments the host joined, taken whole - GUEST_TSO4 with merged receive buffers](1253-k228-rx-1.md) | written | `dffb3f38` (TheKernel `37e4c7d`) |
+| 1254 | [k251-parts-1 (K251): the round trip to a server answering with channel_reply_receive, taken apart](1254-k251-parts-1.md) | written | `614f51f9` (TheKernel `37e4c7d`) |
+| 1255 | [r2-test-1: night-r2-1's full test - a pager behind its file service, an NMI with a program's tables, ipcparts' own calls, and an AArch64 crash not yet explained](1255-r2-test-1.md) | written | `f13c0aa6` (TheKernel `37e4c7d`) |
 
 ## How to run what the entries describe
 
