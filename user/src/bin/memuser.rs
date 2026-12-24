@@ -98,7 +98,8 @@ fn call(mib: usize) -> i64 {
         }
     }
     // Every page really written: random bytes are never a whole zero page.
-    let written = memory.chunks(4096).all(|page| page.iter().any(|&byte| byte != 0));
+    // In this machine's pages (K161).
+    let written = memory.chunks(taaj::page_size() as usize).all(|page| page.iter().any(|&byte| byte != 0));
     println!("memuser: call: {mib} MiB written by the kernel, {}", if written { "every page" } else { "PAGES LEFT EMPTY" });
     i64::from(!written)
 }

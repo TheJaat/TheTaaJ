@@ -370,6 +370,8 @@ fn device_dma_pages(keeper: &Keeper, key: &str, device: Handle, pages: u64) -> O
             return Some((*memory, word(physical), word(size)));
         }
     }
+    // `pages` are the tables' (devices::dma_pages): of abi::PAGE_SIZE_MIN.
+    let pages = devices::in_pages_of(pages, taaj::page_size());
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     let size = pages * taaj::page_size();
     let mut data = [0u8; 16];

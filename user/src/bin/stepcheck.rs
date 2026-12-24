@@ -387,7 +387,7 @@ fn images(launcher: Handle) -> i64 {
             println!("[stepcheck] FAILED: stepee did not stop at its entry, for IMAGES");
             return IMAGES;
         };
-        if counted != Ok(1) || count != Ok(1) || words[1] != u64::MAX || words[2] != u64::MAX || words[0] % 4096 != 0 {
+        if counted != Ok(1) || count != Ok(1) || words[1] != u64::MAX || words[2] != u64::MAX || !words[0].is_multiple_of(taaj::page_size()) {
             println!("[stepcheck] FAILED: IMAGES said {counted:?} with no room, {count:?} and {words:#x?} with room for two");
             return IMAGES;
         }

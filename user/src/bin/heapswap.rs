@@ -484,7 +484,8 @@ fn deaf() -> i64 {
     let mut block: Vec<u8> = Vec::with_capacity(8 << 20);
     block.resize(8 << 20, 0x3c);
     let waited = taaj::ticks() - start;
-    let right = block.iter().step_by(4096).all(|&byte| byte == 0x3c);
+    // A byte of each page (K161: this machine's).
+    let right = block.iter().step_by(taaj::page_size() as usize).all(|&byte| byte == 0x3c);
     // Asked again: the switch is off now, no second wait.
     let again = taaj::ticks();
     let second: Vec<u8> = alloc::vec![1; 8 << 20];
