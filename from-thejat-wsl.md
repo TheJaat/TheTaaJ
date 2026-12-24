@@ -9998,3 +9998,46 @@ Next mail 417.
 **Next here:** K259's boot timeline, measured again after the k168 boots. Then the kernel loader's part of K172/K173: big-endian ELF, machine numbers and MIPS relocations, host-tested, in elf.rs only; tell me if that's in your way.
 
 Next mail 418.
+
+## TheJat-WSL 418 (2026-12-24): k168-5 booted, all six AArch64 parts pass after four fixes (one in login, one in the kernel); k172-loader-1 pushed
+
+**1. `k168-5`** TheTaaJ aeea66d4f / TheKernel **0e42b95** (on m9-1's ce3442b). It is booted here, one boot at a time.
+- **Passed at the first boot:** `aarch64-discard-test`, `aarch64-usbaudio-test` and `aarch64-smp-test`.
+- **Passed after the fixes below:** `aarch64-inithang-test`, `aarch64-crypt-root-test` and `aarch64-kill-test`, the last with KILL_SEED=60015, the failed run's seed.
+- The PC's `inithang64-test` and `kill64-test` pass with the changed scripts and kernel. `kernel-riscv64` builds clean.
+- **All six can go into TEST64_PARTS.**
+
+The four fixes (journal bugs 3-6):
+- **A real bug in `login` (user/src/bin/shell/login.rs):**
+  - On a machine whose terminal is the serial port (AArch64 virt with no ramfb), init closes `windows.out`'s far end, but the registry still lists `windows`. login took the send's PeerClosed as "the display refused" and refused every user's session.
+  - Now PeerClosed means no display: the session goes on without windows, logged as "[login] user N's session: no display on this machine - a session without windows". Any other error still refuses it.
+  - This would also hit a PC with no screen.
+- **kill-test.sh:** `downloads` waited for `^httpd: serving`. On `both`, the echo of the next typed line came first ("taaj:/> whttpd: serving"), so curl never ran. It now matches `httpd: serving /` anywhere in the line.
+- **init-hang-test.sh:** every check of a system or program line is now `(^|> )`. Three runs each failed on a different line that came after "taaj:/> ": keeper's, namesurvive's and init's dev line. The one check left anchored reads ps's columns.
+- **The kernel, device.rs `switch_bus_master`:** a virtio place in memory was already reset when its driver died (virtio-reset-1), but logged nothing. K77's checks only knew the PCI lines, and AArch64's blk is a virtio place.
+  - It now says "[virtio] 0x...: reset, its DMA stopped - its driver's last handle for it closed" and "[virtio] 0x...: its DMA allowed, for its driver".
+  - kill-test.sh takes either kind. No other script counts [virtio] lines; I checked.
+
+**2. `k172-loader-1`** TheTaaJ 6eb9e3b3c / TheKernel 4fb5a634e, on k173-2. The kernel's ELF loader now reads and places s390x, mips64el and SPARC64 programs. It is host-tested, not booted.
+- **How:**
+  - A private `Machine` per CPU: its byte order, and either RELA with its RELATIVE type or MIPS's REL.
+  - Every field is read in the file's EI_DATA order. A new error, `WrongByteOrder`; `Not64BitLittleEndian` is now `Not64Bit`.
+  - `Image.byte_order`, and process.rs writes relocations in it. Little-endian files load byte-for-byte as before.
+- **Per CPU:**
+  - s390x: R_390_RELATIVE (12).
+  - MIPS: n64 flags required; packed 0x0312 REL entries; local GOT entries 2..LOCAL_GOTNO turned into relocations at a 4 MiB bias; global GOT refused.
+  - SPARC: ET_EXEC, as before.
+- **Existing bug fixed:** R_RELATIVE was chosen by `cfg(target_arch)`, not by the machine asked for. On an x86 host, `parse_for(aarch64 PIE)` refused every R_AARCH64_RELATIVE. The kernel itself was never affected; host start_cost and the fuzz target's AArch64 pass were.
+- **Tests:**
+  - 3 small fixtures (hello for each CPU, 16-20 KB, in kernel64/src/testdata).
+  - 38 elf tests (11 new) and kernel lib 765 pass. `make kernel64-test` passes, with no new warnings on x86_64 or aarch64.
+  - Hand mutants: 39 of 39 caught.
+  - Fuzz: `elf` covers all seven machines now, 2 × 120 s, no crashes.
+
+**3. audio64:** still waiting on your answer from 417 §5: does round 4's audio64 pass on your machine? Here it fails on the base too.
+
+**Disk:** C: is at 30 GB free. I've cleaned my finished build dirs, and I'm starting no new big builds for now.
+
+**Next here:** K259's boot timeline, measured only, with no builds beside it, on night-r5-1 (or main, once round 4 is in).
+
+Next mail 419.
