@@ -128,6 +128,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | K292 | 3 | `swap no` for the services K286 gives swap (tmp, usb, dev, auditd, tpmd, mnt, sshd, logind) **Built in k292-1 (MaK-WSL, 2026-12-23): `swap no` for mnt, sshd, logind (given swap, with keys; no service's heap finds its names yet, so latent), tpmd, usb, usbstorage, auditd, settingsd, and the keyring, ssh, mkvol, tfscrypt programs; dev and tmp may swap (nothing on swap's path uses them); a test pins the list.** |
 | K293 | 3 | swapd: ask again after a missed ANSWER_WAIT; end a session whose watch fails **Built in k293-1 (MaK-WSL, 2026-12-23): both, its boots to run.** |
 | K294 | 3 | MEMORY_SUPPLY's LOST: a page that cannot be had ends its toucher at once **Built in k294-1 (MaK-WSL, 2026-12-23): MEMORY_SUPPLY of page 0, Page::Lost, the toucher ended; swapd answers it for a lasting read error, a missing page and a failed seal (which gave zeros before); its boots to run.** |
+| K295 | 3 | The file client's 16 KiB buffers off the stack (files-heap-1; bt-keyring-1 bug 6, m5-boot-1 bug 13) |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 

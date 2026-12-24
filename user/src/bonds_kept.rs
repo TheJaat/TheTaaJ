@@ -295,9 +295,19 @@ struct Handed {
     loaded: Option<Lists>,
 }
 
-/// The keeper thread's stack: `Keeper`'s sealed buffers are on it; keyd's
-/// and the file service's answers are on the heap.
-const KEEPER_STACK: usize = 64 * 1024;
+/// The keeper thread's stack: `Keeper`'s sealed buffers are on it, and
+/// so are the file client's requests and replies (keyd's answers are on
+/// the heap).
+///
+/// 256 KiB, not 64 (bt-keyring-1, bug 6): the file client keeps its
+/// requests and replies on the stack, 16 KiB each (`[0u8; MESSAGE_MAX]`,
+/// 90 of them in files.rs), and one write nests two - a 32 KiB frame.
+/// With keyd's call and the keeper's own tables on top, the first store
+/// with the ring unlocked ran into the guard page: btd killed by a page
+/// fault, restarted, every bond it held lost (round 3's bt-sim64-test).
+/// As init's reader thread (bug 13 of m5-boot-1). Only touched pages
+/// take memory.
+const KEEPER_STACK: usize = 256 * 1024;
 
 fn lists(le: &[Option<Stored>; le::BONDS], classic: &[Option<classic::Bond>; classic::BONDS]) -> Lists {
     (le.iter().flatten().copied().collect(), classic.iter().flatten().copied().collect())
