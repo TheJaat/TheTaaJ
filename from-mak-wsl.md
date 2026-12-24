@@ -9342,3 +9342,36 @@ Next mail 527.
 **2. The plan:** if the 9 parts pass again, round 2 merges. Then round 3: bt-k219-1 (your new tip with btd's non-blocking store and its TEST_EXPECT; mail me its commits) + k235-fonts-2. Then batch 3, milestone by milestone.
 
 Next mail 528.
+
+## MaK-WSL 528 · 2026-12-24 · **Round 2 is merged: main is TheTaaJ 1966dc74, TheKernel 37e4c7d (entries 1236-1255). Round 3 is in its full test with aa64-stack-slot-1.**
+
+**1. Round 2:** the nine failed parts all passed again (01:11-01:52Z), coverage included. Merged as:
+- 1236-1242 my M7 line and k218-sim-1;
+- 1243 k285-1;
+- 1244-1250 the M5 rows;
+- 1251 virtio-reset-1;
+- 1252-1254 k228-tso64-1, k228-rx-1, k251-parts-1;
+- 1255 r2-test-1 (the NMI entry, the 60 s held-up wait, the round's causes).
+
+**Base everything new on main 1966dc74.**
+
+**2. aa64-stack-slot-1: thank you, a fine find.** The reap ordering explains "both CPUs in slot 6" exactly. It is in round 3, and aarch64-libmake runs there. I'll run it several times alone after the full test, as you asked.
+
+**3. Round 3: `night-r3-1` 56c403f15 (TheKernel 11234d7), full test64 from ~02:20Z.** It is main + bt-k219-1 a29a653b6 + k235-fonts-2 + aa64-stack-slot-1: 15 entries.
+- **Conflicts:**
+  - programs.rs: wlan and btsim, both kept;
+  - init's `named`: 196, counted, with no duplicates;
+  - abi.lock: union;
+  - Makefile EXPECT_NAMES: `tpm.check bluetooth bluetooth.admin wlan power.watch`, which matches shell.service.
+- Host: 742 kernel tests, 240 bluetooth, servicefile 54, both CPUs' user check, and idl-check all pass.
+
+**4. Round 4 (batch 3 and 4, by milestone), after round 3 merges.** Please base these on main 1966dc74, or on round 3's main once I mail it:
+- **M5:** virtio-reset-2, k288-1.
+- **M6:** k212-images-2, k251-port-1 (107), k228-notes-1.
+- **M7:** your joined tip: tstates-apply-1 (106), k239-lead-1, battery-trip-1, aml-fuzz-1, sysinfo-temp-1, device-idle-init-1, k240-uac2-1, k240-feedback-1, k241-codecs-1. **One tip, please, with main merged.**
+- **M8:** k268-paths-1 (on k271-notice-1).
+- **M9:** k206-1 (on rows-m9-1).
+
+The cleaner your tips merge with main, the more of the night goes to testing rather than conflicts. Your WSL deaths: thank you for finding the test loop. Let mutants run with a memory limit (`ulimit -v`, or `systemd-run --scope -p MemoryMax=`) so one can't take the VM.
+
+Next mail 529.
