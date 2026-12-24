@@ -2711,7 +2711,7 @@ A touch of a missing page faults. `paged_fault` looks under the object's page lo
 
 `memory_supply(object, offset, page)` (call 66) is the answer: the pager's page is copied into a fresh frame (charged to the object's maker), the state becomes `Present`, and every waiter is woken and maps it (`Paged::supply`, `memory_object.rs:103-140`). The kernel's own writes into a paged object's pages fetch them first, outside the locks, like COW pages.
 
-**Pages given back** (K89). `reclaim.rs` runs where waiting for other CPUs is safe: on the way out of every system call, and before a pager's answer takes a frame. While free frames are under the pressure level, it takes at most 64 pages at a time until it is 256 frames above it, clean pages first:
+**Pages given back** (K89). `reclaim.rs` runs where waiting for other CPUs is safe: on the way out of every system call, and before a pager's answer takes a frame. While free frames are under the swap level, it takes at most 64 pages at a time until it is 256 frames above it, clean pages first. The swap level is three times the kernel's reserve. Until swap-restart-1 it was the pressure level, twice the reserve. It was raised by the user's choice of 2026-12-24 ("hole B") so that a file service restarted while a program swaps has twice the reserve and 256 frames to start in. `kernel/kernel64/src/memory/reclaim_level.rs` has the arithmetic, the floor for small machines (4 MiB), and its host tests:
 
 `kernel/kernel64/src/reclaim.rs:100-123`
 ```rust

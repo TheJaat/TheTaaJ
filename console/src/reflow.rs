@@ -20,7 +20,7 @@
 //! `place` - any other point the terminal holds, such as a selection's
 //! ends.
 
-use crate::{byte_of, get16, put_row, row_bytes, Grid, History, BLANK, HISTORY_BYTES, HISTORY_LINES, MARKED, MARK_ENTRIES, MAX_COLUMNS, MAX_ROWS, WIDE};
+use crate::{get16, put_row, row_bytes, units_of, Grid, History, BLANK, HISTORY_BYTES, HISTORY_LINES, MARKED, MARK_ENTRIES, MAX_COLUMNS, MAX_ROWS, WIDE};
 /// How many cells the scratch space holds: the alternate screen's copy
 /// of the main one, flattened.
 const SCRATCH: usize = MAX_COLUMNS * MAX_ROWS;
@@ -82,7 +82,8 @@ fn count_rows(cells: impl FnMut(usize) -> u32, len: usize, width: usize) -> usiz
 /// `put_row` writes them - a change of look at a row's first cell counted
 /// as within the line, so a line's changes are the same however it is
 /// cut, and its bytes grow and shrink with its rows. A character kept in
-/// a word costs the same in any row (k270-budget-1). `lead`: the line's
+/// the row's list costs the same in any row (k270-budget-1; two bytes a
+/// UTF-16 unit since k270-bmp-1, `units_of`). `lead`: the line's
 /// first row keeps a change at its first cell (the line went on from a
 /// row since dropped).
 fn layout(cells: &[u32], looks: &[u32], len: usize, width: usize, lead: bool) -> (usize, usize) {
@@ -90,9 +91,9 @@ fn layout(cells: &[u32], looks: &[u32], len: usize, width: usize, lead: bool) ->
     rows_of(|k| cells[k], len, width, |from, to, _| {
         let at_first = if from == 0 { usize::from(lead && to > 0) } else { usize::from(from < to && looks[from] != looks[from - 1]) };
         let changes = at_first + (from + 1..to).filter(|&k| looks[k] != looks[k - 1]).count();
-        let escapes = (from..to).filter(|&k| byte_of(cells[k]).is_none()).count();
+        let units = (from..to).map(|k| units_of(cells[k])).sum();
         rows += 1;
-        bytes += row_bytes(to - from, escapes, changes);
+        bytes += row_bytes(to - from, units, changes);
     });
     (rows, bytes)
 }
@@ -125,8 +126,8 @@ impl History {
     /// headers say.
     fn bytes_of(&self, first: usize, rows: usize) -> usize {
         (first..first + rows).map(|i| {
-            let (n, escapes, changes, _) = self.shape_at(self.row_start(i));
-            row_bytes(n, escapes, changes)
+            let (n, units, changes, _) = self.shape_at(self.row_start(i));
+            row_bytes(n, units, changes)
         }).sum()
     }
 
@@ -158,6 +159,16 @@ impl History {
         self.set_newest_goes_on(false);
     }
 
+    /// The oldest row gone (k270-more-1: handed to the terminal's own
+    /// history first).
+    #[cfg(any(test, feature = "deep"))]
+    pub(crate) fn drop_oldest(&mut self) {
+        if self.len() > 0 {
+            self.first = ((self.first as usize + 1) % HISTORY_LINES) as u32;
+            self.count = (self.len() - 1) as u32;
+        }
+    }
+
     /// The history's rows wrapped again at `width` (`Grid::resize`), in
     /// place: a wider width forwards from the oldest line, a narrower one
     /// backwards from the newest, so nothing is written over before it
@@ -169,12 +180,15 @@ impl History {
     ///
     /// A line grows or shrinks by its rows and by its bytes alike
     /// (k270-scrollback-1): `layout` counts a change of look at a row's
-    /// first cell as the line's, and a cell's byte and escape cost the
-    /// same in any row (k270-budget-1), so a line's bytes are eight a row
-    /// more or less, never the other way. A history that says otherwise (memory
-    /// found after a crash) is a line that both grows and shrinks, and is
-    /// refused, not written over.
-    fn rewrap(&mut self, width: usize, scratch: &mut [u32], scratch_attrs: &mut [u32]) -> bool {
+    /// first cell as the line's, and a cell's byte and its UTF-16 units
+    /// cost the same in any row (k270-budget-1, k270-bmp-1), so a line's
+    /// bytes are eight a row more or less, never the other way. A history
+    /// that says otherwise (memory found after a crash) is a line that
+    /// both grows and shrinks, and is refused, not written over.
+    ///
+    /// The oldest lines dropped go to `spill` first, row by row, oldest
+    /// first (k270-more-1: the terminal's own history past this one).
+    fn rewrap(&mut self, width: usize, scratch: &mut [u32], scratch_attrs: &mut [u32], spill: &mut impl FnMut(&[u8; HISTORY_BYTES], usize)) -> bool {
         let rows = self.len();
         if rows == 0 {
             return true;
@@ -215,6 +229,9 @@ impl History {
             kept_new_bytes -= bytes;
             kept_new_rows -= n;
             kept_first += r;
+        }
+        for i in 0..kept_first {
+            spill(&self.bytes, self.row_start(i));
         }
         if kept_first >= rows {
             self.clear();
@@ -321,12 +338,53 @@ impl Grid {
     /// Everything wrapped again at `columns` (`resize`, term-19): the
     /// history, then the screen, `rows` tall. The main screen only: the
     /// alternate one is a program's to draw again.
+    ///
+    /// With the terminal's own history attached (k270-more-1): first the
+    /// rest of its newest line, if it goes on into the kept history and
+    /// ends there, is moved to it - so that no line is cut at the border
+    /// of the two, each wrapped on its own; then the lines the kept
+    /// history drops for room, or all of it if it cannot be wrapped
+    /// safely, go there rather than away; then it is cut again at the new
+    /// width (`Deep::set_width`: counted, not copied).
     pub(crate) fn reflow(&mut self, columns: usize, rows: usize) {
-        let (history, scratch, scratch_attrs) = self.scratch();
-        if !history.rewrap(columns, scratch, scratch_attrs) {
+        self.hand_over_open_line();
+        let mut spill = Grid::spill_to(self.deep, &self.direct, &self.links);
+        let (history, scratch, scratch_attrs) = (&mut self.history, self.main_cells.as_flattened_mut(), self.main_attrs.as_flattened_mut());
+        if !history.rewrap(columns, scratch, scratch_attrs, &mut spill) {
+            for i in 0..history.len() {
+                spill(&history.bytes, history.row_start(i));
+            }
             history.clear();
         }
+        drop(spill);
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = Grid::deep_mut(self.deep) {
+            deep.set_width(columns);
+        }
         self.reflow_screen(columns, rows);
+    }
+
+    /// The kept history's oldest rows, while they go on the terminal's
+    /// own newest line, moved to it - through the first that ends the
+    /// line, or all of them when none does (a line longer than the kept
+    /// history: it then goes on from there onto the screen).
+    fn hand_over_open_line(&mut self) {
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = Grid::deep_mut(self.deep) {
+            if !deep.open() {
+                return;
+            }
+            let (direct, links) = (&self.direct, &self.links);
+            while self.history.len() > 0 {
+                let start = self.history.row_start(0);
+                let more = self.history.shape_at(start).3;
+                deep.take(&self.history.bytes, start, |look| crate::settled(look, direct, links));
+                self.history.drop_oldest();
+                if !more {
+                    break;
+                }
+            }
+        }
     }
 
     /// Whether the screen's text fits the scratch, with a mark after each
@@ -362,7 +420,7 @@ impl Grid {
                 let start = history.row_start(first);
                 (history.count, history.end) = (first as u32, start as u32);
             } else {
-                self.history.end_newest();
+                self.end_history_line();
             }
         }
         // The screen, row by row: a row that wrapped in full, any other
@@ -470,7 +528,8 @@ impl Grid {
             let marks = &self.marks;
             let base = |v: u32| if v & MARKED != 0 && v != WIDE { marks[((v & !MARKED) as usize) % MARK_ENTRIES][0] } else { v };
             let (cells, attrs) = (self.main_cells.as_flattened(), self.main_attrs.as_flattened());
-            self.history.push(keep.max(to - from), |k| if from + k < to { (base(cells[from + k]), attrs[from + k]) } else { (BLANK, 0) });
+            let spill = Grid::spill_to(self.deep, &self.direct, &self.links);
+            self.history.push_spilling(keep.max(to - from), |k| if from + k < to { (base(cells[from + k]), attrs[from + k]) } else { (BLANK, 0) }, spill);
             if more {
                 self.history.mark_newest();
             }
@@ -845,23 +904,124 @@ mod cost {
     use super::*;
     use std::boxed::Box;
 
+    /// A full history of the widest lines of `text` (each cut at the
+    /// last cell): the cost tests' grid.
+    fn full_of(text: &str) -> Box<Grid> {
+        let mut g = unsafe { Box::<Grid>::new_zeroed().assume_init() };
+        g.reset(MAX_COLUMNS, MAX_ROWS);
+        let mut long = std::string::String::new();
+        let mut cells = 0;
+        for c in text.chars().cycle() {
+            let w = if c == '中' || c == '文' { 2 } else { 1 };
+            if cells + w > MAX_COLUMNS - 1 {
+                break;
+            }
+            long.push(c);
+            cells += w;
+        }
+        for _ in 0..HISTORY_LINES {
+            g.write_all(long.as_bytes(), &mut |_| {});
+            g.write_all(b"\r\n", &mut |_| {});
+        }
+        g
+    }
+
+    /// The kinds of text the cost tests measure: Latin (a byte a cell),
+    /// Cyrillic (a character outside Latin-1, narrow) and CJK (wide).
+    const TEXTS: [(&str, &str); 3] = [("Latin", "abcdefghijklmnopqrstuvwxyz"), ("Cyrillic", "жзиклмнопрст"), ("CJK", "中文")];
+
     /// How long the worst re-wrap takes (term-19): a full history of
     /// the widest lines, narrowed and widened again - run by hand,
     /// `cargo test --release -- --ignored --nocapture reflow_cost`.
     #[test]
     #[ignore]
     fn reflow_cost() {
-        let mut g = unsafe { Box::<Grid>::new_zeroed().assume_init() };
-        g.reset(MAX_COLUMNS, MAX_ROWS);
-        let long: std::string::String = (0..MAX_COLUMNS - 1).map(|k| char::from(b'a' + (k % 26) as u8)).collect();
-        for _ in 0..HISTORY_LINES {
-            g.write_all(long.as_bytes(), &mut |_| {});
-            g.write_all(b"\r\n", &mut |_| {});
+        for (name, text) in TEXTS {
+            let mut g = full_of(text);
+            for (columns, rows) in [(MAX_COLUMNS - 1, MAX_ROWS), (200, 60), (80, 24), (MAX_COLUMNS, MAX_ROWS)] {
+                let started = std::time::Instant::now();
+                g.resize(columns, rows);
+                std::println!("{name} {columns}x{rows}: {:?}, {} history rows", started.elapsed(), g.history_len());
+            }
         }
-        for (columns, rows) in [(MAX_COLUMNS - 1, MAX_ROWS), (200, 60), (80, 24), (MAX_COLUMNS, MAX_ROWS)] {
+    }
+
+    /// How long reading every cell of a full history takes, a cell at a
+    /// time (`line_at`, what term's search does for each line) - run by
+    /// hand, `cargo test --release -- --ignored --nocapture read_cost`.
+    #[test]
+    #[ignore]
+    fn read_cost() {
+        for (name, text) in TEXTS {
+            let g = full_of(text);
             let started = std::time::Instant::now();
-            g.resize(columns, rows);
-            std::println!("{columns}x{rows}: {:?}, {} history rows", started.elapsed(), g.history_len());
+            let mut sum = 0u64;
+            for line in 0..g.lines() {
+                for column in 0..MAX_COLUMNS {
+                    sum = sum.wrapping_add(u64::from(g.line_at(line, column)));
+                }
+            }
+            std::println!("{name}: {:?} for {} lines ({sum:x})", started.elapsed(), g.lines());
+        }
+    }
+}
+
+#[cfg(test)]
+mod deep_cost {
+    use super::*;
+    use crate::{Deep, DEEP_BUDGET};
+    use std::boxed::Box;
+
+    /// A grid `columns` wide with the terminal's own history (DEEP_BUDGET)
+    /// filled with `line` until it holds no more (the history's length
+    /// stops growing): the grid, and its `Deep` (leaked: a test's).
+    pub(crate) fn filled(line: &str, columns: usize) -> Box<Grid> {
+        let mut g = unsafe { Box::<Grid>::new_zeroed().assume_init() };
+        g.reset(columns, 24);
+        let deep = Box::into_raw(Box::new(Deep::new(DEEP_BUDGET)));
+        // SAFETY: leaked, never freed; reached only through the grid.
+        unsafe { g.attach(deep) };
+        let mut last = 0;
+        for _ in 0..4000 {
+            for _ in 0..1000 {
+                g.write_all(line.as_bytes(), &mut |_| {});
+                g.write_all(b"\r\n", &mut |_| {});
+            }
+            if g.history_len() == last {
+                break;
+            }
+            last = g.history_len();
+        }
+        g
+    }
+
+    /// The re-wrap of a full history, both parts, and reading every cell
+    /// of it a cell at a time (as term's search does) - run by hand,
+    /// `cargo test --release -- --ignored --nocapture deep_cost`.
+    #[test]
+    #[ignore]
+    fn deep_cost() {
+        for (name, line) in [("Latin 79", "x".repeat(79)), ("Cyrillic 79", "ж".repeat(79)), ("CJK 39", "中".repeat(39))] {
+            let mut g = filled(&line, 80);
+            let (kept, all) = (g.history.len(), g.history_len());
+            for (columns, rows) in [(200, 60), (80, 24), (33, 24), (MAX_COLUMNS, MAX_ROWS), (80, 24)] {
+                let started = std::time::Instant::now();
+                g.resize(columns, rows);
+                std::println!("{name} {columns}x{rows}: {:?}, {} kept rows, {} in all (were {kept} and {all})", started.elapsed(), g.history.len(), g.history_len());
+            }
+            let started = std::time::Instant::now();
+            let mut sum = 0u64;
+            for line in 0..g.lines() {
+                for column in 0..80 {
+                    sum = sum.wrapping_add(u64::from(g.line_at(line, column)));
+                }
+            }
+            std::println!("{name}: read {:?} for {} lines ({sum:x})", started.elapsed(), g.lines());
+            // A search that finds nothing: one pass over it all (term's
+            // match count, `Grid::count`, as each key of a search is typed).
+            let started = std::time::Instant::now();
+            let count = g.count(&['q', 'z'], None, 999);
+            std::println!("{name}: a search finding nothing {:?} ({} found)", started.elapsed(), count.total);
         }
     }
 }
@@ -896,6 +1056,8 @@ mod capacity {
                 g.write_all(b"\r\n", &mut |_| {});
             }
             std::println!("{name}: {} rows kept", g.history_len());
+            let g = super::deep_cost::filled(&line, columns);
+            std::println!("{name}, with the terminal's own history (8 MiB): {} rows in all", g.history_len());
         }
     }
 }

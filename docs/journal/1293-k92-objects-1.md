@@ -1,6 +1,6 @@
 # k92-objects-1 (K92): the shared zero page for memory objects' unwritten pages, built
 
-*Journal entry · MaK-WSL, 2026-12-24 (M6). On m6-1 (42959ce44, which holds k92-objects-design-1), TheKernel k92-objects-1 (9c5e7ca5) on m6-1's 1d317068. TheKernel: `kernel64/src/memory/paged.rs` (new, in the host-tested library: `Page`, `Pages`, `Entry`, `Touch`, `Fill`, `takes_out`), `kernel64/src/memory/mod.rs`, `kernel64/src/memory_object.rs` (`Paged` on `Pages`; `fill_zero` returns a `Fill`; `end_fill`), `kernel64/src/process.rs` (`paged_fault` takes `write`; `zero_page_out`; `take_out_paged`; the counters), `kernel64/scripts/heapswap-test.sh`. TheTaaJ: `user/src/bin/heapswap.rs` (`heapswap zero`). Built from TheJat-WSL's design, `NNN-k92-objects-design-1.md`, with one change to it (Bugs, 1).*
+*Journal entry · MaK-WSL, 2026-12-24 (M6). On m6-1 (42959ce44, which holds k92-objects-design-1), TheKernel k92-objects-1 (9c5e7ca5) on m6-1's 1d317068. TheKernel: `kernel64/src/memory/paged.rs` (new, in the host-tested library: `Page`, `Pages`, `Entry`, `Touch`, `Fill`, `takes_out`), `kernel64/src/memory/mod.rs`, `kernel64/src/memory_object.rs` (`Paged` on `Pages`; `fill_zero` returns a `Fill`; `end_fill`), `kernel64/src/process.rs` (`paged_fault` takes `write`; `zero_page_out`; `take_out_paged`; the counters), `kernel64/scripts/heapswap-test.sh`. TheTaaJ: `user/src/bin/heapswap.rs` (`heapswap zero`). Built from TheJat-WSL's design, `1292-k92-objects-design-1.md`, with one change to it (Bugs, 1).*
 
 ## Why
 

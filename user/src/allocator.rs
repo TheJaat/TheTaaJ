@@ -488,7 +488,8 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
             }
         }
     });
-    // The mapping holds the piece (and swapd its copy): the handle is not
+    // The mapping holds the piece (swapd's copy does not: swap-restart-1,
+    // the piece goes with this program): the handle is not
     // needed again. Not registered: not used either - unless late, then
     // kept mapped until swapd says.
     let _ = crate::close(memory);
