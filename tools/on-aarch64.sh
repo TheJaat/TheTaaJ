@@ -13,7 +13,11 @@
 # TEST's arguments.
 #
 # A script finds its helpers next to itself ($(dirname "$0")), so it
-# finds the links. A test that boots through another script, or gives
+# finds the links. TEST may instead be a path to a script outside
+# SCRIPTS (one with a "/" in it, tools/scrub-test.sh): it is run where
+# it is, with TEST_SCRIPTS set to SHIM in its environment, and must
+# find qemu-boot.sh and its other helpers through $TEST_SCRIPTS
+# (k168-3). A test that boots through another script, or gives
 # QEMU the PC's devices (a VGA, AHCI, e1000), does not fit: it needs an
 # AArch64 part of its own (docs/tier1-tests.md says which).
 
@@ -25,7 +29,10 @@ TEST=$3
 shift 3
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-[ -f "$SCRIPTS/$TEST" ] || { echo "FAIL: no $TEST in $SCRIPTS" >&2; exit 1; }
+case $TEST in
+    */*) [ -f "$TEST" ] || { echo "FAIL: no $TEST" >&2; exit 1; } ;;
+    *) [ -f "$SCRIPTS/$TEST" ] || { echo "FAIL: no $TEST in $SCRIPTS" >&2; exit 1; } ;;
+esac
 mkdir -p "$SHIM"
 for f in "$SCRIPTS"/*; do
     name=$(basename "$f")
@@ -36,4 +43,13 @@ for f in "$SCRIPTS"/*; do
         ln -s "$f" "$SHIM/$name"
     fi
 done
-exec "$SHIM/$TEST" "$@"
+case $TEST in
+    # Exported first: an assignment in front of `exec` (a special
+    # built-in) need not reach the command's environment in POSIX sh.
+    */*)
+        TEST_SCRIPTS=$(cd "$SHIM" && pwd)
+        export TEST_SCRIPTS
+        exec "$TEST" "$@"
+        ;;
+    *) exec "$SHIM/$TEST" "$@" ;;
+esac
