@@ -245,6 +245,23 @@ eir = bytes([1, 6, 5, 4, 3, 2, 1, 1, 0, 0x40, 0x25, 0, 0, 0, 0xC0]) + bytes([5, 
 pieces = [adv(0, 0, k, ad1, -40), adv(4, 0, k, rsp, -41), bytes([3]) + eir]
 open(sys.argv[1] + "/keyboard", "wb").write(b"".join(bytes([len(p)]) + p for p in pieces))' "$2"
         ;;
+    net_tcp)
+        # net-tcp-fuzz-1: whole conversations, in the target's own steps
+        # (fuzz/src/bin/net_tcp.rs): accepted, data both ways, a segment
+        # past a gap then the gap filled, the peer's FIN and a close;
+        # connected with K35's options, data, a clock jump of 5 s (a
+        # retransmission) and a SACK; a connection reset.
+        python3 -I -c 'import sys
+d=sys.argv[1]
+seg=lambda flags,seq,ack,n,opt=b"\x00": bytes([0,flags])+seq.to_bytes(2,"big",signed=True)+ack.to_bytes(2,"big",signed=True)+b"\xff\xff"+bytes([n])+opt
+ack=0x10
+accept=bytes([1])+seg(ack,0,0,25)+bytes([2,4,1,10])+seg(ack,0,0,0)+seg(ack,200,0,10)+seg(ack,0,0,50)+bytes([2,20])+seg(ack|1,0,0,0)+bytes([5,4,0x10,0])
+open(d+"/accept","wb").write(accept)
+synack=seg(0x12,0,0,0,bytes([7,0x05,0xb4,7]))
+connect=bytes([2])+synack+seg(ack,0,0,25)+bytes([2,4,1,40,4,0x13,0x88])+seg(ack,-640,-320,0,bytes([0x10])+(-160).to_bytes(2,"big",signed=True)+(160).to_bytes(2,"big"))
+open(d+"/connect","wb").write(connect)
+open(d+"/reset","wb").write(bytes([1|4<<2])+seg(ack,0,0,8)+seg(0x04,0,0,0)+bytes([2,1,5]))' "$2"
+        ;;
     net_apps)
         # A reader's byte, then its payload: a DNS answer (id written by
         # the target) for example.com, A 93.184.216.34 by a pointer to
