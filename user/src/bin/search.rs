@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 39] = [
+const SETTINGS: [(&str, u8, u8); 41] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -83,6 +83,9 @@ const SETTINGS: [(&str, u8, u8); 39] = [
     ("keyboard pt", abi::display::LAYOUT, 10),
     ("keyboard ch", abi::display::LAYOUT, 11),
     ("keyboard ru", abi::display::LAYOUT, 12),
+    // k234-scripts-1's (K234), the same way.
+    ("keyboard gr", abi::display::LAYOUT, 13),
+    ("keyboard ua", abi::display::LAYOUT, 14),
     ("screen reader off", abi::display::READER, 0),
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),

@@ -93,7 +93,10 @@ impl Change {
 /// layouts-2 (K234): Colemak in the Keyboard row (7), and a row
 /// "Others" with Swiss German, Swedish, Finnish, Portuguese and Russian
 /// (11, 8, 9, 10, 12 - their places in `Layout::ALL`, ordered here as
-/// the buttons read).
+/// the buttons read). k234-scripts-1: Greek and Ukrainian at its end
+/// (13, 14) - seven buttons of 37 pixels (520 less the margins' 32, the
+/// label's 170 and seven gaps of 8, shared by seven), each name two
+/// characters of 12 pixels (24), so the window keeps its size.
 const ROWS: [(&str, &[(&str, u8, u8)]); 8] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
@@ -106,7 +109,7 @@ const ROWS: [(&str, &[(&str, u8, u8)]); 8] = [
     ),
     (
         "Others",
-        &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12)],
+        &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12), ("gr", abi::display::LAYOUT, 13), ("ua", abi::display::LAYOUT, 14)],
     ),
     ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
 ];
