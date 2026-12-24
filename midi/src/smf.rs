@@ -58,6 +58,10 @@ pub enum Kind {
     Program(u8, u8),
     /// The pitch bent: channel, -8192 to 8191 (0 none).
     Bend(u8, i16),
+    /// The channel's pressure (aftertouch): channel, 0-127 (k242-midi-3).
+    Pressure(u8, u8),
+    /// One key's pressure (polyphonic aftertouch): channel, key, 0-127.
+    KeyPressure(u8, u8, u8),
     /// A new tempo: microseconds a quarter note.
     Tempo(u32),
 }
@@ -340,13 +344,10 @@ fn track(body: &[u8], events: &mut Vec<Event>) -> Result<(), Error> {
                         0 => Some(Kind::Off(channel, a)),
                         velocity => Some(Kind::On(channel, a, velocity)),
                     },
-                    0xA0 => {
-                        reader.data()?; // a key's pressure: not played
-                        None
-                    }
+                    0xA0 => Some(Kind::KeyPressure(channel, a, reader.data()?)),
                     0xB0 => Some(Kind::Control(channel, a, reader.data()?)),
                     0xC0 => Some(Kind::Program(channel, a)),
-                    0xD0 => None, // the channel's pressure: not played
+                    0xD0 => Some(Kind::Pressure(channel, a)),
                     _ => {
                         let b = reader.data()?;
                         Some(Kind::Bend(channel, (i16::from(b) << 7 | i16::from(a)) - 8192))

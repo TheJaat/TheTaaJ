@@ -180,6 +180,7 @@ pub mod code {
 /// Endpoint types, for an endpoint context.
 pub mod ep {
     pub const ISOCH_OUT: u32 = 1;
+    pub const ISOCH_IN: u32 = 5;
     pub const BULK_OUT: u32 = 2;
     pub const CONTROL: u32 = 4;
     pub const INTERRUPT_IN: u32 = 7;
@@ -271,6 +272,14 @@ const ENDPOINT_RING_TRBS: usize = 32;
 /// endpoint page, 64 TRBs - a speaker has that one endpoint, and its
 /// packets come one an interval, many queued at once.
 pub const ISOCH_RING_TRBS: usize = layout::ENDPOINT_SPAN / 16;
+/// A speaker's feedback endpoint (k240-feedback-1): a ring of 16 TRBs
+/// after the isochronous OUT one's, and its four bytes in the endpoint
+/// page's buffer (unused by a speaker).
+pub const FEEDBACK_RING: usize = layout::ENDPOINT_SPAN;
+pub const FEEDBACK_RING_TRBS: usize = 16;
+pub const FEEDBACK_BUFFER: usize = layout::ENDPOINT_BUFFER;
+/// The bytes a feedback value is at most (16.16 in four).
+pub const FEEDBACK_BYTES: usize = 4;
 /// How long a command or a transfer may take: 1 s. A reset, 1 s too.
 pub const WAIT: u64 = 100;
 /// How long a bulk transfer may take: 10 s. A stick may stop to tidy
@@ -1442,32 +1451,75 @@ impl<B: Bus> Controller<B> {
     /// Endpoint command. Returns its DCI. Its ring is `ISOCH_RING_TRBS`
     /// long; `queue_isoch` fills it.
     pub fn configure_isoch_out(&mut self, slot: u8, address: u8, packet: u16, b_interval: u8) -> Result<u8, &'static str> {
+        self.configure_isoch(slot, (address, packet, b_interval), None).map(|(dci, _)| dci)
+    }
+
+    /// `configure_isoch_out`, and with it (k240-feedback-1) the
+    /// speaker's feedback endpoint if it has one - isochronous IN, its
+    /// address, largest packet and bInterval - in the same command.
+    /// Returns both DCIs (the feedback's 0 if none). Its ring is
+    /// `FEEDBACK_RING_TRBS` long; `queue_feedback` reads it.
+    pub fn configure_isoch(&mut self, slot: u8, out: (u8, u16, u8), feedback: Option<(u8, u16, u8)>) -> Result<(u8, u8), &'static str> {
         let Some(mut s) = self.slot(slot).copied() else { return Err("no such slot") };
+        let (address, packet, b_interval) = out;
         let dci = 2 * (address & 0x0F);
         if dci == 0 || address & 0x80 != 0 {
             return Err("not an OUT endpoint, or endpoint 0");
         }
-        let ring = Ring::new(layout::device(slot) + 3 * layout::PAGE + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
+        let in_dci = match feedback {
+            Some((a, _, _)) if a & 0x80 != 0 && a & 0x0F != 0 => 2 * (a & 0x0F) + 1,
+            Some(_) => return Err("a feedback endpoint that is not IN"),
+            None => 0,
+        };
+        let page = layout::device(slot) + 3 * layout::PAGE;
+        let ring = Ring::new(page + layout::ENDPOINT_RING, ISOCH_RING_TRBS);
+        let feedback_ring = Ring::new(page + FEEDBACK_RING, FEEDBACK_RING_TRBS);
         // Three places since bt-3 (a radio's event, ACL IN and ACL OUT);
-        // a speaker uses the first (night-b17's merge).
-        s.endpoints = [Some((dci, ring)), None, None];
-        s.last_dci = s.last_dci.max(dci);
+        // a speaker uses the first, and its feedback the second
+        // (night-b17's merge; k240-feedback-1).
+        s.endpoints = [Some((dci, ring)), (in_dci != 0).then_some((in_dci, feedback_ring)), None];
+        s.last_dci = s.last_dci.max(dci).max(in_dci);
         self.slots[usize::from(slot) - 1] = Some(s);
-        self.input_slot_and_ep0(slot, 0b1 | 1 << dci);
-        let ctx = self.input(slot, 1 + usize::from(dci));
-        let packet = u32::from(packet & 0x7FF);
-        self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
-        // No retries (an isochronous endpoint has none: CErr must be 0),
-        // the type, no bursts, the packet size.
-        self.dma.write32(ctx + 4, ep::ISOCH_OUT << 3 | packet << 16);
-        let dequeue = ring.dequeue_for_controller(&self.dma);
-        self.dma.write64(ctx + 8, dequeue);
-        // Average TRB length: a packet; the most one interval moves: one.
-        self.dma.write32(ctx + 16, packet | packet << 16);
+        let add = 0b1 | 1 << dci | if in_dci != 0 { 1 << in_dci } else { 0 };
+        self.input_slot_and_ep0(slot, add);
+        let mut endpoint = |dci: u8, kind: u32, packet: u16, b_interval: u8, ring: &Ring| {
+            let ctx = self.input(slot, 1 + usize::from(dci));
+            let packet = u32::from(packet & 0x7FF);
+            self.dma.write32(ctx, u32::from(isoch_interval(s.speed, b_interval)) << 16);
+            // No retries (an isochronous endpoint has none: CErr must be 0),
+            // the type, no bursts, the packet size.
+            self.dma.write32(ctx + 4, kind << 3 | packet << 16);
+            let dequeue = ring.dequeue_for_controller(&self.dma);
+            self.dma.write64(ctx + 8, dequeue);
+            // Average TRB length: a packet; the most one interval moves: one.
+            self.dma.write32(ctx + 16, packet | packet << 16);
+        };
+        endpoint(dci, ep::ISOCH_OUT, packet, b_interval, &ring);
+        if let Some((_, packet, b_interval)) = feedback.filter(|_| in_dci != 0) {
+            endpoint(in_dci, ep::ISOCH_IN, packet, b_interval, &feedback_ring);
+        }
         let input = self.dma.physical(self.input(slot, 0));
         self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
             .map_err(|_| "the controller would not configure the endpoint")?;
-        Ok(dci)
+        Ok((dci, in_dci))
+    }
+
+    /// Asks a speaker's feedback endpoint `dci` for its value once
+    /// (k240-feedback-1): one Isoch TRB of `length` bytes (3 or 4) into
+    /// the slot's feedback buffer, with an event. Returns the TRB's
+    /// address. `feedback` reads what came.
+    pub fn queue_feedback(&mut self, slot: u8, dci: u8, length: usize) -> Result<u64, Failure> {
+        let buffer = self.dma.physical(layout::device(slot) + 3 * layout::PAGE + FEEDBACK_BUFFER);
+        if dci & 1 == 0 {
+            return Err(Failure::Code(0));
+        }
+        self.queue_isoch(slot, dci, buffer, &[length.min(FEEDBACK_BYTES)])
+    }
+
+    /// The feedback value read into the slot's buffer, `length` bytes
+    /// of it (at most FEEDBACK_BYTES).
+    pub fn feedback(&self, slot: u8, length: usize) -> &[u8] {
+        self.dma.bytes(layout::device(slot) + 3 * layout::PAGE + FEEDBACK_BUFFER, length.min(FEEDBACK_BYTES))
     }
 
     /// Queues packets on isochronous endpoint `dci`: `lengths[n]` bytes
