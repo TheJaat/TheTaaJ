@@ -569,16 +569,18 @@ CRASHED_DRIVER = kbd
 # and screen in one (aarch64-keys-test empties both). see: waits for the
 # new terminal, so that what is typed next goes to its window.
 # Since term-4 with a second tab open (Ctrl+Shift+T), whose text is kept
-# too: the restarted terminal asks for a new shell for it and puts its
-# text back; Ctrl+Shift+W then closes it.
+# too: the restarted terminal puts its text back; Ctrl+Shift+W then
+# closes it. Since k271-crash-1 its shell is kept too (left with init,
+# taken back): the line typed in it after the crash is the same shell
+# process's as the one before (check-boot.sh compares them).
 TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ ctrl-pgup see:tab,1,of,2 \
                   d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
-                  ctrl-pgdn next:tab,2,of,2 ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
+                  ctrl-pgdn next:tab,2,of,2 e c h o spc s a m e spc s h e l l ret ~ ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
 EXPECT_SIZE     = ^(31 81|33 102)\s*$$
-EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\);\[term\] window [0-9]+: pane 1 closed;^after\s*$$
+EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
 # The shell's language (J82, libc/src/sh.rs at the keyboard): $(...)
 # and variables, a for loop, $? of a command not there, a wildcard, an
 # if, and Ctrl+C stopping a loop of builtins - none of which starts the

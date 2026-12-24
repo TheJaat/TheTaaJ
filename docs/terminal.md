@@ -266,11 +266,25 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   text alone before it), wrapped lines wrapped again where they were,
   wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
-  restarted terminal asks its first shell for a new shell for each, puts
-  each one's text back, then a line saying so, and the tabs as they
-  were. The other panes' **shells** do not survive: their screens and
-  keys were the crashed terminal's. Keeping them would need init to hold
-  every pane's channels, as it holds the first's.
+  restarted terminal puts each one's text back, and the tabs as they
+  were. Since k271-crash-1 the other panes' **shells** survive too, and
+  what runs in them: the terminal leaves a copy of each pane's screen
+  and keys with init, in its hold (K146, `grant hold` in
+  `term.service`, as the display leaves its windows), under "pane.N";
+  N is written beside the pane's text. A restarted terminal takes them
+  back and reads on: what the shell wrote meanwhile waits in its
+  channel, and the line discipline starts in its default mode, as the
+  first pane's (a program that wants raw keys asks again). The log
+  says `1 more panes were kept through the crash: 1 with their shells,
+  ...` and `pane 1 put back, its text kept (N bytes), its shell kept`.
+  A pane whose shell is not held (no hold, or init did not answer) gets
+  a new shell, asked of the first, with a line saying so, as before. A
+  shell left with init that no kept pane names (opened after the text
+  was last written down) gets a tab of its own.
+- **A pane closed** (Ctrl+Shift+W) or whose shell ended: its screen and
+  keys are closed, and init's copies let go of (k271-crash-1), so the
+  shell sees the hang-up and ends. If the terminal is given up on by
+  init (too many crashes), init lets them go, and the shells end.
 - **A pane's size changes** (the window resized, a split, a pane
   closed, a line moved, zoom): the terminal sends `\0resized\0` and
   the new columns and rows (`abi::stream::RESIZED`, winch-1) on that
