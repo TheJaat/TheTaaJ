@@ -78,7 +78,7 @@ use input::usb::{BootKeyboard, Repeat};
 use input::{evdev, terminal_bytes, Decoder};
 use protocols::bluetooth as proto;
 use protocols::bluetooth_admin as admin;
-use taaj::bonds_kept::Kept;
+use taaj::bonds_kept::Keeping;
 use taaj::{keys, println, Error, Handle};
 use usb::class::Place;
 
@@ -446,7 +446,7 @@ struct Bonds {
     le: [Option<Stored>; le::BONDS],
     classic: [Option<classic::Bond>; classic::BONDS],
     /// Across boots (bt-keyring-1): sealed by the keyring, in a file.
-    kept: Kept,
+    kept: Keeping,
 }
 
 fn bonds_text(bonds: &Bonds) -> String {
@@ -1950,7 +1950,7 @@ fn main() -> i64 {
     // The bonds, kept for the run across radios' drives, and across
     // boots (bt-keyring-1): read now if the ring is unlocked, else once
     // it is.
-    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Kept::new() };
+    let mut bonds = Bonds { le: [None; le::BONDS], classic: [None; classic::BONDS], kept: Keeping::new() };
     take_kept(&mut bonds, taaj::ticks());
     // Whatever usbbt knows, it announces again.
     let nonce = (taaj::ticks() as u32) | 1;
