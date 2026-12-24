@@ -62,6 +62,8 @@ All under the lock, alone, x86 under KVM, AArch64 under TCG, 2026-12-23 and 24, 
 | sysrq64, hang64, debug64 | `nmi_entry`, no injection | passed, passed, passed |
 | aarch64-libmake | rerun, all the fixes (none on its path) | passed, 5 min 33 s; only the self-test's own data aborts in the log |
 
+- **The nine failed parts again** (`make test64-again`, alone under the lock) on night-r2-1 4b84ac5f2 (TheKernel 37e4c7d), with every fix in this entry, the handle list's and wifi's tests (k218-sim-1's bugs 3-4) and TheJat-WSL's ipcparts-fix-1, 2026-12-24: **all passed** - aarch64-keys, aarch64-libmake, boot64, boot64-uefi, coverage (every crate at or above its floor), intremap64, ipcparts64, swap64 and sysrq64. With the full test's 321, round 2 has passed every part.
+
 ## Not done
 
 - **aarch64-libmake's crash** (Bugs, 4): two CPUs on one kernel stack, cause not found. It passed when run again (5 min 33 s, against the full test's hour of waits after the crash), so it is rare; with one log, nothing more could be told. The logs are kept with this entry's run (`test64-failed-logs/libmake.log*`). What to look at next: threads.rs's rules for giving a stack slot back (`reap`, `switched`, the leaving rule) and for a thread woken while it is still switching out, on AArch64 with 2 CPUs.
