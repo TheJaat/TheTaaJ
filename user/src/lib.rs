@@ -170,6 +170,31 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on s390x (K172, k172-1; no
+/// kernel for it yet, so this is the convention it will keep): `svc 0`,
+/// the number in r1 and the arguments in r2 to r7, the answer in r2 -
+/// Linux's registers on s390x (with `svc 0`, not the number in the
+/// instruction's byte, which holds only 0-255). As on the other CPUs,
+/// the kernel is to return every register but r2 as it found it (the
+/// condition code included), and errors are in the answer. r6 and r7
+/// are callee-saved in the s390x ABI: the compiler saves them around
+/// this asm itself, as they are named as inputs.
+#[cfg(target_arch = "s390x")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("svc 0",
+             in("r1") number,
+             inlateout("r2") a => result,
+             in("r3") b, in("r4") c, in("r5") d, in("r6") e, in("r7") f,
+             options(nostack));
+    }
+    result
+}
+
 pub fn exit(code: i64) -> ! {
     syscall(call::EXIT, code as u64, 0, 0);
     unreachable!("exit returned")

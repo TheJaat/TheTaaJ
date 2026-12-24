@@ -130,6 +130,17 @@ rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128
 [target.powerpc64le-unknown-none]
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/ppc64le", "-C", "link-arg=-Tuser/user.ld"]
 
+# s390x (K172, k172-1), asked for by name (`make user-s390x`): a target
+# of TheTaaJ's own, ../targets/s390x-unknown-none.json -
+# s390x-unknown-linux-gnu's spec with no OS (Rust's
+# s390x-unknown-none-softfloat is for kernels: soft float, static). Big
+# endian, z10, hard float, no vector facility. The link as PowerPC64's:
+# a static PIE, 4 KiB pages (s390x's only size but for 1 MiB large
+# pages), segments 64 KiB apart. Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden, as on PowerPC64.
+[target.s390x-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/s390x", "-C", "link-arg=-Tuser/user.ld"]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../Cargo.toml).
 [profile.dev]
