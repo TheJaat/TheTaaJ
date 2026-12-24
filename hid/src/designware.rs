@@ -107,6 +107,80 @@ pub fn scl_counts(clock_khz: u32, speed: Speed) -> (u32, u32) {
     (count(high_ns).saturating_sub(8).max(6), count(low_ns).saturating_sub(1).max(8))
 }
 
+/// The SCL high and low counts for both speeds, and the SDA hold time
+/// (None: the controller's own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub standard: (u32, u32),
+    pub fast: (u32, u32),
+    pub sda_hold: Option<u32>,
+}
+
+/// Intel's LPSS ("Serial IO") I2C controllers on PCI (i2c-hid-1): the
+/// DesignWare registers in BAR 0, and Intel's own after them.
+pub mod lpss {
+    /// Intel's.
+    pub const VENDOR: u16 = 0x8086;
+    /// The private registers, in BAR 0 after the DesignWare ones.
+    pub const PRIVATE: usize = 0x200;
+    /// Their reset register: the controller (bits 0-1) and its DMA (bit
+    /// 2) held in reset while 0 - as the firmware may leave it, and as
+    /// Linux's intel-lpss lets go of it before anything else.
+    pub const RESETS: usize = PRIVATE + 0x04;
+    pub const RESETS_RELEASED: u32 = 0b111;
+
+    /// The I2C functions by device ID, with the controller's input clock
+    /// where it is known for the chipset (as Linux's intel-lpss-pci
+    /// keeps it): Sunrise Point and Kaby Lake's PCH 120 MHz, Broxton's
+    /// 133 MHz, Cannon Point and Comet Lake's 216 MHz. The rest (Ice
+    /// Lake and later) are listed without one: their firmware gives the
+    /// counts (`FMCN`), or the highest clock here is assumed - the bus
+    /// then runs no faster than asked, only slower.
+    pub const DEVICES: &[(u16, Option<u32>)] = &[
+        // Sunrise Point-LP and -H, Kaby Lake-H.
+        (0x9d60, Some(120_000)), (0x9d61, Some(120_000)), (0x9d62, Some(120_000)), (0x9d63, Some(120_000)), (0x9d64, Some(120_000)), (0x9d65, Some(120_000)),
+        (0xa160, Some(120_000)), (0xa161, Some(120_000)), (0xa162, Some(120_000)),
+        (0xa2e0, Some(120_000)), (0xa2e1, Some(120_000)), (0xa2e2, Some(120_000)), (0xa2e3, Some(120_000)),
+        // Broxton.
+        (0x5aac, Some(133_000)), (0x5aae, Some(133_000)), (0x5ab0, Some(133_000)), (0x5ab2, Some(133_000)), (0x5ab4, Some(133_000)), (0x5ab6, Some(133_000)), (0x5ab8, Some(133_000)), (0x5aba, Some(133_000)),
+        // Cannon Point-LP and -H, Comet Lake-LP.
+        (0x9de8, Some(216_000)), (0x9de9, Some(216_000)), (0x9dea, Some(216_000)), (0x9deb, Some(216_000)), (0x9dc5, Some(216_000)), (0x9dc6, Some(216_000)),
+        (0xa368, Some(216_000)), (0xa369, Some(216_000)), (0xa36a, Some(216_000)), (0xa36b, Some(216_000)),
+        (0x02e8, Some(216_000)), (0x02e9, Some(216_000)), (0x02ea, Some(216_000)), (0x02eb, Some(216_000)), (0x02c5, Some(216_000)), (0x02c6, Some(216_000)),
+        // Ice Lake-LP, Tiger Lake-LP and -H, Alder Lake-P and -S, Meteor Lake-P.
+        (0x34e8, None), (0x34e9, None), (0x34ea, None), (0x34eb, None), (0x34c5, None), (0x34c6, None),
+        (0xa0e8, None), (0xa0e9, None), (0xa0ea, None), (0xa0eb, None), (0xa0c5, None), (0xa0c6, None),
+        (0x43e8, None), (0x43e9, None), (0x43ea, None), (0x43eb, None), (0x43ad, None), (0x43ae, None), (0x43d8, None),
+        (0x51e8, None), (0x51e9, None), (0x51ea, None), (0x51eb, None), (0x51c5, None), (0x51c6, None),
+        (0x7acc, None), (0x7acd, None), (0x7ace, None), (0x7acf, None), (0x7afc, None), (0x7afd, None),
+        (0x7e50, None), (0x7e51, None), (0x7e78, None), (0x7e79, None), (0x7e7a, None), (0x7e7b, None),
+    ];
+
+    /// Their device IDs alone, for the device table (devices::DRIVERS).
+    pub const IDS: [u16; DEVICES.len()] = {
+        let mut ids = [0; DEVICES.len()];
+        let mut n = 0;
+        while n < DEVICES.len() {
+            ids[n] = DEVICES[n].0;
+            n += 1;
+        }
+        ids
+    };
+
+    /// The highest input clock above: assumed where none is known.
+    pub const CLOCK_UNKNOWN_KHZ: u32 = 216_000;
+
+    /// Whether `device` is one of them.
+    pub fn is_i2c(device: u16) -> bool {
+        DEVICES.iter().any(|&(d, _)| d == device)
+    }
+
+    /// Its input clock in kHz: the chipset's, or CLOCK_UNKNOWN_KHZ.
+    pub fn clock_khz(device: u16) -> u32 {
+        DEVICES.iter().find(|&&(d, _)| d == device).and_then(|&(_, clock)| clock).unwrap_or(CLOCK_UNKNOWN_KHZ)
+    }
+}
+
 /// A DesignWare controller, set up as master.
 pub struct Controller<R: Registers> {
     pub registers: R,
@@ -118,7 +192,16 @@ impl<R: Registers> Controller<R> {
     /// Checks the controller is one, and sets it up: off, master at
     /// `speed`, its SCL counts from `clock_khz` (ACPI's or the chipset's:
     /// 100 MHz, 133 MHz, 216 MHz...), polled.
-    pub fn start(mut registers: R, clock_khz: u32, speed: Speed) -> Result<Controller<R>, &'static str> {
+    pub fn start(registers: R, clock_khz: u32, speed: Speed) -> Result<Controller<R>, &'static str> {
+        let counts = Counts { standard: scl_counts(clock_khz, Speed::Standard), fast: scl_counts(clock_khz, Speed::Fast), sda_hold: None };
+        Controller::start_counted(registers, counts, speed)
+    }
+
+    /// As `start`, with the SCL counts given (i2c-hid-1): the firmware's
+    /// own, from ACPI's `SSCN` and `FMCN` - what Linux takes over the
+    /// clock it would work them out from, since the board's rise and
+    /// fall times are in them.
+    pub fn start_counted(mut registers: R, counts: Counts, speed: Speed) -> Result<Controller<R>, &'static str> {
         if registers.read(reg::COMP_TYPE) != reg::DESIGNWARE {
             return Err("not a DesignWare I2C controller");
         }
@@ -130,12 +213,13 @@ impl<R: Registers> Controller<R> {
         let rx_depth = ((parameters >> 8) & 0xFF) + 1;
         let mut controller = Controller { registers, tx_depth, rx_depth };
         controller.disable()?;
-        let (high, low) = scl_counts(clock_khz, Speed::Standard);
-        controller.registers.write(reg::SS_SCL_HCNT, high);
-        controller.registers.write(reg::SS_SCL_LCNT, low);
-        let (high, low) = scl_counts(clock_khz, Speed::Fast);
-        controller.registers.write(reg::FS_SCL_HCNT, high);
-        controller.registers.write(reg::FS_SCL_LCNT, low);
+        controller.registers.write(reg::SS_SCL_HCNT, counts.standard.0);
+        controller.registers.write(reg::SS_SCL_LCNT, counts.standard.1);
+        controller.registers.write(reg::FS_SCL_HCNT, counts.fast.0);
+        controller.registers.write(reg::FS_SCL_LCNT, counts.fast.1);
+        if let Some(hold) = counts.sda_hold.filter(|&h| h != 0) {
+            controller.registers.write(reg::SDA_HOLD, hold);
+        }
         let speed = match speed {
             Speed::Standard => reg::CON_SPEED_STANDARD,
             Speed::Fast => reg::CON_SPEED_FAST,

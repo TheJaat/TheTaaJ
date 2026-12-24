@@ -1508,6 +1508,8 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 
 A test request, `display crash terminal`, makes `term` panic on purpose. init restarts it and the text comes back.
 
+**The other panes' shells outlive it too (k271-crash-1).** A terminal window can hold up to four shells in tabs and split panes (K271). The first pane's shell writes to the terminal's own channel, whose ends init keeps, so it never noticed a crash. The other panes' channels came to the terminal alone, so before k271-crash-1 they closed with it. Their shells saw the screen gone and ended, and the new terminal asked for new shells. Now the terminal leaves a copy of each pane's two channel ends with init, in its *hold*. This is the same mechanism (K146) the file service uses for its clients' open files and the display for its windows. The new terminal takes them back: the shell, and whatever program was running in it, goes on, and what it wrote meanwhile waits in the channel. A pane closed on purpose is forgotten in the hold too; otherwise init's copy would keep the shell's keys open, and the shell would never get its hang-up.
+
 ### Why this way
 
 Entries 175 and 176 give their reasons in prose; the rows are taken from there:

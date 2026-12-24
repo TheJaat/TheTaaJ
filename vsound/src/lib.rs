@@ -261,6 +261,13 @@ pub trait Transport {
     fn event(&mut self) -> Option<(u32, [u8; EVENT_SIZE])>;
     /// Waits a little: a tick, or until the device says something.
     fn pause(&mut self);
+    /// Whether the device says it will do nothing more until it is
+    /// reset (virtio's NEEDS_RESET, virtio-reset-2): asked only once it
+    /// has taken nothing for GONE_WRONG_AFTER, or a drain failed - its
+    /// status is a register read, an exit to the hypervisor on a VM.
+    fn gone_wrong(&mut self) -> bool {
+        false
+    }
     /// The time, in ticks (100 a second).
     fn ticks(&mut self) -> u64;
 }
@@ -336,6 +343,14 @@ pub const RATE_MAX: u32 = 192_000;
 pub const DRAIN_WAIT: u64 = 200;
 /// How long a stop waits for the buffers to come back, in ticks.
 pub const STOP_WAIT: u64 = 100;
+/// How long `feed_all` waits with nothing taken and nothing given back
+/// before it gives up (virtio-reset-2): as a drain, PERIODS periods are
+/// 40 ms, and a device that has played none of them in 2 s will not.
+pub const FEED_WAIT: u64 = 200;
+/// How long `feed_all` waits with nothing taken before it asks the
+/// device whether it has gone wrong (`Transport::gone_wrong`), and how
+/// often after: a second.
+pub const GONE_WRONG_AFTER: u64 = 100;
 
 /// Why a request was not done - as `abi::audio` answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +363,9 @@ pub enum Failure {
     Device,
     /// No input stream.
     NoInput,
+    /// The device says it needs a reset (virtio-reset-2): it will do
+    /// nothing more, so the driver ends and is started afresh.
+    Broken,
 }
 
 /// A stream being played.
@@ -531,6 +549,43 @@ impl<T: Transport> Sound<T> {
         taken
     }
 
+    /// Takes all of `samples`, waiting for the device to give buffers
+    /// back as it plays (what paces the audio service, K239) - in bounded
+    /// time (virtio-reset-2): until then this waited for ever on a device
+    /// that had stopped, and its client with it. With nothing taken and
+    /// nothing given back for GONE_WRONG_AFTER the device is asked
+    /// whether it has gone wrong (Broken), and then that often; after
+    /// FEED_WAIT it is given up on (Device). A buffer given back with a
+    /// status that is not OK ends it at once (Device), as `poll`.
+    pub fn feed_all(&mut self, samples: &[u8]) -> Result<(), Failure> {
+        let mut done = 0;
+        let mut since = self.transport.ticks();
+        let mut asked = since;
+        loop {
+            let before = (done, self.played);
+            done += self.feed(&samples[done..]);
+            self.poll()?;
+            if done >= samples.len() {
+                return Ok(());
+            }
+            let now = self.transport.ticks();
+            if (done, self.played) != before {
+                (since, asked) = (now, now);
+            } else {
+                if now.saturating_sub(asked) >= GONE_WRONG_AFTER {
+                    asked = now;
+                    if self.transport.gone_wrong() {
+                        return Err(Failure::Broken);
+                    }
+                }
+                if now.saturating_sub(since) >= FEED_WAIT {
+                    return Err(Failure::Device);
+                }
+            }
+            self.transport.pause();
+        }
+    }
+
     fn begin_now(&mut self) {
         let Some(out) = self.out.as_mut() else { return };
         if out.started {
@@ -622,7 +677,14 @@ impl<T: Transport> Sound<T> {
         }
         let drained = self.pending() == 0;
         self.stop();
-        if drained && !failed { Ok(()) } else { Err(Failure::Device) }
+        // Asked only when it failed (virtio-reset-2): a register read.
+        if drained && !failed {
+            Ok(())
+        } else if self.transport.gone_wrong() {
+            Err(Failure::Broken)
+        } else {
+            Err(Failure::Device)
+        }
     }
 
     /// Stops at once: PCM_STOP (if started), PCM_RELEASE - the device

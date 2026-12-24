@@ -86,11 +86,37 @@ seed() { # seed TARGET DIR
         done
         printf '\\w+\0\200\205\206\207 \211\214\215 \377' > "$2/seed-$n"
         ;;
+    terminal)
+        # What programs write to a terminal (k270-scrollback-1): the
+        # first byte a grid's size, then steps of (kind | length << 3,
+        # bytes) - colours of every kind, the cursor moved, regions, the
+        # alternate screen, wide and combining characters, OSC strings, a
+        # resize between, a search - for the fuzzer to start from.
+        python3 -I - "$2" <<'TERM' 2>/dev/null
+import sys
+def steps(*parts):
+    out = bytearray([0x93])
+    for kind, data in parts:
+        while data:
+            piece, data = data[:31], data[31:]
+            out += bytes([kind | len(piece) << 3]) + piece
+    return bytes(out)
+w = lambda s: (0, s.encode())
+open(sys.argv[1] + "/colours", "wb").write(steps(w("\x1b[31mred\x1b[0m \x1b[38;5;208mo\x1b[48;2;1;2;3mrgb\x1b[1;3;4;7mstyle\x1b[m\r\n" * 6), (4, bytes([20, 5])), w("x" * 90), (5, b"red")))
+open(sys.argv[1] + "/screen", "wb").write(steps(w("\x1b[2J\x1b[H\x1b[3;10r\x1b[5;5Hab\x1b[2K\x1b[?1049h\x1b[10;1Hfull\x1b7\x1b[?6h\x1b[2;2H\x1b8\x1b[?1049l\x1b[6n\x1b[c\x1b[3 q"), (6, b"")))
+open(sys.argv[1] + "/text", "wb").write(steps(w("e\u0301 \u4e2d\u6587 \u0928\u092e\u0938\u094d\u0924\u0947 \x1b]0;title\x07\x1b]8;;http://x/\x1b\\link\x1b]8;;\x1b\\ \x1b]7;file:///tmp\x07\t\x1bH\x1b[g\r\n" * 4), (4, bytes([7, 3])), (4, bytes([200, 60])), (7, bytes([1, 2, 3, 4, 5]))))
+TERM
+        ;;
     avi)
         # Films the video player's test makes (video-1): with sound and
         # an index, and without either - small, so the fuzzer is quick.
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
+        ;;
+    mp4)
+        # The aac crate's MP4 test files: plain, gapless (moov first,
+        # an edit list) and fragmented (k238-fmp4-1: moofs after moov).
+        cp "$ROOT"/aac/testdata/*.m4a "$2"/ 2>/dev/null
         ;;
     flac)
         # The FLAC decoder's test files (K238): every subframe type,
@@ -119,6 +145,57 @@ wav("float64", 3, 64, 1, False)
 wav("alaw", 6, 8, 1, False)
 wav("mulaw", 7, 8, 1, True)
 WAV
+        ;;
+    aml_eval)
+        # aml-fuzz-1: every fake-ssdt table in devices/testdata (batteries,
+        # C/P/T-states, an EC, a lid, thermal zones, device power) and
+        # QEMU's DSDT shape from acpi_aml.
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
+    acpi_battery)
+        # battery-trip-1: fake-ssdt's batteries - one that notifies at
+        # its trip (devices/testdata), one discharging, one charging.
+        for t in ssdt-battery-trip ssdt-battery-discharging ssdt-battery-charging; do
+            cp "$ROOT/devices/testdata/$t.aml" "$2/$t"
+        done
+        ;;
+    i2c_hid)
+        # i2c-hid-1: fake-ssdt's touchpad under its I2C controller.
+        cp "$ROOT/devices/testdata/ssdt-touchpad.aml" "$2/ssdt-touchpad"
+        ;;
+    touchpad)
+        # i2c-hid-1: a precision touchpad's descriptor (two fingers, the
+        # count and the button, report 1) with Microsoft's Device
+        # Configuration (Input Mode, report 3), padded to whole 16-byte
+        # steps with harmless globals; then two reports, one finger
+        # moving, and an empty one (lifted).
+        python3 -I -c '
+import sys
+finger = bytes.fromhex("050d0922a102150025017501950109478102094281029506810375089501250509518102050175102 6ff0f0930810226ff07093181 02c0".replace(" ", ""))
+pad = bytes.fromhex("050d0905a1018501") + finger + finger + bytes.fromhex("050d0954257f950175088102050909012501750195018102950781 03c0".replace(" ", ""))
+config = bytes.fromhex("050d090ea101850309 22a1020952150025 0a75089501b102c00922a10009570958750195022501b1029506b103c0c0".replace(" ", ""))
+d = pad + config
+d += b"\x34" * ((-len(d)) % 16)
+def piece(r):
+    return bytes([len(r)]) + r
+def report(x, touching):
+    one = bytes([0b11 if touching else 0b01, 3]) + x.to_bytes(2, "little") + (500).to_bytes(2, "little")
+    return bytes([1]) + one + bytes(6) + bytes([1 if touching else 0, 0])
+data = bytes([len(d) // 16]) + d + piece(report(1000, True)) + piece(report(1100, True)) + piece(report(1100, False))
+open(sys.argv[1] + "/pad", "wb").write(data)' "$2"
+        ;;
+    throttle_table)
+        # tstates-apply-1: fake-ssdt's _TSS (100, 75, 50, 25 % in
+        # eighths) on an Intel CPU with clock modulation, _TPC 1; and
+        # sixteenths with the extended duty cycle, _TPC 2.
+        python3 -I -c '
+import struct, sys
+def table(first, states):
+    return bytes([first]) + b"".join(struct.pack("<IIII", p, c, 5, 1000) for p, c in states)
+open(sys.argv[1] + "/eighths", "wb").write(table(0x13, [(100, 0), (75, 0x1C), (50, 0x18), (25, 0x14)]))
+open(sys.argv[1] + "/sixteenths", "wb").write(table(0x27, [(100, 0), (93, 0x1F), (50, 0x18), (6, 0x11)]))' "$2"
         ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
@@ -366,8 +443,185 @@ assert len(d) == 64
 reports = bytes([8, 0x02, 0, 0x04, 0, 0, 0, 0, 0, 8, 0, 0, 1, 1, 1, 1, 1, 1])
 open(sys.argv[1] + "/keyboard", "wb").write(bytes([4]) + d + reports)' "$2"
         ;;
+    midi)
+        # k242-midi-3: a song using what the synthesizer plays - a
+        # program, RPN 0 and 2, the wheel, both pressures, the reverb
+        # send, the pedal, a bend, a drum - in running status too.
+        python3 -I -c '
+import sys
+events = bytes([0, 0xC0, 72, 0, 0xB0, 101, 0, 0, 100, 0, 0, 6, 12, 0, 91, 100, 0, 1, 64, 0, 64, 127,
+                0, 0x90, 69, 100, 0, 72, 90, 10, 0xD0, 80, 10, 0xA0, 69, 60, 20, 0xE0, 0, 0x60,
+                0, 0x99, 36, 120, 0x60, 0x80, 69, 0, 0, 72, 0, 0, 0xB0, 64, 0, 0, 121, 0, 0, 0xFF, 0x2F, 0])
+song = b"MThd" + (6).to_bytes(4, "big") + bytes([0, 0, 0, 1, 0, 96]) + b"MTrk" + len(events).to_bytes(4, "big") + events
+open(sys.argv[1] + "/controls.mid", "wb").write(song)' "$2"
+        ;;
+    net_tcp)
+        # net-tcp-fuzz-1: whole conversations, in the target's own steps
+        # (fuzz/src/bin/net_tcp.rs): accepted, data both ways, a segment
+        # past a gap then the gap filled, the peer's FIN and a close;
+        # connected with K35's options, data, a clock jump of 5 s (a
+        # retransmission) and a SACK; a connection reset.
+        python3 -I -c 'import sys
+d=sys.argv[1]
+seg=lambda flags,seq,ack,n,opt=b"\x00": bytes([0,flags])+seq.to_bytes(2,"big",signed=True)+ack.to_bytes(2,"big",signed=True)+b"\xff\xff"+bytes([n])+opt
+ack=0x10
+accept=bytes([1])+seg(ack,0,0,25)+bytes([2,4,1,10])+seg(ack,0,0,0)+seg(ack,200,0,10)+seg(ack,0,0,50)+bytes([2,20])+seg(ack|1,0,0,0)+bytes([5,4,0x10,0])
+open(d+"/accept","wb").write(accept)
+synack=seg(0x12,0,0,0,bytes([7,0x05,0xb4,7]))
+connect=bytes([2])+synack+seg(ack,0,0,25)+bytes([2,4,1,40,4,0x13,0x88])+seg(ack,-640,-320,0,bytes([0x10])+(-160).to_bytes(2,"big",signed=True)+(160).to_bytes(2,"big"))
+open(d+"/connect","wb").write(connect)
+open(d+"/reset","wb").write(bytes([1|4<<2])+seg(ack,0,0,8)+seg(0x04,0,0,0)+bytes([2,1,5]))' "$2"
+        ;;
+    net_apps)
+        # A reader's byte, then its payload: a DNS answer (id written by
+        # the target) for example.com, A 93.184.216.34 by a pointer to
+        # the question; a DHCP offer (xid and address written by the
+        # target) with options 53, 54, 1, 3, 6, 42, 51; an NTP answer of
+        # stratum 2; a hosts file.
+        python3 -I -c 'import sys,struct
+d=sys.argv[1]
+q=b"\x07example\x03com\x00"+struct.pack(">HH",1,1)
+dns=struct.pack(">HHHHHH",0,0x8180,1,1,0,0)+q+b"\xc0\x0c"+struct.pack(">HHIH",1,1,300,4)+bytes([93,184,216,34])
+off=bytearray(240); off[0]=2; off[1]=1; off[2]=6; off[16:20]=bytes([10,0,2,15]); off[236:240]=bytes([99,130,83,99])
+opts=bytes([53,1,2,54,4,10,0,2,2,1,4,255,255,255,0,3,4,10,0,2,2,6,4,10,0,2,3,42,4,10,0,2,2,51,4,0,0,14,16,255])
+ntp=bytes([0x24,2,6,0xEC])+bytes(8)+b"GPS\x00"+struct.pack(">QQQQ",0xEB0000000,0xEB0000001,0xEB0000002,0xEB0000003)
+open(d+"/dns","wb").write(b"\x00"+dns)
+open(d+"/dhcp","wb").write(b"\x01"+bytes(off)+opts)
+open(d+"/ntp","wb").write(b"\x02"+ntp)
+open(d+"/hosts","wb").write(b"\x03127.0.0.1 localhost loop\n::1 localhost\n# c\n10.0.2.2 gw example\n")' "$2"
+        ;;
     http)
         printf 'GET /index.html HTTP/1.1\r\nHost: 10.0.2.15\r\nContent-Length: 0\r\n\r\n' > "$2/get"
+        ;;
+    usb_audio)
+        # k240-uac2-1: QEMU's usb-audio (UAC1) with a 10.14 feedback
+        # value after it, and a UAC2 DAC (a clock 0x29, two settings,
+        # feedback) with its clock's RANGE answer - the configuration
+        # padded to a multiple of 4, its length/4 the first byte.
+        python3 -I -c '
+import struct, sys
+def total(c):
+    c[2:4] = struct.pack("<H", len(c)); return bytes(c)
+def seed(name, config, answer, high):
+    config = config + bytes(-len(config) % 4)
+    open(sys.argv[1] + "/" + name, "wb").write(bytes([len(config) // 4 | (0x80 if high else 0)]) + config + answer)
+q = [9, 2, 0, 0, 2, 1, 0, 0xC0, 0x32, 9, 4, 0, 0, 0, 1, 1, 0, 0, 9, 0x24, 1, 0, 1, 0x27, 0, 1, 1,
+     12, 0x24, 2, 1, 1, 1, 0, 2, 3, 0, 0, 0, 9, 0x24, 6, 2, 1, 1, 3, 0, 0, 9, 0x24, 3, 3, 1, 3, 0, 2, 0,
+     9, 4, 1, 0, 0, 1, 2, 0, 0, 9, 4, 1, 1, 1, 1, 2, 0, 0, 7, 0x24, 1, 1, 1, 1, 0,
+     11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0, 9, 5, 1, 9, 0xC0, 0, 1, 0, 0, 7, 0x25, 1, 0, 0, 0, 0]
+seed("uac1", total(q), bytes([0, 0, 0x0C]), False)
+d = [9, 2, 0, 0, 2, 1, 0, 0x80, 50, 8, 0x0B, 0, 2, 1, 0, 0x20, 0, 9, 4, 0, 0, 0, 1, 1, 0x20, 0,
+     9, 0x24, 1, 0, 2, 8, 0x40, 0, 0, 8, 0x24, 0x0A, 0x29, 3, 7, 0, 0,
+     17, 0x24, 2, 2, 1, 1, 0, 0x29, 2, 3, 0, 0, 0, 0, 0, 0, 0,
+     12, 0x24, 3, 4, 1, 3, 0, 2, 0x29, 0, 0, 0, 9, 4, 1, 0, 0, 1, 2, 0x20, 0]
+for alt, sub, bits, packet in [(1, 4, 24, 64), (2, 2, 16, 32)]:
+    d += [9, 4, 1, alt, 2, 1, 2, 0x20, 0, 16, 0x24, 1, 2, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,
+          6, 0x24, 2, 1, sub, bits, 7, 5, 1, 5, packet, 0, 1, 8, 0x25, 1, 0, 0, 0, 0, 0, 7, 5, 0x81, 0x11, 4, 0, 4]
+rng = struct.pack("<H", 3) + struct.pack("<9I", 44100, 44100, 0, 48000, 48000, 0, 88200, 192000, 88200)
+seed("uac2", total(d), rng, True)
+seed("uac2-feedback", total(d), struct.pack("<I", 6 << 16), True)' "$2"
+        ;;
+    audio_latency)
+        # k239-lead-1: a LATENCY answer as the driver writes it (playing,
+        # a 10 ms lead grown to 30, 2 underruns, 4-11 ms ahead, 8 on
+        # average, 97 pieces), and the last sound's with none measured.
+        python3 -I -c '
+import struct, sys
+open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
+open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
+        ;;
+    fat)
+        # The first byte picks the volume (FAT12, FAT16, FAT32, exFAT); no
+        # edits yet: each made volume mounted, walked and written as is.
+        for k in 0 1 2 3; do printf "\\$(printf %o $k)" > "$2/kind-$k"; done
+        ;;
+    ttf)
+        # fuzz-more-1: the small fonts the build carries - Latin with
+        # kerning, and Indic and Thai shaping tables; the big ones (CJK)
+        # would make every input as slow.
+        for f in DejaVuSans NotoSansGurmukhi-Regular NotoSansThai-Regular NotoSansTamil-Regular NotoSansDevanagari-Regular; do
+            cp "$ROOT"/fonts/$f.ttf "$ROOT"/fonts/disk/$f.ttf "$2"/ 2>/dev/null
+        done
+        ;;
+    tls)
+        # fuzz-more-1: a first byte to choose (fuzz/src/bin/tls.rs), then
+        # a ServerHello and a HelloRetryRequest for its client (0); a
+        # ClientHello for its server (1); the server's flight in the
+        # clear for it to seal (2); what comes after a handshake (3); the
+        # test chains and key files (4); extensions (5).
+        python3 -I - "$ROOT/tls/tests/certs" "$2" <<'TLS' 2>/dev/null
+import struct, sys
+certs, out = sys.argv[1], sys.argv[2]
+der = lambda name: open(f"{certs}/{name}", "rb").read()
+v8 = lambda b: bytes([len(b)]) + b
+v16 = lambda b: struct.pack(">H", len(b)) + b
+v24 = lambda b: struct.pack(">I", len(b))[1:] + b
+ext = lambda kind, data: struct.pack(">H", kind) + v16(data)
+msg = lambda kind, body: bytes([kind]) + v24(body)
+rec = lambda kind, body: bytes([kind, 3, 3]) + v16(body)
+pieces = lambda items: b"".join(bytes([len(p)]) + p for p in items)
+def write(name, data):
+    open(f"{out}/{name}", "wb").write(data)
+session = bytes((n * 37 + 11) & 0xFF for n in range(32, 64))
+share = bytes(range(1, 33))
+hello = msg(2, struct.pack(">H", 0x0303) + bytes([0x42]) * 32 + v8(session) + struct.pack(">HB", 0x1301, 0)
+            + v16(ext(43, b"\x03\x04") + ext(51, struct.pack(">H", 0x1D) + v16(share))))
+write("server-hello", bytes([0]) + pieces([rec(22, hello)]))
+retry_random = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+retry = msg(2, struct.pack(">H", 0x0303) + retry_random + v8(session) + struct.pack(">HB", 0x1301, 0)
+            + v16(ext(43, b"\x03\x04") + ext(51, struct.pack(">H", 0x17))))
+write("hello-retry", bytes([0]) + pieces([rec(22, retry), rec(21, b"\x02\x28")]))
+client_ext = (ext(0, v16(b"\x00" + v16(b"taaj.test"))) + ext(10, v16(struct.pack(">HH", 0x1D, 0x17)))
+              + ext(13, v16(struct.pack(">HHH", 0x0807, 0x0403, 0x0804))) + ext(43, v8(b"\x03\x04"))
+              + ext(51, v16(struct.pack(">H", 0x1D) + v16(share))))
+client_hello = msg(1, struct.pack(">H", 0x0303) + bytes(32) + v8(bytes(32)) + v16(struct.pack(">HH", 0x1301, 0x1303)) + v8(b"\x00") + v16(client_ext))
+record = rec(22, client_hello)
+write("client-hello", bytes([1]) + pieces([record[i:i + 200] for i in range(0, len(record), 200)]))
+chain = msg(11, v8(b"") + v24(b"".join(v24(der(n)) + v16(b"") for n in ("leaf.der", "intermediate.der"))))
+flight = msg(8, v16(b"")) + chain + msg(15, struct.pack(">H", 0x0807) + v16(bytes(64))) + msg(20, bytes(32))
+write("flight", bytes([2]) + pieces([bytes([22]) + flight[i:i + 250] for i in range(0, len(flight), 250)]))
+write("request", bytes([2]) + pieces([bytes([22]) + msg(8, v16(b"")) + msg(13, v8(b"") + v16(ext(13, v16(b"\x08\x07"))))]))
+after = [bytes([22]) + msg(4, bytes(8) + v8(b"n") + v16(b"ticket") + v16(b"")), bytes([22]) + msg(24, b"\x01"), bytes([23]) + b"hello", bytes([21, 1, 0])]
+write("connected", bytes([3]) + pieces(after))
+for name in ("leaf.der", "rsa-leaf.der", "ec-leaf.pk8.der", "ec-leaf.sec1.der", "leaf.pk8.der"):
+    write("one-" + name, bytes([4]) + der(name))
+for leaf, middle in (("leaf", "intermediate"), ("ec-leaf", "ec-intermediate"), ("rsa-leaf", "rsa-intermediate")):
+    write("chain-" + leaf, bytes([4]) + b"".join(v16(der(n + ".der")) for n in (leaf, middle)))
+write("extensions", bytes([5]) + v16(client_ext))
+TLS
+        ;;
+    pkg)
+        # fuzz-more-1: a first byte to choose (fuzz/src/bin/pkg.rs), then
+        # a package, an index and lists before the harness signs them;
+        # signature blocks naming the harness's fixed keys; the texts.
+        python3 -I - "$2" <<'PKG' 2>/dev/null
+import hashlib, struct, sys
+out = sys.argv[1]
+def write(name, data):
+    open(f"{out}/{name}", "wb").write(data)
+files = [(1, 0o755, b"bin/hello", b"\x7fELF hello"), (2, 0o755, b"share/hello", b""), (1, 0o644, b"share/hello/README", b"Hello.\n"), (3, 0o777, b"bin/hi", b"hello")]
+header = b"package hello\nversion 1.2.3\nsummary Says hello\nneeds libc 1.0.0\nneeds term\n"
+manifest = b"uses files\n"
+body = b"TAAJPKG1" + struct.pack("<I", len(header)) + header + struct.pack("<I", len(manifest)) + manifest + struct.pack("<I", len(files))
+for kind, mode, path, data in files:
+    body += bytes([kind]) + struct.pack("<HH", mode, len(path)) + path + struct.pack("<Q", len(data)) + (bytes(32) if kind == 2 else hashlib.sha256(data).digest())
+body += b"".join(data for _, _, _, data in files)
+write("package", bytes([0]) + body)
+digest = hashlib.sha256(body).hexdigest()
+index = f"TheTaaJ repository 1\nrepository main\nsequence 7\nexpires 1900000000\npackage hello 1.2.3 {len(body)} {digest}\nneeds libc 1.0.0\nneeds term\npackage libc 1.0.0 10 {'0' * 64}\n"
+write("index", bytes([1]) + index.encode())
+write("programs", bytes([2]) + f"TheTaaJ programs 1\nprogram cat 100 {'a' * 64}\nprogram ls 200 {'b' * 64}\n".encode())
+write("user-programs", bytes([2]) + f"TheTaaJ user programs 1 taaj\nprogram game 300 {'c' * 64} files=files.look,net\nprogram tool 4 {'d' * 64} -\n".encode())
+hybrid_id = b"TheTaaJ hybrid key 1\0"
+for name, version, algorithm, key_id in (("ed25519", 1, 1, hashlib.sha256(bytes([4] * 32)).digest()),
+                                         ("hybrid", 2, 2, hashlib.sha256(hybrid_id + bytes([6] * 32) + bytes([7] * 1952)).digest())):
+    tail = b"TSIG" + bytes([version, algorithm]) + key_id + bytes(range(64))
+    write("block-" + name, bytes([3]) + body + (bytes(3309) if version == 2 else b"") + tail)
+write("mldsa", bytes([4]) + bytes((n * 7) & 0xFF for n in range(3309)) + b"content")
+for n, text in enumerate([header, b"hello 1.2.3\nlibc 1.0.0\n", b"when 1700000000\nrepository main\nsequence 7\nsource https://pkg.taaj.test/main\nsnapshot pkg-update-7-1700000000\n",
+                          b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n", b"https://10.0.2.2:8443/repo", b"7 " + b"ab" * 32 + b"\n"]):
+    write(f"text-{n}", bytes([5]) + text)
+PKG
         ;;
     esac
 }

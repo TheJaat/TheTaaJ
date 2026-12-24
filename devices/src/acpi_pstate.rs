@@ -227,6 +227,35 @@ pub fn kernel_table(p: &PStates) -> Result<(Vec<u8>, u64), String> {
     Ok((table, limit))
 }
 
+/// The table THROTTLE_STATES takes (K157, tstates-apply-1): an entry per
+/// T-state (percent, control, latency, power), and `_TPC` as the state
+/// in force - or why the kernel is not handed them: a control register
+/// not the CPU's MSRs (System I/O, or no `_PTC` - the processor block's
+/// P_CNT, which is not read), too many states, a control value past 32
+/// bits. `_TPC` past the last state is the full clock (ignored, as
+/// `describe_tstates` says). Whether the CPU takes each value is the
+/// kernel's to check (kernel64::throttle).
+pub fn throttle_table(t: &TStates) -> Result<(Vec<u8>, u64), String> {
+    use abi::throttle::ENTRIES_MAX;
+    match t.registers {
+        Some((Register::FixedHardware, _)) => {}
+        Some((control, _)) => return Err(format!("control {} - not the kernel's to write", register_name(control))),
+        None => return Err(String::from("no _PTC: the processor block's register is not the kernel's to write")),
+    }
+    if t.states.len() > ENTRIES_MAX {
+        return Err(format!("{} states, more than the kernel takes ({ENTRIES_MAX})", t.states.len()));
+    }
+    let mut table = Vec::new();
+    for s in &t.states {
+        let control = u32::try_from(s.control).map_err(|_| format!("{}%: a control value past 32 bits", s.percent))?;
+        for word in [s.percent, control, s.latency_us, s.power_mw] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let limit = if (t.limit as usize) < t.states.len() { t.limit } else { 0 };
+    Ok((table, limit))
+}
+
 fn register_name(r: Register) -> String {
     match r {
         Register::FixedHardware => String::from("the CPU's MSRs"),
@@ -484,6 +513,22 @@ mod tests {
     }
 
     #[test]
+    fn the_t_states_are_read_from_the_table_and_handed_over() {
+        let mut aml = Interpreter::new();
+        aml.load(include_bytes!("../testdata/ssdt-tstates.aml"), &mut Nothing).unwrap();
+        let cpus = crate::acpi_cstate::processors(&mut aml, &mut Nothing);
+        let t = read_tstates(&mut aml, &cpus[0], &mut Nothing).unwrap().unwrap();
+        assert_eq!(t.registers, Some((Register::FixedHardware, Register::FixedHardware)));
+        assert_eq!(t.limit, 1);
+        assert_eq!(t.states.iter().map(|s| (s.percent, s.control)).collect::<Vec<_>>(), [(100, 0), (75, 0x1C), (50, 0x18), (25, 0x14)]);
+        assert_eq!(describe_tstates(&t), "100% 4000 mW, 75% 3000 mW, 50% 2000 mW, 25% 1000 mW (5 us); control the CPU's MSRs; _TPC 1: at most 75%");
+        let (table, limit) = throttle_table(&t).unwrap();
+        assert_eq!((table.len(), limit), (4 * abi::throttle::ENTRY_BYTES, 1));
+        assert_eq!(table[16..20], 75u32.to_le_bytes());
+        assert_eq!(table[20..24], 0x1Cu32.to_le_bytes());
+    }
+
+    #[test]
     fn what_is_not_a_pss_or_a_pct() {
         assert_eq!(parse_pss(&Object::Integer(1)), Err("_PSS is not a package"));
         assert_eq!(parse_pss(&Object::Package(vec![Object::Integer(1)])), Err("a P-state is not a package"));
@@ -571,6 +616,33 @@ mod tests {
         assert_eq!(none.cap_percent(), 100);
         assert_eq!(io.cap_percent(), 100);
         assert_eq!(TStates { limit: 2, ..io }.cap_percent(), 25);
+    }
+
+    #[test]
+    fn t_states_become_the_kernels_table() {
+        let msr = || generic(FIXED_HARDWARE, 0, 0);
+        let mut states = parse_tss(&Object::Package(vec![tstate(100, 5), tstate(50, 5), tstate(25, 3)])).unwrap();
+        states[1].control = 0x18;
+        states[2].control = 0x14;
+        let t = TStates { registers: Some(parse_ptc(&Object::Package(vec![msr(), msr()])).unwrap()), states, limit: 2 };
+        let (table, limit) = throttle_table(&t).unwrap();
+        assert_eq!(limit, 2);
+        assert_eq!(table.len(), 3 * abi::throttle::ENTRY_BYTES);
+        let word = |n: usize| u32::from_le_bytes(table[n * 4..n * 4 + 4].try_into().unwrap());
+        assert_eq!([word(4), word(5), word(6), word(7)], [50, 0x18, 5, 2000]);
+        assert_eq!([word(8), word(9)], [25, 0x14]);
+        assert_eq!(throttle_table(&TStates { limit: 3, ..t.clone() }).unwrap().1, 0, "_TPC past the last: the full clock");
+        assert_eq!(throttle_table(&TStates { registers: None, ..t.clone() }), Err(String::from("no _PTC: the processor block's register is not the kernel's to write")));
+        let io = Register::Io { port: 0x410, bits: 4 };
+        assert_eq!(throttle_table(&TStates { registers: Some((io, io)), ..t.clone() }), Err(String::from("control I/O 0x410 (4 bits) - not the kernel's to write")));
+        let mut wide = t.clone();
+        wide.states[1].control = 1 << 32;
+        assert_eq!(throttle_table(&wide), Err(String::from("50%: a control value past 32 bits")));
+        let mut many = t.clone();
+        many.states = vec![many.states[0].clone(); abi::throttle::ENTRIES_MAX + 1];
+        assert_eq!(throttle_table(&many), Err(format!("{} states, more than the kernel takes ({})", abi::throttle::ENTRIES_MAX + 1, abi::throttle::ENTRIES_MAX)));
+        many.states.pop();
+        assert!(throttle_table(&many).is_ok(), "ENTRIES_MAX exactly");
     }
 
     #[test]

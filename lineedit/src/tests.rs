@@ -1136,3 +1136,120 @@ fn a_resize_to_0_is_80() {
     assert!(!resized(&mut t, 0).is_empty());
     assert_eq!(t.editor.columns, 80);
 }
+
+/// The shell's part (k268-paths-1): `paths_wanted` answered from `files`
+/// (a path and what it names; anything else missing), as the shell does
+/// after each batch of keys. The words asked, for the test to look at.
+fn answer_paths(e: &mut Editor, g: &mut console::Grid, files: &[(&str, PathKind)]) -> Vec<String> {
+    let wanted = e.paths_wanted();
+    let answers = wanted.iter().map(|w| (w.clone(), files.iter().find(|(p, _)| p == w).map_or(PathKind::Missing, |&(_, k)| k))).collect();
+    let mut out = Vec::new();
+    e.set_paths(answers, &mut out);
+    g.write_all(&out, &mut |_| {});
+    wanted
+}
+
+#[test]
+fn a_path_typed_is_coloured_by_what_it_names() {
+    // k268-paths-1, K268's "a command's own errors (a path that does not
+    // exist)", as fish shows them.
+    use console::Colour::Index;
+    let files = [("/bin/ls", PathKind::File), ("/docs", PathKind::Directory), ("notes.txt", PathKind::File)];
+    let mut g = grid(60);
+    let mut e = coloured(&mut g, "> ", &["cat", "echo"], "");
+    // A command named by a path: green until the shell says, then by
+    // what it is - a file green, missing or a directory red.
+    type_on(&mut e, &mut g, b"/bin/nope");
+    assert_eq!(colour(&g, 2, 0), Index(2), "not looked at yet: taken to be one");
+    assert_eq!(answer_paths(&mut e, &mut g, &files), ["/bin/nope"]);
+    assert_eq!((row_of(&g, 0).as_str(), colour(&g, 2, 0), colour(&g, 10, 0)), ("> /bin/nope", Index(1), Index(1)));
+    let mut g = grid(60);
+    let mut e = coloured(&mut g, "> ", &["cat", "echo"], "");
+    type_on(&mut e, &mut g, b"/bin/ls /docs; /docs");
+    answer_paths(&mut e, &mut g, &files);
+    assert_eq!(colour(&g, 2, 0), Index(2), "a file: green");
+    assert_eq!(colour(&g, 17, 0), Index(1), "a directory as a command: red");
+    // An argument there is: underlined; one that is not, and options,
+    // patterns, `~`, `$`'s and quoted words: as before, never asked.
+    let mut g = grid(60);
+    let mut e = coloured(&mut g, "> ", &["cat", "echo"], "");
+    type_on(&mut e, &mut g, b"cat -n notes.txt new *.rs ~/x $HOME 'notes.txt' >/docs");
+    let asked = answer_paths(&mut e, &mut g, &files);
+    assert_eq!(asked, ["notes.txt", "new", "/docs"]);
+    let underlined = |g: &console::Grid, column: usize| g.attr(column, 0).underline();
+    let line = row_of(&g, 0);
+    let at = |word: &str| line.find(word).unwrap();
+    assert!((at("notes.txt")..at("notes.txt") + 9).all(|c| underlined(&g, c)), "{line}");
+    assert!(!underlined(&g, at("notes.txt") + 9), "the blank after it plain");
+    assert!(!underlined(&g, at("new")) && !underlined(&g, at("-n")) && !underlined(&g, at("*.rs")) && !underlined(&g, at("~/x")));
+    assert!(!underlined(&g, at("'notes")) && colour(&g, at("'notes"), 0) == Index(3), "a quoted one keeps its yellow");
+    assert!(underlined(&g, at("/docs")), "a redirection's file too");
+    assert_eq!(colour(&g, at("/docs"), 0), console::Colour::Default, "underlined, not coloured");
+    assert_eq!(colour(&g, 2, 0), Index(2), "cat still green");
+    // Answered once: the next batch asks nothing more.
+    assert!(e.paths_wanted().is_empty());
+    // A new line forgets: what the last command made is looked at again.
+    e.begin("> ", 60);
+    type_on(&mut e, &mut g, b"cat notes.txt");
+    assert_eq!(e.paths_wanted(), ["notes.txt"]);
+}
+
+#[test]
+fn the_paths_asked_and_kept_are_bounded() {
+    // k268-paths-1: a pasted line of many names asks PATHS_ASKED_MAX at
+    // a time, each once; PATHS_KEPT_MAX answers are kept, and never one
+    // for a word too long.
+    let mut g = grid(80);
+    let mut e = coloured(&mut g, "> ", &["echo"], "");
+    let words: Vec<String> = (0..50).map(|i| alloc::format!("w{i}")).collect();
+    type_on(&mut e, &mut g, alloc::format!("echo {}", words.join(" ")).as_bytes());
+    let mut asked: Vec<String> = Vec::new();
+    // Bounded: an editor that asked an answered word again would loop
+    // here for ever, growing `asked` until the machine ran out of
+    // memory (Bugs 4) - it must fail instead.
+    for batch in 0.. {
+        assert!(batch <= words.len().div_ceil(PATHS_ASKED_MAX), "still asking after every word was answered: {asked:?}");
+        let wanted = answer_paths(&mut e, &mut g, &[]);
+        assert!(wanted.len() <= PATHS_ASKED_MAX);
+        if wanted.is_empty() {
+            break;
+        }
+        asked.extend(wanted);
+    }
+    assert_eq!(asked, words, "every one, once, in the line's order");
+    let mut out = Vec::new();
+    e.set_paths((0..100).map(|i| (alloc::format!("k{i}"), PathKind::File)).collect(), &mut out);
+    assert_eq!(e.paths.len(), PATHS_KEPT_MAX);
+    assert_eq!(e.path_kind("k99"), Some(PathKind::File), "the newest kept");
+    assert_eq!(e.path_kind("k0"), None, "the oldest forgotten");
+    e.set_paths(alloc::vec![("x".repeat(PATH_WORD_MAX + 1), PathKind::File), (String::new(), PathKind::File)], &mut out);
+    assert_eq!(e.path_kind(&"x".repeat(PATH_WORD_MAX + 1)), None);
+    assert_eq!(e.path_kind(""), None);
+    // An answer given again replaces the first, not kept twice.
+    e.set_paths(alloc::vec![("k99".into(), PathKind::Missing)], &mut out);
+    assert_eq!((e.path_kind("k99"), e.paths.iter().filter(|(p, _)| p == "k99").count()), (Some(PathKind::Missing), 1));
+    assert!(!may_be_path(&"x".repeat(PATH_WORD_MAX + 1)) && may_be_path(&"x".repeat(PATH_WORD_MAX)));
+    assert!(!may_be_path("a\x01b") && !may_be_path("") && !may_be_path("a?") && !may_be_path("[ab]"));
+    // Off without the colours, and while searching the history.
+    let mut e = Editor::new();
+    e.begin("> ", 80);
+    type_on(&mut e, &mut g, b"cat notes.txt");
+    assert!(e.paths_wanted().is_empty());
+    let mut e = coloured(&mut g, "> ", &["cat"], "cat notes.txt\n");
+    type_on(&mut e, &mut g, b"cat new");
+    assert_eq!(e.paths_wanted(), ["new"], "asked before the search");
+    type_on(&mut e, &mut g, b"\x12cat");
+    assert!(e.paths_wanted().is_empty());
+}
+
+#[test]
+fn an_underline_never_runs_into_a_colour() {
+    // k268-paths-1: SGR 4 is an attribute; between it and a colour the
+    // style goes through plain, both ways.
+    let mut out = Vec::new();
+    push_styled(&mut out, &['a', 'b', 'c'], &[KNOWN, PATH, STRING]);
+    assert_eq!(out, b"\x1b[32ma\x1b[0m\x1b[4mb\x1b[0m\x1b[33mc\x1b[0m");
+    let mut out = Vec::new();
+    push_styled(&mut out, &['a', 'b'], &[KNOWN, UNKNOWN]);
+    assert_eq!(out, b"\x1b[32ma\x1b[31mb\x1b[0m", "colours as before");
+}

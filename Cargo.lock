@@ -61,6 +61,7 @@ dependencies = [
  "aml",
  "e1000",
  "hda",
+ "hid",
  "nvme",
  "rtl8168",
  "sdhci",
@@ -295,6 +296,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "swapkeep"
+version = "0.1.0"
+
+[[package]]
 name = "syslog"
 version = "0.1.0"
 
@@ -397,6 +402,7 @@ dependencies = [
  "servicefile",
  "speech",
  "ssh",
+ "swapkeep",
  "syslog",
  "taajfs",
  "tls",

@@ -434,6 +434,12 @@ impl<D: Sectors> Volume<D> {
 
     /// The `index`th cluster of the chain from `first`.
     fn nth_cluster(&mut self, first: u32, index: u32) -> Result<u32, Error> {
+        // The first cluster is the directory entry's, as written: checked
+        // as `chain` checks it (fat-fuzz-1: 0 or 1 underflowed
+        // `cluster_sector`, and one past the end read outside the data).
+        if !self.valid_cluster(first) {
+            return Err(Error::Corrupt("a first cluster outside the volume"));
+        }
         let (mut at, mut cluster) = match self.walked {
             Some((f, i, c)) if f == first && i <= index => (i, c),
             _ => (0, first),
@@ -1586,6 +1592,25 @@ mod tests {
             if let Ok(entry) = v.find("new") {
                 assert!(entry.size == 3000 && contents(&mut v, "new") == vec![b'm'; 3000], "cut {cut}");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_whose_first_cluster_is_outside_the_volume_is_corrupt_not_a_panic() {
+        // fat-fuzz-1: a directory entry's first cluster of 0 or 1 (with a
+        // size) underflowed `cluster_sector`; one past the last cluster
+        // read outside the data area.
+        for bad in [0u16, 1, 0xFF0] {
+            let mut v = volume(4000, Kind::Fat12);
+            v.write("A", 0, b"0123456789").unwrap();
+            let root = v.layout.root_start as usize * SECTOR;
+            let mut disk = v.into_device();
+            let at = (0..16).map(|n| root + n * 32).find(|&at| &disk.bytes[at..at + 11] == b"A          ").expect("its entry");
+            disk.bytes[at + 26..at + 28].copy_from_slice(&bad.to_le_bytes());
+            let mut v = Volume::mount(disk).unwrap();
+            let mut out = [0u8; 10];
+            assert!(matches!(v.read("A", 0, &mut out), Err(Error::Corrupt(_))), "first cluster {bad}");
+            assert!(matches!(v.write("A", 2, b"xy"), Err(Error::Corrupt(_))), "first cluster {bad}");
         }
     }
 }
