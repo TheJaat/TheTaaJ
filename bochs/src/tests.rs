@@ -148,3 +148,28 @@ fn the_modes_offered_with_and_without_the_monitors_edid() {
     // Setting a mode does not need it to be in the list.
     assert!(dispi.set(1280, 720).is_ok());
 }
+
+#[test]
+fn the_screen_asked_for_again_after_a_wake() {
+    // The request is the size as `mode` types it, read back the same.
+    for (w, h) in [(1024, 768), (640, 480), (0, 0), (u32::MAX, 7), (10, 4_000_000_000), (u32::MAX, u32::MAX)] {
+        let request = size_request(w, h);
+        let text = core::str::from_utf8(request.as_bytes()).unwrap();
+        assert_eq!(text, format!("{w}x{h}"));
+        assert_eq!(parse_size(text), Some((w, h)));
+    }
+    // QEMU's wake is a reset: a started-again driver finds no mode (a
+    // new device's registers, all 0) - and init's request brings the
+    // screen back as it was.
+    let mut woken = Qemu::new(16);
+    for register in [index::XRES, index::YRES, index::BPP, index::VIRT_WIDTH, index::ENABLE] {
+        woken.regs[register] = 0;
+    }
+    let mut dispi = Dispi::new(woken, 16 << 20).unwrap();
+    assert_eq!(dispi.current(), None, "after the reset: no mode");
+    let request = size_request(1024, 768);
+    let (w, h) = parse_size(core::str::from_utf8(request.as_bytes()).unwrap()).unwrap();
+    let mode = dispi.set(w, h).unwrap();
+    assert_eq!(dispi.current(), Some(mode));
+    assert_eq!((mode.width, mode.height, mode.pitch), (1024, 768, 4096));
+}
