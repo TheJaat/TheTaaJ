@@ -11,7 +11,7 @@
 # Prints a script (no loops, no substitutions: TheTaaJ's sh runs it as
 # it is) that compiles every file into OUT and archives them as
 # OUT/libtaaj_audited.a. KIND is whom the code is for: x86_64, aarch64,
-# riscv64, ppc64le, s390x (TheTaaJ's programs, libc and std programs:
+# riscv64, ppc64le, s390x, mips64el (TheTaaJ's programs, libc and std programs:
 # freestanding, the C library's headers), or host (the host's tests and tools). ROOT is
 # the tree's top as the script will see it, OUT the directory the
 # archive goes in (it must exist); both absolute. The script runs
@@ -86,8 +86,12 @@ ppc64le) TARGET="--target=powerpc64le-unknown-none-elf $FREE -mabi=elfv2" ;;
 # float, as the programs (targets/s390x-unknown-none.json). Built, not
 # yet run.
 s390x) TARGET="--target=s390x-unknown-none-elf $FREE -march=z10" ;;
+# MIPS64 little-endian (K173, k173-1): the n64 ABI, MIPS64 release 2,
+# hard float, a GOT of any size (-mxgot), as the programs
+# (targets/mips64el-unknown-none.json). Built, not yet run.
+mips64el) TARGET="--target=mips64el-unknown-none-elf $FREE -mabi=64 -march=mips64r2 -mxgot" ;;
 host) TARGET="-fPIC" ;;
-*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x or host, not $KIND" ;;
+*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x, mips64el or host, not $KIND" ;;
 esac
 # BearSSL's CPU-specific code off: plain C, the same on every CPU.
 OFF="-DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_RDRAND=0 -DBR_POWER8=0 -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0"

@@ -6,6 +6,8 @@
 //! thinnest layer that makes writing one pleasant.
 
 #![no_std]
+// MIPS's inline assembly is not yet stable in Rust (K173, k173-1).
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -190,6 +192,28 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
              in("r1") number,
              inlateout("r2") a => result,
              in("r3") b, in("r4") c, in("r5") d, in("r6") e, in("r7") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on MIPS64 (K173, k173-1,
+/// the n64 ABI; no kernel for it yet, so this is the convention it will
+/// keep): `syscall`, the number in v0 ($2) and the arguments in a0 to a5
+/// ($4-$9), the answer in v0 - Linux's registers for n64. Unlike Linux,
+/// a3 ($7) is not an error flag on the way back: errors are in the
+/// answer, as on every CPU here, and the kernel returns every register
+/// but v0 as it found it (a3 and the t registers included).
+#[cfg(target_arch = "mips64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("syscall",
+             inlateout("$2") number => result,
+             in("$4") a, in("$5") b, in("$6") c, in("$7") d, in("$8") e, in("$9") f,
              options(nostack));
     }
     result

@@ -141,6 +141,17 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 [target.s390x-unknown-none]
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/s390x", "-C", "link-arg=-Tuser/user.ld"]
 
+# MIPS64 little-endian (K173, k173-1), asked for by name (`make
+# user-mips64el`): ../targets/mips64el-unknown-none.json -
+# mips64el-unknown-linux-gnuabi64's spec with no OS. The n64 ABI,
+# MIPS64 release 2 (QEMU's malta, Loongson; not R6's boston), hard
+# float. The link as PowerPC64's: a static PIE, 4 KiB pages, segments
+# 64 KiB apart (MIPS's TLB takes 4 KiB to 64 KiB pages), and the GOT
+# in its own output section (user-mips.ld: gp's 16-bit reach). Built
+# only.
+[target.mips64el-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/mips64el", "-C", "link-arg=-Tuser/user-mips.ld", "-C", "link-arg=-Tuser/user.ld"]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../Cargo.toml).
 [profile.dev]
