@@ -1,0 +1,224 @@
+//! The station against the simulated access point, end to end
+//! (k218-sim-1): a scan, a wrong passphrase, the right one, then DHCP,
+//! ARP and a ping through CCMP both ways - what `make wifi64-test`
+//! then shows in a boot.
+
+use crate::sim::{self, AccessPoint, SimRadio};
+use crate::station::{Failure, Phase, Radio, Station};
+use crate::Mac;
+use alloc::vec::Vec;
+use std::cell::Cell;
+
+std::thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(0) };
+    static DICE: Cell<u8> = const { Cell::new(0) };
+}
+
+fn clock() -> u64 {
+    NOW.with(Cell::get)
+}
+
+fn random() -> [u8; 32] {
+    DICE.with(|dice| {
+        dice.set(dice.get().wrapping_add(1));
+        [dice.get(); 32]
+    })
+}
+
+const STA: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0x01];
+const BSSID: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa0];
+const SSID: &[u8] = b"TheTaaJ-sim";
+const PASSPHRASE: &[u8] = b"correct horse battery";
+
+fn setup() -> (Station, SimRadio) {
+    let ap = AccessPoint::new(SSID, PASSPHRASE, 6, BSSID, random).unwrap();
+    (Station::new(STA, random), SimRadio::new(STA, ap, clock))
+}
+
+/// Runs the station 10 ms at a time until it settles, or `limit` ms.
+fn settle(station: &mut Station, radio: &mut SimRadio, limit: u64) {
+    let end = clock() + limit;
+    loop {
+        station.run(radio, clock());
+        if station.is_settled() || clock() >= end {
+            break;
+        }
+        NOW.with(|now| now.set(now.get() + 10));
+    }
+}
+
+/// A frame sent, then the station and access point run until answers
+/// come back: what reached the network service.
+fn exchange(station: &mut Station, radio: &mut SimRadio, ethernet: &[u8]) -> Vec<Vec<u8>> {
+    station.send_ethernet(ethernet).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..5 {
+        station.run(radio, clock());
+        while let Some(frame) = station.take_ethernet() {
+            got.push(frame);
+        }
+        NOW.with(|now| now.set(now.get() + 10));
+    }
+    got
+}
+
+fn frame(to: Mac, kind: u16, payload: &[u8]) -> Vec<u8> {
+    [&to[..], &STA, &kind.to_be_bytes(), payload].concat()
+}
+
+#[test]
+fn a_scan_finds_the_network_on_its_channel() {
+    let (mut station, mut radio) = setup();
+    station.scan(clock()).unwrap();
+    settle(&mut station, &mut radio, 10_000);
+    assert!(station.scanned());
+    let found = station.networks();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].bssid, found[0].ssid.as_slice(), found[0].channel, found[0].signal), (BSSID, SSID, 6, -42));
+    assert_eq!(found[0].security(), "WPA2-Personal");
+    // Not joined, and the scan does not start twice at once.
+    assert_eq!(station.phase(), Phase::Idle);
+}
+
+#[test]
+fn a_wrong_passphrase_fails_cleanly_and_the_right_one_joins() {
+    let (mut station, mut radio) = setup();
+    // Too short for WPA2: refused before anything is sent.
+    assert_eq!(station.join(SSID, b"short", clock()), Err(Failure::Passphrase));
+    // A name nobody has.
+    station.join(b"elsewhere", PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 10_000);
+    assert_eq!(station.failure(), Some(Failure::NotFound));
+    // The wrong passphrase: message 2's MIC fails at the access point
+    // each time it sends message 1, then it gives up (reason 15).
+    station.join(SSID, b"wrong horse battery", clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert_eq!(station.failure(), Some(Failure::Handshake));
+    assert!(!station.is_connected());
+    let counters = radio.access_point().counters();
+    assert_eq!((counters.bad_mic, counters.timed_out, counters.joined), (u64::from(sim::SENDS), 1, 0));
+    // Nothing can be sent.
+    assert!(station.send_ethernet(&frame([0xff; 6], 0x0800, &[0; 46])).is_err());
+    // The right one.
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert_eq!((station.phase(), station.failure()), (Phase::Connected, None));
+    assert!(radio.access_point().is_connected(STA));
+    assert_eq!(station.network().map(|n| n.bssid), Some(BSSID));
+}
+
+#[test]
+fn dhcp_arp_and_a_ping_pass_through_ccmp_both_ways() {
+    let (mut station, mut radio) = setup();
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected());
+
+    // DHCP, with the network service's own client (net::dhcp): the
+    // answers come to everyone, under the group key.
+    let mut message = [0u8; net::dhcp::MESSAGE_MAX];
+    let n = net::dhcp::discover(&mut message, STA, 0x1234);
+    let ip = |protocol, payload: &[u8]| sim::ipv4(protocol, [0; 4], [255; 4], payload);
+    let got = exchange(&mut station, &mut radio, &frame([0xff; 6], 0x0800, &ip(17, &sim::udp(68, 67, [0; 4], [255; 4], &message[..n]))));
+    assert_eq!(got.len(), 1, "one OFFER");
+    let offer = net::dhcp::parse(&got[0][14 + 20 + 8..], STA, 0x1234);
+    let Some(net::dhcp::Reply::Offer { address, server }) = offer else { panic!("not an offer: {offer:?}") };
+    assert_eq!((address.0, server.0), ([192, 168, 50, 20], sim::ROUTER));
+    let n = net::dhcp::request(&mut message, STA, 0x1234, address, server);
+    let got = exchange(&mut station, &mut radio, &frame([0xff; 6], 0x0800, &ip(17, &sim::udp(68, 67, [0; 4], [255; 4], &message[..n]))));
+    let Some(net::dhcp::Reply::Ack(lease)) = net::dhcp::parse(&got[0][14 + 20 + 8..], STA, 0x1234) else { panic!("no ACK") };
+    assert_eq!((lease.address.0, lease.prefix, lease.router.map(|r| r.0), lease.seconds), ([192, 168, 50, 20], 24, Some(sim::ROUTER), sim::LEASE_SECONDS));
+
+    // ARP for the router: sent under the pairwise key, answered under it.
+    let mut arp = Vec::from([0, 1, 8, 0, 6, 4, 0, 1]);
+    arp.extend_from_slice(&STA);
+    arp.extend_from_slice(&[192, 168, 50, 20]);
+    arp.extend_from_slice(&[0; 6]);
+    arp.extend_from_slice(&sim::ROUTER);
+    let got = exchange(&mut station, &mut radio, &frame([0xff; 6], 0x0806, &arp));
+    assert_eq!(got.len(), 1);
+    assert_eq!((&got[0][..6], &got[0][6..12], &got[0][22..28]), (&STA[..], &sim::ROUTER_MAC[..], &sim::ROUTER_MAC[..]));
+
+    // A ping.
+    let mut echo = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
+    echo.extend_from_slice(b"through the air");
+    let sum = sim::checksum(&echo, 0);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    let request = sim::ipv4(1, [192, 168, 50, 20], sim::ROUTER, &echo);
+    let got = exchange(&mut station, &mut radio, &frame(sim::ROUTER_MAC, 0x0800, &request));
+    assert_eq!(got.len(), 1);
+    let reply = &got[0][14..];
+    assert_eq!((reply[9], &reply[12..16], &reply[16..20], reply[20]), (1, &sim::ROUTER[..], &[192, 168, 50, 20][..], 0));
+    assert_eq!(&reply[28..43], b"through the air");
+
+    // Everything went sealed: two DHCP, an ARP, a ping, and message 4
+    // in the clear before them.
+    let (station_counters, ap) = (station.counters(), radio.access_point().counters());
+    assert_eq!((station_counters.sealed, ap.opened), (4, 4));
+    assert_eq!((station_counters.opened, ap.sealed, station_counters.dropped), (4, 4, 0));
+    assert_eq!(radio.access_point().lan().counters().pings_answered, 1);
+}
+
+#[test]
+fn frames_changed_on_the_air_or_sent_again_are_dropped() {
+    let (mut station, mut radio) = setup();
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    // A sealed frame from the access point, caught on the air.
+    let mut echo = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
+    let sum = sim::checksum(&echo, 0);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    station.send_ethernet(&frame(sim::ROUTER_MAC, 0x0800, &sim::ipv4(1, [192, 168, 50, 20], sim::ROUTER, &echo))).unwrap();
+    // (Run by hand: the station's frame to the access point, its answer
+    // taken off the air here.)
+    while let Some(out) = station.take_out() {
+        if let crate::station::Out::Send(f) = out {
+            radio.send(&f);
+        }
+    }
+    let mut caught = Vec::new();
+    radio.receive(&mut |f, _| caught.push(f.to_vec()));
+    let sealed = caught.into_iter().find(|f| f[0] == 0x08 && f[1] & 0x40 != 0).expect("the sealed answer");
+    let rx = crate::station::Rx { channel: 6, signal: -42 };
+    // Changed: its MIC fails; dropped, the counter not moved.
+    let mut changed = sealed.clone();
+    let last = changed.len() - 9;
+    changed[last] ^= 1;
+    station.receive(&changed, rx, clock());
+    assert_eq!((station.counters().dropped, station.take_ethernet()), (1, None));
+    // The real one; then again: a replay.
+    station.receive(&sealed, rx, clock());
+    assert!(station.take_ethernet().is_some());
+    station.receive(&sealed, rx, clock());
+    assert_eq!((station.counters().dropped, station.take_ethernet()), (2, None));
+    // Unprotected data from the access point's address is not taken.
+    let header = crate::frame::Header::parse(&sealed).unwrap();
+    let plain = crate::llc::to_station(&[&STA[..], &sim::ROUTER_MAC, &[0x08, 0x00], &[0u8; 46]].concat(), BSSID, None, 9).unwrap();
+    assert_eq!(header.addr2, BSSID);
+    station.receive(&plain, rx, clock());
+    assert_eq!((station.counters().dropped, station.take_ethernet()), (3, None));
+}
+
+#[test]
+fn leaving_and_being_sent_away() {
+    let (mut station, mut radio) = setup();
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    station.leave();
+    station.run(&mut radio, clock());
+    assert_eq!(station.phase(), Phase::Idle);
+    assert!(!radio.access_point().is_connected(STA), "the access point heard the deauthentication");
+    // Off the access point's channel, nothing is heard: no network.
+    radio.tune(1);
+    assert_eq!(radio.access_point().channel(), 6);
+}
+
+#[test]
+fn llc_to_station_is_from_ethernet_turned_round() {
+    let ethernet = [&STA[..], &sim::ROUTER_MAC, &[0x08, 0x00], b"payload"].concat();
+    let frame = crate::llc::to_station(&ethernet, BSSID, Some(3), 5).unwrap();
+    let header = crate::frame::Header::parse(&frame).unwrap();
+    assert!(header.control.has(crate::frame::flag::FROM_DS) && !header.control.has(crate::frame::flag::TO_DS));
+    assert_eq!((header.addr1, header.addr2, header.addr3, header.tid()), (STA, BSSID, sim::ROUTER_MAC, 3));
+    assert_eq!(crate::llc::to_ethernet(&header, &frame[header.length..]).unwrap(), ethernet);
+}

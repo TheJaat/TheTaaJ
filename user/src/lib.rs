@@ -541,7 +541,14 @@ pub fn realtime_ns() -> u64 {
 /// system with WRITE - init's, or what init handed on (the network
 /// service's, for network time). AccessDenied with a copy to look.
 pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
-    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, 0)).map(|_| ())
+    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, abi::clock::SET)).map(|_| ())
+}
+
+/// Moves the time of day by `offset_ns` (ntp-slew-1): slewed - taken in
+/// slowly, never going back - when it is at most 128 ms, else stepped.
+/// True if slewed. Needs what `clock_set` needs.
+pub fn clock_adjust(system: Handle, offset_ns: i64) -> Result<bool, Error> {
+    abi::decode(syscall(call::CLOCK_SET, system, offset_ns as u64, abi::clock::ADJUST)).map(|how| how == abi::clock::SLEWED)
 }
 
 /// SCHED_SET: a thread's or a process's priority (as a level, see
@@ -1602,6 +1609,14 @@ pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Err
         return Err(Error::InvalidArgument);
     }
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
+}
+
+/// The pager's answer that page `offset` of a paged object cannot be had
+/// (K294: MEMORY_SUPPLY of no page): whoever waits for it is ended and
+/// told so, rather than left waiting. InvalidArgument from a kernel older
+/// than K294, which knows no such answer.
+pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
 }
 
 /// Maps a memory object; returns where.

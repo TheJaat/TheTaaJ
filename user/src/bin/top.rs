@@ -49,6 +49,9 @@ fn sample(system: taaj::Handle) -> Option<(Vec<ProcessEntry>, usize)> {
     Some((entries[..total.min(entries.len())].iter().filter(|e| e.exit_code.is_none()).copied().collect(), total))
 }
 
+/// The CPUs whose idle counters `top` asks for (as `energy` does).
+const IDLE_CPUS: usize = 256;
+
 fn main() -> i64 {
     let (mut times, mut seconds) = (None::<u64>, 1u64);
     let arguments = taaj::arguments();
@@ -73,6 +76,10 @@ fn main() -> i64 {
     let first = irq_sample(system);
     let mut irq_before = first.as_ref().and_then(|(_, irq, _)| irq.as_ref()).map(|(_, per_cpu)| per_cpu.clone());
     let mut kinds_before = first.and_then(|(_, _, kinds)| kinds);
+    // The idle states' counters (top-idle-1, K157/K247), read with the
+    // samples: each refresh says what the CPUs did while idle.
+    let idle_sample = || taaj::energy_info_with_idle(system, IDLE_CPUS).ok().and_then(|words| devices::idle_stats::parse(&words));
+    let mut idle_before = idle_sample();
     let mut shown = 0;
     while times.is_none_or(|n| shown < n) {
         taaj::sleep(seconds * 100);
@@ -151,6 +158,17 @@ fn main() -> i64 {
         }
         kinds_before = kinds_now;
         irq_before = irq_now.map(|(_, per_cpu)| per_cpu);
+        // The idle states over the interval (top-idle-1): how often each
+        // was entered, and a timed one's share of the CPUs' time - a CPU
+        // in a deep state draws least. Said only where the power service
+        // gave the kernel a table (else halt alone, nothing to tell).
+        let idle_now = idle_sample();
+        if let (Some(earlier), Some(later)) = (&idle_before, &idle_now) {
+            if let Some(line) = devices::idle_stats::interval(earlier, later, elapsed / 1000) {
+                println!("{line}");
+            }
+        }
+        idle_before = idle_now;
         // The package's power, where the CPU counts it (K247).
         let package_mw = taaj::energy_info(system, abi::energy::KEEP).ok().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
         match package_mw {

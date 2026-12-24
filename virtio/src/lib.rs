@@ -24,6 +24,10 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// Buffers as runs of slots in one area (K228 step 2).
+pub mod slots;
+/// Frames received in merged buffers (K228 step 3).
+pub mod merge;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
 
@@ -363,22 +367,35 @@ pub mod net {
     /// Feature bit: the card has an address of its own, in its
     /// configuration.
     pub const FEATURE_MAC: u32 = 1 << 5;
+    /// Feature bit: the card may hand over TCP segments over IPv4 longer
+    /// than a frame - joined by the host from many, as GRO does (K228
+    /// step 3). Needs FEATURE_GUEST_CSUM.
+    pub const FEATURE_GUEST_TSO4: u32 = 1 << 7;
     /// Feature bit: the card cuts TCP segments over IPv4 into frames
     /// (TSO, K58). Needs FEATURE_CSUM.
     pub const FEATURE_HOST_TSO4: u32 = 1 << 11;
+    /// Feature bit: a frame received may take several receive buffers,
+    /// as the header's `num_buffers` says (`merge`, K228 step 3) - and
+    /// the header is then twelve bytes on the legacy interface too.
+    pub const FEATURE_MRG_RXBUF: u32 = 1 << 15;
     /// Feature bit: the configuration says whether the link is up.
     pub const FEATURE_STATUS: u32 = 1 << 16;
     /// What this driver asks for, of what a card offers: its address,
-    /// its link, checksums both ways and TSO (K58). Never frames merged
-    /// on receive: each receive buffer is one whole frame.
+    /// its link, checksums both ways and TSO (K58) - and joined segments
+    /// coming in (K228 step 3), which take merged receive buffers: both,
+    /// with the checked sums, or neither. Without them every receive
+    /// buffer is one whole frame, as before.
     pub const fn accepted(offered: u32) -> u32 {
-        let wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        let mut wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
         // TSO without the checksum is not allowed.
         if wanted & FEATURE_CSUM == 0 {
-            wanted & !FEATURE_HOST_TSO4
-        } else {
-            wanted
+            wanted &= !FEATURE_HOST_TSO4;
         }
+        let joined = FEATURE_GUEST_TSO4 | FEATURE_MRG_RXBUF;
+        if wanted & FEATURE_GUEST_CSUM != 0 && offered & joined == joined {
+            wanted |= joined;
+        }
+        wanted
     }
 
     /// The header's fields (K58): flags, then what kind of segment it
@@ -681,6 +698,40 @@ pub struct Queue {
 // threads with it.
 unsafe impl Send for Queue {}
 
+/// When to ask a device that has stopped giving anything back whether it
+/// will ever again (virtio-reset-1): a driver reads its status - an exit
+/// to the hypervisor on a VM - only once it has been stuck `after` ticks,
+/// and then at most once each `after`, never while work comes back.
+/// What "stuck" means is the driver's: no room to send, a request with
+/// the device.
+pub struct Stuck {
+    after: u64,
+    since: Option<u64>,
+    asked: Option<u64>,
+}
+
+impl Stuck {
+    pub const fn new(after: u64) -> Stuck {
+        Stuck { after, since: None, asked: None }
+    }
+
+    /// At tick `now`, the device is `stuck` or not: whether to read its
+    /// status now. Not stuck forgets when it began.
+    pub fn ask(&mut self, now: u64, stuck: bool) -> bool {
+        if !stuck {
+            self.since = None;
+            self.asked = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now.saturating_sub(since) >= self.after && self.asked.is_none_or(|at| now.saturating_sub(at) >= self.after);
+        if due {
+            self.asked = Some(now);
+        }
+        due
+    }
+}
+
 impl Queue {
     /// Sets up a queue in the `layout.total` bytes at `base`, zeroing
     /// them.
@@ -891,6 +942,12 @@ impl Queue {
         if buffers.is_empty() || buffers.len() > self.free_count as usize {
             return None;
         }
+        // A buffer of length 0 breaks the device for good: QEMU stops
+        // the queue ("zero sized buffers are not allowed") until a reset
+        // (virtio-zero-1). Refused here, whatever the driver.
+        if buffers.iter().any(|buffer| buffer.length == 0) {
+            return None;
+        }
         // Take descriptors off the free list, and fill them.
         let head = self.free_head;
         let mut index = head;
@@ -1025,6 +1082,44 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_device_is_asked_after_a_while_then_once_each_while() {
+        let mut stuck = Stuck::new(100);
+        // Never while work comes back.
+        assert!(!stuck.ask(0, false));
+        assert!(!stuck.ask(1000, false));
+        // Stuck from 1000: not at once, nor just before 100 ticks.
+        assert!(!stuck.ask(1000, true));
+        assert!(!stuck.ask(1099, true));
+        assert!(stuck.ask(1100, true));
+        // Asked: not again until 100 more.
+        assert!(!stuck.ask(1101, true));
+        assert!(!stuck.ask(1199, true));
+        assert!(stuck.ask(1200, true));
+        // Unstuck forgets: the next stretch waits its 100 again.
+        assert!(!stuck.ask(1201, false));
+        assert!(!stuck.ask(1250, true));
+        assert!(!stuck.ask(1349, true));
+        assert!(stuck.ask(1350, true));
+        // A clock that goes back (saturating): not asked again early.
+        assert!(!stuck.ask(1300, true));
+    }
+
+    #[test]
+    fn a_buffer_of_length_0_is_never_offered() {
+        let layout = Layout::legacy(8);
+        let memory = Memory::new(layout.total);
+        // SAFETY: the test's own memory, as big as the layout.
+        let mut queue = unsafe { Queue::new(memory.0, layout) };
+        let header = Buffer { physical: 0x1000, length: 16, device_writes: false };
+        let empty = Buffer { physical: 0x2000, length: 0, device_writes: true };
+        assert!(queue.submit(&[header, empty]).is_none());
+        // Nothing taken, nothing offered: the ring as it was.
+        assert_eq!(queue.free(), 8);
+        assert_eq!(queue.read16(queue.layout.available + 2), 0);
+        assert!(queue.submit(&[header, Buffer { length: 1, ..empty }]).is_some());
+    }
 
     #[test]
     fn console_slots_are_free_until_the_device_gives_them_back() {
@@ -1811,10 +1906,19 @@ mod tests {
         // queue...): the address, the link and the offloads (K58) are
         // taken, nothing else.
         let offered = 0x79bf_ffe7;
-        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4;
+        // (K228 step 3: joined segments coming in, with merged buffers.)
+        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4 | net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
         assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
         // Cutting segments without finishing checksums is not allowed.
         assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
+        // Joined segments only with checked sums and merged buffers, and
+        // merged buffers only for them: QEMU offers MRG_RXBUF on its own
+        // network too, where it would only change the header.
+        let joined = net::FEATURE_GUEST_TSO4 | net::FEATURE_MRG_RXBUF;
+        assert_eq!(net::accepted(joined), 0);
+        assert_eq!(net::accepted(joined | net::FEATURE_GUEST_CSUM), joined | net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_GUEST_TSO4), net::FEATURE_GUEST_CSUM);
+        assert_eq!(net::accepted(net::FEATURE_GUEST_CSUM | net::FEATURE_MRG_RXBUF), net::FEATURE_GUEST_CSUM);
         assert_eq!(net::accepted(net::FEATURE_MAC), net::FEATURE_MAC);
         assert_eq!(net::accepted(0), 0);
         // The link: what the status says, if the card says at all.

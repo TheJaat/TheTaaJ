@@ -66,3 +66,9 @@ and a second one switched off. The host test gives the interpreter a
 DSDT with `\_SB.PCI0` first, as QEMU's has:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-touchpad.aml --touchpad 1
+
+For `acpi_backlight` (brightness-1, K220): a panel `\_SB.GFX0.LCD0`
+with `_BCL` (100 on mains, 40 on battery; 10, 20, 40, 70, 100), `_BCM`
+and `_BQC` over a name at 70 - thermal64-test's lid table has the same:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-backlight.aml --backlight 1

@@ -51,6 +51,21 @@ pub const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
 /// device clears it if it does not take them.
 pub const FEATURES_OK: u8 = 8;
 
+/// The status bit a modern device sets when it has found an error in
+/// what the driver gave it and will serve nothing more until it is reset
+/// (DEVICE_NEEDS_RESET, virtio 1.x 2.1.1). QEMU sets it on any such
+/// error - a zero-sized buffer, a descriptor out of the ring - and stops
+/// the queue: what was in flight never comes back (virtio-zero-1).
+/// A legacy device has no such bit: a driver of one can only time out.
+pub const NEEDS_RESET: u8 = 64;
+
+/// Whether a modern device's status byte says it needs a reset: its
+/// NEEDS_RESET bit, in a status that is a device's - all ones is what a
+/// read of a device no longer there gives, not a status.
+pub fn needs_reset(status: u8) -> bool {
+    status != 0xFF && status & NEEDS_RESET != 0
+}
+
 /// The PCI capability that names a virtio structure, and the kinds.
 pub const CAPABILITY_VENDOR: u8 = 0x09;
 pub const COMMON: u8 = 1;
@@ -566,6 +581,19 @@ mod tests {
         space.virtio(0x80, 0x98, NOTIFY, 4, 0x3000, 0x1000, Some(4)); // 20 bytes
         space.virtio(0x98, 0x00, 5, 0, 0, 0, None); // PCI_CFG: names no BAR region
         space
+    }
+
+    #[test]
+    fn a_device_that_needs_a_reset_is_known_by_its_status() {
+        use crate::legacy::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED};
+        let running = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+        assert!(!needs_reset(running));
+        assert!(!needs_reset(0), "reset, or not yet set up");
+        // QEMU's virtio_error: the bit added to what the driver set.
+        assert!(needs_reset(running | NEEDS_RESET));
+        assert!(needs_reset(NEEDS_RESET | FAILED));
+        // A device that is gone reads all ones: not a status.
+        assert!(!needs_reset(0xFF));
     }
 
     #[test]

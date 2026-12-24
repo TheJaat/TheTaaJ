@@ -777,7 +777,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth wlan power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -795,7 +795,7 @@ EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[
 EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
-EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin\s*$$
+EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin swap\s*$$
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
@@ -805,8 +805,9 @@ EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child 
 EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
 # The names a program is given (J62): ls and write by their manifests;
 # given with files and with readonly - /system's packages too, for a
-# compiler there (libc-dev-1).
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc packages\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages\s*$$;^given: it may ask for: files tmp dev proc packages\s*$$
+# compiler there (libc-dev-1, users-system-1) - and "swap" with them
+# (swap-default-1: its heap in swap), the whole list, to the end.
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -1102,6 +1103,8 @@ $(TEST_CLIP): tools/make-test-avi.py
 test-clip: $(TEST_CLIP)
 # Bluetooth (K219, bt-4): the radios, a search, what was found.
 DISK_PROGRAMS += bt
+# Wi-Fi (K218, k218-sim-1): scan, join, leave, status - asked of wlan.
+DISK_PROGRAMS += wifi
 # The CPUs, online and off (K256): listed by anyone; taken offline or
 # brought back only with the power right.
 DISK_PROGRAMS += cpus
@@ -2244,9 +2247,14 @@ linux-faults:
 
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
 # whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.
+# The swap tests' disk, in 4 KiB blocks: 512 MiB, sparse on the host.
+# swapd's file is never bigger than its volume (swapd-keep-1). A heap
+# of 160 MiB takes about 191 MiB of it in pieces that double, and the
+# services' heaps (swap-default-1) take more: 192 MiB was not enough.
+SWAP_TEST_DISK_BLOCKS = 131072
 SWAP64_LOG = $(BUILD_DIR)/swap64.log
 swap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(SWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
@@ -2256,7 +2264,7 @@ swap64-test: iso64 cprogs64 tfstool-rs
 # (scripts/heapswap-test.sh), on both CPUs.
 HEAPSWAP64_LOG = $(BUILD_DIR)/heapswap64.log
 heapswap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh x86_64 $(ISO64_IMG) $(HEAPSWAP64_LOG).disk $(HEAPSWAP64_LOG)
 	@echo "heapswap64-test passed"
 
@@ -3928,6 +3936,18 @@ net-usb64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/net-usb-test.sh $(ISO64_IMG) $(NET_USB64_LOG).disk $(NET_USB64_LOG)
 	@echo "net-usb64-test passed"
 
+# Wi-Fi end to end without a radio (K218, k218-sim-1): the kernel's
+# `wifisim` word starts wlan with its simulated card and access point;
+# a scan, a wrong passphrase refused, the right one joined, DHCP and
+# pings through CCMP, leaving - and no passphrase in any log
+# (kernel64/scripts/wifi-test.sh). Normal boots never start wlan.
+WIFI64_LOG = $(BUILD_DIR)/wifi64.log
+.PHONY: wifi64-test
+wifi64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(WIFI64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
+	@echo "wifi64-test passed"
+
 # More PCI functions than a channel holds (32): VMware's 32 root ports
 # filled the kernel's hand-off to init, and its disk was dropped. A q35
 # with 40 root ports: every function reaches init, at boot and when
@@ -4216,7 +4236,7 @@ endif
 aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
 else
@@ -4227,7 +4247,7 @@ HEAPSWAP_A64_LOG = $(BUILD_DIR)/aarch64/heapswap.log
 aarch64-heapswap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HEAPSWAP_A64_LOG).disk $(HEAPSWAP_A64_LOG)
 	@echo "aarch64-heapswap-test passed"
 else

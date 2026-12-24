@@ -101,6 +101,24 @@ pub fn from_ethernet(ethernet: &[u8], station: Mac, bssid: Mac, tid: Option<u8>,
     Ok(out)
 }
 
+/// The data frame an access point `bssid` sends a station for the
+/// Ethernet frame `ethernet` (From DS: address 1 its destination, a
+/// station or a group; address 3 its source, on the network behind the
+/// access point). As `from_ethernet`, the other way (k218-sim-1: the
+/// simulated access point's half).
+pub fn to_station(ethernet: &[u8], bssid: Mac, tid: Option<u8>, sequence: u16) -> Result<Vec<u8>, Error> {
+    let source: Mac = take(ethernet, 6, 6)?.try_into().map_err(|_| Error::Truncated)?;
+    // Built as a station's frame from `source`, then turned round: the
+    // body (LLC/SNAP and all) is the same both ways.
+    let mut out = from_ethernet(ethernet, source, bssid, tid, sequence)?;
+    let destination: Mac = take(ethernet, 0, 6)?.try_into().map_err(|_| Error::Truncated)?;
+    out[1] = flag::FROM_DS;
+    out[4..10].copy_from_slice(&destination);
+    out[10..16].copy_from_slice(&bssid);
+    out[16..22].copy_from_slice(&source);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -937,6 +937,11 @@ struct DataRun {
     left: u32,
 }
 
+/// The stretch a commit's own blocks are looked for in, when the file
+/// service asks (`set_meta_runs`, J115): 16 blocks, more than a small
+/// file's commit writes (6-9), so that one commit is one run on the disk.
+const META_RUN: usize = 16;
+
 /// The longest stretch one search asks for: 256 blocks, 1 MiB. A bigger
 /// file is written a stretch at a time, so that a search never looks at
 /// more than this many blocks' bits per stretch it passes.
@@ -973,6 +978,13 @@ pub struct Volume<D: BlockDevice> {
     /// Where the data of the file being written goes next
     /// (alloc-runs-1): see `DataRun`. None: lowest free, as metadata.
     data_run: Option<DataRun>,
+    /// Whether a commit's blocks are given out side by side (J115,
+    /// `set_meta_runs`): the file service, yes; the host's tools no, so
+    /// their images stay byte for byte the C tool's.
+    meta_runs: bool,
+    /// While `meta_runs`: the stretch this commit's blocks come from;
+    /// forgotten as the commit ends.
+    meta_run: Option<DataRun>,
     /// While holding: the root of the newest tree, changed and not yet
     /// committed - what the volume reads as. None: nothing changed yet.
     pending: Option<Ptr>,
@@ -1344,6 +1356,8 @@ impl<D: BlockDevice> Volume<D> {
             holding: false,
             spending: Spending::Change,
             data_run: None,
+            meta_runs: false,
+            meta_run: None,
             pending: None,
             lost: None,
             map: None,
@@ -2596,11 +2610,52 @@ impl<D: BlockDevice> Volume<D> {
         if self.free_blocks() <= self.reserve(self.spending) {
             return Err(Error::Full);
         }
+        if self.meta_runs {
+            if let Some(index) = self.next_in_meta_run() {
+                return Ok(self.take(index));
+            }
+        }
         let index = self.first_free().ok_or(Error::Full)?;
         if index >= self.ceiling as usize {
             return Err(Error::Full);
         }
         Ok(self.take(index))
+    }
+
+    /// The next block of this commit's stretch (J115, `meta_runs`): the
+    /// blocks one commit writes - its inode, directory, free map, record -
+    /// were the lowest free each, in the holes earlier commits left, and
+    /// went to the disk as 5-7 requests for 6-9 blocks (commitblocks), at
+    /// ~100 us each under QEMU whatever their size; side by side they go
+    /// as one. A stretch of up to META_RUN is looked for from the start of
+    /// the data when there is none, or its next block is taken. None if
+    /// no stretch of two is free: then the lowest free block, as before.
+    /// Which block, only: what is written, and the record that lists it,
+    /// are the same - a crash keeps or loses the commit as before.
+    fn next_in_meta_run(&mut self) -> Option<usize> {
+        let below = (self.ceiling as usize).min(self.sb.total_blocks as usize);
+        if let Some(run) = self.meta_run {
+            let next = run.next as usize;
+            if run.next < run.end && next < below && self.used.get(next) == Some(false) {
+                self.meta_run = Some(DataRun { next: run.next + 1, ..run });
+                return Some(next);
+            }
+        }
+        self.meta_run = None;
+        let (start, len) = self.used.free_run(self.first_place(), below, META_RUN, RUN_TRIES)?;
+        if len < 2 {
+            return None;
+        }
+        self.meta_run = Some(DataRun { next: start as u32 + 1, end: (start + len) as u32, left: 0 });
+        Some(start)
+    }
+
+    /// Asks that a commit's blocks be given out side by side (J115): the
+    /// file service does; the host's tools do not, so that their images
+    /// stay the C tool's, byte for byte (tfscheck).
+    pub fn set_meta_runs(&mut self, on: bool) {
+        self.meta_runs = on;
+        self.meta_run = None;
     }
 
     /// Block `index`, free, given out.
@@ -4043,6 +4098,14 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
+        let result = self.commit_unforgetting(new_root, version);
+        // The next commit's blocks in a stretch of their own (J115).
+        self.meta_run = None;
+        result
+    }
+
+    /// `commit_now`'s work.
+    fn commit_unforgetting(&mut self, new_root: Ptr, version: u32) -> Result<()> {
         let target = if self.slot == SUPER_A {
             SUPER_B
         } else {
@@ -16224,7 +16287,50 @@ mod tests {
         record_cuts(true);
     }
 
+    /// The same with a commit's blocks side by side (J115,
+    /// `set_meta_runs`, as the file service mounts): which blocks change,
+    /// not what is written or the record that lists it.
+    #[test]
+    fn a_commit_in_one_run_with_a_record_cut_anywhere_leaves_old_or_new_state() {
+        record_cuts_with(false, true);
+    }
+
+    /// Many commits with their blocks side by side (J115): files made,
+    /// half removed, more made, so stretches are looked for among the
+    /// holes copy-on-write leaves - every file as written after a
+    /// remount, fsck clean, and the free map the walked one.
+    #[test]
+    fn commits_in_runs_reuse_the_holes_and_keep_every_file() {
+        let base = recording_base(TOTAL);
+        let mut v = Volume::mount(MemDevice { blocks: base, writes_left: None }).unwrap();
+        v.set_meta_runs(true);
+        let body = |n: u32| pattern((n as usize % 3) * 1000 + 100, n as u8);
+        for n in 0..120u32 {
+            v.put(&format!("f{n}"), &body(n)).unwrap();
+        }
+        for n in (0..120u32).step_by(2) {
+            v.delete(&format!("f{n}")).unwrap();
+        }
+        for n in 120..200u32 {
+            v.put(&format!("f{n}"), &body(n)).unwrap();
+        }
+        let mut device = v.into_device();
+        fsck_clean(&mut device, "after the runs");
+        let mut v = Volume::mount(device).unwrap();
+        for n in 0..200u32 {
+            let there = v.lookup(&format!("f{n}")).is_ok();
+            assert_eq!(there, n >= 120 || n % 2 == 1, "f{n}");
+            if there {
+                assert_eq!(contents(&mut v, &format!("f{n}")), body(n), "f{n}");
+            }
+        }
+    }
+
     fn record_cuts(copies: bool) {
+        record_cuts_with(copies, false);
+    }
+
+    fn record_cuts_with(copies: bool, runs: bool) {
         let base = recording_base_with(if copies { BIG_TOTAL } else { TOTAL }, copies);
         let new_data = pattern(3 * BLOCK_SIZE + 7, 9);
         let mut tried = 0;
@@ -16233,6 +16339,7 @@ mod tests {
             for requests_allowed in 0.. {
                 let device = CachingDisk::new(base.clone(), Some(requests_allowed));
                 let mut v = Volume::mount(device).unwrap();
+                v.set_meta_runs(runs);
                 let finished = v.put("old", &new_data).is_ok() && v.put("new", b"also").is_ok();
                 let mut device = v.into_device();
                 device.lose_power(|n| match landing {

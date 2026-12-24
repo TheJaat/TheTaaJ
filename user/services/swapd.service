@@ -1,6 +1,8 @@
 # Swap (E5): memory a program may have more of than the machine has
 # free, its pages kept in /var/swap when memory runs short. Asked for on
 # "swap"; its pager channel is its own.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no it is the pager: its own heap paged by itself would wait on itself
 grant swap.in receive
 grant files.out send
 serves swap swap.out send

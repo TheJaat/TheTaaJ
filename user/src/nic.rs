@@ -26,7 +26,7 @@ use crate::{Error, Handle};
 // The driver's layout and the ring crate's agree.
 const _: () = assert!(nic::RING_HEADER == ring::HEADER);
 const _: () = assert!(nic::RING_OUT + ring::size(nic::RING_CAPACITY) == nic::RING_MEMORY);
-const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_MAX);
+const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_LARGE);
 
 /// The rings' memory, mapped here: unmapped when the last of the two
 /// sides of this program (the `Nic`, the `Frames`) lets go of it.
@@ -291,14 +291,25 @@ impl Nic {
 
     /// As `send`, with a HINT for the card (K58): its checksum is the
     /// card's to finish, and perhaps the segment (up to SEGMENTED_MAX
-    /// bytes then) the card's to cut up - only what `info` says the card
-    /// does.
+    /// bytes then - or SEGMENTED_LARGE through the rings, K228 step 2:
+    /// `takes_large`) the card's to cut up - only what `info` says the
+    /// card does.
     pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
         let sent = self.push(frame, hint);
         if sent.is_ok() {
             self.sent += 1;
         }
         sent
+    }
+
+    /// Whether a segment of up to SEGMENTED_LARGE bytes may be sent to
+    /// this card (K228 step 2): its `offloads` (from `info`) say it takes
+    /// them, and frames go to it through the rings - through messages a
+    /// segment stays SEGMENTED_MAX, and a driver started again may not
+    /// have taken the rings.
+    pub fn takes_large(&self, offloads: u8) -> bool {
+        let segments = nic::OFFLOAD_SEGMENT | nic::OFFLOAD_SEGMENT_LARGE;
+        self.out.is_some() && offloads & segments == segments
     }
 
     /// The frames handed to the driver so far (K209: what `netinfo`
@@ -332,6 +343,11 @@ impl Nic {
                 // to again.
                 Err(ring::Error::Broken) => Err(Error::PeerClosed),
             };
+        }
+        // Longer than a driver takes in messages: refused before any
+        // piece goes (K228 step 2: only the rings carry SEGMENTED_LARGE).
+        if frame.len() > nic::SEGMENTED_MAX {
+            return Err(Error::InvalidArgument);
         }
         if self.torn {
             crate::send(self.requests, &[nic::DROP], &[])?;
@@ -440,8 +456,11 @@ impl Frames {
     }
 
     /// As `next_until`, and whether the card checked the frame's
-    /// checksums and found them right (K58: CHECKED).
-    pub fn next_checked_until(&mut self, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
+    /// checksums and found them right (K58: CHECKED). Into `frame`, of
+    /// any length: through the rings a frame as long as it holds - up to
+    /// JOINED_MAX from a card that joins segments (K228 step 3), longer
+    /// ones skipped; through messages FRAME_MAX at most.
+    pub fn next_checked_until(&mut self, frame: &mut [u8], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let assembler = match &mut self.way {
             Way::Messages(assembler) => assembler,
@@ -456,8 +475,10 @@ impl Frames {
             // (A frame too long is the driver's mistake, not a frame.)
             if let (Fed::Frame(whole), _, checked) = assembler.feed_with(&message[..n]) {
                 if whole.len() <= nic::FRAME_MAX {
-                    frame[..whole.len()].copy_from_slice(whole);
-                    return Ok(Some((whole.len(), checked)));
+                    if let Some(room) = frame.get_mut(..whole.len()) {
+                        room.copy_from_slice(whole);
+                        return Ok(Some((whole.len(), checked)));
+                    }
                 }
             }
         }
@@ -467,13 +488,14 @@ impl Frames {
 /// The next frame from the ring (K54), waiting until `deadline` for the
 /// doorbell if there is none. PeerClosed: the driver has gone - or its
 /// ring is not to be trusted, which comes to the same: listen again.
-fn next_from_ring(frames_in: &mut Consumer, channel: Handle, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
+fn next_from_ring(frames_in: &mut Consumer, channel: Handle, frame: &mut [u8], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
     let mut doorbell = [0u8; 8];
     loop {
         match frames_in.next(frame) {
             Ok(Some((tag, length))) => return Ok(Some((length, tag & nic::RING_CHECKED != 0))),
             Ok(None) => {}
-            // (Longer than a frame: the driver's mistake, skipped.)
+            // (Longer than the room: the driver's mistake, or a joined
+            // segment for a listener with a frame's room - skipped.)
             Err(ring::Error::TooLong) => continue,
             Err(_) => return Err(Error::PeerClosed),
         }

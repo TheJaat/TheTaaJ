@@ -101,6 +101,38 @@ pub fn describe(stats: &Stats) -> String {
     out
 }
 
+/// What `top` says each refresh (K157/K247, top-idle-1): each state's
+/// entries over the interval, all CPUs together, and - for a state the
+/// kernel times (mwait's; a halt's sleep ends inside its interrupt) - its
+/// share of all the CPUs' time in it: "idle: C1 120 entries; C3 812
+/// entries, 52.3% of the CPUs' time". `elapsed_us` is the interval.
+/// None if the two readings are not of the same table (the power
+/// service gave the kernel a new one between them), or there is none.
+pub fn interval(before: &Stats, now: &Stats, elapsed_us: u64) -> Option<String> {
+    if now.states.is_empty() || before.states != now.states || elapsed_us == 0 {
+        return None;
+    }
+    let cpus = now.per_cpu.len().min(before.per_cpu.len());
+    if cpus == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (n, state) in now.states.iter().enumerate() {
+        let delta = |pick: fn(&(u64, u64)) -> u64| -> u64 { (0..cpus).map(|cpu| pick(&now.per_cpu[cpu][n]).saturating_sub(pick(&before.per_cpu[cpu][n]))).sum() };
+        let entered = delta(|c| c.0);
+        let mut part = alloc::format!("C{} {entered} entries", state.c());
+        if state.kind != KIND_HALT {
+            let us = delta(|c| c.1);
+            // Per mille of the reported CPUs' time, at most 100% (a
+            // reading's microseconds may run a little past the interval).
+            let per_mille = (u128::from(us) * 1000 / (u128::from(elapsed_us) * cpus as u128)).min(1000) as u64;
+            let _ = write!(part, ", {}.{}% of the CPUs' time", per_mille / 10, per_mille % 10);
+        }
+        parts.push(part);
+    }
+    Some(alloc::format!("idle: {}", parts.join("; ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +159,37 @@ mod tests {
             describe(&stats),
             "idle states (the firmware's, chosen by the kernel), 2 CPU(s):\n  C1 halt, exit 1 us: entered 13 (time not measured)\n  C3 mwait 0x20, exit 150 us: entered 12, 3.24 s\n  cpu0: C1 10 C3 5 (1.24 s)\n  cpu1: C1 3 C3 7 (2.00 s)\n"
         );
+    }
+
+    #[test]
+    fn top_says_each_states_share_over_the_interval() {
+        let before = parse(&reply()).unwrap();
+        let mut later = reply();
+        // cpu0: C1 +4, C3 +2 entries and +400 ms; cpu1: C3 +1 and +600 ms.
+        let at = |cpu: usize, word: usize| WORDS + IDLE_HEADER + IDLE_PER_CPU * cpu + word;
+        later[at(0, 0)] += 4;
+        later[at(0, 2)] += 2;
+        later[at(0, 3)] += 400_000;
+        later[at(1, 2)] += 1;
+        later[at(1, 3)] += 600_000;
+        let now = parse(&later).unwrap();
+        // Over 2 s on 2 CPUs: 1 s of 4 s in C3.
+        assert_eq!(interval(&before, &now, 2_000_000).as_deref(), Some("idle: C1 4 entries; C3 3 entries, 25.0% of the CPUs' time"));
+        // A reading past the interval is at most 100%.
+        assert_eq!(interval(&before, &now, 100_000).as_deref(), Some("idle: C1 4 entries; C3 3 entries, 100.0% of the CPUs' time"));
+        // Nothing to say: no interval, a new table between, no table.
+        assert_eq!(interval(&before, &now, 0), None);
+        let mut other = now.clone();
+        other.states[1].hint = 0x10;
+        assert_eq!(interval(&before, &other, 2_000_000), None);
+        let mut none = now.clone();
+        none.states.clear();
+        assert_eq!(interval(&before, &none, 2_000_000), None);
+        let mut no_cpus = now.clone();
+        no_cpus.per_cpu.clear();
+        assert_eq!(interval(&before, &no_cpus, 2_000_000), None);
+        // Counters that went back (a CPU's restarted): no underflow.
+        assert_eq!(interval(&now, &before, 2_000_000).as_deref(), Some("idle: C1 0 entries; C3 0 entries, 0.0% of the CPUs' time"));
     }
 
     #[test]

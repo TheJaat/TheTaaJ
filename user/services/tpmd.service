@@ -9,6 +9,8 @@
 #   else can be given it.
 # - "tpm.check": random bytes, reading PCRs, extending PCR 16 - what the
 #   shell may give a program (tpmcheck).
+# Its heap is never swapped (K292, the M5 review):
+swap no keyd asks it while unlocking the disk's volume, which swapd writes through, and its answers carry sealed secrets
 when tpm
 grant tpm.device none
 grant tpm.requests.in receive

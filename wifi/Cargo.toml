@@ -7,3 +7,14 @@ publish = false
 
 [dependencies]
 crypto = { path = "../crypto" }
+
+[features]
+# The simulated access point, its network and radio (k218-sim-1): for the
+# `wlan` program's simulated card, started only with the kernel's
+# `wifisim` word; always in this crate's own tests.
+sim = []
+
+[dev-dependencies]
+# The tests check that the network service's DHCP client reads what the
+# simulated network's server answers (k218-sim-1).
+net = { path = "../net" }

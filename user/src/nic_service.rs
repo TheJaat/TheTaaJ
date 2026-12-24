@@ -67,7 +67,8 @@ pub trait Card {
     }
     /// As `send`, with a HINT (K58): the checksum the card is to finish,
     /// and perhaps the segment it is to cut up (a frame of up to
-    /// SEGMENTED_MAX then). A card that cannot: the checksum finished
+    /// SEGMENTED_MAX then, or SEGMENTED_LARGE through the rings to a card
+    /// that says OFFLOAD_SEGMENT_LARGE). A card that cannot: the checksum finished
     /// here, in software, and a segment refused - the client was told
     /// what the card does, and should not have sent one.
     fn send_hinted(&mut self, frame: &[u8], hint: Hint) -> bool {
@@ -92,7 +93,24 @@ pub trait Card {
     fn transmit_full(&mut self) -> bool;
     /// After an interrupt: tells the card it was seen.
     fn interrupt_seen(&mut self);
+    /// Why the card will send nothing more, if it will not
+    /// (virtio-reset-1): asked only once it has kept every transmit
+    /// buffer for GONE_WRONG_AFTER, and then at most that often - a
+    /// virtio card's NEEDS_RESET, which QEMU sets when a buffer it was
+    /// given is one it refuses, and after which it stops its queue for
+    /// good. The service then ends (`device::DEVICE_BROKEN`), and init
+    /// starts the driver afresh, which starts the card over. None: as
+    /// far as it can tell, it is only busy.
+    fn gone_wrong(&mut self) -> Option<&'static str> {
+        None
+    }
 }
+
+/// How long the card must have had no room to send before it is asked
+/// whether it has gone wrong (`Card::gone_wrong`), and how often after:
+/// a second. Its status is a register read - an exit to the hypervisor
+/// on a VM - not made while frames go out.
+pub const GONE_WRONG_AFTER: u64 = abi::TICKS_PER_SECOND;
 
 /// A listener's rings (K54): the frames it gets, and the frames it sends.
 struct Rings {
@@ -165,7 +183,13 @@ struct Service {
     crash_in: u64,
     /// The groups whose frames are taken (K36).
     groups: alloc::vec::Vec<[u8; nic::ADDRESS]>,
+    /// The longest frame the card hands over: FRAME_MAX, or JOINED_MAX
+    /// for a card that joins segments (K228 step 3, OFFLOAD_JOINED).
+    longest: usize,
 }
+
+// A joined frame fits one record of a listener's ring (K228 step 3).
+const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::JOINED_MAX);
 
 /// Sends one whole frame a client gave, from its pieces or its ring.
 /// True if it was the frame the driver is to die in (K82, CRASH): it is
@@ -205,7 +229,7 @@ impl Service {
     fn arrived(&mut self, frame: Option<&[u8]>, checked: bool, address: &[u8; nic::ADDRESS]) {
         self.stats.received += 1;
         match frame {
-            Some(frame) if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) => {
+            Some(frame) if (nic::FRAME_MIN..=self.longest).contains(&frame.len()) => {
                 if nic::for_us(frame, address) || frame.get(..nic::ADDRESS).is_some_and(|to| self.groups.iter().any(|group| to == group)) {
                     self.pass_on(frame, checked);
                 } else {
@@ -225,7 +249,14 @@ impl Service {
             return;
         };
         let to = listener.who;
-        if let Some(rings) = self.rings.iter_mut().flatten().find(|r| r.who == to) {
+        let rings = self.rings.iter_mut().flatten().find(|r| r.who == to);
+        // A joined segment (K228 step 3) goes only through the rings: in
+        // messages a frame is FRAME_MAX at most.
+        if rings.is_none() && frame.len() > nic::FRAME_MAX {
+            self.stats.dropped += 1;
+            return;
+        }
+        if let Some(rings) = rings {
             let tag = if checked { nic::RING_CHECKED } else { 0 };
             let outcome = match rings.frames_in.push(tag, &[frame]) {
                 Ok(()) if rings.frames_in.wake_needed() => match crate::send(to, &[nic::RING_READY], &[]) {
@@ -235,8 +266,9 @@ impl Service {
                 },
                 Ok(()) => Ok(()),
                 Err(ring::Error::Full) => Err(Error::QueueFull),
-                // Too long cannot be (FRAME_MAX here); broken: the
-                // listener's mistake, and the end of it.
+                // Too long cannot be (JOINED_MAX at most here, which a
+                // record holds); broken: the listener's mistake, and the
+                // end of it.
                 Err(_) => Err(Error::PeerClosed),
             };
             match outcome {
@@ -447,13 +479,20 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         listeners: Listeners::new(),
         rings: core::array::from_fn(|_| None),
         outgoing: Assembler::new(),
-        from_ring: alloc::vec![0; Hint::SIZE + nic::SEGMENTED_MAX],
+        // A card that takes segments of SEGMENTED_LARGE through the
+        // rings (K228 step 2) reads them whole; others SEGMENTED_MAX (a
+        // longer record is refused, as ring::Error::TooLong).
+        from_ring: alloc::vec![0; Hint::SIZE + if card.offloads() & nic::OFFLOAD_SEGMENT_LARGE != 0 { nic::SEGMENTED_LARGE } else { nic::SEGMENTED_MAX }],
         crash_in: 0,
         groups: alloc::vec::Vec::new(),
+        longest: if card.offloads() & nic::OFFLOAD_JOINED != 0 { nic::JOINED_MAX } else { nic::FRAME_MAX },
     };
     let address = card.address();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    // When to ask whether a card with no room to send has gone wrong
+    // (virtio-reset-1).
+    let mut stuck = virtio::Stuck::new(GONE_WRONG_AFTER);
     loop {
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
@@ -472,11 +511,21 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         // look above): the card and the clients only if they are ready
         // now, and round again.
         let full = card.transmit_full();
+        // The clock read only while full: not on every frame's turn.
+        if stuck.ask(if full { crate::ticks() } else { 0 }, full) {
+            if let Some(why) = card.gone_wrong() {
+                println!("[{name}] the card will send nothing more: {why}; ending, to be started afresh");
+                return crate::device::DEVICE_BROKEN;
+            }
+        }
         let pending = !full && !service.rings_sleep();
         let ready = match lines {
             [_, ..] if pending => crate::poll(both),
             [] if pending => crate::poll(&[requests, requests]),
-            [_, ..] if full => crate::object_wait(lines).map(Some),
+            // At most GONE_WRONG_AFTER: then the card is asked whether
+            // it has gone wrong, above (virtio-reset-1) - a card that
+            // stopped its queue raises nothing, and this waited for ever.
+            [_, ..] if full => crate::object_wait_until(lines, crate::ticks() + GONE_WRONG_AFTER),
             [_, ..] => crate::object_wait(both).map(Some),
             [] if full => {
                 crate::sleep(1);

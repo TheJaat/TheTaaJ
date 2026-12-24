@@ -532,6 +532,15 @@ keyring 6 WaitUnlocked 24 name:text8 &answer
 keyring 6 Answer reply status:u8 data:bytes
 swap 1 Heap 3 &answer &session
 swap 1 Piece 4 key:u64 size:u64 &answer &memory
+swap 2 Version 0 version:u16 &answer
+swap 2 Memory 1 size:u64 &answer &life
+swap 2 Ping 2 &answer
+swap 2 Given reply status:u8 &memory
+swap 2 Heap 3 &answer &session
+swap 2 Piece 4 key:u64 size:u64 &answer &memory
+swap 2 LiveMemory 5 size:u64 &answer
+swap 2 HeapSession 6 &answer
+swap 2 Kept reply status:u8 &memory &channel
 login 1 Version 0 version:u16 &answer
 login 1 Check 1 user:text8 key:bytes8 &answer
 login 1 Shell 2 user:text8 peer:text8 key:bytes8 signature:bytes8 proof:bytes8 term:text8 &answer &keys &screen &session
@@ -695,5 +704,11 @@ keyring 9 Fresh 37 h:bytes &answer
 keyring 9 SignMemory 38 length:u64 &answer &memory
 keyring 9 WaitUnlocked 24 name:text8 &answer
 keyring 9 Answer reply status:u8 data:bytes
+wlan 1 Version 0 version:u16 &answer
+wlan 1 Scan 1 &answer
+wlan 1 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 1 Leave 3 &answer
+wlan 1 Status 4 &answer
+wlan 1 Answer reply status:u8 text:text
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes

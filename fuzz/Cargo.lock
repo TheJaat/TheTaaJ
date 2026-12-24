@@ -113,6 +113,7 @@ dependencies = [
  "ssh",
  "taajfs",
  "usb",
+ "virtio",
  "vorbis",
  "wav",
 ]

@@ -426,7 +426,7 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
 /// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
-/// while it reads (sshd-boot-1), and power.profile (device-idle-init-1).
+/// while it reads (sshd-boot-1), and power's profile (K246).
 const WATCHED_OWN: usize = 11;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
@@ -448,6 +448,15 @@ const RETRY_EVERY: u64 = 10;
 /// again (1 s before its first ping, then this), still ends five times
 /// in a service file's usual 30 s, and init gives up on it.
 const START_PATIENCE: u64 = 500;
+/// How long past its time a service may go unanswering while memory is
+/// short (K287), in ticks: its patience again and again, up to this. A
+/// service is slow then because memory is - its pages on their way back
+/// from swap, the file service busy writing others' - not hung, and
+/// stopping it frees nothing: it only delays the writes that would free
+/// memory (TheJat-WSL's evict-race-1 mutant: fs stopped six times, init
+/// gave up on it, swapd lost pages). One hung while memory is short is
+/// still stopped, this much later.
+const SHORT_PATIENCE: u64 = 60 * abi::TICKS_PER_SECOND;
 /// How much later than it asked to be woken init may look at the
 /// watchdog before it holds that time against itself, not the services:
 /// a machine that stood still (a virtual one its host gave no time, one
@@ -462,6 +471,22 @@ const ALIVE_LIMIT: u32 = 3000;
 /// The same for a job that may take long: a service asked to stop may
 /// have 30 s for it, and after a resume every driver is asked.
 const ALIVE_LONG: u32 = 30_000;
+
+/// Whether memory is short now: the kernel's pressure handle (K86) is
+/// ready while it is low. Made at init's start (`main`, before it
+/// supervises) and kept; if the kernel will not give one, asked again at
+/// the next look, and never short meanwhile - the watchdog as before.
+fn memory_short() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PRESSURE: AtomicU64 = AtomicU64::new(0);
+    let mut pressure = PRESSURE.load(Relaxed);
+    if pressure == 0 {
+        let Ok(made) = taaj::memory_pressure() else { return false };
+        PRESSURE.store(made, Relaxed);
+        pressure = made;
+    }
+    matches!(taaj::poll(&[pressure]), Ok(Some(_)))
+}
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -488,6 +513,10 @@ struct Watch {
     /// Whether the process has not answered once yet: then the time
     /// limit is START_PATIENCE, if longer.
     starting: bool,
+    /// While memory is short (K287): when its time first ran out
+    /// unanswered, since which it has been given more. None once it
+    /// answers.
+    short_since: Option<u64>,
 }
 
 impl Watch {
@@ -495,7 +524,7 @@ impl Watch {
         let (answers_tx, answers_rx) = taaj::channel_create().ok()?;
         let mut bytes = [0u8; 16];
         bytes[..ping.len()].copy_from_slice(ping);
-        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true })
+        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true, short_since: None })
     }
 
     /// Sends a ping, if one is due. The time limit starts with the first
@@ -564,7 +593,21 @@ impl Watch {
             self.deadline = None;
             self.next_ping = now + PING_EVERY;
             self.starting = false;
+            self.short_since = None;
         }
+    }
+
+    /// Its time is up, unanswered, and memory is short (K287): its whole
+    /// patience again, if SHORT_PATIENCE has not passed since its time
+    /// first ran out. Some(first) if given - `first` true the first time
+    /// in this stretch, to be said once; None if its extra time is over.
+    fn short_of_memory(&mut self, now: u64) -> Option<bool> {
+        let since = *self.short_since.get_or_insert(now);
+        if now.saturating_sub(since) >= SHORT_PATIENCE {
+            return None;
+        }
+        self.deadline = Some(now + self.limit());
+        Some(since == now)
     }
 
     /// A new process serves this now: give it time to start, and forget
@@ -580,6 +623,7 @@ impl Watch {
         self.deadline = None;
         self.next_ping = now + PING_EVERY;
         self.starting = true;
+        self.short_since = None;
     }
 
     /// The next tick at which there is something to do.
@@ -1234,58 +1278,14 @@ fn send_options(to: Handle, name: &str, line: &str, machine: &str, first: usize)
     if !DRIVERS_WITH_OPTIONS.contains(&name) {
         return;
     }
-    // The power profile's words (device-idle-init-1) before the command
-    // line's: the last word counts, so a hand-written `nvme.apst=off`
-    // still wins - and a driver started again after a profile change
-    // starts with the profile's choice.
-    let line = with_profile(line);
     // After the command line's own words: the last counts.
     let chosen = if name == "ahci" && first > 0 { alloc::format!("{line} {}{first}", ahci::FIRST_WORD) } else { alloc::string::String::new() };
     // On the heap: init's stack is small, and a MESSAGE_MAX array on a
     // path init takes often broke it once (MaK's bug 13).
     let mut options = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-    let n = devices::driver_options(if chosen.is_empty() { &line } else { &chosen }, name, machine, &mut options);
+    let n = devices::driver_options(if chosen.is_empty() { line } else { &chosen }, name, machine, &mut options);
     if n > 0 {
         let _ = taaj::send(to, &options[..n], &[]);
-    }
-}
-
-/// The power profile power last named on `power.profile`
-/// (device-idle-2's byte, `devices::power::Profile::to_byte`), or
-/// NO_PROFILE before it says one: the disk drivers then have only the
-/// command line's words, as before.
-static DISK_PROFILE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(NO_PROFILE);
-const NO_PROFILE: u8 = 0xFF;
-
-/// `line` with the profile's disk words first, if power has named one.
-fn with_profile(line: &str) -> alloc::string::String {
-    let byte = DISK_PROFILE.load(core::sync::atomic::Ordering::Relaxed);
-    devices::power::with_disk_words((byte != NO_PROFILE).then_some(byte), line)
-}
-
-/// power's message on `power.profile` (device-idle-init-1, device-idle-2's
-/// init half): the profile now in force, one byte. Kept for every later
-/// start (`send_options`), and passed on at once to the system disk's
-/// driver - if it is one that reads `options` (DRIVERS_WITH_OPTIONS:
-/// virtio-blk would take it for a description) and is running - as
-/// `options` with the profile's words, then the command line's. Said
-/// once per change. Anything but one known byte is dropped, said.
-fn profile_changed(message: &[u8], disk: Option<(&str, Handle)>, line: &str, machine: &str, first: usize) {
-    let Some(profile) = devices::power::Profile::from_byte(message) else {
-        println!("[init] power.profile: a message that names no profile ({} bytes) - dropped", message.len());
-        return;
-    };
-    let byte = profile.to_byte();
-    if DISK_PROFILE.swap(byte, core::sync::atomic::Ordering::Relaxed) == byte {
-        return;
-    }
-    match disk {
-        Some((name, to)) if DRIVERS_WITH_OPTIONS.contains(&name) => {
-            send_options(to, name, line, machine, first);
-            println!("[init] power profile {}: the disk's driver ({name}) told {}", profile.name, profile.disk_options());
-        }
-        Some((name, _)) => println!("[init] power profile {}: the disk's driver ({name}) takes no options - kept for nothing", profile.name),
-        None => println!("[init] power profile {}: kept for the disk drivers' next start", profile.name),
     }
 }
 
@@ -1594,6 +1594,10 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
 }
 
 fn main() -> i64 {
+    // init's heap is never swapped (swap-default-1): it starts the
+    // registry and swapd, so a lookup of "swap" would wait on what it
+    // has not started yet.
+    taaj::heap_from_swap(false);
     // The services' and the sessions' groups (K100), before anything is
     // started: every program init starts goes in one of them.
     make_groups();
@@ -1939,9 +1943,6 @@ fn main() -> i64 {
     }
     // The command line's words (K132, K133).
     let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
-    // Kept under its own name for the main loop, where `line` is a log
-    // line's buffer (device-idle-init-1: the profile's options).
-    let command_words = line;
     // The machine's SMBIOS names (dmi-quirks-1, from Track D's
     // machine_info): sent to the drivers that read options, which key
     // some quirks by the machine as Linux's dmi_match does. None on a
@@ -1955,6 +1956,15 @@ fn main() -> i64 {
         Err(_) => alloc::string::String::new(),
     };
     let machine = machine.as_str();
+    // The disks' option words a power profile chose (K246/K83's init
+    // half, device-idle-2), before the command line's - whose words come
+    // last and so still win: a hand-written `nvme.apst=off` holds under
+    // any profile. The command line alone until power says a profile; a
+    // disk driver started again gets them at its start too.
+    let profile_line = core::cell::RefCell::new(alloc::string::String::from(line));
+    // The command line under a name of its own: the main loop has a
+    // `line` of its own (a buffer).
+    let command_words = line;
     // The system's disk is the one booted from, where the loader could
     // read what is written on it (K78's boot record): not the first found.
     // A PC started from a stick has a disk of its own inside, and took
@@ -2438,11 +2448,6 @@ fn main() -> i64 {
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
     let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
-    // power's profile, for the disk drivers (device-idle-init-1): power
-    // sends the profile in force as one byte; init turns it into the
-    // drivers' `options` (`profile_changed`). Both ends kept, so either
-    // side started again finds the same channel.
-    let Ok((power_profile_tx, power_profile_rx)) = keeper.pair("power.profile") else { return 2 };
     // usb's: the controller's description for each new driver, and the
     // watchdog's pings (it answers no requests).
     let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
@@ -2495,11 +2500,21 @@ fn main() -> i64 {
     let Ok((btd_ping_tx, btd_ping_rx)) = keeper.pair("btd.ping.tx") else { return 2 };
     // btd's requests (bt-4), served as "bluetooth".
     let Ok((bluetooth_in, bluetooth_out)) = keeper.pair("bluetooth.in") else { return 2 };
+    // The Wi-Fi station's (k218-sim-1): its card protocol, served as
+    // "nic.wlan", and its own requests, as "wlan". Made on every boot,
+    // as every service's are; wlan runs only with `wifisim`.
+    let Ok((wlan_nic_in, wlan_nic_out)) = keeper.pair("wlan.nic.in") else { return 2 };
+    let Ok((wlan_in, wlan_out)) = keeper.pair("wlan.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
     // power sends, usb receives; both ends kept, so either restarts.
     let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
+    // power's profile to init (device-idle-2's other half): one byte, the
+    // profile's number, whenever it changes - turned here into the disk
+    // drivers' `options`. power sends; init keeps the receiving end, so
+    // either may be started again.
+    let Ok((power_profile_tx, power_profile_rx)) = keeper.pair("power.profile") else { return 2 };
     // usbstorage's requests to name a stick (K78, `usb::disks::Publication`):
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
@@ -2537,7 +2552,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 189] = [
+    let named: [(&str, Handle); 193] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2685,6 +2700,10 @@ fn main() -> i64 {
         ("btd.ping.tx", btd_ping_tx),
         ("bluetooth.in", bluetooth_in),
         ("bluetooth.out", bluetooth_out),
+        ("wlan.nic.in", wlan_nic_in),
+        ("wlan.nic.out", wlan_nic_out),
+        ("wlan.in", wlan_in),
+        ("wlan.out", wlan_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
@@ -2811,6 +2830,9 @@ fn main() -> i64 {
         "linker" => linker != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
+        // The simulated Wi-Fi card and its access point (k218-sim-1):
+        // a test's word on the kernel's command line, never a default.
+        "wifisim" => line.split(' ').any(|word| word == "wifisim"),
         _ => false,
     };
 
@@ -2862,7 +2884,13 @@ fn main() -> i64 {
             program => program,
         };
         let present = file.runs(holds);
-        // Its channel to the registry, if it asks for names.
+        // Its channel to the registry, if it asks for names. Not for
+        // "swap" alone (swap-default-1): until k286-1 the registry
+        // waited on every namespace's channel with one object_wait, 32
+        // things at most - a namespace for each of the 40 services left
+        // it too many, registrations dropped and the registry stopped as
+        // unanswering, again and again. It waits on a port now (256
+        // namespaces); the services with no names get "swap" in k286-2.
         let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
@@ -2980,7 +3008,15 @@ fn main() -> i64 {
     let mut namespaces: alloc::vec::Vec<(&str, Handle, alloc::vec::Vec<&str>)> = alloc::vec::Vec::new();
     for service in &services {
         if let Some((_, rx)) = service.names {
-            namespaces.push((service.file.name, rx, service.file.uses.clone()));
+            let mut names = service.file.uses.clone();
+            // "swap" for its heap (swap-default-1) unless its file says
+            // `swap no`: a name, not a use - a use also orders restarts
+            // after a resume, and swapd's would restart every service.
+            // Only in a namespace it has for its other names (above).
+            if service.file.swap && !names.contains(&"swap") {
+                names.push("swap");
+            }
+            namespaces.push((service.file.name, rx, names));
         }
     }
     namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
@@ -3198,7 +3234,7 @@ fn main() -> i64 {
             // Its options from the command line first (nvme-apst-1), at
             // every start: `nvme.apst=off`. Only to drivers that read
             // them before the description.
-            send_options(disk_info_tx, disk_driver, line, machine, system_first);
+            send_options(disk_info_tx, disk_driver, &profile_line.borrow(), machine, system_first);
             // The extra disks first (ahci-ports-3), once: the driver reads
             // them until the description comes.
             send_extras(disk_info_tx, ahci_extras.take());
@@ -3476,6 +3512,12 @@ fn main() -> i64 {
             release(held, Err("power cannot be asked"), &mut services);
         }
     }
+    // The pressure handle the watchdog looks at (`memory_short`), made
+    // now rather than at the first silent service: one handle for good,
+    // there from the start. Made then, it came after boot64-test's first
+    // `ps` - when an init started again met fs's stall - and that `ps`
+    // counted it as one handle left behind in init (m5-all-1).
+    let _ = memory_short();
     // One line, written at once: other services are already printing.
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the
@@ -3588,7 +3630,17 @@ fn main() -> i64 {
                 watch.excused(now);
             }
             watch.ask(now);
-            if watch.silent(now) {
+            // Silent while memory is short: slow, not hung (K287) - more
+            // time, said once, up to SHORT_PATIENCE.
+            let silent = watch.silent(now);
+            let more = if silent && memory_short() { watch.short_of_memory(now) } else { None };
+            if let Some(first) = more {
+                if first {
+                    // Not "has not answered for": the tests read that as a
+                    // service stopped, and this one is not.
+                    println!("[init] {name} is slow to answer ({} s) while memory is short - given up to {} s more", watch.limit() / 100, SHORT_PATIENCE / abi::TICKS_PER_SECOND);
+                }
+            } else if silent {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
@@ -3636,7 +3688,7 @@ fn main() -> i64 {
         count += 1;
         watched[count] = watch_in;
         let watch_index = count;
-        // And power's profile (device-idle-init-1).
+        // And power's profile (K246).
         count += 1;
         watched[count] = power_profile_rx;
         let profile_index = count;
@@ -3695,16 +3747,22 @@ fn main() -> i64 {
             continue;
         }
         if index == profile_index {
-            // Room for any message, so a wrong one is taken off the
-            // channel too (and said) - on the heap (MaK's bug 13).
-            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-            let Ok((n, count)) = taaj::receive(power_profile_rx, &mut message, &mut handles) else { continue };
-            for &handle in &handles[..count] {
-                let _ = taaj::close(handle);
+            // A profile from power (K246): its disk choices, with the
+            // command line's words after them, to the system disk's
+            // driver if it reads options - nvme and ahci take them at run
+            // time. One byte, a profile's number; anything else dropped.
+            let mut said = [0u8; 8];
+            let Ok((n, count)) = taaj::receive(power_profile_rx, &mut said, &mut []) else { continue };
+            if count == 0 {
+                if let Some(profile) = devices::power::Profile::from_byte(&said[..n]) {
+                    let words = alloc::format!("{} {command_words}", profile.disk_options());
+                    if disk.is_some() && DRIVERS_WITH_OPTIONS.contains(&disk_driver) {
+                        send_options(disk_info_tx, disk_driver, &words, machine, system_first);
+                        println!("[init] the {} profile's disk choices sent to {disk_driver}", profile.name);
+                    }
+                    *profile_line.borrow_mut() = words;
+                }
             }
-            let running = services.iter().any(|s| s.name == disk_driver && !s.given_up && !s.absent && s.process != 0);
-            profile_changed(&message[..n], running.then_some((disk_driver, disk_info_tx)), command_words, machine, system_first);
             continue;
         }
         if index == watch_index {
@@ -4534,7 +4592,12 @@ fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
         println!("[init] /etc/init/enabled not read: no channel - no when-asked service started at boot");
         return None;
     };
-    match taaj::thread::spawn_with(64 * 1024, move || {
+    // 256 KiB, as fs's own threads (m5-boot-1, bug 13): a file request
+    // keeps the request and its answer on the stack, 16 KiB each, under
+    // the reader's own frames - 64 KiB left too little, and one more
+    // buffer on that path (the in-place probe) ran this thread past its
+    // stack's end, init killed by a page fault at every boot.
+    match taaj::thread::spawn_with(256 * 1024, move || {
         let said = enabled_text(files);
         let _ = taaj::send(tell, &said, &[]);
         let _ = taaj::close(tell);
@@ -5138,7 +5201,18 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle,
 /// init register as the sticks come (K78). A shutdown stops `user` first.
 fn uses_names_of(user: &Service, server: &Service) -> bool {
     let stick = |name: &str| (0..usb::disks::NAMES).any(|n| usb::disks::name(n) == name || usb::disks::look_name(n) == name);
-    user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
+    // A heap that may be swapped (swap-default-1) uses swapd's "swap":
+    // stopped first, so no service loses its heap's pages as it saves.
+    // Only one given "swap" - a service with a namespace, whose file does
+    // not say `swap no` (as the namespaces are made) - not each of the
+    // 28 with no namespace (swapd-safe-1, a review of the M5 stack).
+    let swaps = user.names.is_some() && user.file.swap && server.file.serves.iter().any(|serve| serve.name == "swap");
+    // A handle granted that `server` serves its name through - swapd's
+    // `grant files.out`: swapd writes the pages it keeps through fs, so fs
+    // is stopped after it. Without this, swapd and fs were ordered only by
+    // "the last started first" (swapd-safe-1).
+    let granted = user.file.grants.iter().any(|grant| server.file.serves.iter().any(|serve| serve.handle == grant.handle));
+    swaps || granted || user.file.uses.iter().any(|&name| server.file.serves.iter().any(|serve| serve.name == name) || (server.name == "usbstorage" && stick(name)))
 }
 
 /// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for

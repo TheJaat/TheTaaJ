@@ -288,7 +288,15 @@ fn main() -> i64 {
     let typed = test.type_keys(b"exit\r");
     let finished = typed && test.until(from, &|session, _| session.finished());
     test.check(finished, "exit did not finish the session");
-    test.check(test.session.keys_closed() && test.session.screen_closed(), "the shell's channels did not close");
+    // Waited for, as patiently: a process's handles close one at a time
+    // as it ends (the kernel's close_all_handles, in slot order), and
+    // the shell's screen (its output, given first) is closed before its
+    // keys. A step can see the screen closed - the session finished -
+    // while the keys are still open for a moment, and `until` stopped
+    // there (m5-all-1's full test, boot64-uefi-test, on four CPUs:
+    // m5-boot-1, bug 8). The session notices the keys at its next step.
+    let closed = finished && test.until(from, &|session, _| session.keys_closed() && session.screen_closed());
+    test.check(closed, "the shell's channels did not close");
     let off = test.client.windows(8).rposition(|window| window == b"\x1b[?2004l");
     let on = test.client.windows(8).rposition(|window| window == b"\x1b[?2004h");
     test.check(matches!((on, off), (Some(on), Some(off)) if off > on), "bracketed pastes were not turned off at the end");

@@ -402,6 +402,7 @@ dependencies = [
  "vorbis",
  "vsound",
  "wav",
+ "wifi",
 ]
 
 [[package]]
@@ -427,3 +428,10 @@ version = "0.1.0"
 [[package]]
 name = "wav"
 version = "0.1.0"
+
+[[package]]
+name = "wifi"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]

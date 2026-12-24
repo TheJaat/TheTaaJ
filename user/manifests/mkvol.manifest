@@ -1,5 +1,7 @@
 # mkvol (k184-rest-2): a TaajFS volume made on one of the disks besides
 # the system's - an encrypted one's key wrapped by keyd (keyring.admin).
+# Its heap is never swapped (K292, the M5 review):
+swap no it makes an encrypted volume's key before keyd wraps it: a key in swap outlives the boot's key in a hibernate image
 uses install.disk
 uses install.disk.2
 uses install.disk.3

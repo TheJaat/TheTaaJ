@@ -114,6 +114,26 @@ impl Trusted {
         self.key(b'l')
     }
 
+    /// Lock because the screen went off (lock-blank-1, K244): locked if a
+    /// passphrase is chosen, whatever the system's screen showed - what
+    /// was typed forgotten. Without one, nothing: going off never asks
+    /// for a passphrase (nobody is there to choose it); Ctrl+Alt+L does.
+    /// Nothing too if already locked.
+    pub fn lock_if_chosen(&mut self) -> Outcome {
+        if self.lock.is_none() || self.screen == Screen::Locked {
+            return Outcome::Nothing;
+        }
+        self.typed.clear();
+        self.first = None;
+        self.screen = Screen::Locked;
+        Outcome::Locked
+    }
+
+    /// Whether a passphrase is chosen: the screen can lock.
+    pub fn can_lock(&self) -> bool {
+        self.lock.is_some()
+    }
+
     /// The text the screen shows: its heading, and the line under it - a
     /// passphrase as one '*' a byte.
     pub fn lines(&self) -> (&'static str, String) {
@@ -217,6 +237,34 @@ impl Trusted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn going_off_locks_only_with_a_passphrase_chosen() {
+        let mut t = Trusted::new([7; 16], hash);
+        assert!(!t.can_lock());
+        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "no passphrase: never asks for one");
+        assert_eq!(t.screen(), Screen::None);
+        // Chosen at a first Ctrl+Alt+L, then unlocked.
+        t.lock_now();
+        for b in b"pass\npass\n" {
+            t.key(*b);
+        }
+        assert!(t.can_lock());
+        for b in b"pass\n" {
+            t.key(*b);
+        }
+        assert_eq!(t.screen(), Screen::None);
+        // Half-typed on the menu, then the screen goes off: locked, the
+        // half-typed forgotten.
+        t.attention();
+        assert_eq!(t.lock_if_chosen(), Outcome::Locked);
+        assert_eq!(t.screen(), Screen::Locked);
+        assert_eq!(t.lock_if_chosen(), Outcome::Nothing, "already locked");
+        for b in b"pass\n" {
+            t.key(*b);
+        }
+        assert_eq!(t.screen(), Screen::None, "the same passphrase opens it");
+    }
 
     /// Not a cryptographic hash: enough to tell inputs apart here.
     fn hash(input: &[u8]) -> [u8; 32] {

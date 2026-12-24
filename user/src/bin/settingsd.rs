@@ -252,8 +252,17 @@ struct Service {
 impl Service {
     fn new(text: &[u8], files: Handle, channels: Channels) -> Service {
         let table = Settings::parse(core::str::from_utf8(text).unwrap_or(""));
+        // Its private root (j115-13) opened now, as auditd's and
+        // packages' are (m5-boot-1, bug 5), not at its fourth path
+        // request, in its first save. A machine with a window saves the
+        // terminal's directory before boot64-test's first `ps`; one on a
+        // serial line (aarch64-keys-test) first saves at `setting set`,
+        // and the twin then counted one handle more here, in fs and in
+        // keeper (the hold) at the last `ps` (m5-boot-1, bug 9).
+        let files = Files::new(files);
+        files.open_private_root();
         println!("[settings] ready: {} settings from /{FILE}", table.list("").count());
-        Service { table, watchers: Vec::new(), files: Files::new(files), channels, guarded_refusals: 0 }
+        Service { table, watchers: Vec::new(), files, channels, guarded_refusals: 0 }
     }
 
     fn run(mut self) -> i64 {

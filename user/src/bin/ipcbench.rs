@@ -753,7 +753,15 @@ const CALLS_FOR_NS: u64 = 2_000_000_000;
 
 /// `calls`: channel_calls to the other program, paced, for `trace -c`
 /// recording meanwhile; their median, and an empty system call's.
-fn paced_calls() -> i64 {
+/// `calls replying` (K251): the same calls, the other program answering
+/// each and waiting for the next in one system call (channel_reply_receive),
+/// so that `trace -c` takes apart a round trip whose two switches both go
+/// straight where the kernel switches directly (k251-switch-1); their
+/// median alone. Either way no call goes to any other server, before
+/// those or after them, while the trace may still run: the round trips
+/// `trace -c` takes apart are this server's alone (ipcparts-test checks
+/// how each was answered).
+fn paced_calls(replying: bool) -> i64 {
     let (Ok((to_it, its_requests)), Ok((its_replies, from_it))) = (taaj::channel_create(), taaj::channel_create()) else {
         eprintln!("ipcbench: no channels");
         return 1;
@@ -770,40 +778,62 @@ fn paced_calls() -> i64 {
         eprintln!("ipcbench: no channels");
         return 1;
     };
-    if send(to_it, &[CALLS], &[theirs]).is_err() {
+    if send(to_it, &[if replying { REPLY_RECEIVE } else { CALLS }], &[theirs]).is_err() {
         eprintln!("ipcbench: the channel for calls could not be sent");
         return 1;
     }
-    if let Err(why) = both_ways(mine) {
-        eprintln!("ipcbench: a call and a send with a receive differ: {why}");
-        return 1;
+    // (The two ways compared once, in `calls`: here the answers' way is
+    // the other program's.)
+    if !replying {
+        if let Err(why) = both_ways(mine) {
+            eprintln!("ipcbench: a call and a send with a receive differ: {why}");
+            return 1;
+        }
+        println!("ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals");
     }
-    println!("ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals");
     let mut request = [0u8; 16];
     request[0] = ROUND_TRIP;
     let mut reply = [0u8; 16];
     let mut times = Vec::new();
     let start = taaj::monotonic_ns();
+    let mut number = 0u64;
     while taaj::monotonic_ns() - start < CALLS_FOR_NS {
         for _ in 0..CALLS_A_TICK {
+            // Each request its own, so that an answer to another (one
+            // late, or one twice) is seen.
+            number += 1;
+            request[8..].copy_from_slice(&number.to_le_bytes());
             let before = taaj::monotonic_ns();
-            if taaj::call(mine, &request, &[], &mut reply, &mut [], None).is_err() {
-                eprintln!("ipcbench: a call failed");
-                return 1;
-            }
+            let answered = taaj::call(mine, &request, &[], &mut reply, &mut [], None);
             times.push(taaj::monotonic_ns() - before);
+            match answered {
+                Ok((16, 0)) if reply == request => {}
+                Ok(_) => {
+                    eprintln!("ipcbench: a call failed: its answer was not its request's");
+                    return 1;
+                }
+                Err(_) => {
+                    eprintln!("ipcbench: a call failed");
+                    return 1;
+                }
+            }
         }
         taaj::sleep(1);
     }
     let _ = taaj::close(mine);
-    match both_ways_k251(to_it) {
-        Ok(true) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them"),
-        Ok(false) => println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet gave the same answers and refusals; no channel_reply_receive in this kernel"),
-        Err(why) => {
-            eprintln!("ipcbench: the two ways differ: {why}");
-            return 1;
+    if replying {
+        let (median, p99) = spread(&mut times);
+        println!("ipcbench: calls answered by channel_reply_receive, {CALLS_A_TICK} a tick: {} round trips, median {median} ns, 99% {p99} ns", times.len());
+        let _ = send(to_it, &[QUIT], &[]);
+        let _ = taaj::wait_any(&[process]);
+        for end in [to_it, from_it] {
+            let _ = taaj::close(end);
         }
+        return 0;
     }
+    // (K251's both ways are `ipcbench ways`, not here: their calls to a
+    // server answering with channel_reply_receive would fall inside the
+    // trace's span, which must hold only this server's round trips.)
     let (median, p99) = spread(&mut times);
     println!("ipcbench: calls, {CALLS_A_TICK} a tick: {} round trips, median {median} ns, 99% {p99} ns", times.len());
     // The cost of entering the kernel and leaving it, nothing done there:
@@ -933,6 +963,44 @@ fn both_ways(channel: Handle) -> Result<(), &'static str> {
         return Err("a closed handle");
     }
     Ok(())
+}
+
+/// `ways`: K251's both ways (below), against a server of its own - run
+/// on its own, so that its calls to a server answering with
+/// channel_reply_receive are never inside a trace of `calls`.
+fn ways() -> i64 {
+    let (Ok((to_it, its_requests)), Ok((its_replies, from_it))) = (taaj::channel_create(), taaj::channel_create()) else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), ..Default::default() };
+    let process = match taaj::start::start("ipcbench", &["serve"], given) {
+        Ok(process) => process,
+        Err(why) => {
+            eprintln!("ipcbench: could not start the other end: {why}");
+            return 1;
+        }
+    };
+    let status = match both_ways_k251(to_it) {
+        Ok(true) => {
+            println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet, and an answer by channel_reply_receive and by a send and a receive, gave the same answers, 0 to 16 bytes and 4095 to 16384, and the same refusals, a cycle through another channel and a receiver that cannot take the handles among them");
+            0
+        }
+        Ok(false) => {
+            println!("ipcbench: a request with a handle to a server waiting in its receive and to one not yet gave the same answers and refusals; no channel_reply_receive in this kernel");
+            0
+        }
+        Err(why) => {
+            eprintln!("ipcbench: the two ways differ: {why}");
+            1
+        }
+    };
+    let _ = send(to_it, &[QUIT], &[]);
+    let _ = taaj::wait_any(&[process]);
+    for end in [to_it, from_it] {
+        let _ = taaj::close(end);
+    }
+    status
 }
 
 /// K251's both ways: (1) the same requests, each carrying the end its
@@ -1126,7 +1194,8 @@ fn main() -> i64 {
     let arguments = taaj::arguments();
     match arguments.first().map(alloc::string::String::as_str) {
         Some("all") => all(),
-        Some("calls") => paced_calls(),
+        Some("calls") => paced_calls(arguments.get(1).is_some_and(|word| word == "replying")),
+        Some("ways") => ways(),
         Some("serve") => match (taaj::stdin(), taaj::stdout()) {
             (Some(requests), Some(replies)) => {
                 serve(requests, replies);
@@ -1135,7 +1204,7 @@ fn main() -> i64 {
             _ => 2,
         },
         _ => {
-            eprintln!("usage: ipcbench all|calls");
+            eprintln!("usage: ipcbench all|calls [replying]|ways");
             2
         }
     }

@@ -3,12 +3,32 @@
 version = 4
 
 [[package]]
+name = "cookies"
+version = "0.1.0"
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
+
+[[package]]
+name = "http"
+version = "0.1.0"
+dependencies = [
+ "cookies",
+]
+
+[[package]]
+name = "net"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "http",
+]
 
 [[package]]
 name = "wifi"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "net",
 ]

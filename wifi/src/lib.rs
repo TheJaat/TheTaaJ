@@ -14,6 +14,9 @@
 //! | `sae` | WPA3-Personal's SAE (commit and confirm): the PMK from a password |
 //! | `handshake` | the 4-way and group key handshakes, as the station (supplicant) |
 //! | `ccmp` | CCMP: data frames encrypted and checked, with replay counters |
+//! | `ap` | the 4-way and group key handshakes as the access point (k218-sim-1) |
+//! | `station` | scanning and joining, then Ethernet frames over CCMP; the `Radio` a card's driver gives (k218-sim-1) |
+//! | `sim` | a simulated access point, its network and radio (the `sim` feature: TheTaaJ's mac80211_hwsim) |
 //!
 //! No randomness of its own: the station's nonce is given (from the
 //! system's random source). No allocation but the frames it builds.
@@ -25,6 +28,7 @@
 
 extern crate alloc;
 
+pub mod ap;
 pub mod ccmp;
 pub mod eapol;
 pub mod element;
@@ -33,8 +37,15 @@ pub mod handshake;
 pub mod keys;
 pub mod llc;
 pub mod sae;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod station;
 #[cfg(test)]
 mod test_ap;
+#[cfg(test)]
+mod tests_sim;
+#[cfg(test)]
+mod tests_station;
 
 /// A MAC address.
 pub type Mac = [u8; 6];

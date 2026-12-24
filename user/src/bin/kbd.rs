@@ -78,6 +78,9 @@ const MOUSE_ACK: u8 = 0xFA;
 /// many polls instead of hanging.
 const PATIENCE: u32 = 100_000;
 
+/// Most key bytes kept from before the driver's loop runs (`Early`).
+const EARLY_MAX: usize = 128;
+
 fn wait_writable() -> bool {
     // SAFETY: reading the status port has no side effects.
     (0..PATIENCE).any(|_| unsafe { in8(STATUS) } & INPUT_FULL == 0)
@@ -97,9 +100,90 @@ fn command(byte: u8) -> bool {
     true
 }
 
+/// The 8042's translation from scancode set 2 to set 1, as the
+/// controller does it with CONFIG_TRANSLATION on (the IBM AT's table,
+/// QEMU's `translate_table`): a set 2 byte below 0x88 is looked up here;
+/// one from 0x88 up (0xE0, 0xE1, the keyboard's answers) is passed on as
+/// it is; 0xF0 (a release) is dropped, and sets bit 7 of the next byte.
+const SET2_TO_SET1: [u8; 0x88] = [
+    0xff, 0x43, 0x41, 0x3f, 0x3d, 0x3b, 0x3c, 0x58, 0x64, 0x44, 0x42, 0x40, 0x3e, 0x0f, 0x29, 0x59, //
+    0x65, 0x38, 0x2a, 0x70, 0x1d, 0x10, 0x02, 0x5a, 0x66, 0x71, 0x2c, 0x1f, 0x1e, 0x11, 0x03, 0x5b, //
+    0x67, 0x2e, 0x2d, 0x20, 0x12, 0x05, 0x04, 0x5c, 0x68, 0x39, 0x2f, 0x21, 0x14, 0x13, 0x06, 0x5d, //
+    0x69, 0x31, 0x30, 0x23, 0x22, 0x15, 0x07, 0x5e, 0x6a, 0x72, 0x32, 0x24, 0x16, 0x08, 0x09, 0x5f, //
+    0x6b, 0x33, 0x25, 0x17, 0x18, 0x0b, 0x0a, 0x60, 0x6c, 0x34, 0x35, 0x26, 0x27, 0x19, 0x0c, 0x61, //
+    0x6d, 0x73, 0x28, 0x74, 0x1a, 0x0d, 0x62, 0x6e, 0x3a, 0x36, 0x1c, 0x1b, 0x75, 0x2b, 0x63, 0x76, //
+    0x55, 0x56, 0x77, 0x78, 0x79, 0x7a, 0x0e, 0x7b, 0x7c, 0x4f, 0x7d, 0x4b, 0x47, 0x7e, 0x7f, 0x6f, //
+    0x52, 0x53, 0x50, 0x4c, 0x4d, 0x48, 0x01, 0x45, 0x57, 0x4e, 0x51, 0x4a, 0x37, 0x49, 0x46, 0x54, //
+    0x80, 0x81, 0x82, 0x41, 0x54, 0x85, 0x86, 0x87,
+];
+
+/// Set 2 bytes turned into set 1, as the controller would have: the
+/// release prefix waiting for its key across calls.
+struct Untranslated {
+    released: bool,
+}
+
+impl Untranslated {
+    fn feed(&mut self, byte: u8) -> Option<u8> {
+        if byte == 0xF0 {
+            self.released = true;
+            return None;
+        }
+        let set1 = SET2_TO_SET1.get(usize::from(byte)).copied().unwrap_or(byte);
+        Some(if core::mem::take(&mut self.released) { set1 | 0x80 } else { set1 })
+    }
+}
+
+/// Polls with no byte from the keyboard after which what it had queued
+/// is taken to be all read (`take_untranslated`). A byte a keyboard
+/// sends takes about a millisecond on the wire, a status read a
+/// microsecond or more: some milliseconds of quiet.
+const QUIET_POLLS: u32 = 5_000;
+
+/// Keys queued while the controller did not translate, taken in set 2
+/// and kept, in set 1, in `early`.
+///
+/// The controller translates a byte as the keyboard sends it, not as it
+/// is read (QEMU: as it is queued, `ps2_put_keycode`). Translation is
+/// off after a reset - a cold start before the firmware sets it, and an
+/// S3 wake, where the firmware's resume path does not set the
+/// controller up again and QEMU resets it. Keys pressed between the
+/// wake and this driver's start (it is restarted at every wake) wait in
+/// set 2 - read once translation was on, they were set 1 nonsense:
+/// suspend64-test's `uptime` typed just after the wake arrived as
+/// "zJJJ..." (t's set 2 code is set 1's z, e's is j, m's is Caps Lock,
+/// and with no set 1 release the j repeated). So they are read before
+/// translation is turned on, and translated here.
+fn take_untranslated(early: &mut Early) {
+    if !command(ENABLE_PORT_1) {
+        return;
+    }
+    let mut untranslated = Untranslated { released: false };
+    let mut quiet = 0;
+    while quiet < QUIET_POLLS {
+        // SAFETY: the status port has no side effects.
+        let status = unsafe { in8(STATUS) };
+        if status & OUTPUT_FULL == 0 {
+            quiet += 1;
+            continue;
+        }
+        quiet = 0;
+        // SAFETY: the status says a byte is there; reading it takes it.
+        let byte = unsafe { in8(DATA) };
+        // The mouse's port is off: a byte from it is a stale one.
+        if status & FROM_MOUSE == 0 {
+            if let Some(byte) = untranslated.feed(byte) {
+                early.keep(byte);
+            }
+        }
+    }
+    let _ = command(DISABLE_PORT_1);
+}
+
 /// Sets the controller up for keyboard interrupts in scancode set 1,
-/// and the mouse's if `mouse`. False if no controller answers.
-fn init_controller(mouse: bool) -> bool {
+/// and the mouse's if `mouse`. False if no controller answers. Keys the
+/// keyboard queued untranslated are kept in `early` (`take_untranslated`).
+fn init_controller(mouse: bool, early: &mut Early) -> bool {
     // Quiet both ports while reconfiguring, and drop any stale byte.
     if !command(DISABLE_PORT_1) || !command(DISABLE_PORT_2) {
         return false;
@@ -114,6 +198,9 @@ fn init_controller(mouse: bool) -> bool {
     }
     // SAFETY: the controller has answered READ_CONFIG.
     let mut config = unsafe { in8(DATA) };
+    if config & CONFIG_TRANSLATION == 0 {
+        take_untranslated(early);
+    }
     config |= CONFIG_PORT_1_INTERRUPT | CONFIG_TRANSLATION;
     config &= !(CONFIG_PORT_2_INTERRUPT | CONFIG_PORT_1_CLOCK_OFF);
     if mouse {
@@ -128,11 +215,13 @@ fn init_controller(mouse: bool) -> bool {
     command(ENABLE_PORT_1) && (!mouse || command(ENABLE_PORT_2))
 }
 
-/// Keys pressed while the mouse was being set up: kept, to be decoded
+/// Keys pressed while the mouse was being set up, or queued untranslated
+/// before the driver started (`take_untranslated`): kept, to be decoded
 /// once the driver's loop runs. A few at most - setting up takes
-/// milliseconds - and any beyond that are lost.
+/// milliseconds, and what waits from before the start is what was typed
+/// in the moment the driver was away - and any beyond that are lost.
 struct Early {
-    bytes: [u8; 16],
+    bytes: [u8; EARLY_MAX],
     count: usize,
 }
 
@@ -237,18 +326,18 @@ fn main() -> i64 {
     // The mouse is set up only for someone to tell; and the controller
     // set up again without it if it does not answer.
     let mut mouse = pointer_out.is_some();
-    if !init_controller(mouse) {
+    let mut early = Early { bytes: [0; EARLY_MAX], count: 0 };
+    if !init_controller(mouse, &mut early) {
         println!("[kbd] no PS/2 controller answered");
         return 3;
     }
-    let mut early = Early { bytes: [0; 16], count: 0 };
     let mut format = Ps2Format::Plain;
     if mouse {
         match start_mouse(&mut early) {
             Some(answered) => format = answered,
             None => {
                 mouse = false;
-                if !init_controller(false) {
+                if !init_controller(false, &mut early) {
                     println!("[kbd] no PS/2 controller answered");
                     return 3;
                 }
@@ -272,6 +361,8 @@ fn main() -> i64 {
     // Where the keys go - held, not dropped, when their reader's queue
     // is full (K?-lost-key).
     let mut out = keys::Out::new("kbd", output, pointer_out);
+    // What a life before this one left held down is up (K285).
+    out.keys_up();
     let mut early = early.bytes.into_iter().take(early.count);
     loop {
         // Keys that did not fit before, first: older keys go first.

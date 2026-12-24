@@ -1,0 +1,13 @@
+# Wi-Fi (K218, k218-sim-1): the station - scan, join, the 4-way
+# handshake, CCMP - served as a network card, "nic.wlan", which the
+# network service takes as it takes a USB adapter; and its requests,
+# "wlan", for the `wifi` command. No card's driver exists yet: its radio
+# is the simulated one (an access point and a little network inside it),
+# so it is started only when the kernel's command line says `wifisim`.
+# Holds no device. Not in a recovery start (K133).
+when wifisim
+unless recovery
+grant wlan.nic.in receive
+grant wlan.in receive
+serves nic.wlan wlan.nic.out send
+serves wlan wlan.out send
