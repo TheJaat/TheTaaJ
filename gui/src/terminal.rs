@@ -1201,6 +1201,132 @@ pub fn found_after_output(found: Option<(usize, usize)>, moved: TextMoved) -> Op
     Some((line.checked_sub(dropped)?, column))
 }
 
+/// What a pane's shell is left with init under, in the terminal's hold
+/// (k271-crash-1): "pane." and a number the terminal gives, never 0.
+pub fn shell_name(id: u32) -> alloc::string::String {
+    alloc::format!("pane.{id}")
+}
+
+/// The number a name in the terminal's hold is a pane's shell under, if
+/// it is one: the hold's names are the terminal's own, but read from
+/// another process (init), so any text gives an answer.
+pub fn shell_id(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("pane.")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&id| id != 0)
+}
+
+/// The number the next pane's shell is left under: past every one held
+/// (`held` from the hold, any order), so that a new one never takes the
+/// name of a shell a crashed terminal left there; 1 with none. Past
+/// u32::MAX, the smallest number not held.
+pub fn next_shell(held: &[u32]) -> u32 {
+    match held.iter().max() {
+        None => 1,
+        Some(&most) if most < u32::MAX => most + 1,
+        Some(_) => (1..=u32::MAX).find(|id| !held.contains(id)).unwrap_or(1),
+    }
+}
+
+/// A restarted terminal's kept panes and the shells left with init
+/// (k271-crash-1): for each kept pane, in order (`kept`, the number its
+/// shell was left under, as the kept header says), the number to take
+/// its shell back by - or None, a new shell to ask for: the header named
+/// none, or one not held (forgotten: its pane was closed after the text
+/// was last written down). A number is given to one pane at most, the
+/// first naming it (a header found after a crash may say anything). And
+/// the held numbers no kept pane names, in order: shells the crashed
+/// terminal left there after it last wrote its panes down, each given a
+/// tab of its own.
+pub fn shells_back(kept: &[Option<u32>], held: &[u32]) -> (alloc::vec::Vec<Option<u32>>, alloc::vec::Vec<u32>) {
+    let mut left: alloc::vec::Vec<u32> = held.to_vec();
+    left.sort_unstable();
+    left.dedup();
+    let back = kept
+        .iter()
+        .map(|&id| {
+            let id = id.filter(|id| left.contains(id))?;
+            left.retain(|&other| other != id);
+            Some(id)
+        })
+        .collect();
+    (back, left)
+}
+
+/// The kept panes' shells' numbers written into `out` (k271-crash-1, the
+/// end of term's kept header): four bytes each, little-endian, 0 for a
+/// pane with none or none there; as many as fit.
+pub fn write_shells(out: &mut [u8], ids: &[Option<u32>]) {
+    for (k, slot) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *slot = ids.get(k).copied().flatten().unwrap_or(0).to_le_bytes();
+    }
+}
+
+/// Kept pane `k`'s shell's number (from 0), as `write_shells` wrote it:
+/// None for 0, or past the bytes.
+pub fn read_shell(bytes: &[u8], k: usize) -> Option<u32> {
+    let word = bytes.get(4 * k..4 * k + 4)?;
+    Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]])).filter(|&id| id != 0)
+}
+
+#[cfg(test)]
+mod shells {
+    use super::{next_shell, read_shell, shell_id, shell_name, shells_back, write_shells};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn a_shell_is_named_by_a_number_and_read_back() {
+        for id in [1, 7, 4_000_000_000] {
+            assert_eq!(shell_id(&shell_name(id)), Some(id));
+        }
+        for name in ["pane.0", "pane.", "pane.x", "pane.-1", "pane.+3", "pane.99999999999", "window.3", "pane.3 ", ""] {
+            assert_eq!(shell_id(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_shell_never_takes_a_held_name() {
+        assert_eq!(next_shell(&[]), 1);
+        assert_eq!(next_shell(&[3, 9, 1]), 10);
+        assert_eq!(next_shell(&[u32::MAX, 1, 2]), 3);
+        let held = [u32::MAX, 5];
+        assert!(!held.contains(&next_shell(&held)));
+    }
+
+    #[test]
+    fn each_kept_pane_takes_its_own_shell_back_once() {
+        // Panes 1-3 kept, their shells 4, 9 and 2 held, and 11 left by a
+        // pane opened after the text was last written down.
+        assert_eq!(shells_back(&[Some(4), Some(9), Some(2)], &[2, 4, 9, 11]), (vec![Some(4), Some(9), Some(2)], vec![11]));
+        // A pane closed after it (its shell forgotten): a new shell for
+        // it; a pane kept with no shell (no hold then): a new one too.
+        assert_eq!(shells_back(&[Some(4), None, Some(7)], &[4]), (vec![Some(4), None, None], vec![]));
+        // A header naming one shell twice (memory after a crash): the
+        // first pane gets it, the second a new shell.
+        assert_eq!(shells_back(&[Some(5), Some(5)], &[5, 5]), (vec![Some(5), None], vec![]));
+        // Nothing kept: every held shell a tab of its own, in order.
+        assert_eq!(shells_back(&[], &[8, 3]), (vec![], vec![3, 8]));
+    }
+
+    #[test]
+    fn the_kept_numbers_are_written_and_read_whole() {
+        let mut bytes = [0xAAu8; 12];
+        write_shells(&mut bytes, &[Some(1), None, Some(0x0102_0304)]);
+        assert_eq!(bytes, [1, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2, 1]);
+        let read: Vec<Option<u32>> = (0..4).map(|k| read_shell(&bytes, k)).collect();
+        assert_eq!(read, vec![Some(1), None, Some(0x0102_0304), None]);
+        // Fewer numbers than room: the rest 0. More: what fits.
+        write_shells(&mut bytes, &[Some(9)]);
+        assert_eq!((read_shell(&bytes, 0), read_shell(&bytes, 1), read_shell(&bytes, 2)), (Some(9), None, None));
+        write_shells(&mut bytes[..4], &[Some(1), Some(2)]);
+        assert_eq!(read_shell(&bytes, 0), Some(1));
+        assert_eq!(read_shell(&bytes[..6], 1), None, "a number cut short is none");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

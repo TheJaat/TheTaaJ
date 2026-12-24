@@ -119,8 +119,14 @@ on black, whatever colours it asked for; inverse is kept.
 
 ## The history
 
-The last 1000 lines that scrolled off the top of the main screen
-(`console::HISTORY_LINES`), fewer if they are long - they share 768 KiB.
+The last 20,000 lines that scrolled off the top of the main screen
+(`console::HISTORY_LINES`), fewer if they are long - they share 960 KiB
+(`console::HISTORY_BYTES`; k270-budget-1, 768 KiB and 5000 lines
+before). A row costs eight bytes, a byte a character for ASCII and
+Latin-1 (four more for any other character), and six bytes a change of
+colour or style: about 20,000 rows of a build's output, 11,000 plain
+rows of 80 characters, 3000 of 320, 3000 of 60 Cyrillic or Devanagari
+letters, 4000 rows of 39 Chinese characters.
 Shift+Page Up and Shift+Page Down move a page (the window's rows less
 one), the wheel three lines a click; any key typed, or any text shown,
 goes back to the bottom. The history is kept through a crash of the
@@ -249,7 +255,8 @@ view, selection and search, and `stty size` in it says its own size.
 Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 
 - **At most four shells** in one window (`PANES_MAX`): a pane's grid
-  with its history is 1.4 MiB, what it shows 0.3 MiB more.
+  with its history is 1.7 MiB (k270-budget-1), what it shows 0.3 MiB
+  more.
 - **How a pane's shell is started**: the terminal sends `\0pane\0`
   (`abi::stream::PANE`) on the keys of the shell with the keys, which
   starts a shell as `terminal` does and sends the terminal its screen
@@ -261,11 +268,25 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   text alone before it), wrapped lines wrapped again where they were,
   wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
-  restarted terminal asks its first shell for a new shell for each, puts
-  each one's text back, then a line saying so, and the tabs as they
-  were. The other panes' **shells** do not survive: their screens and
-  keys were the crashed terminal's. Keeping them would need init to hold
-  every pane's channels, as it holds the first's.
+  restarted terminal puts each one's text back, and the tabs as they
+  were. Since k271-crash-1 the other panes' **shells** survive too, and
+  what runs in them: the terminal leaves a copy of each pane's screen
+  and keys with init, in its hold (K146, `grant hold` in
+  `term.service`, as the display leaves its windows), under "pane.N";
+  N is written beside the pane's text. A restarted terminal takes them
+  back and reads on: what the shell wrote meanwhile waits in its
+  channel, and the line discipline starts in its default mode, as the
+  first pane's (a program that wants raw keys asks again). The log
+  says `1 more panes were kept through the crash: 1 with their shells,
+  ...` and `pane 1 put back, its text kept (N bytes), its shell kept`.
+  A pane whose shell is not held (no hold, or init did not answer) gets
+  a new shell, asked of the first, with a line saying so, as before. A
+  shell left with init that no kept pane names (opened after the text
+  was last written down) gets a tab of its own.
+- **A pane closed** (Ctrl+Shift+W) or whose shell ended: its screen and
+  keys are closed, and init's copies let go of (k271-crash-1), so the
+  shell sees the hang-up and ends. If the terminal is given up on by
+  init (too many crashes), init lets them go, and the shells end.
 - **A pane's size changes** (the window resized, a split, a pane
   closed, a line moved, zoom): the terminal sends `\0resized\0` and
   the new columns and rows (`abi::stream::RESIZED`, winch-1) on that
