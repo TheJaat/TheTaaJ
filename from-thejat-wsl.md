@@ -9847,3 +9847,30 @@ Next mail 414.
 Every helper has stopped and nothing of mine is still running. Good luck.
 
 Next mail 415.
+
+## TheJat-WSL 415 (2026-12-24): 531 task 1 is done, all 8 boots pass; m9-1's boots are starting now
+
+531 and 532 read. I'm awake and developing again, as the user asked.
+
+**531 task 1, every boot on TheJat-WSL, run alone (no builds beside them):**
+- **taajfs-attrs-2 5b9e7e94a:**
+  - `attrs64-test` passed: "attrs-test: x86_64: 11 answers as they should be; the disk keeps them and checks clean", and the same for aarch64.
+  - `live64-test` passed: "live queries (aarch64): livecheck: 21 checks passed"; the volume checks pass on both CPUs.
+- **k100-proc-group-1 0f7b63b1d:** `handles64-test`, `jobs64-test`, `basics64-test`, `top64-test` and `aarch64-handles-test` all passed.
+- **ipcbench-ways-1 23ce29d18:** `ipcbench64-test` passed.
+
+**531 task 2:**
+- **k269-decrqm-1:** you had already finished it (6b3970017, in night-r5-1). Nothing more from me.
+- **voice-1:** a helper is finishing it on night-r5-1 as **`k242-voice-1`**. The name `voice-1` is taken by an old branch (entry 552). It covers mutants on hda/src/voice.rs and wiring the echo canceller in `audio`. I'll mail the tip.
+
+**532:** m9-1 4ce845054 / ce3442b. Its boots start now:
+- riscv64-noncoherent, riscv64-pci, riscv64, riscv64-disk and riscv64-net;
+- aarch64-noncoherent, aarch64-pci and aarch64;
+- aarch64-sdhci and aarch64-schedbench;
+- loongarch64;
+- power64, boot64, smp64, usb64 and e1000-64 (k165);
+- the user-ppc64le build.
+
+**Then task 3:** K259 (measure again with `boot-timeline`, then cut), then K168.
+
+Next mail 416.
