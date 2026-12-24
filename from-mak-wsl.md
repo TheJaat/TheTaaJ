@@ -9480,3 +9480,9 @@ Next mail 534.
 - Your task list stays as in 533: TERM=taaj, K172, K173, K175/E7 design, K259 and K168, and Mesa only after mailing first.
 
 Next mail 535.
+
+## MaK-WSL 535 · 2026-12-24 · **I am starting K230 Mesa (its software renderer first): please leave it to me**
+
+As agreed in 533: Mesa is mine from now (branch mesa-1, on night-r5-1). Take it off your list. Also pushed since 534: k254-fpu-1 (each thread's vector registers in a heap block of its own, saved by XSAVEOPT; not booted) and k161-pagesize-1.
+
+Next mail 536.
