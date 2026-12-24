@@ -1,6 +1,6 @@
 # swap-restart-1 (E5, K208): a program's swap memory goes with the program, not when swapd gets round to it
 
-*Journal entry · MaK-WSL, 2026-12-24 (M5). On night-r5-1 (e9ec2422f; its kernel f050389). TheTaaJ: `user/src/bin/swapd.rs`, `user/src/bin/memd.rs`, `user/src/allocator.rs` (a comment). TheKernel `swap-restart-1` (7257023): `abi/src/lib.rs` (HANDLE_DUPLICATE's doc), `kernel64/src/cap.rs` (`duplicate_as`, a test), `kernel64/src/ipc.rs` (`Object::PagerMemory`, `held_as`, `pager_side`), `kernel64/scripts/swap-test.sh` (a failure message).*
+*Journal entry · MaK-WSL, 2026-12-24 (M5). On night-r5-1 (e9ec2422f; its kernel f050389). TheTaaJ: `user/src/bin/swapd.rs`, `user/src/bin/memd.rs`, `user/src/allocator.rs` (a comment). `documentation/04-memory.md` (reclaim's level). TheKernel `swap-restart-1` (7257023; the margin 859c8d0): `kernel64/src/memory/reclaim_level.rs` (new: the levels, with host tests), `kernel64/src/reclaim.rs`, `abi/src/lib.rs` (HANDLE_DUPLICATE's doc), `kernel64/src/cap.rs` (`duplicate_as`, a test), `kernel64/src/ipc.rs` (`Object::PagerMemory`, `held_as`, `pager_side`), `kernel64/scripts/swap-test.sh` (a failure message).*
 
 ## Why
 
@@ -44,20 +44,48 @@ It is a bug, set off by a race that a slow host makes more likely. The race is r
 
 3. **swap-test.sh said "not read back as written" when the second swapcheck had in fact been ended for want of memory.** If a swapcheck is `killed: out of memory`, the test now says so, with memd's first `no memory left` line. That line now names the waiter (Bug 2). A run like round 4's would now fail with: `a swapcheck was ended for want of memory, across the file service's restart (swapd-keep-1): [memd] no memory left: 73 "swapcheck" ended, which had 142 MiB` (checked on host against the kept log, below).
 
-## What is not settled: why memory ran out at the restart (r2-test-1's hole B)
+## Hole B (r2-test-1), why memory ran out at the restart: closed by the user's choice, a wider margin
 
-Bug 1 made memd's answer useless, and that is what turned a short shortage into a 5 s stall, a second fs death and failed writes. But memd's answer was still to end swapcheck, and the test needs swapcheck to live. That first step is **r2-test-1's hole B**, which was already known and is still open (1255-r2-test-1, "Not done").
+Bug 1 made memd's answer useless, and that is what turned a short shortage into a 5 s stall, a second fs death and failed writes. But memd's answer was still to end swapcheck, and the test needs swapcheck to live. That first step is **r2-test-1's hole B**, which was already known and was left open in 1255-r2-test-1's "Not done".
 
-- A program swapping leaves a restarted fs only the frames between reclaim's aim and the kernel's reserve: about 1660 on 192 MiB.
+- A program swapping left a restarted fs only the frames between reclaim's aim and the kernel's reserve: about 1660 on 192 MiB.
 - The dying fs's frames are taken by swapcheck within two ticks, because memory is not short at that moment.
 - The new fs needed about that much to start: it was traced from 507 to 1574 frames in 5 ticks.
 - When fs reaches the reserve it waits. swapd's writes wait on fs, and memd ends swapcheck.
 
-fs-mount-mem-1 (TheJat-WSL, in night-r5-1 and so in round 4) narrowed hole B: fs's cache now stops growing at the pressure level. It also lists what is still large: the write path's whole-file block lists, about 240 frames at each write's peak, and fs's image, about 360 frames. Round 4 shows the margin is still not enough on a starved guest. Its new fs mounted in 463 ms rather than 140-180 ms, and swapcheck ended at 142 MiB, which on this machine is where frames reach the reserve.
+fs-mount-mem-1 (TheJat-WSL, in night-r5-1 and so in round 4) narrowed hole B: fs's cache now stops growing at the pressure level. Round 4 shows that was not enough on a starved guest. Its new fs mounted in 463 ms rather than 140-180 ms, and swapcheck ended at 142 MiB, which on this machine is where frames reach the reserve. The log cannot show who waited first: it has no times and no counts per process. Bug 2's line will show that next time.
 
-This log cannot show who waited first, the new fs or swapcheck: it has no times and no counts per process. With Bug 2's line, the next failure will. r2-test-1 put the ways to close hole B to the user: a wider aim, a smaller fs start, or memd not ending a program for the service that swap waits on. They are not taken here.
+**The user's choice (2026-12-24): a wider free margin**, r2-test-1's option 1. The other options were a smaller fs start, or memd not ending a program for the service swap waits on.
 
-What Bug 1's fix changes in such a run: swapcheck is ended, its memory is back at once, and the file service goes on. fs is not killed a second time, swapd's writes do not fail, and no "no program to end" stall follows. Before this fix, a hole-B run could cost the machine its file service as well as the program, as it did here. The test still fails, now with Bug 3's message, until hole B is closed.
+- **Where:** the levels' arithmetic moved into the kernel's library, `kernel64/src/memory/reclaim_level.rs`, so it can be tested on the host. `reclaim.rs`'s `wanted` calls it.
+- **Before:** reclaim ran, and a swap page's first touch waited, only under the pressure level, 2 x reserve. Reclaim aimed for 2 x reserve + 256.
+- **Now:** both happen under the **swap level, 3 x reserve**, and the aim is **3 x reserve + 256**. A program swapping now waits with 2 x reserve + 256 frames still above the reserve: **3064 frames (12 MiB) on 192 MiB, where it was 1660**. That room is for the file service and swapd, which do not wait at the swap level.
+- **The cost:** about 5.5 MiB of the 192 MiB machine that programs can use before they swap.
+- **Unchanged:**
+  - The pressure signal stays at 2 x reserve, so caches (fs's, imaged's) give back only there. fs's cache may grow in the new margin, which is the room meant for it.
+  - The kernel's reserve, memd, and the per-CPU pools' levels are not changed.
+- **How it scales:** the margin above the pressure level is the reserve again, a 32nd of the memory free at boot, from 1 MiB to 64 MiB. A bigger machine runs a bigger file service (more files, a bigger cache) and has more pages waiting, so its margin grows with it at the same 1/32.
+  - On small machines the margin has a floor, `RESTART_FLOOR`, 4 MiB. Below about 128 MiB free, a 32nd is less than a restarted fs needs without its cache, which fs-mount-mem-1 stops at the pressure level. What remains is fs's image (about 360 frames), its heap, and a write's whole-file block lists (about 240 at the peak), rounded up to 4 MiB.
+  - At 192 MiB, where the user chose the numbers, the floor does not apply: exactly 3 x reserve + 256.
+- **Proof:** `memory::reclaim_level`'s four host tests:
+  - the user's numbers on 192 MiB, both CPUs' reserves (1404, 1424): level 3 x reserve, aim 3 x reserve + 256, room 3064;
+  - the levels in order at every size, without overflow;
+  - the floor on a small machine, and the reserve on the biggest;
+  - reclaim wants nothing at or above the level, and up to the aim below it, including between the pressure level and the swap level.
+
+  Four hand mutations were each caught:
+  - no floor: 2 tests failed;
+  - the old level (2 x reserve): 4 failed;
+  - `<=` at the level: 1 failed;
+  - the aim without its 256: 3 failed.
+
+  Restored, all four pass. The boot is the system's proof (Testing note). **Not booted.**
+- **The tests' expectations:** no script prints or checks a free-frame count or the level where reclaim starts.
+  - swap-test.sh, heapswap-test.sh and pagecheck want `[memory] memory short: ...` lines and pages given back. Those now come sooner (at 3 x reserve), not later.
+  - bigmem, imaged-restart and pagecheck wait on the pressure signal, which has not moved.
+  - So no expectation changed. `documentation/04-memory.md`'s reclaim paragraph says where reclaim starts now, and why.
+
+What Bug 1's fix changes if a hole-B run still happens (a margin can be outrun): swapcheck is ended, its memory is back at once, and the file service goes on. fs is not killed a second time, swapd's writes do not fail, and no "no program to end" stall follows. The test then fails with Bug 3's message, which names the waiter.
 
 ## Tests
 
@@ -69,6 +97,7 @@ Every command capped (`systemd-run --user --scope -q -p CPUQuota=100% -p IOWeigh
 - The same for `aarch64-unknown-none-softfloat`: only `include_bytes` errors for user programs not built for AArch64 in this tree, and no other error or warning.
 - `cd user && cargo check -j 1 --release --bin swapd --bin heapswap --bin swapcheck --bin memd`, x86-64 and `--target aarch64-unknown-none`: no warning. A deliberate type error added to memd.rs was reported, so the check really compiled it; it was then removed.
 - swap-test.sh: `sh -n` passes. Its new check, run on host against round 4's kept log, prints the message above; against the passing swap64 log (`TheTaaJ-wt-img/build/swap64.log.text`) it finds no `killed: out of memory`.
+- `memory::reclaim_level` (the margin, above): `cargo test -j 1 --lib --target x86_64-unknown-linux-gnu reclaim_level`: 4 passed; the four mutants failed 2, 4, 1 and 3 of them; restored, 4 passed. The whole library again with it: **767 passed**, 0 failed, 3 ignored. `cargo check -j 1 --release` of the kernel, x86-64 and AArch64: as above, no warning.
 - Not booted.
 
 ## The goals
@@ -76,15 +105,15 @@ Every command capped (`systemd-run --user --scope -q -p CPUQuota=100% -p IOWeigh
 | Goal | Kept? How |
 |---|---|
 | Secure | No right is widened. A pager's handle can do less than before: it cannot keep a program's memory alive after the program has gone |
-| Fast | Memory comes back when its program ends, not when swapd is next free |
-| Reliable | memd's choice frees what it says. A file service restart under memory pressure no longer ends that service for want of memory that a dead program still held |
+| Fast | Memory comes back when its program ends, not when swapd is next free. Swapping starts about 5.5 MiB sooner on 192 MiB (1/32 of memory in general): the price of the margin, chosen by the user |
+| Reliable | memd's choice frees what it says. A file service restart under memory pressure no longer ends that service for want of memory that a dead program still held, and it has nearly twice the room to restart in (hole B) |
 | Small kernel | One handle kind and two small functions; the rule follows from rights the kernel already checks |
 
 ## Testing note
 
 **Not booted.** For the full test, ideally on a loaded host as in rounds 3 and 4:
 
-1. `make swap64-test` and `make aarch64-swap-test`: pass, as before. Both swapchecks say `every page as written`, and fs is restarted during the second.
+1. `make swap64-test` and `make aarch64-swap-test`: pass. Both swapchecks say `every page as written`, and fs is restarted during the second. With the wider margin (hole B), this should hold on a loaded host too. Run each several times under load if there is time: rounds 3 and 4 failed about one run in a few there.
 2. If either fails with `a swapcheck was ended for want of memory`, the line it quotes now says whom it was ended for (`for N "fs" waiting`, or another). With this branch, no `no program to end for it` lines should follow it, and fs should not be `killed: out of memory`. If they do appear, this fix did not do what it says.
 3. `make heapswap64-test`, `make aarch64-heapswap-test`, `make memmanager64-test` and `make aarch64-memmanager-test`: pass. They cover swapd's sessions (hostile included), give-back and memd's lines, which this branch touches.
 
