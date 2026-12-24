@@ -266,7 +266,10 @@ impl Service {
             }
             return;
         }
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        // A frame of FRAME_MAX at most, in PIECE_MAX pieces (`nic::split`):
+        // a piece's buffer, not a message's, on the stack of every frame
+        // passed on (MaK-WSL's bug 13).
+        let mut message = [0u8; 1 + nic::PIECE_MAX];
         let mut send = |op: u8, piece: &[u8]| {
             message[0] = op;
             message[1..=piece.len()].copy_from_slice(piece);
@@ -471,8 +474,9 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         longest: if card.offloads() & nic::OFFLOAD_JOINED != 0 { nic::JOINED_MAX } else { nic::FRAME_MAX },
     };
     let address = card.address();
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    // On the heap (MaK-WSL's bug 13): 32 KiB off the service's stack.
+    let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     loop {
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
