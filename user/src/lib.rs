@@ -38,6 +38,8 @@ pub mod start;
 pub mod swap;
 pub mod keyring;
 pub mod machine;
+// A message's room on the heap, from kept spares (K295, files-heap-1).
+pub mod message_buffer;
 // Encrypted TaajFS volumes (K184): their cryptography and key slots.
 pub mod sealed;
 pub mod signed;
@@ -261,7 +263,10 @@ pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
 /// way through one large write returns that count, as Linux's does
 /// (k264-3); it said EPIPE, as if nothing had gone.
 pub fn write_to_stream_counted(channel: Handle, bytes: &[u8]) -> Result<(), (usize, Error)> {
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    // On the heap (K295, files-heap-1): println! comes here, from threads
+    // with small stacks too. Uncleared: each send is of bytes just
+    // written (message_buffer.rs).
+    let mut message = message_buffer::MessageBuffer::uncleared();
     message[0] = abi::stream::DATA;
     let mut went = 0;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
@@ -345,8 +350,10 @@ impl Input {
                 }
                 self.asked = true;
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match receive(channel, &mut message, &mut []) {
+            // Off the stack, uncleared: read no further than what came
+            // (K295, message_buffer.rs).
+            let mut message = message_buffer::MessageBuffer::uncleared();
+            match receive(channel, &mut message[..], &mut []) {
                 // A message with no bytes in it is not the end: only a
                 // closed channel is. Go round again.
                 Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
@@ -385,8 +392,10 @@ impl Input {
             if !matches!(poll(&[channel]), Ok(Some(_))) {
                 return (false, false);
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match receive(channel, &mut message, &mut []) {
+            // Off the stack, uncleared: read no further than what came
+            // (K295, message_buffer.rs).
+            let mut message = message_buffer::MessageBuffer::uncleared();
+            match receive(channel, &mut message[..], &mut []) {
                 Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
                     self.asked = false;
                     self.held.clear();
