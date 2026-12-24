@@ -15,9 +15,13 @@ use crate::protocol::{valid_name, GIVEN_MAX, GIVE_NAME};
 /// init.services and init.power - were dropped, with one line in the
 /// log; `service` and `poweroff` then found nothing.)
 pub const SERVICES_MAX: usize = 64;
-/// Most namespaces. The program waits on every client channel and the
-/// admin channel at once, and the kernel waits on 32 things at most.
-pub const NAMESPACES_MAX: usize = 30;
+/// Most namespaces. It was 30 while the program waited on every client
+/// channel and the admin channel with one object_wait, which takes 32
+/// things at most; since K286 it waits on a port. 256: each namespace is
+/// a handle of the registry's, with up to two given to it (K108,
+/// GIVEN_TOTAL_MAX) - 256 + 516 + SERVICES_MAX (64), and a few of its
+/// own, within a process's 1024.
+pub const NAMESPACES_MAX: usize = 256;
 /// Most names in one namespace: as many as there may be services.
 /// (It was 16, and the shell's namespace reached 17 with "audio",
 /// K47: the registry refused the whole namespace, and the shell found

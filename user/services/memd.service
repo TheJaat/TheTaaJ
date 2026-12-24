@@ -1,6 +1,8 @@
 # The memory manager (K86): when the machine has no memory left, it
 # chooses which program ends. The system handle with `kill` is what lets
 # it: MEMORY_MANAGER asks for that.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no it acts when memory is short, when swapped pages come back slowest
 grant system kill
 # It must run while everything else waits for memory.
 priority watched

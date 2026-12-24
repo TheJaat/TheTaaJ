@@ -1,4 +1,6 @@
 # The system log (K136): the kernel's ring, kept in a file.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no swapd, fs and the drivers log through it while memory is short: its heap must not wait on them
 when log
 grant log.memory read
 grant files.out send delegable

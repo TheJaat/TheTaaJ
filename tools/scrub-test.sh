@@ -71,7 +71,14 @@ copy = 2 + ((n - 2) % span + span // 2) % span
 print("same" if data[n * 4096:(n + 1) * 4096] == data[copy * 4096:(copy + 1) * 4096] else "differ")
 ' "$1" "$2"
 }
-for block in "$dir" "$inode" "$unread"; do
+# unread.txt's block damaged first, by `tfstool damage` (damage-1), the
+# command M5's manual test gives the user: it opens the volume, and a read
+# through a block already damaged would mend it on the host (the first
+# run of this, with the other two damaged first: d's block was mended
+# before the boot, and only 1 was mended as read). Then two by hand.
+"$TFSTOOL" damage "$DISK" d/unread.txt | grep -q "^damage: d/unread.txt's block $unread damaged" || fail "tfstool damage did not damage unread.txt's block $unread"
+[ "$(pair "$DISK" "$unread")" = differ ] || fail "block $unread is not damaged"
+for block in "$dir" "$inode"; do
     python3 -I -c '
 import sys
 with open(sys.argv[1], "r+b") as f:

@@ -1,4 +1,6 @@
 # The file service: the disk's files.
+# Its heap is never swapped (swap-default-1, K208's default):
+swap no swapd writes /var/swap through it: a page of fs's heap swapped out could only come back through fs
 grant files.in receive
 grant files.look.in receive
 grant names send

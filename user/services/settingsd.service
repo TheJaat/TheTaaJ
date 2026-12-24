@@ -7,6 +7,8 @@
 # time, so a broken one must not reach those: only the shell holds
 # settings.admin, and gives it on only in an administrator's session.
 # Its grant is the 4th (startup handle 3), after the files.
+# Its heap is never swapped (K292, the M5 review):
+swap no power, whose heap is never swapped, asks it - also while it suspends or hibernates
 grant settings.in receive
 grant settings.change.in receive
 grant files.out send

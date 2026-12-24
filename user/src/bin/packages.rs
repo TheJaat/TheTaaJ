@@ -299,6 +299,10 @@ fn tree(paths: &[String], cache: &BTreeMap<String, Checked>, stamp: u64) -> Tree
 /// The thread: reads the set, puts it in use, and again whenever the
 /// directory changes.
 fn keep_reading(files: Files, live: Arc<Mutex<Tree>>) {
+    // Its private root at the start, not part-way through a later
+    // reading of the set: a handle opened after boot64-test's first `ps`
+    // is one it counts as left behind (`Files::open_private_root`).
+    files.open_private_root();
     let mut cache: BTreeMap<String, Checked> = BTreeMap::new();
     // The packages not used, by file: its size and stamp when it was.
     let mut refused: BTreeMap<String, (u64, u64)> = BTreeMap::new();

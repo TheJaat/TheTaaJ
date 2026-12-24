@@ -28,6 +28,13 @@
 //! removed (fileserver's `nodes`). Its handle can be handed to another
 //! program, which then has that one file - and no other.
 //!
+//! Since that channel is this program's alone, a request on it is
+//! answered on it, where the service says it may (j115-13): no answer
+//! channel is made, and the request and its wait are one system call.
+//! `fileserver::here` says what keeps that safe - one exchange at a
+//! time, no late answer taken for the next, never once the handle has
+//! been handed on; anything else goes the old way.
+//!
 //! A `Files` is also the program's **namespace** (J62): directories
 //! mounted at paths of its own (`mounted`). A name under a mount goes
 //! to that directory's channel, with the rest of the path; the deepest
@@ -44,15 +51,18 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
+use fileserver::here::Line;
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::sync::Mutex;
-use crate::{Error, Handle};
+use crate::{CallReplyError, Error, Handle};
 
 /// What `Files::shm_open` answers (J59).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +203,161 @@ pub struct Files {
     /// Only `requests`' directory is there (`confined`): a symbolic link
     /// leading out of it is refused, not followed.
     confined: bool,
+    /// A service refused open::HERE (j115-13): one from before it, which
+    /// cannot answer in place. Files are opened without it from then on,
+    /// rather than asking twice each time.
+    no_here: AtomicBool,
+    /// A channel of this program's own to the directory `requests` is,
+    /// for path requests answered in place (`PrivateRoot`, j115-13).
+    /// Shared by every `Files` made from this one with the same
+    /// `requests` (`moved_to`, `mounted`, `beside`...): closed with the
+    /// last of them.
+    root: Arc<PrivateRoot>,
+}
+
+/// Path requests made the old way on `requests` before a private root
+/// is opened (j115-13): a `Files` made for one or two requests - libc's
+/// for one *at call, a program's for one look - would pay an OPEN and a
+/// close more than it saves.
+const PRIVATE_ROOT_AFTER: u32 = 3;
+
+/// Not opened yet; being opened (by one thread); open; never (the
+/// service refused it, or it failed - not asked again).
+const ROOT_NOT_YET: u8 = 0;
+const ROOT_OPENING: u8 = 1;
+const ROOT_OPEN: u8 = 2;
+const ROOT_NEVER: u8 = 3;
+
+/// A `Files`' private root (j115-13): a twin of the directory its
+/// `requests` channel is (OPEN of "" with open::TWIN), the same in every
+/// way - path, what it allows, the user's view - made by the service
+/// for this program alone, so that path requests on it can be answered
+/// in place: the root's own channel is shared by every program the
+/// registry gave it to, and never answers so. Opened once, by the first
+/// thread to find it not opened yet past PRIVATE_ROOT_AFTER requests;
+/// any failure - a service from before, the open files' table full
+/// (Busy), a timeout - and the `Files` goes on with `requests` for good.
+struct PrivateRoot {
+    state: AtomicU8,
+    asked: AtomicU32,
+    /// Written once, by the thread that moved `state` from NOT_YET to
+    /// OPENING, before it says OPEN (Release); read only after OPEN is
+    /// seen (Acquire); never written again until dropped.
+    file: UnsafeCell<Option<File>>,
+}
+
+// SAFETY: `file` is written by one thread only, before `state` says
+// OPEN with Release ordering, and only read - shared - after a load of
+// OPEN with Acquire; a `File` itself is Sync (its `Line` is atomics).
+unsafe impl Sync for PrivateRoot {}
+
+impl PrivateRoot {
+    fn new() -> Arc<PrivateRoot> {
+        Arc::new(PrivateRoot { state: AtomicU8::new(ROOT_NOT_YET), asked: AtomicU32::new(0), file: UnsafeCell::new(None) })
+    }
+
+    /// The private root, if it is open - opened now if its time has
+    /// come and no other thread is opening it (that one's caller, and
+    /// this one, go on with `requests` meanwhile).
+    fn get(&self, requests: Handle, patience: u64) -> Option<&File> {
+        match self.state.load(Ordering::Acquire) {
+            ROOT_OPEN => {
+                // SAFETY: OPEN seen with Acquire: written before, never again.
+                let file = unsafe { (*self.file.get()).as_ref() }?;
+                // Answered in place, a call at a time: between requests
+                // nothing waits on the twin - ready means the service
+                // that made it has ended (or a late answer came). An fs
+                // started again serves the root's channel (init's hold),
+                // never the old twin: kept, every path request went to a
+                // closed channel, and the shell found no program again
+                // (boot64-test, the review of j115-13). Retired for good
+                // then - not closed: another thread may be asking on it
+                // now; it goes with the `Files` - and `requests` used.
+                // (A twin is an open node like any other, kept in the
+                // hold and served again by the next fs. The twins found
+                // closed were ones the next fs's take-back let go - its
+                // new keys overwrote old ones not yet taken - fixed
+                // there, `ids_past` in serve.rs. This stays for a twin
+                // that is really gone.)
+                if !matches!(crate::poll(&[file.channel]), Ok(None)) {
+                    let _ = self.state.compare_exchange(ROOT_OPEN, ROOT_NEVER, Ordering::AcqRel, Ordering::Relaxed);
+                    return None;
+                }
+                return Some(file);
+            }
+            ROOT_NOT_YET => {}
+            _ => return None,
+        }
+        if self.asked.fetch_add(1, Ordering::Relaxed) < PRIVATE_ROOT_AFTER {
+            return None;
+        }
+        if self.state.compare_exchange(ROOT_NOT_YET, ROOT_OPENING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return None;
+        }
+        let Some(file) = open_twin(requests, patience) else {
+            self.state.store(ROOT_NEVER, Ordering::Release);
+            return None;
+        };
+        // SAFETY: this thread alone moved the state to OPENING; nobody
+        // reads `file` until OPEN is stored, below.
+        unsafe { *self.file.get() = Some(file) };
+        self.state.store(ROOT_OPEN, Ordering::Release);
+        // SAFETY: as above, written and published by this thread.
+        unsafe { (*self.file.get()).as_ref() }
+    }
+}
+
+/// A twin of the directory `requests` is (open::TWIN, with open::HERE),
+/// asked the old way on `requests`: answered in place from then on. None
+/// if the service refuses it or does not answer.
+fn open_twin(requests: Handle, patience: u64) -> Option<File> {
+    let (ours, theirs) = crate::channel_create().ok()?;
+    let mut reply = [0u8; MESSAGE_MAX];
+    match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE), &[theirs], &mut reply) {
+        Ok(_) => Some(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
+        Err(_) => {
+            let _ = crate::close(ours);
+            None
+        }
+    }
+}
+
+/// Whether a path request `op` (with `number`) may go on the private
+/// root (j115-13): every request about files that an open directory
+/// answers exactly as the root does (`Nodes::twin`'s tests). Not the
+/// ones the service treats the root's channel apart for - its admin
+/// requests, user keys, scrub, trim, quotas, snapshots and clones, /shm,
+/// STALL and CRASH, VIEW opens - nor locks, watches, live queries and
+/// streams, which have no need of it.
+fn private_root_takes(op: u8, number: u64) -> bool {
+    match op {
+        protocol::OPEN => number & (open::VIEW | open::TWIN) == 0,
+        protocol::LIST
+        | protocol::READ
+        | protocol::WRITE
+        | protocol::TRUNCATE
+        | protocol::REMOVE
+        | protocol::STAT
+        | protocol::MKDIR
+        | protocol::RENAME
+        | protocol::READ_INTO
+        | protocol::TOUCH
+        | protocol::WRITE_FROM
+        | protocol::CHMOD
+        | protocol::CHOWN
+        | protocol::UTIMES
+        | protocol::SYMLINK
+        | protocol::READLINK
+        | protocol::LINK
+        | protocol::MAP
+        | protocol::ATTRS
+        | protocol::ATTR_READ
+        | protocol::ATTR_WRITE
+        | protocol::ATTR_REMOVE
+        | protocol::WRITE_WHOLE
+        | protocol::READ_INTO_AT => true,
+        _ => false,
+    }
 }
 
 /// A directory, seen at `at` in this program's namespace.
@@ -262,6 +427,8 @@ impl Files {
             windows: Mutex::new(Vec::new()),
             borrowed: None,
             confined: false,
+            no_here: AtomicBool::new(false),
+            root: PrivateRoot::new(),
         }
     }
 
@@ -312,7 +479,7 @@ impl Files {
     /// `directory` (a name, resolved from where names are taken now):
     /// chdir.
     pub fn moved_to(&self, directory: &str) -> Files {
-        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, ..Files::new(self.requests) }
+        Files { directory: self.path(directory), mounts: self.mounts.clone(), patience: self.patience, confined: self.confined, root: Arc::clone(&self.root), ..Files::new(self.requests) }
     }
 
     /// The same, with `directory` - an open directory - seen at `at`
@@ -338,6 +505,32 @@ impl Files {
         }
         let mounts = self.mounts.iter().filter(|mount| mount.at != at).cloned().collect();
         Ok(Files { mounts, ..self.moved_to(".") })
+    }
+
+    /// Whether its path requests go on a private root now (j115-13):
+    /// for tests and measurements.
+    pub fn has_private_root(&self) -> bool {
+        self.root.state.load(Ordering::Acquire) == ROOT_OPEN
+    }
+
+    /// Opens its private root now (j115-13), not at the fourth path
+    /// request. For a service that lives as long as the system and keeps
+    /// one `Files`: PRIVATE_ROOT_AFTER spares a `Files` made for one or
+    /// two requests an OPEN and a close, which such a service never is -
+    /// it pays the one OPEN either way. Opened lazily, its twin came into
+    /// being whenever the service's third request after its start did:
+    /// auditd's at the second record, packages' at its second reading of
+    /// the set - after boot64-test's first `ps`, which then counted one
+    /// handle more in each, and one channel more, at the last
+    /// (check-boot.sh's "left processes, threads or channels behind",
+    /// m5-all-1). Opened here, at the start, it is there in both. Nothing
+    /// if the root is open already, retired, or refused (the service is
+    /// one from before j115-13, or its table is full): those `Files` go
+    /// on as they would have.
+    pub fn open_private_root(&self) {
+        // Past the count, so `get` opens it at its next look - this one.
+        self.root.asked.fetch_max(PRIVATE_ROOT_AFTER, Ordering::Relaxed);
+        let _ = self.root.get(self.requests, self.patience);
     }
 
     /// How many windows this `Files` keeps for reads past a message
@@ -372,11 +565,32 @@ impl Files {
         self.mounts.iter().filter(|mount| under(&mount.at, whole).is_some()).max_by_key(|mount| mount.at.len()).map(|mount| mount.at.as_str())
     }
 
+    /// `route`, for request `op` (with `number`): on the private root
+    /// (j115-13) where `route` says `requests`, if the request is one it
+    /// takes, names something inside the root - a request about the root
+    /// itself stays there - and the private root is open.
+    fn route_for(&self, op: u8, number: u64, name: &str) -> (Way<'_>, String, bool) {
+        let (way, sent, mount) = self.route(name);
+        (self.privately(way, op, number, &sent), sent, mount)
+    }
+
+    /// `way`, or the private root in its place: where `route_for` says.
+    fn privately<'a>(&'a self, way: Way<'a>, op: u8, number: u64, sent: &str) -> Way<'a> {
+        if way.line.is_none() && way.channel == self.requests && !sent.is_empty() && private_root_takes(op, number) {
+            if let Some(root) = self.root.get(self.requests, self.patience) {
+                return root.way();
+            }
+        }
+        way
+    }
+
     /// Where a request about `name` goes: the channel, and the name to
     /// send on it - the whole path on the root's, the rest of it on a
     /// mounted directory's. The deepest mount the path is under wins;
-    /// and the third answer is whether `name` is a mount itself.
-    fn route(&self, name: &str) -> (Handle, String, bool) {
+    /// and the third answer is whether `name` is a mount itself. A
+    /// mount's way may be answered in place (j115-13); the root's, a
+    /// channel many share, never is.
+    fn route(&self, name: &str) -> (Way<'_>, String, bool) {
         let whole = self.path(name);
         let deepest = self
             .mounts
@@ -388,13 +602,13 @@ impl Files {
         if let Some((at, channel)) = &self.borrowed {
             if let Some(rest) = under(at, &whole) {
                 if deepest.as_ref().map_or(true, |(mount, _)| mount.at.len() <= at.len()) {
-                    return (*channel, String::from(rest), rest.is_empty());
+                    return ((*channel).into(), String::from(rest), rest.is_empty());
                 }
             }
         }
         match deepest {
-            Some((mount, rest)) => (mount.directory.channel(), String::from(rest), rest.is_empty()),
-            None => (self.requests, whole, false),
+            Some((mount, rest)) => (mount.directory.way(), String::from(rest), rest.is_empty()),
+            None => (self.requests.into(), whole, false),
         }
     }
 
@@ -423,7 +637,7 @@ impl Files {
     fn call_reaching(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<(usize, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered.map(|n| (n, self.path(&name))),
@@ -437,7 +651,7 @@ impl Files {
     fn call_with(&self, op: u8, name: &str, number: u64, data: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[], reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered,
@@ -474,7 +688,7 @@ impl Files {
     pub fn follow(&self, name: &str) -> Result<String, FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::STAT, protocol::STAT_FOLLOW, &name);
             let mut reply = [0u8; MESSAGE_MAX];
             match exchange(channel, self.patience, Request::new(protocol::STAT, &sent, protocol::STAT_FOLLOW), &[], &mut reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
@@ -504,10 +718,29 @@ impl Files {
     /// remembers, so that fstat says what stat of the same name does
     /// (k264-3). With open::NOFOLLOW a link as the last name is refused
     /// IsLink by the service (ELOOP).
+    ///
+    /// Asked with open::HERE (j115-13): a service that takes it answers
+    /// the file's requests on its own channel when asked so. One from
+    /// before refuses it - BadRequest, having done nothing - and is
+    /// asked again without; this `Files` asks so from then on.
     pub fn open_reached(&self, name: &str, flags: u64) -> Result<(File, String), FileError> {
-        let (channel, reply, reached) = self.with_channel_reaching(protocol::OPEN, name, flags, &[])?;
+        let asked = !self.no_here.load(Ordering::Relaxed) && flags & open::HERE == 0;
+        let opened = match self.with_channel_reaching(protocol::OPEN, name, flags | if asked { open::HERE } else { 0 }, &[]) {
+            Err(FileError::Refused(Status::BadRequest)) if asked => {
+                let again = self.with_channel_reaching(protocol::OPEN, name, flags, &[]);
+                // Only if it was the flag: a request bad for another
+                // reason is refused again.
+                if again.is_ok() {
+                    self.no_here.store(true, Ordering::Relaxed);
+                }
+                again.map(|opened| (opened, false))
+            }
+            opened => opened.map(|opened| (opened, asked)),
+        };
+        let ((channel, reply, reached), here) = opened?;
         let (kind, _) = protocol::stat(&reply).unwrap_or((Kind::File, 0));
-        Ok((File { channel, kind, patience: self.patience }, reached))
+        let line = if here { Line::on() } else { Line::off() };
+        Ok((File { channel, kind, patience: self.patience, line }, reached))
     }
 
     /// A request that sends one end of a new channel: our end, and the
@@ -528,7 +761,7 @@ impl Files {
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
                 Err(FileError::Refused(Status::Link)) => {
@@ -640,7 +873,7 @@ impl Files {
         let mut name = String::from(name);
         let mut first = None;
         for _ in 0..=LINKS_MAX {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::READ, 0, &name);
             match exchange(channel, self.patience, Request::new(protocol::READ, &sent, 0), &[], &mut reply) {
                 Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => {
@@ -650,7 +883,7 @@ impl Files {
             }
         }
         let n = first.ok_or(FileError::Refused(Status::Link))?;
-        let (channel, name, _) = self.route(&name);
+        let (channel, name, _) = self.route_for(protocol::READ, 0, &name);
         if n > 0 {
             each(&reply[1..=n]);
         }
@@ -663,10 +896,10 @@ impl Files {
         // an object for this read alone, as before.
         let rest = match self.windows.try_lock() {
             Some(mut windows) => {
-                let at = match windows.iter().position(|(kept, _)| *kept == channel) {
+                let at = match windows.iter().position(|(kept, _)| *kept == channel.channel) {
                     Some(at) => at,
                     None => {
-                        windows.push((channel, ReadWindow::new()));
+                        windows.push((channel.channel, ReadWindow::new()));
                         windows.len() - 1
                     }
                 };
@@ -709,7 +942,7 @@ impl Files {
         let mut followed = false;
         let mut offset = 0u64;
         loop {
-            let (channel, sent, _) = self.route(&name);
+            let (channel, sent, _) = self.route_for(protocol::READ_INTO, offset, &name);
             let lent = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
                 .map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
@@ -737,6 +970,39 @@ impl Files {
         }
     }
 
+    /// `length` bytes of the file `name` from `offset`, as the sealed
+    /// memory object the file service keeps for them (protocol::MAP,
+    /// J79) - `File::map` by name, with no file opened (K212,
+    /// k212-shared-images-1: a program's image, one request). Asked
+    /// where a READ_INTO of the same name would be, so the service checks
+    /// it as it checks that read (its view, its private root). A link on
+    /// the way is followed, as for any request by name. Returns the
+    /// object - READ, DUPLICATE and TRANSFER, never WRITE - and how many
+    /// of its bytes are the file's. NotPermitted where the service keeps
+    /// no such objects, Busy when it holds all it may, TooBig past
+    /// protocol::MAP_MAX: the caller reads the file itself.
+    pub fn map(&self, name: &str, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (way, sent, _) = self.route_for(protocol::MAP, offset, &name);
+            let mut reply = [0u8; MESSAGE_MAX];
+            let mut object = [0 as Handle; 1];
+            let request = Request { op: protocol::MAP, name: &sent, number: offset, data: &length.to_le_bytes() };
+            match exchange_for(way, self.patience, request, &[], &mut reply, &mut object) {
+                Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
+                Err(error) => return Err(error),
+                Ok((n, count)) => {
+                    if count != 1 || n < 8 {
+                        close_all(&object[..count]);
+                        return Err(FileError::Refused(Status::BadRequest));
+                    }
+                    return Ok((object[0], u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"))));
+                }
+            }
+        }
+        Err(FileError::Refused(Status::Link))
+    }
+
     /// One piece of the file, from `offset`: up to protocol::READ_MAX
     /// bytes, given to `piece`. Returns how many; fewer than READ_MAX
     /// means the file ends there. For reading a file a little at a
@@ -757,7 +1023,7 @@ impl Files {
     pub fn write(&self, name: &str, data: &[u8]) -> Result<u64, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let followed = self.follow_if(name, protocol::STAT)?;
-        let (channel, sent, _) = self.route(&followed);
+        let (channel, sent, _) = self.route_for(protocol::WRITE_WHOLE, 0, &followed);
         if data.len() <= protocol::write_max(&sent) && sent.len() <= protocol::NAME_MAX {
             match exchange(channel, self.patience, Request { op: protocol::WRITE_WHOLE, name: &sent, number: 0, data }, &[], &mut reply) {
                 Err(FileError::Refused(Status::BadRequest)) => {}
@@ -778,7 +1044,7 @@ impl Files {
     /// file's size afterwards.
     pub fn write_from(&self, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
         let name = self.follow_if(name, protocol::STAT)?;
-        let (channel, name, _) = self.route(&name);
+        let (channel, name, _) = self.route_for(protocol::WRITE, offset, &name);
         write_at(channel, self.patience, &name, offset, data)
     }
 
@@ -787,9 +1053,9 @@ impl Files {
     /// costs nothing for a path with none. For the requests that send a
     /// handle with each piece, or several pieces on one route.
     fn follow_if(&self, name: &str, op: u8) -> Result<String, FileError> {
-        let (channel, sent, _) = self.route(name);
-        let mut reply = [0u8; MESSAGE_MAX];
         let number = if op == protocol::STAT { protocol::STAT_FOLLOW } else { 0 };
+        let (channel, sent, _) = self.route_for(op, number, name);
+        let mut reply = [0u8; MESSAGE_MAX];
         match exchange(channel, self.patience, Request::new(op, &sent, number), &[], &mut reply) {
             Err(FileError::Refused(Status::Link)) => self.follow(name),
             _ => Ok(String::from(name)),
@@ -849,14 +1115,14 @@ impl Files {
         let mut data = [0u8; 16];
         data[..8].copy_from_slice(&accessed.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
         data[8..].copy_from_slice(&modified.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
-        let (channel, sent, _) = self.route(&self.follow_if(path, protocol::STAT)?);
+        let (channel, sent, _) = self.route_for(protocol::UTIMES, 0, &self.follow_if(path, protocol::STAT)?);
         let mut reply = [0u8; MESSAGE_MAX];
         exchange(channel, self.patience, Request { op: protocol::UTIMES, name: &sent, number: 0, data: &data }, &[], &mut reply).map(|_| ())
     }
 
     /// Makes a symbolic link at `path` pointing to `target` (J77).
     pub fn symlink(&self, target: &str, path: &str) -> Result<(), FileError> {
-        let (channel, sent, mount) = self.route(path);
+        let (channel, sent, mount) = self.route_for(protocol::SYMLINK, 0, path);
         if mount {
             return Err(FileError::Refused(Status::Exists));
         }
@@ -1318,6 +1584,9 @@ impl Files {
         if channel != other {
             return Err(FileError::Refused(Status::CrossMount));
         }
+        // Both on one channel, so on one service: sent on the private
+        // root where it may go (both names are the root's then too).
+        let channel = self.privately(channel, protocol::RENAME, 0, &from);
         let mut reply = [0u8; MESSAGE_MAX];
         let request = Request { op: protocol::RENAME, name: &from, number: 0, data: to.as_bytes() };
         exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())
@@ -1340,6 +1609,7 @@ impl Files {
         if channel != other {
             return Err(FileError::Refused(Status::CrossMount));
         }
+        let channel = self.privately(channel, protocol::LINK, 0, &from);
         let mut reply = [0u8; MESSAGE_MAX];
         let request = Request { op: protocol::LINK, name: &from, number: 0, data: to.as_bytes() };
         exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())
@@ -1374,12 +1644,14 @@ fn close_all(handles: &[Handle]) {
 /// Writes `data` at `offset` (or protocol::APPEND) in what `name` names
 /// on `channel`: a whole path on a service's channel, "" on a file's.
 /// Returns the file's size afterwards.
-fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
+fn write_at(channel: Way, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
     if name.len() > protocol::NAME_MAX {
         return Err(FileError::Refused(Status::BadName));
     }
+    // Pieces sent several at a time, their answers taken after: each on
+    // an answer channel of its own, never in place (one at a time).
     if data.len() > protocol::write_max(name) {
-        return write_through_memory(channel, patience, name, offset, data);
+        return write_through_memory(channel.channel, patience, name, offset, data);
     }
     let mut reply = [0u8; MESSAGE_MAX];
     let mut size = None;
@@ -1401,7 +1673,7 @@ fn write_at(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]
 /// One READ_INTO_AT: `name`'s bytes from `offset` into `memory`'s first
 /// `length` bytes (at most READ_INTO_MAX). Returns how many came, fewer
 /// at the end of the file.
-fn read_into_at(channel: Handle, patience: u64, name: &str, offset: u64, memory: Handle, length: usize) -> Result<usize, FileError> {
+fn read_into_at(channel: Way, patience: u64, name: &str, offset: u64, memory: Handle, length: usize) -> Result<usize, FileError> {
     let place = [0u64.to_le_bytes(), (length as u64).to_le_bytes()].concat();
     let request = Request { op: protocol::READ_INTO_AT, name, number: offset, data: &place };
     let mut reply = [0u8; MESSAGE_MAX];
@@ -1520,7 +1792,7 @@ const KEPT_MAX: usize = 256 << 10;
 /// four times, up to KEPT_MAX; one that fills it at KEPT_MAX goes on
 /// as `read_through_window` does. One that cannot be made or grown -
 /// memory short - goes on by READs from where it is.
-fn read_through_kept(window: &mut ReadWindow, channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Rest, FileError> {
+fn read_through_kept(window: &mut ReadWindow, channel: Way, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Rest, FileError> {
     let mut first = true;
     loop {
         // No memory for it: the rest by READs, from here.
@@ -1565,7 +1837,7 @@ fn read_through_kept(window: &mut ReadWindow, channel: Handle, patience: u64, na
 /// until a read comes up short. One request at a time: no commit to
 /// share, and a request of READ_INTO_MAX bytes is long next to a round
 /// trip.
-fn read_through_window(channel: Handle, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Option<u64>, FileError> {
+fn read_through_window(channel: Way, patience: u64, name: &str, mut offset: u64, each: &mut impl FnMut(&[u8])) -> Result<Option<u64>, FileError> {
     let mut reply = [0u8; MESSAGE_MAX];
     let n = exchange(channel, patience, Request::new(protocol::STAT, name, 0), &[], &mut reply)?;
     let (_, size) = protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))?;
@@ -1669,25 +1941,227 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
     written
 }
 
+/// Where a request goes: a channel, and - for an open file's or
+/// directory's of this program's, whose service answers in place
+/// (j115-13) - its `Line`, which says whether this request may be
+/// answered on the channel itself.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    channel: Handle,
+    line: Option<&'a Line>,
+}
+
+impl From<Handle> for Way<'_> {
+    /// A channel asked the old way only: one many share, or one this
+    /// program did not open.
+    fn from(channel: Handle) -> Self {
+        Way { channel, line: None }
+    }
+}
+
+/// The same way if the same channel (a rename's two paths on one
+/// service's directory).
+impl PartialEq for Way<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.channel == other.channel
+    }
+}
+
 /// One exchange on `channel`: the request, with a fresh channel for the
 /// reply and `more` handles (at most one) after it; the reply's payload
 /// length (in `reply`, after the status byte). The handles are the
 /// service's once sent; if sending fails they are closed here. Giving
 /// up after `patience` ticks closes our end of the reply channel: an
 /// answer that comes later finds no one, and the service's send fails -
-/// harmlessly.
-fn exchange(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
+/// harmlessly. On an open file's way, answered in place when it may be
+/// (`exchange_here`).
+fn exchange<'a>(channel: impl Into<Way<'a>>, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
     exchange_for(channel, patience, request, more, reply, &mut []).map(|(n, _)| n)
 }
 
 /// `exchange`, for an answer that may bring handles: up to
 /// `received.len()` of them, put there. Returns the payload's length
 /// and how many came. A refusal brings none: any that came are closed.
-fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
-    let answer = send_request(channel, request, more)?;
+fn exchange_for<'a>(way: impl Into<Way<'a>>, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let way = way.into();
+    if let Some(line) = way.line {
+        if line.take() {
+            return exchange_here(line, way.channel, patience, request, more, reply, received);
+        }
+        // Taken by another thread - the old way, not a wait for it - or
+        // lost: then emptied of what came late first.
+        empty_lost(line, way.channel);
+    }
+    let answer = send_request(way.channel, request, more)?;
     // (Saturating: a patience of u64::MAX is abi::wait::FOREVER - a
     // lock that waits until it can be had: locks-1.)
     receive_answer(answer, crate::ticks().saturating_add(patience), reply, received)
+}
+
+/// An exchange answered in place (j115-13), on `line`, taken: the
+/// request marked protocol::HERE, sent on `channel` with only its own
+/// handles, and its answer waited for on the same end - one system
+/// call. As `exchange_for` returns.
+///
+/// `call_reply` (with the reply end the same channel) rather than
+/// `call`, for what it says when it fails: whether the request went.
+/// - Not sent (the service gone, its queue full): nothing will come,
+///   the line is free again, and `more` is still ours - closed, as
+///   `send_request` closes it.
+/// - Sent, and the wait cut short by a signal, or longer than
+///   HERE_PROBE_AFTER: the answer is waited for until the same
+///   deadline, unless it is found never to come - its request taken by
+///   a service process that ended (`wait_here`): PeerClosed, as the old
+///   way's answer channel says it.
+/// - Sent, and the wait failed - timed out, the answer too big, the
+///   service gone: an answer may yet come, or lie there, that nobody
+///   asked for. The line is lost (`Line::lose`): this file's requests
+///   go the old way from now on, and what came late is let go first.
+///   `more` went with the request: not ours to close.
+fn exchange_here(line: &Line, channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
+    let mut message = [0u8; MESSAGE_MAX];
+    let Some(length) = request.encode(&mut message) else {
+        line.give_back();
+        close_all(more);
+        return Err(FileError::Refused(Status::BadName));
+    };
+    protocol::mark_here(&mut message[..length]);
+    let deadline = crate::ticks().saturating_add(patience);
+    // The call waits HERE_PROBE_AFTER at most; a longer wait goes on in
+    // `wait_here`, which can tell an answer that is slow from one that
+    // will never come (m5-boot-1, bug 7).
+    let first = deadline.min(crate::ticks().saturating_add(HERE_PROBE_AFTER));
+    let called = match crate::call_reply(channel, &message[..length], more, channel, reply, received, Some(first)) {
+        Err(CallReplyError { error: Error::Interrupted | Error::TimedOut, sent: true }) => {
+            wait_here(channel, deadline, reply, received).map_err(|error| CallReplyError { error, sent: true })
+        }
+        called => called,
+    };
+    match called {
+        Ok((n, count)) => {
+            line.give_back();
+            answered(n, count, reply, received)
+        }
+        Err(CallReplyError { error, sent: false }) => {
+            line.give_back();
+            close_all(more);
+            Err(FileError::Unreachable(error))
+        }
+        Err(CallReplyError { error, sent: true }) => {
+            line.lose();
+            Err(FileError::Unreachable(error))
+        }
+    }
+}
+
+/// How long an answer in place is waited for before `wait_here` asks
+/// whether it is still coming: half a second. Longer than almost every
+/// request takes; well under the 2 s init's watchdog gives a service
+/// that is itself waiting on a file (auditd, settingsd, packages).
+const HERE_PROBE_AFTER: u64 = abi::TICKS_PER_SECOND / 2;
+
+/// The rest of an exchange in place whose answer has not come in
+/// HERE_PROBE_AFTER (m5-boot-1, bug 7): its answer, waited for until
+/// `deadline`, or PeerClosed once it is known never to come.
+///
+/// The old way's answer channel had its far end in the service's own
+/// handle table: a service that died serving the request closed it, and
+/// the client heard PeerClosed at once. An answer in place has no such
+/// end. The open file's channel outlives the process - init's hold
+/// keeps it for the next one (K146) - and a request the dead one had
+/// taken is gone with it: the client waited all of its patience (10 s)
+/// for nothing. auditd did, when boot64-test's `with files poisoned`
+/// crashed fs, and init's watchdog, which waits 2 s, stopped it.
+///
+/// So the service is asked, the old way and on the same channel, for
+/// the node's STAT. Every service answers that, and answers each
+/// channel's requests in order: what it serves is received in turn,
+/// and a group's answers go in the order their requests were served -
+/// an answer in place before the STAT's. So once the STAT's answer has
+/// come, the answer in place is either here already or never coming:
+/// its request was taken by a process that ended. The STAT's channel
+/// closed without an answer (the process that took it ended) proves
+/// nothing yet about a service that may have answered it so: the
+/// answer is waited for again, and asked about again after another
+/// HERE_PROBE_AFTER. A service that is only slow (a stall, a long
+/// commit) answers the STAT after the request, and the wait goes on to
+/// `deadline` as before. A STAT that cannot be sent (the queue full,
+/// the channel closed) leaves a plain wait.
+///
+/// Out of line, and its buffer for the STAT's answer on the heap
+/// (m5-boot-1, bug 13): this is the slow path, reached only after
+/// HERE_PROBE_AFTER. On the stack, inlined into `exchange_here`, its
+/// 16 KiB came on top of the request's and the caller's reply on every
+/// request - and init's reader of /etc/init/enabled, on a 64 KiB stack,
+/// ran past its end at every boot.
+#[inline(never)]
+fn wait_here(channel: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), Error> {
+    let mut asked = alloc::vec![0u8; MESSAGE_MAX];
+    let mut brought = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
+    loop {
+        // Here already (the call was interrupted, or it came just now).
+        if let Ok(Some(_)) = crate::poll(&[channel]) {
+            return crate::receive(channel, reply, received);
+        }
+        // Its patience used up (a patience under HERE_PROBE_AFTER): not
+        // asked about.
+        if crate::ticks() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let Ok(probe) = send_request(channel, Request::new(protocol::STAT, "", 0), &[]) else {
+            return crate::receive_until(channel, reply, received, deadline);
+        };
+        let next = deadline.min(crate::ticks().saturating_add(HERE_PROBE_AFTER));
+        let ready = crate::object_wait_until(&[channel, probe], deadline);
+        let outcome = match ready {
+            Ok(Some(0)) => Some(crate::receive(channel, reply, received)),
+            Ok(Some(_)) => match crate::receive(probe, &mut asked, &mut brought) {
+                // Answered: anything in place came before it.
+                Ok((_, count)) => {
+                    close_all(&brought[..count]);
+                    Some(match crate::poll(&[channel]) {
+                        Ok(Some(_)) => crate::receive(channel, reply, received),
+                        _ => Err(Error::PeerClosed),
+                    })
+                }
+                // Closed unanswered: asked again, after a while.
+                Err(_) => None,
+            },
+            Ok(None) => Some(Err(Error::TimedOut)),
+            Err(error) => Some(Err(error)),
+        };
+        let _ = crate::close(probe);
+        if let Some(outcome) = outcome {
+            return outcome;
+        }
+        match crate::object_wait_until(&[channel], next) {
+            Ok(Some(_)) => return crate::receive(channel, reply, received),
+            Ok(None) if crate::ticks() >= deadline => return Err(Error::TimedOut),
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// A lost line's channel emptied (j115-13): every answer that came after
+/// its request gave up, let go with the handles it brought - so none
+/// lies there, a message nobody will take (and a channel that looks
+/// ready to whoever waits on it). One thread at a time; an answer later
+/// still is let go before the next request.
+fn empty_lost(line: &Line, channel: Handle) {
+    if !line.take_stale() {
+        return;
+    }
+    let mut message = [0u8; MESSAGE_MAX];
+    let mut handles = [0 as Handle; abi::MESSAGE_HANDLES_MAX as usize];
+    while let Ok(Some(_)) = crate::poll(&[channel]) {
+        match crate::receive(channel, &mut message, &mut handles) {
+            Ok((_, count)) => close_all(&handles[..count]),
+            // The service gone (PeerClosed): nothing more will come.
+            Err(_) => break,
+        }
+    }
+    line.emptied();
 }
 
 /// The first half of an exchange: the request sent, with a fresh
@@ -1722,9 +2196,16 @@ fn send_request(channel: Handle, request: Request, more: &[Handle]) -> Result<Ha
 /// The second half: the answer on `answer` (closed here), waited for
 /// until `deadline`. As `exchange_for` returns.
 fn receive_answer(answer: Handle, deadline: u64, reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
-    let answered = crate::receive_until(answer, reply, received, deadline);
+    let came = crate::receive_until(answer, reply, received, deadline);
     let _ = crate::close(answer);
-    let (n, count) = answered.map_err(FileError::Unreachable)?;
+    let (n, count) = came.map_err(FileError::Unreachable)?;
+    answered(n, count, reply, received)
+}
+
+/// An answer that came, `n` bytes with `count` handles, read: its
+/// payload's length and the handles, or its refusal - any handles it
+/// brought closed. The same whichever way it came.
+fn answered(n: usize, count: usize, reply: &[u8; MESSAGE_MAX], received: &[Handle]) -> Result<(usize, usize), FileError> {
     match (n, Status::from_u8(reply[0])) {
         (1.., Status::Ok) => Ok((n - 1, count)),
         (0, _) => {
@@ -1842,28 +2323,52 @@ pub struct File {
     channel: Handle,
     kind: Kind,
     patience: u64,
+    /// Whether its requests may be answered on its channel (j115-13):
+    /// on for one this program opened, and whose service took
+    /// open::HERE, until a copy of the handle goes elsewhere.
+    line: Line,
 }
 
 impl File {
     /// A file whose channel was handed to this program (by whoever
-    /// started it, say). Its kind is asked for here.
+    /// started it, say). Its kind is asked for here. Asked the old way
+    /// only: whoever handed it on may hold the channel too, and an
+    /// answer in place could be taken by either (j115-13).
     pub fn from_handle(channel: Handle) -> Result<File, FileError> {
-        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT };
+        let mut file = File { channel, kind: Kind::File, patience: crate::ANSWER_WAIT, line: Line::off() };
         file.kind = file.stat()?.0;
         Ok(file)
     }
 
     /// The channel: to hand a copy of it on (`share`), or to wait on.
+    /// From then on its requests go the old way (j115-13): a copy of the
+    /// handle may be made from it, and given to someone who also asks.
     pub fn channel(&self) -> Handle {
+        self.line.expose();
         self.channel
+    }
+
+    /// Where its requests go, inside this module: the channel and its
+    /// line - not handed out, so not a copy made.
+    fn way(&self) -> Way<'_> {
+        Way { channel: self.channel, line: Some(&self.line) }
     }
 
     /// A second handle to it, that can be sent to another program. The
     /// copy allows what this one does: the service decides that, not
-    /// the handle.
+    /// the handle. Its requests go the old way from then on (j115-13):
+    /// the copy cannot receive (no RECEIVE), but it can send requests
+    /// marked to be answered here, whose answers this end would take.
     pub fn share(&self) -> Result<Handle, FileError> {
+        self.line.expose();
         crate::duplicate(self.channel, crate::rights::SEND | crate::rights::DUPLICATE | crate::rights::TRANSFER)
             .map_err(FileError::Unreachable)
+    }
+
+    /// Whether its requests are answered on its own channel now
+    /// (j115-13): for tests and measurements.
+    pub fn answered_in_place(&self) -> bool {
+        self.line.in_place()
     }
 
     /// Whether it is a file or a directory.
@@ -1872,7 +2377,7 @@ impl File {
     }
 
     fn call(&self, request: Request, reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
-        exchange(self.channel, self.patience, request, &[], reply)
+        exchange(self.way(), self.patience, request, &[], reply)
     }
 
     /// How big the volume the file is on is, and how much room is left
@@ -1952,7 +2457,7 @@ impl File {
         }
         let length = out.len().min(protocol::READ_INTO_MAX);
         window.ensure(length)?;
-        match read_into_at(self.channel, self.patience, "", offset, window.memory, length) {
+        match read_into_at(self.way(), self.patience, "", offset, window.memory, length) {
             Ok(got) => {
                 window.known = Some(true);
                 // SAFETY: the window is at least `length` bytes, mapped
@@ -1983,7 +2488,7 @@ impl File {
         let mut reply = [0u8; MESSAGE_MAX];
         let mut object = [0 as Handle; 1];
         let request = Request { op: protocol::MAP, name: "", number: offset, data: &length.to_le_bytes() };
-        let (n, count) = exchange_for(self.channel, self.patience, request, &[], &mut reply, &mut object)?;
+        let (n, count) = exchange_for(self.way(), self.patience, request, &[], &mut reply, &mut object)?;
         if count != 1 || n < 8 {
             close_all(&object[..count]);
             return Err(FileError::Refused(Status::BadRequest));
@@ -2005,7 +2510,7 @@ impl File {
             let lent = crate::duplicate(memory, crate::rights::READ | crate::rights::WRITE | crate::rights::TRANSFER)
                 .map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
-            let n = exchange(self.channel, self.patience, Request::new(protocol::READ_INTO, "", offset), &[lent], &mut reply)?;
+            let n = exchange(self.way(), self.patience, Request::new(protocol::READ_INTO, "", offset), &[lent], &mut reply)?;
             if n < 8 {
                 return Err(FileError::Refused(Status::BadRequest));
             }
@@ -2022,14 +2527,14 @@ impl File {
     /// Writes `data` from `offset` on, over what is there and past its
     /// end. Returns the file's size afterwards.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.channel, self.patience, "", offset, data)
+        write_at(self.way(), self.patience, "", offset, data)
     }
 
     /// Adds `data` at the end - where the end is when the service
     /// writes, so two writers appending cannot write over each other.
     /// Returns the file's size afterwards.
     pub fn append(&self, data: &[u8]) -> Result<u64, FileError> {
-        write_at(self.channel, self.patience, "", protocol::APPEND, data)
+        write_at(self.way(), self.patience, "", protocol::APPEND, data)
     }
 
     /// Sets the size; growing fills with zeros.
@@ -2108,7 +2613,7 @@ impl File {
     fn stream(&self, request: Request) -> Result<Handle, FileError> {
         let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
         let mut reply = [0u8; MESSAGE_MAX];
-        match exchange(self.channel, self.patience, request, &[theirs], &mut reply) {
+        match exchange(self.way(), self.patience, request, &[theirs], &mut reply) {
             Ok(_) => Ok(ours),
             Err(error) => {
                 let _ = crate::close(ours);

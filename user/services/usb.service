@@ -3,6 +3,8 @@
 # and usbbt (K219; their channels come in the description message), over a
 # channel each - so a class driver that fails is restarted alone, and the
 # bus and the other devices go on.
+# Its heap is never swapped (K292, the M5 review):
+swap no when the disk is a USB stick, swapd's pages reach it through this bus driver: its heap waiting on swap would wait on itself
 when usb
 grant usb.device none
 grant usb.dma read write

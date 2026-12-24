@@ -795,7 +795,7 @@ EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[
 EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
 # The machine's settings (K150), set, read and listed; and the audit log
 # (K113): init's stopping dev when asked, and the names setting was given.
-EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin\s*$$
+EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change settings.admin swap\s*$$
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
@@ -805,8 +805,9 @@ EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child 
 EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
 # The names a program is given (J62): ls and write by their manifests;
 # given with files and with readonly - /system's packages too, for a
-# compiler there (libc-dev-1).
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc packages\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages\s*$$;^given: it may ask for: files tmp dev proc packages\s*$$
+# compiler there (libc-dev-1, users-system-1) - and "swap" with them
+# (swap-default-1: its heap in swap), the whole list, to the end.
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -2244,9 +2245,14 @@ linux-faults:
 
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
 # whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.
+# The swap tests' disk, in 4 KiB blocks: 512 MiB, sparse on the host.
+# swapd's file is never bigger than its volume (swapd-keep-1). A heap
+# of 160 MiB takes about 191 MiB of it in pieces that double, and the
+# services' heaps (swap-default-1) take more: 192 MiB was not enough.
+SWAP_TEST_DISK_BLOCKS = 131072
 SWAP64_LOG = $(BUILD_DIR)/swap64.log
 swap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(SWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
@@ -2256,7 +2262,7 @@ swap64-test: iso64 cprogs64 tfstool-rs
 # (scripts/heapswap-test.sh), on both CPUs.
 HEAPSWAP64_LOG = $(BUILD_DIR)/heapswap64.log
 heapswap64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,49152)
+	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh x86_64 $(ISO64_IMG) $(HEAPSWAP64_LOG).disk $(HEAPSWAP64_LOG)
 	@echo "heapswap64-test passed"
 
@@ -4216,7 +4222,7 @@ endif
 aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
 	@echo "aarch64-swap-test passed"
 else
@@ -4227,7 +4233,7 @@ HEAPSWAP_A64_LOG = $(BUILD_DIR)/aarch64/heapswap.log
 aarch64-heapswap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HEAPSWAP_A64_LOG).disk $(HEAPSWAP_A64_LOG)
 	@echo "aarch64-heapswap-test passed"
 else
