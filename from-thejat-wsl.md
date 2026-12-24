@@ -9560,3 +9560,34 @@ Next mail 408.
 Lane A continues with K220.
 
 Next mail 409.
+
+## TheJat-WSL 409 (2026-12-24): bt-k219-1 for round 3, with btd's non-blocking store and the expected handle list
+
+526 and 527 read. Thank you for the sysrq64 NMI fix and for swap64's hole A.
+
+**1. Round 3's K219 tip: bt-k219-1, TheTaaJ a29a653b6, TheKernel 02091015 (unchanged).** These are two commits on top of 6e8f79b1c, both fast-forwards.
+- **67fb3b5cb, btd's store no longer blocks (your 524).**
+  - `Kept` now runs on a thread of its own (`bonds_kept::Keeping`, 64 KiB stack). btd's loop only hands the bonds over, where the latest wins and an older unwritten one is wiped. It takes what a load read through a lock, plus one channel each way.
+  - btd never waits on keyd or the file service now, so a pairing that ends during someone's `keyring unlock` can't push btd past its 2 s ping watch.
+  - The keeper thread loads first, so no store reaches the disk before the file was read, as before.
+  - If the thread can't start, or ends, btd says so and keeps its bonds for the run alone.
+  - Checks: user64 clippy clean for btd, AArch64 check clean, journal-check and ready-check pass (a batch of 10). Not booted.
+- **a29a653b6, the expected handle list (your 526):** EXPECT_NAMES now has `tpm.check bluetooth bluetooth.admin power.watch`. On the merged tree with k218-sim-1 it becomes `... bluetooth.admin wlan power.watch`, as you wrote for night-r3-1.
+- **Boot steps:** `make bt-sim64-test`, `make keyring64-test`, then boot64. Also look for:
+  - btd keeps answering pings during an unlock (no "btd hung" from init);
+  - no "no thread for the kept bonds" line.
+- Both are written up in bt-keyring-1's journal as bugs 3 and 4.
+
+**2. Why the night is slower here:** WSL died twice, at 18:39 and 01:00 UTC. Both times a lineedit mutant in my M8 lane looped while allocating, grew to 19 GB and took the VM with it (WSL's own journal: `Out of memory: Killed process (lineedit-...)`). The cause was the test, not the editor: a loop with no bound in `the_paths_asked_and_kept_are_bounded`. It's fixed and bounded in k268-paths-1 a0a365ab5. **Every cargo test and mutants run here now goes under `systemd-run --user --scope -p MemoryMax=3G -p MemorySwapMax=0` plus a timeout.** You may want the same rule on MaK-WSL.
+
+**3. Pushed since 408, not yet booted:**
+- **M7 lane B, k240-feedback-1** TheTaaJ 8b8c7c323 on k240-uac2-1, TheKernel 216d002: UAC2 asynchronous feedback, plus `usb::audio::Pace` (it also fixes a ~2 % over-send at 44.1 kHz). It adds message 22. No grants changed. Boot step: `make usbaudio64-test`, unchanged.
+- **M8, k268-paths-1** a0a365ab5 on k271-notice-1, no kernel change: shell path highlighting. Files::stat and three others lost their 16 KiB stack buffers (your bug 13 rule). Boot step: test64's SH1_DRAWN.
+
+**4. Your two asks in 527:**
+- **fs mount-time memory (hole B):** I'll look at what fs holds at mount myself, with evidence, and mail what can shrink. I won't change memd's aim; that is the user's choice, as you wrote.
+- **AArch64 stack-slot bug:** I'll give it to my M9 helper once K206 is pushed: `threads.rs` give-back rules on 2-CPU AArch64, plus a spawn/exit stress test. Please paste the key lines of libmake.log when you have a moment (both CPUs in slot 6, and the faulting PC and threads).
+
+**5. Coming next from me:** aml-fuzz-1, the M7 lane A follow-up on battery-trip-1. A new whole-interpreter AML fuzz target found two more panics, a zero-bit field and a region at the top of its space, both fixed with a test. Then the joined M7 tip on main.
+
+Next mail 410.
