@@ -149,7 +149,15 @@ struct InUse {
     /// memory of its own (0: none), lent read-only to usbhid with the
     /// device (usb-hid-report-1). Closed when the device goes.
     reports: [Handle; 2],
+    /// A speaker's feedback endpoint (k240-feedback-1): the read in
+    /// flight (its TRB), and the tick the next may be asked at.
+    feedback_trb: Option<u64>,
+    feedback_at: u64,
 }
+
+/// How often a speaker's feedback is read, in ticks: its value moves
+/// slowly (a clock's drift), and usbaudio needs it only to pace batches.
+const FEEDBACK_EVERY: u64 = 10;
 
 /// A class driver's channel.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -691,7 +699,7 @@ impl Driver {
         let slot = usize::from(attached.slot) - 1;
         if attached.hub_ports > 0 {
             println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             for below in 1..=attached.hub_ports {
                 match device::attach_below(&mut self.controller, &attached, below) {
                     Ok(child) => self.adopt(child),
@@ -703,7 +711,7 @@ impl Driver {
         }
         if attached.storage.is_some() {
             println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Storage);
             }
@@ -713,7 +721,7 @@ impl Driver {
             let address = attached.network.map_or([0; 6], |n| n.address);
             let [a, b, c, d, e, f] = address;
             println!("[usb] port {port}: a network adapter ({vendor:04x}:{product:04x}, {speed}), {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} - to usbnet");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Net);
             }
@@ -724,7 +732,7 @@ impl Driver {
         }
         if attached.radio.is_some() && self.radio.is_some() {
             println!("[usb] port {port}: a Bluetooth radio ({vendor:04x}:{product:04x}, {speed}) - to usbbt");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Bluetooth);
             }
@@ -732,7 +740,7 @@ impl Driver {
         }
         if attached.serial.is_some() && self.serial.is_some() {
             println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Serial);
             }
@@ -756,7 +764,7 @@ impl Driver {
                 s.packet,
                 s.interval_us(matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super))
             );
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2] });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Audio);
             }
@@ -815,7 +823,7 @@ impl Driver {
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports });
+        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports, feedback_trb: None, feedback_at: 0 });
         if let Some(in_use) = &self.devices[slot] {
             self.hand_over(in_use, ClassOf::Hid);
         }
@@ -921,6 +929,46 @@ impl Driver {
             let result = if code == xhci::code::SUCCESS || batch.last != trb { Ok(batch.bytes) } else { Err(Failure::Code(code)) };
             self.tell(ClassOf::Audio, Message::Done { seq: batch.seq, result }, &[]);
         }
+        self.ask_feedback(slot);
+    }
+
+    /// A speaker with a feedback endpoint (k240-feedback-1): its value
+    /// asked for, if no read is in flight and FEEDBACK_EVERY has passed
+    /// - at a batch's end, so only while it plays.
+    fn ask_feedback(&mut self, slot: u8) {
+        let now = taaj::ticks();
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let Some(playing) = in_use.attached.speaker.filter(|p| p.feedback_dci != 0) else { return };
+        if in_use.feedback_trb.is_some() || now < in_use.feedback_at {
+            return;
+        }
+        let length = usize::from(playing.speaker.feedback_packet).min(xhci::FEEDBACK_BYTES);
+        in_use.feedback_at = now + FEEDBACK_EVERY;
+        in_use.feedback_trb = self.controller.queue_feedback(slot, playing.feedback_dci, length).ok();
+    }
+
+    /// The feedback read came (k240-feedback-1): its value, if it is one
+    /// near the rate played (`audio::feedback_rate`), to usbaudio. A
+    /// missed interval or a short read is not one; the next is asked at
+    /// a later batch's end.
+    fn feedback(&mut self, slot: u8, code: u8, remaining: u32) {
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let Some(playing) = in_use.attached.speaker else { return };
+        in_use.feedback_trb = None;
+        let high = matches!(in_use.attached.speed, xhci::Speed::High | xhci::Speed::Super);
+        let asked = usize::from(playing.speaker.feedback_packet).min(xhci::FEEDBACK_BYTES);
+        let got = asked.saturating_sub(remaining as usize);
+        if !(code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET) {
+            return;
+        }
+        let rate = audio::feedback_rate(self.controller.feedback(slot, got), high, playing.rate).and_then(|m| u32::try_from(m).ok());
+        if let Some(millihertz) = rate {
+            self.tell(ClassOf::Audio, Message::Feedback { slot, millihertz }, &[]);
+        }
+    }
+
+    fn is_feedback(&self, slot: u8, dci: u8) -> bool {
+        self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.speaker).is_some_and(|p| p.feedback_dci != 0 && p.feedback_dci == dci)
     }
 
     fn event(&mut self, event: Event) {
@@ -940,6 +988,7 @@ impl Driver {
                 }
             }
             Event::Transfer { slot, endpoint, trb, code, .. } if self.is_speaker(slot, endpoint) => self.sent(slot, trb, code),
+            Event::Transfer { slot, endpoint, code, remaining, .. } if self.is_feedback(slot, endpoint) => self.feedback(slot, code, remaining),
             Event::Transfer { slot, endpoint, code, remaining, .. } => self.report(slot, endpoint, code, remaining),
             Event::Command { .. } | Event::Other => {}
         }

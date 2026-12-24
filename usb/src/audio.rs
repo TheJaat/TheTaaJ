@@ -151,8 +151,9 @@ pub struct Speaker {
     /// The streaming terminal the setting feeds (AS_GENERAL's).
     pub terminal: u8,
     /// The feedback endpoint (an asynchronous speaker's), 0 if none:
-    /// its address, bInterval, and (UAC1) bRefresh.
+    /// its address, largest packet, bInterval, and (UAC1) bRefresh.
     pub feedback: u8,
+    pub feedback_packet: u16,
     pub feedback_interval: u8,
     pub feedback_refresh: u8,
     pub channels: u8,
@@ -301,7 +302,7 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
             };
             // UAC1's feedback endpoint is the one the OUT one names.
             if s.version == 1 && (s.feedback != r.synch || r.synch == 0) {
-                (s.feedback, s.feedback_interval, s.feedback_refresh) = (0, 0, 0);
+                (s.feedback, s.feedback_packet, s.feedback_interval, s.feedback_refresh) = (0, 0, 0, 0);
             }
             let playable = r.pcm
                 && r.format
@@ -347,6 +348,7 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
                             clock_programmable: false,
                             terminal: 0,
                             feedback: 0,
+                            feedback_packet: 0,
                             feedback_interval: 0,
                             feedback_refresh: 0,
                             channels: 0,
@@ -440,6 +442,7 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
                     if isochronous && !out && r.speaker.feedback == 0 && d[2] & 0x0F != 0 && packet >= feedback_packet && (if r.speaker.version == 2 { usage == 1 } else { usage == 0 || usage == 1 }) {
                         let s = &mut r.speaker;
                         s.feedback = d[2];
+                        s.feedback_packet = packet;
                         s.feedback_interval = d[6].clamp(1, 16);
                         s.feedback_refresh = if length >= 9 { d[7] } else { 0 };
                     }
@@ -602,6 +605,57 @@ pub fn split(frames: usize, packets: usize, out: &mut [usize]) -> usize {
 /// at most.
 pub fn packets_for(frames: usize, per_packet: usize) -> usize {
     frames.div_ceil(per_packet.max(1))
+}
+
+/// How many frames each batch carries (k240-feedback-1): the rate the
+/// speaker wants - its nominal one, or what its feedback endpoint said -
+/// times the batch's time, the fraction carried to the next batch, so
+/// that over many batches exactly that rate is sent. An asynchronous
+/// speaker plays by its own clock: sent the nominal rate, its buffer
+/// would slowly fill or empty, and it would drop or repeat a little.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    /// Thousandths of a frame a second.
+    pub millihertz: u64,
+    /// The nominal rate, which `follow` keeps within an eighth of.
+    nominal: u64,
+    /// What is owed of a frame, in frames times 10^-9.
+    carry: u64,
+}
+
+/// A frame, in what `Pace` counts: millihertz times microseconds.
+const FRAME_UNITS: u64 = 1_000_000_000;
+
+impl Pace {
+    pub const fn new(rate: u32) -> Pace {
+        Pace { millihertz: rate as u64 * 1000, nominal: rate as u64 * 1000, carry: 0 }
+    }
+
+    /// The speaker said it wants this rate: taken if within an eighth
+    /// of the nominal one (else it is kept as it was; false).
+    pub fn follow(&mut self, millihertz: u64) -> bool {
+        let slack = self.nominal / 8;
+        let near = millihertz >= self.nominal - slack && millihertz <= self.nominal + slack;
+        if near {
+            self.millihertz = millihertz;
+        }
+        near
+    }
+
+    /// The frames for `packets` packets of `interval_us` each, at most
+    /// `most` (the packets' room): what is owed carried on, unless the
+    /// room cut it - then it is dropped, not owed for ever.
+    pub fn frames(&mut self, packets: usize, interval_us: u32, most: usize) -> usize {
+        let time = packets as u64 * u64::from(interval_us.min(1_000_000));
+        let units = self.millihertz * time + self.carry;
+        let frames = units / FRAME_UNITS;
+        if frames as usize > most {
+            self.carry = 0;
+            return most;
+        }
+        self.carry = units % FRAME_UNITS;
+        frames as usize
+    }
 }
 
 /// The sound buffer a speaker's class driver writes its packets into
@@ -1042,6 +1096,38 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_pace_sends_its_rate_over_many_batches() {
+        // 48 kHz, five 1 ms packets: 240 a batch, exactly.
+        let mut p = Pace::new(48_000);
+        assert!((0..100).all(|_| p.frames(5, 1000, 1000) == 240));
+        // 44.1 kHz: 220.5 a batch - 220 and 221 by turns, 22050 in 100.
+        let mut p = Pace::new(44_100);
+        let sent: std::vec::Vec<usize> = (0..100).map(|_| p.frames(5, 1000, 1000)).collect();
+        assert_eq!(sent.iter().sum::<usize>(), 22_050);
+        assert!(sent.iter().all(|&f| f == 220 || f == 221));
+        // Followed: a speaker a little fast (48.008056 kHz at high speed,
+        // eight 125 us packets): 48008 frames in 1000 batches of a ms.
+        let mut p = Pace::new(48_000);
+        assert!(p.follow(48_008_056));
+        let sent: usize = (0..1000).map(|_| p.frames(8, 125, 1000)).sum();
+        assert_eq!(sent, 48_008);
+        // More than an eighth away: not followed, the old rate kept.
+        assert!(!p.follow(54_000_001) && !p.follow(41_999_999));
+        assert_eq!(p.millihertz, 48_008_056);
+        assert!(p.follow(54_000_000) && p.follow(42_000_000));
+        // The room cuts it, and what is owed is dropped, not kept.
+        let mut p = Pace::new(44_100);
+        assert_eq!(p.frames(5, 1000, 1000), 220, "half a frame owed");
+        assert_eq!(p.frames(5, 1000, 200), 200);
+        assert_eq!(p.frames(5, 1000, 1000), 220, "no half frame owed from the cut batch");
+        assert_eq!(p.frames(5, 1000, 1000), 221);
+        // No packets, no frames; a huge interval does not overflow.
+        assert_eq!(p.frames(0, 1000, 1000), 0);
+        let mut p = Pace::new(RATE_MOST);
+        assert_eq!(p.frames(BATCH_PACKETS_MAX, u32::MAX, usize::MAX), RATE_MOST as usize * BATCH_PACKETS_MAX);
     }
 
     #[test]

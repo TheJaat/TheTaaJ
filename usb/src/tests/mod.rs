@@ -1204,7 +1204,7 @@ fn a_speaker_is_set_up_and_played_to() {
     let attached = device::attach(&mut controller, 1).expect("enumerated");
     let playing = attached.speaker.expect("a speaker set up");
     assert_eq!(attached.speaker_problem, None);
-    assert_eq!((playing.dci, playing.rate), (2, 48_000));
+    assert_eq!((playing.dci, playing.rate, playing.feedback_dci), (2, 48_000, 0), "QEMU's has no feedback");
     assert_eq!(sim.0.borrow().devices[n].alternates.get(&1), Some(&1), "interface 1 in alternate 1");
     // QEMU's says it takes no SET_CUR of its rate: none asked.
     assert!(!sim.0.borrow().devices[n].requests.iter().any(|r| r.request_type == 0x22));
@@ -1258,6 +1258,18 @@ fn a_uac2_speaker_is_set_up_by_its_clock() {
     let last = controller.queue_isoch(attached.slot, playing.dci, PHYSICAL + layout::STORAGE_DATA as u64, &[24; 8]).unwrap();
     assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb: last, code: 1, remaining: 0, slot: attached.slot, endpoint: playing.dci }]);
     assert!(sim.0.borrow().devices[n].played.as_ref().unwrap() == &bytes);
+    // Its feedback endpoint (k240-feedback-1), IN 0x81: DCI 3, with the
+    // OUT one; read once, it says 6 frames a microframe in 16.16.
+    assert_eq!(playing.feedback_dci, 3);
+    let trb = controller.queue_feedback(attached.slot, 3, 4).unwrap();
+    assert_eq!(events(&mut controller), std::vec![Event::Transfer { trb, code: 1, remaining: 0, slot: attached.slot, endpoint: 3 }]);
+    assert_eq!(controller.feedback(attached.slot, 4), &(6u32 << 16).to_le_bytes());
+    assert_eq!(crate::audio::feedback_rate(controller.feedback(attached.slot, 4), true, 48_000), Some(48_000_000));
+    assert_eq!(sim.0.borrow().devices[n].feedback_reads, 1);
+    // A read of an OUT endpoint is refused, and so is a feedback
+    // endpoint that is not IN.
+    assert!(controller.queue_feedback(attached.slot, 2, 4).is_err());
+    assert_eq!(controller.configure_isoch(attached.slot, (0x01, 32, 1), Some((0x02, 4, 4))), Err("a feedback endpoint that is not IN"));
 
     // No RANGE: CUR read - 44.1 kHz, the one rate.
     let sim = Sim::new(4, 2);

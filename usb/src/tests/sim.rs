@@ -100,6 +100,10 @@ pub struct Device {
     pub clock_ranges: Option<Vec<u8>>,
     pub clock_rate: u32,
     pub clock_set: Option<u32>,
+    /// A speaker's feedback endpoint (k240-feedback-1): what it says
+    /// when read, and how many times it was.
+    pub feedback: Vec<u8>,
+    pub feedback_reads: u32,
 }
 
 /// A simulated CDC-ECM adapter's wire: frames waiting to come in, and
@@ -729,6 +733,10 @@ impl State {
                     match kind {
                         7 | 6 => assert_eq!(dci % 2, 1, "an IN endpoint has an odd DCI"),
                         2 => assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI"),
+                        5 => {
+                            assert_eq!(dci % 2, 1, "an IN endpoint has an odd DCI");
+                            assert_eq!((e1 >> 1) & 3, 0, "an isochronous endpoint with retries (CErr must be 0)");
+                        }
                         1 => {
                             assert_eq!(dci % 2, 0, "an OUT endpoint has an even DCI");
                             assert_eq!((e1 >> 1) & 3, 0, "an isochronous endpoint with retries (CErr must be 0)");
@@ -1232,6 +1240,24 @@ impl State {
     fn isoch(&mut self, slot: u8, dci: u8) {
         let device = self.slots[&slot].device;
         let packet = self.slots[&slot].endpoints[&dci].packet as usize;
+        if dci % 2 == 1 {
+            // Its feedback endpoint (k240-feedback-1): each TRB a read
+            // of what it says, short if it says less.
+            while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
+                assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
+                let length = (status & 0x1FFFF) as usize;
+                assert!(length <= packet, "a read of {length} bytes on an endpoint of {packet}");
+                let said = self.devices[device].feedback.clone();
+                let n = said.len().min(length);
+                self.at(buffer, n).copy_from_slice(&said[..n]);
+                self.devices[device].feedback_reads += 1;
+                if control & trb::DONE_EVENT != 0 {
+                    let code = if n < length { 13 } else { 1 };
+                    self.complete_transfer(at, code, (length - n) as u32, slot, dci);
+                }
+            }
+            return;
+        }
         while let Some((at, buffer, status, control)) = self.next_trb(slot, dci) {
             assert_eq!(trb::kind(control), trb::ISOCH, "an isochronous endpoint is sent Isoch TRBs");
             assert!(control & trb::SIA != 0, "a packet without its time or SIA");
@@ -2011,6 +2037,7 @@ pub mod make {
             clock: Some(0x29),
             clock_ranges: Some(crate::audio::tests::range_answer(&[(44_100, 44_100, 0), (48_000, 48_000, 0)])),
             clock_rate: 44_100,
+            feedback: (6u32 << 16).to_le_bytes().to_vec(),
             ..super::Device::default()
         }
     }

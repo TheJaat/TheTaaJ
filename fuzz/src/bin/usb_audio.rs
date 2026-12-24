@@ -9,9 +9,10 @@
 //! an OUT endpoint, a feedback endpoint (if any) IN, a UAC2 one with a
 //! clock; its rates read from any answer within RATES_MAX, none 0 or
 //! past RATE_MOST, none twice; a feedback rate within an eighth of the
-//! rate played.
+//! rate played, and followed (`Pace`) within each batch's room, exactly
+//! the rate over many batches unless the room cut one.
 #![no_main]
-use usb::audio::{feedback_rate, one_rate, ranges, speaker, RATES_MAX, RATE_MOST};
+use usb::audio::{feedback_rate, one_rate, ranges, speaker, Pace, RATES_MAX, RATE_MOST};
 
 fuzz::fuzz_target!(|data: &[u8]| {
     let Some((&first, rest)) = data.split_first() else { return 0 };
@@ -55,6 +56,23 @@ fuzz::fuzz_target!(|data: &[u8]| {
     if let Some(mhz) = feedback_rate(answer, high_speed, nominal) {
         let n = u64::from(nominal) * 1000;
         assert!(mhz >= n - n / 8 && mhz <= n + n / 8);
+        // Followed (k240-feedback-1): each batch within its room, and
+        // over many within a frame of the rate times the time.
+        let mut pace = Pace::new(nominal);
+        assert!(pace.follow(mhz));
+        let interval = s.interval_us(high_speed);
+        let packets = usize::from(first & 7) + 1;
+        let room = packets * (usize::from(s.packet) / s.frame_bytes());
+        let mut sent = 0u64;
+        let mut cut = false;
+        for _ in 0..64 {
+            let f = pace.frames(packets, interval, room);
+            assert!(f <= room);
+            cut |= f == room;
+            sent += f as u64;
+        }
+        let owed = u128::from(mhz) * 64 * packets as u128 * u128::from(interval.min(1_000_000)) / 1_000_000_000;
+        assert!(cut || u128::from(sent) == owed, "{sent} sent, {owed} owed");
     }
 });
 

@@ -42,7 +42,7 @@ use abi::audio;
 use alloc::collections::VecDeque;
 use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
-use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, QUEUED_MAX};
+use usb::audio::{packets_for, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, QUEUED_MAX};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
 
 taaj::program!(main);
@@ -131,6 +131,11 @@ struct Driver {
     heard_at: u64,
     /// The last sound's, for LATENCY once it has ended (k239-lead-1).
     last: audio::Latency,
+    /// The frames each batch carries (k240-feedback-1): the speaker's
+    /// rate, or what its feedback endpoint says it wants.
+    pace: Pace,
+    /// The feedback's first rate has been said (once a speaker).
+    feedback_said: bool,
 }
 
 fn answer(to: Handle, reply: &[u8]) {
@@ -227,7 +232,12 @@ impl Driver {
             if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 || packets_in_flight + packets_max > QUEUED_MAX {
                 return;
             }
-            let frames = stream.queue.len().min(batch_frames);
+            // The batch's frames: the pace's (its rate times the batch's
+            // time, the fraction carried), within the packets' room; the
+            // last of a sound, what is left.
+            let room = packets_max * (usize::from(speaker.sound.packet) / speaker.sound.frame_bytes().max(1));
+            let paced = self.pace.frames(packets_max, speaker.sound.interval_us, room.min(BATCH_SPAN / speaker.sound.frame_bytes().max(1)));
+            let frames = stream.queue.len().min(paced);
             // The sound's last batch: made whole packets with silence
             // (less than a packet's time, under a millisecond). QEMU's
             // `usb-audio` takes a packet only if it is exactly its
@@ -479,9 +489,19 @@ impl Driver {
                         device.vendor, device.product, sound.channels, sound.bits, sound.rate, sound.interval_us
                     );
                     self.speaker = Some(Speaker { slot: device.slot, port: device.port, route: device.route, vendor: device.vendor, product: device.product, sound });
+                    self.pace = Pace::new(sound.rate);
+                    self.feedback_said = false;
                 }
             }
             Message::Detached { slot } if self.speaker.is_some_and(|s| s.slot == slot) => self.lose_speaker("was unplugged"),
+            // Its feedback endpoint's rate (k240-feedback-1), checked
+            // again here: the bus is another program.
+            Message::Feedback { slot, millihertz } if self.speaker.is_some_and(|s| s.slot == slot) => {
+                if self.pace.follow(u64::from(millihertz)) && !self.feedback_said {
+                    self.feedback_said = true;
+                    println!("[usbaudio] the speaker's feedback: it wants {}.{:03} Hz", millihertz / 1000, millihertz % 1000);
+                }
+            }
             Message::Done { seq, result } => self.done(
                 seq,
                 match result {
@@ -548,7 +568,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default() };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

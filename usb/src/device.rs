@@ -169,6 +169,8 @@ pub struct Playing {
     pub speaker: Speaker,
     pub dci: u8,
     pub rate: u32,
+    /// Its feedback endpoint's DCI (k240-feedback-1), 0 if none.
+    pub feedback_dci: u8,
 }
 
 impl Attached {
@@ -700,7 +702,9 @@ fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
             .control(slot, audio::set_clock_rate(speaker.clock, speaker.control_interface), &rate.to_le_bytes())
             .map_err(|_| "its clock would not take its rate")?;
     }
-    let dci = controller.configure_isoch_out(slot, speaker.endpoint, speaker.packet, speaker.interval)?;
+    // Its feedback endpoint with it, if it has one (k240-feedback-1).
+    let feedback = (speaker.feedback != 0).then_some((speaker.feedback, speaker.feedback_packet, speaker.feedback_interval));
+    let (dci, feedback_dci) = controller.configure_isoch(slot, (speaker.endpoint, speaker.packet, speaker.interval), feedback)?;
     controller
         .control(slot, audio::set_interface(speaker.interface, speaker.alternate), &[])
         .map_err(|_| "the device would not take its streaming setting")?;
@@ -709,7 +713,7 @@ fn set_up_speaker<B: Bus>(controller: &mut Controller<B>, slot: u8, configuratio
             .control(slot, audio::set_rate(speaker.endpoint), &audio::rate_bytes(rate))
             .map_err(|_| "the device would not take its rate")?;
     }
-    Ok(Playing { speaker, dci, rate })
+    Ok(Playing { speaker, dci, rate, feedback_dci })
 }
 
 /// A hub (K2, journal entry 260): configured, the controller told it is
