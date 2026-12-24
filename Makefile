@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3682,6 +3682,19 @@ MIPS64EL_CARGO       = CARGO_TARGET_DIR=target/mips64el-cc $(USER_CARGO)
 user-mips64el: PATH := $(SYSTEM_PATH)
 user-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
 	cd user && $(MIPS64EL_CARGO) build --release --target ../targets/$(USER_MIPS64EL_TARGET).json $(addprefix --bin ,$(USER_MIPS64EL_BINS))
+
+# SPARC64's programs (K173, k173-2): built and not run. SPARC V9,
+# big-endian (targets/sparc64-unknown-none.json), core and alloc from
+# rust-src, crypto's C by the system's clang. Linked for a fixed
+# address, not as PIEs: lld has no dynamic relocations for SPARC
+# (user/.cargo/config.toml says more). The same programs as PowerPC64's:
+# not the debugger's two.
+USER_SPARC64_TARGET = sparc64-unknown-none
+USER_SPARC64_BINS  := $(filter-out debug stepee,$(USER_A64_BINS))
+SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
+user-sparc64: PATH := $(SYSTEM_PATH)
+user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
+	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for

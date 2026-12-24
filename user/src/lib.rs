@@ -6,8 +6,9 @@
 //! thinnest layer that makes writing one pleasant.
 
 #![no_std]
-// MIPS's inline assembly is not yet stable in Rust (K173, k173-1).
-#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+// MIPS's and SPARC's inline assembly is not yet stable in Rust (K173,
+// k173-1 and k173-2).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -214,6 +215,39 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
         asm!("syscall",
              inlateout("$2") number => result,
              in("$4") a, in("$5") b, in("$6") c, in("$7") d, in("$8") e, in("$9") f,
+             options(nostack));
+    }
+    result
+}
+
+/// The raw system call with six arguments, on SPARC64 (K173, k173-2; no
+/// kernel for it yet, so this is the convention it will keep): `ta
+/// 0x6d` (software trap 109, Linux's for 64-bit programs), the number in
+/// %g1 and the arguments in %o0 to %o5, the answer in %o0 - Linux's
+/// registers. Unlike Linux, the carry flag is not an error flag on the
+/// way back: errors are in the answer, as on every CPU here, and the
+/// kernel returns every register but %o0 as it found it (the condition
+/// codes included). The trap rotates no register window: %o0-%o5 are
+/// the caller's own, which the kernel sees as its first window's %i0-%i5
+/// only after its trap entry does a `save`.
+#[cfg(target_arch = "sparc64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        // %g1 is reserved by LLVM (a scratch register of its own) and
+        // cannot be an operand, so the asm puts the number there itself
+        // and gives LLVM its value back after the trap.
+        asm!("mov %g1, {saved}",
+             "mov {number}, %g1",
+             "ta 0x6d",
+             "mov {saved}, %g1",
+             number = in(reg) number,
+             saved = out(reg) _,
+             inlateout("o0") a => result,
+             in("o1") b, in("o2") c, in("o3") d, in("o4") e, in("o5") f,
              options(nostack));
     }
     result

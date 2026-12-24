@@ -11,7 +11,7 @@
 # Prints a script (no loops, no substitutions: TheTaaJ's sh runs it as
 # it is) that compiles every file into OUT and archives them as
 # OUT/libtaaj_audited.a. KIND is whom the code is for: x86_64, aarch64,
-# riscv64, ppc64le, s390x, mips64el (TheTaaJ's programs, libc and std programs:
+# riscv64, ppc64le, s390x, mips64el, sparc64 (TheTaaJ's programs, libc and std programs:
 # freestanding, the C library's headers), or host (the host's tests and tools). ROOT is
 # the tree's top as the script will see it, OUT the directory the
 # archive goes in (it must exist); both absolute. The script runs
@@ -90,8 +90,13 @@ s390x) TARGET="--target=s390x-unknown-none-elf $FREE -march=z10" ;;
 # hard float, a GOT of any size (-mxgot), as the programs
 # (targets/mips64el-unknown-none.json). Built, not yet run.
 mips64el) TARGET="--target=mips64el-unknown-none-elf $FREE -mabi=64 -march=mips64r2 -mxgot" ;;
+# SPARC64 (K173, k173-2): SPARC V9, big-endian, hard float, as the
+# programs (targets/sparc64-unknown-none.json) - and, as they are, not
+# position-independent (-fno-pie after FREE's -fPIE: lld makes no SPARC
+# PIE), addresses below 4 GiB. Built, not yet run.
+sparc64) TARGET="--target=sparcv9-unknown-none-elf $FREE -fno-pie -mcmodel=medlow" ;;
 host) TARGET="-fPIC" ;;
-*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x, mips64el or host, not $KIND" ;;
+*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x, mips64el, sparc64 or host, not $KIND" ;;
 esac
 # BearSSL's CPU-specific code off: plain C, the same on every CPU.
 OFF="-DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_RDRAND=0 -DBR_POWER8=0 -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0"
