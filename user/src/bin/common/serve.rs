@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use fileserver::live::Live;
-use fileserver::mapcache::MapCache;
+use fileserver::mapcache::{ceilings, MapCache, MAP_HEADROOM};
 use fileserver::locks::{Locks, Outcome};
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
@@ -181,28 +181,19 @@ struct Maps {
     /// The most memory this service lets its own count reach by making
     /// a copy (`Maps::room_for`).
     ceiling: u64,
+    /// The same for a program's image (protocol::MAP_PROGRAM): the
+    /// ceiling and PROGRAM_BUDGET more, under the same headroom.
+    program_ceiling: u64,
     /// Ready while the machine's memory runs low (K86): then nothing is
     /// kept. None if there is no such handle: nothing is kept then
     /// either, since there would be no knowing.
     pressure: Option<Handle>,
 }
 
-/// How much more than it held at the start the service may hold of
-/// copies for MAP - its own, and those it gave out that someone still
-/// has: every copy is counted against the service that made it while
-/// it lives, wherever its handles went. So a program holding on to
-/// copies cannot make the service take more than this; past it, MAP is
-/// answered Busy, and the program reads the file itself, its own memory
-/// counted against it as before.
-const MAP_BUDGET: u64 = 32 << 20;
-/// What the service keeps free below its limit for everything else it
-/// does, whatever copies are out.
-const MAP_HEADROOM: u64 = 16 << 20;
-
 impl Maps {
     fn new() -> Maps {
-        let ceiling = (taaj::memory_used() + MAP_BUDGET).min(taaj::memory_limit(0).saturating_sub(MAP_HEADROOM));
-        Maps { cache: MapCache::new(), seen: 0, ceiling, pressure: taaj::memory_pressure().ok() }
+        let (ceiling, program_ceiling) = ceilings(taaj::memory_used(), taaj::memory_limit(0));
+        Maps { cache: MapCache::new(), seen: 0, ceiling, program_ceiling, pressure: taaj::memory_pressure().ok() }
     }
 
     /// Whether copies may be kept now: memory is not running low.
@@ -221,9 +212,11 @@ impl Maps {
     /// Whether a copy of `size` bytes keeps the service within its
     /// ceiling - its memory counted without the `cache` bytes its block
     /// cache keeps (j115-9: that cache grows with use, and gives back
-    /// when memory runs low, on its own).
-    fn room_for(&self, size: u64, cache: u64) -> bool {
-        taaj::memory_used().saturating_sub(cache).checked_add(size).is_some_and(|after| after <= self.ceiling)
+    /// when memory runs low, on its own). A program's image
+    /// (`program`) has the higher ceiling.
+    fn room_for(&self, size: u64, cache: u64, program: bool) -> bool {
+        let ceiling = if program { self.program_ceiling } else { self.ceiling };
+        taaj::memory_used().saturating_sub(cache).checked_add(size).is_some_and(|after| after <= ceiling)
     }
 }
 
@@ -526,9 +519,9 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, mes
     };
     // A copy now: within the service's ceiling - room made, if need be,
     // by letting go of every copy kept (those nobody else has go).
-    if !maps.room_for(size, store.cache_bytes()) {
+    if !maps.room_for(size, store.cache_bytes(), target.program) {
         let_go(maps.cache.clear());
-        if !maps.room_for(size, store.cache_bytes()) {
+        if !maps.room_for(size, store.cache_bytes(), target.program) {
             return refused(reply, Status::Busy);
         }
     }

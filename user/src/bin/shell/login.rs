@@ -588,13 +588,27 @@ impl Shell {
         self.terminals.borrow_mut().push(process);
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let mut door = door;
+        // The session's chooser is watched too (k279-restart-1): ended
+        // while the session lives - it crashed - it is started again.
+        let mut restarts = gui::choosers::ChooserRestarts::new(abi::TICKS_PER_SECOND);
+        let mut watch_chooser = door.is_some();
         loop {
             if signals::ending() {
                 self.end_children();
                 break;
             }
-            match taaj::object_wait_until(&[process, self.keys], taaj::ticks() + abi::TICKS_PER_SECOND) {
+            let mut waits = alloc::vec![process, self.keys];
+            if let (true, Some(door)) = (watch_chooser, door.as_ref()) {
+                waits.push(door.chooser);
+            }
+            match taaj::object_wait_until(&waits, taaj::ticks() + abi::TICKS_PER_SECOND) {
                 Ok(Some(0)) | Err(_) => break,
+                Ok(Some(2)) => {
+                    if let Some(door) = door.as_mut() {
+                        watch_chooser = self.chooser_again(user, door, &mut restarts);
+                    }
+                }
                 Ok(Some(_)) => match taaj::receive(self.keys, &mut message, &mut handles) {
                     Ok((n, count)) => {
                         if taaj::send(keys_ours, &message[..n], &handles[..count]).is_err() {
@@ -626,20 +640,30 @@ impl Shell {
     /// receiving end the chooser's standard input, its sending end the
     /// display's), and the hold. The chooser is started through init as a
     /// program, with the user's view of the disk as its only name. Then
-    /// SESSION goes on the machine's `windows`, and the display's answer
+    /// SESSION goes on the display's session door (`windows.sessions`), and the answer
     /// is waited for on the hold - at most SESSION_PATIENCE_TICKS: the
     /// hold closed, a refusal or no answer refuse the session. None on a
     /// machine with no display: the session has no `windows` at all.
     fn session_door(&self, user: &User) -> Result<Option<SessionDoor>, &'static str> {
-        use taaj::files::open;
         let have = self.services.list().unwrap_or_default();
         if !have.iter().any(|name| name == "windows") {
             return Ok(None);
         }
-        let windows = self.services.lookup("windows").map_err(|_| "the display's door could not be found")?;
-        let files = self.files.as_ref().ok_or("no file service")?;
-        // Made if an administrator took it away: the view needs it.
-        self.make_home(user)?;
+        // Asked before the lookup, so that refusing leaves nothing open.
+        if self.files.is_none() {
+            return Err("no file service");
+        }
+        // The display's session door (k279-door-1), the log-in's alone:
+        // SESSION on the machine's `windows` is refused. With a display
+        // but not this door, the session is not started (fail closed).
+        let windows = self.services.lookup("windows.sessions").map_err(|_| "the display's session door could not be found")?;
+        // Made if an administrator took it away: the view needs it. Not
+        // made, the display's door is closed too (k279-restart-1: `?`
+        // here left it open in the shell for ever).
+        if let Err(why) = self.make_home(user) {
+            let _ = taaj::close(windows);
+            return Err(why);
+        }
         let pairs = (taaj::channel_create(), taaj::channel_create(), taaj::channel_create());
         let (Ok((door_rx, door_any)), Ok((requests_tx, requests_rx)), Ok((hold, hold_theirs))) = pairs else {
             let _ = taaj::close(windows);
@@ -661,34 +685,11 @@ impl Shell {
             Err(why)
         };
         let Ok(door) = door else { return refuse("the session's door could not be copied", &[door_rx, requests_tx, requests_rx, hold, hold_theirs], None) };
-        // The chooser's only name: the user's view (their home writable,
-        // the system read-only, no other home) - what their shell has.
-        let home = alloc::format!("/{}", user.home());
-        let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
-            return refuse("the view of the disk could not be opened for the file chooser", &[door, door_rx, requests_tx, requests_rx, hold, hold_theirs], None);
+        let chooser = match self.start_session_chooser(user, requests_rx) {
+            Ok(chooser) => chooser,
+            Err(why) => return refuse(why, &[door, door_rx, requests_tx, hold, hold_theirs], None),
         };
-        // Give takes the handle whatever it answers.
-        let Ok(names) = self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[]) else {
-            return refuse("the registry did not make the file chooser's names", &[door, door_rx, requests_tx, requests_rx, hold, hold_theirs], None);
-        };
-        // Its output goes nowhere: it writes the log.
-        let Ok((out, out_ours)) = taaj::channel_create() else {
-            close_all([names]);
-            return refuse("no channel for the file chooser", &[door, door_rx, requests_tx, requests_rx, hold, hold_theirs], None);
-        };
-        let _ = taaj::close(out_ours);
-        self.given.set(Some(names));
-        // Its one argument, where its choices start: the user's home, in
-        // their view (it names a folder; it reaches nothing the view does
-        // not have).
-        let started = self.start("chooser", &[user.home()], None, Grant::Given, Output::Channel(out), Stdin { channel: Some(requests_rx), keyboard: false });
-        if let Some(left) = self.given.take() {
-            let _ = taaj::close(left);
-        }
-        let Some(chooser) = started else {
-            return refuse("the session's file chooser did not start", &[door, door_rx, requests_tx, hold, hold_theirs], None);
-        };
-        // Registered on the machine's door only.
+        // Registered on the session door only.
         match taaj::send(windows, &[gui::protocol::SESSION], &[door_rx, requests_tx, hold_theirs]) {
             Ok(()) => {}
             // The door's far end closed: init closes it on a machine whose
@@ -705,18 +706,7 @@ impl Shell {
             Err(_) => return refuse("the display did not take the session", &[door, door_rx, requests_tx, hold, hold_theirs], Some(chooser)),
         }
         let _ = taaj::close(windows);
-        let mut answer = [0u8; 8];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let answered = match taaj::object_wait_until(&[hold], taaj::ticks() + SESSION_PATIENCE_TICKS) {
-            Ok(Some(_)) => match taaj::receive(hold, &mut answer, &mut handles) {
-                Ok((n, given)) => {
-                    close_all(handles[..given].iter().copied());
-                    gui::protocol::SessionAnswer::decode(&answer[..n])
-                }
-                Err(_) => None,
-            },
-            _ => None,
-        };
+        let answered = Self::session_answer(hold);
         let fail = |why: &'static str| {
             close_all([door, hold]);
             let _ = taaj::kill(chooser);
@@ -733,6 +723,127 @@ impl Shell {
                 fail(if why == gui::protocol::SESSION_FULL { "the display has as many sessions as it can hold" } else { "the display refused the session" })
             }
             None => fail("the display did not answer for the session"),
+        }
+    }
+
+    /// A user's session's file chooser started (K279): its only name the
+    /// user's view of the disk (their home writable, the system
+    /// read-only, no other home) - what their shell has - and its
+    /// requests' receiving end, `requests`, as its standard input. Taken
+    /// whatever happens. Used at the session's start (`session_door`) and
+    /// to start it again after a crash (`chooser_again`, k279-restart-1),
+    /// so a chooser started again holds exactly what the first one did.
+    fn start_session_chooser(&self, user: &User, requests: Handle) -> Result<Handle, &'static str> {
+        use taaj::files::open;
+        let Some(files) = self.files.as_ref() else {
+            let _ = taaj::close(requests);
+            return Err("no file service");
+        };
+        let home = alloc::format!("/{}", user.home());
+        let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
+            let _ = taaj::close(requests);
+            return Err("the view of the disk could not be opened for the file chooser");
+        };
+        // Give takes the handle whatever it answers.
+        let Ok(names) = self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[]) else {
+            let _ = taaj::close(requests);
+            return Err("the registry did not make the file chooser's names");
+        };
+        // Its output goes nowhere: it writes the log.
+        let Ok((out, out_ours)) = taaj::channel_create() else {
+            close_all([names, requests]);
+            return Err("no channel for the file chooser");
+        };
+        let _ = taaj::close(out_ours);
+        // `start` takes what is in `given` (the session's own names, at
+        // its start, are taken already): the chooser's alone, here.
+        let before = self.given.replace(Some(names));
+        // Its one argument, where its choices start: the user's home, in
+        // their view (it names a folder; it reaches nothing the view does
+        // not have).
+        let started = self.start("chooser", &[user.home()], None, Grant::Given, Output::Channel(out), Stdin { channel: Some(requests), keyboard: false });
+        if let Some(left) = self.given.replace(before) {
+            let _ = taaj::close(left);
+        }
+        started.ok_or("the session's file chooser did not start")
+    }
+
+    /// The display's answer on a session's hold (`SessionAnswer`), waited
+    /// for at most SESSION_PATIENCE_TICKS. None: the hold closed, no
+    /// answer in time, or not an answer - each taken as a refusal.
+    fn session_answer(hold: Handle) -> Option<gui::protocol::SessionAnswer> {
+        let mut answer = [0u8; 8];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::object_wait_until(&[hold], taaj::ticks() + SESSION_PATIENCE_TICKS) {
+            Ok(Some(_)) => match taaj::receive(hold, &mut answer, &mut handles) {
+                Ok((n, given)) => {
+                    close_all(handles[..given].iter().copied());
+                    gui::protocol::SessionAnswer::decode(&answer[..n])
+                }
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The session's file chooser ended while the session lives - it
+    /// crashed, most likely (K279, k279-restart-1): started again with
+    /// the same view, and its new requests' channel sent to the display
+    /// on the hold (SESSION_CHOOSER), which puts it in place of the old
+    /// one - the session's windows choose again, as a service init starts
+    /// again serves its clients again. At most CHOOSER_RESTARTS_MAX times
+    /// in CHOOSER_RESTART_WINDOW_SECONDS (`restarts`); after that, or if
+    /// the display refuses, the session goes on without one - its
+    /// windows' choices refused, never the machine's chooser - and false
+    /// is returned: the chooser is no longer waited on.
+    fn chooser_again(&self, user: &User, door: &mut SessionDoor, restarts: &mut gui::choosers::ChooserRestarts) -> bool {
+        // Ended (its wait woke), so this does not block.
+        let code = taaj::wait_any(&[door.chooser]).ok().map(|(_, code)| code);
+        if !restarts.again(taaj::ticks()) {
+            println!(
+                "[login] user {}'s file chooser ended (code {code:?}), {} times in {} s: not started again; the session's choices are refused",
+                user.number,
+                gui::choosers::CHOOSER_RESTARTS_MAX + 1,
+                gui::choosers::CHOOSER_RESTART_WINDOW_SECONDS
+            );
+            return false;
+        }
+        let Ok((requests_tx, requests_rx)) = taaj::channel_create() else {
+            println!("[login] user {}'s file chooser ended: no channel to start it again", user.number);
+            return false;
+        };
+        let chooser = match self.start_session_chooser(user, requests_rx) {
+            Ok(chooser) => chooser,
+            Err(why) => {
+                let _ = taaj::close(requests_tx);
+                println!("[login] user {}'s file chooser ended: {why}", user.number);
+                return false;
+            }
+        };
+        if taaj::send(door.hold, &[gui::protocol::SESSION_CHOOSER], &[requests_tx]).is_err() {
+            let _ = taaj::close(requests_tx);
+            let _ = taaj::kill(chooser);
+            let _ = taaj::close(chooser);
+            println!("[login] user {}'s file chooser ended: the display did not take the new one", user.number);
+            return false;
+        }
+        match Self::session_answer(door.hold) {
+            Some(gui::protocol::SessionAnswer::Registered(id)) => {
+                let old = core::mem::replace(&mut door.chooser, chooser);
+                let _ = taaj::close(old);
+                println!("[login] user {}'s file chooser ended (code {code:?}): started again, the display's session {id} chooses through it", user.number);
+                true
+            }
+            answered => {
+                let _ = taaj::kill(chooser);
+                let _ = taaj::close(chooser);
+                let why = match answered {
+                    Some(gui::protocol::SessionAnswer::Refused(why)) => gui::protocol::SessionAnswer::why(why),
+                    _ => "no answer",
+                };
+                println!("[login] user {}'s file chooser ended: the display refused the new one: {why}", user.number);
+                false
+            }
         }
     }
 

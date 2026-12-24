@@ -197,7 +197,7 @@ impl Nic {
         let (ours, theirs) = crate::channel_create()?;
         match crate::send(self.requests, &request[..1 + 2 * count], &[theirs]) {
             Ok(()) => {
-                let frames = Frames { channel: ours, way: Way::Messages(Assembler::new()) };
+                let frames = Frames { channel: ours, way: Way::Messages(Assembler::new(), alloc::vec![0; abi::MESSAGE_MAX as usize]) };
                 // LISTEN has no answer, so by itself it says nothing of
                 // *when* the driver has taken it in. A question after
                 // it does: the driver reads its requests in order. A
@@ -356,9 +356,18 @@ impl Nic {
         if let Some(hint) = hint {
             crate::send(self.requests, &hint.to_message(), &[])?;
         }
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        // A segment the card cuts up, in pieces as big as a message (K58).
-        let most = if frame.len() > nic::FRAME_MAX { abi::MESSAGE_MAX as usize - 1 } else { nic::PIECE_MAX };
+        // A frame in PIECE_MAX pieces, a buffer for one on the stack; a
+        // segment the card cuts up in pieces as big as a message (K58),
+        // its buffer on the heap: never MESSAGE_MAX on the stack of every
+        // frame's send (MaK-WSL's bug 13: small stacks).
+        let mut small = [0u8; 1 + nic::PIECE_MAX];
+        let mut big = alloc::vec::Vec::new();
+        let (message, most): (&mut [u8], usize) = if frame.len() > nic::FRAME_MAX {
+            big.resize(abi::MESSAGE_MAX as usize, 0);
+            (&mut big, abi::MESSAGE_MAX as usize - 1)
+        } else {
+            (&mut small, nic::PIECE_MAX)
+        };
         for (n, (op, piece)) in nic::split_by(frame, most).enumerate() {
             message[0] = op;
             message[1..=piece.len()].copy_from_slice(piece);
@@ -382,7 +391,10 @@ pub struct Frames {
 /// How they arrive: in pieces in messages, or whole through a ring (K54),
 /// the channel only for doorbells.
 enum Way {
-    Messages(Assembler),
+    /// The assembler, and the buffer each piece is received into - on the
+    /// heap, once (MaK-WSL's bug 13): a receive buffer as big as a
+    /// message, never on the stack of every frame's read.
+    Messages(Assembler, alloc::vec::Vec<u8>),
     Ring { frames_in: Consumer, _mapping: Rc<Mapping> },
 }
 
@@ -430,7 +442,7 @@ impl Frames {
     pub fn pending(&self) -> bool {
         match &self.way {
             Way::Ring { frames_in, .. } => frames_in.pending(),
-            Way::Messages(_) => false,
+            Way::Messages(..) => false,
         }
     }
 
@@ -440,7 +452,7 @@ impl Frames {
     pub fn sleep(&self) -> bool {
         match &self.way {
             Way::Ring { frames_in, .. } => frames_in.sleep(),
-            Way::Messages(_) => true,
+            Way::Messages(..) => true,
         }
     }
 
@@ -461,13 +473,12 @@ impl Frames {
     /// JOINED_MAX from a card that joins segments (K228 step 3), longer
     /// ones skipped; through messages FRAME_MAX at most.
     pub fn next_checked_until(&mut self, frame: &mut [u8], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let assembler = match &mut self.way {
-            Way::Messages(assembler) => assembler,
+        let (assembler, message) = match &mut self.way {
+            Way::Messages(assembler, message) => (assembler, message),
             Way::Ring { frames_in, .. } => return next_from_ring(frames_in, self.channel, frame, deadline),
         };
         loop {
-            let n = match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
+            let n = match crate::receive_until(self.channel, message, &mut [], deadline) {
                 Ok((n, _)) => n,
                 Err(Error::TimedOut) => return Ok(None),
                 Err(error) => return Err(error),

@@ -1280,6 +1280,62 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 1270 | [aa64-stack-slot-1: an exited thread's stack freed while its CPU was still on it - `reap` read the `leaving` flag before asking whether the thread was off its CPU](1270-aa64-stack-slot-1.md) | written | `2f33bcc3` (TheKernel `3b670d7`) |
 | 1271 | [nmi-tables-1: an NMI on the kernel's own tables loads nothing - the machine resets that round 3's fault tests met](1271-nmi-tables-1.md) | written | `67473588` (TheKernel `3b670d7`) |
 | 1272 | [login-dummy-1: a shell's start hashes nothing for the log-in - power64's second boot ran out of its minute](1272-login-dummy-1.md) | written | `c9f120d9` (TheKernel `3b670d7`) |
+| 1273 | [tstates-apply-1 (M7, K157): the T-states applied - IA32_CLOCK_MODULATION written](1273-tstates-apply-1.md) | written | `432987a3` (TheKernel `e5ffca9`) |
+| 1274 | [battery-trip-1 (M7, K17): a battery's `_BTP` trip, and a boot with a battery that notifies](1274-battery-trip-1.md) | written | `1d760255` (TheKernel `e5ffca9`) |
+| 1275 | [sysinfo-temp-1 (M7, K243): the temperatures in `sysinfo`, and K243's stale row corrected](1275-sysinfo-temp-1.md) | written | `485bb072` (TheKernel `e5ffca9`) |
+| 1276 | [device-idle-init-1 (M7, K246 and K83): init's half of device-idle-2 - the `power.profile` grant and the drivers' `options`](1276-device-idle-init-1.md) | written | `1b756cd1` (TheKernel `e5ffca9`) |
+| 1277 | [screen-after-wake-1 (M7, K158): the screen on QEMU's standard VGA after an S3 wake](1277-screen-after-wake-1.md) | written | `ae0bdc65` (TheKernel `e5ffca9`) |
+| 1278 | [i2c-hid-1 (M7, K220): a laptop's touchpad on I2C - found in the firmware, driven, made a pointer](1278-i2c-hid-1.md) | written | `2a644a5f` (TheKernel `e5ffca9`) |
+| 1279 | [aml-fuzz-1 (M7, K17/K243 follow-up): the AML interpreter fuzzed as a whole, and two more panics it found](1279-aml-fuzz-1.md) | written | `47110861` (TheKernel `e5ffca9`) |
+| 1280 | [k239-lead-1 (M7, K239): the sound's lead down to 10 ms, stepping back after a stall, and `soundlag` to measure it](1280-k239-lead-1.md) | written | `0e427ba2` (TheKernel `e5ffca9`) |
+| 1281 | [k240-uac2-1 (M7, K240): USB Audio Class 2 speakers - the clock's rates asked and set; feedback endpoints found; the descriptor parser fuzzed](1281-k240-uac2-1.md) | written | `f2fa9508` (TheKernel `e5ffca9`) |
+| 1282 | [k240-feedback-1 (M7, K240): an asynchronous USB speaker's feedback followed - batches paced at the rate it asks for](1282-k240-feedback-1.md) | written | `8b8c7c32` (TheKernel `e5ffca9`) |
+| 1283 | [k241-codecs-1 (M7, K241): HD Audio quirks for real PCs - Realtek's and Conexant's codecs, EAPD and GPIO amplifier enables, entries per machine by subsystem id](1283-k241-codecs-1.md) | written | `e3bba2cd` (TheKernel `e5ffca9`) |
+| 1284 | [k238-fmp4-1 (M7, K238): fragmented MP4 - `.m4a` files written as fragments are played](1284-k238-fmp4-1.md) | written | `7a67e2f5` (TheKernel `e5ffca9`) |
+| 1285 | [k242-midi-3 (M7, K242): MIDI's other controls - RPN 0 (the bend's range), tuning, vibrato from the wheel and aftertouch, a reverb](1285-k242-midi-3.md) | written | `a241b1c7` (TheKernel `e5ffca9`) |
+| 1286 | [virtio-reset-2 (M5, virtio-reset-1's Not done): hid, vsound, vconsole and gpu give up on a device that says it needs a reset; vsound's and gpu's waits on the device bounded](1286-virtio-reset-2.md) | written | `84849ab3` (TheKernel `e5ffca9`) |
+| 1287 | [k288-1 (K288, M5): swap on a full disk gives its pages back - the kernel takes a page only if no later STORE of it is on its way; no new swap until the disk has room](1287-k288-1.md) | written | `028dcdd1` (TheKernel `e5ffca9`) |
+| 1288 | [fs-mount-mem-1: fs's cache stops growing while memory is short, not only once fs has heard of it](1288-fs-mount-mem-1.md) | written | `4b84b27f` (TheKernel `e5ffca9`) |
+| 1289 | [k212-images-2 (K212): room of its own for programs' images, files past one MAP shared, a refused MAP remembered, a linked program's priority tested](1289-k212-images-2.md) | written | `bce7ecc1` (TheKernel `e5ffca9`) |
+| 1290 | [k251-port-1 (K251): reply-and-receive for a server that waits on a port](1290-k251-port-1.md) | written | `5f55f87a` (TheKernel `e5ffca9`) |
+| 1291 | [k228-notes-1 (K228): a joined segment acknowledged at once; no message-sized buffers on the NIC paths' stacks](1291-k228-notes-1.md) | written | `95d1f00c` (TheKernel `e5ffca9`) |
+| 1292 | [k92-objects-design-1 (K92): the shared zero page for memory objects' unwritten pages - a design, not built](1292-k92-objects-design-1.md) | written | `14b7389e` (TheKernel `e5ffca9`) |
+| 1293 | [k92-objects-1 (K92): the shared zero page for memory objects' unwritten pages, built](1293-k92-objects-1.md) | written | `06aaa70b` (TheKernel `e5ffca9`) |
+| 1294 | [k270-scrollback-1 (M8, K270): thousands of lines of scrollback in the same memory, and the terminal's parser fuzzed](1294-k270-scrollback-1.md) | written | `0ecb5b24` (TheKernel `e5ffca9`) |
+| 1295 | [k274-fold-1 (M8, K274): the terminal's search matches every script's letters whatever their case, and its count keeps up with output](1295-k274-fold-1.md) | written | `944726d9` (TheKernel `e5ffca9`) |
+| 1296 | [k273-wrap-word-1 (M8, K273): a double click takes a wrapped path or address whole](1296-k273-wrap-word-1.md) | written | `0da1ea47` (TheKernel `e5ffca9`) |
+| 1297 | [k269-reports-1 (M8, K269): DECRQSS, the tab stops' report, DECST8C, 1049's origin mode, a blinking cursor](1297-k269-reports-1.md) | written | `67a74561` (TheKernel `e5ffca9`) |
+| 1298 | [k271-notice-1 (M8, K271): a refused split says why in the pane](1298-k271-notice-1.md) | written | `89605708` (TheKernel `e5ffca9`) |
+| 1299 | [k268-paths-1 (M8, K268): a path typed is coloured by what it names, as fish does](1299-k268-paths-1.md) | written | `a0a365ab` (TheKernel `e5ffca9`) |
+| 1300 | [k269-margins-1 (M8, K269): left and right margins (DECLRMM, DECSLRM)](1300-k269-margins-1.md) | written | `0b8e07a2` (TheKernel `e5ffca9`) |
+| 1301 | [Rows that say what is merged: K217, K229, K232, K233, K234, K279, K127 (rows-m8-1)](1301-rows-m8-1.md) | written | `1cad839a` (TheKernel `e5ffca9`) |
+| 1302 | [k217-cta-1 (M8, K217): a monitor's CTA-861 extension read](1302-k217-cta-1.md) | written | `7b079273` (TheKernel `e5ffca9`) |
+| 1303 | [k217-modes-1 (M8, K217): bochs and virtio-gpu offer a monitor's CTA-861 modes](1303-k217-modes-1.md) | written | `4bb8b416` (TheKernel `e5ffca9`) |
+| 1304 | [k217-displayid-1 (M8, K217): a monitor's DisplayID extension read](1304-k217-displayid-1.md) | written | `34156fd3` (TheKernel `e5ffca9`) |
+| 1305 | [k269-decrqm-1 (M8, K269): a program may ask a mode's state (DECRQM)](1305-k269-decrqm-1.md) | written | `a66c8c9d` (TheKernel `e5ffca9`) |
+| 1306 | [k269-columns-1 (M8, K269): columns scrolled sideways (DECBI, DECFI, DECIC, DECDC)](1306-k269-columns-1.md) | written | `0728a4bd` (TheKernel `e5ffca9`) |
+| 1307 | [k234-scripts-1 (M8, K234): Greek and Ukrainian keyboards, xkb's fourth level, Gujarati input](1307-k234-scripts-1.md) | written | `e10784ee` (TheKernel `e5ffca9`) |
+| 1308 | [k279-restart-1 (M8, K279): a session's file chooser started again after a crash](1308-k279-restart-1.md) | written | `a0c5be81` (TheKernel `e5ffca9`) |
+| 1309 | [k127-settings-1 (M8, K127): sticky, slow, bounce and mouse keys kept across boots, and in the settings window](1309-k127-settings-1.md) | written | `23747da6` (TheKernel `e5ffca9`) |
+| 1310 | [k279-door-1 (M8, K279): a registration door for the log-in alone](1310-k279-door-1.md) | written | `46c688b2` (TheKernel `e5ffca9`) |
+| 1311 | [fat-fuzz-1 (K189 follow-up): FAT12/16/32 and exFAT fuzzed, and the panic it found](1311-fat-fuzz-1.md) | written | `b33c1a88` (TheKernel `e5ffca9`) |
+| 1312 | [fuzz-more-1: fonts, TLS and packages fuzzed - a curve that overflowed, a square root that never ended, and glyphs of gigabytes](1312-fuzz-more-1.md) | written | `ace01f3f` (TheKernel `e5ffca9`) |
+| 1313 | [net-fuzz-1 (K189 follow-up): the network service's server answers fuzzed - DNS, DHCP, NTP, and the hosts file](1313-net-fuzz-1.md) | written | `85cc04f9` (TheKernel `e5ffca9`) |
+| 1314 | [net-tcp-fuzz-1 (M5, K189): a TCP connection fuzzed against a hostile peer, its byte streams checked](1314-net-tcp-fuzz-1.md) | written | `bd6b2c32` (TheKernel `e5ffca9`) |
+| 1315 | [files-heap-1 (K295): the file client's requests and replies off the stack - 16 KiB buffers on the heap, from kept spares](1315-files-heap-1.md) | written | `b1205e1f` (TheKernel `e5ffca9`) |
+| 1316 | [ipcparts-line-1: each trace starts on its program's line - ipcparts64's second trace saw nothing](1316-ipcparts-line-1.md) | written | `93120842` (TheKernel `e5ffca9`) |
+| 1317 | [btd-keys-up-1 (M5, K285): btd lets go of every key held as it starts, as the other keyboard drivers do](1317-btd-keys-up-1.md) | written | `defe8e75` (TheKernel `e5ffca9`) |
+| 1318 | [k270-budget-1 (M8, K270): a bigger scrollback - 960 KiB, a byte a character, 20,000 rows](1318-k270-budget-1.md) | written | `eab9ab10` (TheKernel `e5ffca9`) |
+| 1319 | [k271-crash-1 (M8, K271): the other panes' shells, and what runs in them, through a crash of the terminal](1319-k271-crash-1.md) | written | `93c187ae` (TheKernel `e5ffca9`) |
+| 1320 | [k92-discard-1 (K92): heapswap zero's "129 of 128 discarded given back" - the reader's stack, not the discard](1320-k92-discard-1.md) | written | `0773d0cd` (TheKernel `e5ffca9`) |
+| 1321 | [pci-its-line-1: aarch64-pci-test finds init's "started" line anywhere in its line](1321-pci-its-line-1.md) | written | `efb85727` (TheKernel `e5ffca9`) |
+| 1322 | [swap-restart-1 (E5, K208): a program's swap memory goes with the program, not when swapd gets round to it](1322-swap-restart-1.md) | written | `f448e14c` (TheKernel `e5ffca9`) |
+| 1323 | [k270-bmp-1 (M8, K270): the rest of the BMP in two bytes - more history for Cyrillic, Devanagari, CJK](1323-k270-bmp-1.md) | written | `3985e8dd` (TheKernel `e5ffca9`) |
+| 1324 | [k270-more-1 (M8, K270): a second history in the terminal's own memory - past init's 2 MiB](1324-k270-more-1.md) | written | `855140b6` (TheKernel `e5ffca9`) |
+| 1325 | [audio-r4-1: gaps in every sound since the 10 ms lead - the player's "fallen behind" test was a segment, not the controller's FIFO](1325-audio-r4-1.md) | written | `02db4507` (TheKernel `e5ffca9`) |
+| 1326 | [suspend-screen-1 (K158): services restarted after a wake were left "given up", and bochs left the display blanked](1326-suspend-screen-1.md) | written | `33e60ff8` (TheKernel `e5ffca9`) |
+| 1327 | [swap-stall-1 (E5, K89): one level for memory being short, and no unmap for a STORE the channel would refuse](1327-swap-stall-1.md) | written | `c83f4d06` (TheKernel `e5ffca9`) |
+| 1328 | [symbols-256k-1: the kernel's symbol block 256 KiB - round 4's kernel outgrew 128 KiB](1328-symbols-256k-1.md) | written | `5f962852` (TheKernel `e5ffca9`) |
 
 ## How to run what the entries describe
 

@@ -16,8 +16,8 @@
 //!
 //! **Pace** (K239). The card's: the sum goes to the driver a block
 //! (`BLOCK_FRAMES`, 5 ms) at a time, one block in flight - the driver
-//! answers a SAMPLES once the card has room for it within its lead (20
-//! ms at first: `hda::LEAD_MS`), at the card's interrupt; the answer
+//! answers a SAMPLES once the card has room for it within its lead (10
+//! ms at first: `hda::LEAD_MS`, k239-lead-1), at the card's interrupt; the answer
 //! wakes this program, which mixes the next block then. So a new sound
 //! waits here for at most a block, and in the card's ring for the lead.
 //! (Before K239 the sum went 100 ms ahead of the tick clock, and a
@@ -56,11 +56,12 @@ taaj::program!(main);
 
 /// The sum goes to the driver in blocks of this many frames: 5 ms.
 const BLOCK_FRAMES: usize = TICK_FRAMES / 2;
-/// A stream joins the sum once this much is queued: 20 ms - a program's
-/// first pieces come back to back (each SAMPLES is answered at once
-/// while its queue is short), so this is soon, and it is enough that
-/// the next piece comes before the queue runs dry.
-const JOIN_FRAMES: usize = 2 * TICK_FRAMES;
+/// A stream joins the sum once this much is queued: 10 ms (20 before
+/// k239-lead-1, as the card's lead was) - a program's first pieces come
+/// back to back (each SAMPLES is answered at once while its queue is
+/// short), so this is soon, and it is enough that the next piece comes
+/// before the queue runs dry: the sum takes a block (5 ms) at a time.
+const JOIN_FRAMES: usize = TICK_FRAMES;
 /// A program's sound held, in frames, before its SAMPLES waits.
 const QUEUE_MOST: usize = 40 * TICK_FRAMES;
 /// Sessions at once, the shared one among them.
@@ -434,8 +435,8 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
                 answer(to, &[audio::OK, card.level, u8::from(card.muted), s.level, u8::from(s.muted)]);
             }
         }
-        // The card's own: INFO, recording.
-        Some((&(audio::INFO | audio::RECORD | audio::TAKE | audio::RECORD_STOP), _)) => {
+        // The card's own: INFO, recording, LATENCY (k239-lead-1).
+        Some((&(audio::INFO | audio::RECORD | audio::TAKE | audio::RECORD_STOP | audio::LATENCY), _)) => {
             let mut answer_bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
             let n = card.ask(request, &mut answer_bytes).unwrap_or_else(|_| {
                 answer_bytes[0] = audio::DEVICE;

@@ -306,7 +306,10 @@ struct Handed {
 /// with the ring unlocked ran into the guard page: btd killed by a page
 /// fault, restarted, every bond it held lost (round 3's bt-sim64-test).
 /// As init's reader thread (bug 13 of m5-boot-1). Only touched pages
-/// take memory.
+/// take memory. Since files-heap-1 (K295) the file client's buffers
+/// are on the heap (message_buffer.rs): its frames are a few hundred
+/// bytes each (a store's largest was 33 KiB, now 408 bytes). The 256
+/// KiB stays until a full test has shown less is enough.
 const KEEPER_STACK: usize = 256 * 1024;
 
 fn lists(le: &[Option<Stored>; le::BONDS], classic: &[Option<classic::Bond>; classic::BONDS]) -> Lists {

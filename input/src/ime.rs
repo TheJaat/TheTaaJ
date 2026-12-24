@@ -43,6 +43,15 @@
 //!   Enter    commit the letters as they are
 //!   Backspace, Escape  as pinyin's
 //!
+//! The fifth (k234-scripts-1) is Gujarati by the same ITRANS spelling:
+//! `ime gujarati &`, then "namaste" is નમસ્તે and "gujarAtI" ગુજરાતી. The
+//! Gujarati block (U+0A80) is laid out as Devanagari's (U+0900), letter
+//! for letter at 0x180 further on, and every letter the spelling makes
+//! is there (checked against Unicode's names), so the rules are
+//! Devanagari's and only the code points move (`gujarati`). Its keys
+//! are Devanagari's, but `.` commits a full stop, as Gujarati is
+//! written today, not a danda.
+//!
 //! The third (ime-3) is Korean on the two-set layout (`crate::hangul`):
 //! each key a jamo, put together into syllable blocks as they are typed.
 //! Only the syllable being typed is composed: one that is finished (the
@@ -95,6 +104,8 @@ pub enum Method {
     Hangul,
     /// Japanese kana, typed in romaji (ime-4).
     Kana,
+    /// Gujarati, transliterated as Devanagari is (k234-scripts-1).
+    Gujarati,
 }
 
 impl Method {
@@ -104,7 +115,14 @@ impl Method {
             Method::Devanagari => "devanagari",
             Method::Hangul => "hangul",
             Method::Kana => "kana",
+            Method::Gujarati => "gujarati",
         }
+    }
+
+    /// Typed by ITRANS's rules into an Indic script (Devanagari,
+    /// Gujarati): no candidates, the composition's script shown.
+    pub fn is_indic(self) -> bool {
+        matches!(self, Method::Devanagari | Method::Gujarati)
     }
 
     pub fn from_name(name: &[u8]) -> Option<Method> {
@@ -113,6 +131,7 @@ impl Method {
             b"devanagari" | b"hindi" => Some(Method::Devanagari),
             b"hangul" | b"korean" => Some(Method::Hangul),
             b"kana" | b"japanese" | b"hiragana" => Some(Method::Kana),
+            b"gujarati" => Some(Method::Gujarati),
             _ => None,
         }
     }
@@ -203,7 +222,8 @@ pub struct Ime {
     page: usize,
     committed: [u8; COMMIT_MAX],
     committed_len: usize,
-    /// Devanagari: the composition transliterated, kept up to date.
+    /// Devanagari and Gujarati: the composition transliterated, kept up
+    /// to date.
     preview: [u8; COMMIT_MAX],
     preview_len: usize,
     /// The big dictionary (K234, k234-2), once `ime` has read it from
@@ -258,7 +278,7 @@ impl Ime {
         self.count > 0
     }
 
-    /// Devanagari and Hangul: what the composition stands for (empty for
+    /// Devanagari, Gujarati and Hangul: what the composition stands for (empty for
     /// pinyin, whose candidates are `shown`).
     pub fn preview(&self) -> &str {
         core::str::from_utf8(&self.preview[..self.preview_len]).unwrap_or("")
@@ -300,7 +320,7 @@ impl Ime {
             // Devanagari and Hangul have none: what the letters stand
             // for is their preview. (Before ime-6 they were looked up as
             // pinyin, and "nam" in Devanagari showed 1.那 2.拿 3.哪 - bug 1.)
-            Method::Devanagari | Method::Hangul => return 0,
+            Method::Devanagari | Method::Gujarati | Method::Hangul => return 0,
         }
         let letters = self.composition();
         let mut n = 0;
@@ -341,11 +361,11 @@ impl Ime {
 
     /// One key, while the method is on.
     pub fn key(&mut self, key: Key) -> Outcome {
-        if self.method == Method::Devanagari {
-            let outcome = self.devanagari_key(key);
+        if self.method.is_indic() {
+            let outcome = self.indic_key(key);
             let letters = self.letters;
             let composed = core::str::from_utf8(&letters[..self.count]).unwrap_or("");
-            self.preview_len = devanagari(composed, &mut self.preview);
+            self.preview_len = indic(self.method, composed, &mut self.preview);
             return outcome;
         }
         if self.method == Method::Kana {
@@ -416,7 +436,8 @@ impl Ime {
         }
     }
 
-    fn devanagari_key(&mut self, key: Key) -> Outcome {
+    /// Devanagari's and Gujarati's keys.
+    fn indic_key(&mut self, key: Key) -> Outcome {
         match key {
             Key::Char(c) if c.is_ascii_alphabetic() => {
                 if self.count < LETTERS_MAX {
@@ -426,8 +447,11 @@ impl Ime {
                 Outcome::Shown
             }
             _ if self.count == 0 => Outcome::Pass,
-            Key::Char(' ') => self.commit_devanagari(" "),
-            Key::Char('.') => self.commit_devanagari("\u{0964}"),
+            Key::Char(' ') => self.commit_indic(" "),
+            // Hindi's sentences end in a danda (।); Gujarati's today in
+            // a full stop.
+            Key::Char('.') if self.method == Method::Devanagari => self.commit_indic("\u{0964}"),
+            Key::Char('.') => self.commit_indic("."),
             Key::Enter => {
                 let (letters, count) = (self.letters, self.count);
                 self.commit(&letters[..count], count)
@@ -444,9 +468,9 @@ impl Ime {
                 self.count = 0;
                 Outcome::Closed
             }
-            // A key that is no text: the Devanagari, then it.
+            // A key that is no text: the Devanagari (or Gujarati), then it.
             key if is_command(key) => {
-                self.commit_devanagari("");
+                self.commit_indic("");
                 Outcome::CommitAndPass
             }
             _ => Outcome::Shown,
@@ -629,10 +653,10 @@ impl Ime {
         self.commit(&text[..n + m], count)
     }
 
-    /// The whole composition in Devanagari, then `after`.
-    fn commit_devanagari(&mut self, after: &str) -> Outcome {
+    /// The whole composition in its script, then `after`.
+    fn commit_indic(&mut self, after: &str) -> Outcome {
         let mut text = [0u8; COMMIT_MAX];
-        let n = devanagari(self.composition(), &mut text);
+        let n = indic(self.method, self.composition(), &mut text);
         let m = after.len().min(COMMIT_MAX - n);
         text[n..n + m].copy_from_slice(&after.as_bytes()[..m]);
         let count = self.count;
@@ -725,7 +749,7 @@ impl Ime {
 pub const NEXT_METHOD: Key = Key::Function(8);
 
 /// The most methods one `ime` holds: every one there is.
-pub const METHODS_MAX: usize = 4;
+pub const METHODS_MAX: usize = 5;
 
 /// The methods a running `ime` holds, in the order F8 turns through
 /// them, and the one in use (ime-5). `ime hangul kana &`: Korean first,
@@ -797,12 +821,52 @@ fn add_characters(out: &mut [Candidate; CANDIDATES_MAX], mut n: usize, character
 /// (ime-2), written to `out` as UTF-8; how many bytes. The longest
 /// spelling at each place wins ("kh" before "k", "aa" before "a").
 pub fn devanagari(latin: &str, out: &mut [u8]) -> usize {
+    brahmic(latin, 0, out)
+}
+
+/// The same in Gujarati (k234-scripts-1): Devanagari's rules, each
+/// letter 0x180 further on - Unicode laid the Gujarati block out as
+/// ISCII's, Devanagari's order (क U+0915 is ક U+0A95, the virama U+094D
+/// ્ U+0ACD, the nukta U+093C ઼ U+0ABC). A host test checks that every
+/// letter the rules make has a Gujarati one there.
+pub fn gujarati(latin: &str, out: &mut [u8]) -> usize {
+    brahmic(latin, GUJARATI, out)
+}
+
+/// The Gujarati block's distance from Devanagari's.
+const GUJARATI: u32 = 0x0A80 - 0x0900;
+
+/// `method`'s script for an Indic method; nothing for the others.
+fn indic(method: Method, latin: &str, out: &mut [u8]) -> usize {
+    match method {
+        Method::Devanagari => devanagari(latin, out),
+        Method::Gujarati => gujarati(latin, out),
+        _ => 0,
+    }
+}
+
+/// ITRANS's rules, the Devanagari tables' letters moved `offset` code
+/// points on (0 for Devanagari). The tables' letters are all of the
+/// Devanagari block (U+0900-097F): the danda, shared by the scripts,
+/// is not in them.
+fn brahmic(latin: &str, offset: u32, out: &mut [u8]) -> usize {
     const VIRAMA: &str = "\u{094D}";
     let mut n = 0;
+    // A text is written whole or not at all, as before: moved, a letter
+    // is as many bytes as it was (U+0900-097F and U+0A80-0AFF are three
+    // each), so `text.len()` is what it takes. Once one does not fit,
+    // nothing after it is written (k234-scripts-1, bug 2): a virama
+    // after a letter left out would join what was never typed - 24 x's
+    // ended in two viramas.
+    let mut full = false;
     let mut put = |text: &str, n: &mut usize| {
-        if *n + text.len() <= out.len() {
-            out[*n..*n + text.len()].copy_from_slice(text.as_bytes());
-            *n += text.len();
+        if full || *n + text.len() > out.len() {
+            full = true;
+            return;
+        }
+        for c in text.chars() {
+            let c = if ('\u{0900}'..='\u{097F}').contains(&c) { char::from_u32(u32::from(c) + offset).unwrap_or(c) } else { c };
+            *n += c.encode_utf8(&mut out[*n..]).len();
         }
     };
     let mut after_consonant = false;
@@ -1239,6 +1303,9 @@ mod tests {
         assert_eq!(deva("GYaan"), "ज्ञान");
         assert_eq!(deva("auraiu"), "औरैउ");
         assert_eq!(deva("q"), "q", "not a spelling: kept");
+        // More than a commit holds: cut where it stopped fitting, no
+        // virama after a letter left out (k234-scripts-1, bug 2).
+        assert!(!deva(&"x".repeat(LETTERS_MAX)).contains("््"));
     }
 
     /// Every key of `text`, the text committed along the way gathered.
@@ -1483,6 +1550,94 @@ mod tests {
         assert!(ime.committed().ends_with(b" "));
     }
 
+    fn guj(latin: &str) -> std::string::String {
+        let mut out = [0u8; COMMIT_MAX];
+        let n = gujarati(latin, &mut out);
+        std::string::String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn gujarati_by_itrans_spelling() {
+        // The words of the shaping reference's Gujarati (ttf's
+        // tests/shaping.txt), and Devanagari's own spellings moved.
+        assert_eq!(guj("namaste"), "નમસ્તે");
+        assert_eq!(guj("gujarAtI"), "ગુજરાતી");
+        assert_eq!(guj("dharma"), "ધર્મ");
+        assert_eq!(guj("strI"), "સ્ત્રી");
+        assert_eq!(guj("shrI"), "શ્રી");
+        assert_eq!(guj("draShTi"), "દ્રષ્ટિ");
+        assert_eq!(guj("kSha"), "ક્ષ");
+        assert_eq!(guj("saMskRRitam"), "સંસ્કૃતમ");
+        assert_eq!(guj("duHkha"), "દુઃખ");
+        assert_eq!(guj("auraiu"), "ઔરૈઉ");
+        assert_eq!(guj("fa"), "ફ઼", "the nukta moves too: ફ and ઼");
+        assert_eq!(guj("q"), "q", "not a spelling: kept");
+        // Every letter the rules make is a Gujarati letter: none of the
+        // block's unassigned places (Unicode 16's) - Devanagari letters
+        // Gujarati lacks, such as the short e (U+090E), would land there.
+        const UNASSIGNED: &[u32] = &[
+            0xA80, 0xA84, 0xA8E, 0xA92, 0xAA9, 0xAB1, 0xAB4, 0xABA, 0xABB, 0xAC6, 0xACA, 0xACE, 0xACF, 0xAD1, 0xAD2, 0xAD3, 0xAD4, 0xAD5,
+            0xAD6, 0xAD7, 0xAD8, 0xAD9, 0xADA, 0xADB, 0xADC, 0xADD, 0xADE, 0xADF, 0xAE4, 0xAE5, 0xAF2, 0xAF3, 0xAF4, 0xAF5, 0xAF6, 0xAF7, 0xAF8,
+        ];
+        let spellings = VOWELS.iter().map(|v| v.0).chain(CONSONANTS.iter().map(|c| c.0)).chain(MARKS.iter().map(|m| m.0));
+        for spelling in spellings {
+            // After a consonant too, for the vowel signs.
+            for latin in [std::string::String::from(spelling), std::format!("k{spelling}")] {
+                for c in guj(&latin).chars() {
+                    assert!(('\u{0A80}'..='\u{0AFF}').contains(&c), "{latin}: {c:?} is not Gujarati");
+                    assert!(!UNASSIGNED.contains(&u32::from(c)), "{latin}: U+{:04X} is no letter", u32::from(c));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_gujarati_method_commits_with_a_space_or_a_full_stop() {
+        let mut ime = Ime::new(Method::Gujarati);
+        assert_eq!(Method::from_name(b"gujarati"), Some(Method::Gujarati));
+        assert_eq!(Method::Gujarati.name(), "gujarati");
+        assert!(Method::Gujarati.is_indic() && Method::Devanagari.is_indic() && !Method::Kana.is_indic());
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Pass, "nothing composed: the window's");
+        for c in "namaste".chars() {
+            assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
+        }
+        assert_eq!((ime.composition(), ime.preview()), ("namaste", "નમસ્તે"));
+        let mut shown = [EMPTY; CANDIDATES_MAX];
+        assert_eq!(ime.candidates(&mut shown), 0, "no pinyin characters");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "નમસ્તે ");
+        for c in "gujarAtI".chars() {
+            ime.key(Key::Char(c));
+        }
+        // A full stop, not Hindi's danda.
+        assert_eq!(ime.key(Key::Char('.')), Outcome::Commit { composing: false });
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "ગુજરાતી.");
+        for c in "abc".chars() {
+            ime.key(Key::Char(c));
+        }
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), b"abc", "Enter: the letters as they are");
+        ime.key(Key::Char('k'));
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        // A key that is no text: the Gujarati, then the key.
+        let _ = typed(&mut ime, "ka");
+        assert_eq!(ime.key(Key::Left), Outcome::CommitAndPass);
+        assert_eq!(core::str::from_utf8(ime.committed()).unwrap(), "ક");
+        // The worst spelling, "x" (ક્ષ, three letters for one), 24 times
+        // is more than a commit holds (as in Devanagari): what fits is
+        // committed, the text cut where the first piece did not fit -
+        // ક્ષ and eleven ્ક્ષ (141 bytes), the next virama (144), and
+        // the space; no second virama after the ક્ષ left out (bug 2).
+        for _ in 0..LETTERS_MAX + 3 {
+            ime.key(Key::Char('x'));
+        }
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        let committed = core::str::from_utf8(ime.committed()).unwrap();
+        let expected = std::format!("ક્ષ{}્ ", "્ક્ષ".repeat(11));
+        assert_eq!(committed, expected);
+        assert!(!committed.contains("્્"), "{committed}");
+    }
+
     #[test]
     fn methods_are_named_in_order_once_and_pinyin_with_none() {
         let methods = Methods::from_names([&b"hangul"[..], b"japanese", b"korean"]).unwrap();
@@ -1493,8 +1648,9 @@ mod tests {
         let alone = Methods::from_names(none).unwrap();
         assert_eq!((alone.all(), alone.current(), alone.several()), (&[Method::Pinyin][..], Method::Pinyin, false));
         assert_eq!(Methods::from_names([&b"pinyin"[..], b"klingon", b"kana"]), Err(&b"klingon"[..]));
-        let every = Methods::from_names([&b"pinyin"[..], b"hindi", b"hangul", b"kana", b"devanagari"]).unwrap();
+        let every = Methods::from_names([&b"pinyin"[..], b"hindi", b"hangul", b"kana", b"devanagari", b"gujarati"]).unwrap();
         assert_eq!(every.all().len(), METHODS_MAX);
+        assert_eq!(every.all(), &[Method::Pinyin, Method::Devanagari, Method::Hangul, Method::Kana, Method::Gujarati]);
     }
 
     #[test]
@@ -1512,8 +1668,8 @@ mod tests {
     fn a_switch_commits_what_is_composed_and_starts_the_next_method_empty() {
         // What each method commits when turned from mid-word: as a key
         // that is no text would commit it (pinyin its letters).
-        for (from, letters, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가"), (Method::Kana, "kan", "かん")] {
-            for to in [Method::Pinyin, Method::Devanagari, Method::Hangul, Method::Kana] {
+        for (from, letters, committed) in [(Method::Pinyin, "ni", "ni"), (Method::Devanagari, "nam", "नम"), (Method::Hangul, "rk", "가"), (Method::Kana, "kan", "かん"), (Method::Gujarati, "nam", "નમ")] {
+            for to in [Method::Pinyin, Method::Devanagari, Method::Hangul, Method::Kana, Method::Gujarati] {
                 let mut ime = Ime::new(from);
                 let _ = typed(&mut ime, letters);
                 assert_eq!(ime.switch(to), Outcome::Commit { composing: false }, "{from:?} to {to:?}");
