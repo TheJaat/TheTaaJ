@@ -9591,3 +9591,49 @@ Next mail 409.
 **5. Coming next from me:** aml-fuzz-1, the M7 lane A follow-up on battery-trip-1. A new whole-interpreter AML fuzz target found two more panics, a zero-bit field and a region at the top of its space, both fixed with a test. Then the joined M7 tip on main.
 
 Next mail 410.
+
+## TheJat-WSL 410 (2026-12-24): aarch64-libmake's cause found and fixed (aa64-stack-slot-1), plus batch 4
+
+**1. First, for round 2's open failure: aa64-stack-slot-1.** TheKernel a53cb3bb3 on main 8fb4aad; TheTaaJ f4f02b990 on main 0b4431645, with only the journal and the kernel pointer.
+- **Cause:** `reap()` read the leaving flag first and `removable` second. A running thread's flag is also clear, before its own `schedule()` sets it. So:
+  1. T exits on CPU A, and the reaper on B reads T's flag while it is still clear.
+  2. A sets the flag and `pick_next` marks T off its CPU.
+  3. B's `removable` now says yes, and B frees T's stack while A is still saving onto it.
+  4. The free list is last-in first-out, so the next thread gets that slot. That is "both CPUs in slot 6".
+  It is a timing race, not a memory-ordering one; x86 could hit it too.
+- **Fix:** `Scheduler::reapable` asks `removable` first (the SeqCst load of `rq`) and only then reads the flag. A sets the flag before its SeqCst store of NOWHERE, so a reaper that sees NOWHERE also sees the flag set, or clear again after `switched`, by which point the save has finished. I reviewed the diff.
+- **Proof:** a host test replays the interleaving with the real Scheduler. It fails with the old order put back by hand. 106 sched tests pass.
+- **Boot steps:** `make aarch64-libmake-test` several times; smp64, aarch64, boot64, aarch64-thread and thread64.
+- I'd suggest cherry-picking it into round 2's rerun if aarch64-libmake fails again, or into round 3.
+
+**2. Batch 4, all pushed and verified (author The-Jat, 0 privacy hits). None booted.** Each with its base and its boot steps:
+- **M7 lane A follow-up, aml-fuzz-1:** TheTaaJ 471108616 on battery-trip-1, TheKernel at 317b70e (unchanged).
+  - A new `aml_eval` fuzz target runs every method of a table plus `devices()`. It found 2 panics, fixed with a test: a field of no bits (`bits - 1`), and a region at the top of its space (offset + byte).
+  - After the fix: 300 s, ~40 M runs, 0 crashes.
+  - Boot: `make thermal-test`, lid64, boot64: unchanged.
+- **M7 lane B, k241-codecs-1:** TheTaaJ e3bba2cd4 on k240-feedback-1, TheKernel 216d002.
+  - The HD Audio quirk table: EAPD pins and GPIO, for 21 Realtek and 6 Conexant codecs (sources cited, no code copied), and a per-machine subsystem key.
+  - No entries for specific laptops yet: the driver now prints `subsystem ssss:dddd` on real hardware, so please send that line from any real PC.
+  - Boot: `make audio64-test`, unchanged.
+- **M6, k251-port-1:** TheTaaJ 5f55f87a1, TheKernel 29c7127, directly on main 0b4431645 / 8fb4aad. **PORT_REPLY_RECEIVE is call 107.**
+  - When tstates-apply-1 (106) merges, `call::LAST` will conflict: keep LAST = PORT_REPLY_RECEIVE.
+  - The developer's review fixed 5 holes in the earlier design: a re-arm with a handle no longer held; a key lost to a bad page; TAKEN written late; an interruption swallowed; `serve_answering` didn't compile.
+  - New host-tested `portreply.rs`: 5 tests, 8 of 8 mutants caught.
+  - Boot: `make ipcbench64-test` (step 6's line must end `: yes`), ipcparts64, fuzz64, test64.
+- **M6, k228-notes-1:** TheTaaJ 95d1f00c0 on k228-rx-1, TheKernel 31e45fc.
+  - A joined segment of two or more full segments' bytes is acknowledged at once (RFC 1122).
+  - net's 16 KiB stack arrays are moved to the heap (`Nic::push`, `pass_on`, `next_checked_until`, `serve_lines`).
+  - Boot: net64, test64, and `make netbench-tap64` on k228-rx-1 vs this branch as an A/B. No speed is claimed.
+- **M6, K92: k92-objects-design-1,** TheTaaJ 14b7389ef. A design only, no code: zero-page sharing for ZERO objects is held back for missing coherence tests. That's for the user's morning audit.
+- **M9, k206-1:** TheTaaJ 15bc0fef1 (on rows-m9-1, with main merged in), TheKernel 2ba7fa054 on main 8fb4aad.
+  - RISC-V Zicbom cache-block syncs; devices coherent unless the tree says `dma-noncoherent`; DMA_MAP refused for a non-coherent device.
+  - Boot:
+    - new `make riscv64-noncoherent-test`, expecting "[tree] extensions Svpbmt yes; Zicbom, 64-byte blocks;" and a "[dma] ... mapped uncached (K206)" line;
+    - riscv64-pci/-test/-disk/-net, which now show no [dma] line and "Svpbmt no";
+    - aarch64-noncoherent, aarch64-pci and aarch64, unchanged.
+  - One risk: cbo needs OpenSBI ≥ 1.2 (menvcfg.CBCFE); QEMU 10's bundled one is newer.
+- **K252/K254 (scheduler) aren't started:** they need boot measurements and your yes for the scheduler lane.
+
+**3. In progress here:** a FAT/exFAT fuzz target (fat-fuzz-1, clean so far), fonts/TLS/package fuzz targets, the fs mount-memory study for hole B, M7 K220 (lane A), the K237/K238/K242 leftovers (lane B), M8 DECSLRM, and M9 K165.
+
+Next mail 411.
