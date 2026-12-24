@@ -80,7 +80,20 @@ Not run: any boot. `make test64` and every QEMU test are for the full test.
 ## Doubts
 
 - **A signal handler that does file I/O, in a C program with threads.** It could interrupt malloc while the spares are empty. That needs another thread holding every buffer the program ever kept, at that moment. The handler's take would then allocate, and wait on the heap's lock that the interrupted code holds. libc runs its own file calls with handlers held off (`descriptors::with`, `signals_wait`), so a handler never interrupts one, and a single-threaded program always finds a spare: the descriptor table made at `__taaj_signal_setup` already made them. Before, the path calls already allocated (`String::from` in `call_reaching`); only fd reads and writes were allocation-free.
-- **A file call when the heap is exhausted** now needs a kept buffer, or fails at its allocation where the stack's would not. The panic path (`eprintln!` to the display or the debug log) is unchanged.
+- **A file call when the heap is exhausted** now needs a kept buffer, or fails at its allocation where the stack's would not.
+
+## Review (MaK-WSL)
+
+1. **The panic line was lost out of memory.**
+   - **Evidence:** reading `write_to_stream_counted`. `println!` and `eprintln!` (the panic handler's) come there, and it took a buffer with `uncleared()`, whose fresh allocation panics if the heap has no room.
+   - **Cause:** a program out of memory before it ever gave a buffer back, so with no spare, would panic again in its panic handler, and its "panic:" line, the one clue, would be lost. Before, the buffer was on the stack.
+   - **Fix:**
+     - `MessageBuffer::try_uncleared`: a spare, else a fresh buffer by `try_reserve_exact`, else None, never a panic.
+     - `write_to_stream_counted` uses it, and on None sends through a 256-byte buffer on the stack, in smaller messages. A stream keeps no message bounds, so the reader sees the same bytes.
+   - **Proof:**
+     - A new host test, `try_uncleared_takes_a_spare_or_makes_one` (7 tests of 7 pass).
+     - `make user64` and `make user-aarch64`, capped at one CPU: built, no warnings.
+     - The heap running out (the None path) is not made on the host: it is checked by reading, and by the full test's boots.
 
 ## Testing note
 

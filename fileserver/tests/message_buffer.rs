@@ -149,3 +149,20 @@ fn threads_never_share_a_buffer() {
     }
     assert!(kept() <= SPARES);
 }
+
+/// try_uncleared (the print path's, K295 review): a spare when there is
+/// one, else a fresh buffer - never a panic. (The heap running out, its
+/// None, is not made on the host: write_to_stream_counted's stack
+/// fallback is checked by reading, and booted in the full test.)
+#[test]
+fn try_uncleared_takes_a_spare_or_makes_one() {
+    let _turn = turn();
+    let given = MessageBuffer::zeroed();
+    let at = address(&given);
+    drop(given);
+    let taken = MessageBuffer::try_uncleared().expect("a spare");
+    assert_eq!(address(&taken), at, "the spare given back, taken again");
+    let held = with_spares_held(|| MessageBuffer::try_uncleared().expect("a fresh one while the spares are held"));
+    assert_ne!(address(&held), at);
+    assert_eq!(held.len(), MESSAGE_MAX);
+}

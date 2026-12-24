@@ -262,14 +262,29 @@ pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
 /// taken all or not at all). C's write of a pipe whose reader goes part
 /// way through one large write returns that count, as Linux's does
 /// (k264-3); it said EPIPE, as if nothing had gone.
+/// The stack buffer `write_to_stream_counted` falls back on when no
+/// heap buffer can be had: small enough for any thread's stack.
+const SMALL_MESSAGE: usize = 256;
+
 pub fn write_to_stream_counted(channel: Handle, bytes: &[u8]) -> Result<(), (usize, Error)> {
     // On the heap (K295, files-heap-1): println! comes here, from threads
     // with small stacks too. Uncleared: each send is of bytes just
     // written (message_buffer.rs).
-    let mut message = message_buffer::MessageBuffer::uncleared();
+    //
+    // Never by an allocation that can fail, though: the panic handler
+    // writes here too, and a program out of memory before it ever gave
+    // a buffer back would have panicked again making one, and its
+    // "panic:" line been lost. Then a small buffer on the stack, and
+    // smaller messages - a stream has no message bounds to keep.
+    let mut heap = message_buffer::MessageBuffer::try_uncleared();
+    let mut small = [0u8; SMALL_MESSAGE];
+    let message: &mut [u8] = match heap.as_mut() {
+        Some(buffer) => &mut buffer[..],
+        None => &mut small,
+    };
     message[0] = abi::stream::DATA;
     let mut went = 0;
-    for chunk in bytes.chunks(abi::stream::DATA_MAX) {
+    for chunk in bytes.chunks(abi::stream::DATA_MAX.min(message.len() - 1)) {
         message[1..=chunk.len()].copy_from_slice(chunk);
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {

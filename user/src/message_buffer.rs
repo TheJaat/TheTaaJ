@@ -90,6 +90,26 @@ impl MessageBuffer {
     pub fn uncleared() -> MessageBuffer {
         MessageBuffer { bytes: Some(spare().unwrap_or_else(fresh)) }
     }
+
+    /// As `uncleared`, but None rather than a panic when the heap has no
+    /// room: for the panic handler's way out (`write_to_stream_counted`),
+    /// which must say its line even out of memory.
+    pub fn try_uncleared() -> Option<MessageBuffer> {
+        let bytes = match spare() {
+            Some(bytes) => bytes,
+            None => try_fresh()?,
+        };
+        Some(MessageBuffer { bytes: Some(bytes) })
+    }
+}
+
+/// A new buffer, or None if the heap has no room (`try_reserve_exact`
+/// does not panic).
+fn try_fresh() -> Option<Bytes> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(MESSAGE_MAX).ok()?;
+    bytes.resize(MESSAGE_MAX, 0);
+    bytes.into_boxed_slice().try_into().ok()
 }
 
 /// A kept buffer, if one is free and the spares are not being looked at
