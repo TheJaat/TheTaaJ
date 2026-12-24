@@ -1388,6 +1388,10 @@ fn main() -> i64 {
     // started on purpose only - one restarted after a crash has its own,
     // with the text, in init's memory (term-4).
     let layout = if restarted { None } else { settings.and_then(kept_layout) };
+    // The scrollback past init's memory (k270-more-1), for every pane.
+    if let Some(settings) = settings {
+        SCROLLBACK.store(kept_scrollback(settings), core::sync::atomic::Ordering::Relaxed);
+    }
     // And each pane's directory (term-18), for the new shells asked.
     let directories = match (&layout, settings) {
         (Some((tabs, _)), Some(settings)) => kept_directories(settings, tabs.iter().map(|tab| tab.panes().len()).sum()),
@@ -1703,6 +1707,68 @@ struct Pane {
     /// shown again (`paint` clears it). Set once - output flooding in a
     /// tab not shown asks for one repaint of the bar, not one a message.
     unseen: bool,
+    /// Its history past what init keeps (k270-more-1): lent to `grid`
+    /// (`Grid::attach`, in `attach_deep`), lost with the terminal in a
+    /// crash. In a box: its place never moves while the grid holds it.
+    deep: alloc::boxed::Box<console::Deep>,
+}
+
+impl Drop for Pane {
+    /// The grid forgets the history before it goes (the first pane's
+    /// grid is in init's memory, and outlives the pane).
+    fn drop(&mut self) {
+        self.grid.detach();
+    }
+}
+
+/// The scrollback each pane may keep past init's memory, in bytes
+/// (k270-more-1): SCROLLBACK_SETTING's, read as the terminal starts.
+/// Set once, before the first pane; an atomic so no `unsafe` is needed.
+static SCROLLBACK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(console::DEEP_BUDGET);
+
+/// A pane's history past what init keeps, made and lent to its grid
+/// (k270-more-1), with the guard that keeps it under the terminal's
+/// memory limit.
+fn attach_deep(pane: &mut Pane) {
+    pane.deep.set_budget(SCROLLBACK.load(core::sync::atomic::Ordering::Relaxed));
+    pane.deep.set_guard(room_for);
+    // SAFETY: the Deep is in the pane's box, which lives as long as the
+    // pane; the pane's Drop detaches it first; nothing else reaches it.
+    unsafe { pane.grid.attach(&mut *pane.deep) };
+}
+
+/// Whether the terminal may take `bytes` more for a history (k270-more-1,
+/// `Deep::set_guard`): only while a sixteenth of its memory limit, and
+/// 4 MiB at least, stays free after - a page is counted when touched, and
+/// a program past its limit is ended then, not refused (the allocator's
+/// note). No limit: yes.
+fn room_for(bytes: usize) -> bool {
+    let limit = taaj::memory_limit(0);
+    if limit == 0 || limit == u64::MAX {
+        return true;
+    }
+    let spare = (limit / 16).max(4 << 20);
+    taaj::memory_used().saturating_add(bytes as u64).saturating_add(spare) <= limit
+}
+
+/// SCROLLBACK_SETTING read (k270-more-1): the budget, logged if the value
+/// was not taken as written; the default when none is kept.
+fn kept_scrollback(settings: Handle) -> usize {
+    match setting(settings, gui::terminal::SCROLLBACK_SETTING) {
+        Ok(Some(text)) => {
+            let (bytes, why) = gui::terminal::read_scrollback(&text);
+            if let Some(why) = why {
+                // Shown escaped: the value is the file's, not ours.
+                println!("[term] scrollback: {}={:?}: {why} ({} MiB)", gui::terminal::SCROLLBACK_SETTING, text, bytes >> 20);
+            }
+            bytes
+        }
+        Ok(None) => console::DEEP_BUDGET,
+        Err(why) => {
+            println!("[term] scrollback: {why}: the default");
+            console::DEEP_BUDGET
+        }
+    }
 }
 
 impl Pane {
@@ -1846,7 +1912,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         directory: None,
         unseen: false,
         held: None,
+        deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
+    attach_deep(&mut panes[0]);
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
     let mut tabs: Vec<Node> = Vec::from([Node::Pane(0)]);
@@ -3252,7 +3320,9 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         directory: None,
         unseen: false,
         held: None,
+        deep: alloc::boxed::Box::new(console::Deep::new(console::DEEP_BUDGET)),
     });
+    attach_deep(&mut panes[at]);
     match want {
         Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}
         // Put in its tab by the kept shapes, when they are read again.

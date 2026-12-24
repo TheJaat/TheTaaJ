@@ -146,6 +146,34 @@ pub fn read_zoom(text: &str) -> ZoomRead {
     }
 }
 
+/// The setting the scrollback past what init keeps is set by
+/// (k270-more-1): MiB of the terminal's own memory each pane's history
+/// may take beyond the 960 KiB kept through a crash. 0: none, the kept
+/// history alone.
+pub const SCROLLBACK_SETTING: &str = "terminal.scrollback";
+
+/// SCROLLBACK_SETTING's default: 8 MiB a pane (`console::DEEP_BUDGET`) -
+/// about 95,000 plain lines of 80; four panes, 32 MiB at most.
+pub const SCROLLBACK_DEFAULT_MIB: usize = 8;
+
+/// The most SCROLLBACK_SETTING gives: 256 MiB a pane.
+pub const SCROLLBACK_MAX_MIB: usize = 256;
+
+/// SCROLLBACK_SETTING's value read back: the bytes, and why it is not
+/// the value as written, if it is not. Whatever the file holds gives a
+/// budget, never a panic: a number of MiB up to SCROLLBACK_MAX_MIB as
+/// it is, a bigger one SCROLLBACK_MAX_MIB, anything else the default.
+pub fn read_scrollback(text: &str) -> (usize, Option<&'static str>) {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return (SCROLLBACK_DEFAULT_MIB << 20, Some("not a number of MiB: the default"));
+    }
+    match text.parse::<usize>() {
+        Ok(mib) if mib <= SCROLLBACK_MAX_MIB => (mib << 20, None),
+        _ => (SCROLLBACK_MAX_MIB << 20, Some("more than the most: the most")),
+    }
+}
+
 /// The setting the panes' layout is kept in (term-15): the tabs, each
 /// pane's place in them, and the tab shown - so a terminal started
 /// again, not only one restarted after a crash, opens the panes it had
@@ -1804,6 +1832,21 @@ mod tests {
                     assert_eq!(all, (0..all.len()).collect::<alloc::vec::Vec<_>>());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_scrollback_setting_is_read_never_refused() {
+        // k270-more-1: MiB a pane, 0 for none; past the most, the most;
+        // anything else, the default.
+        assert_eq!(read_scrollback("8"), (8 << 20, None));
+        assert_eq!(read_scrollback(" 0\n"), (0, None));
+        assert_eq!(read_scrollback("256"), (256 << 20, None));
+        assert_eq!(read_scrollback("257").0, 256 << 20);
+        assert_eq!(read_scrollback("99999999999999999999999999").0, 256 << 20);
+        assert!(read_scrollback("257").1.is_some());
+        for bad in ["", "-1", "8M", "eight", "1.5"] {
+            assert_eq!(read_scrollback(bad), (SCROLLBACK_DEFAULT_MIB << 20, Some("not a number of MiB: the default")), "{bad:?}");
         }
     }
 
