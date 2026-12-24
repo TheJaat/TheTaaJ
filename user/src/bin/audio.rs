@@ -389,7 +389,10 @@ fn main() -> i64 {
                         Ok(()) => {
                             started = true;
                             per_second = u64::from(hda::bytes_per_second(format).unwrap_or(0));
-                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit");
+                            // And what the controller may read ahead of
+                            // where it says it is (audio-r4-1): what is fed
+                            // closer to it than this is an underrun.
+                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit; the card reads up to {} bytes ahead", player.read_ahead());
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,

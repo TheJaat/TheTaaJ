@@ -79,6 +79,9 @@ struct State {
     heard: u64,
     /// Interrupt control, as last written.
     intctl: u32,
+    /// The output stream's FIFOS: what it may have read ahead of LPIB
+    /// (audio-r4-1).
+    fifos: u16,
 }
 
 #[derive(Default)]
@@ -101,6 +104,9 @@ struct Sim(Rc<RefCell<State>>);
 
 const OUTPUT_SD: usize = reg::STREAMS + reg::STREAM_SIZE; // after one input stream
 const INPUT_SD: usize = reg::STREAMS;
+/// QEMU's intel-hda says its streams' FIFO is this many bytes (its
+/// FIFOS; the driver's "playing" line says it, audio-r4-1).
+const QEMU_FIFOS: u16 = 256;
 
 impl State {
     fn answer(&mut self, command: u32) -> u32 {
@@ -230,6 +236,7 @@ impl Bus for Sim {
             reg::GCAP => 1 << 12 | 1 << 8 | 1, // one output, one input, 64-bit
             reg::STATESTS => s.statests,
             reg::ICIS => s.icis,
+            r if r == OUTPUT_SD + reg::sd::FIFOS => s.fifos,
             _ => panic!("a 16-bit read of {register:#x}"),
         }
     }
@@ -402,6 +409,7 @@ fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
         input: Stream::default(),
         heard: 0,
         intctl: 0,
+        fifos: QEMU_FIFOS,
     })))
 }
 
@@ -846,6 +854,121 @@ fn starved_it_plays_silence_and_then_what_comes() {
     // ring, nor (K239) three ticks of silence kept ahead.
     let waited = 1500 + start - fed_at;
     assert!(waited <= 4 * 1764, "it was heard {waited} bytes after it was fed");
+}
+
+/// Fed as the driver feeds it (audio-r4-1): the mixer's 5 ms blocks
+/// (960 bytes at 48 kHz stereo), each as room comes within the 10 ms
+/// lead, the next one coming after the controller has read on - so
+/// each piece is fed with the controller less than a segment behind
+/// what was fed before. All of it is played as it was fed: no silence
+/// between the pieces, no underrun. Before audio-r4-1 every piece was
+/// moved a segment past the controller (64 bytes of silence before
+/// each), and no underrun was counted: round 4's audio64-test heard
+/// every tone about 8% longer and lower.
+#[test]
+fn blocks_fed_at_the_cards_pace_are_played_without_gaps() {
+    let sim = machine(qemu_output(), 1 + 16);
+    // 960 bytes (5 ms) played per pause: one of the mixer's blocks.
+    sim.0.borrow_mut().parts = 2;
+    let mut p = player(&sim).unwrap();
+    p.start(format(48_000, 2).unwrap()).unwrap();
+    assert_eq!(p.read_ahead(), u32::from(QEMU_FIFOS));
+    let sound: Vec<u8> = (0..96_000u32).map(|i| (i * 7 + i / 300) as u8 | 1).collect();
+    for block in sound.chunks(960) {
+        let mut done = 0;
+        while done < block.len() {
+            done += p.feed(&block[done..]);
+            p.poll().unwrap();
+            if done < block.len() {
+                p.controller.bus().pause();
+            }
+        }
+        // The answer to the mixer, its next block: the card reads on.
+        p.controller.bus().pause();
+    }
+    p.begin();
+    for _ in 0..10 {
+        p.poll().unwrap();
+        p.controller.bus().pause();
+    }
+    let played = sim.0.borrow().played.clone();
+    let start = played.iter().position(|&b| b != 0).expect("something was played");
+    assert_eq!(start, 0, "the stream started with the sound");
+    let gaps = played[..sound.len()].iter().filter(|&&b| b == 0).count();
+    assert_eq!(gaps, 0, "{gaps} bytes of silence inside the sound");
+    assert!(played[..sound.len()] == sound[..], "the samples came out as they went in");
+    assert_eq!(p.underruns, 0);
+}
+
+/// The feeding fell behind to within the controller's FIFO, though not
+/// past what was fed (audio-r4-1): what comes next goes a segment past
+/// the controller, and it counts as an underrun - the controller may
+/// have read all that was fed - so the lead grows. 100 bytes ahead, and
+/// exactly the FIFO's 256 (it may have read to the end of them).
+#[test]
+fn feeding_within_the_fifo_of_the_controller_is_an_underrun() {
+    for left in [100u64, u64::from(QEMU_FIFOS)] {
+        let sim = machine(qemu_output(), 1 + 16);
+        sim.0.borrow_mut().parts = 2;
+        let mut p = player(&sim).unwrap();
+        p.start(format(48_000, 2).unwrap()).unwrap();
+        let lead = p.lead();
+        // Past the start's grace (100 ms), steadily.
+        let steady = vec![0x11u8; 960];
+        for _ in 0..40 {
+            let mut done = 0;
+            while done < steady.len() {
+                done += p.feed(&steady[done..]);
+                p.poll().unwrap();
+                if done < steady.len() {
+                    p.controller.bus().pause();
+                }
+            }
+            p.controller.bus().pause();
+        }
+        assert_eq!(p.underruns, 0);
+        // A little more, then a pause: `left` bytes ahead of the
+        // controller, within its FIFO, not yet past what was fed.
+        p.poll().unwrap();
+        assert_eq!(p.pending(), 960);
+        let more = vec![0x22u8; left as usize];
+        assert_eq!(p.feed(&more), more.len());
+        p.poll().unwrap();
+        p.controller.bus().pause();
+        p.poll().unwrap();
+        assert_eq!(p.pending(), left);
+        let fed_at = sim.0.borrow().played.len();
+        let next = vec![0x33u8; 960];
+        assert_eq!(p.feed(&next), 960);
+        assert_eq!(p.underruns, 1, "fed {left} bytes ahead, within the FIFO: an underrun");
+        assert_eq!(p.lead(), lead + bytes_for(LEAD_STEP_MS, 192_000));
+        p.begin();
+        for _ in 0..10 {
+            p.poll().unwrap();
+            p.controller.bus().pause();
+        }
+        let played = sim.0.borrow().played.clone();
+        let after = &played[fed_at..];
+        let left = left as usize;
+        assert!(after[..left].iter().all(|&b| b == 0x22), "what was fed before is played");
+        let at = after.iter().position(|&b| b == 0x33).expect("the next piece was played");
+        assert_eq!(at, AHEAD_OF_CONTROLLER as usize, "a segment past the controller");
+        assert!(after[left..at].iter().all(|&b| b == 0), "silence between");
+    }
+}
+
+/// A controller whose FIFOS says more than a segment is taken at a
+/// segment (audio-r4-1), as before; one that says none, at none.
+#[test]
+fn the_fifo_is_read_at_start_and_kept_within_a_segment() {
+    for (fifos, expected) in [(0u16, 0u32), (64, 64), (1024, 1024), (0xFFFF, AHEAD_OF_CONTROLLER)] {
+        let sim = machine(qemu_output(), 1 + 16);
+        sim.0.borrow_mut().fifos = fifos;
+        let mut p = player(&sim).unwrap();
+        assert_eq!(p.read_ahead(), AHEAD_OF_CONTROLLER, "a segment until the format is set");
+        p.start(format(48_000, 2).unwrap()).unwrap();
+        assert_eq!(p.read_ahead(), expected, "FIFOS {fifos:#x}");
+    }
 }
 
 #[test]
