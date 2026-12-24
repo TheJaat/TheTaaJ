@@ -1,7 +1,5 @@
 # k269-decrqm-1 (M8, K269): a program may ask a mode's state (DECRQM)
 
-**WIP (stopped for the hand-over to MaK-WSL, 2026-12-24).** What works: the code and its host test (83 pass). What is missing: hand mutants of `mode_state` were not run; the branch is stacked on k217-displayid-1, not on m8-1 (main not merged in); the user check (`cargo check --target aarch64-unknown-none`) was not run on it. Next step: rebase or merge onto m8-1, run the mutants and the AArch64 check, rename to k269-decrqm-1.
-
 *Journal entry · TheJat-WSL, 2026-12-24. On k217-displayid-1. TheTaaJ: console (`mode_state`, `report_mode`, the parser's `$ p`, a test), K269's row. No kernel change. K269's row left DECRQM after k269-margins-1.*
 
 ## Why
@@ -45,7 +43,16 @@ None in the code. Two of my test's expectations were wrong at first, and the cod
   - only the first number answered;
   - five near misses that ask nothing (`>`, `!`, `$ q`, no intermediate, cancelled);
   - the sequence split a byte at a time between text, which shows nothing and goes on.
-- Hand mutants: not run (WIP).
+- Hand mutants of `mode_state` (MaK-WSL, 2026-12-24, on m8-1): nine, eight caught:
+  - 7 and 25 answered from the bit, not its inverse;
+  - 1000 answered for any press bit;
+  - SRM (12) said as changeable;
+  - 1048 said unknown;
+  - 47 left out of the alternate-screen names;
+  - IRM (4) unknown;
+  - unknown modes said reset.
+- **The one not caught is equivalent:** 1002 answered from `MOUSE_DRAG` alone. `private_mode` leaves only four tracking states (none; press; press and drag; motion alone, 1003), and in each one "the drag bit is set" and "press and drag exactly" agree. No test can tell them apart, so none was added. The exact comparison stays: it is right however `private_mode` changes.
+- The x86-64 and AArch64 user checks pass, and console's clippy (all targets) is clean, on m8-1 (MaK-WSL).
 - **Not booted** (no QEMU tonight).
 
 ## What is still missing
