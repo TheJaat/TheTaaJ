@@ -1939,7 +1939,16 @@ fn main() -> i64 {
     let requests = Requests { plain: taaj::startup_handle(2), admin: taaj::startup_handle(3) };
     // Keyboards' keys (bt-hogp-1, bt-classic-hid-1): bytes to the shell, codes to the
     // display, as every keyboard driver's.
-    let keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
+    let mut keys = taaj::startup_handle(4).map(|bytes| keys::Out::new("btd", bytes, taaj::startup_handle(5)));
+    // What a life before this one left held down is up (K285), as kbd,
+    // hid and usbhid say as they start: a btd that ended with a
+    // Bluetooth keyboard's key down took that key's up with it, and the
+    // display would repeat the key for ever. A link or radio lost while
+    // btd runs needs none of this: `Keyboards::end` says each held key
+    // up then.
+    if let Some(keys) = keys.as_mut() {
+        keys.keys_up();
+    }
     let mut keyboards = Keyboards { boards: [const { None }; KEYBOARDS], keys, refused: [None; KEYBOARDS], back: None, descriptors: [const { None }; KEYBOARDS] };
     if requests.plain.is_none() {
         println!("[btd] started without \"bluetooth\": no requests are taken");
