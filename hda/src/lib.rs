@@ -41,6 +41,7 @@ use core::sync::atomic::{fence, Ordering};
 
 pub mod mix;
 pub mod quirks;
+pub mod voice;
 
 #[cfg(test)]
 mod tests;
