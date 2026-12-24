@@ -7,3 +7,9 @@ publish = false
 
 [dependencies]
 script = { path = "../script" }
+
+[features]
+# The history past what init keeps (k270-more-1, `Deep`): uses the heap
+# (`alloc`), so only for programs that have one - the terminal. The
+# kernel's console has none, and leaves it off.
+deep = []

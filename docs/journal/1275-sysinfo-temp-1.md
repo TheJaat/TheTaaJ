@@ -54,4 +54,4 @@ Not booted.
 
 - Host: `cd devices && cargo test power::`.
 - Boots: `sysinfo64-test` and its AArch64 and UEFI forms. Each must show `Temperature    no CPU sensor this system can read (an emulator's CPU, AMD's, or AArch64's)`, after the `Power` line, and its other lines unchanged.
-- By hand, on a real Intel PC (K3): `sysinfo` shows `Temperature    package NN °C, hottest core NN °C (CPU n of m); TjMax NNN °C`. The numbers should match `temp`'s, give or take a second's change. Under load the hottest core climbs, and the CPU named can change.
+- By hand, on a real Intel PC (K3): `sysinfo` shows `Temperature    package NN °C, hottest core NN °C (CPU n of m); TjMax 1275 °C`. The numbers should match `temp`'s, give or take a second's change. Under load the hottest core climbs, and the CPU named can change.
