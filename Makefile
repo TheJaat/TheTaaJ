@@ -3918,9 +3918,21 @@ kernel-ppc64le: user-ppc64le
 	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_PPC64LE_ELF)
 
-ppc64le-test: kernel-ppc64le
+# The init boot's disk (k171-2): a virtio-blk-pci disk behind the PCI
+# host bridge - TaajFS, with a file to `cat` (welcome), ls and cat, and
+# a program only it has (bin/diskhello: hello, which exits 42), run
+# from it at the shell.
+PPC64LE_USER_BIN  = user/target/ppc64le-cc/$(USER_PPC64LE_TARGET)/release
+PPC64LE_INIT_DISK = $(BUILD_DIR)/ppc64le/init-disk.img
+ppc64le-test: kernel-ppc64le tfstool-rs
 ifneq ($(QEMU_PPC64),)
-	QEMU=$(QEMU_PPC64) $(KERNEL64_DIR)/scripts/ppc64le-test.sh $(KERNEL_PPC64LE_ELF) $(BUILD_DIR)/ppc64le
+	@mkdir -p $(BUILD_DIR)/ppc64le
+	@rm -f $(PPC64LE_INIT_DISK) && $(TFSTOOL_RS) mkfs $(PPC64LE_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(PPC64LE_INIT_DISK)
+	@printf 'Hello from the disk\n' > $(PPC64LE_INIT_DISK).welcome && $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) welcome $(PPC64LE_INIT_DISK).welcome > /dev/null && rm -f $(PPC64LE_INIT_DISK).welcome
+	@$(TFSTOOL_RS) mkdir $(PPC64LE_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/diskhello $(PPC64LE_USER_BIN)/hello > /dev/null
+	@for program in ls cat; do $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/$$program $(PPC64LE_USER_BIN)/$$program > /dev/null || exit 1; done
+	QEMU=$(QEMU_PPC64) $(KERNEL64_DIR)/scripts/ppc64le-test.sh $(KERNEL_PPC64LE_ELF) $(BUILD_DIR)/ppc64le $(PPC64LE_INIT_DISK)
+	@rm -f $(PPC64LE_INIT_DISK)
 else
 	@echo "qemu-system-ppc64 not found: the PowerPC64 kernel was built, its boots are not run (sudo apt install qemu-system-ppc)"
 endif
