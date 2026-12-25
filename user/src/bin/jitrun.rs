@@ -1,6 +1,7 @@
 //! jitrun: code made at run time behind the jit handle (jit-1), checked
 //! by the kernel's own self-test on the CPUs whose boots have no disk of
-//! C programs for jitcheck (ports-32-jit-1: i686, ARMv7, RV32). The
+//! C programs for jitcheck (ports-32-jit-1: i686, ARMv7, RV32;
+//! ports-64-jit-1: PowerPC64, s390x, MIPS64, SPARC64). The
 //! kernel starts it twice - with the jit handle as its first handle, and
 //! with no handle at all.
 //!
@@ -47,6 +48,25 @@ fn write_return(at: *mut u8, value: u8) -> Option<usize> {
         let li = 0x0000_0513u32 | (u32::from(value) << 20);
         let [a, b, c, d] = li.to_le_bytes();
         &[a, b, c, d, 0x67, 0x80, 0x00, 0x00]
+    } else if cfg!(target_arch = "powerpc64") {
+        // li r3, VALUE; blr - words in the CPU's byte order (ELFv2:
+        // a function's address is its first instruction).
+        let [a, b, c, d] = (0x3860_0000u32 | u32::from(value)).to_ne_bytes();
+        let [e, f, g, h] = 0x4E80_0020u32.to_ne_bytes();
+        &[a, b, c, d, e, f, g, h]
+    } else if cfg!(target_arch = "s390x") {
+        // lghi %r2, VALUE; br %r14.
+        &[0xA7, 0x29, 0x00, value, 0x07, 0xFE]
+    } else if cfg!(target_arch = "mips64") {
+        // jr $ra; addiu $v0, $zero, VALUE (in the jump's delay slot).
+        let [a, b, c, d] = 0x03E0_0008u32.to_ne_bytes();
+        let [e, f, g, h] = (0x2402_0000u32 | u32::from(value)).to_ne_bytes();
+        &[a, b, c, d, e, f, g, h]
+    } else if cfg!(target_arch = "sparc64") {
+        // retl; mov VALUE, %o0 (in the delay slot): big-endian words.
+        let [a, b, c, d] = 0x81C3_E008u32.to_ne_bytes();
+        let [e, f, g, h] = (0x9010_2000u32 | u32::from(value)).to_ne_bytes();
+        &[a, b, c, d, e, f, g, h]
     } else {
         return None;
     };

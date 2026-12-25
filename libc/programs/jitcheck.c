@@ -74,6 +74,22 @@ static size_t write_return(unsigned char *at, unsigned value)
     const unsigned code[] = { 0x02800004u | (value << 10), 0x4C000020u }; /* addi.w $a0, $zero, VALUE; jirl $zero, $ra, 0 */
     memcpy(at, code, sizeof code);
     return sizeof code;
+#elif defined(__powerpc64__)
+    const unsigned code[] = { 0x38600000u | value, 0x4E800020u }; /* li r3, VALUE; blr */
+    memcpy(at, code, sizeof code);
+    return sizeof code;
+#elif defined(__s390x__)
+    const unsigned char code[] = { 0xA7, 0x29, 0x00, (unsigned char)value, 0x07, 0xFE }; /* lghi %r2, VALUE; br %r14 */
+    memcpy(at, code, sizeof code);
+    return sizeof code;
+#elif defined(__mips64)
+    const unsigned code[] = { 0x03E00008u, 0x24020000u | value }; /* jr $ra; addiu $v0, $zero, VALUE (the delay slot) */
+    memcpy(at, code, sizeof code);
+    return sizeof code;
+#elif defined(__sparc__) && defined(__arch64__)
+    const unsigned code[] = { 0x81C3E008u, 0x90102000u | value }; /* retl; mov VALUE, %o0 (the delay slot) */
+    memcpy(at, code, sizeof code);
+    return sizeof code;
 #else
 #error "jitcheck: no machine code for this CPU"
 #endif

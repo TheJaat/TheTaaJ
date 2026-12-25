@@ -452,21 +452,80 @@ pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
     (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
 }
 
-/// `syscall6_regs` on the CPUs whose programs are built but no kernel
-/// of theirs writes the registers back yet (PowerPC64, s390x, MIPS64,
-/// SPARC64): UnknownCall, as such a kernel answers, without a system
-/// call - `call` and the servers then take the way through memory.
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "x86",
-    target_arch = "arm",
-    target_arch = "riscv32"
-)))]
+/// `syscall6_regs` on PowerPC64 (ports-64-jit-1): r4 to r8 come back.
+#[cfg(target_arch = "powerpc64")]
 #[inline(always)]
-pub fn syscall6_regs(_number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
-    (abi::encode(Err(Error::UnknownCall)), [args[1], args[2], args[3], args[4], args[5]])
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("sc",
+             in("r0") number,
+             inlateout("r3") args[0] => result,
+             inlateout("r4") out[0], inlateout("r5") out[1], inlateout("r6") out[2], inlateout("r7") out[3], inlateout("r8") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on s390x (ports-64-jit-1): r3 to r7 come back (r6
+/// and r7, callee-saved, saved by the compiler around the asm as
+/// `syscall6`'s are).
+#[cfg(target_arch = "s390x")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("svc 0",
+             in("r1") number,
+             inlateout("r2") args[0] => result,
+             inlateout("r3") out[0], inlateout("r4") out[1], inlateout("r5") out[2], inlateout("r6") out[3], inlateout("r7") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on MIPS64 (ports-64-jit-1): a1 to a5 ($5-$9) come
+/// back.
+#[cfg(target_arch = "mips64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("syscall",
+             inlateout("$2") number => result,
+             in("$4") args[0],
+             inlateout("$5") out[0], inlateout("$6") out[1], inlateout("$7") out[2], inlateout("$8") out[3], inlateout("$9") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on SPARC64 (ports-64-jit-1): %o1 to %o5 come back;
+/// the number in %g1 as `syscall6` puts it there.
+#[cfg(target_arch = "sparc64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("mov %g1, {saved}",
+             "mov {number}, %g1",
+             "ta 0x6d",
+             "mov {saved}, %g1",
+             number = in(reg) number,
+             saved = out(reg) _,
+             inlateout("o0") args[0] => result,
+             inlateout("o1") out[0], inlateout("o2") out[1], inlateout("o3") out[2], inlateout("o4") out[3], inlateout("o5") out[4],
+             options(nostack));
+    }
+    (result, out)
 }
 
 pub fn exit(code: i64) -> ! {
