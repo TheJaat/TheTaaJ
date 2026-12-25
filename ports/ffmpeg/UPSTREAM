@@ -1,4 +1,4 @@
-FFmpeg 9.1, the libraries libavutil, libavcodec and libavformat
+FFmpeg 9.1, the libraries libavutil, libavcodec, libavformat and libswresample
 (https://ffmpeg.org), by the FFmpeg developers, under the GNU Lesser
 General Public License version 2.1 or later (COPYING.LGPLv2.1 and
 LICENSE.md in the release).
@@ -19,9 +19,20 @@ What TheTaaJ takes of it (K236, k236-video-1), and why:
     needing no outside library, LGPL like the rest. No encoder at all.
   - The demuxers mov (MP4, MOV) and matroska (MKV, WebM), the parsers of
     both codecs, vp9's superframe split filter, and the file protocol.
+  - k236-video-2, the films' sound and AVI: the decoders aac, opus,
+    vorbis, pcm_u8 and pcm_s16le, and mjpeg (Motion JPEG, `video`'s AVI
+    films), their parsers, and the avi demuxer - FFmpeg's own, LGPL like
+    the rest; libswresample because configure makes the opus decoder
+    depend on it. TheTaaJ has its own Rust decoders of AAC, Opus and
+    Vorbis (aac, opus, vorbis); they are not used here: joined to C they
+    would sit in every C program's libc.a, and each would need the
+    container's setup (AudioSpecificConfig, OpusHead, Vorbis's three
+    laced headers) taken from FFmpeg's demuxers and handed across,
+    where FFmpeg's decoders take the demuxer's packets and extradata as
+    they come, and are fuzzed upstream with them.
   - No --enable-gpl, --enable-version3 or --enable-nonfree: nothing
     under the GPL is built (configure's "License:" line is checked).
-  - No network, devices, filters, swscale or swresample.
+  - No network, devices, filters or swscale.
 
 Patents: H.264 is covered by patents in some countries (the MPEG LA,
 now Via LA, pool); VP9 is offered royalty-free by Google. Only decoding
@@ -31,13 +42,14 @@ patented method.
 
 LGPL: vplay is linked statically with these libraries. The LGPL 2.1
 (section 6) lets a static program be shipped if its user can relink it
-with a changed library: vplay's source (ports/ffmpeg/vplay.c), this
+with a changed library: vplay's source (ports/ffmpeg/vplay.c, vplay.h), this
 file, the exact source above and tools/build-ffmpeg.sh, which rebuilds
 vplay from them, are all public in this repository.
 
 Built for TheTaaJ as:
   configure --enable-cross-compile --target-os=none --disable-everything
-            --enable-decoder=h264,vp9 --enable-parser=h264,vp9
-            --enable-bsf=vp9_superframe_split --enable-demuxer=mov,matroska
+            --enable-decoder=h264,vp9,mjpeg,aac,opus,vorbis,pcm_u8,pcm_s16le
+            --enable-parser=h264,vp9,mjpeg,aac,opus,vorbis
+            --enable-bsf=vp9_superframe_split --enable-demuxer=mov,matroska,avi
             --enable-protocol=file --enable-pthreads --enable-pic
             (and on x86_64 FFmpeg's SIMD assembly, with nasm)

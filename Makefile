@@ -5287,6 +5287,25 @@ vplay-test:
 	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror ports/ffmpeg/vplay-test.c -o $(BUILD_DIR)/vplay-test
 	@$(BUILD_DIR)/vplay-test
 
+# vplay.h fuzzed on the host (k236-video-2): ports/ffmpeg/vplay-fuzz.c
+# with the host's clang, libFuzzer and AddressSanitizer, for
+# VPLAY_FUZZ_SECONDS; what it found interesting is kept in
+# build/fuzz/corpus/vplay, a crash written to build/fuzz/crashes/vplay/.
+# (fuzz/'s targets are Rust, tools/fuzz.sh's; FFmpeg's own parsers are
+# fuzzed upstream, OSS-Fuzz.)
+# The host's own clang (the project's LLVM on PATH has no libFuzzer).
+VPLAY_FUZZ_SECONDS ?= 60
+VPLAY_FUZZ_CC ?= /usr/bin/clang
+.PHONY: vplay-fuzz
+vplay-fuzz:
+	@mkdir -p $(BUILD_DIR)/fuzz/corpus/vplay $(BUILD_DIR)/fuzz/crashes/vplay
+	@$(VPLAY_FUZZ_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
+	    ports/ffmpeg/vplay-fuzz.c -o $(BUILD_DIR)/vplay-fuzz
+	@$(BUILD_DIR)/vplay-fuzz -max_total_time=$(VPLAY_FUZZ_SECONDS) -print_final_stats=1 \
+	    -artifact_prefix=$(BUILD_DIR)/fuzz/crashes/vplay/ $(BUILD_DIR)/fuzz/corpus/vplay 2>&1 | grep -E 'Done|stat::number_of_executed_units|ERROR|SUMMARY|crash-' ; \
+	    if ls $(BUILD_DIR)/fuzz/crashes/vplay/ | grep -q .; then echo "vplay-fuzz: a crash (build/fuzz/crashes/vplay/)"; exit 1; fi
+	@echo "vplay-fuzz: no crash in $(VPLAY_FUZZ_SECONDS) s"
+
 # The films are made at test time by the host's FFmpeg with x264 and
 # libvpx (tools/host-ffmpeg.sh builds one into host-tools/ unless
 # FFMPEG names one), from its testsrc2 pattern - never committed. The
