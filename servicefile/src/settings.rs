@@ -46,13 +46,17 @@ pub fn log_line(name: &str, value: &str) -> String {
 /// - `ssh.`: the SSH server's policy. `ssh.admins` (U2, K185) lets
 ///   administrators log in over SSH when `yes` (logind reads it); any
 ///   later setting of the SSH server's goes under `ssh.` too.
+/// - `swap.`: swapd's budget per program (K290, swap-limits-1:
+///   `swap.program-share`, `swap.program-max`). Raised by a terminal or
+///   a display broken into, one program could keep all of swap and push
+///   every other program's heap to reserved memory again.
 ///
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
 /// rest - every name in use besides `ssh.admins` (terminal.*, desktop.*,
 /// audio.volume, speech.*, power.*, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh."];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "swap."];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).

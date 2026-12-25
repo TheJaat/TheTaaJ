@@ -37,6 +37,9 @@
 #![no_std]
 
 extern crate alloc;
+
+pub mod budget;
+pub mod disk;
 #[cfg(test)]
 extern crate std;
 
@@ -157,3 +160,5 @@ pub fn give_back(places: &[u64], mut give: impl FnMut(usize) -> Answer) -> Vec<b
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod limits_tests;
