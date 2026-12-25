@@ -1,4 +1,4 @@
-# fault-cost-1: what a page's first touch costs, measured - and why neither K91's big-page fill nor its zeroing is what makes Mesa's context slow
+# fault-cost-1: what a page's first touch costs, measured - and why Mesa's context is slow in the test VM (its first touch of fresh memory), not because of K91's fill or zeroing
 
 *Journal entry · TheJat-WSL, 2026-12-25. On main (83104675). TheKernel: `fault-cost-1` on main's e5ffca9. A measurement: `memuser touch`, `make fault-bench64`; no change to the kernel's code.*
 
@@ -113,7 +113,24 @@ A big page zeroed with non-temporal stores (`movnti`, then `sfence`), its faulti
 
 A big page is about 3.5x cheaper to zero, and Mesa's context is no faster: the difference is within the runs' spread. So zeroing is not where Mesa's ~80-95 ms goes. The second context costs nearly as much as the first, so it is not a once-only setup either. The change is not proposed (it stays local), since no workload measured is faster with it, and the cache it no longer fills is a cost to a workload that uses the whole page.
 
-Where Mesa's context spends its time is still open: the next step is a profile of one context (the kernel's time - faults, calls - against the program's own), not another guess.
+### Where Mesa's context goes: the VM's first touch of its memory
+
+A local loop in osmesa-test (not committed) made and destroyed contexts for six seconds under `TAAJ_CPU=host`. Wall time equals CPU time throughout, so the context is computing, not waiting: the first context took 78.7 ms, and each of the 277 after it 21.4 ms. Those reuse memory the first one touched.
+
+`profile` beside it puts osmesa-test's own time in one loop of 16 stores 16 KiB apart into a block of 0x400e0 bytes (about 256 KiB). That is softpipe setting up a texture tile cache, about 768 of them a context. 768 × 256 KiB is the ~200 MB a context is charged, and it is MaK-WSL's "18 of each 256 KiB block's 64 pages".
+
+The test that decides: osmesa-test run three times in one boot. Each run is a new process, which faults in and zeroes all its pages again. Only the guest-physical memory under it differs: the first run's has never been touched since the VM started, the later runs get frames the first gave back.
+
+| osmesa-test, one boot | context | a second context |
+|---|---|---|
+| first run, `TAAJ_CPU=host` | 69.7 ms | 68.8 ms |
+| second, third run | 22.7, 19.6 ms | 22.1, 21.2 ms |
+| first run, the default model | 75.3 ms | 80.7 ms |
+| second, third run | 24.1, 20.3 ms | 24.0, 22.4 ms |
+
+So ~50 ms of the 70-80 ms is the host backing the guest's memory at its first use after boot: KVM's (and, nested, Hyper-V's) work, the same as the 2.2 ms a 2 MiB window and 7.5 µs a 4 KiB page `memuser touch` shows in its first round. Real hardware doesn't have it, and nor does a machine that has been running a while. TheTaaJ's own cost of a context, its faults and zeroing included, is 20-24 ms in a nested guest, against Linux's 14.5 ms on the host itself.
+
+For the measurements: a performance line that wants TheTaaJ's own cost should time a second run (or warm the memory first), and say which it is.
 
 ## Bugs
 
@@ -129,7 +146,7 @@ None found. The boot log's "this CPU leaks kernel memory" is right for the CPU m
 ## What is next
 
 1. ~~The fault classified once~~: tried (below), no gain.
-2. **Profile one Mesa context** before changing anything else for it: how much is the kernel's (faults, system calls, waits) and how much the program's own computing. Faster big-page zeroing was tried and made no difference (above).
+2. ~~Profile one Mesa context~~: done (above). ~50 ms of its 70-80 ms is the VM's first touch of fresh guest memory; TheTaaJ's own is 20-24 ms. mesa64-test's times line could time a second run, so that it measures TheTaaJ, not the VM.
 3. **Performance measurements on the host's CPU model** (`TAAJ_CPU=host`) where the default model's separate tables would hide the kernel's own cost: mesa64-test's times line, schedbench, ipcbench. The correctness tests keep the default model, which also tests K94.
 4. A Linux guest under the same QEMU, for a like-for-like fault cost.
 
