@@ -28,9 +28,11 @@
 //!   without the context they take 38 (K98).
 //!
 //! Then the program's own data copied on write under readers
-//! (cow-race-1): 64 pages of an initialised static - its file's pages
-//! until written (K87) - each written once by the main thread while
-//! three threads read every page in turn. A read that met a page between
+//! (cow-race-1): 64 blocks of 4 KiB of an initialised static - its
+//! file's pages until written (K87) - each written once by the main
+//! thread while three threads read every block in turn. The line counts
+//! the machine's pages they lie in: 64 with 4 KiB pages, 16 or 17 with
+//! 16 KiB, 4 or 5 with 64 KiB (k161-pagesize-2). A read that met a page between
 //! its entry's taking away and its copy's mapping was a fault the kernel
 //! took for the program's, and killed it.
 //!
@@ -275,13 +277,29 @@ fn call_reply() {
     println!("threadcheck: call_reply - answered, refused before sending (4 ways), peer gone, queue full, timed out, dropped, too big: all as a send and a receive, all passed");
 }
 
-/// The pages of `COW`: a program's initialised data, in its file.
+/// The blocks of `COW`: a program's initialised data, in its file. A
+/// block is 4 KiB, the smallest page: with 4 KiB pages each block is a
+/// page of its own; with 16 or 64 KiB pages 4 or 16 blocks share one,
+/// and the first write to any of them makes that page's copy. Blocks of
+/// the largest page would put 4 MiB of data in the file (k161-pagesize-1
+/// left it so); the line counts the real pages instead.
 const COW_PAGES: usize = 64;
 /// What each byte of them holds until written.
 const COW_MARK: u8 = 0x5A;
 
 #[repr(C, align(4096))]
 struct Pages([[u8; 4096]; COW_PAGES]);
+
+/// How many of the machine's pages `blocks` blocks of 4096 bytes from
+/// `start` touch: the pages their first and last bytes are in, and every
+/// page between.
+fn pages_touched(start: usize, blocks: usize, page_size: usize) -> usize {
+    if blocks == 0 {
+        return 0;
+    }
+    let end = start + blocks * 4096 - 1;
+    end / page_size - start / page_size + 1
+}
 
 /// Initialised, so in .data - the file's pages, shared until written -
 /// not .bss, which is the kernel's zeroed pages.
@@ -334,8 +352,12 @@ fn cow_reads() {
         let (written, kept) = unsafe { ((&raw const COW.0[page][0]).read_volatile(), (&raw const COW.0[page][8]).read_volatile()) };
         assert_eq!((written, kept), (!COW_MARK, COW_MARK), "page {page} kept what was written and what was not");
     }
+    // The machine's pages copied, not the 4 KiB blocks: with bigger
+    // pages the blocks share pages, and "64 pages" was untrue (k161-pagesize-2).
+    let start = (&raw const COW) as usize;
+    let pages = pages_touched(start, COW_PAGES, taaj::page_size() as usize);
     println!(
-        "threadcheck: {COW_PAGES} pages of the program's own data copied on write while {READERS} threads read them ({} rounds), all passed (cow-race-1)",
+        "threadcheck: {pages} pages of the program's own data ({COW_PAGES} blocks of 4 KiB) copied on write while {READERS} threads read them ({} rounds), all passed (cow-race-1)",
         reads.load(Ordering::Relaxed)
     );
 }
