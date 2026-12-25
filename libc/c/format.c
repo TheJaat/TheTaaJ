@@ -536,9 +536,9 @@ static struct binary from_long_double(long double value)
 {
     struct binary b;
     memset(&b, 0, sizeof b);
-#if defined(__x86_64__)
-    /* The x87's 80 bits: a 64-bit mantissa with its leading bit written
-     * out, then 15 bits of exponent and the sign. */
+#if defined(__x86_64__) || defined(__i386__)
+    /* The x87's 80 bits (on i686 too, K175): a 64-bit mantissa with its
+     * leading bit written out, then 15 bits of exponent and the sign. */
     unsigned char bytes[10];
     memcpy(bytes, &value, sizeof bytes);
     uint64_t mantissa;

@@ -15,7 +15,13 @@ extern "C" {
 
 #ifndef _TIME_T_DEFINED
 #define _TIME_T_DEFINED
+/* 64 bits on every machine: long on the 64-bit ones, long long on i686
+ * (K175), so that 2038 is no limit there either. */
+#if __SIZEOF_LONG__ == 4
+typedef long long time_t;
+#else
 typedef long time_t;
+#endif
 #endif
 
 struct tm {

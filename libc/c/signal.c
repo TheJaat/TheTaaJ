@@ -93,23 +93,40 @@ int __taaj_signal_queue_child(int id, const struct taaj_info *info);
 void __taaj_signal_hold(uint64_t mask);
 int __taaj_signal_take(uint64_t set, struct taaj_info *info, uint32_t *word, uint32_t seen, uint64_t ns);
 
+/* The 64-bit words read and written atomically - signal sets, a kept
+ * entry's word and target - aligned to their 8 bytes: i686 (K175) would
+ * give a 64-bit integer 4 in a structure and behind a pointer, and an
+ * atomic access to one clang cannot see aligned is a call to a library
+ * function libc does not have. The members are of these types, so that
+ * their addresses are too. Nothing changes on the 64-bit machines, where
+ * they are so already. */
+#if __SIZEOF_LONG__ == 4
+typedef sigset_t aligned_set __attribute__((aligned(8)));
+typedef uint64_t aligned_u64 __attribute__((aligned(8)));
+typedef int64_t aligned_i64 __attribute__((aligned(8)));
+#else
+typedef sigset_t aligned_set;
+typedef uint64_t aligned_u64;
+typedef int64_t aligned_i64;
+#endif
+
 /* One thread's signals. Slot 0 is the main thread's; pthread_create
  * takes one for each thread it makes (as many as the kernel lets a
  * process have, abi::THREADS_MAX). */
 struct thread_signals {
     uint32_t used;     /* 0 free, 1 a thread's, 2 being made */
     uint32_t refusing; /* in a hand-off: the kernel gives it none */
-    sigset_t blocked;  /* its mask */
-    sigset_t pending;  /* sent to it while it blocked them */
+    aligned_set blocked;  /* its mask */
+    aligned_set pending;  /* sent to it while it blocked them */
     /* Taken from the kernel while it was where no handler may run
      * (wake-lost-1: inside libc's descriptor table's lock), not yet
      * seen to: `__taaj_signal_run_waiting` does, as it leaves. */
-    sigset_t deferred;
+    aligned_set deferred;
     /* Handed off and not taken (`hand_off` gave up): when this thread
      * takes one back from the kernel, it goes to the pending set it
      * belongs in (its info says which: `info_from`) - if it is that
      * one, which `retake_seen` (taken[signal] when it gave up) tells. */
-    sigset_t retake;
+    aligned_set retake;
     uint32_t retake_seen[NSIG];
     uint32_t handled; /* handlers run on it: sigsuspend's count */
     /* Made new each time the slot is given to a thread: a signal sent
@@ -127,7 +144,7 @@ static struct thread_signals slots[SLOTS] = {[0] = {.used = 1}};
 
 static struct sigaction actions[NSIG];
 /* Sent to the process while no thread could take them. */
-static sigset_t pending;
+static aligned_set pending;
 /* Each signal's count of times a thread took it from the kernel: what a
  * thread handing one on waits on. */
 static uint32_t taken[NSIG];
@@ -141,7 +158,7 @@ static uint32_t taken_waiters;
  * cannot miss this count passing a value it read before. */
 static uint32_t waits_begun;
 /* Signals the program is ending by (`die`): never caught again. */
-static sigset_t dying;
+static aligned_set dying;
 /* Every change to what the kernel must be told (`tell_kernel`). */
 static uint32_t changes;
 /* Moved each time a signal is kept pending, for a thread's or the
@@ -155,10 +172,11 @@ static uint32_t kept;
 #define HAND_OFF_TRIES 200
 #define HAND_OFF_NS 1000000
 
-/* SIGKILL and SIGSTOP are never blocked. */
-#define UNBLOCKABLE ((1UL << SIGKILL) | (1UL << SIGSTOP))
+/* SIGKILL and SIGSTOP are never blocked. (Sets are built from a
+ * sigset_t 1, not 1UL: a long is 32 bits on i686, K175, a set 64.) */
+#define UNBLOCKABLE (((sigset_t)1 << SIGKILL) | ((sigset_t)1 << SIGSTOP))
 /* SIGRTMIN to SIGRTMAX (sigqueue-1). */
-#define REALTIME (~((1UL << SIGRTMIN) - 1))
+#define REALTIME (~(((sigset_t)1 << SIGRTMIN) - 1))
 
 /* The signals kept pending here, with their infos (sigqueue-1): entries
  * for the signals in one of the sets - a thread's `pending` (its slot's
@@ -240,10 +258,10 @@ typedef char refusable_leaves_a_queue[REFUSABLE_INFOS > 0 && REFUSABLE_INFOS >= 
 #define ENTRY_SEQ(word) ((uint32_t)((word) >> 32))
 #define ENTRY_WORD(seq, state) (((uint64_t)(seq) << 32) | (state))
 struct kept_info {
-    uint64_t word;
+    aligned_u64 word;
     int where;
     int signal;
-    int64_t to;
+    aligned_i64 to;
     siginfo_t info;
 };
 static struct kept_info kept_infos[KEPT_INFOS];
@@ -257,8 +275,8 @@ static uint32_t kept_count;
  * it the kernel refused (a full queue): slots with one in their
  * `pending`, and signals with one in the process's. `retry_stranded`
  * sends them on once there may be room (finding 4). */
-static sigset_t stranded_slots; /* a bit for each slot */
-static sigset_t stranded_signals;
+static aligned_set stranded_slots; /* a bit for each slot */
+static aligned_set stranded_signals;
 
 static int valid(int signal)
 {
@@ -272,7 +290,7 @@ static int is_realtime(int signal)
 
 static sigset_t bit(int signal)
 {
-    return 1UL << signal;
+    return (sigset_t)1 << signal;
 }
 
 /* What a signal does when nothing was said: most end the program;
@@ -298,12 +316,12 @@ static int is_fault(int signal)
     return signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE;
 }
 
-static sigset_t load(sigset_t *set)
+static sigset_t load(aligned_set *set)
 {
     return __atomic_load_n(set, __ATOMIC_SEQ_CST);
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 /* The bytes __taaj_signal_entry saves the vector registers in: xsave's
  * block for the parts the kernel turned on (CPUID leaf 13's EBX), when
  * it saves them with xsave (leaf 1's ECX bit 27, OSXSAVE) - which, with
@@ -459,7 +477,7 @@ static int put_info(int where, int signal, const siginfo_t *info, int64_t to, in
     return -1;
 }
 
-static uint64_t load64(uint64_t *word)
+static uint64_t load64(aligned_u64 *word)
 {
     return __atomic_load_n(word, __ATOMIC_SEQ_CST);
 }
@@ -624,7 +642,7 @@ static int kept_for(int where, int signal, int64_t to, int except)
 
 /* Every signal kept in `set` (the set `where`): its bits, and the
  * real-time signals' entries. */
-static sigset_t kept_in_set(sigset_t *set, int where)
+static sigset_t kept_in_set(aligned_set *set, int where)
 {
     return load(set) | realtime_kept(where);
 }
@@ -639,7 +657,7 @@ static sigset_t kept_in_set(sigset_t *set, int where)
  * A real-time one: an entry of its own - or, with none free, the bit
  * (libc's guess) unless `refuse`. 1 kept with its info, 0 without, -1
  * refused. */
-static int keep_in(sigset_t *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
+static int keep_in(aligned_set *set, int where, int signal, const siginfo_t *info, int64_t to, int64_t seq, int refuse)
 {
     uint32_t order = 0;
     int entry = put_info(where, signal, info, to, seq, refuse, &order);
@@ -706,7 +724,7 @@ static void take_entry(int entry, struct taken_one *one)
  * pending set an entry kept for the thread its slot had before is
  * dropped (finding 3): the next is taken; a standard signal's bit with
  * only such entries was theirs, and is gone with them. */
-static int take_from(sigset_t *set, int where, int signal, struct taken_one *one)
+static int take_from(aligned_set *set, int where, int signal, struct taken_one *one)
 {
     int had_bit = 0, dropped = 0;
     if (!is_realtime(signal)) {
@@ -815,14 +833,14 @@ static int another_takes(struct thread_signals *self, int signal)
  * or a handler's on this one), so the kernel is left with the last. */
 static void tell_kernel(void)
 {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
     find_xsave();
 #endif
     __atomic_fetch_add(&changes, 1, __ATOMIC_SEQ_CST);
     uint32_t seen;
     do {
         seen = load32(&changes);
-        sigset_t every = ~0UL;
+        sigset_t every = ~(sigset_t)0;
         for (int i = 0; i < SLOTS; i++)
             if (load32(&slots[i].used) == 1)
                 every &= load(&slots[i].blocked);
@@ -1115,7 +1133,7 @@ static void deliver(int signal, void *context, const siginfo_t *info)
 
 /* Takes `signal` out of `set` (the set `where`) and runs it, with its
  * info, if it was there: 1 if it was. */
-static int deliver_from(sigset_t *set, int where, int signal)
+static int deliver_from(aligned_set *set, int where, int signal)
 {
     struct taken_one one;
     if (!take_from(set, where, signal, &one))
@@ -1584,6 +1602,90 @@ __asm__(".text\n"
         "    mov $37, %eax\n"
         "    syscall\n"
         "    ud2\n");
+#elif defined(__i386__)
+/* i686 (K175): the kernel enters with the signal in eax and the context
+ * in edx - its registers, not the stack, as on the 64-bit CPUs; k175-5's
+ * delivery is to match - and the stack pointer at the context, 16-byte
+ * aligned. __taaj_signal_dispatch is called the i386 way, its two
+ * arguments on the stack. ebx keeps the context and edi the FP block
+ * across the call (both callee-saved; the kernel puts every register
+ * back at signal_return anyway). __taaj_signal_xsave is read relative
+ * to a label: i686 has no rip-relative address, and the code stays
+ * position-independent. The instructions are written as their 32-bit
+ * encodings, as the 64-bit ones above. signal_return (37) is the 32-bit
+ * trap (abi::ARGUMENTS): int 0x80, the number in eax, in ebx the address
+ * of the six u64 arguments - here the context, then zeros. */
+__asm__(".text\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, @function\n"
+        "__taaj_signal_entry:\n"
+        "    cld\n"
+        "    mov %edx, %ebx\n"          /* the context */
+        "    mov %eax, %esi\n"          /* the signal */
+        "    call 1f\n"
+        "1:  pop %ecx\n"
+        "    mov __taaj_signal_xsave-1b(%ecx), %ecx\n" /* its low half: the size is small */
+        "    test %ecx, %ecx\n"
+        "    jz 2f\n"
+        "    sub %ecx, %esp\n"          /* xsave's block, 64-byte aligned */
+        "    and $-64, %esp\n"
+        "    xor %eax, %eax\n"          /* its whole header: 0 */
+        "    mov %eax, 512(%esp)\n"
+        "    mov %eax, 516(%esp)\n"
+        "    mov %eax, 520(%esp)\n"
+        "    mov %eax, 524(%esp)\n"
+        "    mov %eax, 528(%esp)\n"
+        "    mov %eax, 532(%esp)\n"
+        "    mov %eax, 536(%esp)\n"
+        "    mov %eax, 540(%esp)\n"
+        "    mov %eax, 544(%esp)\n"
+        "    mov %eax, 548(%esp)\n"
+        "    mov %eax, 552(%esp)\n"
+        "    mov %eax, 556(%esp)\n"
+        "    mov %eax, 560(%esp)\n"
+        "    mov %eax, 564(%esp)\n"
+        "    mov %eax, 568(%esp)\n"
+        "    mov %eax, 572(%esp)\n"
+        "    mov $-1, %eax\n"           /* every part the kernel turned on */
+        "    mov $-1, %edx\n"
+        "    .byte 0x0f, 0xae, 0x24, 0x24\n" /* xsave (%esp) */
+        "    mov %esp, %edi\n"
+        "    sub $8, %esp\n"            /* 16-byte aligned at the call */
+        "    push %ebx\n"
+        "    push %esi\n"
+        "    call __taaj_signal_dispatch\n"
+        "    mov %edi, %esp\n"
+        "    mov $-1, %eax\n"
+        "    mov $-1, %edx\n"
+        "    .byte 0x0f, 0xae, 0x2c, 0x24\n" /* xrstor (%esp) */
+        "    jmp 3f\n"
+        "2:  sub $512, %esp\n"          /* fxsave's 512 bytes, still 16-byte aligned */
+        "    .byte 0x0f, 0xae, 0x04, 0x24\n" /* fxsave (%esp) */
+        "    mov %esp, %edi\n"
+        "    sub $8, %esp\n"
+        "    push %ebx\n"
+        "    push %esi\n"
+        "    call __taaj_signal_dispatch\n"
+        "    mov %edi, %esp\n"
+        "    .byte 0x0f, 0xae, 0x0c, 0x24\n" /* fxrstor (%esp) */
+        "3:  sub $48, %esp\n"           /* signal_return's six arguments */
+        "    mov %ebx, (%esp)\n"
+        "    xor %eax, %eax\n"
+        "    mov %eax, 4(%esp)\n"
+        "    mov %eax, 8(%esp)\n"
+        "    mov %eax, 12(%esp)\n"
+        "    mov %eax, 16(%esp)\n"
+        "    mov %eax, 20(%esp)\n"
+        "    mov %eax, 24(%esp)\n"
+        "    mov %eax, 28(%esp)\n"
+        "    mov %eax, 32(%esp)\n"
+        "    mov %eax, 36(%esp)\n"
+        "    mov %eax, 40(%esp)\n"
+        "    mov %eax, 44(%esp)\n"
+        "    mov %esp, %ebx\n"
+        "    mov $37, %eax\n"
+        "    int $0x80\n"
+        "    ud2\n");
 #elif defined(__aarch64__)
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
@@ -1882,7 +1984,7 @@ int sigemptyset(sigset_t *set)
 
 int sigfillset(sigset_t *set)
 {
-    *set = ~0UL;
+    *set = ~(sigset_t)0;
     return 0;
 }
 
@@ -2069,7 +2171,7 @@ int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ti
         errno = EINVAL;
         return -1;
     }
-    sigset_t wanted = *set & ~UNBLOCKABLE & ~1UL;
+    sigset_t wanted = *set & ~UNBLOCKABLE & ~(sigset_t)1;
     struct thread_signals *self = me();
     uint32_t handled = load32(&self->handled);
     long long deadline = -1;
@@ -2132,7 +2234,7 @@ int sigwaitinfo(const sigset_t *set, siginfo_t *info)
  * can be waited for: EINVAL, as no signal could ever end the wait. */
 int sigwait(const sigset_t *set, int *signal)
 {
-    if ((*set & ~UNBLOCKABLE & ~1UL) == 0)
+    if ((*set & ~UNBLOCKABLE & ~(sigset_t)1) == 0)
         return EINVAL;
     for (;;) {
         int taken_one = sigtimedwait(set, 0, 0);
@@ -2284,7 +2386,7 @@ char *strsignal(int signal)
 }
 
 /* sigsetjmp's other half (setjmp.h): the blocked signals, kept... */
-void __taaj_sigjmp_save(unsigned long *mask)
+void __taaj_sigjmp_save(sigset_t *mask)
 {
     sigprocmask(SIG_SETMASK, NULL, mask);
 }

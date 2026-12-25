@@ -20,7 +20,9 @@
 
 #include <fenv.h>
 
-#if defined(__x86_64__)
+/* i686 (K175): the same registers - SSE2 for float and double, the x87
+ * for long double. */
+#if defined(__x86_64__) || defined(__i386__)
 
 static unsigned int mxcsr(void)
 {
