@@ -426,7 +426,7 @@ fn devices_are_reported_with_their_resources_and_absent_ones_skipped() {
         tpd.resources,
         vec![
             Resource::I2c { address: 0x15, ten_bit: false, speed: 400_000, controller: "\\_SB.PCI0.I2C1".into() },
-            Resource::Gpio { interrupt: true, pins: vec![0x55], controller: "\\_SB.GPO0".into() },
+            Resource::Gpio { interrupt: true, pins: vec![0x55], controller: "\\_SB.GPO0".into(), level: true, polarity: 1 },
         ]
     );
     assert!(tpd.problems.is_empty(), "{:?}", tpd.problems);
@@ -958,4 +958,33 @@ fn a_field_of_no_bits_or_past_its_space_is_no_panic() {
     assert!(m.log.is_empty(), "a field of no bits touched the host: {:?}", m.log);
     m.values.insert((space::SYSTEM_IO, 0x70), 0x42);
     assert_eq!(aml.evaluate("\\NEXT", &[], &mut m), Ok(Object::Integer(0x42)));
+}
+
+#[test]
+fn a_gpioints_trigger_is_read_from_its_flags() {
+    // GpioInt (FLAGS) { 9 } on "\_SB.GPIO": connection type 0 (an
+    // interrupt), the interrupt and I/O flags at 7, the pin table at 23,
+    // the resource source's name after it.
+    let gpio = |connection: u8, flags: u16| {
+        let mut d = vec![0x8C, 0, 0, 1, connection, 0, 0];
+        d.extend_from_slice(&flags.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0, 0]);
+        d.extend_from_slice(&23u16.to_le_bytes());
+        d.push(0);
+        d.extend_from_slice(&25u16.to_le_bytes());
+        d.extend_from_slice(&35u16.to_le_bytes());
+        d.extend_from_slice(&[0, 0]);
+        d.extend_from_slice(&9u16.to_le_bytes());
+        d.extend_from_slice(b"\\_SB.GPIO\0");
+        let length = (d.len() - 3) as u16;
+        d[1..3].copy_from_slice(&length.to_le_bytes());
+        d.extend_from_slice(&[0x79, 0]);
+        resource::parse(&d).unwrap()
+    };
+    let one = |interrupt, level, polarity| vec![Resource::Gpio { interrupt, pins: vec![9], controller: "\\_SB.GPIO".into(), level, polarity }];
+    assert_eq!(gpio(0, 0b0000), one(true, true, 0), "level, active high");
+    assert_eq!(gpio(0, 0b0011), one(true, false, 1), "edge, falling");
+    assert_eq!(gpio(0, 0b0101), one(true, false, 2), "edge, both");
+    assert_eq!(gpio(0, 0b11010), one(true, true, 1), "sharing and wake bits are not the trigger");
+    assert_eq!(gpio(1, 0), one(false, true, 0), "a GpioIo");
 }

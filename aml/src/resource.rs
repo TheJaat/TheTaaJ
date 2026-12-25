@@ -31,8 +31,10 @@ pub enum Resource {
     /// the controller's path (the resource source).
     I2c { address: u16, ten_bit: bool, speed: u32, controller: String },
     /// A GPIO pin as an interrupt or as an input/output, and its
-    /// controller.
-    Gpio { interrupt: bool, pins: Vec<u16>, controller: String },
+    /// controller; for an interrupt, its trigger (k220-k245-1): level or
+    /// edge, and the polarity - 0 active high (a rising edge), 1 active
+    /// low (falling), 2 both edges.
+    Gpio { interrupt: bool, pins: Vec<u16>, controller: String, level: bool, polarity: u8 },
     /// A descriptor not read here: its tag.
     Other(u8),
 }
@@ -104,7 +106,10 @@ pub fn parse(buffer: &[u8]) -> Result<Vec<Resource>, Error> {
                     let pins_at = usize::from(u16_at(d, 14)?);
                     let source_at = usize::from(u16_at(d, 17)?);
                     let pins = (pins_at..source_at.max(pins_at)).step_by(2).map(|o| u16_at(d, o)).collect::<Result<_, _>>()?;
-                    Resource::Gpio { interrupt: d[4] == 0, pins, controller: string_at(d, source_at) }
+                    // Interrupt and I/O flags: bit 0 edge (else level),
+                    // bits 1-2 the polarity.
+                    let flags = u16_at(d, 7)?;
+                    Resource::Gpio { interrupt: d[4] == 0, pins, controller: string_at(d, source_at), level: flags & 1 == 0, polarity: (flags >> 1 & 3) as u8 }
                 }
                 // Serial bus, type 1: I2C (ACPI 6.5, 6.4.3.8.2.1).
                 0x0E if length >= 15 && d[5] == 1 => {

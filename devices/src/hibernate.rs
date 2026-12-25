@@ -261,6 +261,19 @@ impl Header {
     }
 }
 
+/// Whose log-in an image waits for (K245, k220-k245-1): the user whose
+/// own ring sealed it (version 4), from the file's first bytes - for the
+/// log-in's screen to say so. None for an image that is not a user's (a
+/// passphrase's, the system ring's) and for bytes that are no image.
+/// What the header says is not checked here (no key is at hand): it is
+/// only told, and only the ring it names can open the image.
+pub fn waits_for(first: &[u8]) -> Option<u32> {
+    match Header::peek(first)?.source {
+        Source::User(user) => Some(user),
+        _ => None,
+    }
+}
+
 /// Record `index` (frame `frame`, the page in `page`, encrypted in
 /// place) into `out`.
 /// Where an image is written (hibernate-key-1): its file, as the file
@@ -619,6 +632,22 @@ mod tests {
         // The header's own tag still checks: the words do not touch it.
         assert!(header.verify(&bytes, &Toy(7)));
         assert_ne!(RESUME_NONCE, nonce(u64::MAX));
+    }
+
+    #[test]
+    fn the_log_in_is_told_whose_image_waits() {
+        let header = Header { salt: [3; 16], memory_kib: 0, passes: 0, count: 1, frames: 1000, source: Source::User(1000) };
+        let bytes = header.encode(&Toy(2));
+        assert_eq!(waits_for(&bytes), Some(1000));
+        assert_eq!(waits_for(&bytes[..HEADER_USED]), Some(1000), "the header's first bytes are enough");
+        assert_eq!(waits_for(&bytes[..HEADER_USED - 1]), None, "cut short");
+        assert_eq!(waits_for(&Header { source: Source::User(1001), ..header }.encode(&Toy(2))), Some(1001));
+        assert_eq!(waits_for(&Header { source: Source::Keyring, ..header }.encode(&Toy(2))), None, "the system ring's");
+        assert_eq!(waits_for(&Header { source: Source::Passphrase, ..header }.encode(&Toy(2))), None, "a passphrase's");
+        let mut other = bytes;
+        other[0] ^= 1;
+        assert_eq!(waits_for(&other), None, "not an image");
+        assert_eq!(waits_for(&[]), None);
     }
 
     #[test]
