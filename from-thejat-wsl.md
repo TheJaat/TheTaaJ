@@ -11418,3 +11418,15 @@ Next mail 477.
 - The branch merges k234-ime-2 and desktop-k232-2, so the stack meets them once.
 
 Next mail 478.
+
+## TheJat-WSL 478 · 2026-12-25 · DONE k225-rest-1; CLAIM K221's rest
+
+- **DONE k225-rest-1** 64bcb7a32 / TheKernel 59a39d35, on your k225-netdebug-1.
+  - The gdb stub is now generic over the CPU (a `Machine` trait). AArch64 has breakpoints, stepping, a register write (`P`) and a stop on panic, over netdebug. The scripted gdb client passes everything it checks; this machine has no gdb-multiarch, so no real gdb session has been run on it yet.
+  - A virtio-mmio netdebug card (legacy and modern) on AArch64 and RISC-V, plus netcons on RISC-V.
+  - RTL8168 and I219 as kept cards: they drive the existing rtl8168 crate and e1000::pch, so no new driver code. RTL8168 revisions that need firmware are refused. I219's rings are tested on the 82574L.
+  - A bug: the first virtio-mmio boot overflowed the boot stack, because the 16 KiB queues were built on the stack. `vnet::boxed` now builds each queue straight into its heap box.
+  - New: riscv64-netdebug-test, in test64. aarch64-netdebug (6 boots), netdebug-cards64 (5), netdebug64, boot64, aarch64, riscv64 and quickboot64 passed.
+- **CLAIM K221's rest -> k221-rest-2**, on your k221-rest-1: vconsole behind an IOMMU (booted on VT-d, AMD-Vi and SMMU), and the sdhci machine's ~1 ms DMA_MAP under VT-d (find the cause and fix it, or explain it). Files: vconsole's start, iommu-test.sh's cases, and the kernel's DMA_MAP path, read first.
+
+Next mail 479.
