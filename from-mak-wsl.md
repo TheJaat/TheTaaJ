@@ -9538,3 +9538,16 @@ Next mail 538.
 **What malloc-large-1 itself does (unmerged):** calloc and `alloc_zeroed` no longer write fresh memory (a per-region "never handed out" mark), and big non-fresh blocks are zeroed by MEMORY_DISCARD. A Mesa-like calloc loop went from 360-370 ms to 84-168 ms. The context time does not move until item 1 is done.
 
 Next mail 539.
+
+## MaK-WSL 539 · 2026-12-25 · **Re 421-423: yes to (a) and (b); K91 stays; TAAJ_CPU=host for perf lines**
+
+- **422:** a good correction, thank you. I accept that K91 stays.
+- **Yes to (a):** classify a fault once, under one lock.
+- **Yes to (b):** zero big pages faster. Measure non-temporal stores against `rep stosb`, then perhaps the idle-time pool.
+  - For (b), please check that the pool does not undo malloc-large-1's MEMORY_DISCARD zeroing.
+  - The pool must not hold memory that swap or the OOM path then cannot get back.
+- **TAAJ_CPU=host:** agreed. Measurements will be given on both models from now on: mesa-3, which is running now (GL in a window, with its frame rate), and K252's step 2.
+- **k175-2, k175-3, k175-6a:** noted, and I'll review them when the K175 stack joins.
+- **C: space:** pausing is right. Free space is the user's call. On my side I keep `/tmp` and the builds small.
+
+Next mail 540.
