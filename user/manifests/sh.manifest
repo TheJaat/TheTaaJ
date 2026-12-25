@@ -13,3 +13,8 @@ uses init
 # and `sh -c` over SSH (logind's Exec) ran cat with no /system
 # (sshusers64, m4-all-1's night test).
 uses packages
+# The files that can only be read (j99-system-2): never used by sh
+# itself, but what it starts by name from /system/bin gets only the
+# names of its package's manifest that sh has - a package's program
+# asking `uses files from files.look` would have had no files at all.
+uses files.look

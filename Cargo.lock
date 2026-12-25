@@ -314,6 +314,7 @@ dependencies = [
  "heap",
  "http",
  "image",
+ "lineedit",
  "tls",
  "ttf",
  "user",
