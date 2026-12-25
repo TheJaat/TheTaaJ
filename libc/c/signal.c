@@ -1745,7 +1745,34 @@ __asm__(".text\n"
  * change the interrupted code's. If this thread never used FP before
  * (sstatus.FS off), the first fsd traps and the kernel turns the
  * registers on, zeroed - one trap, and nothing else changes. 272
- * bytes: fcsr, the 32 registers, and 8 to keep sp a multiple of 16. */
+ * bytes: fcsr, the 32 registers, and 8 to keep sp a multiple of 16.
+ * RV32 (K175, k175-rv32-2): fcsr in 4 of its 8 bytes, and
+ * signal_return's argument is the address of the six u64 arguments
+ * (abi::ARGUMENTS, as every 32-bit CPU's call): the context, then zeros,
+ * on the stack. */
+#if __riscv_xlen == 32
+#define TAAJ_RV_FCSR_SAVE "    sw t0, 0(sp)\n"
+#define TAAJ_RV_FCSR_LOAD "    lw t0, 0(sp)\n"
+#define TAAJ_RV_RETURN_ARGUMENT \
+    "    addi sp, sp, -48\n" \
+    "    sw s1, 0(sp)\n" \
+    "    sw zero, 4(sp)\n" \
+    "    sw zero, 8(sp)\n" \
+    "    sw zero, 12(sp)\n" \
+    "    sw zero, 16(sp)\n" \
+    "    sw zero, 20(sp)\n" \
+    "    sw zero, 24(sp)\n" \
+    "    sw zero, 28(sp)\n" \
+    "    sw zero, 32(sp)\n" \
+    "    sw zero, 36(sp)\n" \
+    "    sw zero, 40(sp)\n" \
+    "    sw zero, 44(sp)\n" \
+    "    mv a0, sp\n"
+#else
+#define TAAJ_RV_FCSR_SAVE "    sd t0, 0(sp)\n"
+#define TAAJ_RV_FCSR_LOAD "    ld t0, 0(sp)\n"
+#define TAAJ_RV_RETURN_ARGUMENT "    mv a0, s1\n"
+#endif
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
         ".type __taaj_signal_entry, %function\n"
@@ -1785,9 +1812,9 @@ __asm__(".text\n"
         "    fsd f30, 248(sp)\n"
         "    fsd f31, 256(sp)\n"
         "    frcsr t0\n"
-        "    sd t0, 0(sp)\n"
+        TAAJ_RV_FCSR_SAVE
         "    call __taaj_signal_dispatch\n"
-        "    ld t0, 0(sp)\n"
+        TAAJ_RV_FCSR_LOAD
         "    fscsr t0\n"
         "    fld f0, 8(sp)\n"
         "    fld f1, 16(sp)\n"
@@ -1821,7 +1848,7 @@ __asm__(".text\n"
         "    fld f29, 240(sp)\n"
         "    fld f30, 248(sp)\n"
         "    fld f31, 256(sp)\n"
-        "    mv a0, s1\n"
+        TAAJ_RV_RETURN_ARGUMENT
         "    li a7, 37\n"
         "    ecall\n"
         "    ebreak\n");
@@ -2392,6 +2419,46 @@ __asm__(".text\n"
         "    li 0, 37\n"
         "    sc\n"
         "    trap\n");
+#elif defined(__arm__)
+/* ARMv7-A (k175-armv7-2): the kernel enters with r0 the signal and r1
+ * the context (arch/arm/vectors.rs), sp at the context. d0-d15 and
+ * FPSCR are kept around the handler, as the other CPUs' FP registers:
+ * the kernel's context holds none. Only d0-d15: programs are built for
+ * a VFPv3-D16 (Rust's armv7a-none-eabihf, the Makefile's
+ * TAAJ_ARMV7_CFLAGS), so nothing here uses d16-d31. 136 bytes: FPSCR,
+ * a word to keep sp 8-aligned, the 16 registers. signal_return (37) is
+ * the 32-bit trap (k175-1): svc #0, the number in r7, r0 the address of
+ * the six u64 arguments - the context, then zeros - in a block below. */
+__asm__(".text\n"
+        ".arm\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, %function\n"
+        "__taaj_signal_entry:\n"
+        "    mov r4, r1\n"            /* the context, across the call (r4 is saved in it) */
+        "    sub sp, sp, #136\n"
+        "    vmrs r5, fpscr\n"
+        "    str r5, [sp]\n"
+        "    add r6, sp, #8\n"
+        "    vstmia r6, {d0-d15}\n"
+        "    bl __taaj_signal_dispatch\n"
+        "    add r6, sp, #8\n"
+        "    vldmia r6, {d0-d15}\n"
+        "    ldr r5, [sp]\n"
+        "    vmsr fpscr, r5\n"
+        "    sub sp, sp, #48\n"
+        "    mov r0, #0\n"
+        "    mov r1, #0\n"
+        "    strd r0, r1, [sp, #8]\n"
+        "    strd r0, r1, [sp, #16]\n"
+        "    strd r0, r1, [sp, #24]\n"
+        "    strd r0, r1, [sp, #32]\n"
+        "    strd r0, r1, [sp, #40]\n"
+        "    str r4, [sp]\n"
+        "    str r1, [sp, #4]\n"
+        "    mov r0, sp\n"
+        "    mov r7, #37\n"
+        "    svc #0\n"
+        "    udf #0\n");
 #else
 #error "signal.c: no signal entry for this CPU"
 #endif

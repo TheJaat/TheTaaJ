@@ -181,6 +181,63 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     u64::from(high) << 32 | u64::from(low)
 }
 
+/// The raw system call with six arguments, on ARMv7-A (K175, k175-1's
+/// convention, k175-armv7-1's kernel): `svc #0`, the number in r7, r0
+/// the address of the six u64 arguments in a block (abi::Arguments, as
+/// i686's), the answer in r1:r0. The kernel returns every register but
+/// r0 and r1 as it found it (arch/arm/vectors.rs).
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("svc #0",
+             in("r7") number as u32,
+             inlateout("r0") block.as_ptr() => low,
+             lateout("r1") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// The raw system call with six arguments, on RISC-V 32 (K175, k175-1's
+/// convention, k175-rv32-1's kernel): `ecall`, the number in a7, a0 the
+/// address of the six u64 arguments in a block (abi::Arguments, as
+/// i686's and ARMv7's), the answer in a1:a0. The kernel returns every
+/// register but a0 and a1 as it found it (arch/riscv64/traps.rs).
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("ecall",
+             in("a7") number as u32,
+             inlateout("a0") block.as_ptr() => low,
+             lateout("a1") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// RV32's 64-bit atomics (K175: "RV32 with locks"): the programs'
+/// target says `max-atomic-width` 64, so every `AtomicU64` operation is
+/// a call to LLVM's `__atomic_*_8`, defined here over a table of
+/// spinlocks (abi::atomic64) - one per program, as its memory is; a
+/// program's threads share it. No interrupts to mask in user mode: a
+/// thread switched out holding a lock only makes the others spin until
+/// it runs again.
+#[cfg(target_arch = "riscv32")]
+mod atomic64 {
+    static LOCKS: abi::atomic64::Table = abi::atomic64::Table::new();
+    abi::atomic64_libcalls!(LOCKS, ());
+}
+
 /// The raw system call with six arguments, on PowerPC64 (K171,
 /// k171-1; no kernel for it yet, so this is the convention it will
 /// keep): `sc`, the number in r0 and the arguments in r3 to r8, the

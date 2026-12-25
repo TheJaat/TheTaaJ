@@ -46,18 +46,28 @@ pub struct Statvfs {
 
 // sys/statvfs.h's layout (clang's for each target, k175-6b): two
 // unsigned longs, six 64-bit counts, three unsigned longs - 88 bytes on
-// the 64-bit machines, 68 on i686 (its counts 4-aligned).
+// the 64-bit machines, 68 on i686 (its counts 4-aligned), 72 on ARMv7
+// and RV32 (k175-armv7-2, k175-rv32-2: their counts 8-aligned, the
+// structure padded to 8).
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     core::mem::offset_of!(Statvfs, f_blocks) == 16
         && core::mem::offset_of!(Statvfs, f_fsid) == 64
         && core::mem::size_of::<Statvfs>() == 88
 );
-#[cfg(target_pointer_width = "32")]
+#[cfg(target_arch = "x86")]
 const _: () = assert!(
     core::mem::offset_of!(Statvfs, f_blocks) == 8
         && core::mem::offset_of!(Statvfs, f_fsid) == 56
         && core::mem::size_of::<Statvfs>() == 68
+);
+// RV32 and ARMv7 (k175-rv32-2): the counts 8-aligned, so 4 bytes of tail
+// after the last unsigned long - 72 (clang's for riscv32 and armv7a).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+const _: () = assert!(
+    core::mem::offset_of!(Statvfs, f_blocks) == 8
+        && core::mem::offset_of!(Statvfs, f_fsid) == 56
+        && core::mem::size_of::<Statvfs>() == 72
 );
 
 /// `ST_RDONLY`: the file system cannot be changed through this name.

@@ -402,8 +402,9 @@ static int read_decimal(const char *text, struct hex *h, int *huge, struct big *
 #if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_PRECISION 64
 #define LONG_DOUBLE_LOWEST (-16445L)
-#elif __LDBL_MANT_DIG__ == 53
-/* PowerPC64 (k171-2): long double is double. */
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+/* PowerPC64 (k171-2) and ARMv7 (k175-armv7-2): long double is double -
+ * strtod's limits. */
 #define LONG_DOUBLE_PRECISION 53
 #define LONG_DOUBLE_LOWEST (-1074L)
 #else
@@ -534,8 +535,9 @@ float (fabsf)(float x)
  * byte 15 - of byte 0 on a big-endian CPU (s390x, K172). */
 #if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_SIGN_BYTE 9
-#elif __LDBL_MANT_DIG__ == 53 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-/* PowerPC64 little-endian (k171-2): a double's 8 bytes. */
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+/* PowerPC64 little-endian (k171-2) and ARMv7 (k175-armv7-2): a
+ * double's 8 bytes. */
 #define LONG_DOUBLE_SIGN_BYTE 7
 #elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 #define LONG_DOUBLE_SIGN_BYTE 0

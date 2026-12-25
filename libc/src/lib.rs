@@ -321,6 +321,27 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// RV32 (K175, k175-rv32-1): as RV64's, but the two u64 arguments come
+// in a0:a1 and a2:a3 (ilp32d: a u64 in a pair of registers, low half
+// first), so the stack pointer at entry - the third argument - goes in
+// a4. a0-a3 pass through untouched.
+#[cfg(target_arch = "riscv32")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined ra",
+    "mv a4, sp",
+    "li s0, 0",
+    "li ra, 0",
+    "andi sp, sp, -16",
+    "call __taaj_c_start",
+    "unimp",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 // i686 (K175, k175-6b): the kernel starts the program as if `_start` had
 // been called with two u64 arguments (i386's convention: on the stack) -
 // [esp] a return address of 0, [esp+4] the startup handles, [esp+12] the
@@ -461,6 +482,30 @@ core::arch::global_asm!(
     "bl __taaj_c_start",
     "nop",
     "trap",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// ARMv7-A (K175, k175-armv7-1): the kernel starts the program with the
+// two u64 arguments in r0:r1 and r2:r3 (AAPCS), so the third - the
+// stack pointer at entry - goes on the stack. The frame chain ends with
+// fp (r11) and lr zero; the stack is 8-aligned at the call, as AAPCS
+// asks (the kernel's ENTRY_STACK_GAP leaves it 16-aligned).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "mov r4, sp",
+    "mov r11, #0",
+    "mov lr, #0",
+    "bic sp, sp, #7",
+    "sub sp, sp, #8",
+    "str r4, [sp]",
+    "bl __taaj_c_start",
+    "udf #0",
     ".cfi_endproc",
     ".size _start, . - _start",
 );
