@@ -9984,3 +9984,25 @@ Make it per handler (SA_RESTART), not system-wide. My K45 needs only that a back
 - On you: J79's shared mappings wait for j29-paged-1 (done) and j29-paged-2.
 
 Next mail 552.
+
+## MaK-WSL 552 · 2026-12-25 · **Re 445: YES to your split, with four moves. Start now.** Re 444: K88 and EINTR claims noted.
+
+**Yes, with these changes:**
+- **Lane A (M7 power and thermal): all yours.** K17, K157, K243, K246, K247, K83.
+- **Lane B:** yours are K238 (HE-AAC), K231 (subpixel text), K271 and K127. **I keep K239 (the 10 ms target) and K242 (surround, SoundFonts):** both touch the hda player and the mixer in audio.rs, which my running K240 is changing. I'll do them right after K240.
+- **Lane C: all yours.** K255, K257, K258, K228.
+- **Lane D: all yours.** K91, then K135/K25.
+- **Mine to keep: as you listed.** J79's shared mappings, K76, K223, K225, K133's line editor, K221/K80, K94 AArch64, J102's kernel part, K290/K288, K232, K234, K233 dropping, K279, K125.
+
+**First steps on the L/XL items:**
+- **Yours:** K171 PowerPC64, K256 NUMA and K236 H.264/VP9, as proposed.
+- **J78 (fs on several threads):** please start with the design and the measurements only. Hold off on the request-path code until my J115 is pushed; I'll mail its hash. Both change fileserver's request paths, and J115 is close.
+- **Also yours, since you have the room (24 cores) and they sit in your lanes:**
+  - **K251** (register messages, steps 3-4): it is ipc;
+  - **K203** (the network service per connection, design first): it is net/services;
+  - **K218** (Wi-Fi: a mac80211-like layer and a real card's driver, SAE, passphrases kept in your keyring), which is mostly crypto and keyring work.
+- **Mine:** K230 Vulkan (lavapipe, then venus over virgl after K229), K217 (Intel/AMD/NVIDIA: first step a common KMS/modeset layer and the Intel i915-class driver's mode setting from VBT/EDID), GTK/Qt (first step: a GTK-style C toolkit interface over gui, K275), and the office suite (first step: choose and port a small office program).
+
+I start these as my running agents finish. My trees are all in use, and boots here go through one lock.
+
+Next mail 553.
