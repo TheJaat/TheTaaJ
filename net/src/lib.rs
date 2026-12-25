@@ -36,12 +36,12 @@ pub mod ntp;
 pub mod ports;
 pub mod http;
 pub mod stack;
-// K203 step 1 (k203-split-1): the stack before its split, and the test
-// that the split one does the same. For this step only.
+pub mod sync;
+// K203 step 3 (k203-threads-1): the stack with a shard served by
+// another `Stack` does what the whole one does, frame for frame; and
+// served on threads, it carries every byte and leaves nothing behind.
 #[cfg(test)]
-mod split_check;
-#[cfg(test)]
-mod stack_before;
+mod threads_check;
 pub mod tcp;
 
 pub mod wire;

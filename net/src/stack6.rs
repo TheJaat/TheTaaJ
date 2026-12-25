@@ -109,7 +109,8 @@ impl Stack {
     /// checked, then routers asked for (`tick` does the rest).
     pub fn enable_ipv6(&mut self, on: usize, now: u64) {
         let Some(mac) = self.tables.interfaces.get(on).map(|config| config.mac) else { return };
-        let six = &mut self.tables_mut().six[on];
+        let mut tables = self.tables_mut();
+        let six = &mut tables.six[on];
         if six.enabled {
             return;
         }
@@ -122,7 +123,8 @@ impl Stack {
     /// another card in its place), its groups' generation moved on so
     /// that the card is told them again.
     pub(super) fn reset6(&mut self, on: usize) {
-        let Some(six) = self.tables_mut().six.get_mut(on) else { return };
+        let mut tables = self.tables_mut();
+        let Some(six) = tables.six.get_mut(on) else { return };
         let generation = six.generation.wrapping_add(1);
         *six = Six::default();
         six.generation = generation;
@@ -275,6 +277,12 @@ impl Stack {
         }
         // The packet as it says it is, for an answer that quotes it.
         let packet = &packet[..ipv6::HEADER + usize::from(u16::from_be_bytes([packet[4], packet[5]]))];
+        // For a connection another thread serves (K203 step 3).
+        if header.next == ipv6::NEXT_TCP && !to_group && !tentative {
+            if let Some(s) = self.away(Ip::V6(header.source), payload) {
+                return Received::Passed(s);
+            }
+        }
         match header.next {
             ipv6::NEXT_ICMP => {
                 let message = match icmpv6::parse(header.source, header.destination, payload) {
@@ -403,7 +411,8 @@ impl Stack {
 
     /// An address someone else on the wire has: given up.
     fn duplicate(&mut self, on: usize, n: usize) {
-        let six = &mut self.tables_mut().six[on];
+        let mut tables = self.tables_mut();
+        let six = &mut tables.six[on];
         six.addresses[n].state = State6::Duplicate;
         six.generation = six.generation.wrapping_add(1);
     }
@@ -417,7 +426,8 @@ impl Stack {
             self.learn(Ip::V6(router), mac, true, on, now, wire);
         }
         let card = self.tables.interfaces[on].mac;
-        let six = &mut self.tables_mut().six[on];
+        let mut tables = self.tables_mut();
+        let six = &mut tables.six[on];
         six.next_solicit = None;
         six.router = (advert.lifetime != 0).then(|| (router, now + u64::from(advert.lifetime) * 1000));
         if advert.hop_limit != 0 {
@@ -499,7 +509,8 @@ impl Stack {
                         self.tables_mut().six[on].addresses[n].state = State6::Tentative { next: now + DAD_WAIT_MS, sent: true };
                     }
                     State6::Tentative { next, sent: true } if now >= next => {
-                        let six = &mut self.tables_mut().six[on];
+                        let mut tables = self.tables_mut();
+                        let six = &mut tables.six[on];
                         six.addresses[n].state = State6::Preferred;
                         six.generation = six.generation.wrapping_add(1);
                         // The link-local address kept: routers asked for.
@@ -511,16 +522,21 @@ impl Stack {
                 }
             }
             if self.tables.six[on].next_solicit.is_some_and(|time| now >= time) {
-                let six = &mut self.tables_mut().six[on];
-                six.solicits += 1;
-                six.next_solicit = (six.solicits < SOLICITS_MAX).then_some(now + SOLICIT_WAIT_MS);
-                if let Some(source) = six.link_local() {
+                let source = {
+                    let mut tables = self.tables_mut();
+                    let six = &mut tables.six[on];
+                    six.solicits += 1;
+                    six.next_solicit = (six.solicits < SOLICITS_MAX).then_some(now + SOLICIT_WAIT_MS);
+                    six.link_local()
+                };
+                if let Some(source) = source {
                     let mac = self.tables.interfaces[on].mac;
                     let length = ndp::write_router_solicit(&mut self.frame.out[INNER6_AT + icmpv6::HEADER..], Some(mac));
                     self.put6(on, Ipv6::ALL_ROUTERS.multicast_mac(), source, Ipv6::ALL_ROUTERS, icmpv6::ROUTER_SOLICIT, [0; 4], length, wire);
                 }
             }
-            let six = &mut self.tables_mut().six[on];
+            let mut tables = self.tables_mut();
+            let six = &mut tables.six[on];
             let before = six.addresses.len();
             six.addresses.retain(|a| a.until.is_none_or(|until| now < until));
             if six.addresses.len() != before {
