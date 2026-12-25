@@ -119,6 +119,9 @@ struct Entry<H> {
     handle: H,
     /// When it was last given out, by the cache's clock.
     used: u64,
+    /// The bytes it counts against CACHE_MAX: its length, but none for
+    /// a paged object (`insert_paged`).
+    counted: u64,
 }
 
 pub struct MapCache<H> {
@@ -179,17 +182,31 @@ impl<H: Copy> MapCache<H> {
     /// could never fit, or if a copy of the same bytes is kept already.
     #[must_use]
     pub fn insert(&mut self, key: Key, file_bytes: u64, handle: H) -> Vec<H> {
-        if key.length > CACHE_MAX || self.entries.iter().any(|entry| entry.key == key) {
+        let counted = key.length;
+        self.keep(key, file_bytes, handle, counted)
+    }
+
+    /// `insert`, for a paged object (protocol::MAP_PAGED, J29 part 2):
+    /// counted as no bytes - its pages are read as they are touched, and
+    /// given back by the kernel when memory is short (they are clean),
+    /// not the service's memory - but one of ENTRIES_MAX.
+    #[must_use]
+    pub fn insert_paged(&mut self, key: Key, file_bytes: u64, handle: H) -> Vec<H> {
+        self.keep(key, file_bytes, handle, 0)
+    }
+
+    fn keep(&mut self, key: Key, file_bytes: u64, handle: H, counted: u64) -> Vec<H> {
+        if counted > CACHE_MAX || self.entries.iter().any(|entry| entry.key == key) {
             return alloc::vec![handle];
         }
         let mut gone = Vec::new();
-        while !self.entries.is_empty() && (self.entries.len() >= ENTRIES_MAX || self.bytes + key.length > CACHE_MAX) {
+        while !self.entries.is_empty() && (self.entries.len() >= ENTRIES_MAX || self.bytes + counted > CACHE_MAX) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, entry)| entry.used).map_or(0, |(index, _)| index);
             gone.push(self.remove(oldest));
         }
         self.clock += 1;
-        self.bytes += key.length;
-        self.entries.push(Entry { key, file_bytes, handle, used: self.clock });
+        self.bytes += counted;
+        self.entries.push(Entry { key, file_bytes, handle, used: self.clock, counted });
         gone
     }
 
@@ -222,7 +239,7 @@ impl<H: Copy> MapCache<H> {
 
     fn remove(&mut self, index: usize) -> H {
         let entry = self.entries.swap_remove(index);
-        self.bytes -= entry.key.length;
+        self.bytes -= entry.counted;
         entry.handle
     }
 }
@@ -307,6 +324,24 @@ mod tests {
             assert_eq!(gone.len(), usize::from(n >= ENTRIES_MAX as u32));
         }
         assert_eq!(many.len(), ENTRIES_MAX);
+    }
+
+    #[test]
+    fn a_paged_object_counts_no_bytes_but_is_one_of_the_entries() {
+        let mut cache = MapCache::new();
+        assert!(cache.insert(key("small", CACHE_MAX), 1, 1u32).is_empty());
+        assert!(cache.insert_paged(key("big", 64 * CACHE_MAX), 1, 2).is_empty(), "far past CACHE_MAX: kept");
+        assert_eq!((cache.len(), cache.bytes()), (2, CACHE_MAX));
+        assert_eq!(cache.find(&key("big", 64 * CACHE_MAX)), Some((2, 1)));
+        assert_eq!(cache.insert_paged(key("big", 64 * CACHE_MAX), 1, 3), [3], "kept already");
+        assert_eq!(cache.forget(&[Change::new(What::Changed, "big")]), [2]);
+        assert_eq!((cache.len(), cache.bytes()), (1, CACHE_MAX), "nothing taken off the copies' count");
+        let mut many = MapCache::new();
+        for n in 0..ENTRIES_MAX as u32 + 2 {
+            let gone = many.insert_paged(key(&alloc::format!("p{n}"), 1 << 30), 1, n);
+            assert_eq!(gone.len(), usize::from(n >= ENTRIES_MAX as u32));
+        }
+        assert_eq!((many.len(), many.bytes()), (ENTRIES_MAX, 0));
     }
 
     #[test]
