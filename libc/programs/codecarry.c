@@ -1,8 +1,9 @@
 /* codecarry - a carried name (k261-cargo-1, the user's choice for cargo:
  * it carries build-code without using it, and hands it only to the rustc
- * processes it starts). In /bin, signed, linked with libc.so; its
- * manifest says `carries build-code`, as cargo's does, so the shell gives
- * it `carried.build-code` - which the registry never answers a lookup of.
+ * processes it starts). Signed, linked with libc.so, put in /bin as
+ * /bin/cargo (k261-cargo-2: cargo's manifest, `carries build-code` - no
+ * test program's manifest carries it), so the shell gives it
+ * `carried.build-code` - which the registry never answers a lookup of.
  *
  *   codecarry           its own dlopen of /target/libunsigned.so fails,
  *                       errno EPERM: the carrier cannot use what it
@@ -11,7 +12,8 @@
  *                       build-code goes to, so started without it (the
  *                       way a build script is) - and /bin/rustc, a signed
  *                       copy of codecheck at the one path build-code is
- *                       handed to, which loads the library with it.
+ *                       handed to, which loads the library with it - and
+ *                       starts a child of its own, given none.
  *   codecarry unsigned  the same, /bin/rustc no longer as /bin/signed
  *                       says (the test changed it): it is started
  *                       `deny` and must be refused too - the signature,
@@ -40,10 +42,11 @@ static void check(int good, const char *what)
 }
 
 /* Runs `path` with `mode` (NULL for codecheck's allowed run): its exit
- * status, or -1. */
+ * status, or -1. Its name (argv[0]) is the file's, "rustc" for
+ * /bin/rustc - the registry's log names each namespace by it. */
 static int run(const char *path, const char *mode)
 {
-    char *words[] = {"codecheck", (char *)mode, NULL};
+    char *words[] = {strrchr(path, '/') + 1, (char *)mode, NULL};
     pid_t child;
     int error = posix_spawn(&child, path, NULL, NULL, words, environ);
     if (error != 0) {

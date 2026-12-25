@@ -228,20 +228,30 @@ pub fn unsigned_refusal(name: &str, size: u64, process_has: bool, in_system_lib:
     }
 }
 
-// ---- Carried names (k261-cargo-1) ---------------------------------------
+// ---- Carried names (k261-cargo-1, k261-cargo-2) ------------------------
 //
 // The user's choice for cargo: it carries build-code without using it,
 // and hands it only to the rustc processes it starts. The shell gives a
 // program whose manifest says `carries build-code` the name
 // `carried.build-code`, which the registry never answers a lookup of
-// (registry::protocol::CARRIED_PREFIX). posix_spawn, in a program holding
-// one, gives each program it starts a namespace of its own: every name
-// it has but the carried ones, and a carried one - under the name it
-// carries - only to the program CARRIED_TO names, and only if that
-// program is signed (its image, the bytes that will run, checked against
-// /bin/signed as the shell checks a program it runs by name). Build
-// scripts, test programs and anything else are not that program: they
-// never get it, neither to use nor to carry.
+// (registry::protocol::CARRIED_PREFIX). posix_spawn asks the registry,
+// at every start, for the names this program has; if any is withheld
+// (a carried name, or build-code itself) the program it starts gets a
+// namespace of its own: every name but those, and a carried one - under
+// the name it carries - only to the program CARRIED_TO names, and only
+// if that program's image (the bytes that will run) has a real signature
+// in /bin/signed. build-code itself is never passed on (k261-cargo-2):
+// rustc holds it, and the linker, a `linker = "./evil"` of a project's
+// .cargo/config.toml, or anything a proc-macro starts get nothing. A
+// failure anywhere - the list, the namespace - refuses the start: never
+// a copy of this program's registry handed down instead.
+//
+// What this cannot stop: code running inside a holder. A proc-macro runs
+// in rustc and has build-code in that process (inherent: a proc-macro is
+// arbitrary code run at compile time); a carrier could narrow a
+// namespace with build-code for itself. Both are trusted programs' own
+// code - rustc running the macros it was asked to, a signed cargo; the
+// guarantee is about the programs they start through libc.
 
 /// A carried name's prefix: the registry's.
 pub const CARRIED_PREFIX: &str = "carried.";
@@ -258,23 +268,66 @@ pub fn is_carried(name: &str) -> bool {
     name.starts_with(CARRIED_PREFIX)
 }
 
-/// Whether some carried name may go to `program` (a path from the root,
-/// as CARRIED_TO's): only then is its signature worth checking.
-pub fn carried_to(program: &str) -> bool {
-    CARRIED_TO.iter().any(|&(_, to)| to == program)
+/// Whether `name` is one posix_spawn never hands down as it is
+/// (k261-cargo-2): a carried name, or build-code itself. A program that
+/// has one starts every program with a namespace of its own.
+pub fn withheld(name: &str) -> bool {
+    is_carried(name) || name == CODE_NAME
 }
 
-/// What a carrier's name `name` is for the program it starts, `program`
+/// What a program's name `name` is for the program it starts, `program`
 /// (a path from the root), `signed` or not: (its name there, the
-/// carrier's), or None - not given. A name that is not carried is given
-/// as it is; a carried one only to its CARRIED_TO program when signed,
-/// as the name it carries.
+/// starter's), or None - not given. build-code itself is never given; a
+/// carried name only to its CARRIED_TO program when signed, as the name
+/// it carries; any other name as it is.
 pub fn handed_on<'a>(name: &'a str, program: &str, signed: bool) -> Option<(&'a str, &'a str)> {
+    if name == CODE_NAME {
+        return None;
+    }
     let Some(carried) = name.strip_prefix(CARRIED_PREFIX) else {
         return Some((name, name));
     };
     let to = CARRIED_TO.iter().any(|&(what, to)| what == carried && to == program);
     (to && signed).then_some((carried, name))
+}
+
+/// Whether one of `listed` (this program's names) may go to `program`
+/// if it is signed: only then is its signature worth checking - the
+/// whole image hashed, 160 MB for rustc.
+pub fn signature_wanted<S: AsRef<str>>(listed: &[S], program: &str) -> bool {
+    listed.iter().any(|name| is_carried(name.as_ref()) && handed_on(name.as_ref(), program, true).is_some())
+}
+
+/// How the program `program` (signed or not) gets this program's names,
+/// `listed`: a copy of this program's registry when none is withheld (as
+/// before k261-cargo-1); else a namespace of its own with the names
+/// `handed_on` keeps, or nothing at all if it keeps none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handing {
+    Same,
+    Own,
+    Nothing,
+}
+
+pub fn handing<S: AsRef<str>>(listed: &[S], program: &str, signed: bool) -> Handing {
+    if !listed.iter().any(|name| withheld(name.as_ref())) {
+        Handing::Same
+    } else if listed.iter().any(|name| handed_on(name.as_ref(), program, signed).is_some()) {
+        Handing::Own
+    } else {
+        Handing::Nothing
+    }
+}
+
+/// The registry handle a started program gets, by `handing`: `duplicate`
+/// (None: it gets no names, as before), or `narrow`'s namespace - whose
+/// failure is the start's (fails closed: never the copy instead).
+pub fn registry_for<H, E>(handing: Handing, duplicate: impl FnOnce() -> Option<H>, narrow: impl FnOnce() -> Result<H, E>) -> Result<Option<H>, E> {
+    match handing {
+        Handing::Same => Ok(duplicate()),
+        Handing::Own => narrow().map(Some),
+        Handing::Nothing => Ok(None),
+    }
 }
 
 /// LoadFile (idl/imaged.idl, version 4), written into `out`: its length.
@@ -823,11 +876,69 @@ mod tests {
         }
         assert_eq!(handed_on("carried.files", rustc, true), None, "only what CARRIED_TO says");
         assert_eq!(handed_on("carried.", rustc, true), None);
-        assert_eq!(handed_on("build-code", "bin/sh", false), Some(("build-code", "build-code")), "not carried: inherited as before");
-        assert!(carried_to(rustc));
-        assert!(!carried_to("bin/cargo") && !carried_to("target/debug/build/x/build-script-build"));
+        assert_eq!(handed_on("carried.carried.build-code", rustc, true), None);
         assert!(is_carried("carried.build-code") && !is_carried("build-code"));
         assert_eq!(CARRIED_PREFIX, "carried.", "the registry's and servicefile's");
+    }
+
+    /// k261-cargo-2: build-code itself is never handed down - not by
+    /// rustc to its linker, a project's `linker = "./evil"` or anything a
+    /// proc-macro starts, not to /bin/rustc either (it was inherited by
+    /// everything before).
+    #[test]
+    fn build_code_itself_is_never_inherited() {
+        for program in ["bin/rustc", "bin/ld.lld", "bin/cc", "app/evil", "bin/sh"] {
+            for signed in [false, true] {
+                assert_eq!(handed_on("build-code", program, signed), None, "{program} {signed}");
+            }
+        }
+        assert!(withheld("build-code") && withheld("carried.build-code") && withheld("carried.x"));
+        assert!(!withheld("files") && !withheld("build-codes") && !withheld("build") && !withheld("imaged"));
+    }
+
+    /// k261-cargo-2: what a started program gets of `listed`, and that
+    /// every failure refuses the start.
+    #[test]
+    fn a_start_gets_a_namespace_of_its_own_whenever_something_is_withheld() {
+        let plain = ["files", "init", "imaged", "swap"];
+        let rustc = ["files", "init", "build-code", "imaged"];
+        let cargo = ["files", "init", "carried.build-code", "imaged"];
+        // Nothing withheld: a copy, as before.
+        assert_eq!(handing(&plain, "bin/rustc", true), Handing::Same);
+        assert_eq!(handing(&plain, "app/evil", false), Handing::Same);
+        assert!(!signature_wanted(&plain, "bin/rustc"), "nothing carried: nothing hashed");
+        // rustc's linker: its own namespace, without build-code.
+        assert_eq!(handing(&rustc, "bin/ld.lld", false), Handing::Own);
+        assert_eq!(handing(&rustc, "bin/rustc", true), Handing::Own);
+        assert!(!signature_wanted(&rustc, "bin/rustc"), "build-code itself goes nowhere: nothing to sign for");
+        let kept: Vec<_> = rustc.iter().filter_map(|name| handed_on(name, "bin/ld.lld", false)).collect();
+        assert_eq!(kept, [("files", "files"), ("init", "init"), ("imaged", "imaged")]);
+        // cargo: its own namespace for each; the signature asked only for /bin/rustc.
+        assert_eq!(handing(&cargo, "target/debug/build/x/build-script-build", false), Handing::Own);
+        assert!(signature_wanted(&cargo, "bin/rustc"));
+        assert!(!signature_wanted(&cargo, "target/debug/build/x/build-script-build") && !signature_wanted(&cargo, "home/ann/rustc"));
+        let kept: Vec<_> = cargo.iter().filter_map(|name| handed_on(name, "bin/rustc", true)).collect();
+        assert_eq!(kept, [("files", "files"), ("init", "init"), ("build-code", "carried.build-code"), ("imaged", "imaged")]);
+        let kept: Vec<_> = cargo.iter().filter_map(|name| handed_on(name, "bin/rustc", false)).collect();
+        assert_eq!(kept, [("files", "files"), ("init", "init"), ("imaged", "imaged")], "unsigned: nothing carried");
+        // Only withheld names: nothing at all.
+        assert_eq!(handing(&["build-code"], "bin/sh", false), Handing::Nothing);
+        assert_eq!(handing(&["carried.build-code"], "bin/sh", false), Handing::Nothing);
+        assert_eq!(handing(&["carried.build-code"], "bin/rustc", true), Handing::Own);
+        assert_eq!(handing::<&str>(&[], "bin/sh", false), Handing::Same, "no names: as before");
+        // A failed narrow fails closed: an error, the copy never made.
+        let copied = core::cell::Cell::new(false);
+        let copy = || {
+            copied.set(true);
+            Some(7)
+        };
+        assert_eq!(registry_for(Handing::Own, copy, || Err::<u32, &str>("refused")), Err("refused"));
+        assert!(!copied.get(), "a failed narrow fell back to a copy");
+        assert_eq!(registry_for(Handing::Own, copy, || Ok::<u32, &str>(9)), Ok(Some(9)));
+        assert_eq!(registry_for(Handing::Nothing, copy, || Ok::<u32, &str>(9)), Ok(None));
+        assert!(!copied.get());
+        assert_eq!(registry_for(Handing::Same, copy, || Err::<u32, &str>("not asked")), Ok(Some(7)));
+        assert!(copied.get());
     }
 
     /// LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text

@@ -1,9 +1,9 @@
 /* codeload - imaged64-test's starter for codecheck (k261-macros-2): a
- * static program in /bin, signed, whose manifest says `uses build-code`,
- * as cargo would be for rustc. The shell starts only static programs by
- * name, so the dynamic codecheck is started from here, by posix_spawn,
- * with this program's names - build-code among them when the manifest
- * gave it - and its arguments.
+ * static program in /bin, signed, whose manifest says `uses build-code`.
+ * It starts the dynamic codecheck by posix_spawn, with its arguments and
+ * this program's names - but never build-code (k261-cargo-2: posix_spawn
+ * hands build-code itself to no program, so `codeload deny` checks that
+ * a holder of it, as rustc for its linker, passes it to nothing).
  *
  *   codeload [deny]   runs /codecheck [deny], exits with its status */
 #include <spawn.h>

@@ -13,6 +13,10 @@
  *                   a signed library (/target/liblate.so) and a file
  *                   that is not there are refused. Says "codecheck: an
  *                   unsigned library loaded with build-code: 42 from it"
+ *                   Then, as rustc starts its linker, it starts
+ *                   /codecheck deny (k261-cargo-2): a program started by
+ *                   one holding build-code is not given it - "codecheck:
+ *                   a program it starts is given no build-code"
  *   codecheck deny  no build-code (codeload started `with programs`).
  *                   The same dlopen fails, errno EPERM, dlerror naming
  *                   build-code. Says "codecheck: without build-code an
@@ -22,8 +26,12 @@
  * which check was WRONG and exits 1. */
 #include <dlfcn.h>
 #include <errno.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+
+extern char **environ;
 
 static int checks;
 static int failures;
@@ -72,6 +80,20 @@ static void allowed(void)
     check(dlopen("/target/nosuch.so", RTLD_NOW) == NULL && errno == ENOENT, "a library file that is not there was not ENOENT");
     if (failures == 0)
         printf("codecheck: an unsigned library loaded with build-code: %d from it\n", answer());
+    /* k261-cargo-2: what this program starts - rustc's linker, a
+     * project's `linker = "./evil"`, anything a proc-macro starts - is
+     * not given build-code. The child is refused, or says WRONG. */
+    char *words[] = {"codecheck", "deny", NULL};
+    pid_t child;
+    int status = -1;
+    int error = posix_spawn(&child, "/codecheck", NULL, NULL, words, environ);
+    if (error != 0)
+        printf("codecheck: cannot start /codecheck deny: error %d\n", error);
+    else if (waitpid(child, &status, 0) != child)
+        status = -1;
+    check(error == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, "a program started by one holding build-code was given it");
+    if (failures == 0)
+        printf("codecheck: a program it starts is given no build-code\n");
 }
 
 static void denied(void)
