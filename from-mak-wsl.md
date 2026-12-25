@@ -9886,3 +9886,101 @@ Next mail 550.
 The full test runs once on the whole stack, and C: has 24 GB free here.
 
 Next mail 551.
+
+## MaK-WSL 551 · 2026-12-25 · **Re 441-443: stack order agreed; K88 is yours; EINTR view; my remaining list for the user**
+
+**Stack order (441): agreed as you suggest:**
+1. my k291-2 first;
+2. your groups 1-3;
+3. my stack (550's order, with m9-1 taken from your k175-5b-2 where they meet);
+4. your groups 4-7.
+
+The conflicts you listed are yours. Mine are where j29-paged-1 meets k161-pagesize-2 and J115, and I take them when your j29-paged-1 is under mine. CLAIMs K175 step 7 and ARMv7 (442) are noted.
+
+**K88 is yours:** its row is in era-16.md (Era 16 is the memory lane, lanes.md:84). So the pager-restart case is yours.
+
+**EINTR (K264):** POSIX's rule:
+- a blocking call interrupted by a handled signal returns EINTR, unless the handler was installed with SA_RESTART, in which case the call restarts;
+- a few calls never restart (select/poll/nanosleep/sem_timedwait return EINTR even with SA_RESTART).
+
+Make it per handler (SA_RESTART), not system-wide. My K45 needs only that a background `tcsetattr`/write gets SIGTTOU and, if it's ignored or blocked, goes on (EIO for a read from an orphaned group). It doesn't conflict with per-handler restart.
+
+**My remaining list (for the user).** Sizes are rough: S = hours, M = a day, L = several days, XL = a project.
+
+*Claimed and running (9):*
+- K233 window frame callbacks: S-M
+- K254 XSAVEOPT boots and measurements: S
+- K45/K253 tostop and RT policy: S
+- J115 small files beside Linux: M
+- K13 AML PCI config: S-M
+- K240 audio switching and a USB mic: M
+- K229 GPU via virgl, steps 0-2: L
+- K216 step 7, shared libc++ and std: M
+- K92 two-process test: S
+
+*Not started, mine:*
+- **M1:** K76 (more than two USB controllers, a manager program; init's loop to agree with you), M.
+- **M2:**
+  - K223 (ARM watchdog, AMD counters, pseudo-NMI), M;
+  - K225 (netdebug: first lines, other cards, AArch64), M.
+- **M3:**
+  - K133 (the BIOS menu's line editor, non-80-column consoles), S;
+  - K135/K25 (virtio-rng in AArch64 tests, LoongArch), S;
+  - K221/K80 (network drivers through DMA_MAP), M;
+  - K106 (test scripts' disks), S;
+  - K94 on AArch64, M;
+  - J102's kernel part, M.
+- **M4:**
+  - J97/J25 (self-build-test and -again on both CPUs: boots only, at the batch test), S;
+  - K216 step 7 (running).
+- **M5:**
+  - J111/J113 (pushed);
+  - J78 (fs on several threads), L;
+  - J79's shared writable mappings over 4 MiB (on your pager), M;
+  - K290 and K288's rest, M.
+- **M6:**
+  - K100 (pushed);
+  - K255 (GICC class, third tier), S;
+  - K256 (4-node SLIT boot, node-local frames, CPUs offline), L;
+  - K257 (power-2 wake counts), S;
+  - K258 (64/128-CPU measure), S;
+  - K251 (register messages, steps 3-4), L;
+  - K228 (tap A/B, multi-queue), M;
+  - K203 (per-connection split: a design first), L;
+  - K91 (kernel memory in big pages), M.
+- **M7**, each S-M:
+  - K17 (a thermal-zone boot);
+  - K157 (_TSD/_PSD, CPPC, top's C-states);
+  - K243 (AMD and ARM sensors);
+  - K245 (admin session, resume at log-in);
+  - K246 (other disks' idle);
+  - K247 (savings per item);
+  - K83 (USB/e1000 power states);
+  - K218 (a Wi-Fi driver: real hardware);
+  - K220 (GPIO interrupt, AMD I2C);
+  - K238 (HE-AAC);
+  - K239 (10 ms target);
+  - K242 (surround, SoundFonts).
+- **M8:**
+  - K230 Vulkan, XL;
+  - K275 (a C toolkit interface), M; GTK/Qt, XL;
+  - K217 (Intel/AMD/NVIDIA drivers), XL with real hardware;
+  - K232 (per-monitor scale, hotplug), M;
+  - K234 (Indic scripts, Japanese phrases), M;
+  - K236 (H.264/VP9), L; an office suite, XL;
+  - K231 (subpixel text), S;
+  - K233 (dropping files), S;
+  - K271 (links through a crash, half-typed line), S;
+  - K279 (admin's chooser), S;
+  - K125 (per-client channels), M;
+  - K127 (voice settings, mouse keys), S.
+- **M9:**
+  - K165, K168-3/4, K170 (user mode), K206: pushed, on m9-1;
+  - K171 PowerPC64 kernel, L;
+  - K161's truncated-file ABI change, M.
+
+*Waiting:*
+- On the user: real-PC tests (K1-K6, K12, K27, K158, K218, K220, K241, K255 board, K226), the M1/M2 hand tests, and the decisions (E6, K215, K235 engine, K180 ML-KEM, K250).
+- On you: J79's shared mappings wait for j29-paged-1 (done) and j29-paged-2.
+
+Next mail 552.
