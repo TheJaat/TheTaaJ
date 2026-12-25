@@ -365,8 +365,9 @@ pub extern "C" fn __taaj_c_start(startup_handles: u64, argument: u64, entry_stac
     taaj::set_startup(startup_handles, argument);
     // A write to the terminal, or a change of its settings, asks first
     // whether a job in the background may (K45's SIGTTOU) - unless this
-    // program ignores or blocks SIGTTOU, which only libc knows.
-    taaj::set_terminal_unasked(terminal::sigttou_unasked);
+    // program ignores or blocks SIGTTOU, which only libc knows; and a
+    // handler run while it was stopped ends the wait (k45-2).
+    taaj::set_terminal_hooks(terminal::sigttou_unasked, terminal::handlers_run);
     // Then the stack protector's guard (stack.rs, K26), before any of
     // C's functions - the program's or libc's own - is running.
     stack::init();

@@ -724,7 +724,9 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
     // The table is let go: a write may wait for room (see STATE).
     match open {
         Open::Output => output(bytes, after_some),
-        Open::Error | Open::Terminal => taaj::write_error(bytes).map_or_else(|_| fail(EIO), |_| count as isize),
+        // The terminal asked first where it is the screen (K45's SIGTTOU),
+        // its answer judged by libc (`terminal::goes_on`, k45-2).
+        Open::Error | Open::Terminal => written(taaj::write_error_judged(bytes, crate::terminal::goes_on), count),
         // The socket's lock let go before a broken pipe is said: a
         // SIGPIPE handler may use the socket (k264-2).
         Open::Socket(socket) => {
@@ -1461,7 +1463,18 @@ fn output(bytes: &[u8], after_some: bool) -> isize {
             Ok(()) => count,
             Err((went, error)) => crate::pipes::went_or(went, error, after_some),
         },
-        _ => taaj::write(bytes).map_or_else(|_| fail(EIO), |_| count),
+        _ => written(taaj::write_judged(bytes, crate::terminal::goes_on), count as usize),
+    }
+}
+
+/// What a write to the screen (or the log) returns: `count`, or -1 and
+/// errno - the terminal's refusal as libc says it (`terminal::refused`:
+/// EIO for an orphaned job, k45-2), EIO for a write that failed.
+fn written(result: Result<u64, taaj::Unwritten>, count: usize) -> isize {
+    match result {
+        Ok(_) => count as isize,
+        Err(taaj::Unwritten::Terminal(wait)) => fail(crate::terminal::refused(wait)),
+        Err(taaj::Unwritten::Failed(_)) => fail(EIO),
     }
 }
 

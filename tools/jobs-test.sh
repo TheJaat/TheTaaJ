@@ -10,7 +10,9 @@
 # shell, `stty tostop` (K45's SIGTTOU, k45-k253-1): a background `cat` (a
 # program of TheTaaJ's own library) and a background `sh -c 'echo ...'`
 # (C, libc) each stopped by SIGTTOU at their first write, listed
-# `stopped (wants output)`, and their output shown only after `fg`.
+# `stopped (wants output)`, and their output shown only after `fg`; and
+# (k45-2) `forever for 100 | cat pipef &`, stopped whole, and sh's own
+# child `cat`, stopped with sh, both shown only after their `fg`.
 #
 #   usage: jobs-test.sh ARCH IMAGE DISK LOG
 #
@@ -53,6 +55,12 @@ put t/jobs.sh "$HERE/jobs-script.sh"
 put t/gap.sh "$HERE/jobs-gap.sh"
 printf 'ttouword\n' > "$DISK.ttouf"
 put t/ttouf "$DISK.ttouf"
+# k45-2: a pipeline's and a grandchild's output - words not in the lines
+# typed, so that the typing's echo is never taken for them.
+printf 'ttoupiped\n' > "$DISK.pipef"
+put t/pipef "$DISK.pipef"
+printf 'ttougrand\n' > "$DISK.gcf"
+put t/gcf "$DISK.gcf"
 
 steps="$(keys 'cd t') ret ~ $(keys 'with programs sh jobs.sh') ret see~~:jobs:,waiting,for,an,INT ~ ctrl-c"
 steps="$steps see~~:jobs:,done"
@@ -62,6 +70,18 @@ steps="$steps ~ $(keys 'stty tostop') ret ~"
 steps="$steps $(keys 'cat ttouf &') ret see:\"cat\":,stopped,by,SIGTTOU ~"
 steps="$steps $(keys "with programs sh -c 'echo ttou\$((40+2))' &") ret see:\"sh\":,stopped,by,SIGTTOU ~"
 steps="$steps $(keys 'jobs') ret ~"
+steps="$steps $(keys 'fg %1') ret see:fg:,job,1,over ~"
+steps="$steps $(keys 'fg %2') ret see:fg:,job,2,over ~"
+# k45-2 (TheJat-WSL's review, mail 449): SIGTTOU goes to the whole job -
+# `forever` writes nothing, and is stopped with the `cat` after it; and
+# to a program a job's program started - sh's `cat`, whom the shell holds
+# no handle to, stopped, and continued by `fg` through the job's group.
+steps="$steps $(keys 'forever for 100 | cat pipef &') ret see:\"forever\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys "with programs sh -c 'cat gcf' &") ret ~ ~ ~"
+steps="$steps $(keys 'jobs') ret ~"
+# Numbered 1 and 2: `fg %1` and `fg %2` above ended those jobs, and a
+# new job takes the lowest number free (k45-2's first jobs64-test typed
+# `fg %3` and was told `fg: no job 3`).
 steps="$steps $(keys 'fg %1') ret see:fg:,job,1,over ~"
 steps="$steps $(keys 'fg %2') ret see:fg:,job,2,over ~"
 steps="$steps $(keys 'stty -tostop') ret ~"
@@ -116,7 +136,18 @@ after() { # after FIRST SECOND: SECOND's first line comes after FIRST's
     b=$(grep -anF -- "$2" "$T" | head -1 | cut -d: -f1)
     [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]
 }
+second_after() { # as `after`, from FIRST's second line (a job number used again)
+    a=$(grep -anF -- "$1" "$T" | sed -n 2p | cut -d: -f1)
+    b=$(grep -anF -- "$2" "$T" | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]
+}
 after '[shell] fg: job 1 in the foreground' 'ttouword' || fail "the cat's output was not shown after fg (or came before it)"
 after '[shell] fg: job 2 in the foreground' 'ttou42' || fail "the sh's output was not shown after fg (or came before it)"
+# k45-2: the pipeline stopped whole, the grandchild stopped and continued.
+grep -aqE '"forever": stopped by SIGTTOU \(K45\)' "$T" || fail "a pipeline's program that never writes was not stopped with the one that did (SIGTTOU to the whole job)"
+[ "$(grep -acE '"cat": stopped by SIGTTOU \(K45\)' "$T")" -ge 3 ] || fail "not three cats stopped by SIGTTOU (the job's, the pipeline's, sh's child's)"
+[ "$(grep -acE '"sh": stopped by SIGTTOU \(K45\)' "$T")" -ge 2 ] || fail "sh was not stopped by its child's SIGTTOU (the whole job)"
+second_after '[shell] fg: job 1 in the foreground' 'ttoupiped' || fail "the pipeline's output was not shown after fg (or came before it)"
+second_after '[shell] fg: job 2 in the foreground' 'ttougrand' || fail "the grandchild's output was not shown after fg (or came before it): not stopped, or not continued"
 grep -aq '\[shell\] stty: tostop off (K45)' "$T" || fail "stty -tostop was not taken"
-echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; SIGTTOU under stty tostop until fg"
+echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; SIGTTOU under stty tostop until fg - to a whole pipeline, and to a grandchild"

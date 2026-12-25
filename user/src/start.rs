@@ -118,10 +118,12 @@ pub struct Given {
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
-    /// Its place at its terminal from its first instruction (K45's
-    /// SIGTTOU, k45-k253-1): abi::startup's BACKGROUND and TOSTOP bits,
-    /// which the kernel makes its abi::job_terminal word as it starts.
-    pub terminal: u64,
+    /// The group of processes to start it in (K100's group handle, kept
+    /// by the caller - a copy without KILL is handed over), instead of
+    /// one made for it beside this program. A job's group, with its word
+    /// at the terminal (K45's SIGTTOU, k45-2): the program is behind or
+    /// in front as the group's word says from its first instruction.
+    pub group: Option<Handle>,
     /// This program's names (its channel to the registry,
     /// startup::SERVICES) handed down, so the new one has the services
     /// this one has and no more - as libc's posix_spawn does. Without
@@ -137,7 +139,7 @@ impl Given {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         let copy = |handle: Option<Handle>| handle.and_then(|handle| crate::duplicate(handle, rights).ok());
         let output = copy(crate::stdout());
-        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false, services: false, terminal: 0 }
+        Given { output, input: None, error: copy(crate::stderr()), screen: output.is_some() && crate::output_is_screen(), stopped: false, no_log: false, services: false, group: None }
     }
 }
 
@@ -335,13 +337,17 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     // put it among the sessions.
     // A session's program is not this program's helper: init gives it a
     // group of its own among the sessions, as the console's shell has.
-    if session.is_none() {
-        if let Ok(made) = crate::sched_group_create(None) {
-            handles.push(made);
-            flags |= abi::startup::GROUP;
-        }
+    // Or the one the caller names (`Given::group`, k45-2), a copy
+    // without KILL: the program cannot set its job's word or signal it.
+    let group = match given.group {
+        Some(group) => crate::duplicate(group, abi::rights::DUPLICATE | abi::rights::TRANSFER).ok(),
+        None if session.is_none() => crate::sched_group_create(None).ok(),
+        None => None,
+    };
+    if let Some(group) = group {
+        handles.push(group);
+        flags |= abi::startup::GROUP;
     }
-    flags |= given.terminal & (abi::startup::BACKGROUND | abi::startup::TOSTOP);
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
         kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
