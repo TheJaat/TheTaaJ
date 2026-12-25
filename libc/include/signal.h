@@ -185,6 +185,9 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
 int siginterrupt(int signal, int flag);
 int raise(int signal);
 int kill(pid_t process, int signal);
+/* kill(-group, signal): every process is a group of its own here, so
+ * the caller's (0, or its own number) or a child's; EINVAL below 0. */
+int killpg(pid_t group, int signal);
 /* `signal` to `process` (this one, or a child) with `value`: its handler
  * is told SI_QUEUE and the value. EAGAIN when a real-time signal has
  * too many waiting there already. */

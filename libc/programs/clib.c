@@ -2224,6 +2224,25 @@ static void for_llvm(void)
     sigprocmask(SIG_UNBLOCK, &block, NULL);
     check(waited && caught == SIGUSR1, "a blocked signal waits until it is unblocked");
     check(raise(SIGCHLD) == 0 && kill(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH, "the defaults, and kill");
+    /* killpg (k261-macros-1): each process is a group of its own, so
+     * the caller's group is the caller; negative groups are EINVAL. */
+    check(killpg(-1, SIGUSR1) == -1 && errno == EINVAL, "killpg of a negative group: EINVAL");
+    check(killpg(0, 0) == 0 && killpg(getpid(), 0) == 0 && kill(-getpid(), 0) == 0,
+          "killpg 0 and killpg/kill -own number: the caller's own group is there");
+    check(killpg(getpid() + 1000, SIGTERM) == -1 && errno == ESRCH && kill(-(getpid() + 1000), 0) == -1 &&
+              errno == ESRCH && kill(INT_MIN, 0) == -1 && errno == ESRCH,
+          "killpg and kill of a group that is no process's: ESRCH");
+    check(killpg(0, NSIG) == -1 && errno == EINVAL, "killpg of a signal that is none: EINVAL");
+    {
+        sigset_t pending;
+        caught = 0;
+        sigprocmask(SIG_BLOCK, &block, NULL);
+        int sent = killpg(getpid(), SIGUSR1) == 0;
+        sigemptyset(&pending);
+        int waiting = sigpending(&pending) == 0 && sigismember(&pending, SIGUSR1) && caught == 0;
+        sigprocmask(SIG_UNBLOCK, &block, NULL);
+        check(sent && waiting && caught == SIGUSR1, "killpg of its own group: the signal reaches the caller");
+    }
     check(strcmp(strsignal(SIGSEGV), "bad memory access") == 0, "strsignal");
 
     /* pthreads (threads.c, beside the threads test, checks them with
@@ -2821,6 +2840,12 @@ static void job_control(void)
         check(kill(child, SIGCONT) == 0 && poll_change(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
               "kill SIGCONT, then waitpid WNOHANG|WCONTINUED: the continue");
         check(waitpid(child, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0, "asked again, 0: a continue is told once");
+        /* killpg (k261-macros-1): the child is a group of its own. */
+        check(killpg(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
+                  WSTOPSIG(status) == SIGSTOP,
+              "killpg of the child's group: the child stops");
+        check(kill(-child, SIGCONT) == 0 && waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
+              "kill -child: the child's group continues");
 
         check(kill(child, SIGSTOP) == 0 && waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status) &&
                   WSTOPSIG(status) == SIGSTOP && !WIFEXITED(status) && !WIFSIGNALED(status) && !WIFCONTINUED(status),
