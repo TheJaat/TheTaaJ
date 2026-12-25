@@ -10,6 +10,11 @@ uses settings settings.change settings.admin audit swap keyring keyring.admin ke
 # build-code` (servicefile's checks), and to a user's session
 # (USER_NAMES), whose rustc may say so too.
 uses build-code
+# carried.build-code (k261-cargo-2): build-code held to hand on, which a
+# lookup never finds - given as itself to the programs whose manifest
+# says `carries build-code` (cargo), and to a user's session. Only init
+# makes a carried name: the registry never makes one from build-code.
+uses carried.build-code
 # keyring.host (keyhost-1): for keycheck's checks of it. The shell holds
 # keyring.admin, which opens every kept key, so it gains no power; it is
 # in taaj::session::ADMIN_ONLY, so no user's or SSH session is given it.

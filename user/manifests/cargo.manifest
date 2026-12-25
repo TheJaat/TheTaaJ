@@ -13,7 +13,15 @@
 #               look up, and libc's posix_spawn hands it on - as
 #               build-code - to the signed /bin/rustc alone, so rustc can
 #               load the proc-macros cargo has just built. Build scripts,
-#               test programs and anything else cargo runs never get it.
+#               test programs, the linker rustc starts and anything else
+#               cargo runs never get it (k261-cargo-2: posix_spawn hands
+#               build-code itself to no program). cargo is trusted to
+#               hand it only to rustc: it could narrow a namespace with
+#               build-code for itself, which the registry cannot tell
+#               from rustc's - the guarantee is about everything cargo
+#               runs, not cargo's own code, which is why cargo must be
+#               signed for the shell to give it this. imaged64-test's
+#               carrier (codecarry) runs as /bin/cargo, with these names.
 #               servicefile's who_may_load_unsigned_code_says_so lists
 #               who carries it
 uses files

@@ -81,12 +81,44 @@ pub const GIVE_NAME: &str = "registry.give";
 /// name it carries (`build-code`), and under no other name. cargo's
 /// manifest says `carries build-code`: cargo hands it to the rustc it
 /// starts, and to nothing else it runs (libc's posix_spawn decides).
+/// Only init makes a carried name (k261-cargo-2): a namespace it makes
+/// may have one, meaning the service it carries (the shell's
+/// `carried.build-code`); NARROW and GIVE never make one from a plain
+/// name, and no service is registered or handle given under one.
 pub const CARRIED_PREFIX: &str = "carried.";
 
 /// The name `name` carries, if it is a carried one: `build-code` for
-/// `carried.build-code`.
+/// `carried.build-code`. None for a name that is not carried, and for
+/// one that carries nothing (`carried.`) or a carried name itself
+/// (`carried.carried.x`, k261-cargo-2): neither is a name anywhere.
 pub fn carried(name: &str) -> Option<&str> {
-    name.strip_prefix(CARRIED_PREFIX).filter(|carried| !carried.is_empty())
+    name.strip_prefix(CARRIED_PREFIX).filter(|carried| !carried.is_empty() && !carried.starts_with(CARRIED_PREFIX))
+}
+
+/// Whether `name` may be in a namespace as far as carrying goes
+/// (k261-cargo-2): a name that is not carried, or a carried one that
+/// carries a plain name (`carried(name)` is Some).
+pub fn well_carried(name: &str) -> bool {
+    !name.starts_with(CARRIED_PREFIX) || carried(name).is_some()
+}
+
+/// LIST's reply, written into `out` (its first byte the status): OK and
+/// the names, or NOT_FOUND alone if they do not fit (k261-cargo-2: never
+/// an empty OK - libc's posix_spawn takes the list for every name the
+/// asker has, and a list cut to nothing would say it holds no carried
+/// name and no build-code). Its length: 0 only if `out` is empty.
+pub fn list_reply<'a>(names: impl Iterator<Item = &'a str>, out: &mut [u8]) -> usize {
+    let Some((status, rest)) = out.split_first_mut() else { return 0 };
+    match abi::arguments::encode(names, rest) {
+        Some(length) => {
+            *status = OK;
+            1 + length
+        }
+        None => {
+            *status = NOT_FOUND;
+            1
+        }
+    }
 }
 
 /// Most handles one GIVE brings: a message carries 8, one of them the

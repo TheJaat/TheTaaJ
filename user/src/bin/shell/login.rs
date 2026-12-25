@@ -885,8 +885,10 @@ impl Shell {
 /// from the PC does not change how it behaves for whoever is at it (U3).
 // "build-code" (k261-macros-2): a user's rustc, whose manifest says
 // `uses build-code`, loads the proc-macros cargo built, as the machine
-// shell's does.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "build-code"];
+// shell's does. "carried.build-code" (k261-cargo-2): what a user's
+// cargo, whose manifest says `carries build-code`, is given as itself -
+// the registry never makes a carried name from build-code.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "build-code", "carried.build-code"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));

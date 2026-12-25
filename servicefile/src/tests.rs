@@ -261,8 +261,10 @@ fn the_files_init_is_built_with_are_right() {
     // makes, that the registry lets GIVE (K108, users-2's GIVE_NAME).
     let shell = names.iter().position(|name| name == "shell").unwrap();
     let shell = service("shell", &texts[shell]).unwrap();
+    // A carried name (k261-cargo-2) means what it carries: served if that is.
     for used in &shell.uses {
-        assert!(*used == "registry.give" || all_names.contains(used), "the shell uses {used}, which nobody serves");
+        let meant = used.strip_prefix(CARRIED_PREFIX).unwrap_or(used);
+        assert!(*used == "registry.give" || all_names.contains(&meant), "the shell uses {used}, which nobody serves");
     }
     assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
     // settings.admin (settings-guard-1) changes the guarded settings -
@@ -379,7 +381,9 @@ fn a_manifest_says_what_a_program_is_given() {
     assert!(!uses_build_code("uses build-code from imaged\n"), "a manifest that cannot be read gives nothing");
     assert!(!uses_build_code("uses build-codes\nuses build\n"));
     // k261-cargo-1: carried, to hand on - as `carried.build-code`.
-    assert_eq!(manifest("uses files\ncarries build-code\n").unwrap(), vec![("files", "files"), ("carried.build-code", "build-code")]);
+    // k261-cargo-2: as the shell's own carried.build-code, which init
+    // made - the registry never makes a carried name from build-code.
+    assert_eq!(manifest("uses files\ncarries build-code\n").unwrap(), vec![("files", "files"), ("carried.build-code", "carried.build-code")]);
     assert!(carries_build_code("# cargo\nuses init\ncarries build-code\n"));
     assert!(!uses_build_code("carries build-code\n"), "carried is not used");
     assert!(!carries_build_code("uses build-code\n"), "used is not carried");
@@ -409,6 +413,13 @@ fn a_swap_line_says_why_a_heap_is_never_swapped() {
     // Not a use: a use also orders restarts after a resume.
     assert!(service("a", "swap no x\n").unwrap().uses.is_empty());
     assert!(service("a", "uses files\ngrant names send\n").unwrap().uses == vec!["files"]);
+    // k261-cargo-2: a service holds a carried name only as the shell
+    // does, carried.build-code - never another, nor one carried twice.
+    assert_eq!(service("a", "uses files carried.build-code\ngrant names send\n").unwrap().uses, vec!["files", "carried.build-code"]);
+    let carried = Error { line: 1, what: "only build-code is carried: uses carried.build-code" };
+    for text in ["uses carried.files\ngrant names send\n", "uses files carried.carried.build-code\ngrant names send\n", "uses carried.\ngrant names send\n"] {
+        assert_eq!(service("a", text).unwrap_err(), carried, "{text}");
+    }
     // A manifest: read and checked; `swaps` says what it means.
     assert_eq!(manifest("uses dev\nswap no a reason\n").unwrap(), vec![("dev", "dev")]);
     assert_eq!(manifest("swap no\n").unwrap_err(), Error { line: 1, what: "swap no REASON..." });

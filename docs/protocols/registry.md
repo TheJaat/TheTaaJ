@@ -113,7 +113,7 @@ What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a ha
 
 ## Names (a reply)
 
-What List is answered: OK and the names.
+What List is answered: OK and the names - or NOT_FOUND alone, never an OK with fewer, if they do not fit (k261-cargo-2).
 
 | Byte | Field | Type |
 |---|---|---|

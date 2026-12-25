@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::protocol::{carried, valid_name, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
+use crate::protocol::{carried, valid_name, well_carried, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
 
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
@@ -118,7 +118,9 @@ impl<H> Table<H> {
     /// `Err(handle)` if the name is not valid or the table is full:
     /// the handle was not taken.
     pub fn register(&mut self, name: &str, handle: H, rights: u32) -> Result<Option<H>, H> {
-        if !valid_name(name) {
+        // Never under a carried name (k261-cargo-2): one means the
+        // service it carries, and a lookup never finds it.
+        if !valid_name(name) || name.starts_with(CARRIED_PREFIX) {
             return Err(handle);
         }
         if let Some(service) = self.services.iter_mut().find(|service| service.name == name) {
@@ -148,12 +150,18 @@ impl<H> Table<H> {
     /// it is replaced, and its channel is no longer held.
     /// `Err(channel)` if a name is not valid, there are too many, or
     /// the table is full.
+    ///
+    /// A carried name (k261-cargo-2) means the service it carries: the
+    /// shell's `carried.build-code` is build-code, to give on as itself
+    /// (cargo's manifest says `carries build-code`). init is the only
+    /// maker of carried names; `carried.` and `carried.carried.x` are
+    /// refused.
     pub fn add_namespace(&mut self, label: &str, names: &[&str], channel: H) -> Result<Option<H>, H> {
-        if !valid_name(label) || names.len() > NAMES_MAX || !names.iter().all(|name| valid_name(name)) {
+        if !valid_name(label) || names.len() > NAMES_MAX || !names.iter().all(|name| valid_name(name) && well_carried(name)) {
             return Err(channel);
         }
         let may_give = names.contains(&GIVE_NAME);
-        let names = names.iter().map(|&name| (String::from(name), String::from(name))).collect();
+        let names = names.iter().map(|&name| (String::from(name), String::from(carried(name).unwrap_or(name)))).collect();
         if let Some(namespace) = self.namespaces.iter_mut().find(|namespace| !namespace.narrowed && namespace.label == label) {
             namespace.names = names;
             namespace.may_give = may_give;
@@ -199,10 +207,13 @@ impl<H> Table<H> {
                 return None;
             }
             // A carried name (k261-cargo-1) is handed on as itself or as
-            // what it carries, and a name is made carried only under its
-            // own: `carried.build-code` always means build-code.
+            // what it carries (`build-code` from `carried.build-code`),
+            // under no other name. Never made from a plain name
+            // (k261-cargo-2): only init makes carried names, so a
+            // program holding build-code - rustc, a proc-macro in it -
+            // cannot make itself a carrier. Nor `carried.carried.x`.
             let marked = |name: &str| name.starts_with(CARRIED_PREFIX);
-            if (marked(old) || marked(new)) && !(new == old || carried(old) == Some(new) || carried(new) == Some(old)) {
+            if (marked(old) || marked(new)) && !((new == old && carried(old).is_some()) || carried(old) == Some(new)) {
                 return None;
             }
             let (_, service) = from.names.iter().find(|(name, _)| name == old)?;
@@ -226,7 +237,9 @@ impl<H> Table<H> {
             && given.len() + names.len() <= NAMES_MAX
             && self.namespaces.len() < NAMESPACES_MAX
             && self.given.len() + given.len() <= GIVEN_TOTAL_MAX;
-        let valid = valid_name(label) && given.iter().all(|(name, _, _)| valid_name(name) && *name != GIVE_NAME) && distinct;
+        // No handle given under a carried name (k261-cargo-2): only init
+        // makes those.
+        let valid = valid_name(label) && given.iter().all(|(name, _, _)| valid_name(name) && *name != GIVE_NAME && !name.starts_with(CARRIED_PREFIX)) && distinct;
         let narrowed = if allowed && fits && valid { self.narrowed(index, names) } else { None };
         let Some(mut meant) = narrowed else {
             return Err((channel, given.into_iter().map(|(_, handle, _)| handle).collect()));
@@ -328,7 +341,7 @@ impl<H> Table<H> {
             && odd.is_empty()
             && pairs.len() <= NAMES_MAX
             && given.len() <= GIVEN_MAX
-            && pairs.iter().all(|&[name, service]| valid_name(name) && name != GIVE_NAME && (valid_name(service) || kth(service).is_some()));
+            && pairs.iter().all(|&[name, service]| valid_name(name) && well_carried(name) && name != GIVE_NAME && (valid_name(service) || kth(service).is_some()));
         if !valid || self.namespaces.len() == NAMESPACES_MAX || self.given.len() + given.len() > GIVEN_TOTAL_MAX {
             return refuse(channel, given);
         }
@@ -512,14 +525,20 @@ mod tests {
 
     /// k261-cargo-1: cargo's namespace has `carried.build-code`, which it
     /// cannot look up, and hands on - to rustc as build-code, to nothing
-    /// else under any other name.
+    /// else under any other name. k261-cargo-2: init alone makes it (the
+    /// shell's namespace, meaning build-code); nobody makes one from a
+    /// plain name.
     #[test]
     fn a_carried_name_is_handed_on_never_found() {
         let mut table = filled();
         assert_eq!(table.register("build-code", 13, 1), Ok(None));
-        // The shell (0) has build-code; it makes cargo's namespace (2).
-        table.add_namespace("shell2", &["files", "build-code"], 102).unwrap();
-        assert_eq!(table.narrow(2, "cargo", &[("files", "files"), ("carried.build-code", "build-code")], 300), Ok(()));
+        // init makes the shell's namespace (2) with build-code, and
+        // carried.build-code meaning it.
+        table.add_namespace("shell2", &["files", "build-code", "carried.build-code"], 102).unwrap();
+        assert_eq!(table.lookup(2, "carried.build-code"), Err(Miss::Carried));
+        assert_eq!(table.list(2), ["files", "build-code", "carried.build-code"], "listed while build-code is registered");
+        // The shell gives cargo (3) the carried name as itself.
+        assert_eq!(table.narrow(2, "cargo", &[("files", "files"), ("carried.build-code", "carried.build-code")], 300), Ok(()));
         assert_eq!(table.lookup(3, "carried.build-code"), Err(Miss::Carried), "its holder cannot use it");
         assert_eq!(table.lookup(3, "build-code"), Err(Miss::NotInNamespace));
         assert_eq!(table.list(3), ["files", "carried.build-code"], "listed: how libc knows what it carries");
@@ -538,10 +557,54 @@ mod tests {
         assert_eq!(table.narrow(2, "sneak", &[("carried.files", "build-code")], 307), Err(307));
         assert_eq!(table.narrow(2, "sneak", &[("carried.", "build-code")], 308), Err(308));
         assert_eq!(table.lookup(0, "carried."), Err(Miss::Carried));
+        // k261-cargo-2: never made from a plain name - not by the shell,
+        // not by rustc (4), which holds build-code itself.
+        assert_eq!(table.narrow(2, "mint", &[("carried.build-code", "build-code")], 309), Err(309));
+        assert_eq!(table.narrow(4, "mint", &[("carried.build-code", "build-code")], 310), Err(310));
+        assert_eq!(table.narrow(4, "mint", &[("files", "files"), ("carried.files", "files")], 311), Err(311), "one name refused refuses all");
+        // Nor carried twice, nor carrying nothing - in NARROW or from init.
+        assert_eq!(table.narrow(3, "twice", &[("carried.carried.build-code", "carried.build-code")], 312), Err(312));
+        assert_eq!(table.narrow(3, "twice", &[("carried.build-code", "carried.carried.build-code")], 313), Err(313));
+        assert_eq!(table.add_namespace("twice", &["files", "carried.carried.build-code"], 314), Err(314));
+        assert_eq!(table.add_namespace("nothing", &["carried."], 315), Err(315));
+        // Nor registered under a carried name.
+        assert_eq!(table.register("carried.build-code", 14, 1), Err(14));
         // What a name carries.
         assert_eq!(crate::protocol::carried("carried.build-code"), Some("build-code"));
         assert_eq!(crate::protocol::carried("carried."), None);
+        assert_eq!(crate::protocol::carried("carried.carried.x"), None);
         assert_eq!(crate::protocol::carried("build-code"), None);
+    }
+
+    /// k261-cargo-2: a GIVE (the log-in's) hands a carried name on as
+    /// itself, never makes one - from a plain name, or for a given handle.
+    #[test]
+    fn a_give_never_makes_a_carried_name() {
+        let mut table = Table::new();
+        assert_eq!(table.register("build-code", 13, 1), Ok(None));
+        table.add_namespace("login", &[GIVE_NAME, "build-code", "carried.build-code"], 100).unwrap();
+        assert!(table.give(0, "session-1", alloc::vec![("files", 50, 1)], &[("carried.build-code", "carried.build-code")], 101).is_ok());
+        assert_eq!(table.list(1), ["carried.build-code", "files"], "as itself");
+        assert_eq!(table.give(0, "session-2", alloc::vec![("files", 51, 1)], &[("carried.build-code", "build-code")], 102), Err((102, alloc::vec![51])));
+        assert_eq!(table.give(0, "session-3", alloc::vec![("carried.files", 52, 1)], &[], 103), Err((103, alloc::vec![52])));
+    }
+
+    /// k261-cargo-2: LIST's reply never says OK for names it could not
+    /// fit: a list cut to nothing would be an asker holding nothing.
+    #[test]
+    fn a_list_that_does_not_fit_is_refused() {
+        use crate::protocol::{list_reply, NOT_FOUND, OK};
+        let mut out = [0xffu8; 32];
+        assert_eq!(list_reply(["files", "carried.build-code"].into_iter(), &mut out), 1 + 6 + 19);
+        assert_eq!(&out[..26], b"\0files\0carried.build-code\0");
+        assert_eq!(out[0], OK);
+        let mut small = [0xffu8; 20];
+        assert_eq!(list_reply(["files", "carried.build-code"].into_iter(), &mut small), 1);
+        assert_eq!(small[0], NOT_FOUND);
+        let mut empty = [0xffu8; 4];
+        assert_eq!(list_reply(core::iter::empty(), &mut empty), 1, "no names: OK, nothing after");
+        assert_eq!(empty[0], OK);
+        assert_eq!(list_reply(core::iter::empty(), &mut []), 0);
     }
 
     #[test]

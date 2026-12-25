@@ -73,6 +73,13 @@
 //! (k261-cargo-1, cargo) gives it as `carried.build-code`: held to hand
 //! on - libc's posix_spawn gives it to the signed rustc alone, as
 //! build-code - and never looked up by its holder (the registry's rule).
+//! The shell has `carried.build-code` from init (its service file's
+//! `uses`) and gives it as itself (k261-cargo-2: only init makes a
+//! carried name). A carrier is trusted to hand it only to rustc - it
+//! could narrow a namespace with build-code for itself - so only a
+//! signed program's manifest says `carries`; the guarantee is about
+//! everything the carrier runs (build scripts, tests, a linker), which
+//! posix_spawn starts without it.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -454,6 +461,12 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                     _ => return Err(fail("grant HANDLE RIGHTS...")),
                 }
             }
+            // A carried name (k261-cargo-2) only as the shell holds one:
+            // `carried.build-code`, meaning build-code, to give on as
+            // itself. init's namespace is the only place one is made.
+            "uses" if words[1..].iter().any(|name| name.starts_with(CARRIED_PREFIX) && *name != CARRIED_BUILD_CODE) => {
+                return Err(fail("only build-code is carried: uses carried.build-code"))
+            }
             "uses" if words.len() > 1 => service.uses.extend_from_slice(&words[1..]),
             "swap" => {
                 no_swap(&words, &mut swap_said).map_err(fail)?;
@@ -607,15 +620,17 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             // to hand on to the programs it starts that may have it (the
             // signed rustc, libc's posix_spawn decides), never used by
             // the carrier itself - its name for it is `carried.build-code`,
-            // which the registry never answers a lookup of.
-            ["carries", BUILD_CODE_NAME] => uses.push((CARRIED_BUILD_CODE, BUILD_CODE_NAME)),
+            // which the registry never answers a lookup of. Given as the
+            // shell's own `carried.build-code` (k261-cargo-2: the
+            // registry never makes a carried name from a plain one).
+            ["carries", BUILD_CODE_NAME] => uses.push((CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)),
             ["carries", ..] => return Err(Error { line, what: "only build-code is carried: carries build-code" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
     // Used or carried, not both; and said once.
-    if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME).count() > 1 {
+    if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME || from == CARRIED_BUILD_CODE).count() > 1 {
         return Err(Error { line: 0, what: "build-code is used or carried, once" });
     }
     Ok(uses)
@@ -654,7 +669,7 @@ pub const CARRIED_BUILD_CODE: &str = "carried.build-code";
 /// on (k261-cargo-1): it says `carries build-code` (cargo). A manifest
 /// that cannot be read gives nothing.
 pub fn carries_build_code(text: &str) -> bool {
-    manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, BUILD_CODE_NAME)))
+    manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)))
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).
