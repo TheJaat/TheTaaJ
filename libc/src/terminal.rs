@@ -39,9 +39,41 @@ fn fail(code: c_int) -> c_int {
     -1
 }
 
+extern "C" {
+    fn __taaj_signal_disposition(signal: c_int) -> c_int;
+    fn __taaj_signal_blocked() -> u64;
+}
+
+/// K45's SIGTTOU (k45-k253-1): whether this program writes to its
+/// terminal or changes its settings without asking the kernel
+/// (`taaj::terminal_wait`) - when it ignores SIGTTOU or the calling
+/// thread blocks it. POSIX: then the write or the change goes ahead
+/// even from the background, and no SIGTTOU is sent. (The kernel knows
+/// what is ignored, but a blocked signal is one signal.c catches to keep
+/// - the kernel would send it, and it would stop the program when
+/// unblocked.)
+pub(crate) fn sigttou_unasked() -> bool {
+    let signal = abi::signal::SIGTTOU as c_int;
+    // SAFETY: signal.c's, reading its own table and the thread's mask.
+    let (disposition, blocked) = unsafe { (__taaj_signal_disposition(signal), __taaj_signal_blocked()) };
+    disposition == 1 || blocked & abi::signal::bit(abi::signal::SIGTTOU) != 0
+}
+
+/// This program's word at its terminal, as its shell set it (K45,
+/// abi::job_terminal): whether `stty tostop` is on there - what
+/// termios.c's TOSTOP says (`__taaj_tty_tostop`).
+#[no_mangle]
+pub extern "C" fn __taaj_tty_tostop() -> c_int {
+    let word = taaj::job_terminal_get(abi::signal::SELF).unwrap_or(0);
+    c_int::from(word & abi::job_terminal::TOSTOP != 0)
+}
+
 /// `mode` < 0: 0 if `fd` is a terminal, -1 and errno (ENOTTY, EBADF) if
 /// not. Else: the terminal told to treat the keys so (abi::display's
 /// MODE_* bits: canonical 1, echo 2, signals 4) - 0, or -1 and errno.
+/// A job in the background is first stopped by SIGTTOU, as POSIX's
+/// tcsetattr is, unless it ignores or blocks it (K45, k45-k253-1:
+/// `taaj::terminal_wait`); continued in front, it goes on.
 #[no_mangle]
 pub extern "C" fn __taaj_tty_mode(fd: c_int, mode: c_int) -> c_int {
     if isatty(fd) == 0 {
@@ -50,6 +82,7 @@ pub extern "C" fn __taaj_tty_mode(fd: c_int, mode: c_int) -> c_int {
     if mode < 0 {
         return 0;
     }
+    taaj::terminal_wait(abi::job_terminal::SETTINGS);
     let Some(screen) = terminal() else { return fail(ENOTTY) };
     let bits = (mode & c_int::from(abi::display::MODE_DEFAULT)) as u8;
     match taaj::send(screen, &[abi::display::MODE, bits], &[]) {

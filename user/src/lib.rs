@@ -210,6 +210,7 @@ pub const LOG_IS_SCREEN: bool = cfg!(not(target_arch = "x86_64"));
 pub fn write(bytes: &[u8]) -> Result<u64, Error> {
     match stdout() {
         Some(screen) if output_is_screen() => {
+            terminal_wait(abi::job_terminal::OUTPUT);
             write_to_display(screen, bytes);
             if LOG_IS_SCREEN {
                 return Ok(bytes.len() as u64);
@@ -240,6 +241,9 @@ pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
         if !error_is_screen() {
             return write_to_stream(channel, bytes).map(|()| bytes.len() as u64);
         }
+        // The screen: as standard output's, a job behind waits for its
+        // place first (K45's SIGTTOU, k45-k253-1); a file does not.
+        terminal_wait(abi::job_terminal::OUTPUT);
         write_to_display(channel, bytes);
         if LOG_IS_SCREEN {
             return Ok(bytes.len() as u64);
@@ -1600,6 +1604,56 @@ pub fn alarm_left() -> u64 {
 
 /// Sends `signal` to `process` (a handle with the KILL right, or
 /// abi::signal::SELF).
+/// Sets the word of a job's program at its terminal (K45's SIGTTOU,
+/// k45-k253-1): abi::job_terminal's BACKGROUND and TOSTOP - the shell's,
+/// on a program it started (`process` with KILL).
+pub fn job_terminal_set(process: Handle, word: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, process, abi::job_terminal::SET, word)).map(|_| ())
+}
+
+/// The word: this program's (`abi::signal::SELF`), or one it holds with
+/// KILL.
+pub fn job_terminal_get(process: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::JOB_TERMINAL, process, abi::job_terminal::GET, 0))
+}
+
+/// Who decides that this program writes to its terminal or changes its
+/// settings without asking (`terminal_wait`): libc sets it, as only it
+/// knows whether SIGTTOU is blocked - POSIX lets a program that blocks
+/// or ignores SIGTTOU write and change them, and nothing is sent. 0:
+/// none (a program of this library's own asks always; the kernel knows
+/// what it ignores).
+static TERMINAL_UNASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Sets `TERMINAL_UNASKED`'s function: true when the program is not to
+/// ask (it ignores or blocks SIGTTOU now).
+pub fn set_terminal_unasked(unasked: fn() -> bool) {
+    TERMINAL_UNASKED.store(unasked as usize as u64, Ordering::Release);
+}
+
+/// Before this program writes to its terminal (`what` OUTPUT) or
+/// changes its settings (SETTINGS): the kernel asked whether a job in
+/// the background may (JOB_TERMINAL's CHECK, K45's SIGTTOU). Stopped by
+/// SIGTTOU, it asks again once continued - with `fg` it is in front and
+/// goes on, with `bg` it is stopped again, as POSIX's write is retried.
+/// SIGTTOU caught by a handler: the write goes on once the handler has
+/// run (Linux's write would fail with EINTR, or be tried again and send
+/// SIGTTOU again for ever; going on is the one of the three a program
+/// that chose to handle it can use). A kernel that does not know the
+/// call: on, as before. One call per write to the screen - nothing next
+/// to the terminal's work to draw it.
+pub fn terminal_wait(what: u64) {
+    let unasked = TERMINAL_UNASKED.load(Ordering::Acquire);
+    if unasked != 0 {
+        // SAFETY: set only by `set_terminal_unasked`, from a `fn() -> bool`.
+        let unasked: fn() -> bool = unsafe { core::mem::transmute(unasked as usize) };
+        if unasked() {
+            return;
+        }
+    }
+    while abi::decode(syscall(call::JOB_TERMINAL, abi::signal::SELF, abi::job_terminal::CHECK, what)) == Ok(abi::job_terminal::STOPPED) {}
+}
+
 pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
 }

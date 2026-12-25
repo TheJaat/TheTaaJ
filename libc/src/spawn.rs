@@ -179,7 +179,7 @@ fn check_attributes(attributes: &Attributes) -> c_int {
 /// attributes' priority in this process's policy - from a niced
 /// SCHED_OTHER process, its nice, as Linux; spawn-sched-2), or None. EINVAL and
 /// EPERM before anything is started.
-fn scheduling(attributes: &Attributes) -> Result<Option<u64>, c_int> {
+fn scheduling(attributes: &Attributes) -> Result<Option<crate::sched::Level>, c_int> {
     crate::sched::spawn_level(
         attributes.flags & POSIX_SPAWN_SETSCHEDULER != 0,
         attributes.flags & POSIX_SPAWN_SETSCHEDPARAM != 0,
@@ -644,10 +644,11 @@ unsafe fn spawn(
     }
     // The priority it must start with, if any: refused here (EINVAL,
     // EPERM) before anything is read or started.
-    let level = match attributes.map(scheduling) {
-        Some(Err(refused)) => return refused,
-        Some(Ok(level)) => level,
-        None => None,
+    // No attributes: the caller's policy and priority, inherited
+    // (k45-k253-1; POSIX's default).
+    let level = match attributes.map_or_else(|| crate::sched::spawn_level(false, false, 0, 0), scheduling) {
+        Err(refused) => return refused,
+        Ok(level) => level,
     };
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
@@ -689,9 +690,10 @@ unsafe fn spawn(
 /// Starts the program `path` with `words` (argv, its name first) and
 /// the file actions done: its number, for waitpid, or an error number.
 /// (posix_spawn, and system and popen, which build their own actions.)
-/// `level`: the priority it gets before its first instruction
-/// (`give_scheduling`), or None for the kernel's own, DEFAULT.
-pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<u64>) -> Result<c_int, c_int> {
+/// `level`: the priority (and FIFO flag) it gets before its first
+/// instruction (`give_scheduling`), or None for the kernel's own:
+/// DEFAULT, or its starter's nice (K190).
+pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>) -> Result<c_int, c_int> {
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -1210,7 +1212,7 @@ fn start(
     root: Option<taaj::files::File>,
     chdir: &[String],
     exec: bool,
-    level: Option<u64>,
+    level: Option<crate::sched::Level>,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // looked for in the search path (`search_path`); anything else - "."
@@ -1356,7 +1358,7 @@ extern "C" {
 /// for before posix_spawn returns the error - nothing of it ran, and
 /// nothing is left running. POSIX: posix_spawn then returns the error
 /// and no child is reported.
-fn give_scheduling(started: Handle, level: u64) -> Result<Handle, c_int> {
+fn give_scheduling(started: Handle, level: crate::sched::Level) -> Result<Handle, c_int> {
     use abi::rights::{DUPLICATE, KILL, TRANSFER};
     let kept = match taaj::duplicate(started, DUPLICATE | TRANSFER | KILL) {
         Ok(kept) => kept,
@@ -2578,7 +2580,10 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, None).inspect_err(|&code| {
+                // The caller's policy and priority, inherited (k45-k253-1),
+                // as posix_spawn's with no attributes.
+                let level = crate::sched::spawn_level(false, false, 0, 0).unwrap_or(None);
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, level).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

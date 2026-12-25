@@ -122,6 +122,10 @@ pub struct Given {
     /// Not to pass on the right to write the kernel's log (K111), which
     /// the program is otherwise given if this one has it.
     pub no_log: bool,
+    /// Its place at its terminal from its first instruction (K45's
+    /// SIGTTOU, k45-k253-1): abi::startup's BACKGROUND and TOSTOP bits,
+    /// which the kernel makes its abi::job_terminal word as it starts.
+    pub terminal: u64,
     /// This program's names (its channel to the registry,
     /// startup::SERVICES) handed down, so the new one has the services
     /// this one has and no more - as libc's posix_spawn does. Without
@@ -147,6 +151,7 @@ impl Given {
             stopped: false,
             no_log: false,
             services: false,
+            terminal: 0,
         }
     }
 }
@@ -354,6 +359,7 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
             flags |= abi::startup::GROUP;
         }
     }
+    flags |= given.terminal & (abi::startup::BACKGROUND | abi::startup::TOSTOP);
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
         kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })

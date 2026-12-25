@@ -6,7 +6,11 @@
 # kill -s KILL, an INT trap with a job there, a Ctrl+C ending a wait
 # (its trap run), jobs ending during their wait (no wake-up lost), a
 # signal between wait's look and its wait (jobs-gap.sh), the
-# EXIT trap, and no process left behind (/proc).
+# EXIT trap, and no process left behind (/proc). Then, at the keyboard's
+# shell, `stty tostop` (K45's SIGTTOU, k45-k253-1): a background `cat` (a
+# program of TheTaaJ's own library) and a background `sh -c 'echo ...'`
+# (C, libc) each stopped by SIGTTOU at their first write, listed
+# `stopped (wants output)`, and their output shown only after `fg`.
 #
 #   usage: jobs-test.sh ARCH IMAGE DISK LOG
 #
@@ -47,9 +51,20 @@ put forever "$FOREVER"
 "$TFSTOOL" mkdir "$DISK" t > /dev/null || fail "cannot make t on the disk"
 put t/jobs.sh "$HERE/jobs-script.sh"
 put t/gap.sh "$HERE/jobs-gap.sh"
+printf 'ttouword\n' > "$DISK.ttouf"
+put t/ttouf "$DISK.ttouf"
 
 steps="$(keys 'cd t') ret ~ $(keys 'with programs sh jobs.sh') ret see~~:jobs:,waiting,for,an,INT ~ ctrl-c"
 steps="$steps see~~:jobs:,done"
+# K45's SIGTTOU (k45-k253-1). The sh job's word is worked out by sh
+# (ttou42), so that what is typed is never what is looked for.
+steps="$steps ~ $(keys 'stty tostop') ret ~"
+steps="$steps $(keys 'cat ttouf &') ret see:\"cat\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys "with programs sh -c 'echo ttou\$((40+2))' &") ret see:\"sh\":,stopped,by,SIGTTOU ~"
+steps="$steps $(keys 'jobs') ret ~"
+steps="$steps $(keys 'fg %1') ret see:fg:,job,1,over ~"
+steps="$steps $(keys 'fg %2') ret see:fg:,job,2,over ~"
+steps="$steps $(keys 'stty -tostop') ret ~"
 steps="$steps ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH to run a script's background jobs (log: $LOG)..."
@@ -88,4 +103,20 @@ has 'jobs: gap: done' 'gap.sh did not finish'
 has 'jobs: 0 ended processes left behind .*' 'processes were left behind, ended and not reaped'
 has 'jobs: the exit trap ran' 'the EXIT trap did not run'
 grep -aq '"sh" exited with code 0' "$LOG.text" || fail "sh did not exit with code 0"
-echo "jobs-test: a script's jobs started, waited for, listed and killed; none left"
+# K45's SIGTTOU (k45-k253-1): both stopped at their first write, said so,
+# and their output only after `fg` brought each in front.
+T="$LOG.text"
+grep -aq '\[shell\] stty: tostop on (K45)' "$T" || fail "stty tostop was not taken"
+grep -aqE '"cat": stopped by SIGTTOU \(K45\)' "$T" || fail "a background cat's write under tostop did not stop it (SIGTTOU)"
+grep -aqE '"sh": stopped by SIGTTOU \(K45\)' "$T" || fail "a background C program's write under tostop did not stop it (SIGTTOU, libc)"
+grep -aqE 'stopped \(wants output\) +cat ttouf' "$T" || fail "jobs did not list the cat as stopped (wants output)"
+grep -aqE 'stopped \(wants output\) +with programs sh' "$T" || fail "jobs did not list the sh as stopped (wants output)"
+after() { # after FIRST SECOND: SECOND's first line comes after FIRST's
+    a=$(grep -anF -- "$1" "$T" | head -1 | cut -d: -f1)
+    b=$(grep -anF -- "$2" "$T" | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ]
+}
+after '[shell] fg: job 1 in the foreground' 'ttouword' || fail "the cat's output was not shown after fg (or came before it)"
+after '[shell] fg: job 2 in the foreground' 'ttou42' || fail "the sh's output was not shown after fg (or came before it)"
+grep -aq '\[shell\] stty: tostop off (K45)' "$T" || fail "stty -tostop was not taken"
+echo "jobs-test: a script's jobs started, waited for, listed and killed; none left; SIGTTOU under stty tostop until fg"
