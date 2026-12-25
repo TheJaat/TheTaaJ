@@ -593,6 +593,26 @@ fn the_hibernate_key_comes_from_the_master_key_and_the_salt_only_while_unlocked(
     assert_eq!(ring.hibernate_key::<Ours>(&salt).map(|_| ()), Err(Error::Locked));
 }
 
+/// review of k220-k245-1, bug 6: an administrator whose /var/session
+/// could not be written still has a session, their ring unlocked - an
+/// image then is not the system ring's, which any log-in resumes.
+#[test]
+fn the_system_ring_seals_no_image_while_a_users_ring_is_open() {
+    let mut disk = Disk::default();
+    let mut random = Counter(9);
+    let mut system = Ring::new();
+    system.unlock::<Ours>(b"system", &mut disk, &mut random).unwrap();
+    let salt = [3u8; HIBERNATE_SALT];
+    let locked = Ring::of_user(1001);
+    let mut open = Ring::of_user(1002);
+    let mut user_disk = Disk::default();
+    open.unlock::<Ours>(b"bob's", &mut user_disk, &mut random).unwrap();
+    assert!(system.system_hibernate_key::<Ours>([&locked], &salt).is_ok(), "nobody's session open: the system ring's");
+    assert_eq!(system.system_hibernate_key::<Ours>([&locked, &open], &salt).map(|_| ()), Err(Error::WrongKind), "a session open: refused");
+    open.lock();
+    assert!(system.system_hibernate_key::<Ours>([&locked, &open], &salt).is_ok(), "the session ended: the system ring's again");
+}
+
 #[test]
 fn the_hibernate_and_volume_keys_are_the_only_keys_derived_from_the_master_key() {
     // The source, without this test's own words: one `derive` on the

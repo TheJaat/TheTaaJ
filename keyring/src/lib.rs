@@ -836,6 +836,21 @@ impl Ring {
         self.derive_from_master::<S>(Kind::Seal, &context)
     }
 
+    /// The system ring's hibernate key for an image made while `users`
+    /// are the users' rings keyd holds (review of k220-k245-1): refused
+    /// (WrongKind) while any of them is unlocked - someone has a session
+    /// open, and an image of it sealed with the system ring would be
+    /// resumed at anyone's log-in. Their own ring seals it
+    /// (HibernateUser); with /var/session not written for them (an
+    /// administrator's session goes on without it) hibernate would ask
+    /// for this one, and is refused here.
+    pub fn system_hibernate_key<'a, S: Suite>(&self, users: impl IntoIterator<Item = &'a Ring>, salt: &[u8]) -> Result<Secret, Error> {
+        if users.into_iter().any(Ring::is_unlocked) {
+            return Err(Error::WrongKind);
+        }
+        self.hibernate_key::<S>(salt)
+    }
+
     /// The key a user's files on the TaajFS volume `volume_id` are sealed
     /// with (K184, k184-2): derived from this ring's master key by
     /// `derive` - HKDF-SHA256, the kind (derive) then `VOLUME_LABEL` then

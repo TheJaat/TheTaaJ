@@ -534,7 +534,11 @@ impl Shell {
         // session has a chooser of its own, below. Not written, a user's
         // session is still not started, as before.
         if let Err(why) = self.mark_session(Some(user)) {
-            println!("[login] user {}'s session: {why}", user.number);
+            // An administrator's goes on: keyd refuses the system ring's
+            // hibernate key while their ring is open, so no image of it
+            // is sealed with the ring anyone's log-in opens (review of
+            // k220-k245-1).
+            println!("[login] user {}'s session: {why}{}", user.number, if user.admin { " - going on; no hibernation image while it lasts" } else { "" });
             if !user.admin {
                 if let Some(ring) = ring {
                     let _ = taaj::close(ring);

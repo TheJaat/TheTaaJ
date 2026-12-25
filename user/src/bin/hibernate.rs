@@ -205,6 +205,11 @@ fn keyring_key(keyring: taaj::Handle, header: &Header) -> Result<Key, &'static s
             key.0.copy_from_slice(&reply[1..33]);
             Ok(key)
         }
+        // keyring::Ring::system_hibernate_key's refusal: a user's ring
+        // is open - an administrator whose /var/session was not written.
+        Ok((n, _)) if n >= 1 && reply[0] == 3 && !matches!(header.source, hibernate::Source::User(_)) => {
+            Err("a user's session is open and /var/session does not name them: not sealed with the system ring, which any log-in would resume")
+        }
         Ok((n, _)) if n >= 1 && reply[0] == 9 => Err(match header.source {
             hibernate::Source::User(_) => "the user's ring is locked (they are not logged in)",
             _ => "the keyring is locked",

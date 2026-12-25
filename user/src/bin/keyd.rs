@@ -571,7 +571,9 @@ impl Keyd {
     /// loop below), and never logged.
     fn hibernate(&mut self, message: &[u8], answer: Option<Handle>, reply: &mut Vec<u8>) -> bool {
         match protocol::Request::decode(message) {
-            Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.hibernate_key::<Chosen>(salt) {
+            // Not while a user's ring is open (review of k220-k245-1):
+            // their session's image is theirs to seal (HibernateUser).
+            Some(protocol::Request::Hibernate(protocol::Hibernate { salt })) => match self.ring.system_hibernate_key::<Chosen>(self.users.iter().map(|user| &user.ring), salt) {
                 Ok(key) => {
                     reply.push(OK);
                     reply.extend_from_slice(key.bytes());
