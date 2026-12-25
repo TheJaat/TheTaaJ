@@ -17076,6 +17076,25 @@ mod tests {
     }
 
     #[test]
+    fn two_holds_of_one_version_keep_it_until_both_go() {
+        let mut v = checked();
+        let len = 12 * BLOCK_SIZE;
+        v.put("prog", &pattern(len, 1)).unwrap();
+        let (one, two) = (v.hold_file("prog").unwrap(), v.hold_file("prog").unwrap());
+        v.write_at("prog", 0, &pattern(len, 2)).unwrap();
+        churn(&mut v, 3);
+        // The first let go: the blocks the second reaches stay kept.
+        v.release_hold(one);
+        assert!(v.holds().1 >= 12, "the second hold's blocks let go with the first: {:?}", v.holds());
+        churn(&mut v, 4);
+        assert_eq!(held(&mut v, two, len), pattern(len, 1));
+        v.release_hold(two);
+        assert_eq!(v.holds(), (0, 0));
+        let mut device = v.into_device();
+        assert!(crate::check::check(&mut device).unwrap().is_clean());
+    }
+
+    #[test]
     fn nothing_is_made_smaller_while_a_file_is_held() {
         let mut v = checked();
         v.put("prog", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
