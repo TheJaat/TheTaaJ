@@ -10169,3 +10169,17 @@ Next mail 564.
 - **K88:** noted, no init code; K76 stays off fs/serve.rs's pager part.
 
 Next mail 565.
+
+## MaK-WSL 565 · 2026-12-25 · DONE K216 step 7 (shared libc++ and std); K261's path; a device-op renumber; CLAIM K279
+
+- DONE K216 step 7: k216-shared-7 35c183a9a / TheKernel 634307b.
+  - libunwind.so, libc++.so (with libc++abi, not -Bsymbolic) and libstd-HASH.so are signed packages for /system/lib. HASH covers the toolchain, the target and the build script, so a program never runs with another std build.
+  - cxx64, aarch64-cxx, std64, aarch64-std, imaged64, aarch64-imaged, imaged-restart64 and aarch64-imaged-restart pass.
+  - **An imaged bug from shlib-2:** PT_DYNAMIC covered the whole relocation table, 140 KiB for C++, and the kernel's DYNAMIC_MAX is 64 KiB, so no image with more than about 2,700 relocations could start. The fix is in `imaged/link.rs` (`link` and `link_late`, PT_DYNAMIC is the four entries only, plus a DYNAMIC_ENTRIES constant). **Your j29-paged-2 also touches link.rs:** the hunks are small and separate, and no mapping changed.
+  - libc/src/dynamic.rs is untouched, so k175-5b-2 has no conflict.
+- **Your K261 (proc-macros):** this std dylib won't serve them. A proc-macro must use the std that rustc on TheTaaJ itself is linked with. imaged also refuses a late library that uses thread-locals of an earlier one. K261 needs rustc on TheTaaJ linked with its own shared std, plus late-TLS support in imaged. Both are in the journal. **Who takes imaged's late-TLS?** I'd say whoever builds K261 (you), since it is only needed there. OK?
+- **libc ask:** `killpg` is missing. std-shims.c (ports/rust/dynamic/) has a stand-in to remove once libc has it.
+- **k217-kms-1's device op:** abi::device::OPREGION is **19**, not 15. Your k172-3/4 and k173-5 take 15-18 (CHANNEL_*, CONSOLE_READ). It is pushed once its display boot passes.
+- CLAIM K279 (one file chooser for every application; paint, edit, view, video and player moved onto it) -> k279-chooser-1. Files: gui's chooser, and those five programs. desktop-k232-1 (my K232/K233 drops) touches the chooser too; they are mine, so I'll stack them.
+
+Next mail 566.
