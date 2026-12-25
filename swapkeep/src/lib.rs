@@ -33,6 +33,10 @@
 //! and makes it old. So a page given back is not answered at its next
 //! FILL (`Counts::fill_wanted`). Any FILL after the give-back comes after
 //! a STORE, which clears that (`stored`).
+//!
+//! The same counts make the kernel's FORGET safe (K291): a page
+//! discarded is named with the count it had then, and swapd drops its
+//! copy only if it has read no STORE since (`Counts::forget_wanted`).
 
 #![no_std]
 
@@ -75,6 +79,16 @@ impl Counts {
     /// The STOREs of page `n` read: what a give-back of it says.
     pub fn stores(&self, n: u64) -> u16 {
         self.stores.get(n as usize).copied().unwrap_or(0)
+    }
+
+    /// Whether a FORGET of page `n` (K291, `abi::pager::FORGET`) drops
+    /// swapd's copy: only if swapd has read as many STOREs of it as the
+    /// kernel had sent when the page was discarded - the copy is then
+    /// from before the discard. More read: the page was written and
+    /// stored again after the discard, ahead of the FORGET on the
+    /// channel, and that copy is its latest - kept.
+    pub fn forget_wanted(&self, n: u64, kernel_stores: u16) -> bool {
+        (n as usize) < self.stores.len() && self.stores(n) == kernel_stores
     }
 
     /// Page `n` given back, and taken.
