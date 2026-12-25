@@ -12,6 +12,8 @@
 int __taaj_tty_mode(int fd, int mode);
 int __taaj_tty_size(int fd, unsigned short *rows, unsigned short *columns);
 int __taaj_tty_tostop(void);
+int __taaj_tty_change(int fd);
+int __taaj_tty_background(void);
 
 #define MODE_CANONICAL 1
 #define MODE_ECHO 2
@@ -133,11 +135,22 @@ int cfsetspeed(struct termios *t, speed_t speed)
     return 0;
 }
 
-/* Each asks only that fd is a terminal: nothing to flush, drain, stop or
- * break here (see tcsetattr). */
+/* Whether fd is a terminal: 0, or -1 and errno. */
 static int terminal(int fd)
 {
     return __taaj_tty_mode(fd, -1) < 0 ? -1 : 0;
+}
+
+/* tcflush, tcdrain, tcflow, tcsendbreak and tcsetpgrp: nothing to flush,
+ * drain, stop or break here (see tcsetattr) - but each is one of the
+ * calls POSIX stops a background job in, as tcsetattr (K45's SIGTTOU,
+ * k45-2; TheJat-WSL's review, mail 449): asked first, as a change of the
+ * terminal's settings - stopped until it is in front, or -1 and EIO for
+ * a job whose shell has ended. Until k45-2 they asked only that fd was a
+ * terminal, and a background job changed what was in front's. */
+static int change(int fd)
+{
+    return __taaj_tty_change(fd) < 0 ? -1 : 0;
 }
 
 int tcflush(int fd, int queue)
@@ -146,10 +159,10 @@ int tcflush(int fd, int queue)
         errno = EINVAL;
         return -1;
     }
-    return terminal(fd);
+    return change(fd);
 }
 
-int tcdrain(int fd) { return terminal(fd); }
+int tcdrain(int fd) { return change(fd); }
 
 /* The session the terminal is the controlling terminal of: the one this
  * program is in - it has no other terminal (and no session takes one
@@ -161,19 +174,28 @@ pid_t tcgetsid(int fd)
     return getsid(0);
 }
 
-/* The terminal's foreground group: the program's own - it is taken to
- * be in the foreground, as no other group can take the terminal from
- * it (unistd.h). */
+/* A group number no process group has (k45-2): what tcgetpgrp says while
+ * this program's job is behind - POSIX's "a value greater than 1 that
+ * does not match the process group ID of any existing process group"
+ * for a terminal whose foreground group is not one it can name. A group
+ * here is a process, numbered by its pid (getpgrp), and the kernel's
+ * pids count up from 1: never this high. */
+#define NO_GROUP_HERE 0x7fffffff
+
+/* The terminal's foreground group: the program's own while its job is in
+ * front (the shell's word for it, K45), else one that is not it - so a
+ * background less, vi or shell knows it is behind (k45-2; until then it
+ * was always the program's own). */
 pid_t tcgetpgrp(int fd)
 {
     if (terminal(fd) < 0)
         return -1;
-    return getpgrp();
+    return __taaj_tty_background() ? NO_GROUP_HERE : getpgrp();
 }
 
 int tcsetpgrp(int fd, pid_t group)
 {
-    if (terminal(fd) < 0)
+    if (change(fd) < 0)
         return -1;
     if (group != getpgrp()) {
         errno = EPERM;
@@ -232,11 +254,11 @@ int tcflow(int fd, int action)
         errno = EINVAL;
         return -1;
     }
-    return terminal(fd);
+    return change(fd);
 }
 
 int tcsendbreak(int fd, int duration)
 {
     (void)duration;
-    return terminal(fd);
+    return change(fd);
 }

@@ -24,20 +24,38 @@
 //!    tell is said at once; a SIGSTOP's stop (decided as it is sent) is
 //!    told once; then nothing again.
 //! 6. SIGTTOU under `stty tostop` (k45-k253-1): `jobcheck output`, started
-//!    behind with TOSTOP (abi::startup's bits: its word from its first
-//!    instruction), asks before a write to its terminal (JOB_TERMINAL's
-//!    CHECK, taaj::terminal_wait) - Stopped(SIGTTOU). Brought in front
-//!    (its word set, as the shell's `fg` does) and continued, its write
-//!    goes on and it ends with 0.
+//!    in a job's group whose word says behind with TOSTOP (set before it
+//!    starts, as the shell's line does, k45-2), asks before a write to
+//!    its terminal (JOB_TERMINAL's CHECK, taaj::terminal_wait) -
+//!    Stopped(SIGTTOU). Brought in front (the group's word set, as the
+//!    shell's `fg` does) and continued through the group, its write goes
+//!    on and it ends with 0.
 //! 7. POSIX's two other cases: behind without TOSTOP a write goes on
 //!    (it ends with 0, never stopped); a change of the terminal's
 //!    settings stops it, tostop or not - continued while still behind
 //!    (`bg`), it is stopped again, as POSIX's retried call is.
-//! 8. JOB_TERMINAL's rules: SET on itself and unknown bits refused, GET
-//!    reads what was set, CHECK only on itself.
+//! 8. JOB_TERMINAL's rules: SET on itself, on a process, with unknown
+//!    bits or through a group copy without KILL refused; GET reads what
+//!    was set, on the group and on its program; CHECK only on itself;
+//!    SIGNAL of no signal refused.
 //! 9. SCHED_FIFO (K253, k45-k253-1): the kernel's FIFO flag, set on a
 //!    thread, read back as set; set on the process, a thread made after
 //!    starts with it; on a child, by its handle; 2 refused.
+//! 10. A pipeline (k45-2, TheJat-WSL's review, mail 449): SIGTTOU goes to
+//!    the whole job - `a | b &` under tostop, `a` writes, and `b` (here
+//!    `forever spin`, which never writes) is stopped by SIGTTOU too.
+//! 11. A grandchild (k45-2): `jobcheck relay` in the job starts `jobcheck
+//!    output` itself (taaj's own start: a group inside the job's) - the
+//!    grandchild's write stops the job, the relay with it; `fg` (the word
+//!    and a SIGCONT on the group) lets the grandchild end, and the relay
+//!    after it, with 0.
+//! 12. Orphaned (k45-2, mail 449's bug 1): `jobcheck orphaner` sets its
+//!    own job's word (behind, TOSTOP), starts two writers in it and ends
+//!    once both are stopped. The kernel orphans the job, and as it has
+//!    members stopped sends them SIGHUP then SIGCONT: the one that
+//!    ignores SIGHUP is continued, asks again, and is refused - Orphaned
+//!    (C's EIO), not stopped for ever; the other is ended by SIGHUP. They
+//!    say so on a channel this program reads.
 //!
 //! Each check prints "jobcheck: <n> passed" or "jobcheck: <n> FAILED:
 //! why"; the last line is "jobcheck: all passed" or "jobcheck: FAILED".
@@ -51,6 +69,7 @@ use abi::signal::{exit_code, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU
 use abi::wait_events::{Event, CONTINUED, OPTIONS, STOPPED};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -138,86 +157,136 @@ fn system_refused() -> Result<(), String> {
 /// One check: its name and what it does.
 type Check = (&'static str, fn() -> Result<(), String>);
 
-/// This program started again, as a job's program that asks before it
-/// writes (`output`) or changes the terminal's settings (`settings`),
-/// with `terminal` (abi::startup's BACKGROUND and TOSTOP) its place.
-fn start_asking(what: &str, terminal: u64) -> Result<Handle, String> {
-    let given = taaj::start::Given { terminal, ..taaj::start::Given::default() };
-    taaj::start::start("jobcheck", &[what], given)
+/// This program started again (`arguments`: one of `main`'s roles), in
+/// the job's group `group` if any - with this program's services handed
+/// down: the relay and the orphaner start programs themselves, through
+/// init (without them each ended with 3, "no start", in the first boot:
+/// journal NNN-k45-2, Bugs).
+fn start_self(arguments: &[&str], group: Option<Handle>) -> Result<Handle, String> {
+    // Its output and errors this program's (check 12's writers say what
+    // they were told on them): `Given::default()` hands no output at all.
+    let given = taaj::start::Given { group, services: true, ..taaj::start::Given::inherited() };
+    taaj::start::start("jobcheck", arguments, given)
 }
 
-fn word(process: Handle) -> Result<u64, String> {
-    taaj::job_terminal_get(process).map_err(|e| format!("job_terminal GET: {e:?}"))
+/// A job's group with `word` (abi::job_terminal's), as the shell makes
+/// one for each line (k45-2): the word set before anything starts in it.
+fn job(word: u64) -> Result<Handle, String> {
+    let group = taaj::sched_group_create(None).map_err(|e| format!("a group: {e:?}"))?;
+    set_word(group, word)?;
+    Ok(group)
 }
 
-fn set_word(process: Handle, word: u64) -> Result<(), String> {
-    taaj::job_terminal_set(process, word).map_err(|e| format!("job_terminal SET {word}: {e:?}"))
+fn word(handle: Handle) -> Result<u64, String> {
+    taaj::job_terminal_get(handle).map_err(|e| format!("job_terminal GET: {e:?}"))
+}
+
+fn set_word(group: Handle, word: u64) -> Result<(), String> {
+    taaj::job_terminal_set(group, word).map_err(|e| format!("job_terminal SET {word}: {e:?}"))
+}
+
+/// The shell's `fg` (k45-2): the job's word in front, then SIGCONT to
+/// every program in it.
+fn bring_in_front(group: Handle) -> Result<(), String> {
+    set_word(group, abi::job_terminal::TOSTOP)?;
+    taaj::job_terminal_signal(group, SIGCONT).map_err(|e| format!("job_terminal SIGNAL SIGCONT: {e:?}"))
+}
+
+/// The exit codes of `jobcheck output` and its kin: what the terminal
+/// said (taaj::TerminalWait).
+fn code_of(wait: taaj::TerminalWait) -> i64 {
+    match wait {
+        taaj::TerminalWait::Go => 0,
+        taaj::TerminalWait::Orphaned => 5,
+        taaj::TerminalWait::Caught => 6,
+    }
 }
 
 fn tostop_write_stops() -> Result<(), String> {
     use abi::job_terminal::{BACKGROUND, TOSTOP};
-    let child = start_asking("output", abi::startup::BACKGROUND | abi::startup::TOSTOP)?;
+    let group = job(BACKGROUND | TOSTOP)?;
+    let child = start_self(&["output"], Some(group))?;
     let result = (|| {
         expect(child, STOPPED, Event::Stopped(SIGTTOU))?;
-        match word(child)? {
-            w if w == BACKGROUND | TOSTOP => {}
-            w => return Err(format!("its word is {w}, not BACKGROUND | TOSTOP from its start")),
+        match (word(child)?, word(group)?) {
+            (w, g) if w == BACKGROUND | TOSTOP && g == w => {}
+            (w, g) => return Err(format!("its word is {w}, its group's {g}, not BACKGROUND | TOSTOP")),
         }
         // `fg`: in front first, then continued. Not `Continued` looked
         // for: a wait tells the latest state, as POSIX's waitpid does,
         // and this child writes and ends at once - on AArch64 it had
         // ended before the wait looked (`told Ended(0), not Continued`,
         // journal NNN-k45-k253-1, Bug 2). Its end with 0 is the proof
-        // that it went on, in front, and wrote.
-        set_word(child, TOSTOP)?;
-        // Asked for its end alone (no options), so that a quick wait's
-        // `Continued` is not told either.
-        send(child, SIGCONT)?;
+        // that it went on, in front, and wrote. Asked for its end alone
+        // (no options), so that a quick wait's `Continued` is not told
+        // either.
+        bring_in_front(group)?;
         expect(child, 0, Event::Ended(0))
     })();
     if result.is_err() {
         let _ = taaj::signal_send(child, SIGKILL);
     }
+    let _ = taaj::close(group);
     result
 }
 
 fn posix_other_cases() -> Result<(), String> {
+    use abi::job_terminal::BACKGROUND;
     // Behind, tostop off: the write goes on.
-    let child = start_asking("output", abi::startup::BACKGROUND)?;
+    let group = job(BACKGROUND)?;
+    let child = start_self(&["output"], Some(group))?;
     expect(child, OPTIONS, Event::Ended(0)).map_err(|why| format!("a background write without tostop: {why}"))?;
     // A change of settings behind: stopped, tostop or not; continued
     // still behind (`bg`), stopped again.
-    let child = start_asking("settings", abi::startup::BACKGROUND)?;
+    let child = start_self(&["settings"], Some(group))?;
     let result = (|| {
         expect(child, STOPPED, Event::Stopped(SIGTTOU))?;
         // Its continue is not looked for (Bug 2: the latest state is
         // told, and it is stopped again at once); a second stop by
         // SIGTTOU proves it was continued and asked again.
-        send(child, SIGCONT)?;
+        taaj::job_terminal_signal(group, SIGCONT).map_err(|e| format!("SIGNAL SIGCONT: {e:?}"))?;
         expect(child, STOPPED, Event::Stopped(SIGTTOU)).map_err(|why| format!("continued behind: {why}"))
     })();
     send(child, SIGKILL)?;
     expect(child, OPTIONS, Event::Ended(exit_code(SIGKILL)))?;
+    let _ = taaj::close(group);
     result
 }
 
 fn job_terminal_rules() -> Result<(), String> {
-    use abi::job_terminal::{BACKGROUND, CHECK, OUTPUT, TOSTOP};
+    use abi::job_terminal::{BACKGROUND, CHECK, OUTPUT, SIGNAL, TOSTOP};
     use abi::signal::SELF;
     if taaj::job_terminal_set(SELF, 0) != Err(taaj::Error::InvalidArgument) {
         return Err(String::from("SET on itself was not refused"));
     }
+    // In the shell's job, in front with tostop off (jobcheck-test runs it
+    // so): its word says nothing.
     if word(SELF)? != 0 {
-        return Err(String::from("its own word is not 0: nobody set it"));
+        return Err(String::from("its own word is not 0: its job is in front, tostop off"));
     }
-    let child = start(&["spin"])?;
+    let group = job(0)?;
+    let child = start_self(&["spin"], Some(group))?;
     let result = (|| {
-        if taaj::job_terminal_set(child, 4) != Err(taaj::Error::InvalidArgument) {
+        if taaj::job_terminal_set(child, 0) != Err(taaj::Error::WrongType) {
+            return Err(String::from("SET on a process, not its group, was not refused"));
+        }
+        if taaj::job_terminal_set(group, 4) != Err(taaj::Error::InvalidArgument) {
             return Err(String::from("SET of an unknown bit was not refused"));
         }
-        set_word(child, BACKGROUND | TOSTOP)?;
-        if word(child)? != BACKGROUND | TOSTOP {
-            return Err(String::from("GET did not read what SET wrote"));
+        set_word(group, BACKGROUND | TOSTOP)?;
+        if word(group)? != BACKGROUND | TOSTOP || word(child)? != BACKGROUND | TOSTOP {
+            return Err(String::from("GET did not read what SET wrote, on the group and on its program"));
+        }
+        // The copy a program is handed: no KILL, no SET, no SIGNAL.
+        let copy = taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).map_err(|e| format!("duplicate: {e:?}"))?;
+        let (set, signal) = (taaj::job_terminal_set(copy, 0), taaj::job_terminal_signal(copy, SIGCONT));
+        let _ = taaj::close(copy);
+        if set != Err(taaj::Error::AccessDenied) || signal != Err(taaj::Error::AccessDenied) {
+            return Err(format!("a copy without KILL: SET gave {set:?}, SIGNAL {signal:?}, not AccessDenied"));
+        }
+        let none = abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, group, SIGNAL, 0));
+        if none != Err(taaj::Error::InvalidArgument) {
+            return Err(format!("SIGNAL of signal 0 gave {none:?}"));
         }
         let check = abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, child, CHECK, OUTPUT));
         if check != Err(taaj::Error::InvalidArgument) {
@@ -227,7 +296,130 @@ fn job_terminal_rules() -> Result<(), String> {
     })();
     send(child, SIGKILL)?;
     expect(child, OPTIONS, Event::Ended(exit_code(SIGKILL)))?;
+    let _ = taaj::close(group);
     result
+}
+
+fn pipeline_stops_whole() -> Result<(), String> {
+    use abi::job_terminal::{BACKGROUND, TOSTOP};
+    let group = job(BACKGROUND | TOSTOP)?;
+    // `b` first, so it surely runs before `a` writes; it never writes.
+    let b = start_self(&["spin"], Some(group))?;
+    let a = start_self(&["output"], Some(group))?;
+    let result = (|| {
+        expect(a, STOPPED, Event::Stopped(SIGTTOU)).map_err(|why| format!("the writer: {why}"))?;
+        expect(b, STOPPED, Event::Stopped(SIGTTOU)).map_err(|why| format!("the other program of the job: {why}"))?;
+        bring_in_front(group)?;
+        expect(a, 0, Event::Ended(0)).map_err(|why| format!("the writer, in front: {why}"))
+    })();
+    if result.is_err() {
+        let _ = taaj::signal_send(a, SIGKILL);
+    }
+    send(b, SIGKILL)?;
+    expect(b, 0, Event::Ended(exit_code(SIGKILL)))?;
+    let _ = taaj::close(group);
+    result
+}
+
+fn grandchild_stops() -> Result<(), String> {
+    use abi::job_terminal::{BACKGROUND, TOSTOP};
+    let group = job(BACKGROUND | TOSTOP)?;
+    let relay = start_self(&["relay"], Some(group))?;
+    let result = (|| {
+        // The relay never writes: stopped by its grandchild's SIGTTOU,
+        // sent to the whole job.
+        expect(relay, STOPPED, Event::Stopped(SIGTTOU)).map_err(|why| format!("the relay: {why}"))?;
+        // `fg`: the grandchild, whom this program holds no handle to, is
+        // continued through the group, writes, ends; then the relay.
+        bring_in_front(group)?;
+        expect(relay, 0, Event::Ended(0)).map_err(|why| format!("after fg: {why}"))
+    })();
+    if result.is_err() {
+        let _ = taaj::job_terminal_signal(group, SIGKILL);
+    }
+    let _ = taaj::close(group);
+    result
+}
+
+fn orphaned_refused() -> Result<(), String> {
+    let (read, write) = taaj::channel_create().map_err(|e| format!("a channel: {e:?}"))?;
+    let given = taaj::start::Given { output: Some(write), screen: false, services: true, ..taaj::start::Given::default() };
+    let orphaner = taaj::start::start("jobcheck", &["orphaner"], given)?;
+    expect(orphaner, 0, Event::Ended(0)).map_err(|why| format!("the orphaner: {why}"))?;
+    // Everything its writers said, until both have ended (their copies
+    // of the channel closed) - at most 20 s.
+    let deadline = taaj::ticks() + 20 * abi::TICKS_PER_SECOND;
+    let mut said = String::new();
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    loop {
+        match taaj::receive_until(read, &mut message, &mut [], deadline) {
+            Ok((n, _)) if n > 0 && message[0] == abi::stream::DATA => said.push_str(core::str::from_utf8(&message[1..n]).unwrap_or("?")),
+            Ok(_) => {}
+            Err(taaj::Error::PeerClosed) => break,
+            Err(e) => {
+                let _ = taaj::close(read);
+                return Err(format!("reading what they said ({said:?}): {e:?}"));
+            }
+        }
+    }
+    let _ = taaj::close(read);
+    let lines: Vec<&str> = said.lines().collect();
+    if !lines.contains(&"orphaned: Orphaned") {
+        return Err(format!("the writer that ignores SIGHUP did not say Orphaned: {said:?}"));
+    }
+    // Its "asking" may or may not have gone before the other's SIGTTOU
+    // stopped it too: only that it never went on is looked at. Both ended
+    // (the channel closed), so SIGHUP ended it - jobcheck-test.sh looks
+    // for the kernel's line too.
+    if lines.iter().any(|line| line.starts_with("hup: went on")) {
+        return Err(format!("the writer that takes SIGHUP's default was not ended by it: {said:?}"));
+    }
+    Ok(())
+}
+
+/// `jobcheck orphaner` (check 12): sets its own job's word, behind with
+/// TOSTOP - so it is the job's shell - starts two writers in it, and
+/// ends once both are stopped. 0, or a code saying what went wrong.
+fn orphaner() -> i64 {
+    use abi::job_terminal::{BACKGROUND, TOSTOP};
+    let Ok(group) = job(BACKGROUND | TOSTOP) else { return 2 };
+    // One after the other: the second's SIGTTOU stops the whole job, and
+    // the first must have said it ignores SIGHUP by then.
+    for role in ["orphaned", "hup"] {
+        let Ok(writer) = start_self(&[role], Some(group)) else { return 3 };
+        if expect(writer, STOPPED, Event::Stopped(SIGTTOU)).is_err() {
+            let _ = taaj::job_terminal_signal(group, SIGKILL);
+            return 4;
+        }
+    }
+    // Ends with the job stopped: the kernel's to deal with.
+    0
+}
+
+/// `jobcheck output` (checks 6, 7, 10, 11): asks before a write, as
+/// taaj::write does, counting the STOPPED answers. 0 once it may write,
+/// having been told STOPPED at most once - each of these checks stops it
+/// once - or 7: it asked again while still stopped. The kernel held a
+/// program stopped by its own CHECK only at its next interrupt, so it
+/// went on asking until the next tick (k45-2's Bugs: 18 asks in one
+/// stop); held inside the call now, it asks once more, continued.
+fn output() -> i64 {
+    use abi::job_terminal::{CHECK, GO, ORPHANED, OUTPUT, STOPPED};
+    let mut stopped = 0;
+    loop {
+        match abi::decode(taaj::syscall(abi::call::JOB_TERMINAL, abi::signal::SELF, CHECK, OUTPUT)) {
+            Ok(STOPPED) => stopped += 1,
+            Ok(GO) if stopped <= 1 => return 0,
+            Ok(GO) => return 7,
+            Ok(ORPHANED) => return 5,
+            _ => return 6,
+        }
+    }
+}
+
+/// Says `line` on standard output (check 12's channel).
+fn say(line: &str) {
+    let _ = taaj::write(format!("{line}\n").as_bytes());
 }
 
 fn fifo_read_back() -> Result<(), String> {
@@ -276,21 +468,43 @@ fn fifo_read_back() -> Result<(), String> {
 }
 
 fn main() -> i64 {
-    // Started again by check 6 or 7: a job's program that asks before it
-    // writes or changes the terminal's settings, and ends with 0 once it
-    // may (taaj::terminal_wait - what taaj::write and libc's tcsetattr do).
+    // Started again by the checks from 6: a job's program that asks
+    // before it writes or changes the terminal's settings, and ends with
+    // what the terminal said (`code_of`: 0 once it may) - taaj::write and
+    // libc's tcsetattr ask so (taaj::terminal_wait).
     match taaj::command_line().arguments.first().map(String::as_str) {
-        Some("output") => {
-            taaj::terminal_wait(abi::job_terminal::OUTPUT);
-            return 0;
+        Some("output") => return output(),
+        Some("settings") => return code_of(taaj::terminal_wait(abi::job_terminal::SETTINGS)),
+        Some("spin") => loop {
+            core::hint::spin_loop();
+        },
+        // Check 11: a program of the job starting one of its own, as a
+        // script's `sh` starts `cat`: given no group, taaj's start puts
+        // it in one inside this one's job. Ends as the grandchild did.
+        Some("relay") => {
+            let Ok(grandchild) = start_self(&["output"], None) else { return 3 };
+            return match taaj::wait_events(&[grandchild], 0) {
+                Ok((_, Event::Ended(code))) => code,
+                _ => 4,
+            };
         }
-        Some("settings") => {
-            taaj::terminal_wait(abi::job_terminal::SETTINGS);
-            return 0;
+        Some("orphaner") => return orphaner(),
+        // Check 12's two writers: SIGHUP ignored, or SIGHUP's default.
+        Some("orphaned") => {
+            let _ = taaj::signal_setup(0, 0, abi::signal::bit(abi::signal::SIGHUP), 0);
+            let wait = taaj::terminal_wait(abi::job_terminal::OUTPUT);
+            say(&format!("orphaned: {wait:?}"));
+            return code_of(wait);
+        }
+        Some("hup") => {
+            say("hup: asking");
+            let wait = taaj::terminal_wait(abi::job_terminal::OUTPUT);
+            say(&format!("hup: went on ({wait:?})"));
+            return code_of(wait);
         }
         _ => {}
     }
-    let checks: [Check; 9] = [
+    let checks: [Check; 12] = [
         ("held until killed", held_until_killed),
         ("stop, continue, stop", stop_continue_stop),
         ("SIGINT ends a stopped job", interrupt_ends_stopped),
@@ -300,6 +514,9 @@ fn main() -> i64 {
         ("SIGTTOU: POSIX's other cases", posix_other_cases),
         ("JOB_TERMINAL's rules", job_terminal_rules),
         ("SCHED_FIFO read back", fifo_read_back),
+        ("SIGTTOU to the whole job: a pipeline", pipeline_stops_whole),
+        ("SIGTTOU to the whole job: a grandchild", grandchild_stops),
+        ("an orphaned job: EIO, not a hang", orphaned_refused),
     ];
     let mut failed = false;
     for (n, (what, check)) in checks.iter().enumerate() {

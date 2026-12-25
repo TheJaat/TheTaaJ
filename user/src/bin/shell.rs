@@ -613,10 +613,33 @@ struct Job {
     /// Those whose file could not be written, kept to be told when the
     /// job is over.
     errors_failed: Vec<Pumped>,
+    /// Its group of processes, the shell's own copy (with KILL, k45-2):
+    /// where its word at the terminal is kept (K45's SIGTTOU) - one SET
+    /// for every program of it, and every program they start - and what
+    /// `fg` and `bg` continue all of them through. None if no group
+    /// could be made: then only its own programs are reached.
+    group: Option<JobGroup>,
+}
+
+/// A job's group handle, closed when the job is forgotten (k45-2): a
+/// job is taken apart field by field in several places, and this one
+/// must never be left behind open.
+struct JobGroup(Handle);
+
+impl Drop for JobGroup {
+    fn drop(&mut self) {
+        let _ = taaj::close(self.0);
+    }
+}
+
+/// The word a job's group is given (K45's SIGTTOU): behind unless it is
+/// in front, and whether `stty tostop` is on.
+fn place_word(background: bool, tostop: bool) -> u64 {
+    (if background { abi::job_terminal::BACKGROUND } else { 0 }) | (if tostop { abi::job_terminal::TOSTOP } else { 0 })
 }
 
 impl Job {
-    /// A job of `processes`, all running.
+    /// A job of `processes`, all running, in `group`.
     #[allow(clippy::too_many_arguments)] // each one of its parts, given
     fn new(
         number: usize,
@@ -627,10 +650,11 @@ impl Job {
         sink: Option<String>,
         feed: Option<Feed>,
         errors: Vec<Pumped>,
+        group: Option<JobGroup>,
     ) -> Job {
         let codes = alloc::vec![None; processes.len()];
         let stopped = alloc::vec![None; processes.len()];
-        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new() }
+        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new(), group }
     }
 
     /// The shell's ends of its channels - output, input, errors - let
@@ -686,18 +710,16 @@ impl Job {
         }
     }
 
-    /// Tells each of its programs still there where it is now (K45's
-    /// SIGTTOU, k45-k253-1): behind unless it is the foreground job (0),
-    /// and whether `stty tostop` is on - the word the kernel's
-    /// JOB_TERMINAL decides by when a program writes to the terminal or
-    /// changes its settings. Before a continue: `fg` tells it it is in
-    /// front first, so that the write it was stopped in goes on.
+    /// Tells it where it is now (K45's SIGTTOU, k45-k253-1): behind
+    /// unless it is the foreground job (0), and whether `stty tostop` is
+    /// on - the word the kernel's JOB_TERMINAL decides by when a program
+    /// writes to the terminal or changes its settings. On its group
+    /// (k45-2): every program of it, and every program they started, in
+    /// one call. Before a continue: `fg` tells it it is in front first,
+    /// so that the write it was stopped in goes on.
     fn tell_place(&self, tostop: bool) {
-        let word = (if self.number != 0 { abi::job_terminal::BACKGROUND } else { 0 }) | (if tostop { abi::job_terminal::TOSTOP } else { 0 });
-        for (n, &process) in self.processes.iter().enumerate() {
-            if self.codes[n].is_none() {
-                let _ = taaj::job_terminal_set(process, word);
-            }
+        if let Some(group) = &self.group {
+            let _ = taaj::job_terminal_set(group.0, place_word(self.number != 0, tostop));
         }
     }
 
@@ -709,11 +731,24 @@ impl Job {
     /// Continues every stopped program (SIGCONT). It is running from
     /// here on, as far as the shell is concerned: the kernel's own
     /// news of the continue, when it comes, says the same.
+    ///
+    /// Through its group when it has one (k45-2): a program one of its
+    /// programs started - `make`'s compiler, a script's `cat` - stopped
+    /// by SIGTTOU with the rest of the job (POSIX sends it to the whole
+    /// group), is continued too, as POSIX's shell continues the process
+    /// group; the shell holds no handle to it.
     fn resume(&mut self) {
+        let mut any = false;
         for (n, &process) in self.processes.iter().enumerate() {
             if self.codes[n].is_none() && self.stopped[n].take().is_some() {
-                let _ = taaj::signal_send(process, SIGCONT);
+                any = true;
+                if self.group.is_none() {
+                    let _ = taaj::signal_send(process, SIGCONT);
+                }
             }
+        }
+        if let Some(group) = self.group.as_ref().filter(|_| any) {
+            let _ = taaj::job_terminal_signal(group.0, SIGCONT);
         }
         self.told_stopped = false;
     }
@@ -3345,20 +3380,6 @@ impl Shell {
         if errors_elsewhere && stderr.is_some() {
             flags |= abi::startup::ERROR_ELSEWHERE as u16;
         }
-        // Its place at the terminal from its first instruction (K45's
-        // SIGTTOU, k45-k253-1): behind for a line run with `&`, and
-        // whether `stty tostop` is on - the kernel sets its word from
-        // these at its start, before it could write a line. Not for a
-        // terminal or a shell of a terminal of its own: no job of this
-        // terminal's.
-        if !matches!(grant, Grant::Terminal | Grant::Shell) {
-            if self.redirection.try_borrow().is_ok_and(|redirection| redirection.background) {
-                flags |= abi::startup::BACKGROUND as u16;
-            }
-            if self.tostop.get() {
-                flags |= abi::startup::TOSTOP as u16;
-            }
-        }
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
         let offered = [
@@ -3380,9 +3401,16 @@ impl Shell {
             }
         }
         // The job's group (K100, startup::GROUP in the request's
-        // flags): a copy for each program, after the flags' handles.
-        // Without one, init gives the program a group of its own.
-        if let Some(copy) = self.job_group.get().and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
+        // flags): a copy for each program, after the flags' handles -
+        // without KILL, so that no program sets its job's word at the
+        // terminal or signals its job (k45-2). Without one, init gives
+        // the program a group of its own. Not for a terminal or the
+        // shell of a terminal of its own (k45-2): they are no job of
+        // this terminal's, and the job's word (K45's SIGTTOU), which
+        // every program inside its group reads, would stop that shell's
+        // prompt in its own window.
+        let job_group = self.job_group.get().filter(|_| !matches!(grant, Grant::Terminal | Grant::Shell));
+        if let Some(copy) = job_group.and_then(|group| taaj::duplicate(group, taaj::rights::DUPLICATE | taaj::rights::TRANSFER).ok()) {
             handles[count] = copy;
             count += 1;
             flags |= abi::startup::GROUP as u16;
@@ -3468,7 +3496,7 @@ impl Shell {
     fn wait_for(&self, names: Vec<String>, processes: &[Handle], output: Option<Handle>, feed: Option<Feed>, errors: Vec<Pumped>) -> Result<Waited, Error> {
         // The line, for `jobs` and `fg` if it is stopped.
         let text = self.redirection.borrow().text.clone();
-        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed, errors));
+        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed, errors, self.job_group_copy()));
         let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
         // The terminal as it was, whatever the programs asked of it (a
         // raw mode, no echo): the shell's next line is typed as usual -
@@ -3488,6 +3516,15 @@ impl Shell {
         }
     }
 
+    /// The shell's own copy of the line's job group, for its Job
+    /// (k45-2): with KILL - the word at the terminal set and the job
+    /// continued through it after the line's own handle is closed.
+    fn job_group_copy(&self) -> Option<JobGroup> {
+        let group = self.job_group.get()?;
+        let rights = taaj::rights::DUPLICATE | taaj::rights::TRANSFER | taaj::rights::KILL;
+        taaj::duplicate(group, rights).ok().map(JobGroup)
+    }
+
     /// Makes what was just started a background job: says its number,
     /// and does not wait. From here on `attend` looks after it, and
     /// the job owns the process handles.
@@ -3505,7 +3542,7 @@ impl Shell {
         // another job while the user may still be thinking of the old.
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job::new(number, text, names, processes, output, sink, feed, errors));
+        jobs.push(Job::new(number, text, names, processes, output, sink, feed, errors, self.job_group_copy()));
     }
 
     /// The foreground job (`jobs[at]`) has stopped (K45): it becomes a
@@ -4431,6 +4468,14 @@ impl Shell {
             drop(jobs);
             return say!(self, "kill: no job {number} (see jobs)\n");
         };
+        // To the whole job through its group (k45-2), as POSIX's kill of
+        // a job is to its process group: a program one of its programs
+        // started too - `kill -s CONT` continues a grandchild stopped by
+        // SIGTTOU with the rest.
+        if let Some(group) = &job.group {
+            let _ = taaj::job_terminal_signal(group.0, signal);
+            return;
+        }
         for (n, &process) in job.processes.iter().enumerate() {
             if job.codes[n].is_none() {
                 let _ = taaj::signal_send(process, signal);
@@ -4444,13 +4489,24 @@ impl Shell {
             drop(jobs);
             return say!(self, "kill: no job {number} (see jobs)\n");
         };
-        for (n, &process) in job.processes.iter().enumerate() {
-            if job.codes[n].is_some() {
-                continue;
-            }
+        // Its own programs killed first - a kill's code (abi::STOPPED,
+        // "killed") is the first and stays - then every program of its
+        // group (k45-2): one its programs started, stopped by SIGTTOU
+        // with the job (the kernel stops the whole group), would otherwise
+        // stay stopped after them. (SIGKILL to the group first made the
+        // job's own programs end "by SIGKILL": boot64-test's `[3] killed
+        // forever yield`, k45-2's Bugs.)
+        let live: Vec<usize> = (0..job.processes.len()).filter(|&n| job.codes[n].is_none()).collect();
+        for &n in &live {
             // A kill that fails found the program already ended; the
-            // wait then returns at once, with how it did end.
-            let _ = taaj::kill(process);
+            // wait below then returns at once, with how it did end.
+            let _ = taaj::kill(job.processes[n]);
+        }
+        if let Some(group) = &job.group {
+            let _ = taaj::job_terminal_signal(group.0, abi::signal::SIGKILL);
+        }
+        for n in live {
+            let process = job.processes[n];
             // A stopped program too: a kill always lets it go (K45).
             if let Ok((_, code)) = taaj::wait_any(&[process]) {
                 job.codes[n] = Some(code);
@@ -5112,8 +5168,14 @@ impl Shell {
             None => taaj::sched_group_create(None).ok(),
             Some(_) => None,
         };
-        if job_group.is_some() {
+        if let Some(group) = job_group {
             self.job_group.set(job_group);
+            // Its place at the terminal before its first program starts
+            // (K45's SIGTTOU, k45-2): behind for a line run with `&`, and
+            // whether `stty tostop` is on - on the group, which every
+            // program of the line, and every program they start, reads.
+            let background = self.redirection.borrow().background;
+            let _ = taaj::job_terminal_set(group, place_word(background, self.tostop.get()));
         }
         match line.as_slice() {
             // A subshell, `( ... )`: the language, here.
@@ -5523,7 +5585,24 @@ impl Shell {
             Ok(None) => return say!(self, "open {path}: there is no {program}\n"),
             Err(why) => return say!(self, "open {path}: {program} {why}\n"),
         };
-        let Some(process) = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false }) else {
+        // A job behind, as `&` makes one (K45's SIGTTOU): a group of its
+        // own, its word set before it starts, as a line's (k45-2). Not
+        // inside a line, so no line's group is in the way.
+        let made = match self.job_group.get() {
+            None => taaj::sched_group_create(None).ok(),
+            Some(_) => None,
+        };
+        if let Some(group) = made {
+            let _ = taaj::job_terminal_set(group, place_word(true, self.tostop.get()));
+            self.job_group.set(Some(group));
+        }
+        let started = self.start(program, &arguments, Some(image), Grant::Usual, Output::Screen, Stdin { channel: None, keyboard: false });
+        let group = self.job_group_copy();
+        if let Some(made) = made {
+            self.job_group.set(None);
+            let _ = taaj::close(made);
+        }
+        let Some(process) = started else {
             return;
         };
         println!("[shell] the terminal asked to open {path}: {program} started, its arguments {arguments:?}");
@@ -5532,10 +5611,7 @@ impl Shell {
         let mut jobs = self.jobs.borrow_mut();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        let job = Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new());
-        // A job behind, as one started with `&` (K45's SIGTTOU).
-        job.tell_place(self.tostop.get());
-        jobs.push(job);
+        jobs.push(Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new(), group));
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work

@@ -266,22 +266,20 @@ fn fifo_of(target: u64, id: u64) -> bool {
 
 /// Sets `policy` for (target, id): its priority read, the new one
 /// worked out, and set - EPERM above the caller's ceiling - then its
-/// FIFO flag, SCHED_FIFO's alone (k45-k253-1). The priority first: one
-/// refused leaves the policy as it was.
+/// FIFO flag, SCHED_FIFO's alone (k45-k253-1). A failure leaves the
+/// policy as it was (abi::sched::set_policy_words, k45-2: until then a
+/// refused flag left the new priority set).
 fn set_policy(target: u64, id: u64, policy: c_int, param: *const SchedParam) -> c_int {
     let Ok(level) = taaj::sched_get(target, id, abi::sched::PRIORITY) else { return ESRCH };
     let priority = match wanted(policy, param, abi::sched::priority(level)) {
         Ok(priority) => priority,
         Err(error) => return error,
     };
-    match taaj::sched_set(target, id, abi::sched::PRIORITY, abi::sched::level(priority)) {
+    let set = |what, value| taaj::sched_set(target, id, what, value);
+    match abi::sched::set_policy_words(level, abi::sched::level(priority), abi::sched::fifo_of(policy), set) {
         Ok(()) => {
             if target == abi::sched::THREAD {
                 THREAD_SET.store(true, core::sync::atomic::Ordering::Relaxed);
-            }
-            let fifo = u64::from(abi::sched::fifo_of(policy));
-            if taaj::sched_set(target, id, abi::sched::FIFO, fifo).is_err() {
-                return ESRCH;
             }
             0
         }
@@ -581,7 +579,12 @@ pub(crate) fn spawn_level(scheduler: bool, param: bool, policy: c_int, priority:
     let Some(wanted) = abi::sched::spawned(scheduler, param, policy, i64::from(priority), caller, caller_fifo).map_err(|_| EINVAL)? else {
         return Ok(None);
     };
-    let Ok(ceiling) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::CEILING) else { return Err(EAGAIN) };
+    // Inheriting, a ceiling the kernel will not say is the kernel's own
+    // start, as for a priority it will not say (above) - never a failed
+    // posix_spawn for a policy nobody asked for (k45-2, mail 449's nit).
+    let Ok(ceiling) = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::CEILING) else {
+        return if inherit { Ok(None) } else { Err(EAGAIN) };
+    };
     if !abi::sched::within_ceiling(wanted.priority, abi::sched::priority(ceiling)) {
         return if inherit { Ok(None) } else { Err(EPERM) };
     }
