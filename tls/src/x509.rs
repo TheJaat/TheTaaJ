@@ -52,6 +52,8 @@ const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
 /// id-kp-serverAuth, 1.3.6.1.5.5.7.3.1; anyExtendedKeyUsage, 2.5.29.37.0.
 const SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 const ANY_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+/// id-kp-clientAuth (RFC 5280, 4.2.1.12): a TLS client's certificate.
+const CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
 pub(crate) const SEQUENCE: u8 = 0x30;
 pub(crate) const OID: u8 = 0x06;
@@ -340,6 +342,9 @@ pub struct Certificate<'a> {
     pub key_usage: Option<(bool, bool)>,
     /// From extKeyUsage, if it has one: whether it allows a TLS server.
     pub server_auth: Option<bool>,
+    /// From extKeyUsage, if it has one: whether it allows a TLS client
+    /// (k218-eap-1: a client's certificate, as an EAP-TLS server checks it).
+    pub client_auth: Option<bool>,
     /// Its subject alternative names: DNS names and IPv4 addresses.
     pub names: Vec<&'a [u8]>,
     pub addresses: Vec<[u8; 4]>,
@@ -410,6 +415,7 @@ impl<'a> Certificate<'a> {
             path_length: None,
             key_usage: None,
             server_auth: None,
+            client_auth: None,
             names: Vec::new(),
             addresses: Vec::new(),
         };
@@ -482,12 +488,14 @@ impl<'a> Certificate<'a> {
                     let (purposes, _) = outer.expect(SEQUENCE)?;
                     outer.end()?;
                     let mut purposes = Der::new(purposes);
-                    let mut server = false;
+                    let (mut server, mut client) = (false, false);
                     while !purposes.is_empty() {
                         let (purpose, _) = purposes.expect(OID)?;
                         server |= purpose == SERVER_AUTH || purpose == ANY_EXTENDED_KEY_USAGE;
+                        client |= purpose == CLIENT_AUTH || purpose == ANY_EXTENDED_KEY_USAGE;
                     }
                     self.server_auth = Some(server);
+                    self.client_auth = Some(client);
                 }
                 SUBJECT_KEY_ID | AUTHORITY_KEY_ID => {}
                 // Not understood: passed over unless it must not be.
@@ -594,17 +602,37 @@ impl Anchors {
     /// (seconds since 1970): the leaf's key, to check its CertificateVerify
     /// with.
     pub fn check<S: Suite>(&self, chain: &[&[u8]], name: &str, now: i64) -> Result<PublicKey, Alert> {
+        self.check_chain::<S>(chain, now, |leaf| {
+            if !leaf.names_host(name) {
+                return Err(Alert::BadCertificate);
+            }
+            if leaf.key_usage.is_some_and(|(signature, _)| !signature) || leaf.server_auth == Some(false) {
+                return Err(Alert::UnsupportedCertificate);
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks a client's chain (DER, the leaf first) at `now`, as a server
+    /// that asked for one does (k218-eap-1): no name, but a leaf that may
+    /// sign and, if it says what it is for, is for a TLS client.
+    pub fn check_client<S: Suite>(&self, chain: &[&[u8]], now: i64) -> Result<PublicKey, Alert> {
+        self.check_chain::<S>(chain, now, |leaf| {
+            if leaf.key_usage.is_some_and(|(signature, _)| !signature) || leaf.client_auth == Some(false) {
+                return Err(Alert::UnsupportedCertificate);
+            }
+            Ok(())
+        })
+    }
+
+    /// A chain up to an anchor, its leaf current and passed by `leaf_fits`.
+    fn check_chain<S: Suite>(&self, chain: &[&[u8]], now: i64, leaf_fits: impl Fn(&Certificate) -> Result<(), Alert>) -> Result<PublicKey, Alert> {
         let (leaf_der, others) = chain.split_first().ok_or(Alert::BadCertificate)?;
         let leaf = Certificate::parse(leaf_der)?;
         if !leaf.current(now) {
             return Err(Alert::CertificateExpired);
         }
-        if !leaf.names_host(name) {
-            return Err(Alert::BadCertificate);
-        }
-        if leaf.key_usage.is_some_and(|(signature, _)| !signature) || leaf.server_auth == Some(false) {
-            return Err(Alert::UnsupportedCertificate);
-        }
+        leaf_fits(&leaf)?;
         // A certificate pinned: the leaf itself is trusted.
         if self.roots.iter().any(|root| root == leaf_der) {
             return Ok(leaf.key);

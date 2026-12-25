@@ -32,7 +32,7 @@ impl<S: Suite> Connection<S> {
         reader.vec16().unwrap();
         reader.vec8().unwrap();
         let offered = codec::extensions(&mut reader).unwrap().into_iter().map(|(kind, _)| kind).collect();
-        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, mlkem: None, sent: alloc::vec![X25519], retry: None, session_id, key: None, requested: None, offered };
+        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, random: [0; 32], p256_seed: [0; 32], p256: None, mlkem: None, sent: alloc::vec![X25519], retry: None, session_id, key: None, requested: None, schemes: Vec::new(), identity: None, offered };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         connection.transcript.extend_from_slice(hello);
         connection
@@ -986,3 +986,6 @@ fn a_client_and_a_server_over_x25519mlkem768() {
     #[cfg(feature = "audited")]
     hybrid_conversation::<crypto::Audited>();
 }
+
+#[path = "tests_client_auth.rs"]
+mod client_auth;
