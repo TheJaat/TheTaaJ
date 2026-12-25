@@ -6471,6 +6471,180 @@ static void shared_readers(void)
     sem_unlink("/clib-readers");
 }
 
+/* pipe-pickle-1: records of about 1 MB through one pipe, as Pool's
+ * workers send their results: each writer takes a named semaphore (the
+ * queue's write lock), writes a 4-byte length, then the record in one
+ * write (multiprocessing's Connection, for a record over 16 KiB), while
+ * the parent reads the length, then the record in reads of varied sizes,
+ * and a thread polls the same end. Every byte of a record says which
+ * writer, record and place it is, so a byte lost, doubled or moved is
+ * found. CPython's test_manager met a corrupt 1 MB pickle here. */
+#define RECORD_WRITERS 2
+#define RECORDS_EACH 3
+#define RECORD_BYTES (1024 * 1024 + 77)
+
+static unsigned char record_byte(int writer, int record, size_t at)
+{
+    uint64_t x = ((uint64_t)writer << 56) ^ ((uint64_t)record << 40) ^ at;
+    x ^= x >> 29;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 32;
+    return (unsigned char)x;
+}
+
+/* All of `length` bytes written, as Connection's _send loops on a short
+ * count. */
+static int write_all(int fd, const unsigned char *bytes, size_t length)
+{
+    while (length > 0) {
+        ssize_t went = write(fd, bytes, length);
+        if (went < 0 && errno == EINTR)
+            continue;
+        if (went <= 0)
+            return 0;
+        bytes += went;
+        length -= (size_t)went;
+    }
+    return 1;
+}
+
+static int record_writer_child(const char *which)
+{
+    int writer = atoi(which);
+    sem_t *lock = sem_open("/clib-records", 0);
+    unsigned char *record = malloc(RECORD_BYTES);
+    if (lock == SEM_FAILED || record == NULL)
+        return 2;
+    for (int n = 0; n < RECORDS_EACH; n++) {
+        record[0] = (unsigned char)writer;
+        record[1] = (unsigned char)n;
+        for (size_t at = 2; at < RECORD_BYTES; at++)
+            record[at] = record_byte(writer, n, at);
+        uint32_t length = RECORD_BYTES;
+        while (sem_wait(lock) != 0 && errno == EINTR) {
+        }
+        int ok = write_all(11, (unsigned char *)&length, sizeof length) && write_all(11, record, RECORD_BYTES);
+        sem_post(lock);
+        if (!ok)
+            return 3;
+    }
+    free(record);
+    return 0;
+}
+
+/* All of `length` bytes read in reads of at most `step` (0: what is
+ * left, as Connection's _recv asks); 0 at an early end. */
+static int read_all(int fd, unsigned char *into, size_t length, size_t step)
+{
+    while (length > 0) {
+        size_t asked = step == 0 || step > length ? length : step;
+        ssize_t got = read(fd, into, asked);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return 0;
+        into += got;
+        length -= (size_t)got;
+    }
+    return 1;
+}
+
+static volatile int records_polling;
+
+static void *poll_records(void *argument)
+{
+    int fd = *(int *)argument;
+    while (records_polling) {
+        struct pollfd end = {fd, POLLIN, 0};
+        poll(&end, 1, 1);
+    }
+    return NULL;
+}
+
+static void big_records(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int ends[2];
+    sem_unlink("/clib-records");
+    sem_t *lock = sem_open("/clib-records", O_CREAT | O_EXCL, 0600, 1);
+    unsigned char *record = malloc(RECORD_BYTES);
+    if (named <= 0 || lock == SEM_FAILED || record == NULL || pipe(ends) != 0) {
+        check(0, "a pipe for 1 MB records: made");
+        free(record);
+        return;
+    }
+    self[named] = '\0';
+    alarm(120); /* a record that never comes ends clib, saying so */
+    pid_t children[RECORD_WRITERS];
+    int started = 0;
+    for (int n = 0; n < RECORD_WRITERS; n++) {
+        char which[8];
+        snprintf(which, sizeof which, "%d", n);
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, ends[1], 11);
+        char *argv[] = {self, "record-writer", which, NULL};
+        if (posix_spawn(&children[n], self, &actions, NULL, argv, environ) == 0)
+            started++;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(ends[1]);
+    check(started == RECORD_WRITERS, "1 MB records: the writers started");
+    records_polling = 1;
+    pthread_t poller;
+    int polling = pthread_create(&poller, NULL, poll_records, &ends[0]) == 0;
+    static const size_t steps[] = {0, 1, 4095, 16383, 16384, 65536, 100003, 7};
+    int next[RECORD_WRITERS] = {0};
+    int whole = 0, bad = 0;
+    for (int n = 0; n < started * RECORDS_EACH; n++) {
+        uint32_t length = 0;
+        if (!read_all(ends[0], (unsigned char *)&length, sizeof length, 0)) {
+            printf("clib: 1 MB records: the pipe ended after %d records\n", n);
+            bad++;
+            break;
+        }
+        if (length != RECORD_BYTES) {
+            printf("clib: 1 MB records: record %d's length %u, not %u\n", n, length, (unsigned)RECORD_BYTES);
+            bad++;
+            break;
+        }
+        size_t step = steps[n % (sizeof steps / sizeof steps[0])];
+        if (!read_all(ends[0], record, RECORD_BYTES, step)) {
+            printf("clib: 1 MB records: record %d cut short\n", n);
+            bad++;
+            break;
+        }
+        int writer = record[0], number = record[1];
+        size_t wrong = RECORD_BYTES;
+        if (writer < RECORD_WRITERS && number == next[writer]) {
+            for (size_t at = 2; at < RECORD_BYTES && wrong == RECORD_BYTES; at++)
+                if (record[at] != record_byte(writer, number, at))
+                    wrong = at;
+        } else {
+            wrong = 0;
+        }
+        if (wrong != RECORD_BYTES) {
+            printf("clib: 1 MB records: record %d (writer %d, its %d, read %zu at a time) wrong from byte %zu\n", n, writer, number, step, wrong);
+            bad++;
+            break;
+        }
+        next[writer]++;
+        whole++;
+    }
+    records_polling = 0;
+    if (polling)
+        pthread_join(poller, NULL);
+    check(bad == 0 && whole == RECORD_WRITERS * RECORDS_EACH, "1 MB records from two writers taking turns, read in varied sizes while polled: every byte in place");
+    close(ends[0]);
+    for (int n = 0; n < started; n++)
+        waitpid(children[n], NULL, 0);
+    alarm(0);
+    free(record);
+    sem_close(lock);
+    sem_unlink("/clib-records");
+}
+
 static void interrupted_calls(void)
 {
     struct sigaction old_usr1, old_chld, old_winch, old_urg;
@@ -6999,6 +7173,13 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "shared-reader") == 0)
         return shared_reader_child();
+    if (argc > 2 && strcmp(argv[1], "record-writer") == 0)
+        return record_writer_child(argv[2]);
+    if (argc > 1 && strcmp(argv[1], "records") == 0) {
+        big_records();
+        printf("clib records: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "readers") == 0) {
         shared_readers();
         printf("clib readers: %d checks, %d failed\n", checks, failures);
@@ -7080,6 +7261,7 @@ int main(int argc, char **argv)
     masked_wait_race();
     interrupted_calls();
     shared_readers();
+    big_records();
     shared_memory();
     for_lldb();
     if (failures == 0)
