@@ -111,6 +111,11 @@ TERM
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/sound.avi" --width 16 --height 16 --fps 10 --seconds 0.3 > /dev/null
         python3 -I "$ROOT/tools/make-test-avi.py" "$2/silent.avi" --width 24 --height 8 --fps 25 --seconds 0.2 --no-sound --no-index > /dev/null
         ;;
+    aac)
+        # The HE-AAC test files (m8-small-1): SBR in single and pair
+        # elements, coupled, and PS - so the fuzzer starts inside SBR.
+        cp "$ROOT"/aac/testdata/he/*.aac "$2"/ 2>/dev/null
+        ;;
     mp4)
         # The aac crate's MP4 test files: plain, gapless (moov first,
         # an edit list) and fragmented (k238-fmp4-1: moofs after moov).

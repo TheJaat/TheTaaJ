@@ -1416,7 +1416,13 @@ const KEPT_GRID: usize = (core::mem::size_of::<Grid>() + 63) & !63;
 /// its history (about 200 KiB each).
 const KEPT_HEADER: usize = 256;
 const KEPT_SLOTS: usize = PANES_MAX - 1;
-const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_SLOTS * 64 * 1024);
+/// After the header, each pane's line discipline - the first pane's
+/// too (m8-small-1): its mode and its half-typed line
+/// (`gui::terminal::write_typed`), on a 64-byte boundary. The slots
+/// follow.
+const KEPT_TYPED_EACH: usize = gui::terminal::typed_size(input::discipline::LINE_MAX);
+const KEPT_TYPED: usize = (PANES_MAX * KEPT_TYPED_EACH + 63) & !63;
+const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_TYPED + KEPT_SLOTS * 64 * 1024);
 /// Room left over in init's kept memory (term-24): at least this much
 /// must stay free after the first grid, the header and the slots, so that
 /// a grid that grows past it fails the build, here, and not a boot -
@@ -1426,13 +1432,14 @@ const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADE
 /// the history (a grid of 1,816,312 bytes), so 82 KiB is free now, and
 /// 64 KiB must stay.
 const KEPT_MARGIN: usize = 64 * 1024;
-const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
+const _: () = assert!(abi::display::KEPT_SIZE as usize >= KEPT_GRID + KEPT_HEADER + KEPT_TYPED + KEPT_SLOTS * 64 * 1024 + KEPT_MARGIN, "the kept terminal layout leaves less than KEPT_MARGIN of init's kept memory free");
 /// Says the header and the slots are whole (and, "2", written after
 /// term-7's bigger grid: before, they began 16 KiB nearer; "3",
-/// k271-crash-1: the header's end holds each pane's name in the hold):
-/// cleared while they are written, so a crash in the middle leaves
-/// nothing to trust, not half.
-const KEPT_MAGIC: &[u8; 4] = b"TPN3";
+/// k271-crash-1: the header's end holds each pane's name in the hold;
+/// "4", m8-small-1: each pane's line discipline after the header, the
+/// slots after that): cleared while they are written, so a crash in the
+/// middle leaves nothing to trust, not half.
+const KEPT_MAGIC: &[u8; 4] = b"TPN4";
 /// The header's last bytes (k271-crash-1): for each kept pane, in
 /// order, the number its shell is left with init under (`Shells`), four
 /// bytes little-endian; 0 for none.
@@ -1453,14 +1460,27 @@ const KEPT_EVERY: u64 = 50;
 /// the tabs as they were. Each pane's shell is taken back from init
 /// (`Shells`, k271-crash-1), and goes on; one that is not there (no
 /// hold, or one the crashed terminal had not left yet) is a new shell
-/// asked of the first, as before.
+/// asked of the first, as before. And each pane's line discipline
+/// (m8-small-1): its mode and its half-typed line, put back with it.
 struct Kept {
     store: &'static mut [u8],
 }
 
 impl Kept {
     fn slot_size(&self) -> usize {
-        (self.store.len() - KEPT_HEADER) / KEPT_SLOTS
+        (self.store.len() - KEPT_HEADER - KEPT_TYPED) / KEPT_SLOTS
+    }
+
+    /// Pane `pane`'s line discipline as written down (0 the first; any
+    /// pane, kept or not, may have none): its mode and half-typed line,
+    /// read untrusted (`gui::terminal::read_typed`).
+    fn typed(&self, pane: usize) -> Option<(u8, &str)> {
+        if &self.store[..4] != KEPT_MAGIC || pane >= PANES_MAX {
+            return None;
+        }
+        let at = KEPT_HEADER + pane * KEPT_TYPED_EACH;
+        let modes = input::discipline::DEFAULT | input::discipline::PASTE;
+        gui::terminal::read_typed(&self.store[at..at + KEPT_TYPED_EACH], input::discipline::LINE_MAX, modes, input::discipline::CANONICAL)
     }
 
     /// How many panes besides the first are kept; 0 if nothing to trust.
@@ -1511,12 +1531,13 @@ impl Kept {
         if pane == 0 || pane > self.count() {
             return &[];
         }
-        let start = KEPT_HEADER + (pane - 1) * self.slot_size();
+        let start = KEPT_HEADER + KEPT_TYPED + (pane - 1) * self.slot_size();
         let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
         &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)]
     }
 
-    /// Every pane but the first, and the tabs, written down.
+    /// Every pane but the first's text, every pane's line discipline
+    /// (m8-small-1), and the tabs, written down.
     fn save(&mut self, panes: &[Pane], tabs: &[Node], current: usize) {
         self.store[..4].fill(0);
         let mut header = Vec::new();
@@ -1535,14 +1556,38 @@ impl Kept {
         self.store[4..4 + header.len()].copy_from_slice(&header);
         let ids: Vec<Option<u32>> = panes.iter().skip(1).map(|pane| pane.held).collect();
         gui::terminal::write_shells(&mut self.store[KEPT_HEADER - KEPT_IDS..KEPT_HEADER], &ids);
+        for (k, room) in self.store[KEPT_HEADER..KEPT_HEADER + PANES_MAX * KEPT_TYPED_EACH].chunks_mut(KEPT_TYPED_EACH).enumerate() {
+            match panes.get(k) {
+                Some(pane) => {
+                    gui::terminal::write_typed(room, pane.discipline.mode(), pane.discipline.line());
+                }
+                None => room.fill(0),
+            }
+        }
         let size = self.slot_size();
         for (k, pane) in panes.iter().skip(1).take(KEPT_SLOTS).enumerate() {
-            let slot = &mut self.store[KEPT_HEADER + k * size..KEPT_HEADER + (k + 1) * size];
+            let start = KEPT_HEADER + KEPT_TYPED + k * size;
+            let slot = &mut self.store[start..start + size];
             let length = pane.grid.kept_text(&mut slot[4..]);
             slot[..4].copy_from_slice(&(length as u32).to_le_bytes());
         }
         self.store[..4].copy_from_slice(KEPT_MAGIC);
     }
+}
+
+/// Pane `pane`'s line discipline after a crash of the terminal (K271,
+/// m8-small-1): as it was written down - its mode, and the line typed
+/// so far, put back unseen (the kept text shows it already) - else the
+/// default mode with no line, as before.
+fn discipline_back(kept: Option<&Kept>, pane: usize) -> Discipline {
+    let mut discipline = Discipline::new();
+    if let Some((mode, line)) = kept.and_then(|kept| kept.typed(pane)) {
+        discipline.set_mode(mode, &mut |_: &[u8]| {});
+        if !line.is_empty() {
+            discipline.key(line.as_bytes(), &mut |_: &[u8]| {}, &mut |_: &[u8]| {});
+        }
+    }
+    discipline
 }
 
 /// The other panes' shells through a crash (k271-crash-1, K271). The
@@ -1886,12 +1931,16 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // The first pane: the terminal's own shell. The line being typed,
-    // and the mode (K?-line-discipline): a new terminal starts in the
-    // default mode, whatever the one it replaces was in - a program that
-    // wanted raw keys asks again. A first terminal waits for its shell to
-    // ask before showing keys: the shell's greeting comes first
-    // (term-first-keys' bug 1).
-    let discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
+    // and the mode (K?-line-discipline): a new terminal takes up the
+    // one it replaces wrote down (m8-small-1: a half-typed line still
+    // there, a raw mode still raw; before, the default mode - a program
+    // that wanted raw keys had to ask again). A first terminal waits for
+    // its shell to ask before showing keys: the shell's greeting comes
+    // first (term-first-keys' bug 1).
+    let discipline = if restarted { discipline_back(kept.as_ref(), 0) } else { Discipline::not_asked() };
+    if restarted && kept.as_ref().is_some_and(|kept| kept.typed(0).is_some()) {
+        println!("[term] the first pane's line discipline was kept: mode {:#x}, {} bytes typed", discipline.mode(), discipline.line().len());
+    }
     let mut panes: Vec<Pane> = Vec::new();
     panes.push(Pane {
         grid: Owned::Static(grid),
@@ -3013,6 +3062,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 repaint = true;
                                 println!("[term] window {}: light theme {}", window.id(), if on { "on" } else { "off" });
                             }
+                            // Subpixel text (K231, m8-small-1): the fonts
+                            // drawn the new way (made now if not yet: they
+                            // would be at the first character), every pane
+                            // drawn again. The cells' built-in bitmap
+                            // letters have no edges to colour.
+                            Some(Event::Subpixel(way)) => {
+                                if let Some(glyphs) = fonts(place.scale) {
+                                    glyphs.set_render(way.render(glyphs.render()));
+                                }
+                                repaint = true;
+                                println!("[term] window {}: subpixel text {}", window.id(), way.value());
+                            }
                             // The screen reader (K127): from now, what is
                             // shown is said.
                             Some(Event::Reader(on)) => {
@@ -3066,8 +3127,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // Every pane but the first is copied out for a crash (`Kept`):
         // after anything came, when there are others (or were: the
         // count kept must come down to what is left).
+        // And every pane's line discipline (m8-small-1): the first
+        // pane's too, alone - a key typed or a mode asked for is
+        // something taken.
         if taken > 0 {
-            kept_dirty |= panes.len() > 1 || kept.as_ref().is_some_and(|kept| kept.count() > 0);
+            kept_dirty |= panes.len() > 1 || kept.is_some();
         }
         if lost {
             // The window server ended - it crashed, or init stopped it
@@ -3263,10 +3327,12 @@ fn kept_shells_back(wanted: &mut alloc::collections::VecDeque<Want>, panes: &mut
         let pane = &mut panes[at];
         pane.held = Some(id);
         // The shell is not new: it may be waiting for a line, or a
-        // program in it for raw keys - the default mode, as the first
-        // pane's after a restart (a program that wants raw keys asks
-        // again).
-        pane.discipline = Discipline::new();
+        // program in it for raw keys - the mode and the half-typed line
+        // as written down (m8-small-1), as the first pane's.
+        pane.discipline = discipline_back(kept, at);
+        if kept.is_some_and(|kept| kept.typed(at).is_some()) {
+            println!("[term] window {window}: pane {at}'s line discipline was kept: mode {:#x}, {} bytes typed", pane.discipline.mode(), pane.discipline.line().len());
+        }
         put_back(panes, tabs, current, kept, at, true, window);
         back += 1;
     }

@@ -1510,6 +1510,14 @@ A test request, `display crash terminal`, makes `term` panic on purpose. init re
 
 **The other panes' shells outlive it too (k271-crash-1).** A terminal window can hold up to four shells in tabs and split panes (K271). The first pane's shell writes to the terminal's own channel, whose ends init keeps, so it never noticed a crash. The other panes' channels came to the terminal alone, so before k271-crash-1 they closed with it. Their shells saw the screen gone and ended, and the new terminal asked for new shells. Now the terminal leaves a copy of each pane's two channel ends with init, in its *hold*. This is the same mechanism (K146) the file service uses for its clients' open files and the display for its windows. The new terminal takes them back: the shell, and whatever program was running in it, goes on, and what it wrote meanwhile waits in the channel. A pane closed on purpose is forgotten in the hold too; otherwise init's copy would keep the shell's keys open, and the shell would never get its hang-up.
 
+**And what each pane was doing at its keyboard (m8-small-1).** Two more things now survive a crash.
+
+The first is the links. The other panes' text is written down as text with escape sequences, and since m8-small-1 a link is written with its address, as OSC 8 around its cells. So a link printed in a tab can still be opened after the crash. A link whose address was changed (cut, or characters taken out of it) comes back as plain text in its colour. It never comes back as a link that looks whole but points somewhere else.
+
+The second is each pane's line discipline, the first pane's too: its mode, and the line typed so far. These are written down beside the text. A shell at its prompt reads raw keys for its own line editor, and a program may have asked for raw keys; after the crash both go on in the mode they had. A half-typed line in the canonical mode is still there to finish. Before this, every pane started again in the default mode, and a program that wanted raw keys had to ask again.
+
+What was written down is read untrusted, because a crash may leave anything in memory. A mode bit that is not known, a line with a control character, or one longer than the discipline takes, and nothing is put back. The log says `[term] the first pane's line discipline was kept: mode 0xc, 0 bytes typed`, and the same for `pane 1`.
+
 ### Why this way
 
 Entries 175 and 176 give their reasons in prose; the rows are taken from there:
@@ -1635,7 +1643,7 @@ That second rule came from a bug. The first version showed every key at once, as
 
 The **LITERAL** mark (the bytes `\0key\0` before the key) came with termios (entry 341): in raw mode a program that turned signals off must receive Ctrl+C as a key, but the shell, which hands keys on, would otherwise read a lone 0x03 as "send SIGINT" and a lone 0x04 as "end of input". The shell removes the mark (`abi::stream::as_typed`) where keys go to a program.
 
-After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode.
+After every foreground job the shell sends `MODE_DEFAULT` again: a program that left the terminal raw, or crashed in raw mode, does not leave the shell's next line raw. A new terminal also starts in the default mode, unless it replaces one that crashed: then each pane's mode and half-typed line are taken from what the crashed one wrote down (m8-small-1, above).
 
 **Keys typed before the greeting (entry 266).** A terminal that replaces one that crashed must start "as if asked", because its shell is already waiting and will not ask again. But a *first* terminal that did so showed keys typed very early ahead of the shell's greeting. The GUI test, which selects the first 7 cells of the first row expecting `Welcome`, once found `countWe` there: the test had typed `counter` as soon as the log said the shell was ready, and under load `term` took the keys before the greeting. The fix is a second constructor:
 

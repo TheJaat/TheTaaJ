@@ -936,6 +936,15 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 edit.whole = true;
                 log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
             }
+            // Subpixel text (K231, m8-small-1): the glyphs drawn the new
+            // way, the text drawn again.
+            Event::Subpixel(way) => {
+                if let Some(glyphs) = edit.glyphs.as_mut() {
+                    glyphs.set_render(way.render(glyphs.render()));
+                }
+                edit.whole = true;
+                log!("subpixel text {}", way.value());
+            }
             Event::Reader(on) => edit.reader = on,
             // A display started again (desktop-19): everything drawn
             // again, as for a change of colours, the colours kept.

@@ -2125,6 +2125,12 @@ X11's AccessX and Windows have four keyboard aids; TheTaaJ has all four, in `inp
 
 The search finds all four ("mouse keys on"). Mouse keys moves the pointer one pixel at once, then after 160 ms every 40 ms, faster each time along X's curve (`max_speed * (n / time_to_max) ^ 1.5`), up to 30 pixels a move after 30 moves: X's `MouseKeysAccel` with its defaults. Its moves and clicks go through the same path as a mouse's reports, so windows see ordinary pointer events. While it is on, the keypad no longer types digits.
 
+Its speed is a setting (m8-small-1): `display mousekeys speed N`, the settings window's "Mouse speed" row, or the search ("mouse keys fastest"). N is 0 to 4, and 2 is X's own curve. Level 0 reaches 10 pixels a move after 60 moves, for a hand that places the pointer to the pixel. Level 4 reaches 60 pixels after 10 moves, to cross a big screen. A move under way goes on from as far along the new curve as it was along the old one. The speed is kept in `desktop.access` as `mousespeed-N`, and only when it is not 2, so each state has one value.
+
+With sticky keys on, the panel shows what it holds (m8-small-1). Left of the power indicator and the clock it shows S, C, A and W, for Shift, Control, Alt and Super. A letter shows while that modifier is latched, and a bar under it means it is locked. The indicator is there only while sticky keys is on, and the task bar makes room for it as it does for the power indicator. Each change is also said: `[display] sticky keys: Shift latched` in the log, and aloud with the screen reader on ("Shift latched.", "Shift locked.", "Shift off."). So someone who cannot see the panel knows that the next key will be typed with Shift.
+
+The screen reader's voice has a page in `settings` too: "Voice", beside "Volume and mute". It sets the speed (slow, normal, fast, fastest), the pitch (low, normal, high) and the loudness (quiet, normal, loud). Each button writes `speech.rate`, `speech.pitch` or `speech.volume` to the machine's settings. The speaker watches these (voice-1), so the next words are in the new voice, and it is the voice at the next start. The page shows what is kept, read the way the speaker reads it.
+
 ### Read more
 
 - [229 The panel, notifications, and keys the system keeps](../docs/journal/229-panel-and-trusted-path.md)

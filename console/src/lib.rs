@@ -2715,8 +2715,10 @@ impl Grid {
     /// fit in `out` - as bytes that, written to a grid of the same size,
     /// show them again (term-28, K271: a pane's text kept through a
     /// terminal's crash). Its length. Each line as UTF-8 with its marks,
-    /// its looks as SGR (`kept_look`) - colours and styles, not links -
-    /// each line starting and ending with the plain look, so the oldest
+    /// its looks as SGR (`kept_look`) - colours and styles - and its
+    /// links as OSC 8 (m8-small-1: before, a link came back as text in
+    /// its colour, its address gone) - each line starting and ending with
+    /// the plain look and no link open, so the oldest
     /// one kept needs nothing before it. A line that ends has its plain
     /// blanks dropped and "\r\n" after it; a wrapped one (term-19's marks)
     /// is written its whole width with nothing after it, so it wraps
@@ -2774,23 +2776,61 @@ impl Grid {
             (0..self.columns).rev().find(|&column| !blank(column)).map_or(0, |column| column + 1)
         };
         let mut pen = Attr(0);
+        let mut open: Option<&[u8]> = None;
         for column in 0..end {
             let (cell, look) = self.shown(history, column, line);
             if cell == Cell::WideTail {
                 continue;
             }
+            let (look, link) = self.kept_link(history, column, line, look);
             if look != pen {
                 self.kept_look(look, &mut put);
                 pen = look;
+            }
+            if link != open {
+                if open.is_some() {
+                    put(b"\x1b]8;;\x1b\\");
+                }
+                if let Some(address) = link {
+                    put(b"\x1b]8;;");
+                    put(address);
+                    put(b"\x1b\\");
+                }
+                open = link;
             }
             for c in cell.chars() {
                 put(c.encode_utf8(&mut [0; 4]).as_bytes());
             }
         }
+        if open.is_some() {
+            put(b"\x1b]8;;\x1b\\");
+        }
         if pen != Attr(0) {
             put(b"\x1b[m");
         }
         size
+    }
+
+    /// A cell's link for `kept_text` (m8-small-1): its address, if it is
+    /// a link given whole - and its look without the underline every link
+    /// is drawn with (`look`), unless its own pen had one, so that the
+    /// link written again looks the same and, forgotten, the same as
+    /// before. A link whose address was changed (cut, characters taken
+    /// out) is kept as text in its look: written again its address would
+    /// read as whole, and be acted on.
+    fn kept_link(&self, back: usize, column: usize, row: usize, look: Attr) -> (Attr, Option<&[u8]>) {
+        let raw = match self.view(back, row) {
+            Err(row) => self.attrs[row][column],
+            Ok(line) => self.history_cell(line, column).1,
+        };
+        if raw & LINK == 0 {
+            return (look, None);
+        }
+        let entry = &self.links[(raw & COLOUR_MASK) as usize % LINKS];
+        if entry.flags & LINK_USED == 0 || entry.flags & LINK_ALTERED != 0 {
+            return (look, None);
+        }
+        (Attr((look.0 & !UNDERLINE) | (raw & UNDERLINE)), Some(entry.address()))
     }
 
     /// `look` as one SGR from the plain look: reset, its styles, its
@@ -6034,6 +6074,57 @@ mod tests {
         assert_eq!(newest[..], all[all.len() - newest.len()..]);
         // Nothing for an empty grid.
         assert_eq!(grid(12, 4).kept_text(&mut kept), 0);
+    }
+
+    #[test]
+    fn a_grid_kept_as_text_keeps_its_links() {
+        // m8-small-1 (K271's "links' addresses through a crash"): links on
+        // the screen and in the history, one wrapped over two lines, one
+        // underlined by its own pen too, two beside each other, come back
+        // with their addresses; one whose address was changed comes back
+        // as text in its look, never a link that reads as whole.
+        let mut a = grid(12, 4);
+        write(&mut a, "\x1b]8;;https://a.example/1\x1b\\one\x1b]8;;\x1b\\ plain\r\n");
+        write(&mut a, "\x1b[32m\x1b]8;id=x;file:///etc/motd\x1b\\a long linked text\x1b]8;;\x1b\\\x1b[m\r\n");
+        write(&mut a, "\x1b[4m\x1b]8;;https://u.example\x1b\\u\x1b]8;;\x1b\\\x1b[m\x1b]8;;https://b.example\x1b\\b\x1b]8;;https://c.example\x1b\\c\x1b]8;;\x1b\\\r\n");
+        write(&mut a, "\x1b]8;;https://evil\u{202e}.example\x1b\\cut\x1b]8;;\x1b\\\r\n");
+        write(&mut a, "last");
+        assert!(a.history_len() > 0, "some lines scrolled into the history");
+        let mut kept = vec![0u8; 4096];
+        let n = a.kept_text(&mut kept);
+        let mut b = grid(12, 4);
+        b.write_all(&kept[..n], &mut |_| {});
+        assert_eq!(read_back(&b), read_back(&a), "the same cells and looks");
+        let links = |g: &Grid| -> Vec<Option<(String, bool)>> {
+            let history = g.history_len();
+            let at = |column: usize, line: usize| -> Option<(String, bool)> {
+                let raw = match g.view(history, line) {
+                    Err(row) => g.attrs[row][column],
+                    Ok(back) => g.history_cell(back, column).1,
+                };
+                (raw & LINK != 0).then(|| {
+                    let entry = &g.links[(raw & COLOUR_MASK) as usize % LINKS];
+                    (String::from(core::str::from_utf8(entry.address()).unwrap()), entry.flags & LINK_ALTERED == 0)
+                })
+            };
+            (0..g.lines()).flat_map(|line| (0..g.columns).map(move |column| (column, line))).map(|(column, line)| at(column, line)).collect()
+        };
+        let (before, after) = (links(&a), links(&b));
+        assert_eq!(before.len(), after.len());
+        for (k, (x, y)) in before.iter().zip(&after).enumerate() {
+            match x {
+                Some((address, true)) => assert_eq!(y.as_ref(), Some(&(address.clone(), true)), "cell {k}"),
+                // The changed address: plain text now, never whole.
+                Some((_, false)) | None => assert_eq!(*y, None, "cell {k}"),
+            }
+        }
+        let whole: std::collections::BTreeSet<_> = after.iter().flatten().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(whole.into_iter().collect::<Vec<_>>(), ["file:///etc/motd", "https://a.example/1", "https://b.example", "https://c.example", "https://u.example"]);
+        let text = core::str::from_utf8(&kept[..n]).unwrap();
+        assert!(!text.contains("evil"), "{text:?}");
+        // Each line opens and closes its own links: the newest lines
+        // that fit stand alone, as for the looks.
+        assert!(text.split("\r\n").all(|line| line.matches("\x1b]8;;").count() % 2 == 0), "{text:?}");
     }
 
     #[test]

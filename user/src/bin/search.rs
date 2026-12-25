@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 41] = [
+const SETTINGS: [(&str, u8, u8); 47] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -90,6 +90,10 @@ const SETTINGS: [(&str, u8, u8); 41] = [
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),
     ("theme light", abi::display::THEME, 1),
+    // Subpixel text (K231, m8-small-1).
+    ("text grey", abi::display::SUBPIXEL, 0),
+    ("text rgb", abi::display::SUBPIXEL, 1),
+    ("text bgr", abi::display::SUBPIXEL, 2),
     ("monitors 1", abi::display::MONITORS, 1),
     ("monitors 2", abi::display::MONITORS, 2),
     ("monitors 3", abi::display::MONITORS, 3),
@@ -108,6 +112,11 @@ const SETTINGS: [(&str, u8, u8); 41] = [
     ("bounce keys off", abi::display::BOUNCE_KEYS, 0),
     ("mouse keys on", abi::display::MOUSE_KEYS, 1),
     ("mouse keys off", abi::display::MOUSE_KEYS, 0),
+    // Mouse keys' speed (K127, m8-small-1): slower and faster than X's,
+    // and X's again.
+    ("mouse keys slowest", abi::display::MOUSE_KEYS_SPEED, 0),
+    ("mouse keys normal speed", abi::display::MOUSE_KEYS_SPEED, 2),
+    ("mouse keys fastest", abi::display::MOUSE_KEYS_SPEED, 4),
 ];
 
 macro_rules! log {

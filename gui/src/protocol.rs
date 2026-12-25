@@ -261,6 +261,8 @@ const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
+// 22 is SHOWN (window-frames-1), 23 Scale and 24 Dropped (desktop-k232-1): both MaK-WSL's, stacked earlier.
+const SUBPIXEL: u8 = 25;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -342,6 +344,13 @@ pub enum Event<'a> {
     /// after `Opened` while it is on. A program that does not know it
     /// stays dark.
     Light(bool),
+    /// Subpixel text (K231, m8-small-1): the program draws its text in
+    /// grey, or for an LCD's RGB or BGR stripes (`subpixel::Subpixel`,
+    /// `glyphs::Glyphs::set_render`). Sent as `Light` is: to every
+    /// window when it changes, and to a new one after `Opened` while it
+    /// is not grey. A program that does not know it draws grey. Window
+    /// event 25 (22-24 are MaK-WSL's Shown, Scale and Dropped).
+    Subpixel(crate::subpixel::Subpixel),
     /// To the input method's window only (K234, `Request::InputMethod`):
     /// it was turned on (Ctrl+Space) - the keys meant for the window
     /// with the focus come to it now - or off.
@@ -449,6 +458,10 @@ impl<'a> Event<'a> {
                 writer.byte(LIGHT)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Subpixel(way) => {
+                writer.byte(SUBPIXEL)?;
+                writer.byte(way.byte())?;
+            }
             Event::InputMethod(on) => {
                 writer.byte(INPUT_METHOD_ON)?;
                 writer.byte(u8::from(on))?;
@@ -512,6 +525,7 @@ impl<'a> Event<'a> {
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
+            (SUBPIXEL, 1) => crate::subpixel::Subpixel::from_byte(rest[0]).ok().map(Event::Subpixel),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
             (CHOSEN, 1..) => {
@@ -938,6 +952,9 @@ mod tests {
             Event::Contrast(false),
             Event::Light(true),
             Event::Light(false),
+            Event::Subpixel(crate::subpixel::Subpixel::Grey),
+            Event::Subpixel(crate::subpixel::Subpixel::Rgb),
+            Event::Subpixel(crate::subpixel::Subpixel::Bgr),
             Event::InputMethod(true),
             Event::InputMethod(false),
             Event::Redraw,
@@ -980,6 +997,9 @@ mod tests {
             b"\x15\x00",                         // CHOSEN: picked, with no name
             b"\x15\x00a/b",                      // CHOSEN: a path
             b"\x15\x01x",                        // CHOSEN: cancelled, with a name
+            b"\x19\x03",                         // SUBPIXEL: no such way
+            b"\x19",                             // SUBPIXEL cut short
+            b"\x19\x01\x01",                     // SUBPIXEL with more after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
