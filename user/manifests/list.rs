@@ -56,6 +56,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("ime", include_str!("ime.manifest")),
     ("index", include_str!("index.manifest")),
     ("install", include_str!("install.manifest")),
+    ("jitcheck", include_str!("jitcheck.manifest")),
     ("jobcheck", include_str!("jobcheck.manifest")),
     ("kernels", include_str!("kernels.manifest")),
     ("keycheck", include_str!("keycheck.manifest")),

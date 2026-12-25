@@ -34,10 +34,27 @@
  *                      a read() of the file, or another program's
  *                      mapping of it, sees the change only once it is
  *                      written back
- *   PROT_EXEC          fails (EACCES): a program cannot make memory it
- *                      can run - the kernel maps nothing both writable
- *                      and executable, and code only from a program's
- *                      own file
+ *   PROT_EXEC          code made at run time (jit-1), for a JIT - only
+ *                      in a program whose manifest says `uses jit`
+ *                      (libc asks the registry for "jit" at the first
+ *                      PROT_EXEC); in any other, EACCES. Then only
+ *                      PROT_READ|PROT_EXEC (or PROT_EXEC alone), on
+ *                      anonymous private memory - mmap(MAP_PRIVATE |
+ *                      MAP_ANONYMOUS), malloc's, a thread's stack - never
+ *                      a file's mapping or a shared object (EACCES).
+ *                      mprotect from PROT_READ|PROT_WRITE straight to
+ *                      PROT_READ|PROT_EXEC is fine (LLVM's way): the
+ *                      kernel makes the pages read-only on every CPU
+ *                      first, then makes the instruction cache right,
+ *                      then lets them run. One way: a page made code is
+ *                      never writable again, nor read-only or PROT_NONE
+ *                      (mprotect to anything else: EACCES) - only
+ *                      munmap ends it. PROT_WRITE|PROT_EXEC is always
+ *                      EACCES: no page is ever writable and executable
+ *                      at once. A page never touched before it was made
+ *                      code is zeros, and a jump there faults: write the
+ *                      code first. __clear_cache is empty: the kernel
+ *                      keeps the caches right at mprotect.
  *   MAP_FIXED          fails (EINVAL): the place cannot be chosen
  *   a shm_open descriptor, MAP_SHARED
  *                      the shared memory object itself, whole: every
@@ -67,7 +84,7 @@
  * page that is written can also be read - on any page-aligned range of
  * one mapping (or of malloc's memory, or a thread's stack: all are the
  * kernel's reserved memory, but not the main thread's stack);
- * PROT_EXEC is refused (EACCES). A page out
+ * PROT_EXEC only as above (jit-1). A page out
  * of reach keeps its bytes. madvise(MADV_DONTNEED) gives a range's
  * memory back, and each page reads as zeros when next touched (for a
  * mapped file too: its bytes are not read in again); the other advice
