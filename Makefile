@@ -1527,9 +1527,13 @@ crypto-c-host: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 # would refuse stops the build, not the boot (user/build.rs did this
 # until buildrs-1).
 .PHONY: user-files-check
-user-files-check:
+# The build directory first, order-only (makefile-race-1): on a fresh
+# tree with -j the log had nowhere to go, since buildrs-1 (91504ee83).
+# The second run, which shows the test's own errors, starts in
+# servicefile/ already - a second `cd servicefile` there failed.
+user-files-check: | $(BUILD_DIR)
 	@cd servicefile && cargo test --release -q --test user_files > /dev/null 2> $(CURDIR)/$(BUILD_DIR)/user-files-check.log \
-	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cd servicefile && cargo test --release -q --test user_files; exit 1; }
+	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cargo test --release -q --test user_files; exit 1; }
 
 # User programs come first: the kernel embeds them (kernel/kernel64/src/programs.rs).
 user64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a user-files-check
