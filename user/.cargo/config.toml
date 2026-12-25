@@ -109,6 +109,12 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-pie", "-C", "link-ar
 [target.riscv32gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/riscv32", "-C", "link-arg=-Tuser/user.ld"]
 
+# compiler_builtins's build script's output for RV32 (k175-rv32-2, read
+# from its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.riscv32gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none --bin hello ...
 # Hard float (hardfloat-1): Rust's aarch64-unknown-none is, ready-built

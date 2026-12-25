@@ -119,6 +119,12 @@ rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/armv7"]
 [target.riscv32gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv32"]
 
+# compiler_builtins's build script's output for RV32 (k175-rv32-2, read
+# from its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.riscv32gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 [profile.dev]
 panic = "abort"
 
