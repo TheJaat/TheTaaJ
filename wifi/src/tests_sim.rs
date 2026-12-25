@@ -557,6 +557,14 @@ fn a_station_back_after_a_lost_link_waits_for_the_access_points_sa_query() {
     let counters = radio.access_point().counters();
     assert_eq!((counters.comebacks >= 1, counters.sa_timed_out), (true, 1));
     assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // Its SA Queries, sealed under the old keys, reached a station with
+    // none: counted as unreadable, not as forged (k218-wifi-3) - and in
+    // this connection's counters, which start at its join.
+    let (connection, totals) = (station.counters(), station.totals());
+    assert!(connection.unreadable >= 1, "{connection:?}");
+    assert_eq!((connection.forged, connection.sa_queries), (0, 0));
+    assert_eq!(connection.sealed, 1, "the ping alone");
+    assert_eq!((totals.unreadable, totals.sealed), (connection.unreadable, connection.sealed), "the first connection sent no data");
 
     // WPA3: SAE's commit waits out the query (dropped meanwhile, sent
     // again by the station's timer).
@@ -772,4 +780,52 @@ fn the_rejoin_round_said_and_stopped() {
     station.leave();
     assert!(drive_for(&mut rejoin, &mut station, &mut radio, &[], 10).is_empty());
     assert!(rejoin.is_active() && !rejoin.is_scanning() && !rejoin.is_joining());
+}
+
+#[test]
+fn the_counters_are_the_connections_and_the_totals_the_stations() {
+    // k218-wifi-3: a forged deauthentication on one connection is not
+    // shown on the next; the totals keep both.
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    radio.access_point_mut(0).forge_deauth(STA, 7);
+    run_for(&mut station, &mut radio, 1500);
+    assert_eq!((station.counters().forged, station.counters().sa_queries), (1, 1));
+    // Still counted once the connection has ended, until the next join.
+    station.leave();
+    assert_eq!(station.counters().forged, 1);
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    assert_eq!(station.counters(), crate::station::Counters::default());
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected());
+    assert_eq!((station.counters().forged, station.counters().sa_queries), (0, 0));
+    assert_eq!((station.totals().forged, station.totals().sa_queries), (1, 1));
+    // An open join starts a connection's counters too.
+    station.join_open(b"elsewhere", clock()).unwrap();
+    assert_eq!(station.counters().forged, 0);
+    assert_eq!(station.totals().forged, 1);
+}
+
+#[test]
+fn a_join_asked_by_hand_that_fails_comes_back_to_the_network_left() {
+    // k218-wifi-3, as wlan drives it: connected to TheTaaJ-sim, a join of
+    // TheTaaJ-sim3 with the wrong password - it fails, and TheTaaJ-sim is
+    // joined again by the round.
+    use crate::rejoin::{Credentials, Event, Rejoin, Secret};
+    let (mut station, mut radio) = setup();
+    let ap3 = AccessPoint::with_security(b"TheTaaJ-sim3", PASSPHRASE, sim::Security::Wpa3, 11, [2, 0x54, 0x61, 0x61, 0x4a, 0xa3], random).unwrap();
+    radio.add(ap3);
+    let mut rejoin = Rejoin::new();
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    rejoin.connected(Credentials { ssid: SSID.to_vec(), secret: Secret::Passphrase(PASSPHRASE.to_vec()) });
+    assert_eq!(rejoin.drive(&mut station, &[], clock()), None);
+    rejoin.hand_join();
+    station.join(b"TheTaaJ-sim3", b"not the password", clock()).unwrap();
+    settle(&mut station, &mut radio, 30_000);
+    assert_eq!(station.failure(), Some(Failure::Password));
+    assert_eq!(rejoin.hand_join_failed(clock()), Some(SSID.to_vec()));
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 20_000);
+    assert!(events.contains(&Event::Joined(SSID.to_vec())), "{events:?}");
+    assert_eq!(station.network().map(|n| n.ssid.clone()), Some(SSID.to_vec()));
+    assert!(station.is_connected());
 }

@@ -175,8 +175,10 @@ struct Wlan {
     /// 802.11w's counters as last said (k218-wifi-2).
     forged_seen: u64,
     queries_seen: u64,
-    /// Beacon protection's count as last said (k218-wifi-3).
+    /// Beacon protection's count, and the frames no keys could open, as
+    /// last said (k218-wifi-3; the station's totals, not one connection's).
     beacons_seen: u64,
+    unreadable_seen: u64,
     /// Roaming's policy, and whether a roam of its is under way
     /// (k218-wifi-3).
     roamer: Roamer,
@@ -294,7 +296,9 @@ impl Wlan {
                 // A join asked while the rejoin round is at it: the round
                 // gives way (k218-wifi-2).
                 Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
-                    self.rejoin.left();
+                    // (The network the round was joining is remembered: if
+                    // this join fails, the round goes on - k218-wifi-3.)
+                    self.rejoin.hand_join();
                     self.station.leave();
                     self.pending = None;
                     println!("[wlan] joining again stopped: another join was asked");
@@ -320,7 +324,7 @@ impl Wlan {
     /// started, or refused at once.
     fn start_join(&mut self, ssid: &[u8], passphrase: &[u8], keep: bool, reply: Handle) {
         let name = String::from_utf8_lossy(ssid).into_owned();
-        let started = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
+        let started: Result<(), Failure> = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
             Err(Failure::NotFound)
         } else if taaj::random(&mut [0u8; 1]).is_err() {
             // (No random numbers: no join; said, not guessed.)
@@ -335,7 +339,9 @@ impl Wlan {
                 println!("[wlan] joining {name}{}", if passphrase.is_empty() { ", an open network" } else { "" });
                 self.joining = true;
                 self.auto_scan = false;
-                self.rejoin.left();
+                // The network left is remembered: joined again if this
+                // join fails (k218-wifi-3).
+                self.rejoin.hand_join();
                 self.pending = Some(Credentials { ssid: ssid.to_vec(), secret: secret(passphrase) });
                 self.to_keep = keep.then(|| ToKeep { ssid: ssid.to_vec(), passphrase: passphrase.to_vec() });
                 self.waiting = Some((Waiting::Join, reply));
@@ -343,6 +349,18 @@ impl Wlan {
             Err(Failure::Passphrase) => answer(reply, REFUSED, &Failure::Passphrase.describe()),
             Err(Failure::NotSupported) => answer(reply, FAILED, "no random numbers from the kernel: nothing is joined"),
             Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
+        }
+        if started.is_err() {
+            self.back_to_the_network_left();
+        }
+    }
+
+    /// A join asked by hand failed, or was refused before it started
+    /// (k218-wifi-3): the network it left - connected, or being joined
+    /// again - is joined again by the round, and said.
+    fn back_to_the_network_left(&mut self) {
+        if let Some(ssid) = self.rejoin.hand_join_failed(now()) {
+            println!("[wlan] the join asked failed: {}, the network left, will be joined again", wifi::station::printable(&ssid));
         }
     }
 
@@ -387,9 +405,13 @@ impl Wlan {
                 _ => answer(reply, FAILED, "stopped"),
             },
         }
-        // A join that failed keeps nothing (its passphrase wiped).
+        // A join that failed keeps nothing (its passphrase wiped), and
+        // the network it left is joined again (k218-wifi-3).
         if what == Waiting::Join {
             self.to_keep = None;
+            if !self.station.is_connected() {
+                self.back_to_the_network_left();
+            }
         }
     }
 
@@ -545,7 +567,13 @@ impl Wlan {
     /// Management frames 802.11w kept from being believed, and the SA
     /// Queries that checked them, said as they come (k218-wifi-2).
     fn say_protection(&mut self) {
-        let counters = self.station.counters();
+        // (The totals: a connection's own counters start again at its join.)
+        let counters = self.station.totals();
+        if counters.unreadable > self.unreadable_seen {
+            let new = counters.unreadable - self.unreadable_seen;
+            self.unreadable_seen = counters.unreadable;
+            println!("[wlan] {new} protected management frame{} from the access point could not be read: no keys with it yet (its SA Query to the association before, which it then lets go)", if new == 1 { "" } else { "s" });
+        }
         if counters.sa_queries > self.queries_seen {
             self.queries_seen = counters.sa_queries;
             println!("[wlan] an unprotected deauthentication: the access point asked under the keys (SA Query) whether the connection stands");
@@ -666,11 +694,20 @@ impl Wlan {
                 text.push_str("beacons protected (BIGTK): the access point's beacons are believed only under its key\n");
             }
         }
+        // This connection's (k218-wifi-3: from its join), then the totals.
         text.push_str(&format!("frames: {} sent and {} received under CCMP, {} dropped\n", counters.sealed, counters.opened, counters.dropped));
         text.push_str(&format!("management frames: {} forged or replayed dropped, {} SA queries\n", counters.forged, counters.sa_queries));
         if counters.beacons_forged > 0 || self.station.checks_beacons() {
             text.push_str(&format!("beacons: {} forged or replayed dropped\n", counters.beacons_forged));
         }
+        if counters.unreadable > 0 {
+            text.push_str(&format!("management frames no keys could open: {} (the access point's SA Query to the association before)\n", counters.unreadable));
+        }
+        let totals = self.station.totals();
+        text.push_str(&format!(
+            "since wlan started: {} frames sent and {} received under CCMP, {} dropped; {} management frames and {} beacons forged or replayed dropped, {} SA queries, {} roams\n",
+            totals.sealed, totals.opened, totals.dropped, totals.forged, totals.beacons_forged, totals.sa_queries, totals.roams
+        ));
         text
     }
 }
@@ -770,6 +807,6 @@ fn main() -> i64 {
     radio.set_signal(AP3B_INDEX, None);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
-    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, beacons_seen: 0, roamer: Roamer::new(), roaming: false };
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, beacons_seen: 0, unreadable_seen: 0, roamer: Roamer::new(), roaming: false };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }

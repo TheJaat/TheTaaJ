@@ -237,7 +237,8 @@ pub enum Out {
     Send(Vec<u8>),
 }
 
-/// The counters since the station started.
+/// What the station counted: of one connection (`Station::counters`, from
+/// its join) or since it started (`Station::totals`) - k218-wifi-3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// Data frames sent and received under CCMP.
@@ -259,6 +260,28 @@ pub struct Counters {
     /// that did not check under the BIGTK - no MME, a bad MIC, a replay -
     /// and were ignored (no beacon loss reset, no signal taken).
     pub beacons_forged: u64,
+    /// Protected management frames from the access point while the
+    /// station has no keys with it (k218-wifi-3): nothing to open them
+    /// with - an access point's SA Query to an association the station
+    /// had before a lost link, while it joins again. Not forged: not
+    /// readable.
+    pub unreadable: u64,
+}
+
+impl Counters {
+    /// What was counted since `base`: each counter less its value then.
+    pub fn since(self, base: Counters) -> Counters {
+        Counters {
+            sealed: self.sealed.saturating_sub(base.sealed),
+            opened: self.opened.saturating_sub(base.opened),
+            dropped: self.dropped.saturating_sub(base.dropped),
+            forged: self.forged.saturating_sub(base.forged),
+            sa_queries: self.sa_queries.saturating_sub(base.sa_queries),
+            roams: self.roams.saturating_sub(base.roams),
+            beacons_forged: self.beacons_forged.saturating_sub(base.beacons_forged),
+            unreadable: self.unreadable.saturating_sub(base.unreadable),
+        }
+    }
 }
 
 /// A join asked for, waiting for its scan to end.
@@ -416,7 +439,10 @@ pub struct Station {
     nonces: fn() -> [u8; 32],
     out: VecDeque<Out>,
     delivered: VecDeque<Vec<u8>>,
+    /// The counters since the start, and their values when the present
+    /// connection's join was asked (k218-wifi-3).
     counters: Counters,
+    connection: Counters,
     /// The time of the last call that gave one (ms): for the paths that
     /// are not given it (data, EAPOL), when the access point was heard.
     clock_hint: u64,
@@ -448,6 +474,7 @@ impl Station {
             out: VecDeque::new(),
             delivered: VecDeque::new(),
             counters: Counters::default(),
+            connection: Counters::default(),
             clock_hint: 0,
             background: None,
             held: VecDeque::new(),
@@ -525,7 +552,16 @@ impl Station {
         self.joined.as_ref().map(|joined| &joined.network)
     }
 
+    /// What was counted for the connection made (or being made, or ended
+    /// last) since its join was asked (k218-wifi-3): a later connection
+    /// does not show an earlier one's forged frames. A roam is the same
+    /// connection.
     pub fn counters(&self) -> Counters {
+        self.counters.since(self.connection)
+    }
+
+    /// What was counted since the station started.
+    pub fn totals(&self) -> Counters {
         self.counters
     }
 
@@ -703,6 +739,7 @@ impl Station {
         let pmk = keys::psk(passphrase, ssid).map_err(|_| Failure::Passphrase)?;
         self.leave();
         self.pmksa.clear();
+        self.connection = self.counters;
         self.failure = None;
         self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec(), open: false });
         self.start_scan(now);
@@ -718,6 +755,7 @@ impl Station {
             return Err(Failure::NotFound);
         }
         self.leave();
+        self.connection = self.counters;
         self.failure = None;
         self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk: [0; 32], password: Vec::new(), open: true });
         self.start_scan(now);
@@ -1086,6 +1124,14 @@ impl Station {
         let body = if header.control.has(flag::PROTECTED) {
             let plain = match (protected && !group, self.joined.as_mut().and_then(|joined| joined.rx.as_mut())) {
                 (true, Some(rx)) => rx.open(frame).ok().map(|(plain, _)| plain),
+                // No keys with the access point yet (k218-wifi-3): sealed
+                // under keys of an association the station no longer has -
+                // its SA Query, coming back after a lost link. Unreadable,
+                // which is not forged.
+                (false, _) if !group && !protected => {
+                    self.counters.unreadable += 1;
+                    return;
+                }
                 _ => None,
             };
             let Some(plain) = plain else {
