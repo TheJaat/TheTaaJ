@@ -2333,6 +2333,15 @@ pub fn memory_protect(start: *mut u8, length: u64, access: u64) -> Result<(), Er
     abi::decode(syscall(call::MEMORY_PROTECT, start as u64, length, access)).map(|_| ())
 }
 
+/// Makes the pages of `start..start+length` in this program's reserved
+/// memory code (jit-1, MEMORY_PROTECT's READ_EXECUTE): read and run,
+/// never written again. `jit` is the jit handle ("jit", given only to a
+/// program whose manifest says `uses jit`): AccessDenied without it, for
+/// a page with no access, and for any later change of these pages.
+pub fn memory_protect_code(start: *mut u8, length: u64, jit: Handle) -> Result<(), Error> {
+    abi::decode(syscall5(call::MEMORY_PROTECT, start as u64, length, abi::access::READ_EXECUTE, jit, 0)).map(|_| ())
+}
+
 /// Gives back the memory of the pages of `start..start+length` in this
 /// program's reserved memory; the address space stays, and each page is
 /// zeroed again when next touched (MEMORY_DISCARD).
