@@ -658,7 +658,11 @@ const MACHINE: &[u8] = b"mips64";
 const MACHINE: &[u8] = b"sparc64";
 #[cfg(target_arch = "powerpc64")]
 const MACHINE: &[u8] = b"ppc64le";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64")))]
+#[cfg(target_arch = "arm")]
+const MACHINE: &[u8] = b"armv7l";
+#[cfg(target_arch = "riscv32")]
+const MACHINE: &[u8] = b"riscv32";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64", target_arch = "arm", target_arch = "riscv32")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it
