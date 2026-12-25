@@ -58,6 +58,16 @@ impl Registers for Mapped {
         // SAFETY: as `read`.
         unsafe { self.0.add(DISPI_OFFSET + 2 * index).cast::<u16>().write_volatile(value) }
     }
+    fn vga_read(&mut self, port: u16) -> u8 {
+        // SAFETY: inside BAR 2 (`start` checked it reaches past the
+        // DISPI block at 0x500, beyond the VGA ports at 0x400-0x41f);
+        // one byte, as QEMU's region takes them.
+        unsafe { self.0.add(bochs::vga::offset(port)).read_volatile() }
+    }
+    fn vga_write(&mut self, port: u16, value: u8) {
+        // SAFETY: as `vga_read`.
+        unsafe { self.0.add(bochs::vga::offset(port)).write_volatile(value) }
+    }
 }
 
 impl Mapped {
