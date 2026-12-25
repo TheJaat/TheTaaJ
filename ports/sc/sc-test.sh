@@ -28,13 +28,15 @@
 #                       the formula: 1065.00 shown
 #     Up Up             to B3 (the arrow keys' escape sequences read)
 #     = 125 Ctrl+J      travel's cost changed: the total 1115.00
+#     Ctrl+L            the screen drawn whole again (the total in the
+#                       log as one word)
 #     P Ctrl+J          put: saved to budget.sc ("File ... written")
 #     q                 quits (nothing unsaved: not asked)
 #   sc -W% budget.sc    opened again, not in curses: the whole sheet
 #                       written out as text - "total  1115.00"
 #   psc -d, < items.csv > items.sc
 #                       a CSV of three rows made into sc's file
-#   sc -W% items.sc     and shown: "pens  3"
+#   sc -W% items.sc     and shown: "  pens  3"
 #   echo done
 #
 # On the host: budget.sc off the disk holds the formula and the new
@@ -81,7 +83,10 @@ printf 'pens,3\npaper,12\nink,7\n' > "$LOG.items.csv"
 steps="$(keys 'sc budget.sc') ret see~~:total"
 steps="$steps g see:goto $(keys 'B5') ctrl-j"
 steps="$steps equal see:let,B5 $(keys '@sum(B1:B4)') ctrl-j see:1065.00"
-steps="$steps up up equal see:let,B3 $(keys '125') ctrl-j see:1115.00"
+# Ctrl+L: sc draws the whole screen again. Without it the new total is
+# not in the log as one word: curses writes only the characters that
+# changed - "1065.00" to "1115.00" is "11" alone (seen on the host).
+steps="$steps up up equal see:let,B3 $(keys '125') ctrl-j ctrl-l see:1115.00"
 steps="$steps shift-p next:put ctrl-j see:written"
 steps="$steps q next:exited,with,code"
 steps="$steps $(keys 'sc -W% budget.sc') ret ~"
@@ -104,8 +109,11 @@ said '"sc" exited with code 0' "sc did not quit with 0"
 said '\[shell\] line: "sc -W% budget.sc"' "the shell did not get its keys back after sc"
 said '^total +1115\.00' "sc -W% did not show the saved total (1115.00)"
 said '\[shell\] line: "psc -d, < items.csv > items.sc"' "psc was not run"
-said '^pens +3' "the CSV made by psc was not shown by sc"
-said '^paper +12' "the CSV made by psc was not shown whole by sc"
+# psc right-justifies the words and fits each column to its widest
+# ("  pens  3", " paper 12", "   ink  7" on the host).
+said '^  pens  3' "the CSV made by psc was not shown by sc"
+said '^ paper 12' "the CSV made by psc was not shown whole by sc"
+said '^   ink  7' "the CSV made by psc was not shown whole by sc"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back at the end"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 

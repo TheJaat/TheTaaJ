@@ -29,7 +29,7 @@
 # ld.lld, llvm-ar and bison (sc's grammar, gram.y, is yacc's).
 #
 # Everything is compiled again when a patch, compat.h, this script,
-# the flags or libc's headers change (sc and PDCursesMod are 25,000
+# the flags or libc's headers change (sc and PDCursesMod are 34,000
 # lines: a few seconds); otherwise nothing is, and a program is linked
 # again only if libc.a is newer than it.
 set -eu
@@ -119,6 +119,7 @@ OBJ=$OUT/obj
 if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; then
     echo "build-sc: making the trees in $OUT..."
     rm -rf "$PDC" "$SC" "$OBJ" "$OUT/.taaj-stamp"
+    : > "$OUT/warnings.log"
     mkdir -p "$PDC" "$SC" "$OBJ"
     tar -xzf "$PDC_TARBALL" -C "$PDC" --strip-components=1
     tar -xzf "$SC_TARBALL" -C "$SC" --strip-components=1
@@ -165,10 +166,12 @@ PDC_DEFS="-DCHTYPE_32"
 # is put (/share/sc on TheTaaJ's disks).
 SC_DEFS="-DHAVE_ISFINITE -DHAVE_STDBOOL_H -DHAVE_CURSES_KEYNAME -DHAVE_ATTR_T -DHAVE_ATTR_GET -DHAVE_FIXTERM -DHAVE_RESETTERM"
 SC_DEFS="$SC_DEFS -DFBUFLEN=10240 -DUSELOCALE -DSIGVOID -DREGCOMP -DNONOTIMEOUT"
-# sc's warnings are kept in OUT/warnings.log, not shown: 2002's code
-# says many (old-style prototypes, unused results) that are not ours to
-# change - a patch only for one that is a fault.
-: > "$OUT/warnings.log"
+# The compilers' warnings go to OUT/warnings.log (emptied when the trees
+# are made again), not to the screen and never fatal: this is 2002's
+# code, cleaned for -Wall by its maintainer, not for TheTaaJ's -Wextra
+# -Werror - a patch only for a warning that is a fault (office-1's
+# Bugs, 1 was one). PDCursesMod is compiled with -w: its VT port is
+# not ours to clean either.
 compile() { # SOURCE OBJECT FLAGS...
     source=$1 object=$2
     shift 2
