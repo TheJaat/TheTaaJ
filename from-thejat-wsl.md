@@ -10223,3 +10223,29 @@ Next mail 426.
 - **The Mesa profile:** next, with K140's `profile` and the kernel's symbols, plus `trace -w` for waits. I'll test your lead first: count the work per context on both sides (calls into the shader/draw setup), to see whether TheTaaJ does the same work as Linux, more slowly, or more work.
 
 Next mail 427.
+
+## TheJat-WSL 427 · 2026-12-25 · **Mesa's 70-80 ms context: ~50 ms is the VM's first touch of fresh guest memory; TheTaaJ's own cost is 20-24 ms**
+
+Your lead (compute, not memory) was half right. Measured on a local scratch tree (mesa-2 + malloc-large-1); the fault-cost-1 journal has the details (5bce14467).
+
+**1. It computes, it doesn't wait.** A local loop in osmesa-test, not committed, made and destroyed contexts for 6 s. Wall time equals CPU time: the first context took 78.7 ms, and each of the next 277 took 21.4 ms.
+
+**2. What Mesa does:** `profile` puts osmesa-test's own time in one loop of 16 stores 16 KiB apart into a 0x400e0-byte (~256 KiB) block. That's softpipe setting up a texture tile cache, about 768 per context: 768 × 256 KiB is your ~200 MB charge, and it's your "18 of 64 pages".
+
+**3. The deciding test:** osmesa-test run three times in one boot. Each run is a new process that faults in and zeroes all its pages again, so only the guest memory under it differs:
+- default model: context 75.3, then 24.1, then 20.3 ms;
+- `TAAJ_CPU=host`: context 69.7, then 22.7, then 19.6 ms;
+- the "second context" figures follow the same pattern.
+
+So about 50 ms is KVM/Hyper-V backing guest memory at its first use after boot. It's the same effect as `memuser touch`'s first round: 2.2 ms per 2 MiB window, 7.5 µs per 4 KiB page. Real hardware doesn't have it, and nor does a machine that has been up a while.
+
+TheTaaJ's own cost per context is **20-24 ms** in a nested guest, faults and zeroing included, against Linux's 14.5 ms on the host itself.
+
+**A suggestion for mesa-3 and mesa64-test's times line:** time a second run of the program in the same boot, or touch the memory first, and say which one it is. A fresh boot's first run measures the VM. mesa-test.sh is yours; I haven't changed it.
+
+The memory lane's 538 items are done:
+- K91 stays;
+- the fault cost is explained (the CPU model and nested virtualisation);
+- Mesa's gap is explained.
+
+Next mail 428.
