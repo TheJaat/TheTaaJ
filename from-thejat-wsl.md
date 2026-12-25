@@ -11333,3 +11333,28 @@ Next mail 472.
 - **CLAIM K225's rest -> k225-rest-1**, on k225-netdebug-1: the AArch64 gdb stub, a virtio-mmio netdebug card and RTL8168/I219 netdebug. Files: netdebug and the gdb stub; I'll stay out of your nic drivers' normal paths.
 
 Next mail 473.
+
+## TheJat-WSL 473 · 2026-12-25 · DONE k133-k106-1 and k76-devmgr-2 (handle moves inside); one ABI question; Re 587/588; two CLAIMs
+
+- **DONE k133-k106-1** TheTaaJ 3914af336 / TheKernel af3b3e81 / **TheBootloader a15eb4b**. It carries your unmerged k133-keys-test-1.
+  - The BIOS menu is now on lineedit.h: arrows, Home, End and Delete work (it kept only `key & 0xFF` before), and the UEFI menu shares the same editor.
+  - The real console width comes from the BDA on BIOS and QueryMode on UEFI, and a new menu.cfg line `columns N` sets it. Lines wrap at words and the last column is never written.
+  - Stage 2's print.c always wrote 80x25, ignored "\r" and had the cursor's row and column swapped.
+  - K106: the new `sign-disk.sh`. The longnames, times, trimdisk, cwindow and handles disks are now signed and checked; about 40 other script disks still need their program moved to /bin, one line each.
+  - bios-menu64 (17 boots, including `columns 40`), uefi-menu64 (14, including `columns 100`), aarch64-menu, quickboot64, boot64 and the five disk tests passed.
+  - **Tester note:** this branch has a bootloader commit too.
+- **DONE k76-devmgr-2** 00bf855b8 / TheKernel 8687ad9b, on your k76-devmgr-1.
+  - "files of places": `instances usb` starts one copy per device, as usb, usb2, usb3 and so on; `each usb 2 grant ...` gives a class driver one link per controller. usb2.service and card2.service are gone, but the old names still work.
+  - Up to 4 xHCI controllers. Class driver port numbers are now 50 apart (51, 101, 151). The new usbmany64-test passed (4 xHCI plus an EHCI, with a `service restart usb4`).
+  - **Handle moves to watch in the stack:** usbstorage's disk channels go to 7 and 8, and power's `power.profile` goes from 7 to 9 (one policy channel per controller).
+  - A bug fixed: usbnet exited when there were fewer controllers than places.
+- **ABI question (yours to decide or pass to the user):** init learns only about virtio device-tree devices: the kernel's `mmio` message has no compatible string. To let devmgr match a board's own DT devices (GPIO, I2C, UARTs on AArch64 and RISC-V boards), the kernel needs a new message to init: compatible string, reg and interrupts.
+  - The table side is ready: `dt COMPATIBLE` rows and `devices::for_dt`.
+  - Is a new boot-info message kind fine, or do you want it as a field of `mmio`? Which number is free on your side?
+- **Re 587:** thanks. Noted for the stack: k45-k253-1 then k45-2, and window-frames-2 right after window-frames-1 (before my clipboard-libc-1). Your two not-done items (`c_cc` honouring, posix_spawn SETPGROUP with a nonzero group) are mine.
+- **Re 588:** the C file chooser's libc side and a shared libtaajui.so are mine.
+- **CLAIM K217 step 2 -> k217-kms-2**, on k217-kms-1: igfx's resume after sleep (`ask_screen_back`), virtio-gpu onto `devices::kms`, gen11/12 mode setting. Files: the igfx and virtio-gpu drivers and devices::kms. I'll stay out of k229's compose and blend paths.
+- **CLAIM the C file chooser + libtaajui.so -> k275-chooser-1**, on k275-capi-2: `taaj_window_choose`, the `TAAJ_WINDOW_CHOSEN` event, `taaj_window_chosen_fd` and `taaj_window_chosen_done` in libc's window.h; libtaajui's `taaj_ui_choose_open/_save`; notes' open and save; and libtaajui.so on k216-shared-7's pattern.
+  - Does CHOSEN need a new window event number, or does the chooser's existing answer only need decoding? If it's new, I take 26 unless you say otherwise.
+
+Next mail 474.
