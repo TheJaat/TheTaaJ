@@ -582,6 +582,9 @@ struct Slot {
     waiting: bool,
     /// Its program is done with it: forgotten as soon as it is closed.
     released: bool,
+    /// Made from here (`tcp_connect`), not accepted: its port is the one
+    /// a new connection could take again (`Shard::time_wait_apart`).
+    from_here: bool,
 }
 
 /// What every connection reads and few things change (K203's split):
@@ -676,11 +679,27 @@ pub struct Shard {
     deferred: Vec<(usize, usize, usize)>,
     frame: Frame,
     counters: Counters,
+    /// Ports held for a TIME-WAIT whose place was given back (K203,
+    /// `Shard::time_wait_apart`): each counted in use (`Common::ports`)
+    /// until the tick it says, HELD_PORTS_MAX at most.
+    held_ports: Vec<(u16, u64)>,
 }
+
+/// The most ports a shard holds for TIME-WAITs given back their places
+/// (one each): beyond them a TIME-WAIT keeps its place, as any other.
+const HELD_PORTS_MAX: usize = 4096;
 
 impl Shard {
     fn new(index: usize, places: usize) -> Shard {
-        Shard { index, slots: (0..places).map(|_| None).collect(), ends: alloc::vec![None; places], deferred: Vec::new(), frame: Frame::new(), counters: Counters::default() }
+        Shard {
+            index,
+            slots: (0..places).map(|_| None).collect(),
+            ends: alloc::vec![None; places],
+            deferred: Vec::new(),
+            frame: Frame::new(),
+            counters: Counters::default(),
+            held_ports: Vec::new(),
+        }
     }
 
     fn free_place(&self) -> Option<usize> {
@@ -702,6 +721,51 @@ impl Shard {
         common.loads[self.index].fetch_add(1, Ordering::Relaxed);
         self.ends[place] = Some((slot.local_port, slot.remote_port, slot.remote));
         self.slots[place] = Some(slot);
+    }
+
+    /// A connection between two ends of this machine, in TIME-WAIT and
+    /// let go of by its program (K203; K264's test_manager ran out of
+    /// its 256 places with connections closed in bursts, each end that
+    /// closed first holding its place for TIME_WAIT_MS): its place given
+    /// back at once, and the port of the end that made the connection -
+    /// this one's, or the other's, both this machine's - held in its
+    /// stead until TIME-WAIT would have ended. TIME-WAIT is there to
+    /// answer the other end's FIN again if the last ACK was lost, and
+    /// to keep the four numbers from a new connection while old
+    /// segments may still arrive. Through loopback nothing is late or
+    /// doubled - both ends are on this shard (step 4), its queue taken
+    /// in order - so the second needs only the four numbers kept from
+    /// use: the connecting end's port is not free (`tcp_port_free`)
+    /// until then, and a connection is made only from a free port (the
+    /// other port is the listener's, and listened on again at once, as
+    /// before: a program that listens on it anew must not hear
+    /// EADDRINUSE for 10 s). A FIN asked again (the ACK dropped from a full queue)
+    /// finds no connection and is answered with a RST, which ends the
+    /// other end as its LAST-ACK would have. False: kept in its place
+    /// (another kind of connection, or HELD_PORTS_MAX ports held).
+    fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
+        let Some(slot) = self.slots[place].as_ref() else { return false };
+        if slot.connection.state() != State::TimeWait || !slot.released || !tables.is_mine_ip(slot.remote) || self.held_ports.len() >= HELD_PORTS_MAX {
+            return false;
+        }
+        let Some(until) = slot.connection.next_timer() else { return false };
+        let port = if slot.from_here { slot.local_port } else { slot.remote_port };
+        *common.ports.lock().entry(port).or_insert(0) += 1;
+        self.held_ports.push((port, until));
+        self.empty(common, place);
+        true
+    }
+
+    /// The ports held for TIME-WAITs given back their places, let go of
+    /// once their time has come.
+    fn let_held_ports_go(&mut self, common: &Common, now: u64) {
+        self.held_ports.retain(|&(port, until)| {
+            let keep = now < until;
+            if !keep {
+                release_port(common, port);
+            }
+            keep
+        });
     }
 
     /// Place `place` free again.
@@ -1753,6 +1817,9 @@ impl Stack {
             None
         };
         let connections = self.here().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
+        // (And the ports held for TIME-WAITs given back their places.)
+        let held = self.here().flat_map(|shard| shard.held_ports.iter().map(|&(_, until)| until));
+        let connections = connections.chain(held);
         let six = if self.control { self.next_timer6() } else { None };
         asking.into_iter().chain(connections).chain(six).min()
     }
@@ -2628,6 +2695,9 @@ impl Shard {
 
     /// Each connection's clock, then what it has to send.
     fn tick(&mut self, way: &mut Way<'_>, now: u64, wire: &mut dyn Wire) {
+        if !self.held_ports.is_empty() {
+            self.let_held_ports_go(way.common, now);
+        }
         for place in 0..self.slots.len() {
             if let Some(slot) = self.slots[place].as_mut() {
                 slot.connection.tick(now);
@@ -2646,7 +2716,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true });
         self.flush(way, place, now, wire);
     }
 
@@ -2736,6 +2806,8 @@ impl Shard {
         }
         if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
             self.empty(way.common, place);
+        } else {
+            self.time_wait_apart(way.common, way.tables, place);
         }
     }
 
@@ -2802,6 +2874,7 @@ impl Shard {
                         remote_port: segment.source_port,
                         waiting: true,
                         released: false,
+                        from_here: false,
                     });
                     self.flush(way, place, now, wire);
                     return;
@@ -4981,6 +5054,103 @@ mod tests {
     fn on_its_shard(stack: &Stack, n: usize) -> bool {
         let slot = stack.slot(n).unwrap();
         stack.locate(n).map(|(s, _)| s) == Some(stack.shard_of(slot.local_port, slot.remote, slot.remote_port))
+    }
+
+    #[test]
+    fn loopback_connections_closed_in_bursts_give_their_places_back() {
+        // K264's test_manager: connections to itself opened and closed
+        // faster than TIME-WAIT passes. Three tables' worth, within a
+        // second, on one shard and on four: none refused.
+        for shards in [1, 4] {
+            let mut stack = sharded(shards, 0x21);
+            let mut cards = Cards::default();
+            assert!(stack.tcp_listen(9000));
+            let to = Ip::V4(LOOPBACK);
+            let mut held = Vec::new();
+            for k in 0..3 * TCP_CONNECTIONS as u16 {
+                let now = u64::from(k) / 4;
+                let port = 20000 + k;
+                let client = stack.tcp_connect(port, to, 9000, now, &mut cards).unwrap_or_else(|why| panic!("{shards} shards, connection {k}: {why:?}"));
+                settle(&mut stack, now, &mut cards);
+                let (server, _, _) = stack.tcp_accept(9000).unwrap();
+                assert_eq!(stack.tcp(client).map(Connection::state), Some(State::Established));
+                // The client closes first one time, the server the next:
+                // TIME-WAIT on either end.
+                let (first, second) = if k % 2 == 0 { (client, server) } else { (server, client) };
+                stack.tcp_close(first, now, &mut cards);
+                settle(&mut stack, now, &mut cards);
+                stack.tcp_close(second, now, &mut cards);
+                settle(&mut stack, now, &mut cards);
+                // Both places given back; the ports held.
+                assert_eq!(stack.leftovers().0, 0, "{shards} shards, connection {k}: places");
+                assert!(!stack.tcp_port_free(port), "the client's port is held for TIME-WAIT");
+                held.push(port);
+            }
+            assert!(cards.0.is_empty());
+            let last = (3 * TCP_CONNECTIONS as u64) / 4;
+            // The listener's port is not held: listened on again at once
+            // (netbench's pairs listen on the same ports run after run).
+            stack.tcp_unlisten(9000, last, &mut cards);
+            assert!(stack.tcp_port_free(9000) && stack.tcp_listen(9000), "{shards} shards: the listener's port free again");
+            stack.tcp_unlisten(9000, last, &mut cards);
+            // Held while TIME-WAIT would last, then let go.
+            assert!(stack.next_timer().is_some_and(|at| at <= crate::tcp::TIME_WAIT_MS + last));
+            stack.tick(crate::tcp::TIME_WAIT_MS - 1, &mut cards, &mut |_| {});
+            assert!(!stack.tcp_port_free(*held.last().unwrap()));
+            stack.tick(crate::tcp::TIME_WAIT_MS + last, &mut cards, &mut |_| {});
+            assert!(held.iter().all(|&port| stack.tcp_port_free(port)), "{shards} shards: every port let go");
+            assert_eq!(stack.leftovers(), (0, 0, 0, 0));
+            assert_eq!(stack.next_timer(), None);
+        }
+    }
+
+    #[test]
+    fn past_the_ports_a_shard_holds_a_time_wait_keeps_its_place() {
+        let mut stack = sharded(1, 0x23);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let apart = HELD_PORTS_MAX;
+        for k in 0..apart as u16 + 5 {
+            let client = stack.tcp_connect(10000 + k, to, 9000, 0, &mut cards).unwrap();
+            settle(&mut stack, 0, &mut cards);
+            let (server, _, _) = stack.tcp_accept(9000).unwrap();
+            stack.tcp_close(client, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+            stack.tcp_close(server, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+        }
+        // HELD_PORTS_MAX ports held, one a TIME-WAIT; the five after
+        // them in their places, as before.
+        assert_eq!(stack.shards[0].as_ref().unwrap().held_ports.len(), HELD_PORTS_MAX);
+        assert_eq!(stack.leftovers().0, 5);
+        assert!((0..5).all(|k| stack.slot(k).is_some_and(|slot| slot.connection.state() == State::TimeWait)));
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert_eq!(stack.leftovers(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_time_wait_with_another_machine_keeps_its_place() {
+        let mut stack = sharded(1, 0x22);
+        let mut cards = Cards::default();
+        // A connection to this machine left open by its program keeps
+        // its place in TIME-WAIT, as does one to another machine
+        // (`a_port_that_is_listened_on_takes_connections`' peer).
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let client = stack.tcp_connect(30000, to, 9000, 0, &mut cards).unwrap();
+        settle(&mut stack, 0, &mut cards);
+        let (server, _, _) = stack.tcp_accept(9000).unwrap();
+        stack.tcp_shutdown(client, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        stack.tcp_close(server, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.tcp(client).map(Connection::state), Some(State::TimeWait));
+        assert_eq!(stack.leftovers().0, 1, "the client's program still holds it");
+        // Let go of in TIME-WAIT: its place given back then.
+        stack.tcp_close(client, 1, &mut cards);
+        assert_eq!(stack.leftovers().0, 0);
+        assert!(!stack.tcp_port_free(30000));
     }
 
     #[test]
