@@ -2,7 +2,9 @@
 //! lldb (K262's first step). It starts the program - and so holds its
 //! handle with DEBUG, which only a program's starter gets - stops it,
 //! and speaks gdb's remote serial protocol (`gdbremote`) on a TCP port,
-//! TheTaaJ's debugging calls (K142, abi::debug) underneath.
+//! TheTaaJ's debugging calls (K142, abi::debug) underneath. lldb's
+//! expressions get memory in the program for their compiled code and
+//! their values (`_M`, the kernel's op::ALLOCATE; k262-4).
 //!
 //!   debugserver [--from ADDRESS] PORT PROGRAM [ARGUMENTS]
 //!
@@ -27,7 +29,7 @@ use abi::debug::{op, reason, Stop};
 use abi::signal::Context;
 use alloc::string::String;
 use alloc::vec::Vec;
-use gdbremote::server::{Arch, Closed, Debugee, Hardware, Link, Outcome, Registers, Server, Slots, Stepping, Stopped, Why};
+use gdbremote::server::{Access, Allocated, Arch, Closed, Debugee, Hardware, Link, Outcome, Registers, Server, Slots, Stepping, Stopped, Why};
 use taaj::net::{Ip, Ipv4, Net, TcpStream};
 use taaj::{eprintln, println, Handle};
 
@@ -61,6 +63,8 @@ struct Program {
     thread: Option<u64>,
     /// Whether a step by the CPU has been done yet (said once).
     stepped: bool,
+    /// Whether memory has been made in it for the debugger yet (said once).
+    allocated: bool,
 }
 
 /// Why, from a stop's reason (abi::debug::reason; HARDWARE's slot in bits
@@ -229,6 +233,34 @@ impl Debugee for Program {
         taaj::process_debug(self.process, op::HW_SET, slot, address, hw::kind_and_length(kind, length)).is_ok()
     }
 
+    /// lldb's `_M` (k262-4): the kernel's ALLOCATE, pages in the program
+    /// with the access asked - what lldb's JIT puts an expression's code
+    /// and data in. A kernel without ALLOCATE refuses the operation as
+    /// unknown (InvalidArgument, for arguments checked here first): not
+    /// supported then, and lldb does without.
+    fn allocate(&mut self, size: u64, access: Access) -> Allocated {
+        use abi::debug::access::{EXECUTE, READ, WRITE};
+        if size > abi::debug::ALLOCATE_MAX {
+            return Allocated::Failed;
+        }
+        let bits = [(access.read, READ), (access.write, WRITE), (access.execute, EXECUTE)].iter().filter(|(on, _)| *on).fold(0, |bits, (_, bit)| bits | bit);
+        match taaj::process_debug(self.process, op::ALLOCATE, size, bits, 0) {
+            Ok(address) => {
+                if !self.allocated {
+                    self.allocated = true;
+                    println!("debugserver: memory made in the program for the debugger (op::ALLOCATE)");
+                }
+                Allocated::At(address)
+            }
+            Err(abi::Error::InvalidArgument) => Allocated::Unsupported,
+            Err(_) => Allocated::Failed,
+        }
+    }
+
+    fn free(&mut self, address: u64) -> bool {
+        taaj::process_debug(self.process, op::FREE, address, 0, 0).is_ok()
+    }
+
     fn kill(&mut self) {
         let _ = taaj::kill(self.process);
         let _ = taaj::wait_any(&[self.process]);
@@ -322,7 +354,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let mut program = Program { process, pid: 0, path: name.clone(), thread: None, stepped: false };
+    let mut program = Program { process, pid: 0, path: name.clone(), thread: None, stepped: false, allocated: false };
     // Started stopped: its first stop is its entry (reason::ENTRY).
     let Some(stop) = program.stopped(START_PATIENCE) else {
         match program.ended() {

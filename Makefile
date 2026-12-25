@@ -2597,8 +2597,13 @@ endif
 # user/manifests/lldb.manifest. Needs lldb64 built (not in test64: an
 # hour of compiling the first time). Then (k262-3) lldb at the prompt
 # breaks into debugloop (tools/debugloop.c, built as debugee is) while it
-# runs: `process interrupt`, and Ctrl+C typed at the terminal.
+# runs: `process interrupt`, and Ctrl+C typed at the terminal. And
+# (k262-4) debugee's source lines from /src, expressions - one run in
+# the program by lldb's JIT, in memory debugserver makes there (the
+# kernel's op::ALLOCATE) - and bt from a signal handler in debugsignal
+# (tools/debugsignal.c, built as debugee is) through the signal's frame.
 DEBUGLOOP_C = tools/debugloop.c
+DEBUGSIGNAL_C = tools/debugsignal.c
 LLDB64_NATIVE_LOG = $(BUILD_DIR)/lldb64-native.log
 lldb64-native-test: iso64 cprogs64 tfstool-rs lldb64
 	$(call make-test-disk,$(LLDB64_NATIVE_LOG).disk,65536)
@@ -2606,10 +2611,13 @@ lldb64-native-test: iso64 cprogs64 tfstool-rs lldb64
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
 	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_BIN)/debugloop.o
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugloop.o $(LIBC_A) -o $(C_BIN)/debugloop
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGSIGNAL_C) -o $(C_BIN)/debugsignal.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugsignal.o $(LIBC_A) -o $(C_BIN)/debugsignal
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugee,$(C_BIN)/debugee)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugloop,$(C_BIN)/debugloop)
+	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugsignal,$(C_BIN)/debugsignal)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,lldb,$(LLVM_X86_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop lldb=$(LLVM_X86_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop debugsignal=$(C_BIN)/debugsignal lldb=$(LLVM_X86_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh x86_64 $(ISO64_IMG) $(LLDB64_NATIVE_LOG).disk $(LLDB64_NATIVE_LOG) $(C_BIN)/debugee
 	@echo "lldb64-native-test passed"
 
@@ -7746,7 +7754,8 @@ endif
 
 # LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
 # lldb64-native-test, with lldb-aarch64's lldb - and debugloop broken
-# into there too (k262-3).
+# into there too (k262-3), and k262-4's source lines, expressions and
+# signal frames.
 LLDB_A64_NATIVE_LOG = $(BUILD_DIR)/aarch64/lldb-native.log
 aarch64-lldb-native-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs lldb-aarch64
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
@@ -7756,10 +7765,13 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
 	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_A64_BIN)/debugloop.o
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugloop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugloop
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGSIGNAL_C) -o $(C_A64_BIN)/debugsignal.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugsignal.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugsignal
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugee,$(C_A64_BIN)/debugee)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugloop,$(C_A64_BIN)/debugloop)
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugsignal,$(C_A64_BIN)/debugsignal)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldb,$(LLVM_A64_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop lldb=$(LLVM_A64_DIR)/bin/lldb)
+	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop debugsignal=$(C_A64_BIN)/debugsignal lldb=$(LLVM_A64_DIR)/bin/lldb)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_NATIVE_LOG).disk $(LLDB_A64_NATIVE_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-native-test passed"
 else

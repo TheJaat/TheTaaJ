@@ -17,6 +17,7 @@
 //! | `qHostInfo`, `qProcessInfo` | for lldb |
 //! | `qRegisterInfo<n>` | for lldb: register n, its size, place in `g`, DWARF and generic numbers (lldb-1) |
 //! | `qMemoryRegionInfo:ADDRESS` | for lldb: the region there - exactly if the debugee knows it, else unmapped for a page it cannot read, unknown (E01) for one it can (lldb-1) |
+//! | `_M`, `_m` | for lldb: memory in the program for its expressions, made and given back (k262-4) - not supported where the debugee cannot |
 //!
 //! Anything else gets the empty answer, "not supported".
 
@@ -299,6 +300,45 @@ pub struct Region {
     pub execute: bool,
 }
 
+/// What memory `_M` asks for may be used for: its letters r, w and x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+impl Access {
+    /// `_M`'s permissions: some of r, w and x, each at most once, in
+    /// any order; at least one.
+    fn parse(text: &[u8]) -> Option<Access> {
+        let mut access = Access::default();
+        for &letter in text {
+            let bit = match letter {
+                b'r' => &mut access.read,
+                b'w' => &mut access.write,
+                b'x' => &mut access.execute,
+                _ => return None,
+            };
+            if *bit {
+                return None;
+            }
+            *bit = true;
+        }
+        (access != Access::default()).then_some(access)
+    }
+}
+
+/// What `Debugee::allocate` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allocated {
+    At(u64),
+    /// It could not (no memory): `_M` is answered with an error.
+    Failed,
+    /// It never can: `_M` is not supported, and lldb does without.
+    Unsupported,
+}
+
 /// The page size `qMemoryRegionInfo` probes by.
 const PAGE: u64 = 4096;
 
@@ -356,6 +396,16 @@ pub trait Debugee {
     /// Sets slot `slot` to `kind` at `address`, `length` bytes (0: the
     /// CPU's own for an instruction); address 0 clears it.
     fn set_hardware(&mut self, _slot: u64, _address: u64, _kind: Hardware, _length: u64) -> bool {
+        false
+    }
+    /// `size` bytes of memory in the program for the debugger, zeroed,
+    /// with `access` (lldb's `_M`: what its expressions are compiled
+    /// into and keep their values in).
+    fn allocate(&mut self, _size: u64, _access: Access) -> Allocated {
+        Allocated::Unsupported
+    }
+    /// Gives back what `allocate` made, by its address (`_m`).
+    fn free(&mut self, _address: u64) -> bool {
         false
     }
 }
@@ -991,6 +1041,32 @@ impl<D: Debugee> Server<D> {
                 Ok(Some(thread)) if self.thread_list().contains(&gdb_thread(Some(thread))) => ok(),
                 Ok(_) => error(),
                 Err(()) => error(),
+            },
+            // lldb's own (its docs' lldbgdbremote.md, "_M" and "_m"):
+            // _MSIZE,PERMISSIONS - memory made in the program, answered
+            // with its address; _mADDRESS - given back. lldb's JIT puts
+            // an expression's code and data there (Process::CanJIT asks
+            // for rwx first, to know whether it may); without them it
+            // calls mmap in the program itself, which TheTaaJ's C
+            // library can make no executable memory with.
+            b'_' => match rest.split_first() {
+                Some((b'M', what)) => {
+                    let Some((size, access)) = split(what, b',') else { return error() };
+                    let (Some(size), Some(access)) = (packet::number(size), Access::parse(access)) else { return error() };
+                    if size == 0 {
+                        return error();
+                    }
+                    match self.debugee.allocate(size, access) {
+                        Allocated::At(address) => Reply::Packet(format!("{address:x}").into_bytes()),
+                        Allocated::Failed => error(),
+                        Allocated::Unsupported => empty(),
+                    }
+                }
+                Some((b'm', address)) => match packet::number(address) {
+                    Some(address) if self.debugee.free(address) => ok(),
+                    _ => error(),
+                },
+                _ => empty(),
             },
             b'q' => self.query(data),
             b'Q' if data == b"QStartNoAckMode" => ok(),
