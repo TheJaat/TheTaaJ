@@ -778,6 +778,6 @@ gpu 1 Unbound reply kind:u32 window:u32 why:u32 share:u32
 gpu 1 Presented reply kind:u32 serial:u32 time:u64
 gpu3d 1 Share 7 resource:u32
 gpu3d 1 Shared reply status:u8 share:u32 &proof
-window 1 Buffer 19 share:u32 &proof
+window 1 Buffer 22 share:u32 &proof
 window 1 Buffered reply kind:u8 status:u8
 gpu 1 Shade reply mark:u32 place:u32 size:u32 colour:u32

@@ -262,7 +262,7 @@ const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
 const SHOWN: u8 = 22;
-const BUFFERED: u8 = 23;
+const BUFFERED: u8 = 26;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -585,7 +585,7 @@ const OPACITY: u8 = 15;
 pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
 const FRAME: u8 = 18;
-const BUFFER: u8 = 19;
+const BUFFER: u8 = 22;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -689,7 +689,7 @@ pub enum Request<'a> {
     /// (k229-compose-1): the share's number, and with the message its
     /// proof (one handle) - from the GPU's driver (gpu3d's Share). 0,
     /// with no handle: the window's memory again. Answered by
-    /// `Event::Buffered`. Window request 19.
+    /// `Event::Buffered`. Window request 22.
     Buffer(u32),
 }
 

@@ -42,7 +42,9 @@ pub mod kind {
     pub const LIGHT: c_int = 10;
     pub const READER: c_int = 11;
     pub const SHOWN: c_int = 12;
-    pub const BUFFERED: c_int = 13;
+    // 13-15 are the clipboard's (clipboard-libc-1: COPY, CUT, PASTE);
+    // k229-blend-1 moved BUFFERED here from 13, where it clashed.
+    pub const BUFFERED: c_int = 16;
 }
 
 #[repr(C)]

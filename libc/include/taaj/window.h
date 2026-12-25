@@ -143,7 +143,9 @@ enum taaj_window_kind {
     TAAJ_WINDOW_READER,   /* u.on: the screen reader */
     TAAJ_WINDOW_SHOWN,    /* u.shown: a frame's answer (taaj_window_present) - already counted by the
                            * library's pacing; for a program that measures its own frames */
-    TAAJ_WINDOW_BUFFERED, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
+    /* 13-15 are the clipboard's (clipboard-libc-1: COPY, CUT, PASTE); k229-blend-1
+     * moved BUFFERED from 13, where it clashed with them. */
+    TAAJ_WINDOW_BUFFERED = 16, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
 };
 
 /* u.on of TAAJ_WINDOW_BUFFERED (k229-compose-1). */

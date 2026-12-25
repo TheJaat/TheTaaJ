@@ -26,7 +26,7 @@ pub const OP_OPACITY: u8 = 15;
 pub const OP_CHOOSE: u8 = 16;
 pub const OP_DONE: u8 = 17;
 pub const OP_FRAME: u8 = 18;
-pub const OP_BUFFER: u8 = 19;
+pub const OP_BUFFER: u8 = 22;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -620,7 +620,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub const OP: u8 = 19;
+    pub const OP: u8 = 22;
     pub const HANDLES: usize = 1;
 
     /// Written into `out`: its length, or None if it does not fit.
@@ -1423,7 +1423,7 @@ impl Shown {
     }
 }
 
-/// Server to program: kind 23 (BUFFERED), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
+/// Server to program: kind 26 (BUFFERED), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Buffered {
     pub kind: u8,

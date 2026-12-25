@@ -195,13 +195,13 @@ Program to server (window-frames-1): tell me when what this window has damaged s
 | 0 | (what it is) | u8 = 18 |
 | 1 | serial | u32 |
 
-## Buffer (request 19)
+## Buffer (request 22)
 
 Program to server (k229-compose-1, K229 step 3): this window's pixels are a GPU resource the program draws into with virgl, shared by the GPU's driver (gpu3d.idl's Share) - its number and its proof. The display composes it on the GPU in place of the window's memory, until the window closes, it is resized, or Buffer comes with share 0 (no handle): the memory again. Answered by the event Buffered. Damage, Frame and the rest work as ever; Frame's Shown comes once the host's GPU has drawn the frame.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 19 |
+| 0 | (what it is) | u8 = 22 |
 | 1 | share | u32 |
 
 Handles, in order: proof.
@@ -475,7 +475,7 @@ Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its 
 
 ## Buffered (a reply)
 
-Server to program: kind 23 (BUFFERED), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
+Server to program: kind 26 (BUFFERED), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again.
 
 | Byte | Field | Type |
 |---|---|---|
