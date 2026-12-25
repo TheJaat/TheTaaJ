@@ -18,10 +18,14 @@
 //!
 //! AArch64 and RISC-V 64 (K169). On x86_64 this would need its own assembly;
 //! there the `gs` program checks the one thing most likely to go
-//! wrong on that CPU's way in and out.
+//! wrong on that CPU's way in and out. On SPARC64 (k173-5) the FPU's
+//! registers: the kernel turns the FPU on at a program's first FP
+//! instruction and keeps its registers across switches, and nothing of
+//! the kernel's own may reach them.
 
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 taaj::program!(main);
@@ -340,8 +344,70 @@ fn id_registers() -> bool {
     true
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "sparc64")))]
 fn main() -> i64 {
     taaj::println!("[regs] not written for this CPU yet");
     0
+}
+
+/// SPARC64: a known value in each of the 32 double registers (%f0 to
+/// %f62) - the first load is the program's first FP instruction, which
+/// the kernel answers by turning the FPU on - then five sleeps of a
+/// tick, each a switch away and back, then each register read back.
+/// In one block: nothing of the compiler's may use them in between.
+#[cfg(target_arch = "sparc64")]
+fn main() -> i64 {
+    let mut pattern = [0u64; 32];
+    for (n, word) in pattern.iter_mut().enumerate() {
+        *word = 0x0123_4567_89AB_CDEF ^ ((n as u64 + 1) * 0x0101_0101_0101_0101);
+    }
+    let mut after = [0u64; 32];
+    // SAFETY: reads `pattern` and writes `after`, both 32 words; the
+    // system call is SLEEP (abi::call::SLEEP = 3) with one tick, which
+    // answers in %o0 and keeps every other register; %g1, which LLVM
+    // keeps for itself, is given back.
+    unsafe {
+        core::arch::asm!(
+            "ldd [{p} + 0], %f0", "ldd [{p} + 8], %f2", "ldd [{p} + 16], %f4", "ldd [{p} + 24], %f6",
+            "ldd [{p} + 32], %f8", "ldd [{p} + 40], %f10", "ldd [{p} + 48], %f12", "ldd [{p} + 56], %f14",
+            "ldd [{p} + 64], %f16", "ldd [{p} + 72], %f18", "ldd [{p} + 80], %f20", "ldd [{p} + 88], %f22",
+            "ldd [{p} + 96], %f24", "ldd [{p} + 104], %f26", "ldd [{p} + 112], %f28", "ldd [{p} + 120], %f30",
+            "ldd [{p} + 128], %f32", "ldd [{p} + 136], %f34", "ldd [{p} + 144], %f36", "ldd [{p} + 152], %f38",
+            "ldd [{p} + 160], %f40", "ldd [{p} + 168], %f42", "ldd [{p} + 176], %f44", "ldd [{p} + 184], %f46",
+            "ldd [{p} + 192], %f48", "ldd [{p} + 200], %f50", "ldd [{p} + 208], %f52", "ldd [{p} + 216], %f54",
+            "ldd [{p} + 224], %f56", "ldd [{p} + 232], %f58", "ldd [{p} + 240], %f60", "ldd [{p} + 248], %f62",
+            "mov %g1, {saved}",
+            "mov 5, {n}",
+            "1:",
+            "mov 3, %g1",
+            "mov 1, %o0",
+            "ta 0x6d",
+            "subcc {n}, 1, {n}",
+            "bne %xcc, 1b",
+            "nop",
+            "mov {saved}, %g1",
+            "std %f0, [{a} + 0]", "std %f2, [{a} + 8]", "std %f4, [{a} + 16]", "std %f6, [{a} + 24]",
+            "std %f8, [{a} + 32]", "std %f10, [{a} + 40]", "std %f12, [{a} + 48]", "std %f14, [{a} + 56]",
+            "std %f16, [{a} + 64]", "std %f18, [{a} + 72]", "std %f20, [{a} + 80]", "std %f22, [{a} + 88]",
+            "std %f24, [{a} + 96]", "std %f26, [{a} + 104]", "std %f28, [{a} + 112]", "std %f30, [{a} + 120]",
+            "std %f32, [{a} + 128]", "std %f34, [{a} + 136]", "std %f36, [{a} + 144]", "std %f38, [{a} + 152]",
+            "std %f40, [{a} + 160]", "std %f42, [{a} + 168]", "std %f44, [{a} + 176]", "std %f46, [{a} + 184]",
+            "std %f48, [{a} + 192]", "std %f50, [{a} + 200]", "std %f52, [{a} + 208]", "std %f54, [{a} + 216]",
+            "std %f56, [{a} + 224]", "std %f58, [{a} + 232]", "std %f60, [{a} + 240]", "std %f62, [{a} + 248]",
+            p = in(reg) pattern.as_ptr(),
+            a = in(reg) after.as_mut_ptr(),
+            n = out(reg) _,
+            saved = out(reg) _,
+            out("o0") _, out("o1") _, out("o2") _, out("o3") _, out("o4") _, out("o5") _,
+            options(nostack),
+        );
+    }
+    let changed = pattern.iter().zip(&after).filter(|(want, got)| want != got).count();
+    if changed == 0 {
+        taaj::println!("[regs] SPARC64: 32 FP registers (%f0-%f62) through 5 sleeps, the FPU turned on by the first: none changed");
+        0
+    } else {
+        taaj::println!("[regs] FAILED: {changed} of the 32 FP registers changed");
+        1
+    }
 }

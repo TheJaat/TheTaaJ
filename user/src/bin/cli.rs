@@ -10,7 +10,7 @@
 
 #![no_std]
 #![no_main]
-#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 taaj::program!(main);
 
@@ -44,6 +44,13 @@ fn main() -> i64 {
     unsafe {
         let mut mask = 0u8;
         core::arch::asm!("stnsm 0({}), 0xfc", in(reg_addr) &raw mut mask)
+    };
+    // SAFETY: none - this is meant to fault. SPARC64 (K173): the
+    // processor interrupt level is a privileged register, so `wrpr` to
+    // it is a privileged opcode in user mode.
+    #[cfg(target_arch = "sparc64")]
+    unsafe {
+        core::arch::asm!("wrpr %g0, 15, %pil")
     };
     taaj::println!("[cli] FAILED: interrupts are off");
     0
