@@ -194,6 +194,20 @@
                  return
  
              orig_executable = executable
+--- a/Lib/multiprocessing/connection.py
++++ b/Lib/multiprocessing/connection.py
+@@ -51,7 +51,10 @@
+ default_family = 'AF_INET'
+ families = ['AF_INET']
+ 
+-if hasattr(socket, 'AF_UNIX'):
++# TheTaaJ's AF_UNIX sockets are socketpair's and unnamed ones: bind to
++# a path is not there, so a Listener (and a Manager) is on 127.0.0.1,
++# its connections checked by the authkey as everywhere.
++if hasattr(socket, 'AF_UNIX') and sys.platform != 'thetaaj':
+     default_family = 'AF_UNIX'
+     families += ['AF_UNIX']
+ 
 --- a/Lib/multiprocessing/reduction.py
 +++ b/Lib/multiprocessing/reduction.py
 @@ -24,7 +24,11 @@
