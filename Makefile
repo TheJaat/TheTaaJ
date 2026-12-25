@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3650,7 +3650,7 @@ endif
 # for i686 (the programs too, but for debug, gs and peek, which need an
 # i686 case - k175-6). The targets are TheTaaJ's own (targets/): Rust
 # has no bare-metal i686 target ready-built. By name only, as
-# kernel-loongarch64; no 32-bit kernel exists yet to boot.
+# kernel-loongarch64; the 32-bit kernel itself is kernel-i686, below.
 I686_CHECK_DIR = $(BUILD_DIR)/i686-check
 
 check-i686:
@@ -3660,6 +3660,27 @@ check-i686:
 	    --target armv7a-none-eabi --target-dir $(abspath $(I686_CHECK_DIR))
 	cd user && $(USER_CARGO) check --offline -q --lib -Zjson-target-spec \
 	    --target ../targets/i686-unknown-none-hardfloat.json --target-dir $(abspath $(I686_CHECK_DIR))
+
+# The i686 kernel (K175, k175-5a): kernel64 built for the 32-bit PC, its
+# first slice - the multiboot-1 entry with PAE boot tables, the GDT, TSS
+# and IDT, COM1, the panic path; the rest panics naming k175-5b. Linked
+# at 0x80100000, loaded at 1 MiB (linker-i686.ld). TheTaaJ's own target
+# (targets/i686-unknown-none.json, soft float), so core and alloc are
+# built from rust-src, the memory functions with them. The file is
+# checked as a multiboot loader will read it (scripts/i686-elf-check.py),
+# no boot needed. By name only, as kernel-loongarch64. A multiboot-1
+# ELF is what QEMU's `-kernel` boots on a PC: run-i686.
+KERNEL_I686_TARGET = i686-unknown-none
+KERNEL_I686_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_I686_TARGET)/release/kernel64
+
+kernel-i686:
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_I686_TARGET).json)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_I686_ELF)
+	python3 $(KERNEL64_DIR)/scripts/i686-elf-check.py $(KERNEL_I686_ELF)
+
+run-i686: kernel-i686
+	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF)
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
 # for a fifth CPU, built and not run - no kernel boots on it yet.
