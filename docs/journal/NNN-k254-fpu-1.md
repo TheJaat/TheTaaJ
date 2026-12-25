@@ -76,7 +76,7 @@ None found in this change (a compile error, in Tests, does not count). The host 
 
 ## What is still missing
 
-- **The boot tests and the measure** (not run: a full test was running, and boots were not allowed).
+- **The boot tests and the measure** (not run here: a full test was running, and boots were not allowed) - run in k254-fpu-2 (journal NNN-k254-fpu-2): the boot tests passed, a new stress (`vector`'s mixed phase) kept every thread's registers, and the plain switch on a CPU with XSAVEOPT measured ~8% faster.
 - **XSAVES** (the compacted form with the same tracking): needs XRSTORS; measured first.
 - **AArch64**: no hardware tracking; a trap-based lazy save is LazyFP's design, not wanted.
 - Memory: a program thread's block is now on the heap (AREA, 512 bytes to 2.7 KiB with AVX-512) rather than transient on its kernel stack.
