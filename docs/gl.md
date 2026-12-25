@@ -140,7 +140,8 @@ GLSL, every GL version to 4.5, the C API programs call.
 - It needs: K216 (shared libraries - libGL and LLVM are large; static is
   possible but each program would carry LLVM), threads (there), and a
   way to put LLVM's code into executable memory: the same W^X question
-  as a JavaScript JIT (docs/browser.md). Until that is decided,
+  as a JavaScript JIT (docs/browser.md; the choices are set out in
+  k230-vulkan-1's journal entry, see "3. Vulkan"). Until that is decided,
   **softpipe** (Mesa's interpreter, no JIT) runs the same programs,
   slower.
 - The window system: Mesa's "kms_swrast"/"swrast" draws into memory a
@@ -196,6 +197,43 @@ cousin), then venus over virtio-gpu, then a real card's driver. Vulkan
 is the API a modern browser engine (WebRender, docs/browser.md step 2)
 and games use; OpenGL is kept beside it (Mesa's **Zink** runs GL over
 Vulkan).
+
+**What lavapipe needs, measured (k230-vulkan-1, 2026-12-25):**
+
+- **LLVM, and a JIT.** Mesa's build refuses lavapipe without LLVM
+  ("lavapipe requires LLVM"), and lavapipe is built on llvmpipe's JIT
+  structures - there is no softpipe path under it. llvmpipe writes each
+  shader's machine code into memory and then makes it executable
+  (`mprotect(PROT_READ | PROT_EXEC)` from LLVM's SectionMemoryManager).
+  TheTaaJ refuses that by design: libc's mmap and mprotect say EACCES,
+  the kernel's MEMORY_PROTECT has no execute access, and the only way
+  for code into a running program is an image imaged linked from the
+  system's libraries. **Neither llvmpipe nor lavapipe can run until the
+  user decides the JIT door.** The choices and the recommended one
+  (one-way read-execute pages for programs given a JIT handle) are in
+  k230-vulkan-1's journal entry.
+- **glslang on the build machine:** Mesa's Vulkan runtime compiles its
+  own GLSL shaders to SPIR-V as it builds. A host tool to add, pinned,
+  once the JIT is decided.
+- **LLVM for TheTaaJ as a library:** host-tools' LLVM is the host's
+  (and has no ExecutionEngine); ports/llvm built by build-llvm.py's
+  `lib:` mode, as rustc's LLVM is, is the way, with an `llvm-config`
+  for Mesa's Meson.
+
+**No Vulkan loader, at first.** The driver is linked into the program,
+and the program takes every function from the driver's own
+`vk_icdGetInstanceProcAddr` (`VK_NO_PROTOTYPES` and a table of
+pointers): TheTaaJ's programs are static, and with one driver the
+loader has nothing to choose. A small static loader comes with a second
+driver (venus, a real card).
+
+**`vkspin`** (`ports/mesa/vkspin.c`), glspin's cube through Vulkan 1.0:
+drawn offscreen, copied into memory the program reads, then into a
+window's pixels on TheTaaJ; its SPIR-V written by the program itself
+(no GLSL compiler for Vulkan on the build machines). It runs on Linux
+on the host's lavapipe with no loader (about 1.2 ms a 640x480 frame,
+softpipe's glspin 3.5-5 ms); on TheTaaJ it compiles, and waits for
+lavapipe.
 
 ## How it fits the microkernel
 
