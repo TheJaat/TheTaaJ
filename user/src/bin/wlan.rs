@@ -156,6 +156,9 @@ struct Wlan {
     /// or a network kept) - the network to join again once connected.
     rejoin: Rejoin,
     pending: Option<Credentials>,
+    /// 802.11w's counters as last said (k218-wifi-2).
+    forged_seen: u64,
+    queries_seen: u64,
 }
 
 /// The networks kept, as the rejoin round takes them.
@@ -468,6 +471,21 @@ impl Wlan {
         self.was = self.station.phase();
     }
 
+    /// Management frames 802.11w kept from being believed, and the SA
+    /// Queries that checked them, said as they come (k218-wifi-2).
+    fn say_protection(&mut self) {
+        let counters = self.station.counters();
+        if counters.sa_queries > self.queries_seen {
+            self.queries_seen = counters.sa_queries;
+            println!("[wlan] an unprotected deauthentication: the access point asked under the keys (SA Query) whether the connection stands");
+        }
+        if counters.forged > self.forged_seen {
+            let new = counters.forged - self.forged_seen;
+            self.forged_seen = counters.forged;
+            println!("[wlan] {new} management frame{} ignored: unprotected, replayed or forged on a connection with 802.11w", if new == 1 { "" } else { "s" });
+        }
+    }
+
     /// A request taken again once the station has left: what came, as if
     /// it came now.
     fn again_later(&mut self, message: &[u8], reply: Handle) {
@@ -562,6 +580,7 @@ impl nic_service::Card for Wlan {
         self.say_changes();
         self.join_kept();
         self.keep_joined();
+        self.say_protection();
         while let Some(frame) = self.station.take_ethernet() {
             pass(Some(&frame), false);
         }
@@ -626,6 +645,6 @@ fn main() -> i64 {
     radio.add(open);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
-    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None };
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0 };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }
