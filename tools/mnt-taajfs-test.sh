@@ -89,7 +89,8 @@ said '^written by taaj' "cat did not read made.txt back"
 grep -aEq '^(mkdir|cp|mv|rm): ' "$log" && fail "taajfs: mkdir, cp, mv or rm failed"
 said ' copy\.txt.?$' "ls /mnt/disk/newdir did not list the copy"
 said ' moved\.txt.?$' "ls /mnt/disk/newdir did not list the moved file"
-grep -aEq ' gone\.txt.?$' "$log" && fail "taajfs: ls still lists gone.txt"
+# (Listed once: by the first ls, before the rm.)
+[ "$(grep -acE ' gone\.txt.?$' "$log")" = 1 ] || fail "taajfs: ls still lists gone.txt"
 # Here: what TheTaaJ wrote, read by tfstool, and the volume clean.
 cmp -s "$file" "$file.before" && fail "taajfs: nothing was written"
 (
