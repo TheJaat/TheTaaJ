@@ -83,10 +83,21 @@ With 4 KiB pages Mesa's context would be slower, not faster. A big page is cheap
 
 **2. A 4 KiB fault:**
 - About 1-1.3 µs of MaK's 3.7 is the test machine's CPU model (separate tables without PCID). This is not TheTaaJ on this PC's own CPU.
-- About 1.4 µs is the kernel's. The plain fill takes the mappings lock three times and looks the address up four or five times: `copy_on_write`, `paged_fault`, the walked check, `fill`, `fill_big`. Classifying the fault once, under one lock and one lookup, would save an estimated 600-1,000 cycles (~0.3 µs, ~10% of a fault). That is a change to the fault path, for after MaK's say (What is next).
+- About 1.4 µs is the kernel's. The plain fill takes the mappings lock three times and looks the address up four or five times: `copy_on_write`, `paged_fault`, the walked check, `fill`, `fill_big`. Classifying the fault once, under one lock and one lookup, was estimated to save 600-1,000 cycles (~0.3 µs). It was tried, and saved nothing measurable (below).
 - What is left is the nested guest's trap and return.
 
 **Mesa's context, then - estimated, and then measured wrong.** The estimate was about 100 big pages a context at ~300 µs each, ~30 ms of zeroing, the bulk of the gap. A test of it (below) says otherwise.
+
+### One lock and one look-up tried, and a fault was no cheaper
+
+The plain fill rewritten to take the mappings' lock once and look the address up once (fault-once-1, not proposed). The nine boots that exercise those paths passed: thread, swap, heapswap and memmanager on the PC and AArch64, and boot64. `fault-bench` on `TAAJ_CPU=host`, the two kernels alternating, steady runs:
+
+| | a 4 KiB first write |
+|---|---|
+| now (three locks, four or five look-ups) | 1,146-1,228 ns |
+| one lock, one look-up | 1,165-1,302 ns |
+
+No difference. The stamped build's 600-1,000 cycles for those steps were mostly its own stamps (a `rdtsc` and a store at each). A whole fault is about 1.2 µs on the host's CPU model since the restart (the 2.7 µs above was measured before it). The rest of that 1.2 µs is the nested guest's trap and return, plus the frame and its zeroing. So the rewrite stays local, since it changes a delicate path for nothing measurable.
 
 ### Faster zeroing tried, and Mesa did not get faster
 
@@ -117,7 +128,7 @@ None found. The boot log's "this CPU leaks kernel memory" is right for the CPU m
 
 ## What is next
 
-1. **The fault classified once** (the kernel, this lane): one mappings lock and one lookup, then copy-on-write, a pager's page or a reservation's page. About 0.3 µs a fault, on every CPU model.
+1. ~~The fault classified once~~: tried (below), no gain.
 2. **Profile one Mesa context** before changing anything else for it: how much is the kernel's (faults, system calls, waits) and how much the program's own computing. Faster big-page zeroing was tried and made no difference (above).
 3. **Performance measurements on the host's CPU model** (`TAAJ_CPU=host`) where the default model's separate tables would hide the kernel's own cost: mesa64-test's times line, schedbench, ipcbench. The correctness tests keep the default model, which also tests K94.
 4. A Linux guest under the same QEMU, for a like-for-like fault cost.
