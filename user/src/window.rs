@@ -384,8 +384,12 @@ impl Window {
         let memory = crate::memory_create((length.max(1) as u64).next_multiple_of(crate::page_size()))?;
         let result = (|| {
             // Written, not mapped (memrw-2, K281): at most CLIPBOARD_MAX
-            // bytes, one MEMORY_WRITE into the fresh object.
-            crate::memory_write_or_map(memory, 0, &text[..length])?;
+            // bytes, one MEMORY_WRITE into the fresh object. None for an
+            // empty selection: the kernel refuses a write of 0 bytes, and
+            // the object is fresh (clipboard-libc-1's bug).
+            if length > 0 {
+                crate::memory_write_or_map(memory, 0, &text[..length])?;
+            }
             let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
             let mut message = [0u8; 8];
             let n = Request::Copied(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
