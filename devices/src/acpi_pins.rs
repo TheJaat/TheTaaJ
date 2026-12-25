@@ -87,6 +87,11 @@ pub fn controllers(devices: &[aml::Device]) -> Vec<Controller> {
             .iter()
             .filter_map(|r| match r {
                 Resource::Memory { base, length, .. } if *length > 0 => Some((*base, *length)),
+                // A memory address space (DWord or QWord) fixed at its
+                // minimum: how firmware says registers above 4 GiB
+                // (platform-dev-1). The translation is a bridge's; a
+                // device's own registers have none.
+                Resource::Address { kind: aml::resource::AddressKind::Memory, min, translation: 0, length, .. } if *length > 0 => Some((*min, *length)),
                 _ => None,
             })
             .collect();
@@ -434,6 +439,39 @@ mod tests {
         assert_eq!(touchpads[1].path, "\\_SB_.PCI0.I2C1.TPD0");
     }
 
+    /// tools/fake-ssdt.py's `--platform 0x100000000` (platform-dev-1):
+    /// what power asks the kernel for in platform64-test - two it
+    /// grants, three it must refuse.
+    #[test]
+    fn the_platform_tests_controllers_are_asked_for_by_whole_pages() {
+        let mut aml = Interpreter::new();
+        let mut dsdt = alloc::vec::Vec::from(&b"DSDT\0\0\0\0\x02\0TAAJ  TAAJFAKE\x01\0\0\0TAAJ\x01\0\0\0"[..]);
+        let length = dsdt.len() as u32;
+        dsdt[4..8].copy_from_slice(&length.to_le_bytes());
+        let sum = dsdt.iter().fold(0u8, |s, &b| s.wrapping_add(b));
+        dsdt[9] = 0u8.wrapping_sub(sum);
+        aml.load(&dsdt, &mut Nothing).expect("the DSDT loads");
+        aml.load(include_bytes!("../testdata/ssdt-platform.aml"), &mut Nothing).expect("the fake SSDT loads");
+        let devices = aml.devices(&mut Nothing);
+        let found = controllers(&devices);
+        let asks: Vec<(&str, Option<(u64, u64, u64)>)> = found.iter().map(|c| (c.path.as_str(), platform_ask(c, 4096).map(|a| (a.start, a.size, a.route)))).collect();
+        assert_eq!(
+            asks,
+            [
+                ("\\_SB_.GPF0", Some((0x1_0000_0000, 0x1000, abi::device::route(5, false, false)))),
+                ("\\_SB_.GPF1", Some((0x1_0000_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.GPK0", Some((0xFEC0_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.GPR0", Some((0x10_0000, 0x1000, abi::device::NO_ROUTE))),
+                ("\\_SB_.I2CF", Some((0x1_0000_2000, 0x1000, abi::device::route(3, false, false)))),
+            ],
+            "in the namespace's order: GPF0 asked for before GPF1, in its page"
+        );
+        assert_eq!(found[0].interrupt, Some(Line { gsi: 5, level: false, active_low: false }));
+        let (touchpads, problems) = i2c_hid::find_in(&mut aml, &mut Nothing, &devices);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((touchpads[0].path.as_str(), touchpads[0].pci, touchpads[0].gpio), ("\\_SB_.I2CF.TPF0", None, Some(9)));
+    }
+
     #[test]
     fn a_touchpads_interrupt_pin_is_told_with_its_controller_and_trigger() {
         let mut aml = loaded();
@@ -565,5 +603,19 @@ mod tests {
             problems: Vec::new(),
         };
         assert_eq!(controllers(&[device]), [Controller { path: "\\Y".into(), hid: "AMDI0030".into(), kind: Kind::AmdGpio, memory: Vec::new(), interrupt: None }]);
+        // Registers above 4 GiB, as a QWord memory range; not a bridge's
+        // window (a translation), not I/O.
+        let qword = |kind, translation| Resource::Address { kind, min: 0x1_0000_0500, max: 0x1_0000_08FF, translation, length: 0x400 };
+        let device = aml::Device {
+            path: "\\Z".into(),
+            hid: Some("AMDI0030".into()),
+            cids: Vec::new(),
+            uid: None,
+            adr: None,
+            status: 0xF,
+            resources: alloc::vec![qword(aml::resource::AddressKind::Memory, 0), qword(aml::resource::AddressKind::Memory, 0x1000), qword(aml::resource::AddressKind::Io, 0)],
+            problems: Vec::new(),
+        };
+        assert_eq!(controllers(&[device])[0].memory, [(0x1_0000_0500, 0x400)]);
     }
 }

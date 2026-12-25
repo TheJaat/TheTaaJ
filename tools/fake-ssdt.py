@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--pins 1] [--backlight 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--pins 1] [--backlight 1] [--platform BASE]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -64,6 +64,18 @@ chooses them by making the table:
               each), Interrupt { 14 }. GPO2, a GPIO controller switched off
               (_STA 0). Nothing is at those addresses: power only reads the
               namespace.
+  \\_SB.GPF0  with --platform BASE (platform-dev-1, K220): controllers
+              only ACPI describes, on memory the test gives QEMU that is
+              not RAM (a pc-dimm at BASE, above 4 GiB - in no E820 range),
+              for the kernel to grant (abi::device::PLATFORM): GPF0, AMD's
+              GPIO controller (AMDI0030), QWordMemory BASE+0x500, 1 KiB,
+              Interrupt (Edge, ActiveHigh) { 5 }; I2CF, AMD's I2C
+              controller (AMDI0010), QWordMemory BASE+0x2000, 4 KiB,
+              Interrupt (Edge, ActiveHigh) { 3 }, with TPF0 on it, a
+              touchpad (PNP0C50) at 0x2C whose GpioInt (Edge, ActiveBoth)
+              is pin 0x9 of GPF0. And three the kernel must refuse: GPF1 in
+              GPF0's page (BASE+0x800: granted already), GPR0 in RAM
+              (0x100500) and GPK0 on the IO APIC's page (0xFEC00500).
   \\_PTS      with --pts 1 (K13): "prepare to sleep", one argument,
               stored in \\PTSA (0xFF until it runs) - QEMU's DSDT has
               none, so the power test gives it one to see power run it
@@ -360,6 +372,27 @@ def pin_controllers():
     return scope("\\_SB", i2ca + gpo1 + gpo0 + gpo2)
 
 
+def qword_memory(base, length):
+    """QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
+    NonCacheable, ReadWrite, 0, BASE, BASE+LENGTH-1, 0, LENGTH)."""
+    d = bytes([0x8A, 43, 0, 0, 0x0C, 0x01]) + struct.pack("<QQQQQ", 0, base, base + length - 1, 0, length)
+    return d
+
+
+def platform_devices(base):
+    tpd = (name("_HID", string("SYNA0003")) + name("_CID", eisa_id("PNP0C50"))
+           + name("_CRS", buffer(i2c_serial_bus(0x2C, 400000, "\\_SB.I2CF") + gpio_int_edge_both(0x9, "\\_SB.GPF0") + b"\x79\x00"))
+           + method("_DSM", 4, if_(b"\x93" + ARG0 + buffer(HID_I2C_GUID), if_(b"\x93" + ARG2 + integer(1), ret(integer(0x01)))) + ret(buffer(b"\x00"))))
+    amd = lambda n, crs: device(n, name("_HID", string("AMDI0030")) + name("_CRS", buffer(crs + b"\x79\x00")))
+    gpf0 = amd("GPF0", qword_memory(base + 0x500, 0x400) + interrupt(5, level=False))
+    i2cf = device("I2CF", name("_HID", string("AMDI0010")) + name("_UID", integer(5))
+                  + name("_CRS", buffer(qword_memory(base + 0x2000, 0x1000) + interrupt(3, level=False) + b"\x79\x00")) + device("TPF0", tpd))
+    gpf1 = amd("GPF1", qword_memory(base + 0x800, 0x400))
+    gpr0 = amd("GPR0", memory32_fixed(0x100500, 0x400))
+    gpk0 = amd("GPK0", memory32_fixed(0xFEC00500, 0x400))
+    return scope("\\_SB", gpf0 + i2cf + gpf1 + gpr0 + gpk0)
+
+
 def touchpads():
     crs = i2c_serial_bus(0x15, 400000, "\\_SB.PCI0.I2C1") + gpio_int(0x55, "\\_SB.GPO0") + b"\x79\x00"
     # Method (_DSM, 4) { If (LEqual (Arg0, ToUUID (...))) { If (LEqual (Arg2, 1)) { Return (0x20) } } Return (Buffer () { 0 }) }
@@ -373,7 +406,7 @@ def touchpads():
     return scope("\\_SB.PCI0", device("I2C1", controller))
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, pins=None, backlight=None):
+def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, pins=None, backlight=None, platform=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -494,6 +527,8 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         body += touchpads()
     if pins:
         body += pin_controllers()
+    if platform is not None:
+        body += platform_devices(platform)
     if pts:
         body += name("\\PTSA", integer(0xFF)) + method("\\_PTS", 1, store(b"\x68", "\\PTSA"))
     return table(body)
@@ -527,6 +562,8 @@ def main(argv):
             kw["touchpad"] = int(v)
         elif k == "--pins":
             kw["pins"] = int(v)
+        elif k == "--platform":
+            kw["platform"] = int(v, 0)
         elif k == "--pts":
             kw["pts"] = int(v)
         elif k == "--backlight":

@@ -2505,6 +2505,17 @@ thermal64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/thermal-test.sh $(ISO64_IMG) $(THERMAL64_LOG).disk $(THERMAL64_LOG) $(CURDIR)/tools/fake-ssdt.py
 	@echo "thermal64-test passed"
 
+# Platform devices (platform-dev-1, K220): controllers only the AML
+# describes (tools/fake-ssdt.py --platform), on a pc-dimm that is not
+# RAM - power asks the kernel for each through the platform handle; two
+# granted and driven (gpio, i2chid), three refused, each for its reason.
+PLATFORM64_LOG = $(BUILD_DIR)/platform64.log
+.PHONY: platform64-test
+platform64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PLATFORM64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/platform-test.sh $(ISO64_IMG) $(PLATFORM64_LOG).disk $(PLATFORM64_LOG) $(CURDIR)/tools/fake-ssdt.py
+	@echo "platform64-test passed"
+
 # Suspend to RAM (K18, suspend-1): ACPI S3 from the shell and from a
 # lid's close, woken by QEMU's monitor; the shell, clock, disk and
 # network checked after.
@@ -8172,6 +8183,7 @@ TEST64_PARTS = \
 	sysinfo64-test \
 	aarch64-sysinfo-test \
 	thermal64-test \
+	platform64-test \
 	screenoff64-test \
 	quickboot64-test \
 	volumekept64-test \
