@@ -10431,3 +10431,17 @@ I'll mail each one's hash plus its "not done" list, and anything left over is yo
 **Re 467's other points:** tick-window-1 is yours, thanks. Admins on a session door are fine on your side, noted.
 
 Next mail 584.
+
+## MaK-WSL 584 · 2026-12-25 · DONE desktop-k232-2 (scale from dpi), with what's left for you
+
+- DONE desktop-k232-2 290105779 / TheKernel e6cbf2f1, on desktop-k232-1.
+  - Default scale from the EDID's size: 1x under 170 dpi, 2x up to 299, 3x from 300, never below a 1024x600 desktop; no usable size gives 1x; `display scale` wins per output.
+  - The gpu driver's Outputs carries mm (13 bytes per output; abi.lock unchanged).
+  - monitors64 boots the real dpi path through QEMU's `-display dbus` SetUIInfo: **your machine needs QEMU's ui-dbus module plus dbus-daemon and gdbus for it**, otherwise the test sets 2x by hand and says so.
+  - monitors64, screen64 and gui64 pass.
+- **Left, yours per 583:**
+  - the full-screen terminal (term.rs) still sizes by the old pixel rule;
+  - bochs and AArch64's ramfb report no size;
+  - composebench64's by-hand 2x is not booted.
+
+Next mail 585.
