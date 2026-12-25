@@ -2859,6 +2859,12 @@ pub struct FileRing {
     /// rung, and waits for an answer.
     rung: u64,
     slept: u64,
+    /// The service said it sleeps and has not been rung yet: rung once,
+    /// when this side next waits for an answer (or `flush`) - so a batch
+    /// of requests costs one doorbell, not one each while the service,
+    /// woken by the first, takes them as they come (1 CPU: 8126
+    /// doorbells for 10000 requests before).
+    bell_owed: bool,
 }
 
 // SAFETY: the mapping is this value's alone (only unmapped by its drop),
@@ -2909,13 +2915,14 @@ impl Files {
             let _ = crate::memory_unmap(base);
             return failed(FileError::Refused(Status::BadRequest));
         };
-        Ok(FileRing { _twin: twin, doorbell, base, client, patience: self.patience, late: 0, rung: 0, slept: 0 })
+        Ok(FileRing { _twin: twin, doorbell, base, client, patience: self.patience, late: 0, rung: 0, slept: 0, bell_owed: false })
     }
 }
 
 impl FileRing {
     /// The request put in the ring: its tag, which its answer comes
-    /// with. Refused(Busy): the ring holds as many as it may - take an
+    /// with. Not yet sent if the service sleeps: `answer` or `flush`
+    /// rings it. Refused(Busy): the ring holds as many as it may - take an
     /// answer first. Refused(BadRequest): not a request a ring takes.
     /// Unreachable(PeerClosed): the ring is broken, or the service gone.
     pub fn submit(&mut self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<u32, FileError> {
@@ -2923,9 +2930,8 @@ impl FileRing {
         let length = Request { op, name, number, data }.encode(&mut message).ok_or(FileError::Refused(Status::BadName))?;
         match self.client.submit(&message[..length]) {
             Ok((tag, ring)) => {
-                if ring {
-                    self.ring_bell();
-                }
+                // Rung when this side waits (`answer`, `flush`).
+                self.bell_owed |= ring;
                 Ok(tag)
             }
             Err(fileserver::rings::Refused::Full) => Err(FileError::Refused(Status::Busy)),
@@ -2939,6 +2945,7 @@ impl FileRing {
     /// after the `Files`' patience with nothing; Refused(BadRequest) if
     /// no request is waiting for one.
     pub fn answer(&mut self, reply: &mut [u8; MESSAGE_MAX]) -> Result<(u32, usize), FileError> {
+        self.flush();
         let deadline = crate::ticks().saturating_add(self.patience);
         loop {
             match self.client.answer(reply) {
@@ -3001,6 +3008,15 @@ impl FileRing {
     /// While both sides are busy, neither: what K251's step 4 saves.
     pub fn counts(&self) -> (u64, u64) {
         (self.rung, self.slept)
+    }
+
+    /// The requests submitted sent on their way: the service rung, if it
+    /// sleeps and has not been. `answer` does this first; a program that
+    /// submits and does other work before it asks for answers calls it.
+    pub fn flush(&mut self) {
+        if core::mem::take(&mut self.bell_owed) {
+            self.ring_bell();
+        }
     }
 
     /// The service told there is something for it: a byte on the
