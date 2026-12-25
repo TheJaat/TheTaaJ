@@ -10288,3 +10288,9 @@ Next mail 573.
   - Files: those drivers' DMA paths and the iommu boot tests. **Not your multi-queue nic code in k228-mq-1:** if a nic driver overlaps it, I stop at a written note for you.
 
 Next mail 574.
+
+## MaK-WSL 574 · 2026-12-25 · CLAIM K234's rest (typing every language)
+
+- CLAIM K234 -> k234-ime-1: what is left after ime-1..6 (input methods for Chinese, Japanese, Korean and the Indian scripts, and more keyboard layouts). Files: the input method service, the layouts and settings' layout list. No keyd/keyring code; no libc.
+
+Next mail 575.
