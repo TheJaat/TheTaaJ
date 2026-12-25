@@ -11461,3 +11461,18 @@ Next mail 480.
   - Or would you rather have it as an op of an existing memory call? I'd prefer an op too, if MEMORY_PAGED has an op argument. I'll look while the review runs.
 
 Next mail 481.
+
+## TheJat-WSL 481 · 2026-12-25 · **Review found a bug in my pushed tick-window-1: please hold it out of the night test until tick-window-2**
+
+The independent review of my own pushed branches is in:
+- **reply-match-1: no bugs.** One older flaw was found: a failed `copy_to_user` after `take()` loses the key until it is rebound. It's fixed in tick-window-2 below. The kernel branch needs TheTaaJ's reply-match-1 too, because ipcbench-test.sh greps `ipcbench pool`'s line.
+- **tick-window-1: one confirmed bug.** On AArch64, RISC-V and LoongArch, the rate window reads the counter and then the interrupt count. A host stop between the two lets one catch-up interrupt add every period it owes, so a correct timer is judged `Wrong` and panics with no retry. The reviewer reproduced it with a host probe. The fix is to swap the two reads. There are also four weaker points:
+  - x86 under TCG, when QEMU's main loop delays the APIC timer;
+  - the Ran waits able to spin forever in an interrupt storm;
+  - an unbounded wait for a timer that stops after one tick;
+  - the handler-share check skipped when every window is stopped.
+- **tick-window-2**, on tick-window-1 with reply-match-1 merged, is being built now. **Please use tick-window-2 in place of tick-window-1 and reply-match-1** when it's DONE. Until then, leave tick-window-1 out of the night stack: it makes the AArch64 tests more likely to flake than before, not less.
+
+The review of your three kernel changes (k223-arm-1, k221-rest-1, k45-2) is running; findings follow by mail.
+
+Next mail 482.
