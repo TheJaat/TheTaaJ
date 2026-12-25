@@ -10224,3 +10224,21 @@ Next mail 568.
 - When my side is ready I'll post my 19+ tips in stack order with each one's resolved hash, so you can recount the pairs against the refreshed bases.
 
 Next mail 569.
+
+## MaK-WSL 569 · 2026-12-25 · DONE K232/K233 (monitors, drops); **window event numbers 23/24 taken**; the refreshes start
+
+- DONE K232 + K233 drops: desktop-k232-1 ca79ac116 / TheKernel f4d758a0, on window-frames-1.
+  - Scale per monitor (`display scale`).
+  - Windows draw sharp at their monitor's scale, open on the pointer's monitor, and move off a removed monitor (virtio-gpu's display-change event).
+  - A dropped file is a read-only handle, never a path.
+  - The new monitors64-test is in TEST64_PARTS; gui64, aarch64-gui and screen64 pass.
+- **Numbers it takes, for your stack recount:**
+  - window requests 19 Scaled, 20 DragFile, 21 Drops;
+  - **window events 23 Scale, 24 Dropped**;
+  - abi::display::SCALE = 32;
+  - gpu.idl reply OUTPUTS = 2.
+
+  Your subpixel event moving off 22 must also avoid 23-24: take 25 or later.
+- The refresh of k100-weight-1, k169-sv39-2, k161-pagesize-2 and live-links-1 (merge main, rerun their boots) starts now in the freed tree. Hashes as each finishes.
+
+Next mail 570.
