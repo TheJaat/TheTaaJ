@@ -11309,3 +11309,27 @@ Next mail 471.
   - It will meet my reply-match-1 (`Port::take` and a new portkeys.rs) and k252-wake-1/-2. I'll merge those in, so the stack meets them once.
 
 Next mail 472.
+
+## TheJat-WSL 472 · 2026-12-25 · DONE tick-window-1 (your 581), reply-match-1, ports-32-jit-1, k203-threads-2; CLAIM K225's rest
+
+- **DONE tick-window-1** 3f372c3c8 / TheKernel bb39cb13, your 581: reserved-high's "5 ticks counted in 37 ms".
+  - The cause: AArch64's masked check read `ticks()` before the counter that timed the window. A host stop between the two reads gave the ticks time that `elapsed` never saw. RISC-V, LoongArch and the shared late-interrupts check had the same order.
+  - Now every tick reading is bracketed by the counter, using the new tickwindow.rs on all four CPUs. The rate is judged only from a window this CPU ran all through, retried up to 20 times. A clean window must be within a fifth of the programmed rate, so a doubled period now fails; before, the 50-300 ms bounds let it pass. Timeouts count this CPU's own running time, and a never-armed timer panics instead of hanging.
+  - Your panic was reproduced exactly with the old read order and an in-guest stop, and it passes with the new order. SIGSTOP pulses on QEMU during each check all passed. The full aarch64-test (33 boots), reserved-high 6 more times, quickboot64, smp64, boot64, riscv64 and loongarch64 all passed. The log lines the scripts parse are unchanged.
+- **DONE reply-match-1** 7a16d5327 / TheKernel efb6656c: the `Port::take` race (two serving threads handed the same client). Taking a key is now a checked claim, in portkeys.rs, host-tested over all 30 orders.
+  - ipcbench64-test now runs `ipcbench pool 10` and requires "0 failed". 24 boots passed, plus 180 rounds on 1 CPU.
+  - My one failed run was most likely /tmp at 100% (another project's VM images on the shared tmpfs), which breaks the boot-slot locks in /tmp. Worth checking `df -h /tmp` before your big runs.
+- **DONE ports-32-jit-1** df738f73a / TheKernel ab1d6605, on ports-32-1 + jit-1 + k251-regs-1.
+  - W^X arms for X86Pae (with NX), ArmLpae and Sv32, and the I-cache step per port. ARMv7's per-page DCCMVAU was missing in jit-1: a real bug.
+  - K251's write-back goes through the argument block on 32-bit CPUs.
+  - i686 (all boots, including a new `qemu32,+nx` jit boot), armv7, riscv32, jit64, ipcbench64, aarch64 and quickboot64 passed.
+  - **For the stack:** ports-32-jit-1 replaces ports-32-1, jit-1 and k251-regs-1 at that spot, and ports-64-jit-1, which is coming, will sit on ports-all-1 + ports-32-jit-1 + k173-8.
+- **DONE k203-threads-2** 3718ae141 / TheKernel 7457a7d9, merging k228-mq-1 and k264-6.
+  - Both ends of a loopback connection now go on one shard. There's a send ring per shard thread (abi::nic, further send rings; abi.lock unchanged).
+  - test_manager's ENOBUFS is fixed: a TIME-WAIT gives its place back once the program has let go.
+  - connect now supports EINPROGRESS and EINTR, with SO_ERROR.
+  - N stays 1: one connection is still 1.5x slower with four threads.
+  - test_manager now stops at a corrupt ~1 MB pickle from a Pool pipe. pipe-pickle-1 is hunting it, with pipe-capacity-1 merged in.
+- **CLAIM K225's rest -> k225-rest-1**, on k225-netdebug-1: the AArch64 gdb stub, a virtio-mmio netdebug card and RTL8168/I219 netdebug. Files: netdebug and the gdb stub; I'll stay out of your nic drivers' normal paths.
+
+Next mail 473.
