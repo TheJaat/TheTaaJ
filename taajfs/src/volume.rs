@@ -3205,6 +3205,22 @@ impl<D: BlockDevice> Volume<D> {
         Ok((root, Some(quotas)))
     }
 
+    /// Whether `owner` may use `blocks` and `files` more (unix-named-2):
+    /// what `count_quotas` would say of a change that adds just that,
+    /// asked before the change, where a raise of the version must not
+    /// come first. Error::Quota if not.
+    fn quota_allows(&self, owner: u32, blocks: u64, files: u64) -> Result<()> {
+        if self.repairing || self.over_quota_allowed {
+            return Ok(());
+        }
+        let Some(quota) = self.quotas.as_ref().and_then(|quotas| quotas.get(&owner)) else { return Ok(()) };
+        let after = Quota { blocks: quota.blocks.saturating_add(blocks), files: quota.files.saturating_add(files), ..*quota };
+        if after.over() {
+            return Err(Error::Quota(owner));
+        }
+        Ok(())
+    }
+
     /// The tree at `root` with the quotas' file saying `quotas`.
     fn store_quotas(&mut self, root: Ptr, quotas: &BTreeMap<u32, Quota>) -> Result<Ptr> {
         let entry = self.write_whole(QUOTAS_FILE, &quotas_to_bytes(quotas))?;
@@ -5631,6 +5647,11 @@ impl<D: BlockDevice> Volume<D> {
         if entry.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
+        // A socket's node keeps its one name (unix-named-2): the file
+        // service keeps its listener by that name.
+        if entry.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
         if self.find_name(&to_dirs, to_name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -7433,12 +7454,17 @@ impl<D: BlockDevice> Volume<D> {
     /// under an entry of that kind, in one commit. The first one raises
     /// the volume to 25 (in commits of its own first, `raise_version`'s
     /// way); a volume that never has one stays as it was. A name taken -
-    /// by a socket too - is Exists: `bind` gives EADDRINUSE.
+    /// by a socket too - is Exists: `bind` gives EADDRINUSE. A node its
+    /// owner's quota has no room for is refused before the raise
+    /// (unix-named-2): a bind refused leaves the version as it was.
     pub fn make_socket(&mut self, path: &str, mode: u16) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
         if self.find(&dirs, name)?.is_some() {
             return Err(Error::Exists);
         }
+        // What its inode charges (`Inode::charge`): one block, one file,
+        // its owner Meta::new's.
+        self.quota_allows(Meta::new(mode).owner, 1, 1)?;
         self.allow_sockets()?;
         self.allow_name(name)?;
         self.change(|v| {
@@ -11679,26 +11705,33 @@ mod tests {
         assert!(matches!(v.truncate("run/s", 0), Err(Error::IsSocket)));
         assert!(matches!(v.touch("run/s"), Err(Error::IsSocket)));
         assert!(matches!(v.lookup("run/s/under"), Err(Error::NotDirectory)));
-        // Metadata, a rename, a second name and removal work on the node.
+        // Metadata, a rename and removal work on the node, and keep its
+        // stamp - the file service's identity for it (unix-named-2); a
+        // second name is refused: its listener is kept by its one name.
+        let made = v.lookup("run/s").unwrap();
+        let stamp = v.stamp(&made).unwrap();
         v.set_mode("run/s", 0o700).unwrap();
         v.set_owner("run/s", 5, 6).unwrap();
+        v.set_times("run/s", Some(11), Some(12)).unwrap();
         v.rename("run/s", "moved").unwrap();
-        v.link("moved", "run/again").unwrap();
+        assert!(matches!(v.link("moved", "run/again"), Err(Error::IsSocket)));
         let mut v = clean(v);
         let meta = v.metadata("moved").unwrap();
-        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 2));
-        assert_eq!(v.lookup("run/again").unwrap().kind, TYPE_SOCKET);
+        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 1));
+        let moved = v.lookup("moved").unwrap();
+        assert_eq!(v.stamp(&moved).unwrap(), stamp, "the stamp it was made with, still");
+        assert!(matches!(v.lookup("run/again"), Err(Error::NotFound)));
         v.put("over", b"a file").unwrap();
         v.rename("over", "t").unwrap();
         assert_eq!(read(&mut v, "t"), b"a file", "a file renamed onto a socket replaces it, as on Linux");
-        for path in ["moved", "run/again", "t"] {
+        for path in ["moved", "t"] {
             v.delete(path).unwrap();
         }
         let mut v = clean(v);
         assert_eq!(v.superblock().version, VERSION_SOCKETS, "raised for good");
         assert_eq!(read(&mut v, "run/file"), b"bytes");
-        // The raise wrote the free map again, the second name the inode
-        // table: what is left is those, never a socket's block.
+        // The raise wrote the free map again: what is left is that, never
+        // a socket's block.
         let report = crate::check::check(&mut v.into_device()).unwrap();
         assert!(report.problems.is_empty() && report.in_use > 0, "{:?}", report.problems);
     }
@@ -11731,6 +11764,25 @@ mod tests {
         let entry = v.lookup("s").unwrap();
         let inode = v.read_inode((entry.inode, entry.check)).unwrap();
         assert_eq!(inode.charge(), (0, 1), "its inode alone");
+    }
+
+    #[test]
+    fn a_socket_its_owners_quota_refuses_leaves_the_version_as_it_was() {
+        let mut v = mapped();
+        v.put("f", b"x").unwrap();
+        // Owner 0 at its limit of files: the one it has.
+        v.set_quota(0, 0, 1).unwrap();
+        let before = v.superblock().version;
+        assert!(before < VERSION_SOCKETS);
+        assert!(matches!(v.make_socket("s", 0o700), Err(Error::Quota(0))));
+        assert_eq!(v.superblock().version, before, "refused before the raise");
+        let mut v = remount(v);
+        assert_eq!(v.superblock().version, before, "and on the disk");
+        assert!(matches!(v.lookup("s"), Err(Error::NotFound)));
+        // Room again: made, and raised.
+        v.set_quota(0, 0, 2).unwrap();
+        v.make_socket("s", 0o700).unwrap();
+        assert_eq!(v.superblock().version, VERSION_SOCKETS);
     }
 
     #[test]
