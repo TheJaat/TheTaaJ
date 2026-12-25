@@ -58,7 +58,7 @@ pub const SIDE_MAX: u32 = 2048;
 /// A picture's side given to a canvas.
 pub const IMAGE_SIDE_MAX: u32 = 8192;
 /// The interface's version, (major, minor): TAAJ_UI_VERSION_*.
-pub const VERSION: (u16, u16) = (1, 0);
+pub const VERSION: (u16, u16) = (1, 1);
 /// How long the loop waits on one window at a time when more than one
 /// is open: libc's taaj_window_wait takes one window, so the others are
 /// looked at this often.
@@ -76,6 +76,8 @@ pub enum Error {
     Busy = -4,
     NoWindow = -5,
     Range = -6,
+    /// Nothing to answer (k275-capi-2): no copy asked, no paste waiting.
+    Nothing = -7,
 }
 
 impl Error {
@@ -97,6 +99,12 @@ pub enum Signal {
     Key = 8,
     Close = 9,
     Destroy = 10,
+    /// The clipboard (k275-capi-2): Ctrl+Shift+C, X or V, sent to the
+    /// window when the focused widget has no text of its own to answer
+    /// with (an entry and a text view answer themselves).
+    Copy = 11,
+    Cut = 12,
+    Paste = 13,
 }
 
 impl Signal {
@@ -112,6 +120,9 @@ impl Signal {
             8 => Signal::Key,
             9 => Signal::Close,
             10 => Signal::Destroy,
+            11 => Signal::Copy,
+            12 => Signal::Cut,
+            13 => Signal::Paste,
             _ => return None,
         })
     }
@@ -331,7 +342,7 @@ impl Kind {
             Selected => matches!(self, Kind::List(_)),
             Draw | Pointer => matches!(self, Kind::Drawing(_)),
             Key => matches!(self, Kind::Drawing(_) | Kind::Window(_)),
-            Close => matches!(self, Kind::Window(_)),
+            Close | Copy | Cut | Paste => matches!(self, Kind::Window(_)),
         }
     }
 
@@ -368,6 +379,16 @@ pub struct WindowData {
     active: bool,
     /// Something changed: lay out and draw again.
     pub dirty: bool,
+    /// The display asked for a copy and the window's COPY or CUT
+    /// handlers are being called: taaj_ui_clipboard_offer_text may
+    /// answer, once (k275-capi-2). Cleared by the first answer and after
+    /// the handlers (`Call::Over`) - so an answer outside them, or a
+    /// second one, is `Error::Nothing`, never an offer the display would
+    /// refuse ("offered a copy nobody asked for").
+    copy_asked: bool,
+    /// A paste the window's PASTE handlers are being called with, to be
+    /// read by taaj_ui_clipboard_paste_text; gone after them.
+    paste: Option<String>,
 }
 
 pub struct BoxData {
@@ -430,6 +451,9 @@ impl Object {
 /// A handler to call, once the state is let go.
 pub enum Call {
     Signal { callback: Callback, widget: Handle, event: CEvent, data: *mut c_void },
+    /// The window's clipboard handlers have all run: its copy ask and
+    /// its paste are over (k275-capi-2).
+    Over { window: Handle },
 }
 
 struct Timer {
@@ -626,6 +650,8 @@ impl State {
             glyphs: None,
             active: true,
             dirty: true,
+            copy_asked: false,
+            paste: None,
         };
         match self.make(Kind::Window(alloc::boxed::Box::new(data))) {
             Ok(handle) => {
@@ -1154,7 +1180,112 @@ impl State {
                 data.theme = Theme::of(data.format, data.looks);
                 self.redraw_all(window);
             }
+            RawEvent::Copy | RawEvent::Cut => self.copy(window, matches!(event, RawEvent::Cut)),
+            RawEvent::Paste(bytes) => self.paste(window, &bytes),
             RawEvent::Other => {}
+        }
+    }
+
+    /// Ctrl+Shift+C or X (k275-capi-2): the focused entry or text view
+    /// answers with its selection (or, with none, nothing - the protocol's
+    /// "not at all if nothing is selected"); a cut takes the selection out
+    /// once the display has it. Any other focus: the window's COPY or CUT
+    /// handlers are asked, and may answer with
+    /// taaj_ui_clipboard_offer_text while they run.
+    fn copy(&mut self, window: Handle, cut: bool) {
+        let Ok(data) = self.window_mut(window) else { return };
+        let id = data.id;
+        let focus = data.focus;
+        let selected = focus.and_then(|focus| match &self.objects.get(focus).ok()?.kind {
+            Kind::Entry(field) => Some(field.selected_text()),
+            Kind::Text(view) => Some(view.selected_text()),
+            _ => None,
+        });
+        match (selected, focus) {
+            (Some(text), Some(focus)) => {
+                let Some(text) = text else { return };
+                if self.backend.offer(id, text.as_bytes()).is_none() || !cut {
+                    return;
+                }
+                let changed = match self.objects.get_mut(focus).map(|object| &mut object.kind) {
+                    Ok(Kind::Entry(field)) => field.delete_selection(),
+                    Ok(Kind::Text(view)) => view.delete_selection(),
+                    _ => false,
+                };
+                if changed {
+                    self.touch(focus);
+                    self.emit(focus, CEvent::new(Signal::Changed));
+                }
+            }
+            _ => {
+                if let Ok(data) = self.window_mut(window) {
+                    data.copy_asked = true;
+                }
+                self.emit(window, CEvent::new(if cut { Signal::Cut } else { Signal::Copy }));
+                self.calls.push(Call::Over { window });
+            }
+        }
+    }
+
+    /// Ctrl+Shift+V, or text dropped (k275-capi-2): into the focused
+    /// entry or text view, over its selection; any other focus, to the
+    /// window's PASTE handlers, which read it with
+    /// taaj_ui_clipboard_paste_text while they run. The bytes are UTF-8
+    /// by agreement only: a broken byte is U+FFFD.
+    fn paste(&mut self, window: Handle, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let Ok(data) = self.window_mut(window) else { return };
+        let focus = data.focus;
+        let taken = focus.and_then(|focus| match &mut self.objects.get_mut(focus).ok()?.kind {
+            Kind::Entry(field) => Some(field.insert(&text)),
+            Kind::Text(view) => Some(view.insert(&text)),
+            _ => None,
+        });
+        match (taken, focus) {
+            (Some(changed), Some(focus)) => {
+                if changed {
+                    self.touch(focus);
+                    self.emit(focus, CEvent::new(Signal::Changed));
+                }
+            }
+            _ => {
+                // A 0 would end the text early for C, which reads it as
+                // a string: left out, as the entry leaves out control
+                // characters.
+                let text: String = text.chars().filter(|&c| c != '\0').collect();
+                if let Ok(data) = self.window_mut(window) {
+                    data.paste = Some(text);
+                }
+                self.emit(window, CEvent::new(Signal::Paste));
+                self.calls.push(Call::Over { window });
+            }
+        }
+    }
+
+    /// taaj_ui_clipboard_offer_text: the window's open copy ask answered
+    /// with `text`; the bytes the display took.
+    pub fn clipboard_offer(&mut self, window: Handle, text: &str) -> Result<i32, Error> {
+        let data = self.window_mut(window)?;
+        if !data.copy_asked {
+            return Err(Error::Nothing);
+        }
+        let id = data.id;
+        let offered = self.backend.offer(id, text.as_bytes()).ok_or(Error::NoWindow)?;
+        // Answered: one answer per ask (a failed one may be tried again).
+        self.window_mut(window)?.copy_asked = false;
+        i32::try_from(offered).map_err(|_| Error::Range)
+    }
+
+    /// taaj_ui_clipboard_paste_text's text: the paste being handled.
+    pub fn clipboard_paste(&mut self, window: Handle) -> Result<String, Error> {
+        self.window_mut(window)?.paste.clone().ok_or(Error::Nothing)
+    }
+
+    /// `Call::Over`: the window's clipboard handlers are done.
+    pub fn clipboard_over(&mut self, window: Handle) {
+        if let Ok(data) = self.window_mut(window) {
+            data.copy_asked = false;
+            data.paste = None;
         }
     }
 
@@ -1235,7 +1366,7 @@ impl State {
             },
             Kind::List(list) => list_outcome(list.key(key), &mut events),
             Kind::Text(view) => {
-                let (taken, changed) = view.key(key);
+                let (taken, changed) = view.key(key, shift);
                 if changed {
                     events.push(CEvent::new(Signal::Changed));
                 }
@@ -1910,6 +2041,14 @@ pub fn run_calls(calls: Vec<Call>) {
     for call in calls {
         match call {
             Call::Signal { callback, widget, event, data } => callback(to_c(widget), &event, data),
+            // Not Busy: no handler is running, and nothing else holds the
+            // state between calls (the app may be gone: nothing to do).
+            Call::Over { window } => {
+                let _ = with(|state| {
+                    state.clipboard_over(window);
+                    Ok(())
+                });
+            }
         }
     }
 }

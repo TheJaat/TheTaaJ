@@ -123,7 +123,8 @@ fn the_event_is_laid_out_as_c_says() {
     assert_eq!(core::mem::offset_of!(CEvent, width), 36);
     assert_eq!(core::mem::offset_of!(CEvent, canvas), 48);
     assert_eq!(core::mem::size_of::<CEvent>(), 56);
-    assert_eq!(taaj_ui_version(), 1 << 16);
+    // 1.1 since k275-capi-2 (the clipboard: an addition).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
 }
 
 #[test]
@@ -269,7 +270,7 @@ fn kinds_are_checked() {
         assert_eq!(taaj_ui_signal_connect(button, Signal::Toggled as c_int, Some(record), null_mut()), k);
         assert_eq!(taaj_ui_signal_connect(button, Signal::Close as c_int, Some(record), null_mut()), k);
         assert_eq!(taaj_ui_signal_connect(button, 0, Some(record), null_mut()), Error::Invalid.code());
-        assert_eq!(taaj_ui_signal_connect(button, 11, Some(record), null_mut()), Error::Invalid.code());
+        assert_eq!(taaj_ui_signal_connect(button, 14, Some(record), null_mut()), Error::Invalid.code());
         // A window is no child; a label takes no focus.
         let b = taaj_ui_box_new(t.app, 1, 0, 0);
         assert_eq!(taaj_ui_box_add(b, w, 0), k);
@@ -660,25 +661,25 @@ fn text_view_keys() {
     let mut view = TextView::new();
     view.set_rect(Rect::new(0, 0, 200, 100));
     view.set_text("ab\ncd");
-    assert_eq!(view.key(Key::End), (true, false));
-    assert_eq!(view.key(Key::Delete), (true, true));
+    assert_eq!(view.key(Key::End, false), (true, false));
+    assert_eq!(view.key(Key::Delete, false), (true, true));
     assert_eq!(view.text(), "abcd");
-    view.key(Key::End);
-    assert_eq!(view.key(Key::Delete), (true, false), "nothing after the last line's end");
-    view.key(Key::Home);
-    view.key(Key::Enter);
+    view.key(Key::End, false);
+    assert_eq!(view.key(Key::Delete, false), (true, false), "nothing after the last line's end");
+    view.key(Key::Home, false);
+    view.key(Key::Enter, false);
     assert_eq!((view.text().as_str(), view.cursor()), ("\nabcd", (1, 0)));
-    view.key(Key::Left);
+    view.key(Key::Left, false);
     assert_eq!(view.cursor(), (0, 0));
-    view.key(Key::Right);
-    view.key(Key::Right);
+    view.key(Key::Right, false);
+    view.key(Key::Right, false);
     assert_eq!(view.cursor(), (1, 1));
-    assert_eq!(view.key(Key::Control(b's')), (false, false));
+    assert_eq!(view.key(Key::Control(b's'), false), (false, false));
     // Many lines: the view follows the cursor down, and the wheel moves it.
     let lines: Vec<String> = (0..50).map(|n| n.to_string()).collect();
     view.set_text(&lines.join("\n"));
-    view.key(Key::PageDown);
-    view.key(Key::PageDown);
+    view.key(Key::PageDown, false);
+    view.key(Key::PageDown, false);
     assert!(view.top() > 0);
     view.wheel(100);
     assert_eq!(view.top(), 0);
@@ -687,7 +688,7 @@ fn text_view_keys() {
     // At most TEXT_MAX characters.
     view.set_text(&"x".repeat(TEXT_MAX + 10));
     assert_eq!(view.text().len(), TEXT_MAX);
-    assert_eq!(view.key(Key::Char('y')), (true, false));
+    assert_eq!(view.key(Key::Char('y'), false), (true, false));
 }
 
 /// The DRAW handler's test: fills its area red, a white line, says what
@@ -1042,4 +1043,352 @@ fn the_notes_window_is_laid_out_where_the_boot_test_presses() {
         settle(a);
         assert_eq!(taaj_ui_widget_has_focus(title), 1);
     }
+}
+
+// ---- copy and paste (k275-capi-2) ----------------------------------------------------
+
+/// What the backend offered the clipboard, as text.
+fn offers() -> Vec<String> {
+    with(|state| Ok(state.backend.offers.iter().map(|(_, text)| String::from_utf8_lossy(text).into_owned()).collect())).unwrap()
+}
+
+fn entry_text(entry: *mut c_void) -> String {
+    let mut out = vec![0 as c_char; 70000];
+    let length = unsafe { taaj_ui_entry_get_text(entry, out.as_mut_ptr(), out.len()) };
+    assert!(length >= 0);
+    unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_owned()
+}
+
+fn view_text(view: *mut c_void) -> String {
+    let mut out = vec![0 as c_char; 70000];
+    let length = unsafe { taaj_ui_text_get_text(view, out.as_mut_ptr(), out.len()) };
+    assert!(length >= 0);
+    unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_owned()
+}
+
+/// Shift held (as the display says it, with each key code).
+fn shift(window: *mut c_void, held: bool) {
+    push(window, RawEvent::KeyCode { code: 42, down: held, modifiers: if held { crate::protocol::SHIFT } else { 0 } });
+}
+
+#[test]
+fn an_entry_copies_cuts_and_pastes() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 300, 60);
+        let entry = taaj_ui_entry_new(t.app, 20);
+        taaj_ui_window_set_child(w, entry);
+        taaj_ui_signal_connect(entry, Signal::Changed as c_int, Some(record), data);
+        // The window's own handlers are not asked while an entry answers.
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(record), data);
+        taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(record), data);
+        typed(w, "hello world");
+        settle(t.app);
+        seen.clear();
+        // Nothing selected: no answer at all (the protocol's rule).
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert!(offers().is_empty());
+        assert!(seen.is_empty(), "the window's COPY is not asked while the entry has the focus: {seen:?}");
+        // Shift+Left five times: "world" selected, copied.
+        shift(w, true);
+        typed(w, "\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D");
+        shift(w, false);
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(offers(), ["world"]);
+        assert!(seen.is_empty(), "a copy changes nothing");
+        // A cut: offered again, taken out, CHANGED once.
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(offers(), ["world", "world"]);
+        assert_eq!(entry_text(entry), "hello ");
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Changed as i32]);
+        // A paste: one line - a line end and a tab are spaces, other
+        // control characters left out - cut to the entry's 20.
+        seen.clear();
+        push(w, RawEvent::Paste(b"one\ntwo\tthree\x01 and much more".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "hello one two three ");
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Changed as i32]);
+        // Over a selection (Ctrl+A: all of it); broken UTF-8 as U+FFFD.
+        typed(w, "\x01");
+        push(w, RawEvent::Paste(b"ok\xFF".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "ok\u{FFFD}");
+        // A full entry and nothing selected: the paste changes nothing.
+        seen.clear();
+        taaj_ui_entry_set_text(entry, c"01234567890123456789".as_ptr());
+        push(w, RawEvent::Paste(b"more".to_vec()));
+        settle(t.app);
+        assert_eq!(entry_text(entry), "01234567890123456789");
+        assert!(seen.is_empty(), "no CHANGED for nothing changed");
+        // The display gone: a cut takes nothing out.
+        typed(w, "\x01");
+        with(|state| {
+            state.backend.refuse_offers = true;
+            Ok(())
+        })
+        .unwrap();
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(entry_text(entry), "01234567890123456789", "a cut the display did not take keeps the text");
+    }
+}
+
+#[test]
+fn a_text_view_copies_cuts_and_pastes() {
+    let t = start();
+    unsafe {
+        let w = window(t.app, 300, 200);
+        let view = taaj_ui_text_new(t.app);
+        taaj_ui_window_set_child(w, view);
+        taaj_ui_text_set_text(view, c"milk\neggs\nbread".as_ptr());
+        // Ctrl+A, copy: every line.
+        typed(w, "\x01");
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(offers(), ["milk\neggs\nbread"]);
+        // From "k" of milk to "e" of eggs, by Shift and the arrows: the
+        // cursor to (0, 3), then Shift+Down.
+        typed(w, "\x1b[H\x1b[A\x1b[A\x1b[A\x1b[C\x1b[C\x1b[C");
+        shift(w, true);
+        typed(w, "\x1b[B");
+        shift(w, false);
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(offers()[1], "k\negg");
+        assert_eq!(view_text(view), "mils\nbread");
+        // A paste of lines in the middle of one.
+        push(w, RawEvent::Paste(b"A\r\nB\nC".to_vec()));
+        settle(t.app);
+        assert_eq!(view_text(view), "milA\nB\nCs\nbread");
+        // Typing over a selection replaces it: Shift+Left twice from
+        // "C|s" selects "\nC" (back over the line end).
+        shift(w, true);
+        typed(w, "\x1b[D\x1b[D");
+        shift(w, false);
+        typed(w, "x");
+        settle(t.app);
+        assert_eq!(view_text(view), "milA\nBxs\nbread");
+    }
+}
+
+#[test]
+fn text_view_selection_counts_its_characters() {
+    let mut view = TextView::new();
+    view.set_rect(Rect::new(0, 0, 200, 100));
+    view.set_text("ab\ncd\nef");
+    assert_eq!(view.selected_text(), None);
+    view.key(Key::Control(b'a'), false);
+    assert_eq!(view.selected_text().as_deref(), Some("ab\ncd\nef"));
+    assert!(view.delete_selection());
+    assert_eq!((view.text().as_str(), view.cursor()), ("", (0, 0)));
+    assert!(!view.delete_selection(), "nothing left to take");
+    // Its line ends counted out too: the whole TEXT_MAX fits again.
+    assert!(view.insert(&"z".repeat(TEXT_MAX + 1)));
+    assert_eq!(view.text().chars().count(), TEXT_MAX);
+    // The count of characters kept right: TEXT_MAX is reached exactly.
+    view.set_text(&"x".repeat(TEXT_MAX - 5));
+    view.key(Key::Home, false);
+    view.key(Key::Right, true);
+    view.key(Key::Right, true);
+    assert!(view.delete_selection());
+    assert!(view.insert("1234567890"));
+    assert_eq!(view.text().chars().count(), TEXT_MAX, "two out, seven in");
+    assert!(view.text().starts_with("1234567x"));
+    assert!(!view.insert("more"), "full: a paste changes nothing");
+    // Backspace takes only the selection.
+    view.set_text("abc");
+    view.key(Key::End, false);
+    view.key(Key::Left, true);
+    assert_eq!(view.key(Key::Backspace, false), (true, true));
+    assert_eq!(view.text(), "ab");
+    // A move without Shift drops the selection.
+    view.key(Key::Left, true);
+    view.key(Key::Right, false);
+    assert_eq!(view.selected_text(), None);
+    // A selection across a line end, backwards: the same text.
+    view.set_text("ab\ncd");
+    view.key(Key::Down, false);
+    view.key(Key::End, false);
+    view.key(Key::Up, true);
+    view.key(Key::Home, true);
+    assert_eq!(view.selected_text().as_deref(), Some("ab\ncd"));
+    // A big paste is linear: 64 KiB of lines into the middle of a line.
+    view.set_text("ab");
+    view.key(Key::Right, false);
+    let big = "y\n".repeat(TEXT_MAX / 2);
+    assert!(view.insert(&big));
+    assert_eq!(view.text().chars().count(), TEXT_MAX);
+}
+
+/// What the clipboard handlers got back from the calls they made.
+static ANSWERS: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+static PASTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn answers() -> Vec<c_int> {
+    std::mem::take(&mut *ANSWERS.lock().unwrap())
+}
+
+extern "C" fn offer_twice(window: *mut c_void, event: *const CEvent, _data: *mut c_void) {
+    let event = unsafe { &*event };
+    let mut answers = ANSWERS.lock().unwrap();
+    answers.push(event.signal);
+    answers.push(unsafe { taaj_ui_clipboard_offer_text(window, c"from C é".as_ptr()) });
+    answers.push(unsafe { taaj_ui_clipboard_offer_text(window, c"again".as_ptr()) });
+}
+
+/// The display refuses the first offer; the ask stays open, so a
+/// second try is taken.
+extern "C" fn offer_refused_then_taken(window: *mut c_void, _event: *const CEvent, _data: *mut c_void) {
+    let set = |refuse| {
+        with(|state| {
+            state.backend.refuse_offers = refuse;
+            Ok(())
+        })
+        .unwrap()
+    };
+    set(true);
+    let first = unsafe { taaj_ui_clipboard_offer_text(window, c"lost".as_ptr()) };
+    set(false);
+    let second = unsafe { taaj_ui_clipboard_offer_text(window, c"kept".as_ptr()) };
+    ANSWERS.lock().unwrap().extend([first, second]);
+}
+
+extern "C" fn read_paste(window: *mut c_void, event: *const CEvent, _data: *mut c_void) {
+    let event = unsafe { &*event };
+    let length = unsafe { taaj_ui_clipboard_paste_text(window, null_mut(), 0) };
+    let mut buffer = vec![0 as c_char; 6];
+    let short = unsafe { taaj_ui_clipboard_paste_text(window, buffer.as_mut_ptr(), buffer.len()) };
+    let short_text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap().to_owned();
+    let mut whole = vec![0 as c_char; length.max(0) as usize + 1];
+    unsafe { taaj_ui_clipboard_paste_text(window, whole.as_mut_ptr(), whole.len()) };
+    let whole = unsafe { std::ffi::CStr::from_ptr(whole.as_ptr()) }.to_str().unwrap().to_owned();
+    ANSWERS.lock().unwrap().extend([event.signal, length, short]);
+    PASTED.lock().unwrap().extend([short_text, whole]);
+}
+
+extern "C" fn destroy_it(widget: *mut c_void, _event: *const CEvent, _data: *mut c_void) {
+    ANSWERS.lock().unwrap().push(taaj_ui_widget_destroy(widget));
+}
+
+#[test]
+fn the_window_answers_a_copy_when_no_text_has_the_focus() {
+    let t = start();
+    answers();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        let button = taaj_ui_button_new(t.app, c"B".as_ptr());
+        taaj_ui_window_set_child(w, button);
+        // COPY, CUT and PASTE are a window's alone.
+        assert_eq!(taaj_ui_signal_connect(button, Signal::Copy as c_int, Some(offer_twice), null_mut()), Error::Kind.code());
+        assert!(taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(offer_twice), null_mut()) > 0);
+        // Two handlers: the first answers, the second finds the ask taken.
+        assert!(taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(offer_twice), null_mut()) > 0);
+        assert!(taaj_ui_signal_connect(w, Signal::Cut as c_int, Some(offer_refused_then_taken), null_mut()) > 0);
+        // Not asked: no offer.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"unasked".as_ptr()), Error::Nothing.code());
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        let nothing = Error::Nothing.code();
+        assert_eq!(answers(), [Signal::Copy as c_int, 9, nothing, Signal::Copy as c_int, nothing, nothing]);
+        assert_eq!(offers(), ["from C é"]);
+        // After the handlers: the ask is over.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"late".as_ptr()), nothing);
+        // A refused offer leaves the ask open; the next is taken.
+        push(w, RawEvent::Cut);
+        settle(t.app);
+        assert_eq!(answers(), [Error::NoWindow.code(), 4]);
+        assert_eq!(offers(), ["from C é", "kept"]);
+        // The checks: NULL, a button, a string with no end in 64 KiB.
+        assert_eq!(taaj_ui_clipboard_offer_text(null_mut(), c"x".as_ptr()), Error::Invalid.code());
+        assert_eq!(taaj_ui_clipboard_offer_text(w, std::ptr::null()), Error::Invalid.code());
+        assert_eq!(taaj_ui_clipboard_offer_text(button, c"x".as_ptr()), Error::Kind.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(button, null_mut(), 0), Error::Kind.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(null_mut(), null_mut(), 0), Error::Invalid.code());
+        let long = vec![b'x' as c_char; TEXT_MAX + 2];
+        assert_eq!(taaj_ui_clipboard_offer_text(w, long.as_ptr()), Error::Range.code());
+        // A stale window.
+        taaj_ui_widget_destroy(w);
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"x".as_ptr()), Error::Stale.code());
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Stale.code());
+    }
+}
+
+#[test]
+fn the_window_reads_a_paste_when_no_text_has_the_focus() {
+    let t = start();
+    answers();
+    PASTED.lock().unwrap().clear();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        // Nothing has the focus (no widget takes it): the window's.
+        assert!(taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(read_paste), null_mut()) > 0);
+        assert!(taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(read_paste), null_mut()) > 0);
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Nothing.code());
+        // "abcdé" and a 0 (left out): 6 bytes; 5 into 6 bytes cuts
+        // before the é's two.
+        push(w, RawEvent::Paste(b"abc\0d\xC3\xA9".to_vec()));
+        settle(t.app);
+        let paste = Signal::Paste as c_int;
+        assert_eq!(answers(), [paste, 6, 6, paste, 6, 6], "both handlers read it whole");
+        assert_eq!(*PASTED.lock().unwrap(), ["abcd", "abcdé", "abcd", "abcdé"]);
+        // After the handlers it is gone.
+        assert_eq!(taaj_ui_clipboard_paste_text(w, null_mut(), 0), Error::Nothing.code());
+        // An empty paste is a paste of 0 bytes.
+        push(w, RawEvent::Paste(Vec::new()));
+        settle(t.app);
+        assert_eq!(answers(), [paste, 0, 0, paste, 0, 0]);
+    }
+}
+
+#[test]
+fn an_unanswered_copy_is_over_after_its_handlers() {
+    let t = start();
+    let mut seen: Seen = Vec::new();
+    let data = &mut seen as *mut Seen as *mut c_void;
+    unsafe {
+        let w = window(t.app, 200, 60);
+        // A handler that does not answer (nothing selected).
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(record), data);
+        push(w, RawEvent::Copy);
+        settle(t.app);
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), [Signal::Copy as i32]);
+        // The ask ended with the handlers: a later answer is refused,
+        // never sent for the display to refuse.
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"late".as_ptr()), Error::Nothing.code());
+        assert!(offers().is_empty());
+    }
+}
+
+#[test]
+fn a_window_destroyed_by_its_own_clipboard_handler() {
+    let t = start();
+    answers();
+    unsafe {
+        let w = window(t.app, 200, 60);
+        taaj_ui_signal_connect(w, Signal::Paste as c_int, Some(destroy_it), null_mut());
+        taaj_ui_signal_connect(w, Signal::Copy as c_int, Some(destroy_it), null_mut());
+        push(w, RawEvent::Copy);
+        push(w, RawEvent::Paste(b"x".to_vec()));
+        settle(t.app);
+        // The copy destroyed it; the paste was never delivered.
+        assert_eq!(answers(), [0]);
+        assert_eq!(taaj_ui_clipboard_offer_text(w, c"x".as_ptr()), Error::Stale.code());
+        assert_eq!(taaj_ui_app_iterate(t.app, 0), 0);
+    }
+}
+
+#[test]
+fn the_clipboard_signals_and_version() {
+    assert_eq!(Signal::from_code(11), Some(Signal::Copy));
+    assert_eq!(Signal::from_code(12), Some(Signal::Cut));
+    assert_eq!(Signal::from_code(13), Some(Signal::Paste));
+    assert_eq!(Signal::from_code(14), None);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
+    let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
+    assert!(words.to_str().unwrap().starts_with("nothing to answer"));
 }

@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 2.1
+version 2.2
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
 app: App.pub looks: Looks
@@ -185,9 +185,12 @@ widgets: TextField.pub max: usize
 widgets: TextField.pub rect: Rect
 widgets: TextField::pub fn click(&mut self, x: i32)
 widgets: TextField::pub fn cursor(&self) -> usize
+widgets: TextField::pub fn delete_selection(&mut self) -> bool
 widgets: TextField::pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format)
+widgets: TextField::pub fn insert(&mut self, text: &str) -> bool
 widgets: TextField::pub fn key(&mut self, key: Key, shift: bool) -> FieldOutcome
 widgets: TextField::pub fn new(rect: Rect, max: usize) -> TextField
+widgets: TextField::pub fn selected_text(&self) -> Option<String>
 widgets: TextField::pub fn selection(&self) -> Option<(usize, usize)>
 widgets: TextField::pub fn set_text(&mut self, text: &str)
 widgets: TextField::pub fn text(&self) -> String

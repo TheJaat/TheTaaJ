@@ -32,6 +32,9 @@ pub struct TextView {
     /// Characters in all, the line ends counted: at most TEXT_MAX.
     chars: usize,
     rect: Rect,
+    /// Where the selection started (k275-capi-2): Shift with a move, or
+    /// Ctrl+A; from here to the cursor is selected.
+    anchor: Option<(usize, usize)>,
 }
 
 impl Default for TextView {
@@ -42,7 +45,7 @@ impl Default for TextView {
 
 impl TextView {
     pub fn new() -> TextView {
-        TextView { lines: vec![Vec::new()], row: 0, column: 0, top: 0, left: 0, chars: 0, rect: Rect::default() }
+        TextView { lines: vec![Vec::new()], row: 0, column: 0, top: 0, left: 0, chars: 0, rect: Rect::default(), anchor: None }
     }
 
     /// The text replaced, cut to TEXT_MAX characters; the cursor at its
@@ -69,6 +72,7 @@ impl TextView {
         self.column = 0;
         self.top = 0;
         self.left = 0;
+        self.anchor = None;
     }
 
     /// The lines joined by "\n".
@@ -85,6 +89,100 @@ impl TextView {
 
     pub fn cursor(&self) -> (usize, usize) {
         (self.row, self.column)
+    }
+
+    /// The selection, (row, column) of its start then its end; None if
+    /// nothing is selected (no anchor, or the anchor at the cursor).
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.anchor?;
+        let cursor = (self.row, self.column.min(self.line_len(self.row)));
+        let anchor = (anchor.0.min(self.lines.len() - 1), anchor.1.min(self.line_len(anchor.0.min(self.lines.len() - 1))));
+        (anchor != cursor).then(|| (anchor.min(cursor), anchor.max(cursor)))
+    }
+
+    /// The selected text, its lines joined by "\n" (a copy or a cut).
+    pub fn selected_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.selection()?;
+        let mut text = String::new();
+        for (row, line) in self.lines.iter().enumerate().take(r1 + 1).skip(r0) {
+            let from = if row == r0 { c0 } else { 0 };
+            let to = if row == r1 { c1 } else { line.len() };
+            if row > r0 {
+                text.push('\n');
+            }
+            text.extend(line[from.min(to)..to].iter());
+        }
+        Some(text)
+    }
+
+    /// The selection taken out, the cursor where it began: whether there
+    /// was one.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(((r0, c0), (r1, c1))) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        // What goes: the rest of the first line, the lines between, the
+        // start of the last, and a line end per line joined.
+        let between: usize = (r0 + 1..r1).map(|row| self.line_len(row)).sum();
+        let removed = if r0 == r1 { c1 - c0 } else { (self.line_len(r0) - c0) + between + c1 + (r1 - r0) };
+        let tail = self.lines[r1].split_off(c1);
+        self.lines[r0].truncate(c0);
+        self.lines[r0].extend(tail);
+        self.lines.drain(r0 + 1..=r1);
+        self.chars -= removed;
+        self.row = r0;
+        self.column = c0;
+        self.anchor = None;
+        self.follow();
+        true
+    }
+
+    /// Text put in at the cursor, over the selection (a paste): "\n"
+    /// starts a line, "\r" is dropped, a tab is a space and other control
+    /// characters are left out; nothing past TEXT_MAX characters in all.
+    /// Whether the text changed. Linear in the text: the line is split at
+    /// the cursor once, and the paste's lines built whole.
+    pub fn insert(&mut self, text: &str) -> bool {
+        let took = self.delete_selection();
+        let at = self.column.min(self.line_len(self.row));
+        let tail = self.lines[self.row].split_off(at);
+        let mut added = false;
+        let mut row = self.row;
+        let mut new_lines: Vec<Vec<char>> = Vec::new();
+        for c in text.chars() {
+            if self.chars >= TEXT_MAX {
+                break;
+            }
+            let c = if c == '\t' { ' ' } else { c };
+            if c == '\n' {
+                new_lines.push(Vec::new());
+                row += 1;
+            } else if c.is_control() {
+                continue;
+            } else {
+                match new_lines.last_mut() {
+                    Some(line) => line.push(c),
+                    None => self.lines[self.row].push(c),
+                }
+            }
+            self.chars += 1;
+            added = true;
+        }
+        let column = match new_lines.last() {
+            Some(line) => line.len(),
+            None => self.lines[self.row].len(),
+        };
+        match new_lines.last_mut() {
+            Some(line) => line.extend(tail),
+            None => self.lines[self.row].extend(tail),
+        }
+        let after = self.row + 1;
+        self.lines.splice(after..after, new_lines);
+        self.row = row;
+        self.column = column;
+        self.follow();
+        took || added
     }
 
     pub fn top(&self) -> usize {
@@ -124,7 +222,35 @@ impl TextView {
     }
 
     /// One key: whether it was taken, and whether the text changed.
-    pub fn key(&mut self, key: Key) -> (bool, bool) {
+    /// `shift` held stretches the selection with the moves (k275-capi-2);
+    /// Ctrl+A selects everything; typing, Enter, Backspace and Delete
+    /// take a selection out first (Backspace and Delete only that).
+    pub fn key(&mut self, key: Key, shift: bool) -> (bool, bool) {
+        let moving = matches!(key, Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End);
+        if moving {
+            if shift {
+                self.anchor.get_or_insert((self.row, self.column.min(self.line_len(self.row))));
+            } else {
+                self.anchor = None;
+            }
+        }
+        if key == Key::Control(b'a') {
+            self.anchor = Some((0, 0));
+            self.row = self.lines.len() - 1;
+            self.column = self.line_len(self.row);
+            self.follow();
+            return (true, false);
+        }
+        let typing = matches!(key, Key::Enter) || matches!(key, Key::Char(c) if !c.is_control());
+        if matches!(key, Key::Backspace | Key::Delete) && self.delete_selection() {
+            return (true, true);
+        }
+        let took = typing && self.delete_selection();
+        let (taken, changed) = self.key_plain(key);
+        (taken, changed || took)
+    }
+
+    fn key_plain(&mut self, key: Key) -> (bool, bool) {
         let last = self.lines.len() - 1;
         let page = self.rows_shown().saturating_sub(1).max(1);
         let (taken, changed) = match key {
@@ -245,6 +371,7 @@ impl TextView {
         self.row = row.min(self.lines.len() - 1);
         let cell = (x.saturating_sub(self.rect.x + 4).max(0) as u32 + CELL_WIDTH / 2) / CELL_WIDTH;
         self.column = (self.left + cell as usize).min(self.line_len(self.row));
+        self.anchor = None;
         self.follow();
     }
 
@@ -261,8 +388,23 @@ impl TextView {
         let (x, y0) = (r.x + 4 - at.x, r.y + 4 - at.y);
         let columns = self.columns_shown();
         let offset = (ROW_HEIGHT - text_height()) as i32 / 2;
+        let selection = self.selection();
         for (n, line) in self.lines.iter().enumerate().skip(self.top).take(self.rows_shown()) {
             let y = y0 + ((n - self.top) as u32 * ROW_HEIGHT) as i32 + offset;
+            // The selection's part of this line, as TextField draws its
+            // own (the button's colour behind the text); a line end
+            // selected shows as one cell more.
+            if let Some(((r0, c0), (r1, c1))) = selection {
+                if n >= r0 && n <= r1 {
+                    let from = if n == r0 { c0 } else { 0 };
+                    let to = if n == r1 { c1 } else { line.len() + 1 };
+                    let (from, to) = (from.max(self.left), to.min(self.left + columns));
+                    if from < to {
+                        let sx = x + ((from - self.left) as u32 * CELL_WIDTH) as i32;
+                        area.fill(Rect::new(sx, y0 + ((n - self.top) as u32 * ROW_HEIGHT) as i32, (to - from) as u32 * CELL_WIDTH, ROW_HEIGHT), theme.button);
+                    }
+                }
+            }
             let shown: String = line.iter().skip(self.left).take(columns).collect();
             text_line(&mut area, x, y, &shown, columns, theme.text, glyphs, format);
         }
