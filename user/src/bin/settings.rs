@@ -97,6 +97,9 @@ impl Change {
 /// (13, 14) - seven buttons of 37 pixels (520 less the margins' 32, the
 /// label's 170 and seven gaps of 8, shared by seven), each name two
 /// characters of 12 pixels (24), so the window keeps its size.
+/// k234-ime-2: Bulgarian and Serbian after them (15, 16) - nine buttons
+/// of 27 pixels (520 - 32 - 170 - 9 gaps of 8 = 246, by nine), still
+/// more than two characters' 24.
 const ROWS: [(&str, &[(&str, u8, u8)]); 8] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
@@ -109,7 +112,7 @@ const ROWS: [(&str, &[(&str, u8, u8)]); 8] = [
     ),
     (
         "Others",
-        &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12), ("gr", abi::display::LAYOUT, 13), ("ua", abi::display::LAYOUT, 14)],
+        &[("ch", abi::display::LAYOUT, 11), ("se", abi::display::LAYOUT, 8), ("fi", abi::display::LAYOUT, 9), ("pt", abi::display::LAYOUT, 10), ("ru", abi::display::LAYOUT, 12), ("gr", abi::display::LAYOUT, 13), ("ua", abi::display::LAYOUT, 14), ("bg", abi::display::LAYOUT, 15), ("rs", abi::display::LAYOUT, 16)],
     ),
     ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
 ];

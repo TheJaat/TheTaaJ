@@ -157,3 +157,74 @@ fn the_kanji_dictionarys_words_are_in_the_disks_font() {
     }
     assert_eq!(text, "私は日本語を勉強しています。");
 }
+
+/// The other Indic methods (k234-ime-2): Bengali, Gurmukhi, Tamil,
+/// Telugu, Kannada and Malayalam. The words the shaping reference has
+/// for each script's disk font, typed by ITRANS's spelling, must be
+/// those words (the reference's own characters: the decomposed nukta
+/// forms, ক্ষ, ਸ਼੍ਰੀ, the tippi, the addak) and shape to HarfBuzz's glyphs
+/// and advances, with no glyph missing.
+#[test]
+fn the_other_indic_methods_words_shape_as_harfbuzz_shapes_them() {
+    let scripts: &[(Method, &str, &[(&str, &str)])] = &[
+        (
+            Method::Bengali,
+            "NotoSansBengali-Regular.ttf",
+            &[("bAMlA", "বাংলা"), ("AmAr", "আমার"), ("sonAr", "সোনার"), ("bhAShA", "ভাষা"), ("prem", "প্রেম"), ("karma", "কর্ম"), ("shrI", "শ্রী"), ("rabIndranAth", "রবীন্দ্রনাথ"), ("GYAn", "জ্ঞান"), ("byAMk", "ব্যাংক")],
+        ),
+        (
+            Method::Gurmukhi,
+            "NotoSansGurmukhi-Regular.ttf",
+            &[("paMjAbI", "ਪੰਜਾਬੀ"), ("gurmukhI", "ਗੁਰਮੁਖੀ"), ("pra", "ਪ੍ਰ"), ("sati", "ਸਤਿ"), ("shrI", "ਸ਼੍ਰੀ"), ("dhaMnvAd", "ਧੰਨਵਾਦ"), ("pakkA", "ਪੱਕਾ"), ("dRRi", "ਦ੍ਰਿ")],
+        ),
+        (
+            Method::Tamil,
+            "NotoSansTamil-Regular.ttf",
+            &[("tamizh", "தமிழ்"), ("vaNakkam", "வணக்கம்"), ("selvan", "செல்வன்"), ("ponniyin", "பொன்னியின்"), ("ko", "கொ"), ("kO", "கோ"), ("kau", "கௌ"), ("kai", "கை"), ("SrI", "ஸ்ரீ"), ("kSh", "க்ஷ்")],
+        ),
+        (
+            Method::Telugu,
+            "NotoSansTelugu-Regular.ttf",
+            &[("telugu", "తెలుగు"), ("kSha", "క్ష"), ("rka", "ర్క"), ("shrI", "శ్రీ"), ("bhASha", "భాష"), ("strI", "స్త్రీ"), ("kko", "క్కొ"), ("namaskAraM", "నమస్కారం")],
+        ),
+        (
+            Method::Kannada,
+            "NotoSansKannada-Regular.ttf",
+            &[("kannaDa", "ಕನ್ನಡ"), ("kSha", "ಕ್ಷ"), ("rka", "ರ್ಕ"), ("ko", "ಕೊ"), ("shrI", "ಶ್ರೀ"), ("karnATaka", "ಕರ್ನಾಟಕ"), ("strI", "ಸ್ತ್ರೀ"), ("rki", "ರ್ಕಿ")],
+        ),
+        (
+            Method::Malayalam,
+            "NotoSansMalayalam-Regular.ttf",
+            &[("malayALaM", "മലയാളം"), ("kSha", "ക്ഷ"), ("ko", "കൊ"), ("kra", "ക്ര"), ("nRa", "ന്റ"), ("kka", "ക്ക"), ("strI", "സ്ത്രീ"), ("kau", "കൌ")],
+        ),
+    ];
+    for &(method, file, words) in scripts {
+        let data = std::fs::read(format!("{}/../fonts/disk/{file}", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+        let font = Font::parse(&data).unwrap();
+        for &(latin, word) in words {
+            let committed = typed_in(method, latin);
+            assert_eq!(committed, word, "{method:?} {latin}");
+            let chars: Vec<char> = committed.chars().collect();
+            let shaped = shape(&font, &chars);
+            let got = format!("{}\t{}", shaped.glyphs.iter().map(|g| format!("{}@{},{}", g.glyph, g.x, g.y)).collect::<Vec<_>>().join(" "), shaped.advance);
+            assert_eq!(got, reference_in(file, word), "{method:?} {latin} ({word}) shaped");
+            assert!(shaped.glyphs.iter().all(|g| g.glyph != 0), "{word}: a missing glyph");
+        }
+        // Every character the method can type is in the disk's font:
+        // every one or two letters, first in a word, after a consonant
+        // and after a vowel.
+        let script = method.script().unwrap();
+        let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+        let mut out = [0u8; COMMIT_MAX];
+        for &a in &letters {
+            for b in letters.iter().map(|b| format!("{a}{b}")).chain([format!("{a}")]) {
+                for latin in [b.clone(), format!("k{b}"), format!("ka{b}"), format!("{b}{b}")] {
+                    let n = input::ime::transliterate(script, &latin, &mut out);
+                    for c in std::str::from_utf8(&out[..n]).unwrap().chars().filter(|c| !c.is_ascii()) {
+                        assert!(font.glyph(c).is_some_and(|g| g != 0), "{method:?} {latin}: U+{:04X} is not in {file}", u32::from(c));
+                    }
+                }
+            }
+        }
+    }
+}

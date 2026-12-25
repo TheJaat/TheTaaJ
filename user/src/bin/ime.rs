@@ -7,7 +7,10 @@
 //! typed in romaji, `ime kana &` (or `ime japanese`), committed in
 //! hiragana, or katakana with F7 or Ctrl+K, or a word's kanji by its
 //! digit when the dictionary has it (ime-6); or (k234-scripts-1)
-//! Gujarati by Devanagari's spelling, `ime gujarati &`. Several at once (ime-5):
+//! Gujarati by Devanagari's spelling, `ime gujarati &`; or (k234-ime-2)
+//! the other Indian scripts by the same spelling with each one's own
+//! rules, `ime bengali &`, `punjabi`, `tamil`, `telugu`, `kannada`,
+//! `malayalam`. Several at once (ime-5):
 //! `ime hangul kana &` holds both, the first in use, and F8 turns to the
 //! next - what is being composed committed first, so nothing typed is
 //! lost. `ime pinyin &` starts it: its window tells the
@@ -196,7 +199,7 @@ fn main() -> i64 {
     let methods = match Methods::from_names(arguments.iter().map(|name| name.as_bytes())) {
         Ok(methods) => methods,
         Err(name) => {
-            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana, gujarati)", core::str::from_utf8(name).unwrap_or("?"));
+            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana, gujarati, bengali, gurmukhi, tamil, telugu, kannada, malayalam)", core::str::from_utf8(name).unwrap_or("?"));
             return 1;
         }
     };
