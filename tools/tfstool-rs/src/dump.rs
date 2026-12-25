@@ -17,7 +17,7 @@
 use std::io::{self, Write};
 
 use crate::device::BlockDevice;
-use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SYMLINK, VERSION};
+use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SOCKET, TYPE_SYMLINK, VERSION};
 use taajfs::check::{read_map, Event, Kind, Walker};
 
 /// A directory's or a file's version-8 metadata, as a dump shows it.
@@ -259,7 +259,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -280,6 +280,9 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 } else {
                     String::new()
                 },
+                // A socket's node (version 25, unix-named-1): a name and
+                // nothing else; its listener lives in the file service.
+                if inode.kind == TYPE_SOCKET { "  socket" } else { "" },
                 // A file in its inode (version 19): no blocks, its bytes there.
                 if inode.inline.is_some() { "  (inline)" } else { "" },
                 if inode.is_valid() { "" } else { "   [BAD INODE MAGIC]" }
@@ -472,6 +475,25 @@ tree:
         let free: u32 = line.rsplit(" of ").nth(1).unwrap().rsplit(", ").next().unwrap().parse().unwrap();
         let v = Volume::mount(device).unwrap();
         assert_eq!(v.free_blocks(), free, "{line}");
+    }
+
+    #[test]
+    fn a_socket_node_dumps_as_one() {
+        let mut device = MemDevice::new(512);
+        format(&mut device, 512).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.make_directory("run").unwrap();
+        v.make_socket("run/s", 0o640).unwrap();
+        v.put("run/f", b"bytes").unwrap();
+        let mut device = v.into_device();
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap(), "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8(out).unwrap();
+        let line = text.lines().find(|l| l.trim_start().starts_with("s ")).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("size 0") && line.contains("mode 0640") && line.ends_with("  socket"), "{line}");
+        let file = text.lines().find(|l| l.trim_start().starts_with("f ")).unwrap();
+        assert!(!file.contains("socket"), "{file}");
+        assert!(!text.contains("[DAMAGED]"), "{text}");
     }
 
     #[test]

@@ -70,7 +70,7 @@ use std::process::ExitCode;
 use tfstool::device::FileDevice;
 use tfstool::sealed::{self, Disk};
 use tfstool::dump::{dump, volume_id_text};
-use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
+use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SOCKET, TYPE_SYMLINK};
 use tfstool::repro::{self, Mode};
 use tfstool::volume::{self, Volume};
 
@@ -565,6 +565,7 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
                         for entry in &entries {
                             match entry.kind {
                                 TYPE_DIR => out.push_str(&format!("  {:<24} {:>8}\n", format!("{}/", entry.name), "dir")),
+                                TYPE_SOCKET => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, "socket")),
                                 _ => out.push_str(&format!("  {:<24} {:>8}\n", entry.name, entry.size)),
                             }
                         }
@@ -598,6 +599,7 @@ fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
                 match entry.kind {
                     TYPE_DIR => println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir"),
                     TYPE_SYMLINK => println!("  {:<24} {:>8}", entry.name, "link"),
+                    TYPE_SOCKET => println!("  {:<24} {:>8}", entry.name, "socket"),
                     _ => println!("  {:<24} {:>8}", entry.name, entry.size),
                 }
             }
@@ -627,6 +629,9 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
             let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
             let target = v.read_link(&path).map_err(|e| format!("ls: {path}: {e}"))?;
             println!("  {:<24} {:>8} -> {}", entry.name, "link", String::from_utf8_lossy(&target));
+        } else if entry.kind == TYPE_SOCKET {
+            // A socket's node (version 25): a name, no bytes.
+            println!("  {:<24} {:>8}", entry.name, "socket");
         } else {
             println!("  {:<24} {:>8}", entry.name, entry.size);
         }
