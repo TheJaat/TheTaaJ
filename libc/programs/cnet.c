@@ -72,6 +72,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static int usage(void)
@@ -807,6 +808,35 @@ static int socket_error(int fd)
     return error;
 }
 
+static long now_ms(void)
+{
+    struct timespec at;
+    clock_gettime(CLOCK_MONOTONIC, &at);
+    return at.tv_sec * 1000L + at.tv_nsec / 1000000;
+}
+
+struct writer { int fd; ssize_t wrote; int error; };
+
+static void *write_waiting(void *argument)
+{
+    struct writer *writer = argument;
+    errno = 0;
+    writer->wrote = write(writer->fd, "w", 1);
+    writer->error = writer->wrote == 1 ? 0 : errno;
+    return NULL;
+}
+
+struct poller { int fd; short revents; };
+
+static void *poll_waiting(void *argument)
+{
+    struct poller *poller = argument;
+    struct pollfd out = { poller->fd, POLLOUT, 0 };
+    if (poll(&out, 1, 20000) == 1)
+        poller->revents = out.revents;
+    return NULL;
+}
+
 static void unfinished_connects(const struct sockaddr_in *refused)
 {
     /* Refused: why, from SO_ERROR, once. */
@@ -866,6 +896,25 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     check(alarms == 1 && r == -1 && errno == EINTR, "a blocking connect, a handler without SA_RESTART: -1, EINTR");
     signal(SIGALRM, SIG_DFL);
 
+    /* A write on it waits for the connection - without the socket's
+     * lock: another thread's look at the socket is answered meanwhile
+     * (k203-threads-2's review: it waited behind the write, up to the
+     * connect's 31 s), and a third thread polls it, waiting on the same
+     * answer the write and the look settle (the answer's handle kept
+     * open while anyone may wait on it). */
+    struct writer writer = { blocking, -2, 0 };
+    struct poller poller = { blocking, 0 };
+    pthread_t writing, polling;
+    int threads = pthread_create(&writing, NULL, write_waiting, &writer) == 0;
+    threads &= pthread_create(&polling, NULL, poll_waiting, &poller) == 0;
+    usleep(300 * 1000);
+    long before = now_ms();
+    struct sockaddr_in peer;
+    socklen_t peer_length = sizeof peer;
+    errno = 0;
+    int looked = getpeername(blocking, ADDRESS(peer), &peer_length);
+    check(looked == -1 && errno == ENOTCONN && now_ms() - before < 2000 && writer.wrote == -2, "while a write waits for the connection: another thread's look answered at once, not made yet");
+
     /* Room: both go on to be made. */
     int taken[2];
     taken[0] = accept(l, NULL, NULL);
@@ -878,6 +927,14 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     taken[1] = accept(l, NULL, NULL);
     check(taken[1] >= 0, "another taken");
     check(writable_within(blocking, 10000) && socket_error(blocking) == 0, "the interrupted connect went on: made");
+    if (threads) {
+        pthread_join(writing, NULL);
+        pthread_join(polling, NULL);
+    }
+    check(threads && writer.wrote == 1 && writer.error == 0, "the waiting write went once it was made");
+    check(threads && (poller.revents & POLLOUT) && !(poller.revents & (POLLERR | POLLNVAL)), "and the poll waiting on it said writable");
+    char got = 0;
+    check(taken[1] >= 0 && read(taken[1], &got, 1) == 1 && got == 'w', "its byte arrived");
     for (int i = 0; i < 2; i++)
         if (taken[i] >= 0)
             close(taken[i]);

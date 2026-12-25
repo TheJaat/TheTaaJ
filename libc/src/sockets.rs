@@ -267,15 +267,6 @@ impl Socket {
         self.receive(out, nonblocking).map_or_else(fail, |(count, _)| count as isize)
     }
 
-    /// `write` on this socket: all of `bytes` - or, non-blocking, what
-    /// could be written without waiting - or why not. EPIPE is for the
-    /// caller to say (descriptors.rs's `broken_pipe`, SIGPIPE), once
-    /// this socket's lock is let go.
-    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, c_int> {
-        let nonblocking = self.nonblocking;
-        self.send(bytes, nonblocking, None)
-    }
-
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
     /// rather than wait. A wait ends with EINTR if a handler installed
     /// without SA_RESTART runs on this thread meanwhile (eintr-1,
@@ -348,22 +339,11 @@ impl Socket {
     /// Bytes out: to `to` for a datagram socket (or its peer), on the
     /// connection for a stream. How many went.
     fn send(&mut self, bytes: &[u8], dont_wait: bool, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
-        // A connection being made: sent to once made, as on Linux - at
-        // once EAGAIN without waiting, else after the wait (a handler
-        // without SA_RESTART ends it: EINTR). One that failed says why,
-        // once (k203-threads-2).
-        let unless = crate::interrupt::Unless::restartable();
-        loop {
-            match self.unmade() {
-                Some(EAGAIN) if !dont_wait => {
-                    let Is::Connecting(connecting) = &self.is else { continue };
-                    if unless.wait_ready(connecting.answer_channel()) == Err(Error::Interrupted) {
-                        return Err(EINTR);
-                    }
-                }
-                Some(code) => return Err(code),
-                None => break,
-            }
+        // A connection being made: EAGAIN - waited for by the caller
+        // with this socket's lock let go (`send_made`: as on Linux, sent
+        // to once made). One that failed says why, once (k203-threads-2).
+        if let Some(code) = self.unmade() {
+            return Err(code);
         }
         if let Is::Fresh { port, datagram: true } = self.is {
             // A datagram socket's first send: bound now, to a free port
@@ -729,12 +709,44 @@ pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
     }
 }
 
-/// `write` on a socket (descriptors.rs): as `Socket::write`, a pair's
-/// with its lock let go. EPIPE is the caller's to say.
+/// `write` on a socket (descriptors.rs): all of `bytes` - or,
+/// non-blocking, what could be written without waiting - or why not; a pair's
+/// with its lock let go, and a connection being made waited for with
+/// it let go too (`send_made`). EPIPE is the caller's to say.
 pub(crate) fn write(socket: &Shared<Socket>, bytes: &[u8]) -> Result<usize, c_int> {
     match pair_of(socket) {
         Some(pair) => pair.write(bytes, pair.nonblocking),
-        None => socket.lock().write(bytes),
+        None => send_made(socket, bytes, None, None),
+    }
+}
+
+/// A send on a socket that may still be making its connection
+/// (k203-threads-2's review): the wait for the service's answer - up
+/// to the SYN's 31 s - made with the socket's lock let go, as
+/// `connect_wait`'s is, so that another thread may poll the socket, ask
+/// its name, or close it meanwhile. Without waiting (O_NONBLOCK, or
+/// `dont_wait`), EAGAIN while it is being made; a handler without
+/// SA_RESTART ends the wait, EINTR.
+fn send_made(socket: &Shared<Socket>, bytes: &[u8], dont_wait: Option<bool>, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
+    let unless = crate::interrupt::Unless::restartable();
+    loop {
+        let answer = {
+            let mut socket = socket.lock();
+            let dont_wait = dont_wait.unwrap_or(socket.nonblocking);
+            match socket.send(bytes, dont_wait, to) {
+                Err(EAGAIN) if !dont_wait => match &socket.is {
+                    Is::Connecting(connecting) => connecting.answer_channel(),
+                    // (A full stream waits in `send` itself.)
+                    _ => return Err(EAGAIN),
+                },
+                sent => return sent,
+            }
+        };
+        // The handle stays open while the socket lives (`answered`): it
+        // is still this connect's, whoever settles it meanwhile.
+        if unless.wait_ready(answer) == Err(Error::Interrupted) {
+            return Err(EINTR);
+        }
     }
 }
 
@@ -1440,19 +1452,21 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
             Err(code) => fail(code),
         };
     }
-    let mut socket = socket.lock();
+    let (six, nonblocking) = {
+        let socket = socket.lock();
+        (socket.six, socket.nonblocking)
+    };
     let to = if address.is_null() {
         None
     } else {
         // SAFETY: the caller's promise.
-        match unsafe { address_from(address, length, socket.six) } {
+        match unsafe { address_from(address, length, six) } {
             Ok((to, port)) => Some((this_machine(to), port)),
             Err(code) => return fail(code),
         }
     };
-    let dont_wait = socket.nonblocking || flags & MSG_DONTWAIT != 0;
-    let sent = socket.send(bytes, dont_wait, to);
-    drop(socket);
+    let dont_wait = nonblocking || flags & MSG_DONTWAIT != 0;
+    let sent = send_made(&socket, bytes, Some(dont_wait), to);
     match sent {
         Ok(count) => count as isize,
         Err(EPIPE) => crate::descriptors::broken_pipe(flags & MSG_NOSIGNAL == 0),
