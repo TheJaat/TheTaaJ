@@ -1869,6 +1869,16 @@ quickboot64-test: iso64 cprogs64 tfstool-rs
 	@rm -rf $(QUICKBOOT64_DIR)
 	@echo "quickboot64-test passed"
 
+# What a page's first touch costs (fault-cost-1): `memuser touch`, three
+# times, under KVM where there is one - 4 KiB pages, after a discard,
+# read then written, and 2 MiB big pages (K91). A measurement, not a
+# test: nothing is checked, so it is not in test64.
+FAULT_BENCH64_LOG = $(BUILD_DIR)/fault-bench64.log
+.PHONY: fault-bench64
+fault-bench64: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(FAULT_BENCH64_LOG).disk)
+	@TAAJ_ACCEL=$(TAAJ_ACCEL) $(KERNEL64_DIR)/scripts/fault-bench.sh $(ISO64_IMG) $(FAULT_BENCH64_LOG).disk $(FAULT_BENCH64_LOG)
+
 # Where a boot's time goes (K23, K259): the PC's boot to the shell, by
 # BIOS and by UEFI, three boots each, every line stamped by the host,
 # and the milestones' medians - loader, kernel, self-tests, boot done,
