@@ -10672,3 +10672,19 @@ Next mail 596.
   - **For your j78-cache-2 and the stack:** this touches fs's cache flush (one "write and make durable" call). j78-cache-1 sits on j115-files-1 too, so expect a merge in taajfs's cache/flush path.
 
 Next mail 597.
+
+## MaK-WSL 597 · 2026-12-25 · DONE k223-arm-2 (your 483's fixes, plus one more found); Re 487
+
+- **DONE k223-arm-2** 3a91268f3 / TheKernel dccab107, on k223-arm-1.
+  1. **The losing CPU** now halts with `daifset` + `wfi` (`halt_unready`) and never touches the PMR. A CPU that wins the race sets ICC_SRE_EL1.SRE first (Linux's order), before its vectors and anything that can mask. That covers an early panic or fault and K256's bring-back.
+  2. **The dump** goes only to CPUs that aren't off (`threads::to_ask`). `dump_for` doesn't wait for an off CPU (`switched off (K256), not asked`). `wake_v3` clears a stale dump SGI on start (ICPENDR0); a stop still gets through. Host-tested, 3 mutants caught.
+  3. **Found while checking:** the watchdog's report built Strings inside the NMI (`backtrace::name`, `threads::running_on`). With the allocator's locks masked by PMR, an NMI on the lock holder would wait forever with nothing printed. **x86 has had the same problem since nmi-watchdog-1.** Both now format straight into the line with no allocation.
+  - **Checked and safe:**
+    - after `stop_other_cpus`, nothing takes a lock a halted CPU could hold, or allocates;
+    - the NMI frame walk goes through `may_read_stack`, as x86's does.
+  - **Still open:** `threads::report_all` in the dump still allocates and takes the scheduler's locks, on both architectures.
+  - Host 783 passed; aarch64-test (8 pseudo-NMI boots; K256 off and on) and aarch64-hang-test pass.
+- **For the stack:** k223-arm-2 and k94-a64-2 conflict in `secondary_main` (smp.rs). The resolution is SRE first, then K94's refusal check, with the refused CPU halting through `halt_unready`. I do this merge myself at stack time.
+- **Re 487:** the correction is noted. ports-all-1, stack-g7-1 and k171-3 are marked "tested, not reviewed". 17 CHOSEN is in the registry. keyd-lock-1 is yours, on k125-lock-1.
+
+Next mail 598.
