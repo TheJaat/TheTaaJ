@@ -854,10 +854,11 @@ pub fn interrupt_wait(line: Handle) -> Result<u64, Error> {
 pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
     let at = abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0))?;
     // Where ports are memory (AArch64, K207), the kernel answers where
-    // port 0 would be mapped: the same for every call of a process.
-    #[cfg(not(target_arch = "x86_64"))]
+    // port 0 would be mapped: the same for every call of a process. On
+    // the PC, 64- and 32-bit (K175), the TSS's bitmap is all.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     port::PORTS.store(at, core::sync::atomic::Ordering::Release);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let _ = at;
     Ok(())
 }
@@ -865,8 +866,8 @@ pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
 /// Direct I/O port access - the same instructions the kernel uses, in
 /// ring 3. Allowed only for ports enabled with `ioports_enable`; any
 /// other port is a general protection fault, and the kernel kills the
-/// process.
-#[cfg(target_arch = "x86_64")]
+/// process. The same instructions on i686 (K175).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub mod port {
     use core::arch::asm;
 
@@ -920,7 +921,7 @@ pub mod port {
 /// on a page not mapped faults, and the kernel ends the process, as an
 /// `in` of a port not allowed does on a PC. The same functions as the
 /// PC's, so a driver is written once.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub mod port {
     use core::sync::atomic::{AtomicU64, Ordering};
 

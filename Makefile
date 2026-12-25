@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3704,10 +3704,41 @@ endif
 # checked as a multiboot loader will read it (scripts/i686-elf-check.py),
 # no boot needed. By name only, as kernel-loongarch64. A multiboot-1
 # ELF is what QEMU's `-kernel` boots on a PC: run-i686.
+# k175-5b-2: the kernel runs programs - user-i686 builds them first
+# (every program of user's but kbd and port, the PC's PS/2 and port
+# checks, as AArch64's list), and the kernel embeds them (programs.rs),
+# as RISC-V's does. The link is user.ld's, as every CPU's: a static PIE
+# whose R_386_RELATIVE entries (.rel.dyn) go with the constants.
 KERNEL_I686_TARGET = i686-unknown-none
 KERNEL_I686_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_I686_TARGET)/release/kernel64
+USER_I686_TARGET   = i686-unknown-none-hardfloat
+USER_I686_BINS    := $(filter-out kbd port,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
 
-kernel-i686:
+user-i686: $(CRYPTO_C_DIR)/i686/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_I686_TARGET).json $(addprefix --bin ,$(USER_I686_BINS))
+
+# The first C program on i686 (k175-5b-2), as RISC-V's first: ctls, the
+# C library's thread-locals through GS (k175-6b's contract), checked by
+# the boot by its exit code. Linked against check-i686's libc.a with
+# user.ld, its thread-local template 32 bytes past a multiple of 64 as
+# RISC-V's ctls is (libc/programs/ctls.c says why; lld's warning about
+# it is the point). In build/c-i686, which the kernel embeds.
+C_I686_BIN       = $(BUILD_DIR)/c-i686
+TAAJ_I686_LDFLAGS = $(TAAJ_LDFLAGS)
+ctls-i686: check-i686
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(C_I686_BIN)
+	sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_I686_BIN)/ctls.ld
+	@grep -q 'ALIGN(64) + 32' $(C_I686_BIN)/ctls.ld
+	clang $(TAAJ_I686_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_I686_BIN)/ctls.o
+	@ld.lld $(filter-out -T user/user.ld,$(TAAJ_I686_LDFLAGS)) -T $(C_I686_BIN)/ctls.ld $(C_I686_BIN)/ctls.o $(I686_CHECK_DIR)/c/libc.a -o $(C_I686_BIN)/ctls 2>&1 \
+	    | grep -v "is not a multiple of alignment" || true
+	@test $(C_I686_BIN)/ctls -nt $(C_I686_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }
+else
+	@echo "Clang or lld not found: ctls cannot be built for i686 (sudo apt install clang lld)"; exit 1
+endif
+
+kernel-i686: user-i686 ctls-i686
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
 	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_I686_TARGET).json)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_I686_ELF)
@@ -3715,6 +3746,19 @@ kernel-i686:
 
 run-i686: kernel-i686
 	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF)
+
+# The i686 kernel's boots (k175-5b-2), as riscv64-test's: one CPU with
+# `noinit` - the kernel's checks and the programs' (user mode, ctls,
+# IPC, files, kill), then switched off - and one to init and the shell,
+# COM1 the terminal, a command typed at the prompt and answered.
+# scripts/i686-test.sh says what each must print.
+HAVE_I686 := $(shell command -v qemu-system-i386 >/dev/null && echo yes)
+i686-test: kernel-i686
+ifeq ($(HAVE_I686),yes)
+	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686
+else
+	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
+endif
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
 # for a fifth CPU, built and not run - no kernel boots on it yet.

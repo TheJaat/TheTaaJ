@@ -376,10 +376,18 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // the block's size rounded up to its alignment. AArch64: the block
     // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
     // below.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     let block = t.memory_size.next_multiple_of(t.align);
     // The reserve (shlib-9) below the block on x86_64 (and i686).
+    // The block's start is where the template's own address puts it
+    // modulo its alignment, as lld counts for x86 (its getTlsTpOffset:
+    // memsz, plus (-address - memsz) mod align, below tp) - the same as
+    // `block` when the template is on its alignment, as user.ld puts it;
+    // RISC-V's ctls check, built for i686 too (k175-5b-2), puts it 32
+    // past a multiple of 64, and every thread-local was then 32 bytes off.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let (size, tp_offset, block_offset) = {
+        let block = t.memory_size + (t.address.wrapping_neg().wrapping_sub(t.memory_size) & (t.align - 1));
         let tp = (block + t.reserve).next_multiple_of(align);
         (tp + TCB, tp, tp - block)
     };
