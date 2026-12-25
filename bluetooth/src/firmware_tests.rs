@@ -493,6 +493,8 @@ fn intel_version_is_read_strictly() {
     assert_eq!(intel_version(&[0x10, 2, 1, 2, 0x11, 4, 0, 0, 0, 0, 0x12, 4, 0, 0, 0, 0, 0x1C, 1, 1]), None);
     assert_eq!(intel_version(&[0x11, 4, 0, 0, 0, 0, 0x12, 4, 0, 0, 0, 0, 0x1C, 1, 1]), None);
     assert_eq!(intel_version(&[0x10]), None);
+    // An image type of no bytes.
+    assert_eq!(intel_version(&[0x10, 4, 0, 0, 0, 0, 0x11, 4, 0, 0, 0, 0, 0x12, 4, 0, 0, 0, 0, 0x1C, 0]), None);
 }
 
 fn tlv(variant: u8, sbe_type: u8) -> RomKind {
