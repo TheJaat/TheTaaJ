@@ -8268,6 +8268,45 @@ rustc64-test: iso64 cprogs64 tfstool-rs rustc64
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
 
+# Rust proc-macros on TheTaaJ (k261-macros-2, K261): rustc as a dynamic
+# program (tools/build-rustc-dynamic.sh: `make rustc-dynamic64`, about
+# an hour, 5.4 GB of host-tools/rustc-1.100.0/build-dyn), and the test:
+# rustc compiles a derive into an unsigned proc-macro and loads it into
+# itself through build-code (its manifest's), the program using it runs;
+# without build-code, refused (scripts/procmacro-test.sh). lld for
+# TheTaaJ from `make llvm64`, or PROCMACRO_LLD from another tree. A
+# proc-macro has std inside it (rustc links its std statically unless
+# -C prefer-dynamic), so needs libc.so and libunwind.so only. A 576 MiB
+# disk: rustc 161 MiB, std 114 (rlibs and their metadata), lld 51.
+RUSTC_DYN_DIR  = host-tools/rustc-1.100.0/build-dyn
+RUSTC_DYN      = $(RUSTC_DYN_DIR)/x86_64-unknown-taaj/stage2/bin/rustc
+# std for it: what x.py's stamp lists (the sysroot's directory holds
+# the compiler's own crates too).
+RUSTC_DYN_STAMP = $(RUSTC_DYN_DIR)/x86_64-unknown-linux-gnu/stage1-std/x86_64-unknown-taaj/dist/.libstd-stamp
+RUSTC_DYN_STD  = $(BUILD_DIR)/procmacro/std
+PROCMACRO_LLD ?= $(LLVM_X86_DIR)/bin/lld
+PROCMACRO64_LOG = $(BUILD_DIR)/procmacro64.log
+PROCMACRO_LIB  = $(BUILD_DIR)/procmacro/lib
+.PHONY: rustc-dynamic64
+rustc-dynamic64: libc-shared64 cxx-package64
+	@sh tools/build-rustc.sh
+	@tools/build-rustc-dynamic.sh
+procmacro64-test: TEST_LIBC_PACKAGE = yes
+procmacro64-test: iso64 cprogs64 libc-shared64 tfstool-rs cxx-package64
+	@[ -x $(RUSTC_DYN) ] || { echo "FAIL: no $(RUSTC_DYN) (make rustc-dynamic64)" >&2; exit 1; }
+	@rm -rf $(RUSTC_DYN_STD) && mkdir -p $(PROCMACRO_LIB) $(RUSTC_DYN_STD)
+	@tr '\0' '\n' < $(RUSTC_DYN_STAMP) | sed 's/^[a-z]//' | xargs cp -f -t $(RUSTC_DYN_STD)
+	@cp -f $(C_BIN)/libc.a user/cxx.ld $(C_BIN)/libc.so $(C_BIN)/libc_nonshared.a $(C_BIN)/pic/library_note.o $(CXX_X86_DIR)/shared/libunwind.so $(PROCMACRO_LIB)/
+	@$(LLVM_AR) rcs $(PROCMACRO_LIB)/libunwind.a.new $(CXX_X86_DIR)/obj/unwind/*.o && mv -f $(PROCMACRO_LIB)/libunwind.a.new $(PROCMACRO_LIB)/libunwind.a
+	@for l in m rt pthread util dl; do [ -f $(PROCMACRO_LIB)/lib$$l.a ] || $(LLVM_AR) rc $(PROCMACRO_LIB)/lib$$l.a; done
+	$(call make-test-disk,$(PROCMACRO64_LOG).disk,147456)
+	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBCXX_PKG_X86),libc++)
+	$(call sign-disk-for,$(PROCMACRO64_LOG).disk,rustc=$(RUSTC_DYN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(PROCMACRO64_LOG).disk $(PROCMACRO64_LOG) \
+	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
+	@echo "procmacro64-test passed"
+
 # Every layer: host unit tests, a normal boot (BIOS and UEFI) with its
 # self-tests, the fault boots, and the AArch64 kernel.
 #
