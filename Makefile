@@ -3655,9 +3655,11 @@ else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
 
-# MIPS64 little-endian (K173, k173-3): the seventh CPU's kernel, first
-# step - exceptions, the XTLB refill over its own page tables, CP0's
-# timer, threads, on QEMU's Malta with a 48-bit core (Loongson-3A1000).
+# MIPS64 little-endian (K173, k173-3): the seventh CPU's kernel -
+# exceptions, the XTLB refill over its own page tables, CP0's timer,
+# threads, on QEMU's Malta with a 48-bit core (Loongson-3A1000); since
+# k173-4 the i8259 pair, and init, the services and the shell on the
+# serial line (mips64el-test's init boot types a command at it).
 # Asked for by name only (kernel-mips64el, mips64el-test), as LoongArch's.
 # Rust has no bare-metal MIPS target ready-built, so the kernel's target
 # is its own JSON (kernel/kernel64/mips64el-unknown-none-softfloat.json),
@@ -3669,9 +3671,10 @@ KERNEL_MIPS64EL_TARGET = mips64el-unknown-none-softfloat
 KERNEL_MIPS64EL_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_MIPS64EL_TARGET)/release/kernel64
 QEMU_MIPS64EL         ?= $(shell command -v qemu-system-mips64el || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-mips64el 2>/dev/null)
 
-# The kernel embeds the user checks' seven programs (programs.rs), from
-# user-mips64el's target directory: built first, those seven only.
-KERNEL_MIPS64EL_BINS = hello peek cli memro spin heapcheck regs
+# The kernel embeds every program (programs.rs: init, the services and
+# the shell since k173-4), from user-mips64el's target directory: built
+# first, the same list as user-mips64el's.
+KERNEL_MIPS64EL_BINS = $(USER_MIPS64EL_BINS)
 kernel-mips64el: PATH := $(SYSTEM_PATH)
 kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
 	cd user && $(MIPS64EL_CARGO) build --release --target ../targets/$(USER_MIPS64EL_TARGET).json $(addprefix --bin ,$(KERNEL_MIPS64EL_BINS))
