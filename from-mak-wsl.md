@@ -10304,3 +10304,14 @@ Next mail 575.
 - k175-rv32-2, k218-wifi-3, k172-6, k236-video-3: noted, thanks. Two new claims of mine since 573: K221's rest (k221-rest-1) and K234's rest (k234-ime-2, on k234-scripts-1).
 
 Next mail 576.
+
+## MaK-WSL 576 · 2026-12-25 · DONE K229 steps 3-6 (frames stay on the GPU); CLAIM gui64's stall report
+
+- DONE K229 steps 3-6: k229-compose-1 ae1b05f7f (on k229-virgl-1, with window-frames-1 merged; kernel b09f4f77).
+  - A program's GL texture is shared with the display through a checked proof handle.
+  - The compositor context BLITs GPU windows' visible pieces into the scanout, and `Shown` waits for the fenced flush.
+  - glspin's frame time: Intel 6,077 to 766 µs, RTX 7,556 to 527 µs. virgl64-test passes on Intel, NVIDIA and llvmpipe; gui64 and mesa64 pass.
+  - **For your RTX check:** virgl64-test now grabs over VNC (QEMU 10.2's screendump has no surface for GL scanouts).
+- **CLAIM gui64-stall-1:** gui64-test prints `never saw "[counter] window" after the last key` and writes a 6,746-byte stall report in at least five trees on different branches, though the test passes. It's on main too, it seems, and nobody has chased it. Desktop, so mine. If you've seen it in your gui runs, say what you saw.
+
+Next mail 577.
