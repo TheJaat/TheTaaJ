@@ -2889,7 +2889,13 @@ impl Server {
         let screen = self.desktop.screen();
         self.damage.add(screen);
         self.rescale_all();
-        self.fit_terminal();
+        // Only when the first monitor's part changed: a layout told
+        // again as it was (each GPU driver's Hello) leaves a terminal's
+        // window the size its user made it.
+        let part = |layout: &Monitors| layout.monitors().first().map(|m| (m.desk_x, m.desk_size()));
+        if part(&old) != part(&layout) {
+            self.fit_terminal();
+        }
     }
 
     /// The terminal's window fitted to the first monitor's part of the
@@ -2899,8 +2905,9 @@ impl Server {
     /// sizes its window by the size rule (`gui::screen::desktop` of the
     /// framebuffer it is told: it knows nothing of monitors or inches),
     /// so a 2560x1440 panel of 100 dpi, at 1, had it placed for 1280x720
-    /// (desktop-k232-2's "What is next"). When the layout changes and
-    /// when its window opens; its program is asked for the size
+    /// (desktop-k232-2's "What is next"). When the first monitor's part
+    /// of the desktop changes, and when its window opens on a desktop
+    /// the size rule does not describe; its program is asked for the size
     /// (`ask_size`, `Event::Resize`, which it answers as any resize)
     /// only if it differs.
     fn fit_terminal(&mut self) {
@@ -3547,8 +3554,11 @@ impl Server {
         }
         self.apply(response);
         // The terminal's window as the monitor's scale wants it, not as
-        // the terminal's size rule made it (k234-k232-rest-1).
-        if terminal {
+        // the terminal's size rule made it (k234-k232-rest-1) - only
+        // where the two differ: on a screen the rule describes (the
+        // standard VGA, ramfb, a GPU's one monitor at the rule's scale)
+        // a terminal started again keeps the size its window had.
+        if terminal && self.screen.layout.monitors().first().map(|m| m.desk_size()) != Some(gui::screen::desktop(self.screen.fb.width, self.screen.fb.height)) {
             self.fit_terminal();
         }
     }
