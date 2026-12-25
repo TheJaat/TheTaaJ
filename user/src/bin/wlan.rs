@@ -41,6 +41,15 @@
 //! it to /var/wifi/networks. Each time that table is read (at the start,
 //! or once the ring is unlocked) wlan scans and joins the strongest
 //! network kept that it hears.
+//!
+//! A connection that ends by itself - beacon loss, a deauthentication
+//! the access point really sent (believed only under 802.11w's
+//! protection when the network has it), an SA Query unanswered - is
+//! joined again (k218-wifi-2, `wifi::rejoin`): the same network after
+//! 1, 2, 4 s, then the strongest heard of it and the networks kept,
+//! the waits doubling up to 30 s, until one answers or a leave or
+//! another join is asked. The network's link goes down meanwhile, so
+//! the network service says so, and asks DHCP again when it is back.
 
 #![no_std]
 #![no_main]
@@ -55,6 +64,7 @@ use taaj::nic_service::{self, Address};
 use taaj::wifi_kept::Keeping;
 use taaj::{println, Handle};
 use wifi::keep::Phase as KeptPhase;
+use wifi::rejoin::{Credentials, Event, Rejoin, Secret};
 use wifi::sim::{AccessPoint, Lan, Security, SimRadio};
 use wifi::station::{Failure, Network, Phase, Station};
 use wifi::Mac;
@@ -137,6 +147,16 @@ struct Wlan {
     /// A scan of wlan's own, to join a network kept, under way.
     auto_scan: bool,
     to_keep: Option<ToKeep>,
+    /// Joining again after the link drops (k218-wifi-2): the round's
+    /// policy, and the credentials of a join wlan started itself (asked,
+    /// or a network kept) - the network to join again once connected.
+    rejoin: Rejoin,
+    pending: Option<Credentials>,
+}
+
+/// The networks kept, as the rejoin round takes them.
+fn credentials(known: &[wifi::keep::Known]) -> alloc::vec::Vec<Credentials> {
+    known.iter().map(|known| Credentials { ssid: known.ssid.clone(), secret: Secret::Passphrase(known.passphrase.clone()) }).collect()
 }
 
 fn answer(to: Handle, status: u8, text: &str) {
@@ -195,6 +215,9 @@ impl Wlan {
                     self.joining = false;
                     self.auto_scan = false;
                     self.to_keep = None;
+                    // Left by asking: not joined again by itself.
+                    self.rejoin.left();
+                    self.pending = None;
                     answer(reply, OK, "left\n");
                 }
                 Some(Request::Kept(_)) => answer(reply, OK, &self.kept()),
@@ -207,40 +230,54 @@ impl Wlan {
                         answer(reply, NOT_FOUND, &format!("{ssid} is not kept"));
                     }
                 }
+                // A join asked while the rejoin round is at it: the round
+                // gives way (k218-wifi-2).
+                Some(Request::Join(_) | Request::JoinKeep(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
+                    self.rejoin.left();
+                    self.station.leave();
+                    self.pending = None;
+                    println!("[wlan] joining again stopped: another join was asked");
+                    self.again_later(&message[..n], reply);
+                }
                 Some(_) if self.waiting.is_some() || !self.station.is_settled() => answer(reply, BUSY, "a scan or a join is already running"),
                 Some(Request::Scan(_)) => match self.station.scan(now()) {
                     Ok(()) => self.waiting = Some((Waiting::Scan, reply)),
                     Err(_) => answer(reply, BUSY, "connected: leave the network first to scan"),
                 },
-                Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) | Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => {
-                    let keep = matches!(Request::decode(&message[..n]), Some(Request::JoinKeep(_)));
-                    let name = String::from_utf8_lossy(ssid).into_owned();
-                    let started = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
-                        Err(Failure::NotFound)
-                    } else if taaj::random(&mut [0u8; 1]).is_err() {
-                        // (No random numbers: no join; said, not guessed.)
-                        Err(Failure::NotSupported)
-                    } else {
-                        self.station.join(ssid, passphrase, now())
-                    };
-                    match started {
-                        Ok(()) => {
-                            println!("[wlan] joining {name}");
-                            self.joining = true;
-                            self.auto_scan = false;
-                            self.to_keep = keep.then(|| ToKeep { ssid: ssid.to_vec(), passphrase: passphrase.to_vec() });
-                            self.waiting = Some((Waiting::Join, reply));
-                        }
-                        Err(Failure::Passphrase) => answer(reply, REFUSED, &Failure::Passphrase.describe()),
-                        Err(Failure::NotSupported) => answer(reply, FAILED, "no random numbers from the kernel: nothing is joined"),
-                        Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
-                    }
-                }
+                Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
+                Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
                 None => answer(reply, REFUSED, "not a request of this protocol"),
             }
         }
         // The passphrase, if one came, is not left in this buffer.
         crypto::ct::wipe(&mut message);
+    }
+
+    /// A join asked (Join, JoinKeep): started, or refused at once.
+    fn start_join(&mut self, ssid: &[u8], passphrase: &[u8], keep: bool, reply: Handle) {
+        let name = String::from_utf8_lossy(ssid).into_owned();
+        let started = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
+            Err(Failure::NotFound)
+        } else if taaj::random(&mut [0u8; 1]).is_err() {
+            // (No random numbers: no join; said, not guessed.)
+            Err(Failure::NotSupported)
+        } else {
+            self.station.join(ssid, passphrase, now())
+        };
+        match started {
+            Ok(()) => {
+                println!("[wlan] joining {name}");
+                self.joining = true;
+                self.auto_scan = false;
+                self.rejoin.left();
+                self.pending = Some(Credentials { ssid: ssid.to_vec(), secret: Secret::Passphrase(passphrase.to_vec()) });
+                self.to_keep = keep.then(|| ToKeep { ssid: ssid.to_vec(), passphrase: passphrase.to_vec() });
+                self.waiting = Some((Waiting::Join, reply));
+            }
+            Err(Failure::Passphrase) => answer(reply, REFUSED, &Failure::Passphrase.describe()),
+            Err(Failure::NotSupported) => answer(reply, FAILED, "no random numbers from the kernel: nothing is joined"),
+            Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
+        }
     }
 
     /// A request kept is answered once the station has done it.
@@ -325,6 +362,10 @@ impl Wlan {
     /// unlocked): a scan of wlan's own, if nothing else is under way;
     /// when it ends, the strongest network kept that answered, joined.
     fn join_kept(&mut self) {
+        // (The rejoin round, at work, takes the networks kept itself.)
+        if self.rejoin.is_active() {
+            return;
+        }
         let loads = self.keeping.loads();
         if loads != self.loads_seen {
             // Connected already (joined by hand meanwhile): nothing to
@@ -353,10 +394,52 @@ impl Wlan {
                 Ok(()) => {
                     println!("[wlan] joining {}, a network kept", wifi::station::printable(&known.ssid));
                     self.joining = true;
+                    self.pending = Some(Credentials { ssid: known.ssid.clone(), secret: Secret::Passphrase(known.passphrase.clone()) });
                 }
                 Err(why) => println!("[wlan] {}, a network kept: {}", wifi::station::printable(&known.ssid), why.describe()),
             },
             None => println!("[wlan] none of the {} network{} kept answered the scan", kept.len(), if kept.len() == 1 { "" } else { "s" }),
+        }
+    }
+
+    /// The joins wlan started itself, and the rejoin round (k218-wifi-2):
+    /// a connection made becomes the one to join again; one that ended
+    /// by itself starts the round, which then joins - each step said.
+    fn keep_joined(&mut self) {
+        if self.station.is_connected() {
+            if let Some(credentials) = self.pending.take() {
+                self.rejoin.connected(credentials);
+            }
+        } else if self.station.is_settled() && !self.joining {
+            self.pending = None;
+        }
+        if self.waiting.is_some() || self.auto_scan || self.joining {
+            return;
+        }
+        let kept = credentials(&self.keeping.networks());
+        let Some(event) = self.rejoin.drive(&mut self.station, &kept, now()) else { return };
+        let name = |ssid: &[u8]| wifi::station::printable(ssid);
+        match event {
+            Event::Lost(_) => {
+                let lost = self.rejoin.current().map(|credentials| name(&credentials.ssid)).unwrap_or_default();
+                println!("[wlan] {lost} will be joined again: the first try in {} s", wifi::rejoin::FIRST_WAIT / 1000);
+            }
+            Event::Joining(ssid) => println!("[wlan] joining {} again", name(&ssid)),
+            Event::Scanning => println!("[wlan] scanning for the network lost and the networks kept"),
+            Event::Joined(ssid) => println!("[wlan] {} joined again", name(&ssid)),
+            Event::Failed(ssid, failure) => println!("[wlan] joining {} again failed: {}; trying again later", name(&ssid), failure.map_or(String::from("stopped"), |why| why.describe())),
+        }
+        // (The station's phases from here are said as any join's.)
+        self.was = self.station.phase();
+    }
+
+    /// A request taken again once the station has left: what came, as if
+    /// it came now.
+    fn again_later(&mut self, message: &[u8], reply: Handle) {
+        match Request::decode(message) {
+            Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
+            Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
+            _ => answer(reply, REFUSED, "not a request of this protocol"),
         }
     }
 
@@ -371,7 +454,18 @@ impl Wlan {
         if let Some(why) = self.station.failure() {
             text.push_str(&format!("the last join or connection ended: {}\n", why.describe()));
         }
+        if let Some(round) = self.rejoin.describe(now()) {
+            text.push_str(&round);
+        }
+        if self.station.is_connected() {
+            text.push_str(if self.station.is_protected() {
+                "management frames protected (802.11w): deauthentications are believed only sealed or under BIP\n"
+            } else {
+                "management frames not protected: the network does not offer 802.11w\n"
+            });
+        }
         text.push_str(&format!("frames: {} sent and {} received under CCMP, {} dropped\n", counters.sealed, counters.opened, counters.dropped));
+        text.push_str(&format!("management frames: {} forged or replayed dropped, {} SA queries\n", counters.forged, counters.sa_queries));
         text
     }
 }
@@ -395,6 +489,7 @@ impl nic_service::Card for Wlan {
         self.answer_waiting();
         self.say_changes();
         self.join_kept();
+        self.keep_joined();
         while let Some(frame) = self.station.take_ethernet() {
             pass(Some(&frame), false);
         }
@@ -449,6 +544,6 @@ fn main() -> i64 {
     radio.add(ap3);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
-    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None };
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }

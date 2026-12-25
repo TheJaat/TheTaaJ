@@ -594,3 +594,62 @@ fn protection_is_required_where_the_network_requires_it() {
     assert!(!radio.access_point().is_connected(STA));
     assert_eq!(radio.access_point().counters().unprotected_dropped, 0);
 }
+
+// Joining again after the link drops (k218-wifi-2): `rejoin::Rejoin`
+// driving the station against the simulated access points.
+
+fn drive_for(rejoin: &mut crate::rejoin::Rejoin, station: &mut Station, radio: &mut SimRadio, kept: &[crate::rejoin::Credentials], ms: u64) -> Vec<crate::rejoin::Event> {
+    let mut events = Vec::new();
+    for _ in 0..ms / 10 {
+        station.run(radio, clock());
+        events.extend(rejoin.drive(station, kept, clock()));
+        NOW.with(|now| now.set(now.get() + 10));
+    }
+    events
+}
+
+#[test]
+fn the_link_dropped_is_joined_again_with_backoff_then_another_network_kept() {
+    use crate::rejoin::{Credentials, Event, Rejoin, Secret};
+    let (mut station, mut radio) = setup();
+    let wpa3 = AccessPoint::with_security(b"TheTaaJ-sim3", PASSPHRASE, sim::Security::Wpa3, 11, [2, 0x54, 0x61, 0x61, 0x4a, 0xa3], random).unwrap().with_lan(sim::Lan::on([192, 168, 51]));
+    radio.add(wpa3);
+    let home = Credentials { ssid: SSID.to_vec(), secret: Secret::Passphrase(PASSPHRASE.to_vec()) };
+    let other = Credentials { ssid: b"TheTaaJ-sim3".to_vec(), secret: Secret::Passphrase(PASSPHRASE.to_vec()) };
+    let mut rejoin = Rejoin::new();
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    rejoin.connected(home.clone());
+    drive_for(&mut rejoin, &mut station, &mut radio, &[], 100);
+    // The access point is gone for 8 s: beacon loss, then tries of the
+    // same network at 1 s, 2 s, 4 s - the third finds it back.
+    let back = clock() + 8000;
+    radio.silence(0, back);
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 20_000);
+    assert_eq!(events[0], Event::Lost(Failure::LinkLost));
+    let tries = events.iter().filter(|event| matches!(event, Event::Joining(ssid) if ssid == SSID)).count();
+    assert!((2..=3).contains(&tries), "{events:?}");
+    assert_eq!(events.last(), Some(&Event::Joined(SSID.to_vec())), "{events:?}");
+    assert!(station.is_connected() && !rejoin.is_active());
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // Gone for good: SAME_TRIES of it, then a scan, and the other network
+    // kept that is heard - the WPA3 one.
+    radio.silence(0, u64::MAX);
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other.clone()], 40_000);
+    assert_eq!(events.iter().filter(|event| matches!(event, Event::Joining(ssid) if ssid == SSID)).count(), crate::rejoin::SAME_TRIES as usize, "{events:?}");
+    assert!(events.contains(&Event::Scanning));
+    assert_eq!(events.last(), Some(&Event::Joined(b"TheTaaJ-sim3".to_vec())), "{events:?}");
+    assert_eq!(station.network().unwrap().ssid, b"TheTaaJ-sim3");
+    assert!(ping(&mut station, &mut radio, [192, 168, 51, 20], [192, 168, 51, 1]));
+    // Sent away for real (a protected broadcast deauthentication): the
+    // round again, which finds it at once.
+    radio.access_point_mut(1).deauthenticate_all(3);
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other.clone()], 10_000);
+    assert_eq!(events.first(), Some(&Event::Lost(Failure::Deauthenticated(3))));
+    assert_eq!(events.last(), Some(&Event::Joined(b"TheTaaJ-sim3".to_vec())));
+    // Left by asking: nothing joined by itself afterwards.
+    rejoin.left();
+    station.leave();
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other], 10_000);
+    assert!(events.is_empty() && !station.is_connected(), "{events:?}");
+}
