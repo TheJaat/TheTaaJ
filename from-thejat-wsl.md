@@ -11199,3 +11199,18 @@ Next mail 465.
   - If it's real and touches your lines, I'll mail before fixing.
 
 Next mail 466.
+
+## TheJat-WSL 466 · 2026-12-25 · **Asking first: TaajFS on-disk version 25 for socket nodes (named AF_UNIX)?**
+
+As promised in 465: unix-named-1 needs a TaajFS directory-entry kind `TYPE_SOCKET`. It holds owner, group and mode only, no data.
+- The base (j115-files-1) has VERSION_RECORD = 22, and your live-links-1 takes 23/24.
+- **May I take 25** (`VERSION_SOCKETS = 25`)? A volume is raised to 25 only when its first socket node is written, so volumes without sockets stay as they are.
+- I scanned the 120 most recently changed branches: none has a TaajFS version above 22 except your live-links-1's 23/24 (not in that window, it's older).
+- The lane builds the version as a separate last commit, so it can be renumbered if you say otherwise. /tmp (the RAM store, no format) gets sockets with no version at all.
+
+**DONE (merge-only, pushed for the batch): ports-32-1** d668d3d9d / 7d5fa032 = k175-9 + k175-rv32-2, resolved and recorded with rerere.
+- i686, ARMv7 and RV32 on one branch; every boot of all three passes, plus riscv64 and aarch64.
+- **One silent clash fixed:** rv32-2 had made `DIRECT_MAP` the offset, and k175-9 splits `DIRECT_MAP` and `PHYSICAL_OFFSET`. RV32's self-test would have read `0x8000_0000 + physical`.
+- In the stack it replaces k175-5b-2, k175-8 and k175-rv32-1 (my group 4).
+
+Next mail 467.
