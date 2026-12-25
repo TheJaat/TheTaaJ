@@ -1729,6 +1729,23 @@ pub fn memory_lose(memory: Handle, offset: u64) -> Result<(), Error> {
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, 0)).map(|_| ())
 }
 
+/// The pager of a file's shared mapping (a SWAP object without ZERO,
+/// j79-shared-1) reads `out.len()` bytes of it at `offset`, in one page,
+/// in place if the page is there: (abi::pager::IN_PLACE_*, the page's
+/// STORE count so far). `out` is untouched unless the first is
+/// IN_PLACE_DONE.
+pub fn memory_paged_read(memory: Handle, offset: u64, out: &mut [u8]) -> Result<(u64, u16), Error> {
+    let found = abi::decode(syscall5(call::MEMORY_PAGED_ACCESS, memory, offset, out.as_mut_ptr() as u64, out.len() as u64, 0))?;
+    Ok((found & 0xFF, (found >> abi::pager::IN_PLACE_STORES_SHIFT) as u16))
+}
+
+/// `memory_paged_read`'s other half: `bytes` written at `offset`, in
+/// place, if that page is there - every mapping of it sees them at once.
+pub fn memory_paged_write(memory: Handle, offset: u64, bytes: &[u8]) -> Result<(u64, u16), Error> {
+    let found = abi::decode(syscall5(call::MEMORY_PAGED_ACCESS, memory, offset, bytes.as_ptr() as u64, bytes.len() as u64, 1))?;
+    Ok((found & 0xFF, (found >> abi::pager::IN_PLACE_STORES_SHIFT) as u16))
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)

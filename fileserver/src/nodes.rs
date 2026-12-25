@@ -117,6 +117,10 @@ pub struct MapTarget {
     /// Asked with protocol::MAP_PAGED (J29 part 2): a paged object is
     /// welcome - and the length may be more than MAP_MAX.
     pub paged: bool,
+    /// MAP_SHARE (j79-shared-1): the file's shared object.
+    pub share: bool,
+    /// MAP_SHARE_WRITE: it may be mapped writable (the channel may write).
+    pub write: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -684,14 +688,24 @@ impl Nodes {
         let (Some(length), Some(flags)) = (length, flags) else {
             return Err(Status::BadRequest);
         };
-        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !(protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0 {
+        let known = protocol::MAP_PROGRAM | protocol::MAP_PAGED | protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE;
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !known != 0 {
+            return Err(Status::BadRequest);
+        }
+        // Shared (j79-shared-1): alone, or with MAP_SHARE_WRITE.
+        let share = flags & protocol::MAP_SHARE != 0;
+        let write = flags & protocol::MAP_SHARE_WRITE != 0;
+        if (write && !share) || (share && flags & (protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0) {
             return Err(Status::BadRequest);
         }
         let paged = flags & protocol::MAP_PAGED != 0;
-        if length > if paged { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
+        if length > if paged || share { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
             return Err(Status::TooBig);
         }
-        let (path, _) = self.resolve(id, request.name)?;
+        let (path, access) = self.resolve(id, request.name)?;
+        if write && access == Access::ReadOnly {
+            return Err(Status::ReadOnly);
+        }
         let size = match store.stat(&path)? {
             (Kind::File, size) => size,
             (Kind::Directory, _) => return Err(Status::IsDirectory),
@@ -702,7 +716,7 @@ impl Nodes {
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged, share, write })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -1275,7 +1289,7 @@ mod tests {
         assert_eq!(flagged(&nodes, &mut store, &protocol::MAP_PROGRAM.to_le_bytes()), Ok(true));
         assert_eq!(flagged(&nodes, &mut store, &0u64.to_le_bytes()), Ok(false));
         assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().program, "8 bytes: no flags");
-        assert_eq!(flagged(&nodes, &mut store, &4u64.to_le_bytes()), bad, "an unknown flag");
+        assert_eq!(flagged(&nodes, &mut store, &16u64.to_le_bytes()), bad, "an unknown flag");
         assert_eq!(flagged(&nodes, &mut store, &(1u64 << 63 | 1).to_le_bytes()), bad, "an unknown flag beside MAP_PROGRAM");
         assert_eq!(flagged(&nodes, &mut store, &[1, 0, 0, 0]), bad, "12 bytes");
         assert_eq!(flagged(&nodes, &mut store, &[0; 16]), bad, "24 bytes");
@@ -1296,6 +1310,27 @@ mod tests {
         assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX + 1, both), Err(Status::TooBig as u8));
         assert_eq!(paged(&nodes, &mut store, protocol::MAP_MAX + 1, protocol::MAP_PROGRAM), Err(Status::TooBig as u8), "not paged: MAP_MAX");
         assert_eq!(paged(&nodes, &mut store, 4096, 0), Ok((false, false, 4096)));
+        // MAP_SHARE (j79-shared-1): alone or with MAP_SHARE_WRITE, never
+        // with the others; up to PAGED_MAX; writable only on a channel
+        // that may write.
+        fn shared(nodes: &Nodes, store: &mut impl Store, id: NodeId, length: u64, flags: u64) -> Result<(bool, bool), u8> {
+            let mut data = [0u8; 16];
+            data[..8].copy_from_slice(&length.to_le_bytes());
+            data[8..].copy_from_slice(&flags.to_le_bytes());
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, id, &message[..n], &mut reply).map(|target| (target.share, target.write)).map_err(|_| reply[0])
+        }
+        let write = protocol::MAP_SHARE | protocol::MAP_SHARE_WRITE;
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE), Ok((true, false)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, protocol::PAGED_MAX, write), Ok((true, true)));
+        assert_eq!(shared(&nodes, &mut store, ROOT, protocol::PAGED_MAX + 1, write), Err(Status::TooBig as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE_WRITE), Err(Status::BadRequest as u8), "write without share");
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE | protocol::MAP_PAGED), Err(Status::BadRequest as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT, 4096, protocol::MAP_SHARE | protocol::MAP_PROGRAM), Err(Status::BadRequest as u8));
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, write), Err(Status::ReadOnly as u8), "a channel that only reads");
+        assert_eq!(shared(&nodes, &mut store, ROOT_READ_ONLY, 4096, protocol::MAP_SHARE), Ok((true, false)));
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));

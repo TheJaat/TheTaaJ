@@ -921,6 +921,51 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
 }
 
+/// `__taaj_file_share(fd, offset, length, writable, object, file_bytes)`
+/// (for mmap.c, j79-shared-1): the file `fd` names mapped shared - the
+/// file service's one object of the file for every program mapping it
+/// so (protocol::MAP_SHARE), from the file's start: the mapping is at
+/// `offset` inside it, `length` bytes. Writable if `writable`, which `fd`
+/// must be open for. The service holds the object while `fd`'s open file
+/// is open: the caller keeps a descriptor of it for as long as the
+/// mapping lives. 0 with the handle in `*object` and how many of the
+/// mapping's bytes are the file's in `*file_bytes`; -1 if there is none
+/// to have (not a file, a store that keeps no such objects, the room
+/// full): the caller copies, as before; or an errno, more than 0: EACCES
+/// for a descriptor not open for reading, or for writing when
+/// `writable`.
+///
+/// # Safety
+/// `object` and `file_bytes` must be valid for a write each.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_file_share(fd: c_int, offset: i64, length: u64, writable: c_int, object: *mut u64, file_bytes: *mut u64) -> c_int {
+    if object.is_null() || file_bytes.is_null() {
+        return -1;
+    }
+    let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
+    let Ok(offset) = u64::try_from(offset) else { return -1 };
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
+        return -1;
+    }
+    let file = file.lock();
+    if !file.reads() || (writable != 0 && !file.writes()) {
+        return EACCES;
+    }
+    let flags = taaj::files::MAP_SHARE | if writable != 0 { taaj::files::MAP_SHARE_WRITE } else { 0 };
+    match file.file.map_flags(offset, length, flags) {
+        Ok((handle, bytes)) => {
+            // SAFETY: the caller's promise; neither is null.
+            unsafe {
+                object.write(handle);
+                file_bytes.write(bytes);
+            }
+            0
+        }
+        Err(FileError::Refused(taaj::files::Status::ReadOnly)) => EACCES,
+        Err(_) => -1,
+    }
+}
+
 /// `__taaj_file_read_into(fd, object, got)` (for mmap.c,
 /// rustc-startup-1): the file `fd` reads, from its start, into the
 /// memory object `object` at the same offsets - in pieces of

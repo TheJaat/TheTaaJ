@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
-pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
+pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, MAP_SHARE, MAP_SHARE_WRITE, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::here::Line;

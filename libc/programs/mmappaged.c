@@ -7,6 +7,11 @@
  * alone - not in the file, not in the read-only one. Then the file is
  * written over while it is mapped: the mappings keep the bytes they had
  * (the service holds the old version), and a new mapping has the new.
+ * Last, the file mapped shared (j79-shared-1): writable through one
+ * descriptor, read-only through another - one set of pages, a write
+ * through the one seen in the other and by pread, a pwrite seen in both,
+ * and after munmap the file keeps what was written; the file service
+ * says how many of its pages it read.
  *
  *   mmappaged FILE
  */
@@ -90,9 +95,40 @@ int main(int argc, char **argv)
     munmap(again, (size_t)size);
     munmap(own, (size_t)size);
     munmap(shared, (size_t)size);
-    close(fd);
-    unlink(name);
     printf("mmappaged: %ld of %ld pages compared, a private write kept to its mapping, the file written while mapped: %ld wrong\n",
            compared, pages, wrong);
-    return wrong != 0;
+
+    /* Shared (j79-shared-1): pages far apart, through two mappings. */
+    long shared_wrong = 0, touched = 0;
+    int reader = open(name, O_RDONLY);
+    char *writes = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *reads = reader >= 0 ? mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, reader, 0) : MAP_FAILED;
+    if (writes == MAP_FAILED || reads == MAP_FAILED) {
+        printf("mmappaged: %s not mapped shared\n", name);
+        return 1;
+    }
+    for (long n = 3; n < pages; n += 97) {
+        unsigned char was = (unsigned char)reads[n * page + 11], now = (unsigned char)(was ^ 0x33), seen = 0;
+        writes[n * page + 11] = (char)now;
+        if ((unsigned char)reads[n * page + 11] != now || pread(reader, &seen, 1, (off_t)n * page + 11) != 1 || seen != now)
+            shared_wrong++;
+        touched++;
+    }
+    unsigned char put = 0xa5;
+    if (pwrite(fd, &put, 1, 5 * page + 1) != 1 || (unsigned char)writes[5 * page + 1] != put || (unsigned char)reads[5 * page + 1] != put)
+        shared_wrong++;
+    writes[7 * page + 2] = 'S';
+    munmap(writes, (size_t)size);
+    munmap(reads, (size_t)size);
+    close(reader);
+    close(fd);
+    unsigned char kept = 0;
+    fd = open(name, O_RDONLY);
+    if (fd < 0 || pread(fd, &kept, 1, 7 * page + 2) != 1 || kept != 'S')
+        shared_wrong++;
+    close(fd);
+    unlink(name);
+    printf("mmappaged: shared: %ld pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: %ld wrong\n",
+           touched, shared_wrong);
+    return wrong != 0 || shared_wrong != 0;
 }

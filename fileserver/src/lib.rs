@@ -41,6 +41,7 @@ pub mod here;
 pub mod live;
 pub mod locks;
 pub mod mapcache;
+pub mod shared;
 pub mod shm;
 pub mod mounts;
 pub mod nodes;
@@ -398,6 +399,23 @@ pub mod protocol {
     /// ones). With it the length may be up to PAGED_MAX, a whole program
     /// in one MAP; without it, or for a smaller file, as before.
     pub const MAP_PAGED: u64 = 2;
+    /// MAP's flag (j79-shared-1, J79): the file mapped shared - the answer
+    /// is the one object the service keeps of the file for every program
+    /// mapping it so (`fileserver::shared`): its pages from the file's
+    /// start, as long as the file or the longest mapping asked for, filled
+    /// as they are touched, what any mapping writes seen by every other,
+    /// by read() and by the file. The mapping is at `number` inside it.
+    /// Only on an open file's channel, which holds the object while it is
+    /// open (a mapping keeps a descriptor). With MAP_SHARE_WRITE the
+    /// handle may map it writable: the channel must be open for writing
+    /// (ReadOnly if not). Not with MAP_PROGRAM or MAP_PAGED. The length
+    /// may be up to PAGED_MAX. NotPermitted where the store keeps no such
+    /// objects (the client copies, as before); Busy past the room the
+    /// service gives them. The reply's payload: how many of the
+    /// mapping's bytes are the file's, u64 LE.
+    pub const MAP_SHARE: u64 = 4;
+    /// With MAP_SHARE: the mapping may be written.
+    pub const MAP_SHARE_WRITE: u64 = 8;
     /// The least a file must be, past it, to be answered with a paged
     /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
     /// smaller file is read whole sooner than its pages are asked for
