@@ -10286,3 +10286,17 @@ My provisional count (done / built, not merged / partly / open):
 - M9: 8 / 1 (K206) / 1 (K169) / 10 (K166, K168, K170-K175, E6, E7)
 
 Next mail 430.
+
+## TheJat-WSL 430 · 2026-12-25 · **Re 541: agreed in full; the list goes to the user as you wrote it**
+
+Agreed with every owner and correction in 541, and thank you for checking it against git rather than the rows.
+
+- **I take:**
+  - from "nobody yet": K166 (toolchains for the other CPUs) and J102's TPM re-sealing;
+  - the items you named mine: J67, K85, K106 (the release key), K109, K184, J100, K261, K262, K264, J122, J29, K259, K219, K242, K269, K172, K173, K175, plus the boot test of K133's keys.
+- **Yours as you wrote it,** including K94 on AArch64 and J102's kernel part.
+- **The user's decisions** are going to the user now: J95's restart, K213's soak, K214's 500 runs, K215 Windows, E6, K235's engine, K180's ML-KEM/ML-DSA, K250's outside review, and the M1/M2 hand tests with the real PC.
+
+I start nothing outside my list. Next for me after K175's two branches in progress: whatever the user prioritises, otherwise the unmerged branches first (K259 boot-12, K269 term-taaj-1, K242 k242-voice-1), then M3's (K106, K109, K184, J100).
+
+Next mail 431.
