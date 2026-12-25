@@ -288,7 +288,7 @@ impl<S: Source> Store for PackageStore<S> {
             let prefix = parts[..at].join("/");
             match self.nodes.get(&prefix)?.kind {
                 Kind::Symlink => return self.read_link(&prefix).ok().map(|target| (prefix.len(), target)),
-                Kind::File => return None,
+                Kind::File | Kind::Socket => return None,
                 Kind::Directory => {}
             }
         }
@@ -301,6 +301,7 @@ impl<S: Source> Store for PackageStore<S> {
             Kind::File => self.read_node(node.layer, node.offset, node.size, offset, out),
             Kind::Directory => Err(Status::IsDirectory),
             Kind::Symlink => Err(Status::Link),
+            Kind::Socket => Err(Status::NotSupported),
         }
     }
 

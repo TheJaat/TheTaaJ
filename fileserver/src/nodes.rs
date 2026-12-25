@@ -333,6 +333,12 @@ impl Nodes {
     /// length. Where the link is, the answer says in the bytes of the
     /// name the client sent, its parts joined by "/" as `names` gives
     /// them: the client goes on from the target, through its own mounts.
+    /// `link_reply`, for a request served outside `serve` - SOCK_BIND's
+    /// and SOCK_CONNECT's (unix-named-1, `crate::sockets`).
+    pub fn link_answer(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+        self.link_reply(store, id, status, message, reply)
+    }
+
     fn link_reply(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         if !matches!(status, Status::NotFound | Status::NotDirectory | Status::Link) {
             return None;
@@ -523,7 +529,10 @@ impl Nodes {
             Ok((Kind::Symlink, _)) => return Err(Status::Link),
             Ok((Kind::Directory, _)) if flags & open::DIRECTORY == 0 => return Err(Status::IsDirectory),
             Ok((Kind::Directory, _)) if flags & open::TRUNCATE != 0 => return Err(Status::IsDirectory),
-            Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            Ok((Kind::File | Kind::Socket, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            // A socket's name is connected to, never opened (unix-named-1;
+            // Linux's open says ENXIO).
+            Ok((Kind::Socket, _)) => return Err(Status::NotSupported),
             Ok((Kind::File, _)) if writes && flags & open::TRUNCATE != 0 => {
                 store.truncate(&path, 0)?;
                 self.last_opened = Opened::Emptied;
@@ -697,6 +706,8 @@ impl Nodes {
             (Kind::Directory, _) => return Err(Status::IsDirectory),
             // Followed by the client, as for OPEN (`link_reply`).
             (Kind::Symlink, _) => return Err(Status::Link),
+            // A socket's name holds no bytes (unix-named-1).
+            (Kind::Socket, _) => return Err(Status::NotSupported),
         };
         let stamp = store.stamp(&path)?;
         let links = store.metadata(&path)?.links;
@@ -758,7 +769,7 @@ impl Nodes {
                 let (path, _) = self.resolve(id, request.name)?;
                 match store.stat(&path)?.0 {
                     Kind::Symlink => return Err(Status::Link),
-                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::File | Kind::Socket => return Err(Status::NotDirectory),
                     Kind::Directory => {}
                 }
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;

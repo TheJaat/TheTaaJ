@@ -680,9 +680,35 @@ A shared memory object's name removed (J59, POSIX shm_unlink): the name is free 
 
 Handles, in order: answer.
 
+## SockBind (request 117)
+
+A named AF_UNIX socket's name made (unix-named-1, POSIX bind on a path): `name` becomes a socket node - kind 3 in a Described and a listing, holding nothing - where the channel may make a file, as Open with CREATE would (ReadOnly, NotFound; Exists for any name there, socket or not: C's EADDRINUSE). `number` the socket's type, 1 SOCK_STREAM or 5 SOCK_SEQPACKET; `data` its mode (u32 LE) and the binder's pid (u32 LE). After the answer channel, `port`: an end of a channel whose other end the binder keeps - the listener's port, which the service keeps in memory only, for as long as the node is there (a Remove lets go of it; a Rename moves it) and the binder holds its end, and to which it sends nothing but SockConnect's connections. NotSupported where the store has no socket nodes; Full past the service's table of ports.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 117 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, port.
+
+## SockConnect (request 118)
+
+A connection to the named socket `name` (unix-named-1, POSIX connect on a path): the channel must reach the node and may write it, as opening it to write would need (NotFound, ReadOnly: C's ENOENT, EACCES). `number` the type, as SockBind's; `data` the connector's pid (u32 LE). After the answer channel, `connection`: the connector's end of a channel it made, which the service sends on to the listener's port - one message, the byte 67 ('C') and the connector's pid (u32 LE), and the end as its one handle - and keeps nothing of. Answered Ok and the listener's pid (u32 LE). Refused (31, ECONNREFUSED) for a node that is no socket, or whose listener is gone or was bound before the service started; WrongType (32, EPROTOTYPE) for a listener of another type; WouldBlock if the port's queue is full. A pid is what the program's library said, never proof.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 118 |
+| 1 | name | text16 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer, connection.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
+What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -700,7 +726,7 @@ What Write, WriteWhole, WriteFrom, ReadInto and ReadIntoAt are answered: the new
 
 ## Described (a reply)
 
-What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
+What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link, 3 socket (unix-named-1); the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
 
 | Byte | Field | Type |
 |---|---|---|

@@ -61,6 +61,9 @@ impl<F: FnMut() -> bool> Store for LostStore<F> {
     fn symlink(&mut self, _: &str, _: &[u8]) -> Result<(), Status> {
         Err(self.refused)
     }
+    fn make_socket(&mut self, _: &str, _: u16) -> Result<(), Status> {
+        Err(self.refused)
+    }
     fn read_link(&mut self, _: &str) -> Result<alloc::vec::Vec<u8>, Status> {
         Err(self.refused)
     }

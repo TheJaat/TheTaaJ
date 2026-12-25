@@ -445,6 +445,10 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // wait that would never end.
         FileError::Refused(No::WouldBlock) => crate::errno::EAGAIN,
         FileError::Refused(No::Deadlock) => crate::errno::EDEADLK,
+        // A named socket (unix-named-1): nobody listens there; another
+        // type does.
+        FileError::Refused(No::Refused) => crate::errno::ECONNREFUSED,
+        FileError::Refused(No::WrongType) => crate::errno::EPROTOTYPE,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,

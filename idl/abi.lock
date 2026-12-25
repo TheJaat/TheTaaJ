@@ -755,3 +755,5 @@ keyring 10 Answer reply status:u8 data:bytes
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
+files 3 SockBind 117 name:text16 number:u64 data:bytes &answer &port
+files 3 SockConnect 118 name:text16 number:u64 data:bytes &answer &connection

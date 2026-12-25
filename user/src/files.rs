@@ -63,6 +63,7 @@ pub use fileserver::path;
 pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
+pub use fileserver::protocol::{SOCK_CONNECTION, SOCK_CONNECTION_BYTES, SOCK_TYPE_SEQPACKET, SOCK_TYPE_STREAM};
 use fileserver::here::Line;
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
@@ -786,9 +787,15 @@ impl Files {
 
     /// The same, and where it was answered (as `call_reaching`).
     fn with_channel_reaching(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>, String), FileError> {
+        self.with_made_channel(op, name, number, data, crate::channel_create)
+    }
+
+    /// `with_channel_reaching`, the channel made by `make` (unix-named-1:
+    /// a stream channel for a SOCK_STREAM connection).
+    fn with_made_channel(&self, op: u8, name: &str, number: u64, data: &[u8], make: fn() -> Result<(Handle, Handle), crate::Error>) -> Result<(Handle, Vec<u8>, String), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
-            let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
+            let (ours, theirs) = make().map_err(FileError::Unreachable)?;
             let mut reply = MessageBuffer::zeroed();
             let (channel, sent, _) = self.route_for(op, number, &name);
             match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
@@ -1309,6 +1316,37 @@ impl Files {
         exchange(self.requests, self.patience, Request::new(protocol::SHM_UNLINK, name, 0), &[], &mut reply).map(|_| ())
     }
 
+    /// A named AF_UNIX socket bound at `path` (unix-named-1, SOCK_BIND):
+    /// its node made, where this program's channel may make a file, and
+    /// the listener's port given to the service. `kind` is
+    /// protocol::SOCK_TYPE_STREAM or SOCK_TYPE_SEQPACKET, `mode` the
+    /// node's permission bits, `pid` this program's (said to whoever
+    /// connects, as a claim). Returns this end of the port: each
+    /// connection comes on it as a SOCK_CONNECTION message bringing the
+    /// connector's end. Exists for a name in use; NotSupported where the
+    /// store has no socket nodes. A symbolic link as the last name is
+    /// not followed (Exists, as Linux's EADDRINUSE).
+    pub fn sock_bind(&self, path: &str, kind: u64, mode: u32, pid: u32) -> Result<Handle, FileError> {
+        let mut data = [0u8; 8];
+        data[..4].copy_from_slice(&mode.to_le_bytes());
+        data[4..].copy_from_slice(&pid.to_le_bytes());
+        self.with_made_channel(protocol::SOCK_BIND, path, kind, &data, crate::channel_create).map(|(port, _, _)| port)
+    }
+
+    /// A connection to the named socket at `path` (unix-named-1,
+    /// SOCK_CONNECT), if this program's channel may write that node:
+    /// this end of a new channel - a stream channel if `stream`, plain
+    /// otherwise - whose other end the listener's port is given, and the
+    /// listener's pid as its library said it. Refused for no listener
+    /// there (ECONNREFUSED), WrongType for another type, WouldBlock if
+    /// its queue is full. Symbolic links on the way are followed.
+    pub fn sock_connect(&self, path: &str, kind: u64, pid: u32, stream: bool) -> Result<(Handle, u32), FileError> {
+        let make = if stream { crate::channel_create_stream } else { crate::channel_create };
+        let (ours, reply, _) = self.with_made_channel(protocol::SOCK_CONNECT, path, kind, &pid.to_le_bytes(), make)?;
+        let listener = reply.get(..4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        Ok((ours, listener))
+    }
+
     /// How big the volume `path` is on is, and how much room is left
     /// (K227). NotSupported where the service cannot say (files in
     /// memory, /proc).
@@ -1601,6 +1639,7 @@ impl Files {
             (Kind::File, size) => Ok(size),
             (Kind::Directory, _) => Err(FileError::Refused(Status::IsDirectory)),
             (Kind::Symlink, _) => Err(FileError::Refused(Status::Link)),
+            (Kind::Socket, _) => Err(FileError::Refused(Status::NotSupported)),
         }
     }
 

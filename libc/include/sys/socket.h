@@ -45,7 +45,7 @@ struct sockaddr_storage {
 };
 
 #define AF_UNSPEC 0
-#define AF_UNIX 1      /* socketpair, and unnamed sockets (k264-4): names in the file system are not here (bind, connect: EOPNOTSUPP) */
+#define AF_UNIX 1      /* socketpair (k264-4), and names in the file system (unix-named-1): SOCK_STREAM and SOCK_SEQPACKET - not SOCK_DGRAM names, nor abstract ones (EOPNOTSUPP) */
 #define AF_LOCAL AF_UNIX
 #define AF_INET 2      /* IPv4 */
 #define AF_INET6 10    /* IPv6 (K36) */
@@ -59,7 +59,7 @@ struct sockaddr_storage {
  * there is. */
 #define SOCK_RAW 3
 #define SOCK_RDM 4
-#define SOCK_SEQPACKET 5
+#define SOCK_SEQPACKET 5 /* AF_UNIX's (unix-named-1): records */
 /* Or'd into socket()'s type: what would wait fails with EAGAIN; the
  * descriptor is closed in a program this one starts. */
 #define SOCK_NONBLOCK 04000
@@ -103,6 +103,17 @@ struct sockaddr_storage {
 #define SO_KEEPALIVE 9
 #define SO_RCVTIMEO 20
 #define SO_SNDTIMEO 21
+
+/* An AF_UNIX socket's peer (unix-named-1): getsockopt fills a struct
+ * ucred. The pid is what the peer's library said - the kernel does not
+ * say who sent a message, so it is a claim, never proof; uid and gid
+ * are 0, as getuid says of every program. */
+#define SO_PEERCRED 17
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
 
 /* listen's longest backlog. */
 #define SOMAXCONN 128

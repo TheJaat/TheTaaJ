@@ -872,6 +872,7 @@ impl Shell {
             match files.stat(&path) {
                 Ok((Kind::File | Kind::Symlink, _)) => {}
                 Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
+                Ok((Kind::Socket, _)) => return Err(alloc::format!("{name}: is a socket")),
                 Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
             }
             supply = Some(Supply::File(path));
@@ -1209,7 +1210,7 @@ impl Shell {
                 *self.directory.borrow_mut() = wanted;
                 Ok(())
             }
-            Ok((Kind::File | Kind::Symlink, _)) => Err(String::from("not a directory")),
+            Ok((Kind::File | Kind::Symlink | Kind::Socket, _)) => Err(String::from("not a directory")),
             Err(error) => Err(String::from(error.describe())),
         }
     }
@@ -4793,7 +4794,7 @@ impl Shell {
         match files.stat(&path).ok()? {
             (Kind::Directory, _) => Some(sh::Kind::Directory),
             (Kind::File, size) => Some(sh::Kind::File { size }),
-            (Kind::Symlink, _) => None,
+            (Kind::Symlink | Kind::Socket, _) => None,
         }
     }
 
@@ -4813,7 +4814,7 @@ impl Shell {
         let files = self.look.as_ref().or(self.files.as_ref())?.impatient(PATH_PATIENCE);
         match files.stat(&path) {
             Ok((Kind::Directory, _)) => Some(lineedit::PathKind::Directory),
-            Ok((Kind::File | Kind::Symlink, _)) => Some(lineedit::PathKind::File),
+            Ok((Kind::File | Kind::Symlink | Kind::Socket, _)) => Some(lineedit::PathKind::File),
             Err(FileError::Refused(taaj::files::Status::NotFound | taaj::files::Status::NotDirectory)) => Some(lineedit::PathKind::Missing),
             Err(FileError::Unreachable(taaj::Error::TimedOut)) => {
                 self.paths_off.set(true);
@@ -4833,6 +4834,7 @@ impl Shell {
             Ok((Kind::File | Kind::Symlink, size)) if size <= SCRIPT_MAX => {}
             Ok((Kind::File | Kind::Symlink, _)) => return Err(alloc::format!("longer than {} KiB", SCRIPT_MAX / 1024)),
             Ok((Kind::Directory, _)) => return Err(String::from("is a directory")),
+            Ok((Kind::Socket, _)) => return Err(String::from("is a socket")),
             Err(error) => return Err(String::from(error.describe())),
         }
         let mut script = Vec::new();

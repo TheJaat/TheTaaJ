@@ -874,7 +874,7 @@ impl System for TheTaaJ {
         crate::descriptors::with(|state| match state.files()?.stat(&crate::sh::outside(path)).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),
             (taaj::files::Kind::File, size) => Some(Kind::File { size }),
-            (taaj::files::Kind::Symlink, _) => None,
+            (taaj::files::Kind::Symlink | taaj::files::Kind::Socket, _) => None,
         })
     }
 

@@ -143,6 +143,7 @@ fn describe(path: &str, device: u64, found: &Metadata) -> Stat {
                 Kind::File => S_IFREG,
                 Kind::Directory => S_IFDIR,
                 Kind::Symlink => S_IFLNK,
+                Kind::Socket => S_IFSOCK,
             },
         st_uid: meta.owner,
         st_gid: meta.group,
@@ -467,6 +468,7 @@ pub extern "C" fn umask(_mask: c_uint) -> c_uint {
 pub(crate) const DT_DIR: u8 = 4;
 pub(crate) const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
+const DT_SOCK: u8 = 12;
 
 /// dirent.h's `struct dirent`.
 #[repr(C)]
@@ -547,6 +549,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
                 let kind = match kind {
                     Kind::Directory => DT_DIR,
                     Kind::Symlink => DT_LNK,
+                    Kind::Socket => DT_SOCK,
                     Kind::File => DT_REG,
                 };
                 entries.push((String::from(entry), kind));
@@ -892,7 +895,7 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
         let Some(files) = state.files() else { return fail(EACCES) };
         match files.stat(name) {
             Ok((Kind::Directory, _)) => {}
-            Ok((Kind::File | Kind::Symlink, _)) => return fail(ENOTDIR),
+            Ok((Kind::File | Kind::Symlink | Kind::Socket, _)) => return fail(ENOTDIR),
             Err(error) => return fail(reason(error)),
         }
         // The same namespace, with names taken from there.
@@ -912,6 +915,8 @@ fn cut_to(files: &taaj::files::Files, path: &str, length: u64) -> Result<(), c_i
         (Kind::Directory, _) => return Err(EISDIR),
         // (stat follows links: one left leads nowhere.)
         (Kind::Symlink, _) => return Err(ELOOP),
+        // A socket's name holds no bytes: as Linux's truncate says.
+        (Kind::Socket, _) => return Err(EINVAL),
     };
     if length > size {
         // One zero at the new end: a write past the end leaves zeros in

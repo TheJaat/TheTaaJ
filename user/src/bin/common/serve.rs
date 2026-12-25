@@ -883,6 +883,11 @@ struct Service<'a, S: Store> {
     /// session - else a log-out of one session could count out another's,
     /// and the key go while a session still uses it.
     unheld: Vec<(u16, u32)>,
+    /// The listeners' ports of named AF_UNIX sockets (unix-named-1,
+    /// `fileserver::sockets`): kept for their socket nodes while those
+    /// are there, and in the hold, so a service started again keeps
+    /// taking their connections.
+    ports: fileserver::sockets::Ports,
 }
 
 /// A user's session held by a channel (k184-rest-1).
@@ -1292,6 +1297,7 @@ pub fn serve_extra<'a, S: Store>(
         sessions: Vec::new(),
         next_session: 1,
         unheld: Vec::new(),
+        ports: fileserver::sockets::Ports::new(),
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -1405,8 +1411,31 @@ pub fn serve_extra<'a, S: Store>(
                 }
             }
         }
-        if nodes_back + watches_back + lives_back + lost > 0 {
-            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
+        // The listeners' ports (unix-named-1): a socket node's port
+        // comes back while its node is still a socket here.
+        let mut ports_back = 0;
+        for held in hold.list("port.") {
+            let taken = hold.take(&held);
+            hold.forget(&held);
+            let Some((bytes, handles)) = taken else { continue };
+            let id = held.rsplit('.').next().and_then(|id| id.parse().ok()).unwrap_or(0);
+            let port = match &handles[..] {
+                &[channel] => fileserver::sockets::Port::from_bytes(id, &bytes, channel),
+                _ => None,
+            };
+            let back = port.filter(|port| matches!(service.store.stat(&port.path), Ok((fileserver::protocol::Kind::Socket, _)))).and_then(|port| service.ports.restore(port));
+            if back.is_some() {
+                ports_back += 1;
+            } else {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                lost += 1;
+            }
+        }
+        hold_ports(&mut service.ports, service.hold.as_ref());
+        if nodes_back + watches_back + lives_back + ports_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries, {ports_back} sockets' ports; {lost} gone");
         }
     }
     // The power watch (fs-suspend-1), kept in the hold as open files
@@ -1833,6 +1862,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
                     // /shm is in memory only: nothing of it is committed.
                     | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK
+                    // A connection changes nothing of the store.
+                    | protocol::SOCK_CONNECT
             );
         if !reads {
             service.must_commit = true;
@@ -1984,6 +2015,13 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 let _ = taaj::close(handles[1]);
             }
         }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    // Named AF_UNIX sockets (unix-named-1): a bind keeps the port it
+    // brings, a connect sends the end it brings into one.
+    if count == 2 && matches!(message[0], protocol::SOCK_BIND | protocol::SOCK_CONNECT) {
+        let length = socket_request(service.store, nodes, &mut service.ports, node, &message[..n], handles[1], reply);
+        hold_ports(&mut service.ports, service.hold.as_ref());
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
     if count == 2 && message[0] == protocol::OPEN {
@@ -2308,7 +2346,26 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         let (length, handle) = shm(service.shm.as_mut(), access, root, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
+    // A socket node's port goes with a remove, and follows a rename
+    // (unix-named-1): where, worked out before the paths change.
+    let moving = match Request::decode(&message[..n]) {
+        Some(request) if !service.ports.is_empty() && matches!(request.op, protocol::REMOVE | protocol::RENAME) => {
+            let to = (request.op == protocol::RENAME).then(|| core::str::from_utf8(request.data).ok().and_then(|to| nodes.resolve(node, to).ok())).flatten();
+            nodes.resolve(node, request.name).ok().map(|(from, _)| (from, to.map(|(to, _)| to)))
+        }
+        _ => None,
+    };
     let length = nodes.serve(store, node, &message[..n], reply);
+    if let (Some((from, to)), true) = (moving, reply[0] == Status::Ok as u8) {
+        let closing = match to {
+            Some(to) => service.ports.renamed(&from, &to),
+            None => service.ports.removed(&from),
+        };
+        if let Some(port) = closing {
+            let _ = taaj::close(port);
+        }
+        hold_ports(&mut service.ports, service.hold.as_ref());
+    }
     // A rename or a remove may have moved open nodes (K146): what the hold
     // says of each is said again.
     if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {
@@ -2508,6 +2565,99 @@ fn ids_past(names: &[String]) {
     let highest = names.iter().filter_map(|name| name.rsplit('.').next()?.parse::<u64>().ok()).max();
     if let Some(highest) = highest {
         NEXT_ID.fetch_max(highest + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// SOCK_BIND or SOCK_CONNECT (unix-named-1, `fileserver::sockets`)
+/// answered: the reply's length. `brought` is the request's second
+/// handle - a bind's port, kept here if the bind is made; a connect's
+/// end, sent into the listener's port if it may be - and is closed
+/// here if it is not given on. The service holds nothing of a
+/// connection after this.
+fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut fileserver::sockets::Ports, node: NodeId, message: &[u8], brought: Handle, reply: &mut [u8; MESSAGE_MAX]) -> usize {
+    use fileserver::sockets::{bind_node, connect_node, Sent};
+    // Still this service's to close: until the ports keep it (a bind)
+    // or the kernel moves it into a port (a connect).
+    let mut ours = Some(brought);
+    let answered = match Request::decode(message) {
+        None => Err(Status::BadRequest),
+        Some(request) if request.op == protocol::SOCK_BIND => bind_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
+            // A listener that closed its end of its port is gone: its
+            // port may be let go to make room.
+            let gone = |port: Handle| matches!(taaj::object_wait_for(&[[port, abi::wait::READY]], Some(0)), Ok(Some(_)));
+            match ports.bind(&path, kind, pid, brought, gone) {
+                Ok(closing) => {
+                    ours = None;
+                    close_all(&closing);
+                    Ok(0)
+                }
+                Err(status) => {
+                    // No room for its port: the node made goes again.
+                    let _ = store.remove(&path);
+                    Err(status)
+                }
+            }
+        }),
+        Some(request) => connect_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
+            let mut connection = [0u8; protocol::SOCK_CONNECTION_BYTES];
+            connection[0] = protocol::SOCK_CONNECTION;
+            connection[1..].copy_from_slice(&pid.to_le_bytes());
+            // A refused send moves nothing: the end stays ours.
+            let send = |port: Handle| match taaj::send(port, &connection, &[brought]) {
+                Ok(()) => Sent::Delivered,
+                Err(Error::QueueFull) => Sent::Full,
+                Err(_) => Sent::Closed,
+            };
+            match ports.connect(&path, kind, send) {
+                Ok(listener) => {
+                    ours = None;
+                    reply[1..5].copy_from_slice(&listener.to_le_bytes());
+                    Ok(4)
+                }
+                Err((status, closing)) => {
+                    close_all(closing.as_slice());
+                    Err(status)
+                }
+            }
+        }),
+    };
+    if let Some(handle) = ours {
+        let _ = taaj::close(handle);
+    }
+    match answered {
+        Ok(length) => {
+            reply[0] = Status::Ok as u8;
+            1 + length
+        }
+        // Through a symbolic link: where it leads, for the client to go
+        // on from with a new handle.
+        Err(status) => nodes.link_answer(store, node, status, message, reply).unwrap_or_else(|| {
+            reply[0] = status as u8;
+            1
+        }),
+    }
+}
+
+/// What the hold must be told of the ports (unix-named-1), told: each
+/// new or moved port kept again under "port.ID" with its channel, each
+/// gone one forgotten. A path too long for the hold is not kept (that
+/// port is lost if the service is started again).
+fn hold_ports(ports: &mut fileserver::sockets::Ports, hold: Option<&taaj::hold::Hold>) {
+    use fileserver::sockets::Held;
+    let changes = ports.take_held();
+    let Some(hold) = hold else { return };
+    for change in changes {
+        match change {
+            Held::Keep(id) => {
+                if let Some(port) = ports.get(id) {
+                    let bytes = port.to_bytes();
+                    if bytes.len() <= abi::keeper::DATA_MAX {
+                        hold.keep(&alloc::format!("port.{id}"), &bytes, &[port.channel]);
+                    }
+                }
+            }
+            Held::Forget(id) => hold.forget(&alloc::format!("port.{id}")),
+        }
     }
 }
 

@@ -211,6 +211,39 @@ impl Reader {
 }
 
 impl Reader {
+    /// One whole message read as a record (unix-named-1: a
+    /// SOCK_SEQPACKET pair's end, a plain channel): its bytes, as many as
+    /// fit in `out` - the rest dropped, as Linux drops what a
+    /// SOCK_SEQPACKET read has no room for - or 0 at the end (the peer
+    /// gone, or its PAIR_SHUT). `dont_wait`: EAGAIN if nothing is there
+    /// now, or another thread is reading. Waiting, a handler without
+    /// SA_RESTART ends it: EINTR. Never uses `Held`: records are not
+    /// read in parts.
+    pub(crate) fn read_record(&self, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
+        let unless = Unless::restartable();
+        let mut held = if dont_wait { self.held.try_lock().ok_or(EAGAIN)? } else { self.held.lock() };
+        loop {
+            if held.ended {
+                return Ok(0);
+            }
+            if dont_wait && !matches!(taaj::poll(&[self.channel.0]), Ok(Some(_))) {
+                return Err(EAGAIN);
+            }
+            let mut message = [0u8; abi::MESSAGE_MAX as usize];
+            match crate::interrupt::receive(self.channel.0, &mut message, &unless) {
+                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
+                    let n = out.len().min(length - 1);
+                    out[..n].copy_from_slice(&message[1..1 + n]);
+                    return Ok(n);
+                }
+                Ok((1, _)) if message[0] == PAIR_SHUT => held.ended = true,
+                Ok(_) => {} // not part of the stream
+                Err(Error::Interrupted) => return Err(EINTR),
+                Err(_) => held.ended = true,
+            }
+        }
+    }
+
     /// Whether a read would not wait, found out without waiting:
     /// `(bytes, ended)`. None if another thread is reading now (and so
     /// holds the bytes): what it is waiting for, poll can wait for too,

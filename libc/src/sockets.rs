@@ -37,16 +37,46 @@
 //! and the other end reads to the end; a closed end is the other's
 //! EPIPE (SIGPIPE as for a pipe) and end of stream. A read or a write
 //! on a pair waits with the socket's lock let go, so one thread may
-//! write on an end while another waits to read from it. Not here: a
-//! named AF_UNIX socket (bind to a path), SOCK_DGRAM and SOCK_SEQPACKET
-//! pairs, and descriptors passed over a pair (SCM_RIGHTS).
+//! write on an end while another waits to read from it. A SOCK_STREAM
+//! pair is a stream channel (pipe-capacity-1): 64 KiB however small the
+//! writes. Not here: SOCK_DGRAM pairs, and descriptors passed over a
+//! pair (SCM_RIGHTS).
 //!
-//! **socket(AF_UNIX, ...)** (k264-4) makes a socket that can be nothing
-//! but unnamed: bind and connect - to a name in the file system, which
-//! is not here - say EOPNOTSUPP, listen too. It was EAFNOSUPPORT at the
-//! socket call, and programs that see AF_UNIX defined make one to find
-//! out whether bind works (CPython's tests ask so before every AF_UNIX
-//! test, and a failed socket call ended whole modules of them).
+//! **Named AF_UNIX sockets** (unix-named-1; the design in its journal
+//! entry): socket(AF_UNIX, SOCK_STREAM or SOCK_SEQPACKET), then
+//!
+//!   bind(path)        the file service makes a socket node at `path`
+//!                     (S_IFSOCK; EADDRINUSE if anything is there) and
+//!                     keeps the other end of this socket's *port*, a
+//!                     channel only connections come on (`UnixBound`)
+//!   listen()          they are taken from now on
+//!   accept()          the next connection on the port: the
+//!                     connector's end of a channel it made, which
+//!                     becomes a pair's end here
+//!   connect(path)     a channel made, one end sent to the file service
+//!                     with the path - which hands it to the listener's
+//!                     port if this program's channel may write that
+//!                     node (EACCES, ENOENT) and someone listens
+//!                     (ECONNREFUSED) - the other kept as a pair's end
+//!
+//! so read, write, poll and shutdown on a connection are the pair's,
+//! and the file service carries none of its bytes. unlink(path) takes
+//! the name away (the listener keeps the connections it has; no more
+//! come). getsockname says the path a socket was bound to (an accepted
+//! one: its listener's), getpeername the path connected to; an unnamed
+//! end says the family alone. SOCK_SEQPACKET is a plain channel, each
+//! write one message (16383 bytes at most, EMSGSIZE past them) and each
+//! read one, what does not fit dropped. SO_PEERCRED: the peer's pid as
+//! its library said it (the kernel does not say who sent a message: a
+//! claim, never proof), uid and gid 0 as getuid says. Not here: SOCK_DGRAM
+//! names, abstract names (a leading NUL), autobind (listen or connect
+//! of an unbound socket naming none) - EOPNOTSUPP, EINVAL.
+//!
+//! **socket(AF_UNIX, ...)** (k264-4) makes a socket unnamed until it is
+//! bound or connected (`Unnamed`). It was EAFNOSUPPORT at the socket
+//! call, and programs that see AF_UNIX defined make one to find out
+//! whether bind works (CPython's tests ask so before every AF_UNIX test,
+//! and a failed socket call ended whole modules of them).
 
 use core::ffi::{c_int, c_uint, c_void};
 
@@ -66,6 +96,12 @@ const IPPROTO_IPV6: c_int = 41;
 const IPV6_V6ONLY: c_int = 26;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
+const SOCK_SEQPACKET: c_int = 5;
+/// getsockopt's peer credentials (Linux's number): a struct ucred.
+const SO_PEERCRED: c_int = 17;
+/// A struct sockaddr_un: the family, then sun_path's 108 bytes.
+const SOCKADDR_UN: usize = 110;
+const SUN_PATH: usize = 108;
 /// Flags in socket()'s type, as Linux has them.
 pub const SOCK_NONBLOCK: c_int = 0o4000;
 pub const SOCK_CLOEXEC: c_int = 0o2000000;
@@ -123,6 +159,23 @@ pub struct Socket {
     /// grow as a connection needs) and is not told. Programs and
     /// CPython's tests set them and stop on ENOPROTOOPT.
     buffers: [c_int; 2],
+    /// An AF_UNIX socket's names and peer (unix-named-1).
+    unix: Unix,
+}
+
+/// What an AF_UNIX socket knows of itself and its peer (unix-named-1).
+#[derive(Default)]
+pub(crate) struct Unix {
+    /// The path it was bound to as the program gave it (an accepted
+    /// connection: its listener's), which getsockname says.
+    local: Option<alloc::vec::Vec<u8>>,
+    /// The path it connected to, which getpeername says.
+    peer: Option<alloc::vec::Vec<u8>>,
+    /// The peer's pid, as its library said it: SO_PEERCRED's.
+    peer_pid: Option<u32>,
+    /// SOCK_SEQPACKET: a pair whose messages are records, each read
+    /// whole or cut short, never joined.
+    seq: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -141,8 +194,13 @@ pub(crate) enum Is {
     /// One end of a socketpair (k264-4): reads the channel, and writes
     /// on it; `shut` once shutdown(SHUT_WR) sent PAIR_SHUT.
     Pair { end: Arc<Reader>, shut: bool },
-    /// socket(AF_UNIX, ...) (k264-4): never named, never connected.
-    Unnamed { datagram: bool },
+    /// socket(AF_UNIX, ...) (k264-4): not yet bound or connected.
+    /// `kind`: SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET.
+    Unnamed { kind: c_int },
+    /// A named AF_UNIX socket bound (unix-named-1): this end of its
+    /// port, on which each connection comes (the file service holds
+    /// the other); taking them once `listening`.
+    UnixBound { port: crate::pipes::Channel, kind: c_int, listening: bool },
 }
 
 /// The network service's reasons, as errno numbers.
@@ -181,7 +239,7 @@ pub struct Readiness {
 
 impl Socket {
     fn new(is: Is, nonblocking: bool, six: bool) -> Socket {
-        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2] }
+        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2], unix: Unix::default() }
     }
 
     /// `read` on this socket.
@@ -257,6 +315,7 @@ impl Socket {
                     }
                 }
             }
+            Is::Pair { end, .. } if self.unix.seq => record_read(end, out, true).map(|count| (count, None)),
             Is::Pair { end, .. } => pair_read(end, out, true).map(|count| (count, None)),
             _ => Err(ENOTCONN),
         }
@@ -273,6 +332,7 @@ impl Socket {
         match &mut self.is {
             Is::Connected { shut: true, .. } | Is::Pair { shut: true, .. } => Err(EPIPE),
             Is::Pair { .. } if to.is_some() => Err(EISCONN),
+            Is::Pair { end, .. } if self.unix.seq => record_write(end.channel.0, bytes, dont_wait),
             Is::Pair { end, .. } => pair_write(end.channel.0, bytes, dont_wait),
             Is::Connected { .. } if to.is_some() => Err(EISCONN),
             Is::Connected { stream, .. } if dont_wait => match stream.try_write(bytes) {
@@ -346,6 +406,15 @@ impl Socket {
             Is::Fresh { datagram, .. } => Readiness { writable: *datagram, ..none },
             Is::Bound { .. } => none,
             Is::Unnamed { .. } => none,
+            Is::UnixBound { listening: false, .. } => none,
+            // A listener (unix-named-1): readable with a connection
+            // waiting on its port. Its port closed (its name removed):
+            // none will come, and nothing to wait on.
+            Is::UnixBound { port, .. } => match port_look(port.0) {
+                Some(true) => Readiness { readable: true, ..none },
+                Some(false) => Readiness { wait_on: Some([port.0, abi::wait::READY]), ..none },
+                None => none,
+            },
             // A pair's end (k264-4): readable with bytes held or come,
             // or at the end; writable with room in the other end's
             // queue, or the other end gone (the write says EPIPE).
@@ -423,6 +492,59 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
     Ok(written)
 }
 
+/// A read from a SOCK_SEQPACKET pair's end (unix-named-1): one record,
+/// what does not fit in `out` dropped - or, `dont_wait`, EAGAIN for none
+/// there now; 0 at the end.
+fn record_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
+    end.read_record(out, dont_wait)
+}
+
+/// A write on a SOCK_SEQPACKET pair's end (unix-named-1): `bytes` as one
+/// message, whole or not at all - EMSGSIZE past one message's data,
+/// waiting for room (EINTR, as a pipe's write, if a handler without
+/// SA_RESTART ends the wait) or, `dont_wait`, EAGAIN. The other end
+/// gone: EPIPE.
+fn record_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c_int> {
+    if bytes.len() > abi::stream::DATA_MAX {
+        return Err(EMSGSIZE);
+    }
+    let mut message = alloc::vec![0u8; 1 + bytes.len()];
+    message[0] = abi::stream::DATA;
+    message[1..].copy_from_slice(bytes);
+    let unless = crate::interrupt::Unless::restartable();
+    loop {
+        match taaj::send(channel, &message, &[]) {
+            Ok(()) => return Ok(bytes.len()),
+            Err(Error::QueueFull) if dont_wait => return Err(EAGAIN),
+            Err(Error::QueueFull) => {
+                if unless.wait(&[[channel, abi::wait::WRITABLE]], None) == Err(Error::Interrupted) {
+                    return Err(EINTR);
+                }
+            }
+            Err(Error::PeerClosed) => return Err(EPIPE),
+            Err(_) => return Err(EIO),
+        }
+    }
+}
+
+/// Whether a connection waits on a listener's port (unix-named-1),
+/// found out without taking it: a receive into one byte is refused by
+/// the connection's message (five bytes and a handle), which stays.
+/// None if the port is closed - the file service let go of it, its name
+/// removed - or holds anything else (taken and dropped).
+fn port_look(port: Handle) -> Option<bool> {
+    loop {
+        if !matches!(taaj::poll(&[port]), Ok(Some(_))) {
+            return Some(false);
+        }
+        match taaj::receive(port, &mut [0u8; 1], &mut []) {
+            Err(Error::BufferTooSmall) => return Some(true),
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
 /// A blocking send on a TCP connection (k264-6): all of `bytes`, each
 /// piece handed to the service as there is room for it - or, after a
 /// handler installed without SA_RESTART ran on this thread while it
@@ -478,18 +600,47 @@ fn stream_send(stream: &mut TcpStream, bytes: &[u8]) -> Result<usize, c_int> {
 /// A socketpair's end and whether it is non-blocking, if `socket` is
 /// one: taken under its lock, used without - a read on it may wait, and
 /// a write from another thread must not wait for that (k264-4).
-fn pair_of(socket: &Shared<Socket>) -> Option<(Arc<Reader>, bool, bool)> {
+fn pair_of(socket: &Shared<Socket>) -> Option<PairEnd> {
     let socket = socket.lock();
     match &socket.is {
-        Is::Pair { end, shut } => Some((end.clone(), socket.nonblocking, *shut)),
+        Is::Pair { end, shut } => Some(PairEnd { end: end.clone(), nonblocking: socket.nonblocking, shut: *shut, seq: socket.unix.seq }),
         _ => None,
+    }
+}
+
+/// A pair's end, taken from its socket under the lock (`pair_of`).
+struct PairEnd {
+    end: Arc<Reader>,
+    nonblocking: bool,
+    shut: bool,
+    /// SOCK_SEQPACKET (unix-named-1): records.
+    seq: bool,
+}
+
+impl PairEnd {
+    fn read(&self, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
+        if self.seq {
+            record_read(&self.end, out, dont_wait)
+        } else {
+            pair_read(&self.end, out, dont_wait)
+        }
+    }
+
+    fn write(&self, bytes: &[u8], dont_wait: bool) -> Result<usize, c_int> {
+        if self.shut {
+            Err(EPIPE)
+        } else if self.seq {
+            record_write(self.end.channel.0, bytes, dont_wait)
+        } else {
+            pair_write(self.end.channel.0, bytes, dont_wait)
+        }
     }
 }
 
 /// `read` on a socket (descriptors.rs): a pair's with its lock let go.
 pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
     match pair_of(socket) {
-        Some((end, nonblocking, _)) => pair_read(&end, out, nonblocking).map_or_else(fail, |count| count as isize),
+        Some(pair) => pair.read(out, pair.nonblocking).map_or_else(fail, |count| count as isize),
         None => socket.lock().read(out),
     }
 }
@@ -498,8 +649,7 @@ pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
 /// with its lock let go. EPIPE is the caller's to say.
 pub(crate) fn write(socket: &Shared<Socket>, bytes: &[u8]) -> Result<usize, c_int> {
     match pair_of(socket) {
-        Some((_, _, true)) => Err(EPIPE),
-        Some((end, nonblocking, false)) => pair_write(end.channel.0, bytes, nonblocking),
+        Some(pair) => pair.write(bytes, pair.nonblocking),
         None => socket.lock().write(bytes),
     }
 }
@@ -648,19 +798,18 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
     })
 }
 
-/// socket(AF_UNIX, ...) (k264-4): SOCK_STREAM or SOCK_DGRAM, protocol
-/// 0, the flags as socket takes them; no network service asked - it
-/// will never reach one.
+/// socket(AF_UNIX, ...) (k264-4): SOCK_STREAM, SOCK_SEQPACKET
+/// (unix-named-1) or SOCK_DGRAM, protocol 0, the flags as socket takes
+/// them; no network service asked - it will never reach one.
 fn unnamed(kind: c_int, protocol: c_int) -> c_int {
     let (nonblocking, cloexec) = (kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0);
-    let datagram = match (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol) {
-        (SOCK_STREAM, 0) => false,
-        (SOCK_DGRAM, 0) => true,
+    let kind = match (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol) {
+        (kind @ (SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET), 0) => kind,
         _ => return fail(EPROTONOSUPPORT),
     };
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Unnamed { datagram }, nonblocking, false))));
+        state.table[slot] = Some(Open::Socket(shared(Socket::new(Is::Unnamed { kind }, nonblocking, false))));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -680,8 +829,12 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
-    if let Is::Unnamed { .. } = socket.is {
-        return fail(EOPNOTSUPP);
+    if matches!(socket.is, Is::Unnamed { .. } | Is::UnixBound { .. }) {
+        // SAFETY: the caller's promise.
+        return match unsafe { unix_connect(&mut socket, address, length) } {
+            Ok(()) => 0,
+            Err(code) => fail(code),
+        };
     }
     // SAFETY: the caller's promise.
     let (to, port) = match unsafe { address_from(address, length, socket.six) } {
@@ -710,7 +863,7 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         // the service can make yet.)
         Is::Fresh { .. } | Is::Bound { .. } => return fail(EOPNOTSUPP),
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
-        Is::Listening(_) | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
+        Is::Listening(_) | Is::Unnamed { .. } | Is::UnixBound { .. } => return fail(EOPNOTSUPP),
     }
     if port == 0 {
         return fail(EINVAL);
@@ -738,8 +891,12 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
-    if let Is::Unnamed { .. } = socket.is {
-        return fail(EOPNOTSUPP);
+    if matches!(socket.is, Is::Unnamed { .. } | Is::UnixBound { .. }) {
+        // SAFETY: the caller's promise.
+        return match unsafe { unix_bind(&mut socket, address, length) } {
+            Ok(()) => 0,
+            Err(code) => fail(code),
+        };
     }
     // SAFETY: the caller's promise.
     let (at, port) = match unsafe { address_from(address, length, socket.six) } {
@@ -797,6 +954,12 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    // A named AF_UNIX socket (unix-named-1): connections taken from its
+    // port from now on.
+    if let Is::UnixBound { listening, .. } = &mut socket.is {
+        *listening = true;
+        return 0;
+    }
     let port = match &socket.is {
         Is::Fresh { port, datagram: false } => *port,
         // Bound (k264-5): its listener, made at bind, takes connections.
@@ -808,6 +971,10 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
         }
         Is::Listening(_) => return 0,
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
+        Is::UnixBound { .. } => return 0,
+        // Unbound: Linux would bind it to an abstract name of its own
+        // choosing (autobind), which is not here.
+        Is::Unnamed { kind: SOCK_STREAM | SOCK_SEQPACKET } => return fail(EINVAL),
         Is::Fresh { .. } | Is::Datagram { .. } | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     };
     let six = socket.six;
@@ -842,6 +1009,10 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     // while the other asks getsockname where to connect: it waited for
     // the lock, and both for ever). The Socket stays this call's while
     // it waits (`socket` holds it), and with it the channel.
+    if matches!(socket.lock().is, Is::UnixBound { .. }) {
+        // SAFETY: the caller's promise.
+        return unsafe { unix_accept(&socket, address, length) };
+    }
     let six = socket.lock().six;
     // A handler installed without SA_RESTART ends the wait (eintr-1);
     // made here, before the first look, so one that runs between a look
@@ -878,6 +1049,230 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     })
 }
 
+/// The path in a struct sockaddr_un (unix-named-1): sun_path's bytes up
+/// to its first NUL, or to `length`. EINVAL for another family or no
+/// path, EOPNOTSUPP for an abstract name (a leading NUL: Linux's own
+/// namespace, not here), ENAMETOOLONG past sun_path.
+///
+/// # Safety
+/// `address` must be null or point to `length` readable bytes.
+unsafe fn unix_path(address: *const c_void, length: c_uint) -> Result<alloc::vec::Vec<u8>, c_int> {
+    if address.is_null() {
+        return Err(EFAULT);
+    }
+    let length = length as usize;
+    if length > SOCKADDR_UN {
+        return Err(EINVAL);
+    }
+    if length < 2 {
+        return Err(EINVAL);
+    }
+    // SAFETY: not null, and the caller's promise of `length` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), length) };
+    if c_int::from(u16::from_ne_bytes([bytes[0], bytes[1]])) != AF_UNIX {
+        return Err(EINVAL);
+    }
+    let path = &bytes[2..];
+    match path.first() {
+        // No name at all: Linux's autobind - not here.
+        None => Err(EOPNOTSUPP),
+        Some(0) => Err(EOPNOTSUPP),
+        Some(_) => {
+            let path = &path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())];
+            if path.len() >= SUN_PATH {
+                return Err(ENAMETOOLONG);
+            }
+            Ok(path.to_vec())
+        }
+    }
+}
+
+/// The file service's word for an AF_UNIX socket type.
+fn unix_kind(kind: c_int) -> u64 {
+    if kind == SOCK_SEQPACKET {
+        taaj::files::SOCK_TYPE_SEQPACKET
+    } else {
+        taaj::files::SOCK_TYPE_STREAM
+    }
+}
+
+/// The program's file service, for a socket's path.
+fn unix_files() -> Result<Arc<taaj::files::Files>, c_int> {
+    with(|state| state.files().cloned()).ok_or(EACCES)
+}
+
+/// The file service's refusal of a bind or connect as errno: the
+/// channel's permission is EACCES, as Linux's for a directory one may
+/// not write; a name in use EADDRINUSE; a store without socket nodes
+/// EOPNOTSUPP; the service's table of ports full ENOBUFS.
+fn unix_reason(error: taaj::files::FileError) -> c_int {
+    use taaj::files::{FileError, Status};
+    match error {
+        FileError::Refused(Status::ReadOnly) => EACCES,
+        FileError::Refused(Status::Exists) => EADDRINUSE,
+        FileError::Refused(Status::NotSupported) => EOPNOTSUPP,
+        FileError::Refused(Status::Full) => ENOBUFS,
+        error => crate::descriptors::reason(error),
+    }
+}
+
+/// bind on an AF_UNIX socket (unix-named-1): its node made and its port
+/// given to the file service; the socket becomes `UnixBound`. Bound
+/// already, or connected: EINVAL; SOCK_DGRAM: EOPNOTSUPP.
+///
+/// # Safety
+/// As `bind`'s.
+unsafe fn unix_bind(socket: &mut Socket, address: *const c_void, length: c_uint) -> Result<(), c_int> {
+    let kind = match socket.is {
+        Is::Unnamed { kind: SOCK_DGRAM } => return Err(EOPNOTSUPP),
+        Is::Unnamed { kind } => kind,
+        _ => return Err(EINVAL),
+    };
+    // SAFETY: the caller's promise.
+    let path = unsafe { unix_path(address, length) }?;
+    let text = core::str::from_utf8(&path).map_err(|_| EINVAL)?;
+    // The mode Linux gives a socket's node: 0777 less the umask.
+    let mode = 0o777 & !crate::status::umask(0o022);
+    let port = unix_files()?.sock_bind(text, unix_kind(kind), mode, taaj::process_id() as u32).map_err(unix_reason)?;
+    socket.is = Is::UnixBound { port: crate::pipes::Channel(port), kind, listening: false };
+    socket.unix.local = Some(path);
+    Ok(())
+}
+
+/// How long a blocking connect waits before asking again when the
+/// listener's queue is full (unix-named-1): the file service cannot
+/// wait for room in another program's port for it.
+const CONNECT_AGAIN_NS: u64 = 2_000_000;
+
+/// connect on an AF_UNIX socket (unix-named-1): a channel made - a
+/// stream channel for SOCK_STREAM, plain for SOCK_SEQPACKET - one end
+/// sent to the listener through the file service, the other kept as a
+/// pair's end. A socket bound and not listening connects too, its name
+/// kept and its port let go (nobody can connect to it after). A full
+/// queue: EAGAIN non-blocking, else asked again until there is room or
+/// a handler without SA_RESTART ends the wait (EINTR).
+///
+/// # Safety
+/// As `connect`'s.
+unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_uint) -> Result<(), c_int> {
+    let kind = match socket.is {
+        Is::Unnamed { kind: SOCK_DGRAM } => return Err(EOPNOTSUPP),
+        Is::Unnamed { kind } | Is::UnixBound { kind, listening: false, .. } => kind,
+        _ => return Err(EINVAL),
+    };
+    // SAFETY: the caller's promise.
+    let path = unsafe { unix_path(address, length) }?;
+    let text = core::str::from_utf8(&path).map_err(|_| EINVAL)?;
+    let files = unix_files()?;
+    let unless = crate::interrupt::Unless::restartable();
+    let (end, listener) = loop {
+        match files.sock_connect(text, unix_kind(kind), taaj::process_id() as u32, kind == SOCK_STREAM) {
+            Ok(made) => break made,
+            Err(taaj::files::FileError::Refused(taaj::files::Status::WouldBlock)) if !socket.nonblocking => {
+                let again = taaj::monotonic_ns().saturating_add(CONNECT_AGAIN_NS);
+                if unless.wait(&[], Some(again)) == Err(Error::Interrupted) {
+                    return Err(EINTR);
+                }
+            }
+            Err(error) => return Err(unix_reason(error)),
+        }
+    };
+    socket.is = Is::Pair { end: Arc::new(Reader::for_pair(end)), shut: false };
+    socket.unix.peer = Some(path);
+    socket.unix.peer_pid = Some(listener);
+    socket.unix.seq = kind == SOCK_SEQPACKET;
+    Ok(())
+}
+
+/// accept on a named AF_UNIX listener (unix-named-1): the next
+/// connection on its port, waited for with no lock held, as a TCP
+/// listener's; a new descriptor that is a pair's end, named as its
+/// listener. Its peer is unnamed: `address` gets the family alone.
+/// Not listening: EINVAL. Its port closed - its name removed - none
+/// will come: EAGAIN non-blocking, else a wait only a signal ends.
+///
+/// # Safety
+/// As `accept`'s.
+unsafe fn unix_accept(socket: &Shared<Socket>, address: *mut c_void, length: *mut c_uint) -> c_int {
+    let unless = crate::interrupt::Unless::restartable();
+    let (end, pid, kind, local) = loop {
+        let (port, nonblocking) = {
+            let socket = socket.lock();
+            match &socket.is {
+                Is::UnixBound { port, listening: true, .. } => (port.0, socket.nonblocking),
+                _ => return fail(EINVAL),
+            }
+        };
+        match port_look(port) {
+            Some(true) => {
+                let mut message = [0u8; taaj::files::SOCK_CONNECTION_BYTES];
+                let mut handles = [0 as Handle; 1];
+                // Another thread may have taken it since the look: then
+                // this one waits again.
+                let socket = socket.lock();
+                let Is::UnixBound { kind, .. } = socket.is else { return fail(EINVAL) };
+                if !matches!(taaj::poll(&[port]), Ok(Some(_))) {
+                    continue;
+                }
+                match taaj::receive(port, &mut message, &mut handles) {
+                    Ok((n, 1)) if n == message.len() && message[0] == taaj::files::SOCK_CONNECTION => {
+                        let pid = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+                        break (handles[0], pid, kind, socket.unix.local.clone());
+                    }
+                    Ok((_, count)) => {
+                        for &handle in &handles[..count] {
+                            let _ = taaj::close(handle);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some(false) if nonblocking => return fail(EAGAIN),
+            Some(false) => {
+                if unless.wait_ready(port) == Err(Error::Interrupted) {
+                    return fail(EINTR);
+                }
+            }
+            None if nonblocking => return fail(EAGAIN),
+            None => {
+                let _ = unless.wait(&[], None);
+                return fail(EINTR);
+            }
+        }
+    };
+    if !address.is_null() && !length.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { unnamed_to(address, length) };
+    }
+    let mut accepted = Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(end)), shut: false }, false, false);
+    accepted.unix = Unix { local, peer: None, peer_pid: Some(pid), seq: kind == SOCK_SEQPACKET };
+    with(|state| {
+        let Some(slot) = state.free_slot() else { return fail(EMFILE) };
+        state.table[slot] = Some(Open::Socket(shared(accepted)));
+        slot as c_int
+    })
+}
+
+/// A struct sockaddr_un naming `path` written to `address` (unix-named-1),
+/// no more than `*length` bytes of it; `*length` the whole address's
+/// length (the family, the path and its NUL), as Linux says it.
+///
+/// # Safety
+/// As `address_to`'s.
+unsafe fn unix_path_to(address: *mut c_void, length: *mut c_uint, path: &[u8]) {
+    let mut whole = alloc::vec::Vec::with_capacity(3 + path.len());
+    whole.extend_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+    whole.extend_from_slice(path);
+    whole.push(0);
+    // SAFETY: the caller's promise: `length` points to a socklen_t, and
+    // `address` to that many bytes, of which no more are written.
+    unsafe {
+        let room = (*length as usize).min(whole.len());
+        core::ptr::copy_nonoverlapping(whole.as_ptr(), address.cast::<u8>(), room);
+        *length = whole.len() as c_uint;
+    }
+}
+
 /// `sendto(fd, buffer, count, flags, address, length)`: a datagram to the
 /// address (a null address: the connected peer); on a stream socket, as
 /// `send`. MSG_DONTWAIT and MSG_NOSIGNAL the flags known. A connection
@@ -901,13 +1296,12 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    if let Some((end, nonblocking, shut)) = pair_of(&socket) {
+    if let Some(pair) = pair_of(&socket) {
         // A pair's end (k264-4): its lock let go; connected, so no
         // address (EISCONN, as Linux says for a connected AF_UNIX one).
         let sent = match () {
             _ if !address.is_null() => Err(EISCONN),
-            _ if shut => Err(EPIPE),
-            _ => pair_write(end.channel.0, bytes, nonblocking || flags & MSG_DONTWAIT != 0),
+            _ => pair.write(bytes, pair.nonblocking || flags & MSG_DONTWAIT != 0),
         };
         return match sent {
             Ok(count) => count as isize,
@@ -956,7 +1350,7 @@ pub unsafe extern "C" fn recvfrom(fd: c_int, buffer: *mut c_void, count: usize, 
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    if let Some((end, nonblocking, _)) = pair_of(&socket) {
+    if let Some(pair) = pair_of(&socket) {
         // A pair's end (k264-4): its lock let go. Its peer has no name:
         // the address is left unwritten, its length 0 (Linux's for an
         // unnamed AF_UNIX peer).
@@ -964,7 +1358,7 @@ pub unsafe extern "C" fn recvfrom(fd: c_int, buffer: *mut c_void, count: usize, 
             // SAFETY: the caller's promise.
             unsafe { length.write(0) };
         }
-        return pair_read(&end, out, nonblocking || flags & MSG_DONTWAIT != 0).map_or_else(fail, |count| count as isize);
+        return pair.read(out, pair.nonblocking || flags & MSG_DONTWAIT != 0).map_or_else(fail, |count| count as isize);
     }
     let mut socket = socket.lock();
     let dont_wait = socket.nonblocking || flags & MSG_DONTWAIT != 0;
@@ -1103,7 +1497,7 @@ pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *con
 
 /// Whether the socket is UDP's.
 fn is_datagram(socket: &Socket) -> bool {
-    matches!(socket.is, Is::Fresh { datagram: true, .. } | Is::Datagram { .. } | Is::Unnamed { datagram: true })
+    matches!(socket.is, Is::Fresh { datagram: true, .. } | Is::Datagram { .. } | Is::Unnamed { kind: SOCK_DGRAM })
 }
 
 /// `getsockopt(fd, level, option, value, length)`: an option's value, an
@@ -1127,14 +1521,21 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
+    if (level, option) == (SOL_SOCKET, SO_PEERCRED) {
+        // SAFETY: the caller's promise.
+        return unsafe { peer_credentials(&socket.lock(), value, length) };
+    }
     let answer = {
         let socket = socket.lock();
         let datagram = is_datagram(&socket);
+        let seq = socket.unix.seq || matches!(socket.is, Is::Unnamed { kind: SOCK_SEQPACKET } | Is::UnixBound { kind: SOCK_SEQPACKET, .. });
         match (level, option) {
             (SOL_SOCKET, SO_ERROR) => 0,
             (SOL_SOCKET, SO_TYPE) => {
                 if datagram {
                     SOCK_DGRAM
+                } else if seq {
+                    SOCK_SEQPACKET
                 } else {
                     SOCK_STREAM
                 }
@@ -1160,6 +1561,33 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
     0
 }
 
+/// SO_PEERCRED (unix-named-1): a struct ucred - the peer's pid, uid and
+/// gid. The pid is what the peer's library said when it connected or
+/// accepted (the kernel does not say who sent a message: a claim, never
+/// proof); a socketpair's peer is this program. uid and gid are 0, as getuid says of every program here.
+/// A socket never connected says this program's pid, as Linux gives a
+/// socket's own creator's.
+///
+/// # Safety
+/// As `getsockopt`'s.
+unsafe fn peer_credentials(socket: &Socket, value: *mut c_void, length: *mut c_uint) -> c_int {
+    let pid = socket.unix.peer_pid.unwrap_or(taaj::process_id() as u32);
+    let mut credentials = [0u8; 12];
+    credentials[..4].copy_from_slice(&pid.to_ne_bytes());
+    // SAFETY: the caller's promise.
+    let room = unsafe { length.read() } as usize;
+    if room < credentials.len() {
+        return fail(EINVAL);
+    }
+    // SAFETY: the caller's promise: `*length` writable bytes, at least
+    // twelve (just checked).
+    unsafe {
+        core::ptr::copy_nonoverlapping(credentials.as_ptr(), value.cast::<u8>(), credentials.len());
+        length.write(credentials.len() as c_uint);
+    }
+    0
+}
+
 /// `getsockname(fd, address, length)`: the port of this machine the
 /// socket uses, and the address bind named (k264-5) - 0.0.0.0, "this
 /// machine", if it named none; a connection's, its peer's if that is
@@ -1181,8 +1609,20 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
     let socket = socket.lock();
     let nobody = if socket.six { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
     let (at, port) = match &socket.is {
-        // SAFETY: the caller's promise.
-        Is::Pair { .. } | Is::Unnamed { .. } => return unsafe { unnamed_to(address, length) },
+        // A named AF_UNIX socket, or a connection accepted from one
+        // (unix-named-1): the path it was bound to.
+        Is::Pair { .. } | Is::Unnamed { .. } | Is::UnixBound { .. } => {
+            // SAFETY: the caller's promise.
+            return unsafe {
+                match &socket.unix.local {
+                    Some(path) => unix_path_to(address, length, path),
+                    None => {
+                        unnamed_to(address, length);
+                    }
+                }
+                0
+            };
+        }
         Is::Fresh { port, .. } => (None, *port),
         // A connection to this machine's loopback address is from it
         // too (k264-5); any other's address here is not asked.
@@ -1223,9 +1663,21 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
     let (ip, port) = match &socket.is {
         Is::Connected { stream, .. } => stream.peer(),
         Is::Datagram { peer: Some(peer), .. } => *peer,
-        // SAFETY: the caller's promise.
-        Is::Pair { .. } => return unsafe { unnamed_to(address, length) },
-        Is::Fresh { .. } | Is::Listening(_) | Is::Bound { .. } | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
+        // The path connected to (unix-named-1); an accepted connection's
+        // peer, and a socketpair's, have none.
+        Is::Pair { .. } => {
+            // SAFETY: the caller's promise.
+            return unsafe {
+                match &socket.unix.peer {
+                    Some(path) => unix_path_to(address, length, path),
+                    None => {
+                        unnamed_to(address, length);
+                    }
+                }
+                0
+            };
+        }
+        Is::Fresh { .. } | Is::Listening(_) | Is::Bound { .. } | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } | Is::UnixBound { .. } => return fail(ENOTCONN),
     };
     // SAFETY: the caller's promise.
     unsafe { address_to(address, length, ip, port, socket.six) };
@@ -1233,11 +1685,12 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
 }
 
 /// `socketpair(domain, type, protocol, sockets)` (k264-4): two sockets
-/// connected to each other - AF_UNIX (AF_LOCAL) and SOCK_STREAM, with
+/// connected to each other - AF_UNIX (AF_LOCAL) and SOCK_STREAM (or
+/// SOCK_SEQPACKET, unix-named-1: records), with
 /// SOCK_NONBLOCK and SOCK_CLOEXEC or'd in as socket takes them; made of
 /// one channel (above), the lowest two free descriptors, `sockets[0]`
 /// first. Refused, as Linux refuses them: another AF_UNIX type
-/// (EPROTONOSUPPORT here - SOCK_DGRAM and SOCK_SEQPACKET are not made),
+/// (EPROTONOSUPPORT here - SOCK_DGRAM is not made),
 /// a protocol other than 0 (EPROTONOSUPPORT), TCP and UDP (EOPNOTSUPP:
 /// they have no pairs), any other family (EAFNOSUPPORT).
 ///
@@ -1251,14 +1704,23 @@ pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int,
         _ => return fail(EAFNOSUPPORT),
     }
     let (nonblocking, cloexec) = (kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0);
-    if kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM || protocol != 0 {
-        return fail(EPROTONOSUPPORT);
-    }
+    let seq = match kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC) {
+        SOCK_STREAM if protocol == 0 => false,
+        SOCK_SEQPACKET if protocol == 0 => true,
+        _ => return fail(EPROTONOSUPPORT),
+    };
     if sockets.is_null() {
         return fail(EFAULT);
     }
-    let Ok((one, other)) = taaj::channel_create() else { return fail(ENFILE) };
-    let end = |handle| Open::Socket(shared(Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, false)));
+    // A stream's bytes in a stream channel (pipe-capacity-1): 64 KiB
+    // however small the writes, as a pipe's; records in a plain one.
+    let made = if seq { taaj::channel_create() } else { taaj::channel_create_stream() };
+    let Ok((one, other)) = made else { return fail(ENFILE) };
+    let end = |handle| {
+        let mut socket = Socket::new(Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, false);
+        socket.unix.seq = seq;
+        Open::Socket(shared(socket))
+    };
     let made = with(|state| {
         let Some(first) = state.free_slot() else {
             let _ = taaj::close(one);

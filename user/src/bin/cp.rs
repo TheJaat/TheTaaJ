@@ -151,6 +151,11 @@ fn copy_tree(files: &Files, from: &str, to: &str) -> bool {
                     false
                 }
             },
+            // A socket's name (unix-named-1) holds nothing to copy.
+            Kind::Socket => {
+                eprintln!("cp: {inner_from}: a socket, not copied");
+                false
+            }
         };
     }
     ok
@@ -200,6 +205,10 @@ fn main() -> i64 {
                 false
             }
             Ok((Kind::Directory, _)) => copy_tree(&files, from, &destination),
+            Ok((Kind::Socket, _)) => {
+                eprintln!("cp: {from}: a socket, not copied");
+                false
+            }
             Err(error) => {
                 eprintln!("cp: {from}: {}", error.describe());
                 false

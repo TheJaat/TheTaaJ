@@ -59,6 +59,8 @@ pub const OP_USER_KEY: u8 = 113;
 pub const OP_SHM_OPEN: u8 = 114;
 pub const OP_SHM_SIZE: u8 = 115;
 pub const OP_SHM_UNLINK: u8 = 116;
+pub const OP_SOCK_BIND: u8 = 117;
+pub const OP_SOCK_CONNECT: u8 = 118;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1978,7 +1980,81 @@ impl<'a> ShmUnlink<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
+/// A named AF_UNIX socket's name made (unix-named-1, POSIX bind on a path): `name` becomes a socket node - kind 3 in a Described and a listing, holding nothing - where the channel may make a file, as Open with CREATE would (ReadOnly, NotFound; Exists for any name there, socket or not: C's EADDRINUSE). `number` the socket's type, 1 SOCK_STREAM or 5 SOCK_SEQPACKET; `data` its mode (u32 LE) and the binder's pid (u32 LE). After the answer channel, `port`: an end of a channel whose other end the binder keeps - the listener's port, which the service keeps in memory only, for as long as the node is there (a Remove lets go of it; a Rename moves it) and the binder holds its end, and to which it sends nothing but SockConnect's connections. NotSupported where the store has no socket nodes; Full past the service's table of ports.
+///
+/// Its handles, in order: answer, port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockBind<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> SockBind<'a> {
+    pub const OP: u8 = 117;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(SockBind { name, number, data })
+    }
+}
+
+/// A connection to the named socket `name` (unix-named-1, POSIX connect on a path): the channel must reach the node and may write it, as opening it to write would need (NotFound, ReadOnly: C's ENOENT, EACCES). `number` the type, as SockBind's; `data` the connector's pid (u32 LE). After the answer channel, `connection`: the connector's end of a channel it made, which the service sends on to the listener's port - one message, the byte 67 ('C') and the connector's pid (u32 LE), and the end as its one handle - and keeps nothing of. Answered Ok and the listener's pid (u32 LE). Refused (31, ECONNREFUSED) for a node that is no socket, or whose listener is gone or was bound before the service started; WrongType (32, EPROTOTYPE) for a listener of another type; WouldBlock if the port's queue is full. A pid is what the program's library said, never proof.
+///
+/// Its handles, in order: answer, connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockConnect<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> SockConnect<'a> {
+    pub const OP: u8 = 118;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(SockConnect { name, number, data })
+    }
+}
+
+/// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink, 31 Refused, 32 WrongType), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -2032,7 +2108,7 @@ impl Written {
     }
 }
 
-/// What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
+/// What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link, 3 socket (unix-named-1); the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count; then (version 3) which file it is on the service's volume - the same for every name of it, 0 where the path it was reached by says it (a file with one name). An older service sends the first 26 bytes, or (version 2) the first 58.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Described {
     pub status: u8,
@@ -2177,6 +2253,8 @@ pub enum Request<'a> {
     ShmOpen(ShmOpen<'a>),
     ShmSize(ShmSize<'a>),
     ShmUnlink(ShmUnlink<'a>),
+    SockBind(SockBind<'a>),
+    SockConnect(SockConnect<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2235,6 +2313,8 @@ impl<'a> Request<'a> {
             ShmOpen::OP => ShmOpen::decode(message).map(Request::ShmOpen),
             ShmSize::OP => ShmSize::decode(message).map(Request::ShmSize),
             ShmUnlink::OP => ShmUnlink::decode(message).map(Request::ShmUnlink),
+            SockBind::OP => SockBind::decode(message).map(Request::SockBind),
+            SockConnect::OP => SockConnect::decode(message).map(Request::SockConnect),
             _ => None,
         }
     }
@@ -2456,6 +2536,14 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(ShmUnlink::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::ShmUnlink(sent)));
+        let sent = SockBind { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SockBind::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::SockBind(sent)));
+        let sent = SockConnect { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SockConnect::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::SockConnect(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

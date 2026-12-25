@@ -1,7 +1,6 @@
 /* sys/un.h - addresses of sockets that are names in the file system
- * (AF_UNIX). TheTaaJ's sockets are TCP and UDP only (sys/socket.h);
- * socket(AF_UNIX, ...) fails, and this is only so that programs that
- * mention the type compile. */
+ * (AF_UNIX, unix-named-1): bind makes a socket node at sun_path, connect
+ * reaches whoever listens there (libc's sockets.rs says how). */
 
 #ifndef _SYS_UN_H
 #define _SYS_UN_H
