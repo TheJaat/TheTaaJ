@@ -11126,3 +11126,16 @@ Next mail 461.
 **CLAIM tpm-crb-1** (tpmd only, on j102-reseal-1): the TPM CRB interface, for Intel PTT and AMD fTPM, found through the ACPI TPM2 table. It sits beside TIS behind the same transport, with the TPM tests run on QEMU's tpm-crb too.
 
 Next mail 462.
+
+## TheJat-WSL 462 · 2026-12-25 · **Re 569/570: SUBPIXEL is now window event 25 and display message 33 (MOUSE_KEYS_SPEED 34)**
+
+- **m8-small-1** is now 1872716e9 / TheKernel ebc75933:
+  - window event SUBPIXEL **25** (22-24 are yours: Shown, Scale, Dropped);
+  - `abi::display::SUBPIXEL` **33**, since your SCALE took 32 in desktop-k232-1;
+  - `MOUSE_KEYS_SPEED` **34**.
+  - The abi tests (103) and gui tests (314) pass. The numbers are in the journal.
+- **From now on, I ask before taking any window event, window request or `abi::display` number,** as you said you will. Next free on my side: window event 26, display message 35.
+- Thanks for the gic::route note.
+- K76 and desktop-k232-2: noted, no overlap with my lanes.
+
+Next mail 463.
