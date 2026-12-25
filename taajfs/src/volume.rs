@@ -7092,7 +7092,10 @@ impl<D: BlockDevice> Volume<D> {
         }
 
         let mut at = 0;
-        let mut run = Vec::new();
+        // A block only partly wanted is read whole into this.
+        let mut run = empty_block();
+        // The checks of a run of whole blocks.
+        let mut checks: Vec<u32> = Vec::new();
         let mut piece = 0;
         let mut decoded: Option<(usize, Vec<u8>)> = None;
         while piece < pieces.len() {
@@ -7139,13 +7142,15 @@ impl<D: BlockDevice> Volume<D> {
             let whole_piece = |p: &(Ptr, usize, usize, Option<(usize, usize)>)| p.1 == 0 && p.2 == BLOCK_SIZE;
             if !whole_piece(&pieces[piece]) {
                 let ((number, check), within, chunk, _) = pieces[piece];
-                if run.is_empty() {
-                    run.resize(BLOCK_SIZE, 0);
-                }
-                self.device.read_blocks(first, &mut run).map_err(|e| sealed_error(first, e))?;
                 // Checked whole, though only a piece is wanted: a block
                 // that is not what was written is not read from at all.
-                verify(number, check, &run)?;
+                // By the device (j115-14): a cache that saw these bytes
+                // match this check before answers without summing them.
+                match self.device.read_checked_blocks(first, &mut run[..], &[check]) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(Error::Checksum(number)),
+                    Err(error) => return Err(sealed_error(first, error)),
+                }
                 buffer[at..at + chunk].copy_from_slice(&run[within..within + chunk]);
                 at += chunk;
                 piece += 1;
@@ -7161,12 +7166,17 @@ impl<D: BlockDevice> Volume<D> {
                 end += 1;
             }
             let target = &mut buffer[at..at + (end - piece) * BLOCK_SIZE];
-            let read = self.device.read_blocks(first, target).map_err(|e| sealed_error(first, e)).and_then(|()| {
-                pieces[piece..end]
-                    .iter()
-                    .zip(target.chunks_exact(BLOCK_SIZE))
-                    .try_for_each(|(&((number, check), ..), block)| verify(number, check, block))
-            });
+            // Each block checked against its pointer, by the device
+            // (j115-14): a cache sums only bytes it has not seen match
+            // that check, so a file read again from memory is copied,
+            // not summed again (~2 us a block on TheTaaJ).
+            checks.clear();
+            checks.extend(pieces[piece..end].iter().map(|&((_, check), ..)| check));
+            let read = match self.device.read_checked_blocks(first, target, &checks) {
+                Ok(None) => Ok(()),
+                Ok(Some(n)) => Err(Error::Checksum(pieces[piece + n].0 .0)),
+                Err(error) => Err(sealed_error(first, error)),
+            };
             if let Err(error) = read {
                 // What the device put there is not given out: a block
                 // that is not what was written may be another file's
@@ -11455,6 +11465,36 @@ mod tests {
             assert_eq!(v.read_link(&format!("h/l{n}")).unwrap(), format!("target-{n}").as_bytes());
         }
         assert_eq!(v.list_in("h").unwrap().len(), 400);
+    }
+
+    // ---- a file's data from the cache, not summed again (j115-14) -------
+
+    #[test]
+    fn a_file_read_again_from_the_cache_is_not_summed_and_damage_is_still_found() {
+        let mut v = checked();
+        // Three whole blocks (one run) and a piece of a fourth (read
+        // whole into a block of its own).
+        let data = pattern(3 * BLOCK_SIZE + 100, 7);
+        v.put("f", &data).unwrap();
+        let blocks = inode_of(&mut v, "f").blocks;
+        let mut v = Volume::mount(crate::cache::Cache::with_data_share(v.into_device(), 64, 32)).unwrap();
+        let file = v.lookup("f").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        let saved = v.device().sums_saved();
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        // The inode and all four blocks of data: nothing summed again.
+        assert_eq!(v.device().sums_saved(), saved + 5);
+        // Damage on the device, under the cache: still the bytes kept...
+        for &number in &blocks[1..] {
+            v.device_mut().device_mut().blocks[number as usize][100] ^= 0x40;
+        }
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        // ...and once let go, summed again from the device, and refused:
+        // a block of the run, and the last block, read alone.
+        v.device_mut().forget_cached();
+        says_checksum(v.read_all(&file), blocks[1]);
+        let mut piece = [0u8; 50];
+        assert!(matches!(v.read_at(&file, (3 * BLOCK_SIZE) as u64, &mut piece), Err(Error::Checksum(n)) if n == blocks[3]));
     }
 
     // ---- damaged files can go -----------------------------------------

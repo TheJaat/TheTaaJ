@@ -20,11 +20,17 @@
 //!     superblock and after - so writes held between two flushes may go
 //!     in any order, and are: sorted and merged. (Until J78 every write
 //!     went through at once, one request a block: a commit of forty new
-//!     blocks was forty round trips, each waited for.)
+//!     blocks was forty round trips, each waited for.) The flush goes
+//!     to the device with the runs (`write_runs_flushed`, j115-14): a
+//!     disk's FLUSH covers every write it received before it, so it need
+//!     not wait for their answers - the order the volume keeps is the
+//!     same, since the volume's next write is held until that flush has
+//!     returned.
 //!   - A block held to be written is never let go unwritten: a full
 //!     cache of them writes them all to make room. A write that fails is
-//!     the flush's error - the volume's change fails, and commits
-//!     nothing - and what it held is forgotten: what the device has
+//!     the flush's error, as is the flush's own failure - the volume's
+//!     change fails, and commits nothing - and what it held is
+//!     forgotten: what the device has
 //!     there is not known, and none of it is in a committed tree.
 //!
 //! This is safe only while nothing else writes the device. In TheTaaJ
@@ -615,9 +621,16 @@ impl<D: BlockDevice> Cache<D> {
     /// blocks, all at once as the device can. On an error, what was held
     /// is forgotten (see the rules above).
     fn write_back(&mut self) -> Result<(), DeviceError> {
+        self.write_back_and(false)
+    }
+
+    /// `write_back`, and with `flush` the device's flush after it - sent
+    /// with the runs (`write_runs_flushed`, j115-14), or alone if
+    /// nothing is held.
+    fn write_back_and(&mut self, flush: bool) -> Result<(), DeviceError> {
         let held: alloc::vec::Vec<u32> = self.held.iter().copied().collect();
         if held.is_empty() {
-            return Ok(());
+            return if flush { self.device.flush() } else { Ok(()) };
         }
         // Runs, each one buffer: the blocks are in order (a BTreeMap's).
         let size = core::mem::size_of::<Block>();
@@ -630,7 +643,8 @@ impl<D: BlockDevice> Cache<D> {
             }
         }
         let views: alloc::vec::Vec<(u32, &[u8])> = runs.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
-        match self.device.write_runs(&views) {
+        let written = if flush { self.device.write_runs_flushed(&views) } else { self.device.write_runs(&views) };
+        match written {
             Ok(()) => {
                 for number in held {
                     if let Some(entry) = self.blocks.get_mut(&number) {
@@ -692,6 +706,65 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         Ok(())
     }
 
+    /// `read_blocks`, each block checked as `read_checked_block` checks
+    /// one (j115-14): from memory, a check kept for its bytes answers
+    /// without summing them; else they are summed, here or as they come
+    /// from the device, and a match is kept with the block. A block that
+    /// does not match keeps no check - read again, it is summed again.
+    /// Every block is read and kept as `read_blocks` does, whatever the
+    /// sums say: the caller throws the whole run away on a mismatch.
+    fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        let size = core::mem::size_of::<Block>();
+        let count = buffer.len() / size;
+        debug_assert_eq!(checks.len(), count, "a check for every block");
+        let mut bad = None;
+        // Whether block `n` of the run, its bytes in `bytes`, matches
+        // its check: a kept check answers, else the bytes are summed and
+        // a match is kept on the block's entry (if the cache keeps it).
+        let mut judge = |cache: &mut Self, n: usize, bytes: &[u8]| {
+            let check = checks.get(n).copied().unwrap_or(0);
+            if check == 0 {
+                return;
+            }
+            let entry = cache.blocks.get_mut(&(first + n as u32));
+            if entry.as_ref().is_some_and(|entry| entry.checked == Some(check)) {
+                cache.sums_saved += 1;
+                return;
+            }
+            if block_check(bytes) != check {
+                bad.get_or_insert(n);
+                return;
+            }
+            if let Some(entry) = entry {
+                entry.checked = Some(check);
+            }
+        };
+        let mut n = 0;
+        while n < count {
+            if let Some(slot) = self.touch(first + n as u32) {
+                buffer[n * size..(n + 1) * size].copy_from_slice(&self.arena.get(slot)[..]);
+                self.hits += 1;
+                judge(self, n, &buffer[n * size..(n + 1) * size]);
+                n += 1;
+                continue;
+            }
+            let mut end = n + 1;
+            while end < count && !self.blocks.contains_key(&(first + end as u32)) {
+                end += 1;
+            }
+            self.device.read_blocks(first + n as u32, &mut buffer[n * size..end * size])?;
+            self.misses += (end - n) as u64;
+            for k in n..end {
+                // Kept first, so that a match is kept with it: the bytes
+                // kept are the bytes summed (`keep_data` copies these).
+                self.keep_data(first + k as u32, &buffer[k * size..(k + 1) * size]);
+                judge(self, k, &buffer[k * size..(k + 1) * size]);
+            }
+            n = end;
+        }
+        Ok(bad)
+    }
+
     /// From memory, a check kept for these bytes answers without
     /// summing them; else they are summed, and a match is kept. A block
     /// not here is read from the device and kept, as `read_block` does.
@@ -719,10 +792,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         Ok(())
     }
 
-    /// What is held, written; then the device's own flush.
+    /// What is held, written; then the device's own flush - both asked
+    /// of the device at once (`write_runs_flushed`, j115-14). An error
+    /// of either forgets what was held, as `write_back`'s does.
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.write_back()?;
-        self.device.flush()
+        self.write_back_and(true)
     }
 
     /// Held, to be written at the next flush (or when the cache needs
@@ -902,6 +976,73 @@ mod tests {
 
     fn filled(byte: u8) -> Block {
         [byte; BLOCK_SIZE]
+    }
+
+    /// What a flush asked of the device below (j115-14): each call, in
+    /// order - "runs" (write_runs), "runs+flush" (write_runs_flushed),
+    /// "flush" - and a flush that fails when told to.
+    struct Asked {
+        inner: MemDevice,
+        calls: Vec<&'static str>,
+        flush_fails: bool,
+    }
+
+    impl BlockDevice for Asked {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+            self.inner.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+            self.inner.write_block(number, buffer)
+        }
+        fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+            self.calls.push("runs");
+            self.inner.write_runs(runs)
+        }
+        fn write_runs_flushed(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+            self.calls.push("runs+flush");
+            self.inner.write_runs(runs)?;
+            if self.flush_fails {
+                return Err(DeviceError::new("flush failed"));
+            }
+            self.inner.flush()
+        }
+        fn flush(&mut self) -> Result<(), DeviceError> {
+            self.calls.push("flush");
+            if self.flush_fails {
+                return Err(DeviceError::new("flush failed"));
+            }
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_flush_asks_the_device_for_the_runs_and_its_flush_at_once() {
+        let mut cache = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 8);
+        // Nothing held: only the device's flush.
+        cache.flush().unwrap();
+        assert_eq!(cache.device().calls, ["flush"]);
+        // Held blocks: one request for both.
+        cache.write_block(2, &filled(2)).unwrap();
+        cache.write_block(5, &filled(5)).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.device().calls, ["flush", "runs+flush"]);
+        assert_eq!(cache.held(), 0);
+        // Room made by writing back: the runs alone, no flush.
+        let mut small = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 2);
+        for n in 0..3 {
+            small.write_block(n, &filled(n as u8)).unwrap();
+        }
+        assert_eq!(small.device().calls, ["runs"]);
+        // The flush fails: an error, and what was held forgotten - the
+        // device's bytes, not the cache's, are read after.
+        let mut failing = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: true }, 8);
+        failing.write_block(3, &filled(3)).unwrap();
+        assert!(failing.flush().is_err());
+        assert_eq!(failing.held(), 0);
+        failing.device_mut().inner.write_block(3, &filled(9)).unwrap();
+        let mut block = empty_block();
+        failing.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(9));
     }
 
     #[test]
@@ -1490,6 +1631,76 @@ mod tests {
         // And a plain write over it forgets that check too.
         cache.write_block(5, &two).unwrap();
         assert!(!cache.read_checked_block(5, &mut block, block_check(&one)).unwrap());
+    }
+
+    #[test]
+    fn a_run_read_checked_keeps_a_check_only_for_the_bytes_it_matched() {
+        // j115-14: a file's data, read in runs. Blocks 2, 3, 4 on the
+        // device, not in the cache; a data share of 8.
+        let mut cache = Cache::with_data_share(Counting::new(16), 16, 8);
+        let blocks = [filled(2), filled(3), filled(4)];
+        for (n, block) in blocks.iter().enumerate() {
+            cache.device_mut().inner.write_block(2 + n as u32, block).unwrap();
+        }
+        let checks: Vec<u32> = blocks.iter().map(|b| block_check(b)).collect();
+        let mut run = alloc::vec![0u8; 3 * BLOCK_SIZE];
+        // A wrong check for the middle one: it is the one said, the run
+        // is read whole, and only the two that matched keep a check.
+        let wrong = [checks[0], checks[1] ^ 1, checks[2]];
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &wrong).unwrap(), Some(1));
+        assert_eq!((cache.device().runs, cache.sums_saved()), (1, 0));
+        assert_eq!(run, [blocks[0], blocks[1], blocks[2]].concat());
+        // Asked again with the wrong one, from memory: summed again and
+        // refused again (no check was kept for it); the other two
+        // answered by their kept checks.
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &wrong).unwrap(), Some(1));
+        assert_eq!((cache.device().runs, cache.sums_saved()), (1, 2));
+        // The right checks: the middle one summed - and matches.
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &checks).unwrap(), None);
+        assert_eq!((cache.device().runs, cache.sums_saved()), (1, 4));
+        // All three kept: nothing summed, nothing read from the device.
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &checks).unwrap(), None);
+        assert_eq!((cache.device().runs, cache.sums_saved()), (1, 7));
+        // A wrong check is never answered by a kept one.
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &wrong).unwrap(), Some(1));
+        // A check of 0 is no check: nothing summed, nothing refused.
+        let saved = cache.sums_saved();
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &[0, 0, 0]).unwrap(), None);
+        assert_eq!(cache.sums_saved(), saved);
+        // New bytes forget the check: the old one no longer matches.
+        cache.write_block(3, &filled(9)).unwrap();
+        assert_eq!(cache.read_checked_blocks(2, &mut run, &checks).unwrap(), Some(1));
+        assert_eq!(&run[BLOCK_SIZE..2 * BLOCK_SIZE], &filled(9)[..]);
+    }
+
+    #[test]
+    fn a_run_let_go_is_summed_again_from_what_the_device_holds() {
+        // j115-14: data read and checked, kept with its check; damaged on
+        // the device; let go - read again, it is summed again and fails.
+        let mut cache = Cache::with_data_share(Counting::new(16), 4, 2);
+        let good = [filled(5), filled(6)];
+        for (n, block) in good.iter().enumerate() {
+            cache.device_mut().inner.write_block(1 + n as u32, block).unwrap();
+        }
+        let checks = [block_check(&good[0]), block_check(&good[1])];
+        let mut run = alloc::vec![0u8; 2 * BLOCK_SIZE];
+        assert_eq!(cache.read_checked_blocks(1, &mut run, &checks).unwrap(), None);
+        cache.device_mut().inner.write_block(2, &filled(7)).unwrap();
+        // Still kept (on probation, once read): its check answers.
+        let saved = cache.sums_saved();
+        let mut one = alloc::vec![0u8; BLOCK_SIZE];
+        assert_eq!(cache.read_checked_blocks(2, &mut one, &checks[1..]).unwrap(), None);
+        assert_eq!(cache.sums_saved(), saved + 1);
+        // Two other blocks of data push block 1 (on probation) and then
+        // block 8 out of the share; block 2, read twice, stays...
+        let mut other = alloc::vec![0u8; 2 * BLOCK_SIZE];
+        cache.read_blocks(8, &mut other).unwrap();
+        assert_eq!(cache.read_checked_blocks(1, &mut run, &checks).unwrap(), None);
+        // ...until everything clean is let go: then it is what the
+        // device holds, summed again, and refused.
+        cache.forget_cached();
+        assert_eq!(cache.read_checked_blocks(1, &mut run, &checks).unwrap(), Some(1));
+        assert_eq!(&run[BLOCK_SIZE..], &filled(7)[..]);
     }
 
     #[test]

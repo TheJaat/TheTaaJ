@@ -36,7 +36,28 @@ pub(crate) struct Bitmap {
     /// begins: the first free block of a half-full terabyte is 16 MiB of
     /// bits away, and every block given out was searched for from there.
     full_below: Cell<usize>,
+    /// What searches for stretches learned (j115-14, `free_run`): a few
+    /// (from, want, mark), each saying that no stretch of `want` free
+    /// blocks starts at or past `from` and below `mark`. A commit's
+    /// stretch (META_RUN, always from the start of the data) passed the
+    /// same short holes again at every commit, up to RUN_TRIES of them:
+    /// a third of a small file's commit on the CPU at 10000 files.
+    runs: Cell<[RunMark; RUN_MARKS]>,
+    /// The slot of `runs` the next new search takes.
+    next_mark: Cell<usize>,
 }
+
+/// One search's lesson (`Bitmap::runs`); `want` 0: none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RunMark {
+    from: usize,
+    want: usize,
+    mark: usize,
+}
+
+/// How many searches' lessons are kept: a commit's stretch, a file's
+/// data from the start, and a file's data from where it ends.
+const RUN_MARKS: usize = 4;
 
 impl PartialEq for Bitmap {
     fn eq(&self, other: &Bitmap) -> bool {
@@ -66,7 +87,7 @@ impl Bitmap {
     pub(crate) fn new(len: usize) -> Bitmap {
         let pages = 1 + len.div_ceil(8).saturating_sub(FIRST).div_ceil(BLOCK_SIZE);
         let blank = Arc::new(empty_block());
-        Bitmap { pages: vec![blank.clone(); pages], blank, len, full_below: Cell::new(0) }
+        Bitmap { pages: vec![blank.clone(); pages], blank, len, full_below: Cell::new(0), runs: Cell::new([RunMark::default(); RUN_MARKS]), next_mark: Cell::new(0) }
     }
 
     /// Whether block `n` is in use; None past the end.
@@ -85,8 +106,46 @@ impl Bitmap {
         Arc::make_mut(&mut self.pages[page])[at] ^= 1 << (n % 8);
         if !value {
             self.full_below.set(self.full_below.get().min(n));
+            self.freed(n);
         }
         true
+    }
+
+    /// Block `n` is free now (`set`): a lesson may no longer pass the
+    /// stretch of free blocks it joined, if that is now long enough.
+    /// Only starts in that stretch changed; the longest of them, from
+    /// its first block (or the lesson's `from`), is looked at - `want`
+    /// blocks at most either way - and the mark goes back to that start
+    /// if it is `want` long. Else the lesson holds as it was.
+    fn freed(&self, n: usize) {
+        let mut runs = self.runs.get();
+        // Only a lesson whose `from` is at or below `n`, and whose mark is
+        // past `n + 1 - want`, can pass a start that now leads to `want`.
+        for run in runs.iter_mut().filter(|run| run.want > 0 && n >= run.from && n + 1 < run.mark + run.want) {
+            // Back to the stretch's first block, or `from`, at most
+            // `want - 1` blocks: if it began further back, it was `want`
+            // long before `n` was freed, so it starts at or past the
+            // mark (the lesson held), and `first` stops at the mark or
+            // past it - nothing to change.
+            let floor = (n + 1).saturating_sub(run.want).max(run.from);
+            let mut first = n;
+            while first > floor && self.get(first - 1) == Some(false) {
+                first -= 1;
+            }
+            if first >= run.mark {
+                continue;
+            }
+            let end = self.first_used_in(first, first + run.want).unwrap_or((first + run.want).min(self.len));
+            if end - first >= run.want {
+                run.mark = first;
+            }
+        }
+        self.runs.set(runs);
+    }
+
+    /// Every lesson forgotten: bits changed wholesale (`set_page`).
+    fn forget_runs(&self) {
+        self.runs.set([RunMark::default(); RUN_MARKS]);
     }
 
     /// The lowest free block from `from` on.
@@ -152,26 +211,72 @@ impl Bitmap {
     /// the way is looked at, at most `tries` of them; if none is long
     /// enough, the longest of those (shorter than `want`). None if
     /// nothing is free there.
+    ///
+    /// j115-14: what a search from `from` for `want` passed is kept
+    /// (`runs`): every stretch it found shorter than `want` and ended by
+    /// a block in use - not by `below`, which another search may set
+    /// further on. The next search from the same place for as many starts
+    /// where that one stopped. It finds what the search from `from`
+    /// would have: the stretches passed are shorter than asked, and none
+    /// grew since (a block freed takes the mark back, `freed`). Only if
+    /// none long enough is found within `tries` may the answer differ:
+    /// a stretch long enough past the full search's `tries`, or the
+    /// longest of the shorter ones from the mark on (from `from` again
+    /// if there are none past the mark) - which block, never anything
+    /// else.
     pub(crate) fn free_run(&self, from: usize, below: usize, want: usize, tries: usize) -> Option<(usize, usize)> {
         let below = below.min(self.len);
+        let mut runs = self.runs.get();
+        let slot = runs.iter().position(|run| run.want == want && run.from == from && want > 0);
+        let skipped = slot.map_or(from, |slot| runs[slot].mark.max(from));
+        let (found, best, passed) = self.scan(skipped, below, want, tries);
+        if want > 0 {
+            let slot = slot.unwrap_or_else(|| {
+                let next = self.next_mark.get();
+                self.next_mark.set((next + 1) % RUN_MARKS);
+                next
+            });
+            runs[slot] = RunMark { from, want, mark: passed };
+            self.runs.set(runs);
+        }
+        match (found, best) {
+            (Some(found), _) => Some(found),
+            (None, Some(best)) => Some(best),
+            // Nothing free past the mark: the shorter stretches it passed
+            // are all there is, as a full search finds them.
+            (None, None) if skipped > from => {
+                let (_, best, _) = self.scan(from, below, want, tries);
+                best
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// `free_run`'s walk from `at`: the first stretch of `want` (and so
+    /// where everything passed ends), else the longest seen and how far
+    /// the walk can be skipped - past every stretch it saw that was
+    /// shorter than `want` and ended by a block in use, not by `below`
+    /// (it may be longer past it, for another search).
+    fn scan(&self, at: usize, below: usize, want: usize, tries: usize) -> (Option<(usize, usize)>, Option<(usize, usize)>, usize) {
         let mut best: Option<(usize, usize)> = None;
-        let mut at = from;
+        let (mut at, mut passed) = (at, at);
         for _ in 0..tries {
             let Some(start) = self.first_free(at).filter(|&start| start < below) else { break };
             let limit = start.saturating_add(want).min(below);
-            let end = self.first_used_in(start, limit).unwrap_or(limit);
+            let used = self.first_used_in(start, limit);
+            let end = used.unwrap_or(limit);
             if end - start >= want {
-                return Some((start, want));
+                return (Some((start, want)), best, start);
             }
             if best.is_none_or(|(_, longest)| end - start > longest) {
                 best = Some((start, end - start));
             }
-            if end >= below {
+            if used.is_none() {
                 break;
             }
-            at = end;
+            (passed, at) = (end, end);
         }
-        best
+        (None, best, passed)
     }
 
     /// The same bits for a volume of `len` blocks: those past the old
@@ -211,6 +316,7 @@ impl Bitmap {
         }
         self.pages[page] = if same(&bits, &self.blank) { self.blank.clone() } else { bits };
         self.full_below.set(0);
+        self.forget_runs();
         Ok(())
     }
 
@@ -375,6 +481,129 @@ mod tests {
         let map = Bitmap::new(1 << 28);
         assert_eq!(map.free_run(5, usize::MAX, 256, 64), Some((5, 256)));
         assert_eq!(map.first_used_in(0, 1 << 28), None);
+    }
+
+    #[test]
+    fn a_search_that_starts_where_the_last_one_stopped_finds_what_a_full_one_would() {
+        // j115-14: the same few searches again and again (a commit's
+        // stretch from the start of the data, files' data), with blocks
+        // taken and freed between them - singly, in clumps, and the bits
+        // of a page replaced. Each answer against the model's full
+        // search: the same stretch whenever that finds one long enough;
+        // else none only if it finds none, and a free stretch no longer
+        // than asked.
+        let len = INLINE8_BITS + 2 * BLOCK_SIZE * 8 + 77;
+        let mut state = 0x7115_u64;
+        for round in 0..200 {
+            let mut map = Bitmap::new(len);
+            let mut model = vec![false; len];
+            let mark = |map: &mut Bitmap, model: &mut [bool], n: usize, used: bool| {
+                map.set(n, used);
+                model[n] = used;
+            };
+            let density = 30 + random(&mut state) % 60;
+            for n in 0..len {
+                if random(&mut state) % 100 < density {
+                    mark(&mut map, &mut model, n, true);
+                }
+            }
+            // Three places to search from, wants of 1 to 20, a few of
+            // them each: memos are kept, reused, and pushed out.
+            let froms = [random(&mut state) % 64, random(&mut state) % len, random(&mut state) % len];
+            for step in 0..300 {
+                let from = froms[random(&mut state) % 3];
+                let want = 1 + random(&mut state) % 20;
+                let want = if step % 3 == 0 { 16 } else { want };
+                let below = if random(&mut state) % 4 == 0 { from + random(&mut state) % (len + 50 - from) } else { len };
+                let tries = 1 + random(&mut state) % 40;
+                // The full search, on the model.
+                let below_ = below.min(len);
+                let (mut seen, mut m) = (Vec::new(), from);
+                while seen.len() < tries && m < below_ {
+                    if model[m] {
+                        m += 1;
+                        continue;
+                    }
+                    let start = m;
+                    while m < below_ && !model[m] && m - start < want {
+                        m += 1;
+                    }
+                    seen.push((start, m - start));
+                    if m - start >= want {
+                        break;
+                    }
+                }
+                let got = map.free_run(from, below, want, tries);
+                let what = alloc::format!("round {round} step {step}: from {from} below {below} want {want} tries {tries}");
+                match seen.iter().find(|&&(_, l)| l >= want) {
+                    Some(&full) => assert_eq!(got, Some(full), "{what}"),
+                    None if seen.is_empty() => assert_eq!(got, None, "{what}"),
+                    None => {
+                        let (start, l) = got.unwrap_or_else(|| panic!("{what}: none found, the full search found {seen:?}"));
+                        assert!(l >= 1 && l <= want && start >= from && start + l <= below_, "{what}: {got:?}");
+                        assert!((start..start + l).all(|n| !model[n]), "{what}: {got:?} is not free");
+                    }
+                }
+                // Take the stretch found (as a commit does), sometimes.
+                if let (Some((start, l)), true) = (got, random(&mut state) % 2 == 0) {
+                    for n in start..start + l {
+                        mark(&mut map, &mut model, n, true);
+                    }
+                }
+                // Free some blocks: one, or a clump (a commit's old blocks).
+                match random(&mut state) % 4 {
+                    0 => {
+                        let n = random(&mut state) % len;
+                        mark(&mut map, &mut model, n, false);
+                    }
+                    1 => {
+                        let first = random(&mut state) % len;
+                        for n in first..(first + 1 + random(&mut state) % 24).min(len) {
+                            mark(&mut map, &mut model, n, false);
+                        }
+                    }
+                    2 if step % 50 == 49 => {
+                        // A page's bits as a chunk read from the disk.
+                        let page = random(&mut state) % 2;
+                        let mut bits = empty_block();
+                        let room = if page == 0 { FIRST } else { BLOCK_SIZE };
+                        for byte in bits.iter_mut().take(room) {
+                            *byte = (random(&mut state) & 0xFF) as u8 & (random(&mut state) & 0xFF) as u8;
+                        }
+                        // Within the volume (page 0 and 1 are whole).
+                        map.set_page(page, Arc::new(bits)).unwrap();
+                        for n in start(page) * 8..(start(page) + room) * 8 {
+                            model[n] = bits[n / 8 - start(page)] & (1 << (n % 8)) != 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_cut_short_by_below_is_looked_at_again_by_a_search_that_goes_further() {
+        // j115-14: blocks 10 to 29 free, the rest in use. A search below
+        // 20 sees 10 of them, cut by `below` - not passed: a search for
+        // as many from the same place, below the end, finds all 16 from
+        // block 10.
+        let mut map = Bitmap::new(64);
+        for n in (0..10).chain(30..64) {
+            map.set(n, true);
+        }
+        assert_eq!(map.free_run(0, 20, 16, 8), Some((10, 10)));
+        assert_eq!(map.free_run(0, 64, 16, 8), Some((10, 16)));
+        // Block 25 taken: 15 free from 10, 4 from 26 - none of 16. The
+        // longest, twice: the second search starts past both (each ended
+        // by a block in use), finds nothing there, and looks again from
+        // the start for the longest.
+        map.set(25, true);
+        assert_eq!(map.free_run(0, 64, 16, 8), Some((10, 15)));
+        assert_eq!(map.free_run(0, 64, 16, 8), Some((10, 15)));
+        // Freed again: 20 in a row from 10, found from there.
+        map.set(25, false);
+        assert_eq!(map.free_run(0, 64, 16, 8), Some((10, 16)));
     }
 
     fn holds(map: &Bitmap, model: &[bool]) {

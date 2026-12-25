@@ -169,6 +169,20 @@ impl Disk {
         self.call(&[block::FLUSH], &mut reply).map(|_| ())
     }
 
+    /// FLUSH, sent and not waited for (j115-14): answered, through the
+    /// `Pending`, once every write the driver received before it is on
+    /// the medium (`abi::block::INFO`) - so it may follow writes still in
+    /// flight on the same channel.
+    pub fn send_flush(&self) -> Result<Pending, DiskError> {
+        let (answer, theirs) = crate::channel_create().map_err(DiskError::Unreachable)?;
+        if let Err(error) = crate::send(self.requests, &[block::FLUSH], &[theirs]) {
+            let _ = crate::close(theirs);
+            let _ = crate::close(answer);
+            return Err(DiskError::Unreachable(error));
+        }
+        Ok(Pending { answer, deadline: crate::ticks() + crate::ANSWER_WAIT })
+    }
+
     /// Whether the disk takes DISCARD (J117): its granularity and the
     /// most sectors one names, or None - also for a driver from before
     /// the protocol's version 3, which does not say.
@@ -365,6 +379,14 @@ impl Wait {
     /// Times what follows until it is dropped, if timing is on.
     fn start(kind: usize) -> Option<WaitTimer> {
         TIMING.load(Ordering::Relaxed).then(|| WaitTimer { kind, since: crate::monotonic_ns() })
+    }
+
+    /// One request of `kind` counted, its time inside another's (a FLUSH
+    /// sent behind writes, j115-14), if timing is on.
+    fn count(kind: usize) {
+        if TIMING.load(Ordering::Relaxed) {
+            WAITED[kind].1.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -627,6 +649,33 @@ impl taajfs::BlockDevice for Region {
     /// not: a window is not reused, nor this returned from, while the
     /// driver may still read it.
     fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        self.write_pieces(runs, false)
+    }
+
+    /// The runs, and a FLUSH sent behind them as soon as the last piece
+    /// is sent, not when its answer comes (j115-14): the driver answers
+    /// a FLUSH only once every write it received before it is on the
+    /// medium (`abi::block::INFO`; `serve` takes requests in order,
+    /// `serve_queued` holds a FLUSH back until nothing is in flight), and
+    /// a channel keeps its messages in order. So it covers every piece,
+    /// as the flush after `write_runs` did, with one wait for the disk
+    /// instead of two in a row: a commit's last two round trips to the
+    /// driver were the writes' answers and then the flush.
+    fn write_runs_flushed(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        self.write_pieces(runs, true)
+    }
+
+    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::FLUSH);
+        self.disk.flush().map_err(device_error("disk flush"))
+    }
+}
+
+impl Region {
+    /// `write_runs`, and with `flush` the FLUSH behind them
+    /// (`write_runs_flushed`). The writes' time is a write's wait, the
+    /// FLUSH counted as a flush (its time inside the write's).
+    fn write_pieces(&mut self, runs: &[(u32, &[u8])], flush: bool) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::WRITE);
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
@@ -675,20 +724,29 @@ impl taajfs::BlockDevice for Region {
                 }
             }
         }
+        // The FLUSH behind every piece sent - only if all were: one that
+        // could not be sent is an error anyway, and the flush then says
+        // nothing the caller relies on.
+        let flushed = match (flush, &failed) {
+            (true, None) => {
+                Wait::count(Wait::FLUSH);
+                Some(self.disk.send_flush())
+            }
+            _ => None,
+        };
         for (_, pending) in out {
             if let Err(error) = pending.wait() {
                 failed.get_or_insert(error);
             }
         }
-        match failed {
-            Some(error) => Err(device_error("disk write")(error)),
-            None => Ok(()),
+        // Its answer waited for whatever the writes said: nothing of this
+        // request is left in flight when this returns.
+        let flushed = flushed.map(|sent| sent.and_then(Pending::wait));
+        match (failed, flushed) {
+            (Some(error), _) => Err(device_error("disk write")(error)),
+            (None, Some(Err(error))) => Err(device_error("disk flush")(error)),
+            (None, _) => Ok(()),
         }
-    }
-
-    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
-        let _wait = Wait::start(Wait::FLUSH);
-        self.disk.flush().map_err(device_error("disk flush"))
     }
 }
 
