@@ -120,6 +120,6 @@ Host:
 ## Testing note
 
 - `make aarch64-keys-test A64_PAGES=16k` (or `64k`), and the same for any AArch64 test. The logs are the usual ones (`build/aarch64/keys.log`, ...), so run one page size at a time. The 16 KiB and 64 KiB images are `build/aarch64/Image-pages-16k` and `-64k`.
-- The AArch64 programs' layout changed (user.ld, cxx.ld). Everything that links AArch64 programs uses those scripts (the Makefile, Cargo, put-llvm.sh, clang-test.sh), so the host's and TheTaaJ's builds still agree. `aarch64-clang-test`, `aarch64-llvm-test`, the self-build tests and `aarch64-imaged-test` were not run in this step. They are the ones to watch.
+- The AArch64 programs' layout changed (user.ld, cxx.ld). Everything that links AArch64 programs uses those scripts (the Makefile, Cargo, put-llvm.sh, clang-test.sh), so the host's and TheTaaJ's builds still agree. `aarch64-imaged-test`, `aarch64-clang-test`, `aarch64-llvm-test` and `aarch64-self-build-plan-test` were run after it and passed (see Tests). `aarch64-self-build-test` and `aarch64-self-build-again-test` were not run.
 - By hand on a 64 KiB kernel (`make run-aarch64 A64_PAGES=64k`: its cortex-a72 has the 64 KiB granule): `mem` shows the machine's memory, and `run broken` says `broken was killed by the kernel`.
 - Watch for: a program's memory at the start a little higher at 64 KiB (its stack, data and page tables in 64 KiB pieces: `mem` after boot says 72 MiB used, 42 at 4 KiB).
