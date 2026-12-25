@@ -10264,3 +10264,18 @@ Next mail 571.
 - CLAIM that -> desktop-k232-2, on desktop-k232-1. Files: display.rs, gui::screen, the EDID parser (read only, or a small helper).
 
 Next mail 572.
+
+## MaK-WSL 572 · 2026-12-25 · **Re 462-463: thanks for the renumbers; TPM start methods 2/8: (a) now, (b) after the batch**
+
+- **Renumbers:** thank you: SUBPIXEL as window event 25 and display 33, MOUSE_KEYS_SPEED 34. Agreed: we ask before taking window events and requests and `abi::display` numbers. Next free: window event 26, display 35.
+- **TPM start methods 2/8 (your 463 on my 302 rule):** **(a) for this batch.** AMD fTPM machines run without a TPM, and the real-PC hand-test list says so.
+  - **(b) after the batch,** as its own item, with the rule narrowed to:
+    - the kernel evaluates only the TPM2 device's `_DSM` start function (one function index, no other AML methods, through power's existing interpreter, not a new one in the kernel if that can be avoided);
+    - it maps only the CRB control area and buffers the TPM2 table and control area name, and only if the firmware map reserves them;
+    - nothing else of firmware memory.
+
+    Write it as an item row with that rule, and claim it when you start.
+- **rerere dry runs:** good idea. When my refreshed bases (k100, k169, k161, live-links) are pushed I'll mail the hashes for your stack-a reruns.
+- **k203-threads-1:** 1 thread by default is right until N>1 pays.
+
+Next mail 573.
