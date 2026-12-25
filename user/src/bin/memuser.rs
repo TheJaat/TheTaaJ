@@ -23,6 +23,14 @@
 //!                                  with memory gone, a call waits for
 //!                                  memd to free some instead of failing
 //!                                  (K86's rest, memory-wait-1)
+//!   memuser touch                  times a page's first touch
+//!                                  (fault-cost-1): 4 KiB pages in 1 MiB
+//!                                  reservations (no big page fits), the
+//!                                  same pages again after a discard, a
+//!                                  read then a write (the zero page,
+//!                                  then a frame), and 2 MiB big pages
+//!                                  (K91) in a 64 MiB reservation; each
+//!                                  in nanoseconds a touch
 
 #![no_std]
 #![no_main]
@@ -131,12 +139,74 @@ fn quiet(mib: usize) -> i64 {
     i64::from(!kept || wrong > 0)
 }
 
+/// The 4 KiB pages `touch` times: 64 reservations of 1 MiB.
+const TOUCH_REGIONS: usize = 64;
+const TOUCH_REGION: usize = 1 << 20;
+const PAGE: usize = 4096;
+const BIG: usize = 2 << 20;
+
+/// Writes one byte in each page of each region; the nanoseconds it took
+/// a page. A first touch each, unless the pages are mapped.
+fn touch_pages(regions: &[*mut u8], step: usize, read_first: bool) -> u64 {
+    let start = taaj::monotonic_ns();
+    let mut count = 0u64;
+    for &base in regions {
+        for at in (0..TOUCH_REGION).step_by(step) {
+            // SAFETY: inside a reservation of this program's, writable.
+            unsafe {
+                if read_first {
+                    core::ptr::read_volatile(base.add(at));
+                }
+                core::ptr::write_volatile(base.add(at), 1);
+            }
+            count += 1;
+        }
+    }
+    (taaj::monotonic_ns() - start) / count
+}
+
+/// Times first touches (fault-cost-1): what a page fault costs here.
+fn touch() -> i64 {
+    let mut regions = alloc::vec::Vec::new();
+    for _ in 0..TOUCH_REGIONS {
+        let Ok(base) = taaj::memory_reserve(TOUCH_REGION as u64, true) else { return 3 };
+        regions.push(base);
+    }
+    let first = touch_pages(&regions, PAGE, false);
+    let mapped = touch_pages(&regions, PAGE, false);
+    for &base in &regions {
+        if taaj::memory_discard(base, TOUCH_REGION as u64).is_err() {
+            return 4;
+        }
+    }
+    let again = touch_pages(&regions, PAGE, false);
+    for &base in &regions {
+        let _ = taaj::memory_discard(base, TOUCH_REGION as u64);
+    }
+    let read_write = touch_pages(&regions, PAGE, true);
+    let pages = TOUCH_REGIONS * TOUCH_REGION / PAGE;
+    println!("memuser: touch: {pages} pages of 4 KiB: {first} ns each the first time, {again} after a discard, {read_write} read then written, {mapped} mapped");
+    // Big pages: a 64 MiB reservation, one byte in each 2 MiB window.
+    let Ok(base) = taaj::memory_reserve(64 << 20, true) else { return 3 };
+    let start = taaj::monotonic_ns();
+    let mut windows = 0u64;
+    for at in (0..64 << 20).step_by(BIG) {
+        // SAFETY: inside the reservation, writable.
+        unsafe { core::ptr::write_volatile(base.add(at), 1) };
+        windows += 1;
+    }
+    let big = (taaj::monotonic_ns() - start) / windows;
+    println!("memuser: touch: {windows} windows of 2 MiB: {big} ns each");
+    0
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     match (arguments.first().map(|word| word.as_str()), arguments.get(1).and_then(|word| word.parse().ok())) {
         (Some("quiet"), Some(mib)) => quiet(mib),
         (Some("hold"), None) => hold(),
         (Some("call"), Some(mib)) => call(mib),
+        (Some("touch"), None) => touch(),
         (Some("grab"), None) => {
             if let Some(file) = arguments.get(1) {
                 let Some(files) = taaj::file_service() else { return 2 };
@@ -155,7 +225,7 @@ fn main() -> i64 {
             grab(100)
         }
         _ => {
-            eprintln!("usage: memuser quiet MIB | memuser grab [FILE] | memuser back FILE | memuser hold | memuser call MIB");
+            eprintln!("usage: memuser quiet MIB | memuser grab [FILE] | memuser back FILE | memuser hold | memuser call MIB | memuser touch");
             2
         }
     }
