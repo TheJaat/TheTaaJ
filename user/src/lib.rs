@@ -624,6 +624,14 @@ pub fn channel_create() -> Result<(Handle, Handle), Error> {
     Ok((ends[0], ends[1]))
 }
 
+/// A new stream channel (pipe-capacity-1, abi::channel_flags::STREAM):
+/// a pipe's - its room 64 KiB of data, small writes joined.
+pub fn channel_create_stream() -> Result<(Handle, Handle), Error> {
+    let mut ends = [0u64; 2];
+    abi::decode(syscall(call::CHANNEL_CREATE, ends.as_mut_ptr() as u64, abi::channel_flags::STREAM, 0))?;
+    Ok((ends[0], ends[1]))
+}
+
 /// Sends `data` and `handles` (which leave this process) on `channel`.
 pub fn send(channel: Handle, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
     abi::decode(syscall5(

@@ -102,6 +102,17 @@ extern int *__errno_location(void);
 #define ECANCELED       125 /* cancelled */
 #define EOWNERDEAD      130 /* its owner died holding it */
 #define ENOTRECOVERABLE 131 /* broken past repair */
+/* Berkeley sockets' own (k264-4): CPython's errno module and its
+ * exception classes name them (BrokenPipeError is EPIPE or ESHUTDOWN),
+ * and its tests ask for each. Linux's numbers. */
+#define ENOTBLK          15 /* not a block device */
+#define EREMOTE          66 /* the object is remote */
+#define EUSERS           87 /* too many users */
+#define ESOCKTNOSUPPORT  94 /* no such kind of socket */
+#define EPFNOSUPPORT     96 /* no such protocol family */
+#define ESHUTDOWN       108 /* the socket was shut down: nothing more can be sent */
+#define ETOOMANYREFS    109 /* too many references */
+#define EHOSTDOWN       112 /* the machine is down */
 #define EWOULDBLOCK EAGAIN
 #define ENOTSUP     EOPNOTSUPP
 

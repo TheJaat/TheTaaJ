@@ -109,7 +109,7 @@ fn now(fd: c_int) -> Now {
             Some(mut socket) => {
                 let ready = socket.ready();
                 let revents = (if ready.readable { READ } else { 0 }) | (if ready.writable { WRITE } else { 0 }) | (if ready.hung_up { POLLHUP } else { 0 });
-                Now { revents, wait_on: ready.wait_on, unknown: false }
+                Now { revents, wait_on: ready.wait_on, unknown: ready.look_again }
             }
             None => Now { revents: 0, wait_on: None, unknown: true },
         },
