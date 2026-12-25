@@ -3784,12 +3784,15 @@ endif
 # RISC-V's (make-test-disk-from) - every program a signed package,
 # built for i686, the host's files (welcome, long, docs) - without the
 # apps (no screen driver on i686 yet). Made afresh each time; booted by
-# i686-test's disk boot on a virtio disk (PCI, k175-7).
+# i686-test's disk boot on a virtio disk (PCI, k175-7). ipcbench is
+# signed into its list too, for i686-test's jit boot to put in /bin
+# (ports-32-jit-1), as ipcbench-test puts it on its own disks.
 I686_USER_BIN = user/target/$(USER_I686_TARGET)/release
 I686_DISK     = $(BUILD_DIR)/i686/taaj-disk.img
 i686-disk: user-i686 cprogs-i686 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/i686
 	$(call make-test-disk-from,$(I686_DISK),$(I686_USER_BIN),$(C_I686_BIN),$(RUN_DISK_BLOCKS))
+	$(call sign-disk-for,$(I686_DISK),ipcbench=$(I686_USER_BIN)/ipcbench)
 	@echo "i686-disk: $(I686_DISK)"
 
 kernel-i686: user-i686 ctls-i686
@@ -3818,7 +3821,7 @@ run-i686: kernel-i686 i686-disk
 HAVE_I686 := $(shell command -v qemu-system-i386 >/dev/null && echo yes)
 i686-test: kernel-i686 i686-disk
 ifeq ($(HAVE_I686),yes)
-	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686 $(I686_DISK)
+	TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686 $(I686_DISK) $(I686_USER_BIN)/ipcbench
 else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
 endif
