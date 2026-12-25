@@ -279,12 +279,21 @@ const _: () = assert!(
         && core::mem::size_of::<Timeval>() == 16
         && core::mem::size_of::<Rusage>() == 144
 );
-#[cfg(target_pointer_width = "32")]
+#[cfg(target_arch = "x86")]
 const _: () = assert!(
     core::mem::size_of::<Timespec>() == 12
         && core::mem::offset_of!(Timespec, tv_nsec) == 8
         && core::mem::size_of::<Timeval>() == 12
         && core::mem::size_of::<Rusage>() == 80
+);
+// RV32 and ARMv7 (k175-rv32-2): the time_t 8-aligned, so a timespec is
+// 16 there too, and struct rusage 2 x 16 + 14 x 4 = 88 (clang's).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 16
+        && core::mem::offset_of!(Timespec, tv_nsec) == 8
+        && core::mem::size_of::<Timeval>() == 16
+        && core::mem::size_of::<Rusage>() == 88
 );
 
 const RUSAGE_SELF: c_int = 0;

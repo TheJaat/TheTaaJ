@@ -18,6 +18,10 @@
  * 128   pthread_create or pthread_join failed
  * 256   built with CTLS_OFFSET, but the template is not that far off its
  *       alignment - the case below was not tested
+ * 512   RISC-V (k175-rv32-2): the thread pointer, read from tp, is not
+ *       where the C library put this thread's block (variant I: the
+ *       block at tp plus the template's offset from its alignment), or
+ *       a new thread has the main thread's tp
  *
  * The template's offset: a thread-local block is placed by the
  * template's address modulo its alignment, which the linker counted
@@ -60,6 +64,51 @@ static int fresh(void)
 
 static void *main_counter;
 
+#if defined(__riscv)
+/* Where the C library put this thread's block (dl_iterate_phdr's
+ * dlpi_tls_data, from the thread's own record, not from tp), and the
+ * template's offset from its alignment. */
+struct tls_view {
+    uintptr_t data;
+    uintptr_t offset;
+    int found;
+};
+static void *main_tp;
+
+static int tls_header(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    struct tls_view *view = data;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS && info->dlpi_phdr[i].p_align) {
+            view->offset = (uintptr_t)(info->dlpi_phdr[i].p_vaddr % info->dlpi_phdr[i].p_align);
+            view->data = (uintptr_t)info->dlpi_tls_data;
+            view->found = 1;
+        }
+    return 1;
+}
+
+static void *thread_pointer(void)
+{
+    void *tp;
+    __asm__ volatile("mv %0, tp" : "=r"(tp));
+    return tp;
+}
+
+/* Variant I with no gap (the RISC-V psABI; lld counts the template's
+ * offset in): the block starts at tp plus the template's offset from
+ * its alignment. The thread-locals' addresses are tp plus constants the
+ * linker chose, so they alone cannot tell a wrong tp; the library's own
+ * record of the block can. */
+static int tp_holds(void)
+{
+    struct tls_view view = { 0, 0, 0 };
+    dl_iterate_phdr(tls_header, &view);
+    uintptr_t tp = (uintptr_t)thread_pointer();
+    return tp != 0 && view.found && view.data != 0 && view.data == tp + view.offset;
+}
+#endif
+
 #ifdef CTLS_OFFSET
 /* The PT_TLS header's address modulo its alignment, or -1. */
 static int template_offset(struct dl_phdr_info *info, size_t size, void *data)
@@ -78,6 +127,10 @@ static void *other(void *unused)
     int failed = fresh() ? 8 : 0;
     if ((void *)&counter == main_counter)
         failed |= 16;
+#if defined(__riscv)
+    if (!tp_holds() || thread_pointer() == main_tp)
+        failed |= 512;
+#endif
     counter = 200;
     zeros[0] = 1;
     errno = EINVAL;
@@ -92,6 +145,11 @@ int main(void)
     dl_iterate_phdr(template_offset, &offset);
     if (offset != CTLS_OFFSET)
         failed |= 256;
+#endif
+#if defined(__riscv)
+    main_tp = thread_pointer();
+    if (!tp_holds())
+        failed |= 512;
 #endif
     main_counter = &counter;
     counter = 100;

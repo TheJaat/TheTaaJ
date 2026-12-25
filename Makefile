@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test user-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test user-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test cprogs-riscv32 cprogs-riscv32-locked
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3865,12 +3865,74 @@ user-riscv32: $(CRYPTO_C_DIR)/riscv32/libtaaj_audited.a user-files-check
 	cd user && $(USER_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_RV32_TARGET).json $(addprefix --bin ,$(USER_RV32_BINS))
 
 kernel-riscv32: user-riscv32
+	$(MAKE) --no-print-directory cprogs-riscv32 C_RV32_PROGRAMS=ctls
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
 	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_RV32_TARGET).json)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV32_ELF)
 
 run-riscv32: kernel-riscv32
 	$(RV32_QEMU) -kernel $(KERNEL_RV32_ELF)
+
+# The C library for RV32 (k175-rv32-2), as cprogs-riscv64's: libc's Rust
+# half for targets/riscv32gc-unknown-none-elf.json (its own target
+# directory, libc/target/riscv32), the C half - RISC-V 64's list: ilp32d's
+# long double is IEEE quad there too, libm/ld128 - by the system's clang
+# for rv32gc/ilp32d, put together as libc.a; then the C programs linked
+# against it with user.ld, and ctls again with its thread-local template
+# 32 bytes past a multiple of 64 (libc/programs/ctls.c says why). Into
+# build/c-riscv32; the kernel embeds ctls (programs.rs), which
+# kernel-riscv32 makes first. Every one of C_PROGRAMS by default:
+# `make cprogs-riscv32` is the check that they all build for RV32.
+RV32_CARGO        = CARGO_TARGET_DIR=target/riscv32 $(USER_CARGO)
+C_RV32_BIN        = $(BUILD_DIR)/c-riscv32
+LIBC_RV32_RUST    = $(LIBC_DIR)/target/riscv32/$(USER_RV32_TARGET)/release/libc.a
+LIBC_C_RV32       = $(LIBC_C_A64)
+C_RV32_PROGRAMS   = $(C_PROGRAMS) ctls
+# -Wno-atomic-alignment: RV32 has no 8-byte atomic instruction, so C's
+# 64-bit __atomic_* (signal.c's masks) are calls to __atomic_*_8 - the
+# locked ones of the taaj crate libc is built on (user/src/lib.rs,
+# abi::atomic64: the user's "RV32 with locks") - and clang says each
+# is not lock-free.
+TAAJ_RV32_CFLAGS  = --target=riscv32-unknown-elf -march=rv32gc -mabi=ilp32d -mcmodel=medany \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-atomic-alignment -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_RV32_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-riscv32 cprogs-riscv32-locked: PATH := $(SYSTEM_PATH)
+cprogs-riscv32:
+	@mkdir -p $(C_RV32_BIN)
+	@flock $(C_RV32_BIN)/.lock $(MAKE) --no-print-directory cprogs-riscv32-locked C_RV32_PROGRAMS="$(C_RV32_PROGRAMS)"
+
+cprogs-riscv32-locked: $(CRYPTO_C_DIR)/riscv32/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(RV32_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_RV32_TARGET).json
+	@if $(call libc-stale,$(C_RV32_BIN)/libc.a,$(LIBC_RV32_RUST)); then \
+	    mkdir -p $(C_RV32_BIN)/lib/libm/ld128 $(C_RV32_BIN)/lib/musl && \
+	    for part in $(LIBC_C_RV32); do \
+	        clang $(TAAJ_RV32_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_RV32_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_RV32_RUST) $(C_RV32_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_RV32_BIN)/libc.a.new && \
+	    ar rs $(C_RV32_BIN)/libc.a.new $(addprefix $(C_RV32_BIN)/lib/,$(addsuffix .o,$(LIBC_C_RV32))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_RV32_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_RV32_BIN)/libc.a); }; \
+	else echo "  libc.a (RISC-V 32) is up to date"; fi
+	@for program in $(filter-out ctls,$(C_RV32_PROGRAMS)); do \
+	    clang $(TAAJ_RV32_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_RV32_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_RV32_LDFLAGS) $(C_RV32_BIN)/$$program.o $(C_RV32_BIN)/libc.a -o $(C_RV32_BIN)/$$program || exit 1; \
+	done
+	@if echo " $(C_RV32_PROGRAMS) " | grep -q " ctls "; then \
+	    sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_RV32_BIN)/ctls.ld && \
+	    grep -q 'ALIGN(64) + 32' $(C_RV32_BIN)/ctls.ld && \
+	    clang $(TAAJ_RV32_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_RV32_BIN)/ctls.o && \
+	    ld.lld $(filter-out -T user/user.ld,$(TAAJ_RV32_LDFLAGS)) -T $(C_RV32_BIN)/ctls.ld $(C_RV32_BIN)/ctls.o $(C_RV32_BIN)/libc.a -o $(C_RV32_BIN)/ctls 2>&1 \
+	        | grep -v "is not a multiple of alignment" || true; \
+	    test $(C_RV32_BIN)/ctls -nt $(C_RV32_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }; \
+	fi
+	@echo "cprogs-riscv32: libc.a and $(words $(C_RV32_PROGRAMS)) C program(s) for RV32 in $(C_RV32_BIN)"
+else
+	@echo "Clang or lld not found: no C programs for RISC-V 32 (sudo apt install clang lld)"; exit 1
+endif
 
 # The RV32 kernel's boots, as armv7-test's: `noinit` - the kernel's
 # checks and the programs' (user mode, IPC, files, kill) - then the SBI

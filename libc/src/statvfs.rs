@@ -53,11 +53,19 @@ const _: () = assert!(
         && core::mem::offset_of!(Statvfs, f_fsid) == 64
         && core::mem::size_of::<Statvfs>() == 88
 );
-#[cfg(target_pointer_width = "32")]
+#[cfg(target_arch = "x86")]
 const _: () = assert!(
     core::mem::offset_of!(Statvfs, f_blocks) == 8
         && core::mem::offset_of!(Statvfs, f_fsid) == 56
         && core::mem::size_of::<Statvfs>() == 68
+);
+// RV32 and ARMv7 (k175-rv32-2): the counts 8-aligned, so 4 bytes of tail
+// after the last unsigned long - 72 (clang's for riscv32 and armv7a).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+const _: () = assert!(
+    core::mem::offset_of!(Statvfs, f_blocks) == 8
+        && core::mem::offset_of!(Statvfs, f_fsid) == 56
+        && core::mem::size_of::<Statvfs>() == 72
 );
 
 /// `ST_RDONLY`: the file system cannot be changed through this name.
