@@ -139,9 +139,17 @@ pub fn describe_kind(kind: Kind) -> String {
     }
 }
 
+/// A string the firmware gave (a path, an id), fit for a log line
+/// (review of k220-k245-1): a control byte - an escape that would move
+/// the terminal's cursor or clear its screen, a newline that would fake
+/// a line of its own - shown as `?`.
+pub fn shown(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// A controller in one line, for power's log.
 pub fn describe(c: &Controller) -> String {
-    let mut line = alloc::format!("{} ({}): {}", c.path, c.hid, describe_kind(c.kind));
+    let mut line = alloc::format!("{} ({}): {}", shown(&c.path), shown(&c.hid), describe_kind(c.kind));
     let mut memory = c.memory.iter().map(|&(base, length)| alloc::format!("{base:#x} ({length:#x} bytes)"));
     match memory.next() {
         Some(first) => {
@@ -194,7 +202,7 @@ pub fn describe_pin(p: &PinInterrupt, controllers: &[Controller]) -> String {
         }
         None => "a controller not found".into(),
     };
-    alloc::format!("{}'s interrupt: pin {:#x} of {} ({on}), {trigger}", p.device, p.pin, p.controller)
+    alloc::format!("{}'s interrupt: pin {:#x} of {} ({on}), {trigger}", shown(&p.device), p.pin, shown(&p.controller))
 }
 
 /// What power asks the kernel for one controller (platform-dev-1,
@@ -321,9 +329,10 @@ impl Granted {
             let polarity = Polarity::from_acpi(pin[3])?;
             pins.push((u16::from_le_bytes([pin[0], pin[1]]), Trigger { level: pin[2] != 0, polarity }));
         }
+        // No control byte: the drivers say these in their log lines.
         let mut text = || -> Option<String> {
             let n = take(1)?[0] as usize;
-            core::str::from_utf8(take(n)?).ok().map(String::from)
+            core::str::from_utf8(take(n)?).ok().filter(|t| !t.chars().any(char::is_control)).map(String::from)
         };
         let (hid, path) = (text()?, text()?);
         (at == b.len() && matches!(kind, KIND_AMD_GPIO | KIND_INTEL_GPIO | KIND_AMD_I2C)).then_some(Granted { kind, clock_khz, hid, path, ranges, pins })
@@ -502,6 +511,22 @@ mod tests {
         let mut unknown = bytes.clone();
         unknown[0] = 9;
         assert_eq!(Granted::decode(&unknown), None, "a kind not known");
+    }
+
+    /// review of k220-k245-1, bug 7: what the firmware names is said in
+    /// the log without a byte that would act on the terminal.
+    #[test]
+    fn the_firmwares_names_are_said_without_control_bytes() {
+        assert_eq!(shown("\\_SB_.GPO0"), "\\_SB_.GPO0");
+        assert_eq!(shown("AMDI\u{1b}[2J0030\nfake"), "AMDI?[2J0030?fake");
+        let c = Controller { path: "\\_SB_.\u{1b}[H".into(), hid: "AMDI0030\r".into(), kind: Kind::AmdGpio, memory: alloc::vec![(0xFED8_1500, 0x400)], interrupt: None };
+        let line = describe(&c);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        let mut granted = Granted::of(&c, &platform_ask(&c, 4096).unwrap(), &[]);
+        assert!(Granted::decode(&granted.encode()).is_none(), "a control byte in what power tells a driver: refused");
+        granted.path = "\\_SB_.GPO0".into();
+        granted.hid = "AMDI0030".into();
+        assert_eq!(Granted::decode(&granted.encode()), Some(granted));
     }
 
     #[test]

@@ -341,15 +341,28 @@ pub mod intel {
 
     impl<R: Registers> Intel<R> {
         /// The controller, from its communities' registers in the
-        /// `_CRS`'s order. None if there are not as many as the chipset
-        /// has.
-        pub fn new(chipset: &'static Chipset, communities: impl IntoIterator<Item = R>) -> Option<Intel<R>> {
+        /// `_CRS`'s order, each with the bytes mapped for it (its range's
+        /// length). None if there are not as many as the chipset has, or
+        /// if a community's registers - the groups' and the pads', at the
+        /// controller's own PADBAR - are not all inside its range.
+        pub fn new(chipset: &'static Chipset, communities: impl IntoIterator<Item = (R, usize)>) -> Option<Intel<R>> {
             let mut mapped: [Option<Mapped<R>>; COMMUNITIES_MAX] = Default::default();
             let mut count = 0;
-            for mut registers in communities {
+            for (mut registers, length) in communities {
                 let slot = mapped.get_mut(count)?;
+                let range = chipset.communities.get(count)?;
                 let padbar = registers.read(PADBAR) as usize;
                 let stride = if registers.read(REVID) >> 16 >= REVISION_PADCFG2 { 16 } else { 8 };
+                let pads = usize::from(range.last - range.first) + 1;
+                let groups = pads.div_ceil(usize::from(chipset.group));
+                // PADBAR is read from the device: the last pad's
+                // configuration must end inside the range, as must the
+                // last group's lock pair and status and enable words.
+                let pads_end = padbar.checked_add(pads.checked_mul(stride)?)?;
+                let groups_end = [chipset.padcfglock + groups * 8, chipset.hostsw_own + groups * 4, chipset.is + groups * 4, chipset.ie + groups * 4];
+                if pads_end > length || groups_end.iter().any(|&end| end > length) || padbar < REVID + 4 {
+                    return None;
+                }
                 *slot = Some(Mapped { registers, padbar, stride });
                 count += 1;
             }
@@ -412,17 +425,27 @@ pub mod intel {
             let chipset = self.chipset;
             for (n, c) in self.communities.iter_mut().enumerate().filter_map(|(n, c)| Some((n, c.as_mut()?))) {
                 let range = chipset.communities[n];
-                let groups = (range.last - range.first) / chipset.group + 1;
-                for group in 0..usize::from(groups) {
+                let pads = u32::from(range.last - range.first) + 1;
+                let groups = pads.div_ceil(u32::from(chipset.group));
+                for group in 0..groups {
+                    // The group's own pads: its first `group` bits, fewer
+                    // in a community's last group. A bit past them is no
+                    // pad here - read as one it would be the next
+                    // group's, or the next community's first.
+                    let in_group = (pads - group * u32::from(chipset.group)).min(u32::from(chipset.group));
+                    let valid = if in_group >= 32 { u32::MAX } else { (1u32 << in_group) - 1 };
+                    let group = group as usize;
                     let enabled = c.registers.read(chipset.ie + group * 4);
-                    let pending = c.registers.read(chipset.is + group * 4) & enabled;
-                    if pending == 0 {
-                        continue;
+                    let pending = c.registers.read(chipset.is + group * 4) & enabled & valid;
+                    // An enable past the pads (the firmware's, or a
+                    // device's nonsense) switched off: nobody's.
+                    let mut keep = enabled & valid;
+                    if pending != 0 {
+                        c.registers.write(chipset.is + group * 4, pending);
                     }
-                    c.registers.write(chipset.is + group * 4, pending);
-                    let mut keep = enabled;
-                    for bit in (0..32).filter(|b| pending & (1 << b) != 0) {
+                    for bit in (0..in_group).filter(|b| pending & (1 << b) != 0) {
                         let pin = range.first + group as u16 * chipset.group + bit as u16;
+                        debug_assert!(pin <= range.last);
                         if !self.ours.has(pin) {
                             keep &= !(1 << bit);
                         } else {
@@ -726,8 +749,11 @@ mod tests {
         }
     }
 
+    /// What `_CRS` gives each community here: a page.
+    const MAPPED: usize = 0x1000;
+
     fn controller(revision: u32) -> Intel<Community> {
-        Intel::new(&intel::SUNRISE_POINT_LP, [Community::new(revision), Community::new(revision), Community::new(revision)]).unwrap()
+        Intel::new(&intel::SUNRISE_POINT_LP, [(Community::new(revision), MAPPED), (Community::new(revision), MAPPED), (Community::new(revision), MAPPED)]).unwrap()
     }
 
     fn fired_intel(c: &mut Intel<Community>) -> Vec<u16> {
@@ -749,8 +775,8 @@ mod tests {
     fn intels_chipsets_are_known_by_their_acpi_id() {
         assert_eq!(intel::chipset("INT344B").map(|c| c.name), Some("Sunrise Point-LP"));
         assert_eq!(intel::chipset("INT34BB"), None, "a layout not known here");
-        assert!(Intel::new(&intel::SUNRISE_POINT_LP, [Community::new(0x93), Community::new(0x93)]).is_none(), "a community short");
-        let seven = (0..7).map(|_| Community::new(0x93));
+        assert!(Intel::new(&intel::SUNRISE_POINT_LP, [(Community::new(0x93), MAPPED), (Community::new(0x93), MAPPED)]).is_none(), "a community short");
+        let seven = (0..7).map(|_| (Community::new(0x93), MAPPED));
         assert!(Intel::new(&intel::SUNRISE_POINT_LP, seven).is_none(), "too many");
     }
 
@@ -843,5 +869,48 @@ mod tests {
         sim(&mut c, 1).regs.insert(intel::SUNRISE_POINT_LP.is + 4, 1 << 20);
         assert!(fired_intel(&mut c).is_empty());
         assert_eq!(sim(&mut c, 1).get(intel::SUNRISE_POINT_LP.is + 4), 1 << 20, "not acknowledged either");
+    }
+
+    /// review of k220-k245-1, bug 7: a group has 24 pads, its registers
+    /// 32 bits - bits 24-31 (and those past a community's last pad) are
+    /// no pad of this group, and read as pins they are the next group's
+    /// or the next community's.
+    #[test]
+    fn an_intel_status_bit_past_a_groups_pads_is_no_pin() {
+        let mut c = controller(0x93);
+        // Pin 48: community 1's first pad - and what community 0's group
+        // 1, bit 24, would be taken for.
+        c.configure(48, EDGE_LOW).unwrap();
+        let s = sim(&mut c, 0);
+        s.regs.insert(intel::SUNRISE_POINT_LP.ie + 4, 1 << 24);
+        s.regs.insert(intel::SUNRISE_POINT_LP.is + 4, 1 << 24);
+        assert!(fired_intel(&mut c).is_empty(), "no pad: not pin 48");
+        assert_eq!(sim(&mut c, 0).get(intel::SUNRISE_POINT_LP.ie + 4), 0, "no pad's enable left on");
+        // Community 2 (pads 120-151): group 1 has 8 pads; bit 8 is none.
+        c.configure(144, EDGE_LOW).unwrap();
+        let s = sim(&mut c, 2);
+        let ie = s.get(intel::SUNRISE_POINT_LP.ie + 4);
+        s.regs.insert(intel::SUNRISE_POINT_LP.ie + 4, ie | 1 << 8);
+        s.regs.insert(intel::SUNRISE_POINT_LP.is + 4, 1 << 8 | 1 << 0);
+        assert_eq!(fired_intel(&mut c), [144], "pad 24 of community 2 alone");
+        assert_eq!(sim(&mut c, 2).get(intel::SUNRISE_POINT_LP.ie + 4), 1 << 0);
+    }
+
+    /// review of k220-k245-1, bug 7: PADBAR is the controller's word; the
+    /// pads' registers it points at must be inside what `_CRS` mapped.
+    #[test]
+    fn an_intel_community_whose_pads_lie_past_its_range_is_refused() {
+        let short = |padbar: u32, length: usize| {
+            let mut far = Community::new(0x94);
+            far.regs.insert(intel::PADBAR, padbar);
+            Intel::new(&intel::SUNRISE_POINT_LP, [(Community::new(0x94), MAPPED), (far, length), (Community::new(0x94), MAPPED)]).is_none()
+        };
+        assert!(!short(PADBAR as u32, MAPPED), "the test's own: inside");
+        // Community 1: 72 pads of 16 bytes from PADBAR.
+        assert!(short(0xF00, MAPPED), "pads past the range's end");
+        assert!(short(u32::MAX, MAPPED), "an overflow");
+        assert!(short(PADBAR as u32, 0x100), "even the groups' registers past it");
+        assert!(!short(PADBAR as u32, PADBAR + 72 * 16), "exactly to the end");
+        assert!(short(PADBAR as u32, PADBAR + 72 * 16 - 1), "one byte short");
     }
 }

@@ -130,7 +130,8 @@ fn start(granted: &Granted, device: Handle, watchers: &Watchers) -> Result<(), S
         acpi_pins::KIND_AMD_GPIO => Pins::Amd(Amd::new(at(granted.ranges.first().ok_or("no range")?.0))),
         acpi_pins::KIND_INTEL_GPIO => {
             let chipset = gpio::intel::chipset(&granted.hid).ok_or("a layout not known here")?;
-            Pins::Intel(Intel::new(chipset, granted.ranges.iter().map(|&(offset, _)| at(offset))).ok_or("not as many ranges as the chipset has communities")?)
+            let communities = granted.ranges.iter().map(|&(offset, length)| (at(offset), length as usize));
+            Pins::Intel(Intel::new(chipset, communities).ok_or("not as many ranges as the chipset has communities, or a community's pads past its range")?)
         }
         _ => return Err("not a GPIO controller".into()),
     };
