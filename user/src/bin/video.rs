@@ -383,7 +383,13 @@ fn main() -> i64 {
     let avi = match avi::open(&mut source) {
         Ok(avi) => avi,
         Err(why) => {
-            eprintln!("video: {name}: {}", why.describe());
+            // An H.264 or VP9 film (k236-video-1): vplay's, not ours.
+            let mut head = [0u8; 8];
+            let read = source.read_at(0, &mut head).unwrap_or(0);
+            match avi::film_kind(&head[..read]) {
+                Some(kind) => eprintln!("video: {name}: not an AVI but {kind} (H.264 and VP9 films): `vplay {name}` plays it"),
+                None => eprintln!("video: {name}: {}", why.describe()),
+            }
             return 1;
         }
     };

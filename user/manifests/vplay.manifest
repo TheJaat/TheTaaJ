@@ -1,0 +1,7 @@
+# vplay (K236, k236-video-1): H.264 and VP9 films (ports/ffmpeg) - its
+# window, and the files only to read: the film it plays. No network,
+# no sound yet (the film's sound is not played).
+uses windows
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look

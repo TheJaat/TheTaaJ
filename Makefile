@@ -5257,6 +5257,62 @@ else
 	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# H.264 and VP9 films (K236, k236-video-1): FFmpeg 9.1's own decoders
+# and its MP4 and Matroska/WebM demuxers, LGPL only and nothing else of
+# it (ports/ffmpeg/UPSTREAM), and vplay, the player made of them, which
+# shows a film in a window or, with -c, prints each frame's MD5 and how
+# fast they were decoded. tools/build-ffmpeg.sh says how; the source is
+# downloaded once into host-tools/. vplay-test checks on the host what
+# vplay decides itself (ports/ffmpeg/vplay.h: the window's size, YUV to
+# RGB, drawing, timing).
+.PHONY: vplay64 vplay-aarch64 vplay-test video-codecs64-test aarch64-video-codecs-test
+VPLAY_X86_DIR = $(BUILD_DIR)/ffmpeg/x86_64
+VPLAY_A64_DIR = $(BUILD_DIR)/ffmpeg/aarch64
+vplay64: libc64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh x86_64 $(VPLAY_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A)
+else
+	@echo "Clang or lld not found: no vplay (sudo apt install clang lld)"
+endif
+
+vplay-aarch64: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh aarch64 $(VPLAY_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no vplay for AArch64 (sudo apt install clang lld)"
+endif
+
+vplay-test:
+	@mkdir -p $(BUILD_DIR)
+	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror ports/ffmpeg/vplay-test.c -o $(BUILD_DIR)/vplay-test
+	@$(BUILD_DIR)/vplay-test
+
+# The films are made at test time by the host's FFmpeg with x264 and
+# libvpx (tools/host-ffmpeg.sh builds one into host-tools/ unless
+# FFMPEG names one), from its testsrc2 pattern - never committed. The
+# boot decodes each with `vplay -c`, and every frame's MD5 must be the
+# host's FFmpeg's (and, for VP9, libvpx's); the speed at 640x360 is
+# printed beside the host's. Then one film plays in a window
+# (kernel64/scripts/video-codecs-test.sh).
+VIDEO_CODECS64_LOG = $(BUILD_DIR)/video-codecs64.log
+VIDEO_CODECS_A64_LOG = $(BUILD_DIR)/aarch64/video-codecs.log
+video-codecs64-test: iso64 vplay64 vplay-test tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-codecs-test.sh x86_64 $(ISO64_IMG) $(VIDEO_CODECS64_LOG).disk $(VIDEO_CODECS64_LOG) $(VPLAY_X86_DIR)/vplay
+	@echo "video-codecs64-test passed"
+else
+	@echo "FAIL: vplay needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-video-codecs-test: kernel-aarch64 vplay-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/video-codecs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(VIDEO_CODECS_A64_LOG).disk $(VIDEO_CODECS_A64_LOG) $(VPLAY_A64_DIR)/vplay
+	@echo "aarch64-video-codecs-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 vplay boot is not run"
+endif
+
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
 # over SMTP, both TLS from the first byte, to the host's mail-host.py;
 # the message sent comes back and is read again (scripts/mail-test.sh).
@@ -8188,6 +8244,8 @@ TEST64_PARTS = \
 	netsurf64-test \
 	netsurf-window64-test \
 	netsurf-web64-test \
+	video-codecs64-test \
+	aarch64-video-codecs-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
