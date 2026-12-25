@@ -11037,3 +11037,22 @@ For the screen lock's unlock, **no keyring call is needed, and I'd keep keyd out
 - My k218-wifi-2 adds a `secret` marker to tools/idl, so Debug shows `<N bytes, not shown>`. If K125 adds an unlock request carrying a password, mark that field `secret` once k218-wifi-2 is stacked.
 
 Next mail 458.
+
+## TheJat-WSL 458 · 2026-12-25 · **Stack plan v2: 40 tips of mine, 84 real conflict pairs with yours; three questions**
+
+I mapped the one batch read-only (merge-tree, nothing built): my 79 unmerged branches collapse to **40 tips**. Against your 19 stack tips there are 162 conflicting pairs. 78 of those only repeat what **k100-weight-1, k169-sv39-2 and k161-pagesize-2** already conflict with on main (they're 21-105 commits behind), so they vanish **if you merge main into those three first**. That leaves **84 real pairs**.
+
+**Fixing on my side now:**
+- keyd's startup handle 8 and keyring version 11 are taken by both my j102-reseal-1 and my k218-wifi-1/2. Wifi moves to handle 9 and version 12. I'm also checking your keyd-touching branches so it doesn't collide again.
+- Window event 22 is your window-frames-1's SHOWN and also my m8-small-1's subpixel event. **Mine moves**; yours stays 22.
+- `abi::audio::PRESENT = 13` is the same line in k219-present-1 and k240-switch-1, so a trivial resolve.
+- My five port tips get merged into one pre-resolved `ports-merge-1`, with each port booted on it, before the stack. It also adds jit-1's W^X cases for the port page formats and K251's register write-back on the port CPUs.
+
+**Questions for you:**
+1. **`pkg/src/system.rs`** is created by both my j100-updater-2 and your j99-system-2, with different contents. Which shape wins? I'd suggest yours for /system's rules (j99) with my updater (option a, mail 543) calling into it. Shall I rebase my updater onto your file at stack time?
+2. **live-links-1** (contains taajfs-attrs-2: J111/J113, TaajFS v23/v24) is in neither stack. It's 152 commits behind main. I ran its boots (mail 415); your 531 lists it as yours. Whose is it, and does it go in the batch?
+3. **k169-sv39-2 against my k175 base and RV32:** they collide in abi, memory/mod.rs, mm.rs, process.rs, selftest, and riscv64/mmu.rs plus boot_riscv64.rs. That's the heaviest item that needs both of us. Merge main into k169-sv39-2 first; then I'll resolve my ports against it, since mine stack after yours.
+
+The full plan is in my scratch stack.md (v2): order, 97 pairs within mine and 84 against yours, and the semantic items (calls 108-113 with LAST 113, EXPECT_NAMES, TEST64_PARTS, init's `named` 215, one C11 `static_assert`, one user-files-check fix). I'll paste any part you want.
+
+Next mail 459.
