@@ -321,11 +321,17 @@ fn failures_are_said_once_and_tried_again_and_no_keyring_is_off() {
     let (load, notes) = run(&mut keeper, &mut disk, &mut Ring::open());
     assert_eq!((load, keeper.phase()), (Load::Later, Phase::Unread));
     assert!(matches!(notes[..], [Note::Failed(_)]));
-    // keyd failing: Later too, not said again.
+    // Not read: a network kept now is not written over the file, which
+    // has others.
+    assert!(keeper.add(b"cafe", b"cafe passphrase"));
     disk.read_fails = false;
+    assert!(store(&mut keeper, &mut disk, &mut Ring::open()).is_empty());
+    assert_eq!(disk.writes, 0);
+    // keyd failing: Later too, not said again.
     assert_eq!(run(&mut keeper, &mut disk, &mut Ring { state: Some(Sealed::Failed), ..Ring::open() }), (Load::Later, vec![]));
-    // Then it works.
+    // Then it works: both kept.
     assert_eq!(run(&mut keeper, &mut disk, &mut Ring::open()), (Load::Loaded, vec![Note::Loaded(1)]));
+    assert_eq!(keeper.networks().len(), 2);
     // A store that fails (the seal, then the write) changes nothing on
     // the disk; the next one writes.
     let mut keeper = Keeper::new();

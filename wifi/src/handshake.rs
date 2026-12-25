@@ -422,6 +422,28 @@ mod tests {
     }
 
     #[test]
+    fn keys_in_use_are_not_installed_again_even_by_a_new_handshake() {
+        // A random source that gives the same bytes each time, on both
+        // sides: a rekey then makes the same PTK. Installing it again
+        // would start its packet numbers over under the same key (KRACK's
+        // nonce reuse): answered, not installed (k218-wifi-1's mutants:
+        // nothing tested this before).
+        let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
+        let beacon = Rsn::wpa2_psk().to_element();
+        let mut ap = Authenticator::new(Akm::Psk, pmk, beacon.clone());
+        let mut station = Supplicant::new(Akm::Psk, pmk, STATION, AP, &beacon, &beacon, || [0x9a; 32]);
+        let message2 = sent(station.receive(&ap.message1()).unwrap());
+        assert!(ap.take2(&message2, &beacon));
+        let (message4, keys) = installed(station.receive(&ap.message3()).unwrap());
+        assert!(ap.take4(&message4));
+        // The rekey, the same ANonce, the same SNonce: the same keys.
+        let message2 = sent(station.receive(&ap.message1()).unwrap());
+        assert!(ap.take2(&message2, &beacon));
+        assert_eq!(ap.ptk.as_ref().unwrap().tk, keys.tk);
+        assert!(matches!(station.receive(&ap.message3()).unwrap(), Step::Send(_)), "the same keys installed again");
+    }
+
+    #[test]
     fn every_handshake_takes_a_new_snonce() {
         let (mut ap, mut station, beacon) = pair(Akm::Psk);
         // Message 1 sent again with the same ANonce (message 2 lost):
