@@ -2361,11 +2361,29 @@ static void attributes(void)
     check(listxattr("clibattr", NULL, 0) == (ssize_t)sizeof listed, "listxattr with size 0: how many bytes");
     check(flistxattr(file, names, sizeof names) == (ssize_t)sizeof listed && memcmp(names, listed, sizeof listed) == 0,
           "flistxattr: every name, each ending in a zero byte");
-    static char big[5000];
+    /* One byte past XATTR_SIZE_MAX - what one request to the file
+     * service carries (8 KiB since taajfs-attrs-2; 4079 before, when this
+     * was 5000 bytes, which now fit). */
+    static char big[XATTR_SIZE_MAX + 1];
     errno = 0;
     check(setxattr("clibattr", "user.big", big, sizeof big, 0) == -1 && errno == E2BIG, "a value past XATTR_SIZE_MAX: E2BIG");
+    /* A file's list holds 69424 bytes (TaajFS version 24, and /tmp's
+     * the same): eight values of XATTR_SIZE_MAX fit beside the two
+     * above, a ninth does not - as fileserver's attributes_work. (One
+     * value of 4070 was too many before version 24.) */
+    char bigname[] = "user.b0";
+    int held = 1;
+    for (int i = 0; i < 8; i++) {
+        bigname[6] = (char)('0' + i);
+        held &= setxattr("clibattr", bigname, big, XATTR_SIZE_MAX, 0) == 0;
+    }
+    check(held, "eight values of XATTR_SIZE_MAX");
     errno = 0;
-    check(setxattr("clibattr", "user.big", big, 4070, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    check(setxattr("clibattr", "user.b8", big, XATTR_SIZE_MAX, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    for (int i = 0; i < 8; i++) {
+        bigname[6] = (char)('0' + i);
+        removexattr("clibattr", bigname);
+    }
     check(symlink("clibattr", "clibattrlink") == 0, "a symbolic link to it");
     check(getxattr("clibattrlink", "user.n", value, sizeof value) == 5, "getxattr through a symbolic link");
     errno = 0;
