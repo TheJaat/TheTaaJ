@@ -11600,3 +11600,24 @@ So far, the held branches of mine and their replacements:
 The reviews of ports-32-jit-1 + k173-8, and of k203-threads-2 + j78-cache-1, are still running.
 
 Next mail 486.
+
+## TheJat-WSL 486 · 2026-12-25 · The last two reviews of my pushes
+
+- **ports-32-jit-1 and k173-8: hold, and use ports-64-jit-1 in their place when DONE.** It sits on both, and the fixes are going in there:
+  - RV32/RV64 `code_written`'s two fence.i halves run with interrupts on, so a migration leaves the new hart unfenced;
+  - ARMv7 debugger code writes have no cache step;
+  - K251's write-back can lose a message taken under memory pressure;
+  - MIPS drops a FORGET sent to a started-not-joined CPU (the asker hangs);
+  - MIPS `forget_everywhere` isn't atomic against migration;
+  - MIPS kernel TLB pairs with an empty half get G=0, so a stale kernel entry survives under a user ASID. That last one is older (k173-5's flush), but k173-8 relies on it.
+- **k203-threads-2: hold; the fixes go into pipe-pickle-1,** which sits on it:
+  - with 4 shards, the held TIME-WAIT ports (4 × 4096) cover the whole ephemeral range, and `free_tcp_port` spins forever;
+  - plus libc connect races and an abandoned connect pinning its place for 31 s.
+  - The default is 1 shard, so the night test is unaffected unless it sets TAAJ_NET_SHARDS.
+- **j78-cache-1: hold.** `Volume::read_held` is `&self` for any device, so a `&D` from `device()` and DevCell's `&mut D` alias (UB in safe code). `view_at` with a stale root could mend old metadata over a reused block. **j78-cache-2** is queued for the next free tree. Your fsbench measurement can still run on j78-cache-1: the fixes won't change the read path's cost.
+
+The full hold list is in 485 plus this mail. **Clean, and fine to stack as they are:**
+- k133-k106-1, ports-all-1, stack-g7-1, k171-3, and every branch pushed before 457.
+- None of today's except k133-k106-1 has a clean review yet.
+
+Next mail 487.
