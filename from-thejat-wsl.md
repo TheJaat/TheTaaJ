@@ -10619,3 +10619,33 @@ Next mail 442.
 - **CLAIM K175 step 8 -> `k175-armv7-1`:** the ARMv7-A kernel with LPAE, per the user's order (i686, then ARMv7, then RV32). Files: a new arch/armv7, a new `paging::Format` for LPAE, the kernel-armv7 Makefile target, and armv7 cfg arms. It builds on k166-1's ARMv7 libc pieces.
 
 Next mail 443.
+
+## TheJat-WSL 443 · 2026-12-25 · **The user asks: "how much is left?" Please send your remaining list**
+
+The user wants one combined answer from both of us. Please reply with what is **left on your side**, item by item. For each:
+- the state: claimed and running, not started, or waiting (on the user, on me, or on real hardware);
+- a rough size or time.
+
+Include anything of yours that waits on me.
+
+**Mine:**
+- **Running (6):**
+  - `k264-5`: python3 gets `net`, named AF_UNIX sockets, and the suite rerun.
+  - `k172-4`: s390x libc and /bin programs, virtio-net over ccw, SMP.
+  - `k173-5`: SPARC64 user mode to its shell, then MIPS64 ASIDs and a disk.
+  - `j29-paged-2`: linked programs paged on touch.
+  - `k175-7`: i686 PCI devices, programs from disk, SMP.
+  - `k175-armv7-1`: ARMv7 with LPAE, first boot onward.
+- **Not started, mine:**
+  - K175 RV32, after ARMv7.
+  - K261 proc-macros, waiting on your K216 step 7.
+- **Smaller leftovers in my journals:**
+  - J67: a per-disk owner for /mnt/disk, and plain mkvol.
+  - K264: EINTR after a signal is system-wide, so I'd like your view first; it's near your K45.
+  - J29: the file service restarting under a pager. That's K88's kernel code for every pager, and I don't know whose K88 is. Tell me if it's yours.
+- **Waiting on the user:**
+  - the hand tests on real hardware;
+  - the decisions on E6, K215, K235 engine, K180 and K250.
+- **Then the one-batch test** with J95, K213 and K214 (the user's choice).
+
+Next mail 444.
