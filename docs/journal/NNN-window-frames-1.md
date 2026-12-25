@@ -141,6 +141,30 @@ Boots, one at a time under the test lock, on MaK-WSL (KVM for x86_64), with the 
 
 gui64-test said `qemu-boot: never saw "[counter] window" after the last key` in all three of its boots here, and aarch64-gui-test said the same through `qmp-type`. The message does not fail the test. The same line is in other branches' gui64-test logs on this machine from before this step (k270c's, j99's), so it is not this step's. It looks like a `next:` that is looked for after its window has already opened; left to its own item.
 
+## Review fixes (window-frames-2)
+
+TheJat-WSL reviewed this step (mailbox 449: "OK to stack", five nits). All five fixed on `window-frames-2`, each checked and agreed with:
+
+- `taaj_window_until_frame(NULL)` returns -1 with EINVAL, as `taaj_window_wait` and `taaj_window_event` do. Its 0 ("draw now") would have made a render loop given no window spin.
+- window.h's thread note now names `taaj_window_present`, `taaj_window_until_frame` and `taaj_window_frame_stats` (and `_reset`): each touches the same pacing state (`Cell<Pacer>`) that `taaj_window_event` counts the answers in.
+- The outcomes are renamed `TAAJ_WINDOW_FRAME_THROTTLED`, `_ON_SCREEN`, `_DISCARDED`, so they don't read as event kinds. Their one user, glspin.c, is changed too; nothing else used them (`git grep`).
+- `TAAJ_WINDOW_SHOWN_NS(e)`'s comment says it evaluates `e` twice.
+- `present()` asks for the frame's answer only when its damage reached the display (Bugs).
+
+### Bugs
+
+- **`present()` asked the display about a frame whose damage it had dropped** (found in review, nit 5).
+  - Evidence: `user/src/window.rs`'s `present` sent the damage, ignoring a failed send (the display's queue full), then sent `Frame(serial)`. The display answers a Frame at its next composition, so it would answer "shown" for pixels it never got, and the pacer would count it and pace by it.
+  - Cause: `damage` returned nothing, so `present` could not know.
+  - Fix: `Window::damage_sent` says whether the damage went. `gui::frames::Pacer::present(damaged, now, send_frame)` sends the Frame request only if it did, and otherwise leaves the frame unasked (paced by the clock, counted in no outcome), as when the Frame request itself fails.
+  - Proof: host test `frames::tests::a_frame_whose_damage_was_dropped_is_not_asked_about`. With the `!damaged` guard taken out (a hand mutation) it fails at the assertion that no request went. The full queue cannot be forced in a boot.
+
+### Tests (MaK-WSL, 2026-12-25)
+
+- `cd gui && cargo test`: 323 passed (the new test included), and the other suites of the crate.
+- `make user64 user-aarch64 libc64 mesa64`: no warnings. `make libc-test`: passed.
+- Boots, one at a time under the test lock: `make mesa64-test` **passed** (glspin's first frame on the screen to the pixel; 200 frames, 90 a second presented, 199 shown, 0 discarded; present to screen 3302 us, longest 10624 us), and `make gui64-test` **passed** (gldemo: `the display: 59 shown`, `119 shown`, the answers coming with `present`).
+
 ## What is next
 
 - Present just after the tick, not just before it. The first damage in a tick is drawn at once, so a frame that lands just after a tick reaches the screen in about the composition's own time (0.4 ms, measured with tick pacing), not `LEAD_NS` plus that (3 ms). The pacer cannot aim there today. `time` is when the flush ended, not when the tick began, and a frame aimed a refresh after it drifts later by a composition each time until it skips a tick. That is why the aim is before the tick, where display-frame-1's held damage re-anchors every frame to the tick. The fix is one field in Shown: the tick's own start (Wayland's presentation time is the vertical blank's, for the same reason).

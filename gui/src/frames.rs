@@ -236,6 +236,22 @@ impl Pacer {
         self.serial
     }
 
+    /// A frame presented: `damaged` whether its damage reached the
+    /// display, at `now`, and `send_frame` the Frame request with its
+    /// serial - sent only if the damage went (window-frames-2,
+    /// TheJat-WSL's review, mail 449): with the damage dropped (the
+    /// display's queue full) the display would answer "shown" for pixels
+    /// it never got, so the frame is left unasked, paced by the clock,
+    /// and counted in no outcome. True if the request went.
+    pub fn present(&mut self, damaged: bool, now: u64, send_frame: impl FnOnce(u32) -> bool) -> bool {
+        let serial = self.presented(now);
+        if !damaged || !send_frame(serial) {
+            self.unasked();
+            return false;
+        }
+        true
+    }
+
     /// The request for the last frame could not be sent (the display's
     /// queue full): no answer is coming - paced by the clock this time.
     pub fn unasked(&mut self) {
@@ -317,6 +333,42 @@ mod tests {
 
     const SEEN: bool = true;
     const HIDDEN: bool = false;
+
+    #[test]
+    fn a_frame_whose_damage_was_dropped_is_not_asked_about() {
+        // window-frames-2 (mail 449): the Frame request only after the
+        // damage went; else nothing to say "shown" of.
+        let mut pacer = Pacer::new();
+        let mut asked = None;
+        assert!(pacer.present(true, 1_000, |serial| {
+            asked = Some(serial);
+            true
+        }));
+        assert_eq!(asked, Some(1));
+        assert!(pacer.waiting());
+        pacer.answered(1, Outcome::Shown, 2_000);
+        // The next one's damage dropped: no request, nothing waited for,
+        // paced by the clock - and no outcome counted for it.
+        let mut sent = false;
+        assert!(!pacer.present(false, 30_000_000, |_| {
+            sent = true;
+            true
+        }));
+        assert!(!sent, "the Frame request went without its damage");
+        assert!(!pacer.waiting());
+        assert_eq!(pacer.until(30_000_000), 0, "not held for an answer that is not coming");
+        assert_eq!(pacer.stats.shown, 1);
+        // The damage went but the request did not: unasked too.
+        assert!(!pacer.present(true, 60_000_000, |_| false));
+        assert!(!pacer.waiting());
+        // And asked again once both go, with the serials going on.
+        let mut serial = 0;
+        assert!(pacer.present(true, 90_000_000, |s| {
+            serial = s;
+            true
+        }));
+        assert_eq!(serial, 4);
+    }
 
     #[test]
     fn a_seen_window_is_answered_by_the_composition_that_draws_it() {

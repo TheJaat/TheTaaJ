@@ -14,7 +14,11 @@
  *
  * One thread at a time per window: the calls take no lock, as Rust's
  * Window takes &mut self. A program that damages from a second thread
- * while another takes events holds its own lock around both.
+ * while another takes events holds its own lock around both - and so for
+ * taaj_window_present, taaj_window_until_frame and
+ * taaj_window_frame_stats (and _reset) beside taaj_window_event, which
+ * counts each frame's answer in the same pacing state
+ * (window-frames-2).
  *
  * Reviewed by MaK-WSL (mailbox 272/364) before it was written. */
 #ifndef _TAAJ_WINDOW_H
@@ -84,7 +88,7 @@ int taaj_window_resize(taaj_window *window, uint32_t width, uint32_t height);
 void taaj_window_present(taaj_window *window, int32_t x, int32_t y, uint32_t width, uint32_t height);
 
 /* Milliseconds to wait for events (taaj_window_wait) before drawing the
- * next frame - 0: draw now. Until the display says the last frame is
+ * next frame - 0: draw now; -1 and EINVAL for a NULL window. Until the display says the last frame is
  * shown (a TAAJ_WINDOW_SHOWN event, read by taaj_window_event - which
  * the library counts first), at most 1.2 s; then until the time to start
  * so that the next is presented just before the display's next
@@ -133,10 +137,11 @@ enum taaj_window_kind {
                            * library's pacing; for a program that measures its own frames */
 };
 
-/* u.shown.outcome (gui::frames::Outcome). */
-#define TAAJ_WINDOW_THROTTLED 0 /* not drawn: the window minimised or the screen off (answered a second later) */
-#define TAAJ_WINDOW_ON_SCREEN 1 /* drawn on the screen and flushed */
-#define TAAJ_WINDOW_DISCARDED 2 /* drawn over by the window's next frame before it was shown */
+/* u.shown.outcome (gui::frames::Outcome) - FRAME_ in their names, so they
+ * are not read as event kinds (window-frames-2). */
+#define TAAJ_WINDOW_FRAME_THROTTLED 0 /* not drawn: the window minimised or the screen off (answered a second later) */
+#define TAAJ_WINDOW_FRAME_ON_SCREEN 1 /* drawn on the screen and flushed */
+#define TAAJ_WINDOW_FRAME_DISCARDED 2 /* drawn over by the window's next frame before it was shown */
 
 #define TAAJ_WINDOW_SHIFT 1   /* gui::protocol's modifier bits */
 #define TAAJ_WINDOW_CONTROL 2
@@ -160,6 +165,9 @@ struct taaj_window_event {
     } u;
 };
 
+/* A macro: `e` is evaluated twice - pass a plain pointer, not a call or
+ * anything with a side effect (`TAAJ_WINDOW_SHOWN_NS(next++)` would
+ * read two events' halves). */
 #define TAAJ_WINDOW_SHOWN_NS(e) ((uint64_t)(e)->u.shown.time_high << 32 | (e)->u.shown.time_low)
 
 /* Waits up to `timeout_ms` for an event - to the millisecond, on the

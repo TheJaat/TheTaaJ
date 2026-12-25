@@ -274,6 +274,11 @@ impl Window {
     /// server draws the window, shows it. After `resize`, it hands the
     /// new pixels over first (`Request::Resized`).
     pub fn damage(&self, rect: Rect) {
+        self.damage_sent(rect);
+    }
+
+    /// `damage`, saying whether the damage reached the server's queue.
+    fn damage_sent(&self, rect: Rect) -> bool {
         if let Some(seen) = self.resized.take() {
             let mut message = [0u8; 16];
             let sent = Request::Resized { width: self.width, height: self.height }
@@ -285,9 +290,7 @@ impl Window {
         }
         let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
         let mut message = [0u8; 16];
-        if let Some(n) = Request::Damage(rect).encode(&mut message) {
-            let _ = crate::send(self.channel, &message[..n], &[]);
-        }
+        Request::Damage(rect).encode(&mut message).is_some_and(|n| crate::send(self.channel, &message[..n], &[]).is_ok())
     }
 
     /// A frame drawn: `rect` damaged, and the server asked to say when
@@ -295,16 +298,19 @@ impl Window {
     /// for events until `until_frame` - the answer - before drawing the
     /// next: a frame drawn sooner would be drawn over before it is seen.
     /// A server that does not answer is paced by the tick.
+    ///
+    /// Asked only if the damage reached the server (window-frames-2,
+    /// TheJat-WSL's review, mail 449): with it dropped, the server would
+    /// say "shown" of pixels it never got - the frame is then paced by
+    /// the clock (`gui::frames::Pacer::present`).
     pub fn present(&self, rect: Rect) {
-        self.damage(rect);
+        let damaged = self.damage_sent(rect);
         let mut pacer = self.pacer.get();
-        let serial = pacer.presented(crate::monotonic_ns());
-        let mut message = [0u8; 8];
-        let sent = Request::Frame(serial).encode(&mut message).is_some_and(|n| crate::send(self.channel, &message[..n], &[]).is_ok());
-        if !sent {
-            // The server's queue full: no answer is coming for this one.
-            pacer.unasked();
-        }
+        let channel = self.channel;
+        pacer.present(damaged, crate::monotonic_ns(), |serial| {
+            let mut message = [0u8; 8];
+            Request::Frame(serial).encode(&mut message).is_some_and(|n| crate::send(channel, &message[..n], &[]).is_ok())
+        });
         self.pacer.set(pacer);
     }
 
