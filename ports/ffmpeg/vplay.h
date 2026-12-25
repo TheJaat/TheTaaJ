@@ -3,7 +3,8 @@
  * (ports/ffmpeg/vplay-test.c, `make vplay-test`): the window's size for
  * a film, YUV to RGB, a frame drawn into the window's pixels, when a
  * frame is shown, waited for or passed over, the sound's samples made
- * 16-bit, the clock the sound keeps, and where an arrow key goes. */
+ * 16-bit, the clock the sound keeps, and where an arrow key goes; and
+ * since k236-video-3 what a pause keeps of the sound. */
 #ifndef VPLAY_H
 #define VPLAY_H
 
@@ -316,10 +317,20 @@ static inline void vplay_interleave(enum vplay_sample kind, int planar, const ui
  * `depth` is measured once, at the first wait after VPLAY_DEPTH_AFTER_MS
  * were sent: what was sent less what the monotonic clock says was heard
  * since the first send - which still counts the card's lead as heard,
- * so vplay adds the lead the driver reports (taaj_audio_latency). The
+ * so vplay adds the lead the driver reports (taaj_audio_latency). Since
+ * k236-video-3 "the first send" is the last one before which all that
+ * was sent could have been heard already: a thread held up after its
+ * first sends (a busy machine) lets the card run dry, and the time it
+ * stood silent would otherwise count as heard - sound-vorbis.mkv's depth
+ * was measured 202 ms, not 420, and its frames ran 220 ms early. The
  * fixes after it move the clock VPLAY_SLEW_MS at most each: a send that
  * waited for another reason (a busy machine) moves it little, and the
- * card's crystal against the monotonic clock is followed. */
+ * card's crystal against the monotonic clock is followed - but not after
+ * the card may have run dry (k236-video-3): a send that finds the clock
+ * at all that was sent (it runs no further) comes after a queue that may
+ * have emptied, the card silent for a while the clock cannot know; the
+ * next fix is then taken whole. With 1 ms a fix, a 150 ms underrun on a
+ * busy night took sound-aac.mp4's frames 170 ms early to its end. */
 #define VPLAY_WAITED_MS 2.0
 #define VPLAY_DEPTH_AFTER_MS 200.0
 #define VPLAY_SLEW_MS 1.0
@@ -332,6 +343,9 @@ struct vplay_aclock {
     double depth;    /* frames ahead of the ear when a send waits; negative: not measured */
     double fix_ms;   /* the last fix: at fix_ms (monotonic), fix_pos frames heard */
     double fix_pos;
+    double origin_ms;   /* the depth measured from: a send before which the queue may have been empty */
+    double origin_sent; /* frames sent before it */
+    int snap;           /* the queue may have run dry: the next fix taken whole */
     int ended;       /* the film's sound all sent: the clock runs on past it */
     long fixes;
 };
@@ -366,23 +380,38 @@ static inline int vplay_aclock_sent(struct vplay_aclock *c, double frames, doubl
         c->start_ms = before;
         c->fix_ms = before;
         c->fix_pos = 0;
+        c->origin_ms = before;
+        c->origin_sent = 0;
     }
+    if (c->depth < 0 && (before - c->origin_ms) * c->rate / 1e3 >= c->sent - c->origin_sent) {
+        /* All sent since the origin could have been heard by now: the
+         * queue may be empty, the card silent; measured from here. */
+        c->origin_ms = before;
+        c->origin_sent = c->sent;
+    }
+    if (c->depth >= 0 && c->sent > 0 && c->fix_pos + (before - c->fix_ms) * c->rate / 1e3 >= c->sent)
+        c->snap = 1; /* all that was sent heard by the clock: maybe dry since */
     double heard = vplay_aclock_heard(c, after);
     c->sent += frames;
     if (after - before < VPLAY_WAITED_MS)
         return 0;
     int measured = 0;
     if (c->depth < 0) {
-        if (c->sent * 1e3 / c->rate < VPLAY_DEPTH_AFTER_MS)
+        double since = c->sent - c->origin_sent;
+        if (since * 1e3 / c->rate < VPLAY_DEPTH_AFTER_MS)
             return 0;
-        double by_clock = (after - c->start_ms) * c->rate / 1e3;
-        c->depth = c->sent > by_clock ? c->sent - by_clock : 0;
+        double by_clock = (after - c->origin_ms) * c->rate / 1e3;
+        c->depth = since > by_clock ? since - by_clock : 0;
         heard = c->sent - c->depth;
         measured = 1;
     } else {
         double fix = c->sent - c->depth;
         double most = VPLAY_SLEW_MS * c->rate / 1e3;
-        heard += fix - heard > most ? most : fix - heard < -most ? -most : fix - heard;
+        if (c->snap)
+            heard = fix;
+        else
+            heard += fix - heard > most ? most : fix - heard < -most ? -most : fix - heard;
+        c->snap = 0;
     }
     c->fix_ms = after;
     c->fix_pos = heard < 0 ? 0 : heard;
@@ -397,6 +426,51 @@ static inline double vplay_aclock_ms(const struct vplay_aclock *c, double now)
     if (c->start_ms < 0)
         return -1;
     return c->base_ms + vplay_aclock_heard(c, now) * 1e3 / c->rate;
+}
+
+/* Pausing without losing the sound (k236-video-3). The audio service
+ * has no pause: a STOP drops what its stream had queued, about 0.4 s
+ * not yet heard. vplay keeps a copy of what it took for the card since
+ * the clock's start (the history), and on a pause works out how much of
+ * it was not heard: of `taken` frames (sent, and the piece on its way),
+ * the clock says `heard`; the rest, the newest taken - heard, rounded to
+ * a whole frame, go back in front of the samples still to send, to be
+ * sent first on playing again. The count, or -1 if the history (the
+ * newest `kept` frames taken) does not hold them all - then vplay seeks
+ * exactly to the paused time instead, as k236-video-2 did. */
+static inline long vplay_replay(double taken, double heard, double kept)
+{
+    double back = taken - heard;
+    if (!(back > 0))
+        back = 0;
+    back = (double)(long)(back + 0.5);
+    if (back > taken)
+        back = taken;
+    if (back > kept)
+        return -1;
+    return (long)back;
+}
+
+/* The film time of the first frame sent again: the clock's start plus
+ * the frames taken that are not sent again. The clock starts there
+ * again (vplay_aclock_start) when playing resumes, so the samples and
+ * the clock join exactly where the ear left off. */
+static inline double vplay_pause_position(const struct vplay_aclock *c, double taken, long replay)
+{
+    return c->base_ms + (taken - (double)replay) * 1e3 / c->rate;
+}
+
+/* Playing again with no sound left to send (paused after the film's
+ * sound had all been heard): the clock runs from `base_ms` at monotonic
+ * `now`, as one past the sound's end does. */
+static inline void vplay_aclock_run_on(struct vplay_aclock *c, double base_ms, double now)
+{
+    c->base_ms = base_ms;
+    c->start_ms = now;
+    c->fix_ms = now;
+    c->fix_pos = 0;
+    c->sent = 0;
+    c->ended = 1;
 }
 
 #endif

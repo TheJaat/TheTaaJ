@@ -25,6 +25,9 @@
  *   [vplay] NAME: to T ms                    (Left, Right: a seek)
  *   [vplay] NAME: the first frame after the seek: K ms
  *   [vplay] NAME: the window resized to WxH: the film drawn at FWxFH
+ *   [vplay] NAME: paused at P ms (the sound kept: K ms queued, to play first)
+ *   [vplay] NAME: playing again from P ms
+ *   [vplay] NAME: the first frame after the pause: T ms, D ms from the clock
  *   [vplay] NAME: sound played: N samples (T ms) at R Hz, no underrun(s)
  *   [vplay] NAME: in step with the sound: frames shown A ms from it on average, B ms at most (N frames); the sound ended E ms from the frames' time
  *   [vplay] NAME: played to the end: N frames shown, M passed over
@@ -33,7 +36,8 @@
  * without padding - what `ffmpeg -f framemd5` hashes for a frame. The
  * sound's is that of its 16-bit interleaved samples.
  *
- * Keys in the window: Escape stops, space pauses, Left and Right go
+ * Keys in the window: Escape stops, space pauses (the sound queued for
+ * the card kept, to play first again: k236-video-3), Left and Right go
  * back or on ten seconds (to the keyframe at or before). A resized
  * window shows the film as large as fits, its proportions kept. The
  * file is untrusted: FFmpeg's demuxers and decoders check it, and a
@@ -65,6 +69,10 @@ static const char *name; /* the file's name, for the log */
  * holds about 0.4 s more (taaj/audio.h). */
 #define RING_MS 1000
 #define RING_LOW_MS 150
+/* What was taken for the card is kept this long after (the history), so
+ * that a pause puts back what the audio service had queued and dropped
+ * (vplay_replay): its queue is about 0.4 s. */
+#define HISTORY_MS 1000
 /* The sound goes to the service in pieces of this much. */
 #define PIECE_MS 20
 /* Video packets demuxed ahead of their decoding: the sound's read-ahead
@@ -120,9 +128,17 @@ struct sound {
     int busy;       /* the thread is sending */
     int quit, failed;
     int based;      /* the clock's start was set by the first samples since a start */
+    int held;       /* paused: the thread sends nothing */
     struct vplay_aclock clock;
+    /* What the thread took from the ring since the clock's start, the
+     * newest history_fill bytes of it kept (a ring of history_size whose
+     * next byte goes at history_end): sent again after a pause. */
+    uint8_t *history;
+    size_t history_size, history_end, history_fill;
+    double taken;   /* frames taken since the clock's start */
     double depth;   /* the clock's, kept across seeks; negative: not measured */
     double sent_total;
+    double kept_ms; /* put back by the last pause */
 
     /* The main thread's: */
     int16_t *convert;
@@ -165,6 +181,8 @@ struct player {
     double skip_until;
     int first, sought;
     int paused, stopped;
+    int sound_kept; /* the pause kept the sound (sound_hold) */
+    int resumed;    /* played again: the next frame shown is said */
     double paused_at, paused_position;
     double last_shown_at, last_pts;
     struct vplay_drift drift;
@@ -178,6 +196,29 @@ static double ring_ms(const struct sound *s)
     return (double)s->ring_fill / (double)s->frame_bytes * 1e3 / s->rate;
 }
 
+/* `n` bytes taken for the card into the history, the oldest let go. */
+static void history_add(struct sound *s, const uint8_t *piece, size_t n)
+{
+    s->taken += (double)(n / s->frame_bytes);
+    if (n > s->history_size) {
+        piece += n - s->history_size;
+        n = s->history_size;
+    }
+    size_t first = s->history_size - s->history_end < n ? s->history_size - s->history_end : n;
+    memcpy(s->history + s->history_end, piece, first);
+    memcpy(s->history, piece + first, n - first);
+    s->history_end = (s->history_end + n) % s->history_size;
+    s->history_fill = s->history_fill + n > s->history_size ? s->history_size : s->history_fill + n;
+}
+
+/* The clock started again at film time `base_ms`, the history with it. */
+static void clock_restart(struct sound *s, double base_ms)
+{
+    vplay_aclock_start(&s->clock, s->rate, base_ms, s->depth);
+    s->taken = 0;
+    s->history_fill = 0;
+}
+
 /* The thread: pieces of the ring to the audio service, which keeps it
  * at the sound's pace; each send's times make the clock. */
 static void *sound_thread(void *argument)
@@ -188,7 +229,7 @@ static void *sound_thread(void *argument)
     if (!piece)
         s->failed = 1;
     for (;;) {
-        while (!s->quit && (s->ring_fill == 0 || s->failed))
+        while (!s->quit && (s->ring_fill == 0 || s->failed || s->held))
             pthread_cond_wait(&s->changed, &s->lock);
         if (s->quit)
             break;
@@ -199,6 +240,7 @@ static void *sound_thread(void *argument)
         memcpy(piece + first, s->ring, n - first);
         s->ring_head = (s->ring_head + n) % s->ring_size;
         s->ring_fill -= n;
+        history_add(s, piece, n);
         int generation = s->generation;
         s->busy = 1;
         pthread_cond_broadcast(&s->changed);
@@ -248,7 +290,8 @@ static void sound_flush(struct sound *s)
     s->generation++;
     s->ring_fill = s->ring_head = 0;
     s->based = 0;
-    vplay_aclock_start(&s->clock, s->rate, 0, s->depth);
+    s->held = 0;
+    clock_restart(s, 0);
     pthread_mutex_unlock(&s->lock);
     taaj_audio_stop(s->card); /* a send waiting returns */
     pthread_mutex_lock(&s->lock);
@@ -277,7 +320,7 @@ static void sound_unpend(struct sound *s)
     pthread_mutex_lock(&s->lock);
     if (s->ring_size - s->ring_fill >= s->pending_bytes) {
         if (!s->based) {
-            vplay_aclock_start(&s->clock, s->rate, s->pending_ms, s->depth);
+            clock_restart(s, s->pending_ms);
             s->based = 1;
         }
         size_t tail = (s->ring_head + s->ring_fill) % s->ring_size;
@@ -432,11 +475,13 @@ static int sound_start(struct player *p)
     }
     s->ring_size = (size_t)s->rate * RING_MS / 1000 * s->frame_bytes;
     s->ring = malloc(s->ring_size);
-    if (!s->ring || pthread_mutex_init(&s->lock, NULL) || pthread_cond_init(&s->changed, NULL)) {
+    s->history_size = (size_t)s->rate * HISTORY_MS / 1000 * s->frame_bytes;
+    s->history = malloc(s->history_size);
+    if (!s->ring || !s->history || pthread_mutex_init(&s->lock, NULL) || pthread_cond_init(&s->changed, NULL)) {
         printf("[vplay] %s: out of memory: the film plays without sound\n", name);
         return 0;
     }
-    vplay_aclock_start(&s->clock, s->rate, 0, s->depth);
+    clock_restart(s, 0);
     if (pthread_create(&s->thread, NULL, sound_thread, s)) {
         printf("[vplay] %s: no thread for the sound: the film plays without it\n", name);
         return 0;
@@ -682,22 +727,118 @@ static void seek_to(struct player *p, double target, int exact)
     }
 }
 
+/* A pause with the sound kept (k236-video-3): the thread held, the card
+ * stopped - which drops the service's queue - and what the ear had not
+ * yet heard of what was taken for it put back in front of the ring from
+ * the history, the clock to start again where it left off. Nothing is
+ * decoded again and nothing seeks. 1 if kept, and *at the film time it
+ * stopped at; 0 if the history did not hold it all (then the caller
+ * seeks exactly on playing again, as k236-video-2 did). */
+static int sound_hold(struct player *p, double *at)
+{
+    struct sound *s = &p->sound;
+    pthread_mutex_lock(&s->lock);
+    s->held = 1;
+    s->generation++; /* the send under way is not counted: its piece is in the history */
+    double heard = s->clock.start_ms < 0 ? 0 : vplay_aclock_heard(&s->clock, now_ms());
+    pthread_mutex_unlock(&s->lock);
+    taaj_audio_stop(s->card); /* the service's queue dropped; a send waiting returns */
+    pthread_mutex_lock(&s->lock);
+    while (s->busy)
+        pthread_cond_wait(&s->changed, &s->lock);
+    int kept = 0;
+    if (!s->based) {
+        /* Nothing taken since the last start: nothing to put back. */
+        *at = -1;
+        kept = 1;
+    } else {
+        long back = vplay_replay(s->taken, heard, (double)(s->history_fill / s->frame_bytes));
+        size_t bytes = back < 0 ? 0 : (size_t)back * s->frame_bytes;
+        if (back >= 0 && s->ring_size - s->ring_fill >= bytes) {
+            /* The newest `bytes` of the history, in front of the ring. */
+            size_t from = (s->history_end + s->history_size - bytes) % s->history_size;
+            size_t head = (s->ring_head + s->ring_size - bytes) % s->ring_size;
+            for (size_t done = 0; done < bytes;) {
+                size_t n = bytes - done;
+                if (n > s->history_size - from)
+                    n = s->history_size - from;
+                if (n > s->ring_size - head)
+                    n = s->ring_size - head;
+                memcpy(s->ring + head, s->history + from, n);
+                from = (from + n) % s->history_size;
+                head = (head + n) % s->ring_size;
+                done += n;
+            }
+            s->ring_head = (s->ring_head + s->ring_size - bytes) % s->ring_size;
+            s->ring_fill += bytes;
+            /* What was sent and counted, sent again: counted once. */
+            double counted = (double)back - (s->taken - s->clock.sent);
+            if (counted > 0)
+                s->sent_total -= counted;
+            *at = vplay_pause_position(&s->clock, s->taken, back);
+            s->kept_ms = (double)back * 1e3 / s->rate;
+            clock_restart(s, *at);
+            kept = 1;
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return kept;
+}
+
+/* Playing again after sound_hold: the card started, the thread let go;
+ * with no sound left to send the clock runs on from the paused time. */
+static void sound_resume(struct player *p)
+{
+    struct sound *s = &p->sound;
+    if (taaj_audio_start(s->card, (uint32_t)s->rate, (unsigned)s->channels) < 0) {
+        printf("[vplay] %s: the card would not start again (%s): the film plays on without sound\n", name,
+               strerror(errno));
+        p->has_sound = 0;
+        p->wall_start = now_ms() - p->paused_position;
+        return;
+    }
+    pthread_mutex_lock(&s->lock);
+    s->held = 0;
+    if (!s->ring_fill && !s->pending_bytes && s->decoder_done)
+        vplay_aclock_run_on(&s->clock, p->paused_position, now_ms());
+    pthread_cond_broadcast(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+}
+
 static void pause_or_play(struct player *p)
 {
     p->paused = !p->paused;
     if (p->paused) {
         p->paused_at = now_ms();
         p->paused_position = position(p);
-        if (p->has_sound)
-            sound_flush(&p->sound); /* what was queued is heard again after */
-        printf("[vplay] %s: paused at %.0f ms\n", name, p->paused_position);
+        p->sound_kept = 0;
+        if (p->has_sound) {
+            double at;
+            p->sound.kept_ms = 0;
+            if (sound_hold(p, &at)) {
+                p->sound_kept = 1;
+                if (at >= 0)
+                    p->paused_position = at;
+                printf("[vplay] %s: paused at %.0f ms (the sound kept: %.0f ms queued, to play first)\n", name,
+                       p->paused_position, p->sound.kept_ms);
+            } else {
+                sound_flush(&p->sound); /* the old way: played again by an exact seek */
+                printf("[vplay] %s: paused at %.0f ms\n", name, p->paused_position);
+            }
+        } else {
+            printf("[vplay] %s: paused at %.0f ms\n", name, p->paused_position);
+        }
         return;
     }
-    if (p->has_sound)
+    if (p->has_sound && p->sound_kept) {
+        sound_resume(p);
+        p->resumed = 1;
+    } else if (p->has_sound) {
         seek_to(p, p->paused_position, 1);
-    else if (p->wall_start >= 0)
+    } else if (p->wall_start >= 0) {
         p->wall_start += now_ms() - p->paused_at;
-    printf("[vplay] %s: playing again\n", name);
+    }
+    printf("[vplay] %s: playing again from %.0f ms\n", name, p->paused_position);
 }
 
 static void resize(struct player *p, uint32_t width, uint32_t height)
@@ -835,6 +976,11 @@ static void present(struct player *p, AVFrame *frame)
         if (p->sought && p->first) {
             printf("[vplay] %s: the first frame after the seek: %.0f ms\n", name, pts);
             p->sought = 0;
+        }
+        if (p->resumed) {
+            printf("[vplay] %s: the first frame after the pause: %.0f ms, %.1f ms from the clock\n", name, pts,
+                   clock >= 0 ? clock - pts : 0.0);
+            p->resumed = 0;
         }
         p->first = 0;
         p->last_shown_at = now;
@@ -990,7 +1136,7 @@ static void check(struct player *p)
 
 int main(int argc, char **argv)
 {
-    struct player p = { .stream = -1, .wall_start = -1, .first = 1, .skip_until = -1e300 };
+    struct player p = { .stream = -1, .wall_start = -1, .first = 1, .skip_until = -1e300};
     int threads = 0, option;
     /* A line at a time: the tests wait for lines while it plays. */
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1115,6 +1261,7 @@ int main(int argc, char **argv)
     av_free(p.all);
     av_free(p.sound.md5);
     free(p.sound.ring);
+    free(p.sound.history);
     free(p.sound.convert);
     free(p.sound.pending);
     return p.broken ? 1 : 0;

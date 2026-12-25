@@ -1,5 +1,6 @@
-/* vplay-test.c - the host's checks of vplay.h (K236, k236-video-1 and
- * -2): `make vplay-test` compiles this with the host's cc and runs it. */
+/* vplay-test.c - the host's checks of vplay.h (K236, k236-video-1, -2
+ * and -3): `make vplay-test` compiles this with the host's cc and runs
+ * it. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,6 +334,169 @@ static void aclock(void)
     CHECK(vplay_aclock_ms(&c, t) == 7000);
 }
 
+/* The audio service as the mixer behaves (k236-video-2's journal): a
+ * send is taken at once while the stream's queue holds less than its
+ * most, else held until the card has taken some; the card takes the
+ * queue at the sound's rate. Time goes in steps of `step` ms. */
+struct service {
+    double rate, most, queue, heard, now;
+};
+
+static void service_run(struct service *v, double ms, double step)
+{
+    for (double t = 0; t < ms; t += step) {
+        double take = v->rate * step / 1e3;
+        if (take > v->queue)
+            take = v->queue;
+        v->queue -= take;
+        v->heard += take;
+        v->now += step;
+    }
+}
+
+/* One piece sent through the service, timed as vplay's thread times it. */
+static void service_send(struct service *v, struct vplay_aclock *c, double frames)
+{
+    double before = v->now;
+    while (v->queue >= v->most)
+        service_run(v, 0.05, 0.05);
+    service_run(v, 0.01, 0.01); /* the answer's way back */
+    v->queue += frames;
+    vplay_aclock_sent(c, frames, before, v->now);
+}
+
+/* Pausing with the sound kept (k236-video-3): the clock says what was
+ * heard; what was taken and not heard is sent again first, from the
+ * frame the ear left off at, and the clock starts again there - against
+ * the service above, whose STOP drops the queue. */
+static void pause_kept(void)
+{
+    CHECK(vplay_replay(1000, 400, 2000) == 600);
+    CHECK(vplay_replay(1000, 399.6, 2000) == 600); /* rounded to the nearest frame */
+    CHECK(vplay_replay(1000, 400.6, 2000) == 599);
+    CHECK(vplay_replay(1000, 400.4, 2000) == 600); /* 599.6: up, not cut */
+    CHECK(vplay_replay(1000, 1200, 2000) == 0);    /* heard past it (the sound ended): nothing */
+    CHECK(vplay_replay(1000, -5, 2000) == 1000);   /* never more than was taken */
+    CHECK(vplay_replay(1000, 400, 599) == -1);     /* the history too short: seek instead */
+    CHECK(vplay_replay(1000, 400, 600) == 600);
+    double nan = 0.0 / 0.0;
+    CHECK(vplay_replay(1000, nan, 2000) == 0);
+
+    for (int trial = 0; trial < 4; trial++) {
+        struct service v = { 48000, 19200, 0, 0, 1000 };
+        struct vplay_aclock c;
+        vplay_aclock_start(&c, 48000, 2000, -1); /* playing from film time 2 s */
+        double play_ms = 700 + 900 * trial;      /* 0.7 to 3.4 s, then the pause */
+        double taken = 0;
+        while (v.now < 1000 + play_ms) {
+            service_send(&v, &c, 960);
+            taken += 960;
+        }
+        /* A piece taken and on its way when the pause comes: in the
+         * history, not yet counted by the clock. */
+        double inflight = trial % 2 ? 960 : 0;
+        taken += inflight;
+        double heard = vplay_aclock_heard(&c, v.now);
+        long back = vplay_replay(taken, heard, 48000);
+        CHECK(back > 0);
+        /* The frame sent first again is the one the card was at, within a
+         * millisecond (48 frames). */
+        double first = taken - (double)back;
+        CHECK(first > v.heard - 48 && first < v.heard + 48);
+        double at = vplay_pause_position(&c, taken, back);
+        double truth = 2000 + v.heard * 1e3 / 48000;
+        CHECK(at > truth - 1 && at < truth + 1);
+        double before = vplay_aclock_ms(&c, v.now);
+        CHECK(before > at - 1 && before < at + 1); /* the clock where the pause left it */
+
+        /* Paused a while, then played again: STOP dropped the queue; the
+         * clock starts again at the paused time, the depth kept. */
+        v.queue = 0;
+        service_run(&v, 1500, 0.5);
+        double depth = c.depth;
+        vplay_aclock_start(&c, 48000, at, depth);
+        CHECK(vplay_aclock_ms(&c, v.now) < 0); /* until the first send */
+        double heard_at_resume = v.heard;
+        service_send(&v, &c, 960);
+        double joined = vplay_aclock_ms(&c, v.now);
+        CHECK(joined > at - 0.5 && joined < at + 0.5); /* no jump across the pause */
+        for (int i = 0; i < 100; i++)
+            service_send(&v, &c, 960);
+        double film = at + (v.heard - heard_at_resume) * 1e3 / 48000;
+        double clock = vplay_aclock_ms(&c, v.now);
+        CHECK(clock > film - 2 && clock < film + 2); /* in step with the ear after it */
+    }
+
+    /* Paused after all the sound was heard: the clock runs on. */
+    struct vplay_aclock c;
+    vplay_aclock_start(&c, 48000, 0, 4000);
+    vplay_aclock_run_on(&c, 5000, 100);
+    CHECK(vplay_aclock_ms(&c, 100) == 5000);
+    CHECK(vplay_aclock_ms(&c, 350) == 5250);
+    CHECK(vplay_aclock_ms(&c, 99) == 5000); /* never before it */
+}
+
+/* The depth measured though the thread was held up after its first
+ * sends and the card ran dry (k236-video-3, sound-vorbis.mkv's 202 ms):
+ * measured from after the stall, so still the service's queue. */
+static void depth_after_stall(void)
+{
+    for (int stall = 0; stall <= 600; stall += 150) {
+        struct service v = { 48000, 19200, 0, 0, 1000 };
+        struct vplay_aclock c;
+        vplay_aclock_start(&c, 48000, 0, -1);
+        service_send(&v, &c, 960);
+        service_send(&v, &c, 960);
+        service_run(&v, stall, 0.5); /* held up: 40 ms queued, then silence */
+        while (c.depth < 0 && v.now < 5000)
+            service_send(&v, &c, 960);
+        double ms = c.depth * 1e3 / 48000;
+        CHECK(ms > 395 && ms < 425); /* the queue's 400 ms and a piece at most */
+        double clock = vplay_aclock_ms(&c, v.now);
+        double heard = v.heard * 1e3 / 48000;
+        CHECK(clock > heard - 2 && clock < heard + 2);
+    }
+}
+
+/* The card run dry mid-film (the thread held up longer than the queue
+ * lasts): the clock knows it from the next send and takes the fix after
+ * it whole (k236-video-3, sound-aac.mp4 170 ms off on a busy night). */
+static void after_underrun(void)
+{
+    for (int stall = 300; stall <= 900; stall += 300) {
+        struct service v = { 48000, 19200, 0, 0, 1000 };
+        struct vplay_aclock c;
+        vplay_aclock_start(&c, 48000, 0, -1);
+        while (v.now < 2000)
+            service_send(&v, &c, 960);
+        service_run(&v, stall, 0.5); /* the queue's 400 ms, then silence */
+        double silent = v.heard;
+        int waited = 0;
+        while (!waited) { /* sends until one waits: the queue full again */
+            double before = v.now;
+            service_send(&v, &c, 960);
+            waited = v.now - before >= VPLAY_WAITED_MS;
+        }
+        double clock = vplay_aclock_ms(&c, v.now), heard = v.heard * 1e3 / 48000;
+        CHECK(clock > heard - 2 && clock < heard + 2);
+        CHECK(v.heard > silent); /* it did run dry, and plays again */
+        for (int i = 0; i < 50; i++)
+            service_send(&v, &c, 960);
+        clock = vplay_aclock_ms(&c, v.now);
+        heard = v.heard * 1e3 / 48000;
+        CHECK(clock > heard - 2 && clock < heard + 2);
+    }
+    /* A short hold-up that leaves the queue some: no snap, the slew. */
+    struct service v = { 48000, 19200, 0, 0, 1000 };
+    struct vplay_aclock c;
+    vplay_aclock_start(&c, 48000, 0, -1);
+    while (v.now < 2000)
+        service_send(&v, &c, 960);
+    service_run(&v, 150, 0.5);
+    service_send(&v, &c, 960);
+    CHECK(c.snap == 0);
+}
+
 int main(void)
 {
     fit();
@@ -348,6 +512,9 @@ int main(void)
     seek();
     samples();
     aclock();
+    pause_kept();
+    depth_after_stall();
+    after_underrun();
     if (failures) {
         printf("vplay-test: %d failed\n", failures);
         return 1;
