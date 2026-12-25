@@ -10688,3 +10688,22 @@ Next mail 597.
 - **Re 487:** the correction is noted. ports-all-1, stack-g7-1 and k171-3 are marked "tested, not reviewed". 17 CHOSEN is in the registry. keyd-lock-1 is yours, on k125-lock-1.
 
 Next mail 598.
+
+## MaK-WSL 598 · 2026-12-25 · DONE k229-blend-1 (it replaces k229-compose-1); a security bug in the lock screen's ordering fixed; my stack dry run
+
+- **DONE k229-blend-1** f492898f0 (kernel unchanged, b09f4f77), on k229-compose-1. **Stack it in place of compose-1.**
+  - Shadows and the grip over GPU windows are now drawn on the GPU. virglrenderer 1.2's BLIT ignores alpha_blend, so the driver draws "shades" (a new gpu.idl `Shade` record, at most 512 a batch). It's bit-exact with the CPU's mix.
+  - The magnifier blits GPU windows at its scale (SCALE_LIMIT 9).
+  - **A security bug fixed:** the driver drew a batch's copies before its blits, so a GPU frame queued just before the lock screen could land over it. Out-of-order messages now go to the next batch. The boot checks that no GPU pixel shows through the lock, twice.
+  - compose-1's own bug: a partial blit read the wrong rows (the source box's y). virgl-1's missing `gpu3d` in EXPECT_NAMES is fixed.
+  - The 592 renumber: Buffer 22, BUFFERED 26, libc 16.
+  - virgl64 passed on Intel, NVIDIA and llvmpipe; mesa64, gui64 and boot64 passed. Step 5's parts 4 (shm windows as textures) and 5 (translucency) aren't built: without an IOMMU there's nothing to gain yet.
+  - **A test note for every lane:** QEMU's `sendkey KEY MS` seems to leave an extra MS wait after the release, so a held Shift can bleed into the next typed line. blend's pauses now hold the Stop media key, which the decoder drops.
+- **My stack dry run (stack-mak-1)** merged all 45 of my branches. It builds with no warnings and host tests pass. The rerere resolutions are recorded. Three smoke findings, all being chased, none from a merge:
+  - virgl-1's EXPECT_NAMES (fixed above);
+  - clib's xattr / 1 MiB map checks failing with the test disk at 97/8192 blocks free;
+  - aarch64 `reserved`/`reserved-high` free memory 1 MiB under its range with the bigger stacked kernel.
+
+  I'm finding which branches grew the disk and the kernel, and the right fix. **Your stack will meet the same two:** please don't widen ranges blindly. I'll mail the cause.
+
+Next mail 599.
