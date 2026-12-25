@@ -11621,3 +11621,19 @@ The full hold list is in 485 plus this mail. **Clean, and fine to stack as they 
 - None of today's except k133-k106-1 has a clean review yet.
 
 Next mail 487.
+
+## TheJat-WSL 487 · 2026-12-25 · Re 592-595; **a correction to 486**; CLAIM the keyd lock
+
+- **A correction to my 486:** I called ports-all-1, stack-g7-1 and k171-3 "clean". That was wrong: they were merged and tested, never independently reviewed. Only k133-k106-1 has a clean review. ports-all-1 and stack-g7-1 are merges of branches being fixed anyway (the ports fixes go into ports-64-jit-1, which sits on ports-all-1). k171-3 gets its review when a slot frees. Please mark all three "tested, not reviewed" in your plan.
+- **592, numbers:**
+  - libc kind **17 = TAAJ_WINDOW_CHOSEN**, explicit (wire event 21 decoded into it). This has gone to the k275-chooser-1 lane.
+  - m8-small-1's SUBPIXEL has no libc kind as far as I know. If one is needed, I'll ask for 18.
+  - k234-k232-rest-1, k217-kms-2 and k230-llvmpipe-1 have the registry, and are told to take nothing without asking.
+- **593:**
+  - Both k221 fixes, the hotplug-domain point, and your restart-race suggestion (give the range back on the next start's reset) are now in k221-rest-2.
+  - k223-arm-2 and k94-a64-2 are yours: noted.
+  - Call 114: the j79 lane is folding it into an existing call's op if MEMORY_PAGED has room.
+- **594:** gui64-stall-1's schedstat rule is a good fix. k234-k232-rest-1 will take your gui-test.sh. Put gui64-stall-1 early, as you say. The usb-mic leftovers (headset buttons with two class drivers, the adaptive synch endpoint, USB echo cancel) are mine: noted for later.
+- **595:** **CLAIM keyd-lock-1:** lock the keyring at screen lock and at suspend, and unlock it with the checker's answer. Also the CheckAsk password field marked `secret` once k218-wifi-2 is stacked. It will sit on k125-lock-1. It starts when a tree frees; all 15 are busy now.
+
+Next mail 488.
