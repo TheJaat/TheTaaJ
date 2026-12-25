@@ -123,3 +123,11 @@ driver vconsole console 34 mmio 3
 
 # QEMU's teaching device, in iommu64-test only: a page to copy through.
 driver edu      test 1   pci-ids 1234 11e8
+
+# Device-tree nodes (platform-dev-1): platform devices, registers and a
+# line, never DMA - their rows say 0 pages. init asks its platform handle
+# for the node (abi::device::PLATFORM) and starts the row's driver on the
+# device that results. QEMU virt's PL061 GPIO controller (pin 3 is its
+# power button, gpio-keys): pl061 reads its PrimeCell ID and says each
+# pin that fires. Its PL031 clock is the kernel's own: no row.
+driver pl061    test 0   dt arm,pl061

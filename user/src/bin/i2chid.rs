@@ -26,6 +26,15 @@
 //!   (report::Frames), the fingers a mouse's motion, wheel and clicks
 //!   (hid::touchpad); a mouse's report goes as it is.
 //!
+//! The ACPI-only controllers (platform-dev-1): AMD's I2C controllers,
+//! which no bus describes, come from power - the platform devices the
+//! kernel granted it (abi::power::PLATFORM_DEVICES), each with its input
+//! clock (hid::designware::amd) and no Intel reset to release. A
+//! touchpad whose `GpioInt` pin the gpio driver serves is read when the
+//! pin fires (devices::acpi_pins::WATCH on "gpio.pins": FIRED, then
+//! SERVED once read) instead of every tick; one with no pin, or no gpio
+//! driver, is polled as before.
+//!
 //! Nothing here has met a real touchpad: QEMU has no I2C controller a
 //! PC would, nor a HID-over-I2C device. The parts are host-tested in
 //! hid (a simulated DesignWare controller with a touchpad on it) and
@@ -39,6 +48,7 @@ extern crate alloc;
 use abi::display::Pointer;
 use abi::PciDeviceInfo;
 use alloc::vec::Vec;
+use devices::acpi_pins::{self, Granted};
 use devices::i2c_hid::{self, Touchpad};
 use hid::designware::{self, lpss, Controller, Counts, Speed};
 use hid::i2c::Device;
@@ -78,6 +88,9 @@ const FAILURES_MAX: u32 = 100;
 /// One touchpad, started.
 struct Pad {
     path: alloc::string::String,
+    /// The gpio driver's channel for its interrupt pin: read when FIRED
+    /// arrives (platform-dev-1); None - polled every tick.
+    pin: Option<Handle>,
     device: Device<Controller<Mapped>>,
     descriptor: Descriptor,
     /// For a precision touchpad in its own mode: its frames and motion.
@@ -92,12 +105,26 @@ fn main() -> i64 {
         return 1;
     };
     let controllers = controllers(controllers_in);
-    if controllers.is_empty() {
-        println!("[i2chid] no I2C controller given");
-        return 0;
+    // AMD's, which only the AML describes: from power, granted by the
+    // kernel (platform-dev-1).
+    let acpi_only = acpi_controllers();
+    if controllers.is_empty() && acpi_only.is_empty() {
+        println!("[i2chid] no I2C controller given, none granted to power: nothing to drive");
+        return idle();
     }
-    let Some(found) = ask_power() else { return 0 };
+    let Some(found) = ask_power() else { return idle() };
     let mut pads = Vec::new();
+    for (granted, handle) in &acpi_only {
+        let on_it: Vec<&Touchpad> = found.iter().filter(|t| t.pci.is_none() && t.path.rsplit_once('.').is_some_and(|(parent, _)| parent == granted.path)).collect();
+        let Some(&touchpad) = on_it.first() else {
+            println!("[i2chid] {} ({}): nothing on it the firmware describes", granted.path, granted.hid);
+            continue;
+        };
+        match start_on(Bus::Acpi(granted), *handle, touchpad) {
+            Ok(pad) => pads.push(pad),
+            Err(why) => println!("[i2chid] {}: not started - {why}", touchpad.path),
+        }
+    }
     for (info, handle) in &controllers {
         let on_it: Vec<&Touchpad> = found.iter().filter(|t| info.bus == 0 && t.pci == Some((info.device, info.function))).collect();
         if on_it.is_empty() {
@@ -110,18 +137,30 @@ fn main() -> i64 {
         if on_it.len() > 1 {
             println!("[i2chid] {:02x}.{}: {} devices on one controller - only {} driven", info.device, info.function, on_it.len(), touchpad.path);
         }
-        match start(info, *handle, touchpad) {
+        match start_on(Bus::Pci(info), *handle, touchpad) {
             Ok(pad) => pads.push(pad),
             Err(why) => println!("[i2chid] {}: not started - {why}", touchpad.path),
         }
     }
     if pads.is_empty() {
-        return 0;
+        return idle();
     }
     let mut input = alloc::vec![0u8; 1024];
     loop {
         for pad in pads.iter_mut().filter(|p| p.failures < FAILURES_MAX) {
-            read(pad, &mut input, pointer_out);
+            match pad.pin {
+                // Its pin fired: read, then let the pin through again.
+                Some(channel) => {
+                    if let Ok(Some(_)) = taaj::poll(&[channel]) {
+                        let mut news = [0u8; 1];
+                        if let Ok((1, _)) = taaj::receive(channel, &mut news, &mut []) {
+                            read(pad, &mut input, pointer_out);
+                            let _ = taaj::send(channel, &[acpi_pins::SERVED], &[]);
+                        }
+                    }
+                }
+                None => read(pad, &mut input, pointer_out),
+            }
         }
         if pads.iter().all(|p| p.failures >= FAILURES_MAX) {
             println!("[i2chid] every touchpad given up on");
@@ -148,6 +187,63 @@ fn controllers(channel: Handle) -> Vec<(PciDeviceInfo, Handle)> {
         }
     }
     list
+}
+
+/// Waits for good: a service with nothing to drive is not one that
+/// ended (init would start it again, and give up on it).
+fn idle() -> i64 {
+    loop {
+        taaj::sleep(1000 * abi::TICKS_PER_SECOND);
+    }
+}
+
+/// The controllers power was granted that are AMD's I2C ones
+/// (abi::power::PLATFORM_DEVICES, platform-dev-1): each told, with its
+/// device handle. None where power has none, or no power.watch.
+fn acpi_controllers() -> Vec<(Granted, Handle)> {
+    let mut found = Vec::new();
+    let Some(watch) = taaj::services().and_then(|s| s.lookup("power.watch").ok()) else { return found };
+    let Ok((answer, theirs)) = taaj::channel_create() else { return found };
+    if taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        return found;
+    }
+    let deadline = taaj::ticks() + ASK_PATIENCE;
+    let mut message = alloc::vec![0u8; 1024];
+    let mut handles = [0u64; 1];
+    while let Ok((n, count)) = taaj::receive_until(answer, &mut message, &mut handles, deadline) {
+        let granted = protocols::power::PlatformDevice::decode(&message[..n]).and_then(|m| Granted::decode(m.controller));
+        match (granted, count) {
+            (Some(granted), 1) if granted.kind == acpi_pins::KIND_AMD_I2C => found.push((granted, handles[0])),
+            (_, 1) => {
+                let _ = taaj::close(handles[0]);
+            }
+            _ => {}
+        }
+    }
+    let _ = taaj::close(answer);
+    found
+}
+
+/// The gpio driver's news of `pin`, a touchpad's interrupt: the channel
+/// FIRED comes on, if the gpio driver serves gpio.pins.
+fn watch_pin(pin: u16) -> Option<Handle> {
+    let pins = taaj::services().and_then(|s| s.lookup("gpio.pins").ok())?;
+    let (mine, theirs) = taaj::channel_create().ok()?;
+    // Any controller's pin: power's I2C_HID answer names the pin alone.
+    if taaj::send(pins, &acpi_pins::watch(pin, "*"), &[theirs]).is_err() {
+        let _ = taaj::close(theirs);
+        let _ = taaj::close(mine);
+        return None;
+    }
+    Some(mine)
+}
+
+/// Where a controller is: a PCI function init gave (Intel's Serial IO),
+/// or a platform device power was granted (AMD's).
+enum Bus<'a> {
+    Pci(&'a PciDeviceInfo),
+    Acpi(&'a Granted),
 }
 
 /// power's answer to I2C_HID, through power.watch.
@@ -184,8 +280,7 @@ fn ask_power() -> Option<Vec<Touchpad>> {
 
 /// The SCL counts for both speeds: the firmware's where it gave them,
 /// else from the chipset's clock.
-fn counts(device_id: u16, touchpad: &Touchpad, speed: Speed) -> Counts {
-    let clock = lpss::clock_khz(device_id);
+fn counts(clock: u32, touchpad: &Touchpad, speed: Speed) -> Counts {
     let pick = |given: Option<i2c_hid::Counts>, speed| given.map_or_else(|| designware::scl_counts(clock, speed), |(h, l, _)| (u32::from(h), u32::from(l)));
     let hold = match speed {
         Speed::Fast => touchpad.fast,
@@ -194,23 +289,32 @@ fn counts(device_id: u16, touchpad: &Touchpad, speed: Speed) -> Counts {
     Counts { standard: pick(touchpad.standard, Speed::Standard), fast: pick(touchpad.fast, Speed::Fast), sda_hold: hold.map(|(_, _, h)| u32::from(h)) }
 }
 
-fn start(info: &PciDeviceInfo, handle: Handle, touchpad: &Touchpad) -> Result<Pad, alloc::string::String> {
+fn start_on(bus: Bus<'_>, handle: Handle, touchpad: &Touchpad) -> Result<Pad, alloc::string::String> {
     let (registers, bar) = taaj::device::bar(handle, 0).map_err(|e| alloc::format!("no BAR 0 ({e:?})"))?;
     if bar.io || bar.size < 0x1000 {
         return Err("its BAR 0 is not a page of memory".into());
     }
     let base = taaj::memory_map(registers, true).map_err(|e| alloc::format!("BAR 0 cannot be mapped ({e:?})"))?;
-    let mut mapped = Mapped(base);
-    // Out of Intel's reset first: held, the registers read nothing.
-    designware::Registers::write(&mut mapped, lpss::RESETS, lpss::RESETS_RELEASED);
     let speed = if touchpad.speed >= 400_000 { Speed::Fast } else { Speed::Standard };
-    let counts = counts(info.device_id, touchpad, speed);
+    let (mapped, clock, name) = match bus {
+        Bus::Pci(info) => {
+            let mut mapped = Mapped(base);
+            // Out of Intel's reset first: held, the registers read nothing.
+            designware::Registers::write(&mut mapped, lpss::RESETS, lpss::RESETS_RELEASED);
+            (mapped, lpss::clock_khz(info.device_id), alloc::format!("{:02x}.{}", info.device, info.function))
+        }
+        // AMD's: its registers where power says in the pages, its clock
+        // by its id, no private reset (hid::designware::amd).
+        Bus::Acpi(granted) => {
+            let offset = granted.ranges.first().map_or(0, |&(offset, _)| offset as usize);
+            (Mapped(base.wrapping_add(offset)), granted.clock_khz, granted.path.clone())
+        }
+    };
+    let counts = counts(clock, touchpad, speed);
     let controller = Controller::start_counted(mapped, counts, speed).map_err(alloc::string::String::from)?;
     let (tx, rx) = controller.depths();
     println!(
-        "[i2chid] {:02x}.{}: a DesignWare controller (FIFOs {tx}/{rx}), {} kHz, SCL {}/{} {}",
-        info.device,
-        info.function,
+        "[i2chid] {name}: a DesignWare controller (FIFOs {tx}/{rx}), {} kHz, SCL {}/{} {}",
         touchpad.speed / 1000,
         if speed == Speed::Fast { counts.fast.0 } else { counts.standard.0 },
         if speed == Speed::Fast { counts.fast.1 } else { counts.standard.1 },
@@ -232,14 +336,15 @@ fn start(info: &PciDeviceInfo, handle: Handle, touchpad: &Touchpad) -> Result<Pa
             None => println!("[i2chid] {}: no Input Mode feature - read as a mouse", touchpad.path),
         }
     }
+    let pin = touchpad.gpio.and_then(watch_pin);
     println!(
         "[i2chid] {}: {vendor:04x}:{product:04x} at {:#x}, {} - {}",
         touchpad.path,
         touchpad.address,
         if touch.is_some() { "a precision touchpad" } else { "a mouse's reports" },
-        "polled every 10 ms (no GPIO driver for its interrupt yet)"
+        if pin.is_some() { "read when its GPIO pin fires (the gpio driver)" } else { "polled every 10 ms (no GPIO driver for its interrupt)" }
     );
-    Ok(Pad { path: touchpad.path.clone(), device, descriptor, touch, buttons: 0, failures: 0 })
+    Ok(Pad { path: touchpad.path.clone(), pin, device, descriptor, touch, buttons: 0, failures: 0 })
 }
 
 /// One read of a pad's input register, and what it says sent on.

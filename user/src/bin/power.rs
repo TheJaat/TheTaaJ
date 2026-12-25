@@ -46,6 +46,7 @@ const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
 const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
 // i2c-hid-1's I2cHid, sent on power.watch as Watch is.
 const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
+const _: () = assert!(power::PLATFORM_DEVICES == protocols::power::OP_PLATFORM_DEVICES);
 
 extern crate alloc;
 
@@ -168,6 +169,11 @@ struct SpeedFan {
 struct Firmware {
     /// The HID-over-I2C devices (i2c-hid-1, K220), for I2C_HID.
     touchpads: alloc::vec::Vec<i2c_hid::Touchpad>,
+    /// The controllers only the AML describes that the kernel granted
+    /// (platform-dev-1, abi::device::PLATFORM): what their drivers are
+    /// told, and the device handle a copy of which each is given
+    /// (PLATFORM_DEVICES).
+    granted: alloc::vec::Vec<(acpi_pins::Granted, Handle)>,
     aml: aml::Interpreter,
     zones: alloc::vec::Vec<ZoneWatch>,
     /// The zones' fans, each once however many zones list it, and which
@@ -482,19 +488,41 @@ impl Firmware {
         // K220 (k220-k245-1): the controllers only the namespace describes
         // - the GPIO controller a touchpad's interrupt is on, AMD's I2C
         // controllers - and each touchpad's interrupt pin, said for a
-        // laptop's log. No driver can be given them yet: the kernel has
-        // no device handle for a memory range and a line only the
-        // firmware names (k220-k245-1's Not done).
+        // laptop's log. Each a driver here can drive is asked of the
+        // kernel through the platform handle (platform-dev-1,
+        // abi::device::PLATFORM): whole pages and its line, which the
+        // kernel checks are no memory, no other device's and no line
+        // another holds. What it grants goes to the gpio driver and to
+        // i2chid when they ask (PLATFORM_DEVICES).
         let controllers = acpi_pins::controllers(&devices);
+        let pins = acpi_pins::pin_interrupts(&devices);
+        let platform = taaj::startup_handle(::devices::power::PLATFORM_HANDLE);
+        let mut granted = alloc::vec::Vec::new();
         for c in &controllers {
-            println!("[power] ACPI-only: {} - no driver can be given it yet", acpi_pins::describe(c));
+            let described = acpi_pins::describe(c);
+            let Some(ask) = acpi_pins::platform_ask(c, 4096) else {
+                println!("[power] ACPI-only: {described} - not one a driver here drives");
+                continue;
+            };
+            let Some(platform) = platform else {
+                println!("[power] ACPI-only: {described} - no platform handle to ask the kernel with");
+                continue;
+            };
+            match taaj::device::platform_acpi(platform, ask.start, ask.size, ask.route) {
+                Ok(device) => {
+                    println!("[power] ACPI-only: {described} - granted by the kernel ({:#x}, {:#x} bytes), for its driver", ask.start, ask.size);
+                    granted.push((acpi_pins::Granted::of(c, &ask, &pins), device));
+                }
+                Err(error) => println!("[power] ACPI-only: {described} - the kernel refused it ({error:?})"),
+            }
         }
-        for pin in acpi_pins::pin_interrupts(&devices) {
-            println!("[power] I2C-HID: {}", acpi_pins::describe_pin(&pin, &controllers));
+        for pin in &pins {
+            println!("[power] I2C-HID: {}", acpi_pins::describe_pin(pin, &controllers));
         }
         drop(devices);
         Some(Firmware {
             touchpads,
+            granted,
             aml,
             zones,
             fans: alloc::vec::Vec::new(),
@@ -2818,6 +2846,27 @@ fn main() -> i64 {
             let answer = firmware.as_ref().map_or_else(|| i2c_hid::encode(&[]), |f| i2c_hid::encode(&f.touchpads));
             let told = taaj::send(handles[0], &answer, &[]).is_ok();
             println!("[power] I2C-HID: asked - {} device(s) told{}", answer[0], if told { "" } else { " (the asker had gone)" });
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
+        // PLATFORM_DEVICES (platform-dev-1): the gpio driver or i2chid
+        // asks which ACPI-only controllers the kernel granted - each told
+        // with a copy of its device handle on the asker's channel, which
+        // is then closed.
+        if n == 1 && message[0] == power::PLATFORM_DEVICES && count == 1 {
+            let mut told = 0;
+            for (granted, device) in firmware.as_ref().map_or(&[][..], |f| &f.granted[..]) {
+                let bytes = granted.encode();
+                let mut out = alloc::vec![0u8; bytes.len() + 8];
+                let Some(len) = protocols::power::PlatformDevice { controller: &bytes }.encode(&mut out) else { continue };
+                let Ok(copy) = taaj::duplicate(*device, abi::rights::ALL) else { continue };
+                if taaj::send(handles[0], &out[..len], &[copy]).is_ok() {
+                    told += 1;
+                } else {
+                    let _ = taaj::close(copy);
+                }
+            }
+            println!("[power] platform devices: asked - {told} told");
             let _ = taaj::close(handles[0]);
             continue;
         }

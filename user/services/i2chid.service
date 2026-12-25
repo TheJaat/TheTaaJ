@@ -4,11 +4,14 @@
 # power.watch (abi::power::I2C_HID). Each controller comes from init as
 # a message on i2chid.devices; the touchpad's fingers go to the display
 # as a mouse's reports (hid::touchpad).
-when i2c
+# Or AMD's controllers, which only the AML describes: power asks the
+# kernel for them (platform-dev-1) and i2chid asks power - on any ACPI
+# PC, as nothing else can tell init they are there. With none it waits.
+when i2c acpi
 unless serial-terminal
 grant i2chid.devices.rx receive
 grant display.tx send
 # Its names (2): power.watch, to ask power what the firmware describes.
 grant names send
-uses power.watch
+uses power.watch gpio.pins
 priority interactive

@@ -130,6 +130,12 @@ pub fn with_disk_words(profile: Option<u8>, line: &str) -> alloc::string::String
 /// is not there and power sends nothing.
 pub const PROFILE_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.most()) + 1;
 
+/// power's handle for the kernel's platform handle (platform-dev-1): the
+/// one after `power.profile`, granted last and only where the kernel gave
+/// one (`if platform`), so no other grant moves. power asks it for the
+/// controllers only the AML describes (`acpi_pins`).
+pub const PLATFORM_HANDLE: u64 = PROFILE_HANDLE + 1;
+
 /// The profile the devices (the disks, device-idle-2; USB's suspend,
 /// device-idle-3) should follow, from ENERGY_INFO's words: `in_force` (word 6, the profile in force) and its
 /// flags (the last word). None while passive cooling holds the saver
@@ -337,6 +343,12 @@ mod tests {
         // Granted since k246-init-1: the place must be PROFILE_HANDLE.
         let place = grant_place("power", "power.profile").expect("power.service grants power.profile (k246-init-1)");
         assert_eq!(place, PROFILE_HANDLE, "power.service's grant power.profile");
+    }
+
+    #[test]
+    fn power_reads_the_platform_handle_where_the_service_file_puts_it() {
+        let place = grant_place("power", "platform").expect("power.service grants platform (platform-dev-1)");
+        assert_eq!(place, PLATFORM_HANDLE, "power.service's grant platform, after power.profile");
     }
 
     #[test]

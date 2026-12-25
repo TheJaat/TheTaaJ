@@ -197,6 +197,165 @@ pub fn describe_pin(p: &PinInterrupt, controllers: &[Controller]) -> String {
     alloc::format!("{}'s interrupt: pin {:#x} of {} ({on}), {trigger}", p.device, p.pin, p.controller)
 }
 
+/// What power asks the kernel for one controller (platform-dev-1,
+/// abi::device::PLATFORM): the hull of its memory ranges rounded out to
+/// whole pages, its line, and where each range begins in the grant. The
+/// kernel refuses it if the pages take in memory, another device's
+/// registers or a line others hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub start: u64,
+    pub size: u64,
+    /// `abi::device::route(gsi, level, active_low)`, or NO_ROUTE.
+    pub route: u64,
+    /// Each memory range, as (offset from `start`, length), in the
+    /// `_CRS`'s order: an Intel controller's communities.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+/// The largest grant power asks for: the kernel's PLATFORM_SIZE_MAX.
+pub const ASK_SIZE_MAX: u64 = abi::device::PLATFORM_SIZE_MAX;
+
+/// What to ask for `c`, if a driver here can drive it: AMD's GPIO and
+/// I2C controllers, Intel's GPIO of a known layout - not the PSP's I2C,
+/// nor a layout not known, nor a controller with no memory range or one
+/// spread over more than ASK_SIZE_MAX.
+pub fn platform_ask(c: &Controller, page: u64) -> Option<Ask> {
+    match c.kind {
+        Kind::AmdGpio | Kind::IntelGpio(_) | Kind::AmdI2c { .. } => {}
+        Kind::PspI2c | Kind::IntelGpioUnknown => return None,
+    }
+    let first = c.memory.iter().map(|&(base, _)| base).min()?;
+    let end = c.memory.iter().map(|&(base, length)| base.checked_add(length)).collect::<Option<Vec<_>>>()?.into_iter().max()?;
+    let start = first & !(page - 1);
+    let end = end.checked_add(page - 1)? & !(page - 1);
+    if end - start > ASK_SIZE_MAX {
+        return None;
+    }
+    let ranges = c.memory.iter().map(|&(base, length)| ((base - start) as u32, length as u32)).collect();
+    let route = c.interrupt.map_or(abi::device::NO_ROUTE, |l| abi::device::route(l.gsi, l.level, l.active_low));
+    Some(Ask { start, size: end - start, route, ranges })
+}
+
+/// A controller power was granted, as told to its driver (gpio, i2chid)
+/// on `abi::power::PLATFORM_DEVICES`'s channel, with the device's handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Granted {
+    /// `KIND_*`.
+    pub kind: u8,
+    /// An I2C controller's input clock in kHz; 0 for a GPIO controller.
+    pub clock_khz: u32,
+    pub hid: String,
+    pub path: String,
+    /// Its ranges in the grant's pages: (offset, length).
+    pub ranges: Vec<(u32, u32)>,
+    /// A GPIO controller's pins that HID-over-I2C devices interrupt on,
+    /// each with its trigger.
+    pub pins: Vec<(u16, Trigger)>,
+}
+
+pub const KIND_AMD_GPIO: u8 = 1;
+pub const KIND_INTEL_GPIO: u8 = 2;
+pub const KIND_AMD_I2C: u8 = 3;
+
+impl Granted {
+    /// For controller `c`, granted as `ask`, and the pins on it.
+    pub fn of(c: &Controller, ask: &Ask, pins: &[PinInterrupt]) -> Granted {
+        let (kind, clock_khz) = match c.kind {
+            Kind::AmdGpio => (KIND_AMD_GPIO, 0),
+            Kind::IntelGpio(_) => (KIND_INTEL_GPIO, 0),
+            Kind::AmdI2c { clock_khz } => (KIND_AMD_I2C, clock_khz),
+            Kind::PspI2c | Kind::IntelGpioUnknown => (0, 0),
+        };
+        let pins = pins.iter().filter(|p| p.controller == c.path).filter_map(|p| Some((p.pin, p.trigger?))).collect();
+        Granted { kind, clock_khz, hid: c.hid.clone(), path: c.path.clone(), ranges: ask.ranges.clone(), pins }
+    }
+
+    /// Its bytes: kind, clock (4), then counted: ranges (8 each), pins
+    /// (pin 2, level 1, polarity 1), the hid and the path (a length byte
+    /// each).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = alloc::vec![self.kind];
+        b.extend_from_slice(&self.clock_khz.to_le_bytes());
+        b.push(self.ranges.len().min(255) as u8);
+        for &(offset, length) in self.ranges.iter().take(255) {
+            b.extend_from_slice(&offset.to_le_bytes());
+            b.extend_from_slice(&length.to_le_bytes());
+        }
+        b.push(self.pins.len().min(255) as u8);
+        for &(pin, trigger) in self.pins.iter().take(255) {
+            b.extend_from_slice(&pin.to_le_bytes());
+            b.push(u8::from(trigger.level));
+            b.push(match trigger.polarity {
+                Polarity::High => 0,
+                Polarity::Low => 1,
+                Polarity::Both => 2,
+            });
+        }
+        for text in [&self.hid, &self.path] {
+            let bytes = &text.as_bytes()[..text.len().min(255)];
+            b.push(bytes.len() as u8);
+            b.extend_from_slice(bytes);
+        }
+        b
+    }
+
+    /// `encode`'s bytes read back; None for anything else.
+    pub fn decode(b: &[u8]) -> Option<Granted> {
+        let mut at = 0;
+        let mut take = |n: usize| {
+            let part = b.get(at..at + n)?;
+            at += n;
+            Some(part)
+        };
+        let kind = take(1)?[0];
+        let clock_khz = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let mut ranges = Vec::new();
+        for _ in 0..take(1)?[0] {
+            let range = take(8)?;
+            ranges.push((u32::from_le_bytes(range[..4].try_into().ok()?), u32::from_le_bytes(range[4..].try_into().ok()?)));
+        }
+        let mut pins = Vec::new();
+        for _ in 0..take(1)?[0] {
+            let pin = take(4)?;
+            let polarity = Polarity::from_acpi(pin[3])?;
+            pins.push((u16::from_le_bytes([pin[0], pin[1]]), Trigger { level: pin[2] != 0, polarity }));
+        }
+        let mut text = || -> Option<String> {
+            let n = take(1)?[0] as usize;
+            core::str::from_utf8(take(n)?).ok().map(String::from)
+        };
+        let (hid, path) = (text()?, text()?);
+        (at == b.len() && matches!(kind, KIND_AMD_GPIO | KIND_INTEL_GPIO | KIND_AMD_I2C)).then_some(Granted { kind, clock_khz, hid, path, ranges, pins })
+    }
+}
+
+/// gpio.pins (platform-dev-1), from i2chid to the gpio driver: "tell me
+/// when pin P of controller C fires" - WATCH, the pin (2 bytes), the
+/// controller's path - with the channel the news goes on. The gpio
+/// driver sends FIRED on it each time the pin fires; for a level pin
+/// the watcher answers SERVED once it has read its device, and the pin
+/// is let through again.
+pub const WATCH: u8 = b'W';
+pub const FIRED: u8 = b'F';
+pub const SERVED: u8 = b'S';
+
+/// A WATCH request's bytes.
+pub fn watch(pin: u16, controller: &str) -> Vec<u8> {
+    let mut b = alloc::vec![WATCH];
+    b.extend_from_slice(&pin.to_le_bytes());
+    b.extend_from_slice(controller.as_bytes());
+    b
+}
+
+/// A WATCH request read back: the pin and the controller's path.
+pub fn watch_of(b: &[u8]) -> Option<(u16, &str)> {
+    match b {
+        [WATCH, low, high, path @ ..] if !path.is_empty() => Some((u16::from_le_bytes([*low, *high]), core::str::from_utf8(path).ok()?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +457,60 @@ mod tests {
         assert!(describe_pin(&falling, &found).ends_with("edge, falling"));
         let high = PinInterrupt { trigger: Some(Trigger { level: true, polarity: Polarity::High }), ..pins[1].clone() };
         assert!(describe_pin(&high, &found).ends_with("level, active high"));
+    }
+
+    #[test]
+    fn power_asks_for_whole_pages_and_tells_the_driver_where_its_ranges_are() {
+        let mut aml = loaded();
+        let devices = aml.devices(&mut Nothing);
+        let found = controllers(&devices);
+        let pins = pin_interrupts(&devices);
+        // AMD's GPIO: 0x400 bytes at 0xfed81500 - its page, offset 0x500.
+        let amd = platform_ask(&found[1], 0x1000).unwrap();
+        assert_eq!(amd, Ask { start: 0xFED8_1000, size: 0x1000, route: abi::device::route(7, true, true), ranges: alloc::vec![(0x500, 0x400)] });
+        // Intel's three communities: the hull, each community's offset.
+        let intel = platform_ask(&found[0], 0x1000).unwrap();
+        assert_eq!((intel.start, intel.size), (0xFDAC_0000, 0x4_0000));
+        assert_eq!(intel.ranges, [(0x3_0000, 0x10000), (0x2_0000, 0x10000), (0, 0x10000)]);
+        // AMD's I2C: a page already.
+        let i2c = platform_ask(&found[2], 0x1000).unwrap();
+        assert_eq!((i2c.start, i2c.size, i2c.route), (0xFEDC_2000, 0x1000, abi::device::route(10, true, false)));
+        // Not asked: the PSP's, a layout not known, no range, too spread.
+        let odd = |kind, memory: Vec<(u64, u64)>| Controller { path: "\\X".into(), hid: "H".into(), kind, memory, interrupt: None };
+        assert_eq!(platform_ask(&odd(Kind::PspI2c, alloc::vec![(0x1000, 0x1000)]), 0x1000), None);
+        assert_eq!(platform_ask(&odd(Kind::IntelGpioUnknown, alloc::vec![(0x1000, 0x1000)]), 0x1000), None);
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, Vec::new()), 0x1000), None);
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(0x1000, 0x10), (0x1000 + ASK_SIZE_MAX, 0x10)]), 0x1000), None);
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(u64::MAX - 4, 0x10)]), 0x1000), None, "a range that wraps");
+        assert_eq!(platform_ask(&odd(Kind::AmdGpio, alloc::vec![(0x1000, 0x10)]), 0x1000).map(|a| a.route), Some(abi::device::NO_ROUTE));
+        // What the GPIO driver is told: its pins, and back again.
+        let granted = Granted::of(&found[1], &amd, &pins);
+        assert_eq!(granted.pins, [(9, Trigger { level: false, polarity: Polarity::Both })], "TPD2's pin on GPO1");
+        assert_eq!((granted.kind, granted.ranges.as_slice()), (KIND_AMD_GPIO, &[(0x500, 0x400)][..]));
+        assert_eq!(Granted::decode(&granted.encode()), Some(granted.clone()));
+        let told = Granted::of(&found[0], &intel, &pins);
+        assert_eq!((told.kind, told.pins.as_slice(), told.hid.as_str()), (KIND_INTEL_GPIO, &[(0x55, Trigger { level: true, polarity: Polarity::Low })][..], "INT344B"));
+        assert_eq!(Granted::decode(&told.encode()), Some(told));
+        let i2c_told = Granted::of(&found[2], &i2c, &pins);
+        assert_eq!((i2c_told.kind, i2c_told.clock_khz, i2c_told.pins.len()), (KIND_AMD_I2C, 150_000, 0));
+        let bytes = i2c_told.encode();
+        assert_eq!(Granted::decode(&bytes), Some(i2c_told));
+        assert_eq!(Granted::decode(&bytes[..bytes.len() - 1]), None, "short");
+        let mut long = bytes.clone();
+        long.push(0);
+        assert_eq!(Granted::decode(&long), None, "a byte past it");
+        let mut unknown = bytes.clone();
+        unknown[0] = 9;
+        assert_eq!(Granted::decode(&unknown), None, "a kind not known");
+    }
+
+    #[test]
+    fn a_watch_request_names_its_pin_and_controller() {
+        assert_eq!(watch_of(&watch(9, "\\_SB_.GPO1")), Some((9, "\\_SB_.GPO1")));
+        assert_eq!(watch_of(&watch(0x155, "X")), Some((0x155, "X")));
+        assert_eq!(watch_of(&[WATCH, 1, 0]), None, "no controller");
+        assert_eq!(watch_of(&[FIRED, 1, 0, b'X']), None, "not a WATCH");
+        assert_eq!(watch_of(&[WATCH, 1, 0, 0xFF]), None, "a path that is not text");
     }
 
     #[test]

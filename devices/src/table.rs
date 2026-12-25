@@ -297,13 +297,19 @@ pub const fn parse(text: &'static str) -> Result<Table, Error> {
                 return Err(Error { line, what: "more rows than the table holds (ROWS_MAX)" });
             }
             let Some(kind) = kind_named(words[2]) else { return Err(Error { line, what: "a driver of a kind init does not know" }) };
-            let dma_pages = match number(words[3], 10, abi::device::DMA_PAGES_MAX) {
-                Some(0) | None => return Err(Error { line, what: "DMA pages that are not a number from 1 to abi::device::DMA_PAGES_MAX" }),
-                Some(pages) => pages,
-            };
             let matches = match matches(&words, count, 4) {
                 Ok(matches) => matches,
                 Err(what) => return Err(Error { line, what }),
+            };
+            // A device-tree node is a platform device (platform-dev-1):
+            // registers and a line, no DMA (abi::device::PLATFORM) - its
+            // row says 0, and only its row may.
+            let dt = matches!(matches, Match::Dt(_));
+            let dma_pages = match (number(words[3], 10, abi::device::DMA_PAGES_MAX), dt) {
+                (Some(0), true) => 0,
+                (_, true) => return Err(Error { line, what: "a dt row's DMA pages are 0: a platform device has no DMA" }),
+                (Some(0) | None, false) => return Err(Error { line, what: "DMA pages that are not a number from 1 to abi::device::DMA_PAGES_MAX" }),
+                (Some(pages), false) => pages,
             };
             table.rows[table.len] = Driver { name: words[1], kind, dma_pages, matches };
             table.len += 1;
@@ -663,6 +669,7 @@ mod tests {
             "vconsole dma 34",
             "vconsole dma 34",
             "edu dma 1",
+            "pl061 dma 0",
             "Disk most 4",
             "Card most 2",
             "Usb most 4",
@@ -676,7 +683,7 @@ mod tests {
     #[test]
     fn the_real_table_reads_and_agrees_with_the_drivers() {
         let table = read(TABLE_TEXT.to_string()).unwrap();
-        assert_eq!(table.rows().len(), 20);
+        assert_eq!(table.rows().len(), 21);
         // It is what init was built with.
         assert_eq!(table.rows().len(), crate::DRIVERS.len());
         assert_eq!(answers(&table), answers(&crate::TABLE));
@@ -707,6 +714,8 @@ mod tests {
             ("driver blk disk 265 mmio 0\n", 1, "above 0"),
             ("driver blk disk 265 mmio two\n", 1, "above 0"),
             ("driver gpio test 1 dt\n", 1, "dt takes one compatible string"),
+            ("driver gpio test 1 dt test,gpio\n", 1, "a dt row's DMA pages are 0"),
+            ("driver gpio test 0 pci-ids 1af4 1001\n", 1, "DMA pages that are not a number"),
             ("driver gpio test 1 dt arm,pl061 arm,primecell\n", 1, "dt takes one compatible string"),
             ("driver blk disk 265 dt virtio,mmio\n", 1, "virtio devices are matched by their kind"),
             ("driver blk disk 265 usb-ids 1 2\n", 1, "an unknown match"),
@@ -797,13 +806,14 @@ mod tests {
     fn a_device_tree_node_is_matched_by_its_most_particular_name() {
         // K76 step 2: rows of `dt` (a test's: no driver of a board's own
         // device exists yet, and the kernel sends init no such node).
-        let rows = "driver pl061 test 1 dt arm,pl061\ndriver xhcigen test 1 dt generic-xhci\ndriver bcmxhci test 1 dt brcm,bcm2711-xhci\n";
+        let rows = "driver gpio2 test 0 dt test,gpio\ndriver xhcigen test 0 dt generic-xhci\ndriver bcmxhci test 0 dt brcm,bcm2711-xhci\n";
         let table = read(alloc::format!("{TABLE_TEXT}{rows}")).unwrap();
         let name = |compatible: &[u8]| crate::dt_in(table.rows(), compatible).map(|driver| driver.name);
         // The node's first name a row has, whatever the rows' order.
         assert_eq!(name(b"brcm,bcm2711-xhci\0generic-xhci\0"), Some("bcmxhci"));
         assert_eq!(name(b"snps,dwc3\0generic-xhci\0"), Some("xhcigen"));
-        assert_eq!(name(b"arm,pl061\0arm,primecell\0"), Some("pl061"));
+        assert_eq!(name(b"arm,pl061\0arm,primecell\0"), Some("pl061"), "the real table's row (platform-dev-1)");
+        assert_eq!(name(b"test,gpio\0"), Some("gpio2"));
         // Whole names only; none, empty, or virtio's (by kind, not here).
         assert_eq!(name(b"arm,pl06\0arm,pl0611\0"), None);
         assert_eq!(name(b""), None);
@@ -811,16 +821,19 @@ mod tests {
         assert_eq!(name(b"virtio,mmio\0"), None);
         // A last name without its NUL is still a name.
         assert_eq!(name(b"generic-xhci"), Some("xhcigen"));
-        // The real table has no dt row: a board's node gets nothing.
+        // The real table's dt rows are QEMU virt's PL061 alone
+        // (platform-dev-1): a board's other node gets nothing.
         assert!(crate::for_dt(b"generic-xhci\0").is_none());
+        assert_eq!(crate::for_dt(b"arm,pl061\0arm,primecell\0").map(|d| (d.name, d.dma_pages)), Some(("pl061", 0)));
+        assert!(crate::for_dt(b"arm,pl031\0arm,primecell\0").is_none(), "the kernel's clock");
         // Nor does a dt row match a PCI function or a virtio device.
         let pl061 = table.rows().iter().find(|row| row.name == "pl061").unwrap();
         assert!(!pl061.matches.pci(&Pci { vendor: 0, device: 0, class: 0, subclass: 0, interface: 0 }) && !pl061.matches.mmio(0, 2));
         // A name on two rows: the second never matches.
-        let twice = alloc::format!("{TABLE_TEXT}driver a test 1 dt arm,pl061\ndriver b test 1 dt arm,pl061\n");
+        let twice = alloc::format!("{TABLE_TEXT}driver a test 0 dt test,twice\ndriver b test 0 dt test,twice\n");
         assert_eq!(read(twice).unwrap_err().what, "a compatible string on two rows: the second never matches");
         // usb drives PCI controllers only: a dt row for it is refused.
-        let usb = alloc::format!("{TABLE_TEXT}driver usb usb 101 dt generic-xhci\n");
+        let usb = alloc::format!("{TABLE_TEXT}driver usb usb 0 dt generic-xhci\n");
         assert!(read(usb).is_err());
     }
 }

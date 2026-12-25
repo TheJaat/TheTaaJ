@@ -42,3 +42,10 @@ grant config.windows receive
 # init turns it into the disk drivers' options. The handle after
 # config.windows (devices::power::PROFILE_HANDLE).
 grant power.profile send
+# The kernel's platform handle (platform-dev-1, abi::device::PLATFORM):
+# the right to ask for a device only the AML describes - an AMD laptop's
+# GPIO and I2C controllers (devices::acpi_pins). power alone is given it
+# (init keeps its own for the device tree's rows); a driver gets only the
+# device that results. Last, and only where the kernel gave one, so no
+# handle above moves (devices::power::PLATFORM_HANDLE).
+grant platform none if platform

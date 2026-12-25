@@ -648,7 +648,10 @@ mod tests {
     fn dma_is_per_driver_and_the_same_on_every_row() {
         for row in DRIVERS {
             assert_eq!(dma_pages(row.name), Some(row.dma_pages), "{}'s rows disagree", row.name);
-            assert!(row.dma_pages >= 1 && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
+            // A dt row's device is a platform device: no DMA (platform-dev-1).
+            let least = if matches!(row.matches, Match::Dt(_)) { 0 } else { 1 };
+            assert!(row.dma_pages >= least && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
+            assert!(!matches!(row.matches, Match::Dt(_)) || row.dma_pages == 0, "{}: a dt row with DMA", row.name);
         }
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("ahci"), Some(257));

@@ -137,10 +137,16 @@ pub const FACTS: &[&str] = &[
     "ps2",
     // A way to switch the machine off.
     "power",
+    // ... through ACPI: a PC's firmware, whose AML power runs
+    // (platform-dev-1: the controllers only the AML describes).
+    "acpi",
     // The kernel's log ring, for logd.
     "log",
     // The kernel's linker handle, for imaged (shlib-8).
     "linker",
+    // The kernel's platform handle, for power (platform-dev-1): the
+    // right to ask for a device only the firmware describes.
+    "platform",
     // Memory for the screen's text, kept across a terminal's restart.
     "screen-text",
     // A recovery start (K133): the least that works.

@@ -105,7 +105,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::{FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
+use abi::{DtNodeInfo, FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
 use registry::protocol::Admin;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 use core::fmt::Write;
@@ -1293,6 +1293,63 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
     }
 }
 
+/// Starts the driver of each device-tree node a `dt` row of the device
+/// table names (platform-dev-1): the node asked of the kernel through
+/// the platform handle (abi::device::PLATFORM) by its number - the
+/// kernel takes the range and the line from its own reading of the tree
+/// and checks them - then the row's program started with the device and
+/// the node's description. A node the kernel keeps for itself (its
+/// clock, its serial port) is said and left; so is one no row names.
+fn start_dt_drivers(launcher: Handle, platform: Handle, nodes: &[(DtNodeInfo, Vec<u8>)], taken: &mut devices::Taken) {
+    for (info, compatible) in nodes {
+        let name = compatible.split(|&b| b == 0).next().and_then(|n| core::str::from_utf8(n).ok()).unwrap_or("?");
+        if info.flags & abi::DT_KERNELS != 0 {
+            println!("[init] device-tree node {} ({name}) at {:#x}: the kernel's own", info.node, info.registers);
+            continue;
+        }
+        let Some(driver) = devices::for_dt(compatible) else {
+            println!("[init] device-tree node {} ({name}) at {:#x}: no driver", info.node, info.registers);
+            continue;
+        };
+        let Some(number) = taken.take(driver.kind) else {
+            println!("[init] device-tree node {} ({name}): {} has its {} already", info.node, driver.kind.name(), driver.kind.most());
+            continue;
+        };
+        if platform == 0 {
+            taken.give_back(driver.kind);
+            println!("[init] device-tree node {} ({name}): no platform handle from the kernel", info.node);
+            continue;
+        }
+        let device = match taaj::device::platform_node(platform, info.node) {
+            Ok(device) => device,
+            Err(error) => {
+                taken.give_back(driver.kind);
+                println!("[init] device-tree node {} ({name}): the kernel refused it ({error:?})", info.node);
+                continue;
+            }
+        };
+        println!(
+            "[init] device-tree node {} ({name}) at {:#x}: {}, {} {} of {} (drivers.table)",
+            info.node,
+            info.registers,
+            driver.name,
+            driver.kind.name(),
+            number + 1,
+            driver.kind.most()
+        );
+        let Ok((info_tx, info_rx)) = taaj::channel_create() else { continue };
+        let mut description = info.to_bytes().to_vec();
+        description.extend_from_slice(compatible);
+        let _ = taaj::send(info_tx, &description, &[]);
+        if start_unwatched(launcher, driver.name, &[(device, 0), (info_rx, RECEIVE)], 0).is_err() {
+            println!("[init] {} would not start", driver.name);
+        }
+        for handle in [info_tx, info_rx, device] {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
 /// The drivers that read an `options` message (`devices::driver_options`:
 /// the command line's words for them, and the machine's SMBIOS names
 /// since dmi-quirks-1) before their description (nvme-apst-1). Another
@@ -1675,6 +1732,14 @@ fn main() -> i64 {
     let mut framebuffer = None;
     // The TPM's registers (tpmd-1), if the kernel found one.
     let mut tpm_device: Handle = 0;
+    // The kernel's platform handle (platform-dev-1, abi::device::PLATFORM):
+    // the right to ask for the firmware's devices no bus describes. Kept
+    // here for the device table's `dt` rows, and a copy for power alone
+    // (for what the AML describes); 0 if the kernel gave none.
+    let mut platform: Handle = 0;
+    // The device tree's nodes that are not virtio's (platform-dev-1):
+    // each "dtnode" message, its description and compatible bytes.
+    let mut dt_nodes: Vec<(DtNodeInfo, Vec<u8>)> = Vec::new();
     let mut fb_memory = 0;
     // The kernel's copy of the debug log, for logd (K136); 0 if none.
     let mut log_memory = 0;
@@ -1893,6 +1958,12 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"linker"[..], 1) {
             linker = handles[0];
+            used = true;
+        } else if (message, count) == (&b"platform"[..], 1) {
+            platform = handles[0];
+            used = true;
+        } else if let (Some((info, compatible)), 0) = (message.strip_prefix(b"dtnode").and_then(DtNodeInfo::from_bytes), count) {
+            dt_nodes.push((info, compatible.to_vec()));
             used = true;
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
@@ -2278,6 +2349,11 @@ fn main() -> i64 {
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
     }
+    // The device tree's own devices (platform-dev-1): each node a `dt`
+    // row names, as a platform device asked of the kernel by its number.
+    if !recovering {
+        start_dt_drivers(launcher, platform, &dt_nodes, &mut taken);
+    }
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {
@@ -2398,6 +2474,9 @@ fn main() -> i64 {
     // by keyd.service, never in the registry - and "tpm.check", served,
     // with fewer commands (MaK-WSL's 305).
     let Ok((tpm_requests_in, tpm_requests_out)) = keeper.pair("tpm.requests") else { return 2 };
+    // The gpio driver's watch requests (platform-dev-1): i2chid asks to
+    // be told when its touchpad's pin fires.
+    let Ok((gpio_pins_in, gpio_pins_out)) = keeper.pair("gpio.pins") else { return 2 };
     let Ok((tpm_check_in, tpm_check_out)) = keeper.pair("tpm.check.requests") else { return 2 };
     let bochs_handle = bochs_device.as_ref().map_or(0, |(_, [device, _, _], _)| *device);
     // "init.power" (K28): switching off and resetting, asked - and, if
@@ -2679,7 +2758,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 159] = [
+    let named: [(&str, Handle); 162] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2834,6 +2913,8 @@ fn main() -> i64 {
         ("tpm.device", tpm_device),
         ("tpm.requests.in", tpm_requests_in),
         ("tpm.requests.out", tpm_requests_out),
+        ("gpio.pins.in", gpio_pins_in),
+        ("gpio.pins.out", gpio_pins_out),
         ("tpm.check.requests.in", tpm_check_in),
         ("tpm.check.requests.out", tpm_check_out),
         // Tracing's rings (K139) and the kernel's symbols (K140).
@@ -2841,6 +2922,9 @@ fn main() -> i64 {
         ("trace.symbols", trace_symbols),
         // The linker handle (shlib-8): imaged's alone.
         ("linker", linker),
+        // The platform handle (platform-dev-1): power's alone, besides
+        // init's own.
+        ("platform", platform),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
         ("packages.in", packages_in),
@@ -2919,9 +3003,12 @@ fn main() -> i64 {
         "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
+        // Its firmware is ACPI's (platform-dev-1): power runs the AML.
+        "acpi" => power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI),
         "log" => log_memory != 0,
         "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
+        "platform" => platform != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
         // The simulated Wi-Fi card and its access point (k218-sim-1):

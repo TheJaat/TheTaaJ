@@ -204,3 +204,23 @@ I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's 
 |---|---|---|
 | 0 | devices | bytes |
 
+## PlatformDevices (request 17)
+
+From a program on "power.watch" (platform-dev-1): the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+
+Handles, in order: answer.
+
+## PlatformDevice (a reply)
+
+PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes - its kind (1 AMD GPIO, 2 Intel GPIO, 3 AMD I2C), an I2C controller's clock in kHz, its ranges in the grant's pages (offset, length), a GPIO controller's pins HID-over-I2C devices interrupt on (pin, level, polarity), its _HID and its path - and its device handle (registers and its line, no DMA).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | controller | bytes |
+
+Handles, in order: device.
+

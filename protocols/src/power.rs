@@ -22,6 +22,7 @@ pub const OP_EVENT: u8 = 9;
 pub const OP_HOLD: u8 = 10;
 pub const OP_READY: u8 = 11;
 pub const OP_I2C_HID: u8 = 14;
+pub const OP_PLATFORM_DEVICES: u8 = 17;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -626,6 +627,59 @@ impl<'a> I2cDevices<'a> {
     }
 }
 
+/// From a program on "power.watch" (platform-dev-1): the controllers only the ACPI namespace describes that power asked the kernel for and was granted (abi::device::PLATFORM) - AMD's and Intel's GPIO controllers for the gpio driver, AMD's I2C controllers for i2chid. Answered on `answer` with one PlatformDevice per controller, each carrying a copy of its device handle, then the channel closed. 17: 15 and 16 are m7-power-1's THERMAL and SAVINGS.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformDevices;
+
+impl PlatformDevices {
+    pub const OP: u8 = 17;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(PlatformDevices)
+    }
+}
+
+/// PlatformDevices' answer, one per controller: devices::acpi_pins::Granted's bytes - its kind (1 AMD GPIO, 2 Intel GPIO, 3 AMD I2C), an I2C controller's clock in kHz, its ranges in the grant's pages (offset, length), a GPIO controller's pins HID-over-I2C devices interrupt on (pin, level, polarity), its _HID and its path - and its device handle (registers and its line, no DMA).
+///
+/// Its handles, in order: device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformDevice<'a> {
+    pub controller: &'a [u8],
+}
+
+impl<'a> PlatformDevice<'a> {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_bytes(out, &mut at, self.controller)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let controller = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(PlatformDevice { controller })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -644,6 +698,7 @@ pub enum Request<'a> {
     Hold(Hold<'a>),
     Ready(Ready),
     I2cHid(I2cHid),
+    PlatformDevices(PlatformDevices),
 }
 
 impl<'a> Request<'a> {
@@ -665,6 +720,7 @@ impl<'a> Request<'a> {
             Hold::OP => Hold::decode(message).map(Request::Hold),
             Ready::OP => Ready::decode(message).map(Request::Ready),
             I2cHid::OP => I2cHid::decode(message).map(Request::I2cHid),
+            PlatformDevices::OP => PlatformDevices::decode(message).map(Request::PlatformDevices),
             _ => None,
         }
     }
@@ -764,5 +820,13 @@ mod written_tests {
         let sent = I2cDevices { devices: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(I2cDevices::decode(&out[..n]), Some(sent));
+        let sent = PlatformDevices;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(PlatformDevices::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::PlatformDevices(sent)));
+        assert_eq!(PlatformDevices::decode(&out[..n + 1]), None);
+        let sent = PlatformDevice { controller: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(PlatformDevice::decode(&out[..n]), Some(sent));
     }
 }

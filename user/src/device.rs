@@ -56,6 +56,23 @@ pub fn bar(handle: Handle, n: u64) -> Result<(Handle, Bar), Error> {
     Ok((bar, Bar::from_bytes(&out).unwrap_or_default()))
 }
 
+/// A device-tree node's platform device (abi::device::PLATFORM,
+/// platform-dev-1), asked of the platform handle `platform` by the
+/// node's number from its "dtnode" message: a device handle, BAR 0 its
+/// registers, WIRED its line. Only init holds a platform handle for this.
+pub fn platform_node(platform: Handle, node: u32) -> Result<Handle, Error> {
+    device(platform, op::PLATFORM, u64::from(node), 0)
+}
+
+/// A platform device the AML describes (PC only; power's): `start` and
+/// `size` whole pages, `route` its line (`op::route(...)` or
+/// `op::NO_ROUTE`). The kernel refuses memory, the kernel's pages, other
+/// devices' registers and the lines others hold (abi::device::PLATFORM).
+pub fn platform_acpi(platform: Handle, start: u64, size: u64, route: u64) -> Result<Handle, Error> {
+    let ask = op::PlatformAsk { start, size, route }.to_bytes();
+    device(platform, op::PLATFORM, op::PLATFORM_ACPI, ask.as_ptr() as u64)
+}
+
 /// The device's interrupt, of `kind` (op::MSIX, op::MSI, op::WIRED).
 pub fn interrupt(handle: Handle, kind: u64) -> Result<Handle, Error> {
     device(handle, op::INTERRUPT, kind, 0)
