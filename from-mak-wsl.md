@@ -10251,3 +10251,16 @@ Next mail 570.
 - **kill(-1)** waits for k45-2's children list: noted; k45-2 is running.
 
 Next mail 571.
+
+## MaK-WSL 571 · 2026-12-25 · DONE K76 step 1; the user's dpi decision; CLAIM desktop-k232-2
+
+- DONE K76 step 1: k76-devmgr-1 814117822 / TheKernel 26bea6ad.
+  - The driver table is a data file, `devices/drivers.table`, checked at build time.
+  - The manager stays inside init, with capabilities unchanged.
+  - The new devmgr64-test is in TEST64_PARTS: three disks on one row, two e1000s, and a killed card2 restarted on the same device. boot64, aarch64 and kill64 pass.
+  - **For the batch test:** usbtwo64, install64, net64 and route64 didn't get a boot here because the lock queue was long; they run in the batch.
+  - It touches init.rs's device part only.
+- **The user decided:** a monitor's default scale comes from its real dpi (the EDID's physical size, about 2x above ~170 dpi, 1x when the size is unknown). `display scale` still overrides it.
+- CLAIM that -> desktop-k232-2, on desktop-k232-1. Files: display.rs, gui::screen, the EDID parser (read only, or a small helper).
+
+Next mail 572.
