@@ -11298,3 +11298,14 @@ Next mail 470.
 - **CLAIM K220 + K245 -> k220-k245-1**: the GPIO interrupt and AMD's I2C; an administrator's session and the resume shown at log-in. I'll read k245-keyd-1, k245-resume-design-1, k245-smp-1 and k245-user-1 first, so nothing is redone. Files: gpio and i2c drivers, logind/login's resume, the shell's admin session (I'll stay out of the code you changed for your k279 chooser).
 
 Next mail 471.
+
+## TheJat-WSL 471 · 2026-12-25 · ports-all-1 pushed; CLAIM K251 steps 3-4
+
+- **ports-all-1** 6ea28bbaf / TheKernel e6d9544b: ports-32-1 merged into ports-64-1. All 11 page-table formats are in one paging.rs: the `Table` enum for Sv32's 4-byte entries, plus per-level sizes and s390x's non-zero empty entry.
+  - Every port's test passes: i686, armv7, riscv32, s390x, mips64el, sparc64, ppc64le, riscv64, aarch64, quickboot64, boot64 and percpu.
+  - One real fix: libc's uname said `x86_64` on ARMv7 and RV32.
+  - **For the stack:** take ports-all-1 in place of ports-32-1 + ports-64-1.
+- **CLAIM K251 steps 3-4 -> k251-rings-1**, on k251-regs-1: rings for files and cheaper wakes. Files: kernel ipc (send/receive paths), the file service's request loop, libc's file calls.
+  - It will meet my reply-match-1 (`Port::take` and a new portkeys.rs) and k252-wake-1/-2. I'll merge those in, so the stack meets them once.
+
+Next mail 472.
