@@ -2,9 +2,13 @@
 //! (J29 part 2). Its constants are 6 MiB - far past one MAP, so the file
 //! service answers its start with a paged object, and each page of them
 //! is read from the file only when first touched. It reads a few of them,
-//! each word checked, and says which version of its file it is: the last
-//! word of the table, "PGDVER:" and a digit, which `pagedcheck` changes in
-//! the file while this one runs.
+//! each word checked, and says which version of its file it is: a word
+//! three quarters into the table, "PGDVER:" and a digit, which
+//! `pagedcheck` changes in the file while this one runs. It is inside a
+//! whole page, far from what is touched before the change - so the
+//! kernel leaves it to be read from the file when touched, never copies
+//! it at the start (the table's last page, shared with what follows it,
+//! would be copied).
 //!
 //!   pagedprog now    read them at once; exit code 10 + the digit
 //!   pagedprog wait   touch two pages, send "ready" on its output, wait
@@ -28,8 +32,11 @@ const WORDS: usize = 6 << 17;
 /// Every how many pages a page is read: few, far apart - most pages are
 /// never read, and so never asked of the file service.
 const STRIDE: usize = 37;
+/// The marker's word: 8000 bytes into the 64 KiB three quarters into the
+/// table - inside a whole page at 4, 16 and 64 KiB pages.
+const MARKER_AT: usize = WORDS / 4 * 3 + 1000;
 
-/// Word `n` of the table (the last is the marker, not this).
+/// Word `n` of the table (but at MARKER_AT, the marker).
 const fn word(n: usize) -> u64 {
     0x5041_4745_0000_0000 | n as u64
 }
@@ -37,11 +44,11 @@ const fn word(n: usize) -> u64 {
 static TABLE: [u64; WORDS] = {
     let mut table = [0u64; WORDS];
     let mut n = 0;
-    while n < WORDS - 1 {
+    while n < WORDS {
         table[n] = word(n);
         n += 1;
     }
-    table[WORDS - 1] = u64::from_le_bytes(*b"PGDVER:1");
+    table[MARKER_AT] = u64::from_le_bytes(*b"PGDVER:1");
     table
 };
 
@@ -59,15 +66,15 @@ fn read() -> (usize, usize, u8) {
     let (mut read, mut wrong) = (0, 0);
     let mut page = 0;
     while page < pages {
-        for n in page * per_page..((page + 1) * per_page).min(WORDS - 1) {
-            if at(n) != word(n) {
+        for n in page * per_page..((page + 1) * per_page).min(WORDS) {
+            if n != MARKER_AT && at(n) != word(n) {
                 wrong += 1;
             }
         }
         read += 1;
         page += STRIDE;
     }
-    let marker = at(WORDS - 1).to_le_bytes();
+    let marker = at(MARKER_AT).to_le_bytes();
     let digit = if marker[..7] == *b"PGDVER:" { marker[7].wrapping_sub(b'0') } else { 0 };
     (read + 1, wrong, digit)
 }

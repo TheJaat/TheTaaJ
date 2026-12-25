@@ -3,7 +3,7 @@
 //!
 //!   with programs pagedcheck
 //!
-//! It copies /bin/pagedprog (6 MiB of constants, its last word the
+//! It copies /bin/pagedprog (6 MiB of constants, one word of them the
 //! marker "PGDVER:1") to /pagedrun and starts it waiting: the file
 //! service answers the start with a paged object, so each page of it is
 //! read from the file only when first touched. Once it says it is ready,
@@ -77,6 +77,11 @@ fn run(files: &Files) -> Result<(), alloc::string::String> {
     let said = next(from_it).ok_or("/pagedrun said nothing")?;
     print!("{}", core::str::from_utf8(&said).unwrap_or("?\n"));
     let (_, code) = taaj::wait_any(&[first]).map_err(|e| alloc::format!("/pagedrun not waited for: {e:?}"))?;
+    // Its paged object goes when the program ends, not when the last
+    // handle to the ended process does (the boot test looks for the file
+    // service's "let go" before this line).
+    taaj::sleep(200);
+    println!("pagedcheck: the first run ended, its process still held");
     let _ = taaj::close(first);
     close(&[to_it, from_it]);
     if code != 11 {

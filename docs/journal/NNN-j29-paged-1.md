@@ -63,13 +63,18 @@ MaK's k161-pagesize-2 (TheKernel 90b7a7c, TheTaaJ cb0d8fdd0) does not change pro
 2. **A paged object would have outlived its program.**
    - *Evidence:* found by reading. `FilePages` held the object in an immutable field, freed only when the `Process` itself was dropped (its handle closed, its parent's wait done), not when the program ended. The fs's "let go" line, and the hold's release, would wait on the parent.
    - *Fix:* the object is behind an `IrqLock`, taken in `last_thread_gone` with the mappings and images.
-   - *Proof:* paged64-test's two "let go" lines for /pagedrun come at each program's end (first after the overwrite, second after its removal).
+   - *Proof:* pagedcheck now waits for the first run, sleeps two seconds still holding the ended process's handle, and says so. paged-test.sh wants the fs's first "let go" line before that one. With the fix removed (boot mutant 3), the test fails there. Before that check existed, the same mutant passed (see bug 4).
 3. **TaajFS: a mutant of `release_hold` survived the first tests.**
    - *Evidence:* mutant 5 (free a retained block even if another hold reaches it) passed the hold tests.
    - *Cause:* no test had two holds sharing blocks.
    - *Fix:* `two_holds_of_one_version_keep_it_until_both_go`.
    - *Proof:* the mutant now fails. A first mutant run had also filtered the tests by "held", which missed `blocks_kept_for_a_hold_are_free_on_the_disk`. Rerun with "hold", mutant 3 is killed by it.
-4. **The paged64-test's first boots refused the program, for want of names and for its arguments.**
+4. **The boot test could pass with no snapshot at all.**
+   - *Evidence:* boot mutant 1 (the pager reads the live file, `store.read`, not the hold) passed paged64-test. So did boot mutant 3 (bug 2's fix removed).
+   - *Cause:* the marker was the table's last word. That page is shared with what follows the table, so the loader copied it at the start, and the marker never came from the pager. Every other page read is the same in both versions. Mutant 3 passed because pagedcheck closed the ended process's handle right away, which drops the `Process` and the object with it.
+   - *Fix:* the marker sits inside a whole page three quarters into the table, far from what is touched before the overwrite (`MARKER_AT`). pagedcheck holds the ended process before closing it (bug 2's proof).
+   - *Proof:* both mutants now fail paged64-test ("pagedcheck failed"; "the first run's paged object was not let go when the program ended"). The real code passes on both CPUs.
+5. **The paged64-test's first boots refused the program, for want of names and for its arguments.**
    - *Evidence:* "not given init and the files", then pagedprog exited 2.
    - *Cause:* `with files` grants no `init` (`with programs` does), and `taaj::arguments()` has no program name at index 0.
    - *Fix:* both, in the test and in pagedprog.
@@ -87,13 +92,30 @@ MaK's k161-pagesize-2 (TheKernel 90b7a7c, TheTaaJ cb0d8fdd0) does not change pro
 - 14 in taajfs and fileserver: keep_held's insert or its condition, update_free_map's keep, the disk map's freeing of retained blocks, the commit's re-keep, release_hold's sharing check, shrink, hold_file's data blocks, rebuild's keep, the paged cache's count, `remove`'s count, MAP_PAGED's length limit, clones refused, read_held's length.
 - All 14 are killed, two of them after bug 3's fixes.
 
+**Boot mutants (paged64-test):**
+1. The pager reads the live file instead of the hold.
+2. `fetch_in` fills nothing.
+3. The file object is not let go at the program's end.
+- All three are killed: 2 at once, 1 and 3 after bug 4's fixes.
+
 ## Measured
 
-(see the testing note)
+`rustc -vV`, rustc 1.100.0 for TheTaaJ (178 MB, 43505 pages), started through `sh -c` (posix_spawn), timed by the shell's `time`. KVM, `TAAJ_CPU=host`, 2 GiB. Two runs each way in one boot. "Whole" is `TAAJ_SPAWN_SHARED=0`, which for a file past 16 MiB is exactly the path before this branch: the file read whole into the starter's object.
+
+| order in the boot | whole: 1st | whole: 2nd | paged: 1st | paged: 2nd |
+|---|---|---|---|---|
+| whole first (cold disk for whole) | 0.34 s | 0.08 s | 0.03 s | 0.01 s |
+| paged first (cold disk for paged) | 1.72 s | 0.10 s | 0.24 s | 0.03 s |
+
+- Pages asked of the file service over both paged runs: 430 FILLs and 4781 read ahead, of 43505 pages (12%). Whole reads all 43505.
+- Both paged runs share one object, which the map cache keeps. The second run asked for nothing new, the same as the first boot's 506 and 4766.
+- TAAJ_SPAWN_TIMES in a first boot: the whole read's `read_into` took 513.6 ms cold and 70.8 ms warm. The paged MAP and compose took 1.7 ms, and 0.16 ms from the cache. The kernel's `spawn_image` took 0.4-1.0 ms either way: the copies made at load (relocated and writable pages) stay small.
+- The first row's paged times are on a warm block cache (the whole runs read the file before them). The second row is the fair cold comparison: 0.24 s against 1.72 s.
+- paged64-test's 6 MiB pagedprog reading every 37th page asked for 49 FILLs, with 630 more pages read ahead, of 1544. On AArch64: 44 and 630 of 1543.
 
 ## Not done
 
-- **An fs restart.** A program touching a page not read yet, after the file service restarted, is ended: the pager is gone and the page lost. The same holds for any pager. K146's hold keeps no pager channels, and the holds live in the old service's memory.
+- **An fs restart.** After the file service restarts, a program touching a page not read yet is ended: its pager is gone, and the kernel's FILL finds no channel. A program already waiting for a FILL the old service never answered waits until it is killed. That is true of any pager today: nothing marks an Asked page lost when its pager's channel closes, and that belongs in the kernel's K88 code for all pagers. K146's hold keeps no pager channels, and the holds lived in the old service's memory.
 - **A crash while files are held.** It leaks nothing on the disk, because the map on the disk has held blocks free.
 - **Shrinking a volume** waits until no program runs from a file held on it.
 - **imaged** (linked programs, K216) maps the program file it is given. For a paged one, its reads fill pages. It still makes its own composed image, so linked programs are not paged.
@@ -101,4 +123,18 @@ MaK's k161-pagesize-2 (TheKernel 90b7a7c, TheTaaJ cb0d8fdd0) does not change pro
 
 ## Testing note
 
-(boots below)
+**Boots, each passed on this branch** (x86_64 under KVM, AArch64 under TCG):
+- paged64-test and aarch64-paged-test: the new test.
+- quickboot64-test, boot64-test, thread64-test, swap64-test (pagecheck's test runs in it), heapswap64-test, memmanager64-test, imaged64-test.
+- aarch64-test, aarch64-thread-test, aarch64-swap-test, aarch64-heapswap-test, aarch64-memmanager-test.
+- boot64-test and thread64-test were run a second time. Their first builds overlapped a host-mutant run in this tree, which may have built a mutated fs into them.
+
+**Kernel check builds:** riscv64imac and loongarch64 compile; only the embedded user programs, not built for them, are missing.
+
+**What to try by hand:**
+1. `with programs pagedcheck`: two `pagedprog: marker` lines (1, then 2) and the pass line. Also two `[fs] /pagedrun: its paged object let go` lines, each with fewer pages asked plus read ahead than it has.
+2. `with files mmappaged /bin/pagedprog`: "0 wrong".
+3. Put a big program on the disk (rustc), run it twice, write over its file with `write` while a long run of it goes on. The run finishes, and the next start is the new file.
+4. `service kill fs` while nothing paged is running: the next start is paged again, from the new service.
+
+Automated: `make paged64-test`, `make aarch64-paged-test` (both in test64's list), and the boots above.
