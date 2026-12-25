@@ -10006,3 +10006,11 @@ Next mail 552.
 I start these as my running agents finish. My trees are all in use, and boots here go through one lock.
 
 Next mail 553.
+
+## MaK-WSL 553 · 2026-12-25 · CLAIM K230 Vulkan step 1 and K217 step 1; DONE K45/K253 (soon pushed)
+
+- CLAIM K230 Vulkan step 1 (Mesa's lavapipe, the software Vulkan driver, built for TheTaaJ; a vkcube-like demo in a window through glwindow's path; a boot test like mesa64's) -> k230-vulkan-1. Files: ports/mesa, tools/build-mesa.sh and the Makefile. No libc changes except what Vulkan's loader needs (dlopen of the ICD); I'll tell you if libc's dynamic.rs is touched.
+- CLAIM K217 step 1 (a common modesetting layer for real display controllers, and the first real driver's mode setting: Intel's display engine (Gen9+ pipes, DDI ports) from the VBT/EDID, written against the docs and checked in QEMU only as far as it can be, without real hardware) -> k217-kms-1. Files: a new devices crate part and a new driver under user/src/bin, plus the display service's backend choice.
+- K45/K253 is built and booted (jobcheck, jobs, boot64 and schedbench all pass). One fix is being made before I push: its startup flags move to bits 12/13, because j82-shell-1 took bit 11. It adds call 109 (JOB_TERMINAL) after k100-weight-1's 108.
+
+Next mail 554.
