@@ -154,6 +154,25 @@ fn kind(file: &taajfs::FileInfo) -> Kind {
     kind_of(file.kind)
 }
 
+#[cfg(test)]
+impl<D: BlockDevice> DiskStore<D> {
+    /// The volume's version, for tests outside this file.
+    pub(crate) fn version(&self) -> u32 {
+        self.volume.superblock().version
+    }
+}
+
+/// A socket node's stamp with its volume's id (`socket_identity`):
+/// FNV-1a over both - not a secret, only two numbers made one.
+fn mix_identity(volume: [u8; 16], stamp: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in volume.iter().chain(stamp.to_le_bytes().iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn kind_of(kind: u32) -> Kind {
     match kind {
         taajfs::format::TYPE_DIR => Kind::Directory,
@@ -625,6 +644,21 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_named(check(path)?, |v, path| v.make_socket(path, mode))
     }
 
+    /// A socket node's identity (unix-named-2): its inode's stamp - the
+    /// commit that made it, which TaajFS keeps through renames and
+    /// changes of owner, mode and times (only its bytes would change it,
+    /// and it has none) - with the volume's id mixed in, so that a node
+    /// of another volume mounted at the path, made in a commit of the
+    /// same number, is not taken for it. A roll back brings nodes of
+    /// older commits; a node made later has a later stamp.
+    fn socket_identity(&mut self, path: &str) -> Result<u64, Status> {
+        if self.stat(path)?.0 != Kind::Socket {
+            return Err(Status::NotSupported);
+        }
+        let stamp = self.stamp(path)?;
+        Ok(mix_identity(self.volume.volume_id().unwrap_or([0; 16]), stamp))
+    }
+
     fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
         self.on(check(path)?, |v, path| v.read_link(path))
     }
@@ -1044,7 +1078,7 @@ pub(crate) mod tests {
 
     const BLOCKS: u32 = 256;
 
-    fn fresh() -> DiskStore<MemDevice> {
+    pub(crate) fn fresh() -> DiskStore<MemDevice> {
         let mut device = MemDevice::new(BLOCKS);
         format_volume(&mut device, BLOCKS).unwrap();
         DiskStore::mount(device).unwrap()
@@ -1125,6 +1159,26 @@ pub(crate) mod tests {
     /// As if the machine rebooted: only what reached the disk is left.
     fn remount(store: DiskStore<MemDevice>) -> DiskStore<MemDevice> {
         DiskStore::mount(store.into_device()).unwrap()
+    }
+
+    #[test]
+    fn a_socket_nodes_identity_is_its_volumes_too_and_outlives_a_remount() {
+        let made = |source: fn() -> [u8; 16]| {
+            let mut store = fresh();
+            store.set_volume_id_source(source);
+            store.make_socket("s", 0o700).unwrap();
+            store
+        };
+        let mut a = made(|| [1; 16]);
+        let mut b = made(|| [2; 16]);
+        assert_eq!(a.stamp("s"), b.stamp("s"), "made in commits of the same number");
+        let id = a.socket_identity("s").unwrap();
+        assert_ne!(Ok(id), b.socket_identity("s"), "another volume's node, at the same path");
+        let mut a = remount(a);
+        assert_eq!(a.socket_identity("s"), Ok(id));
+        a.write("f", 0, b"x").unwrap();
+        assert_eq!(a.socket_identity("f"), Err(Status::NotSupported));
+        assert_eq!(a.socket_identity("none"), Err(Status::NotFound));
     }
 
     #[test]

@@ -1412,7 +1412,8 @@ pub fn serve_extra<'a, S: Store>(
             }
         }
         // The listeners' ports (unix-named-1): a socket node's port
-        // comes back while its node is still a socket here.
+        // comes back while the node it was bound for is still there - a
+        // socket of the same identity (unix-named-2).
         let mut ports_back = 0;
         for held in hold.list("port.") {
             let taken = hold.take(&held);
@@ -1423,7 +1424,7 @@ pub fn serve_extra<'a, S: Store>(
                 &[channel] => fileserver::sockets::Port::from_bytes(id, &bytes, channel),
                 _ => None,
             };
-            let back = port.filter(|port| matches!(service.store.stat(&port.path), Ok((fileserver::protocol::Kind::Socket, _)))).and_then(|port| service.ports.restore(port));
+            let back = port.filter(|port| service.store.socket_identity(&port.path) == Ok(port.node)).and_then(|port| service.ports.restore(port));
             if back.is_some() {
                 ports_back += 1;
             } else {
@@ -2575,40 +2576,58 @@ fn ids_past(names: &[String]) {
 /// here if it is not given on. The service holds nothing of a
 /// connection after this.
 fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut fileserver::sockets::Ports, node: NodeId, message: &[u8], brought: Handle, reply: &mut [u8; MESSAGE_MAX]) -> usize {
-    use fileserver::sockets::{bind_node, connect_node, Sent};
+    use fileserver::sockets::{bind_node, connect_node, Bound, Sent};
     // Still this service's to close: until the ports keep it (a bind)
     // or the kernel moves it into a port (a connect).
     let mut ours = Some(brought);
+    // A listener that closed its end of its port is gone: its port may
+    // be let go to make room.
+    let gone = |port: Handle| matches!(taaj::object_wait_for(&[[port, abi::wait::READY]], Some(0)), Ok(Some(_)));
     let answered = match Request::decode(message) {
         None => Err(Status::BadRequest),
-        Some(request) if request.op == protocol::SOCK_BIND => bind_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
-            // A listener that closed its end of its port is gone: its
-            // port may be let go to make room.
-            let gone = |port: Handle| matches!(taaj::object_wait_for(&[[port, abi::wait::READY]], Some(0)), Ok(Some(_)));
-            match ports.bind(&path, kind, pid, brought, gone) {
-                Ok(closing) => {
-                    ours = None;
+        Some(request) if request.op == protocol::SOCK_BIND => {
+            // The client the bind is counted against (unix-named-2).
+            let client = nodes.client(node).unwrap_or(node as u64);
+            let made = port_end(brought).and_then(|()| {
+                bind_node(nodes, store, node, &request, |path| {
+                    let (closing, room) = ports.make_room(client, path, gone);
                     close_all(&closing);
-                    Ok(0)
+                    room
+                })
+            });
+            made.and_then(|Bound { path, kind, pid, node: identity }| {
+                let (closing, kept) = ports.bind(&path, kind, pid, client, identity, brought, gone);
+                close_all(&closing);
+                match kept {
+                    Ok(()) => {
+                        ours = None;
+                        Ok(0)
+                    }
+                    Err(status) => {
+                        // No room after all (make_room said there was):
+                        // the node made goes again.
+                        let _ = store.remove(&path);
+                        Err(status)
+                    }
                 }
-                Err(status) => {
-                    // No room for its port: the node made goes again.
-                    let _ = store.remove(&path);
-                    Err(status)
-                }
-            }
-        }),
-        Some(request) => connect_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
+            })
+        }
+        Some(request) => connection_end(brought).and_then(|()| connect_node(nodes, store, node, &request)).and_then(|Bound { path, kind, pid, node: identity }| {
             let mut connection = [0u8; protocol::SOCK_CONNECTION_BYTES];
             connection[0] = protocol::SOCK_CONNECTION;
             connection[1..].copy_from_slice(&pid.to_le_bytes());
-            // A refused send moves nothing: the end stays ours.
+            // A refused send moves nothing: the end stays ours. Only an
+            // end gone says the listener is (unix-named-2): no room in
+            // the kernel is a refusal for now, and what the kernel
+            // refused to move is the connector's doing, never the
+            // listener's - neither costs the listener its port.
             let send = |port: Handle| match taaj::send(port, &connection, &[brought]) {
                 Ok(()) => Sent::Delivered,
-                Err(Error::QueueFull) => Sent::Full,
-                Err(_) => Sent::Closed,
+                Err(Error::QueueFull | Error::OutOfMemory) => Sent::Full,
+                Err(Error::PeerClosed) => Sent::Closed,
+                Err(_) => Sent::Refused,
             };
-            match ports.connect(&path, kind, send) {
+            match ports.connect(&path, kind, identity, send) {
                 Ok(listener) => {
                     ours = None;
                     reply[1..5].copy_from_slice(&listener.to_le_bytes());
@@ -2635,6 +2654,31 @@ fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut filese
             reply[0] = status as u8;
             1
         }),
+    }
+}
+
+/// Whether `handle`, brought as a bind's port, is one (unix-named-2): a
+/// channel's end this service may send connections into (SEND) and
+/// look at for its listener having gone (RECEIVE) - asked of the kernel
+/// without waiting. BadRequest for anything else: an object that is no
+/// channel would make every connect fail, and a port that cannot be
+/// looked at would never be let go.
+fn port_end(handle: Handle) -> Result<(), Status> {
+    let writable = taaj::object_wait_for(&[[handle, abi::wait::WRITABLE]], Some(0));
+    let readable = taaj::object_wait_for(&[[handle, abi::wait::READY]], Some(0));
+    match (writable, readable) {
+        (Ok(_), Ok(_)) => Ok(()),
+        _ => Err(Status::BadRequest),
+    }
+}
+
+/// Whether `handle`, brought as a connect's end, is a channel's end the
+/// listener can use (SEND; the kernel checks TRANSFER as it moves it):
+/// BadRequest if not (unix-named-2).
+fn connection_end(handle: Handle) -> Result<(), Status> {
+    match taaj::object_wait_for(&[[handle, abi::wait::WRITABLE]], Some(0)) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Status::BadRequest),
     }
 }
 

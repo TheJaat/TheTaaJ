@@ -149,6 +149,15 @@ pub struct Node {
     /// Kept by every node opened from it - a channel's rights only
     /// narrow.
     pub view: Option<Arc<View>>,
+    /// Whose channel this is, as far as the service can tell
+    /// (unix-named-2): a node opened on one of the root's two channels
+    /// starts a client of its own - a session's view, its directory in
+    /// /tmp, a program's private root - and every node opened from it,
+    /// and its twins, are that client's too. The roots are clients 0 and
+    /// 1, shared by every program given them. What the service limits
+    /// per client (a named socket's ports, `sockets::CLIENT_PORTS_MAX`)
+    /// is counted by it.
+    pub client: u64,
 }
 
 /// Every node the service has open.
@@ -166,6 +175,9 @@ pub struct Nodes {
     /// service may answer an OPEN that only made an empty file before
     /// that is committed - not one that emptied a file.
     pub last_opened: Opened,
+    /// The client the next node opened on a root's channel starts
+    /// (`Node::client`): never given twice while the service runs.
+    next_client: u64,
 }
 
 /// What an OPEN changed in the store (`Nodes::last_opened`).
@@ -184,8 +196,15 @@ impl Nodes {
     /// The table, with the root open twice (ROOT, ROOT_READ_ONLY); and
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
-        let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None });
-        let mut nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new(), last_opened: Opened::Unchanged };
+        let root = |access, client| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false, view: None, client });
+        let mut nodes = Nodes {
+            slots: alloc::vec![root(Access::ReadWrite, ROOT as u64), root(Access::ReadOnly, ROOT_READ_ONLY as u64)],
+            next_removed: 0,
+            watching: false,
+            changes: Vec::new(),
+            last_opened: Opened::Unchanged,
+            next_client: ROOT_READ_ONLY as u64 + 1,
+        };
         // The live tree's REMOVED, and each writable clone's (j114-rest-1).
         let mut clones: Vec<String> = Vec::new();
         let _ = store.list(CLONES, 0, &mut |name, kind, _| {
@@ -309,6 +328,26 @@ impl Nodes {
     /// The view node `id` was opened through, if any (K108).
     pub fn view(&self, id: NodeId) -> Option<Arc<View>> {
         self.get(id).and_then(|node| node.view.clone())
+    }
+
+    /// The client node `id`'s channel is (`Node::client`), if it is open.
+    pub fn client(&self, id: NodeId) -> Option<u64> {
+        self.get(id).map(|node| node.client)
+    }
+
+    /// The client a node opened on node `id`'s channel is: a new one if
+    /// `id` is a root's, else `id`'s own.
+    fn client_from(&mut self, id: NodeId) -> u64 {
+        match self.get(id) {
+            Some(node) if id != ROOT && id != ROOT_READ_ONLY => node.client,
+            _ => self.new_client(),
+        }
+    }
+
+    fn new_client(&mut self) -> u64 {
+        let client = self.next_client;
+        self.next_client += 1;
+        client
     }
 
     /// Answers one request that came on node `id`'s channel with only a
@@ -442,7 +481,7 @@ impl Nodes {
         match request.op {
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
-            protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
+            protocol::LINK => crate::link_node(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
             protocol::LIST | protocol::QUERY if holds_removed(&path) => {
@@ -557,7 +596,8 @@ impl Nodes {
         let may_touch = access == Access::ReadWrite;
         let access = if writes { access } else { Access::ReadOnly };
         let view = self.view(id);
-        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view };
+        let client = self.client_from(id);
+        let node = Node { path, kind, access, may_touch, removed: false, gone: false, view, client };
         let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -586,7 +626,8 @@ impl Nodes {
         let access = if flags & open::WRITE != 0 && !store.read_only() { Access::ReadWrite } else { Access::ReadOnly };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: "", number: 0, data: &[] }, out, None)?;
         hide_size(&view, "", out);
-        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view) };
+        let client = self.new_client();
+        let node = Node { path: String::new(), kind: Kind::Directory, access, may_touch: false, removed: false, gone: false, view: Some(view), client };
         Ok((length, self.insert(node)))
     }
 
@@ -629,7 +670,10 @@ impl Nodes {
         if self.open_count() >= protocol::OPEN_MAX / 4 * 3 {
             return Err(Status::Busy);
         }
-        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone() };
+        let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone(), client: node.client };
+        // A twin of a root's channel is a program's private root: a
+        // client of its own, as any node opened there.
+        let node = if id == ROOT || id == ROOT_READ_ONLY { Node { client: self.new_client(), ..node } } else { node };
         let length = crate::answer_request(store, Access::ReadOnly, &Request { op: protocol::STAT, name: &node.path, number: 0, data: &[] }, out, None)?;
         if let Some(view) = &node.view {
             hide_size(view, &node.path, out);
@@ -844,7 +888,10 @@ impl Nodes {
             Some(home) => Some(View::restore(store, home)?),
             None => None,
         };
-        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view };
+        // Which client it was is not kept (the hold's bytes are as they
+        // were): each node taken back is a client of its own.
+        let client = self.new_client();
+        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false, view, client };
         Some(self.insert(node))
     }
 
@@ -1345,6 +1392,10 @@ mod tests {
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d", 0, b"e").0, Status::IsDirectory);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Exists);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, &[0xFF]).0, Status::BadRequest);
+        // A socket's node keeps its one name (unix-named-2): EPERM.
+        store.make_socket("sock", 0o700).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "sock", 0, b"sock2").0, Status::NotPermitted);
+        assert_eq!(store.stat("sock2"), Err(Status::NotFound));
         // Removed by one name, the others still have it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "a", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"ONE file".to_vec()));
@@ -1408,6 +1459,39 @@ mod tests {
             }
             (_, None) => Err(Status::from_u8(reply[0])),
         }
+    }
+
+    #[test]
+    fn a_node_opened_on_a_root_starts_a_client_and_those_opened_from_it_are_its() {
+        let mut store = RamStore::new();
+        store.make_directory("d").unwrap();
+        store.make_directory("d/e").unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!((nodes.client(ROOT), nodes.client(ROOT_READ_ONLY)), (Some(0), Some(1)));
+        let session = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let other = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        let looks = open_node(&mut nodes, &mut store, ROOT_READ_ONLY, "d", open::DIRECTORY | open::READ).unwrap();
+        let mine = nodes.client(session).unwrap();
+        assert!(mine > 1 && nodes.client(other) != Some(mine) && nodes.client(looks) != Some(mine), "each open on a root a client of its own");
+        assert_ne!(nodes.client(other), nodes.client(looks));
+        // What it opens, and its twins, are its own: no more clients for
+        // a program that opens more directories.
+        let deeper = open_node(&mut nodes, &mut store, session, "e", open::DIRECTORY | open::READ | open::WRITE).unwrap();
+        let twin = twin_of(&mut nodes, &mut store, session).unwrap();
+        let twin_of_deeper = twin_of(&mut nodes, &mut store, deeper).unwrap();
+        assert_eq!([nodes.client(deeper), nodes.client(twin), nodes.client(twin_of_deeper)], [Some(mine); 3]);
+        // A twin of a root is a program's private root: a client of its own.
+        let private = twin_of(&mut nodes, &mut store, ROOT).unwrap();
+        let private_client = nodes.client(private).unwrap();
+        assert!(private_client > 1 && private_client != mine);
+        let from_private = open_node(&mut nodes, &mut store, private, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(nodes.client(from_private), Some(private_client));
+        // A number is never given again, even when a slot is.
+        nodes.close(&mut store, session);
+        let after = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::READ).unwrap();
+        assert_eq!(after, session, "the slot used again");
+        assert!(nodes.client(after).unwrap() > private_client);
+        assert_eq!(nodes.client(999), None);
     }
 
     #[test]
@@ -2082,6 +2166,10 @@ mod tests {
         for writes in [true, false] {
             let ann = view_of(nodes, store, "home/ann", writes);
             let twin = twin_of(nodes, store, ann).unwrap();
+            // A session's view is a client of its own (unix-named-2), and
+            // its twin is that client too.
+            assert!(nodes.client(ann).is_some_and(|client| client > 1));
+            assert_eq!(nodes.client(twin), nodes.client(ann));
             for (op, name, data) in [
                 (protocol::READ, "home/ann/mine", &b""[..]),
                 (protocol::READ, "home/bob/notes", b""),
