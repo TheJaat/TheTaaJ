@@ -79,7 +79,7 @@ use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use heap::pieces::{self, Cache, Pieces};
 
 /// `__taaj_reserve(size)` (for mmap.c): `size` bytes of reserved memory
@@ -124,6 +124,57 @@ pub extern "C" fn __taaj_protect(start: *mut c_void, length: usize, access: core
         Ok(()) => 0,
         Err(error) => memory_failure(error),
     }
+}
+
+/// The jit handle (jit-1), once asked for: 0 not yet, NO_JIT if this
+/// program was not given one.
+static JIT: AtomicU64 = AtomicU64::new(0);
+const NO_JIT: u64 = u64::MAX;
+
+/// The jit handle ("jit" among the program's names: its manifest says
+/// `uses jit`), asked of the registry at the first PROT_EXEC and kept;
+/// None if it was not given. Two threads asking at once each get one;
+/// the first kept, the other closed.
+fn jit_handle() -> Option<taaj::Handle> {
+    match JIT.load(Ordering::Acquire) {
+        NO_JIT => return None,
+        0 => {}
+        jit => return Some(jit),
+    }
+    let found = taaj::services().and_then(|services| services.lookup("jit").ok()).unwrap_or(NO_JIT);
+    match JIT.compare_exchange(0, found, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => (found != NO_JIT).then_some(found),
+        Err(kept) => {
+            if found != NO_JIT {
+                let _ = taaj::close(found);
+            }
+            (kept != NO_JIT).then_some(kept)
+        }
+    }
+}
+
+/// `__taaj_protect_code(start, length)` (for mmap.c, jit-1): the pages
+/// made code - read and run, never written again (MEMORY_PROTECT's
+/// READ_EXECUTE, with the jit handle). 0, or -1 with errno: EACCES if
+/// this program was not given "jit" or the kernel refused (a page with
+/// no access), EINVAL, ENOMEM as for __taaj_protect.
+#[no_mangle]
+pub extern "C" fn __taaj_protect_code(start: *mut c_void, length: usize) -> core::ffi::c_int {
+    let Some(jit) = jit_handle() else {
+        crate::errno::errno.store(crate::errno::EACCES, Ordering::Relaxed);
+        return -1;
+    };
+    match taaj::memory_protect_code(start.cast(), length as u64, jit) {
+        Ok(()) => 0,
+        Err(error) => memory_failure(error),
+    }
+}
+
+/// `__taaj_has_jit()` (for mmap.c, jit-1): 1 if this program was given
+/// the jit handle - PROT_EXEC is then passed to the kernel - else 0.
+#[no_mangle]
+pub extern "C" fn __taaj_has_jit() -> core::ffi::c_int {
+    core::ffi::c_int::from(jit_handle().is_some())
 }
 
 /// `__taaj_discard(start, length)` (for mmap.c): MEMORY_DISCARD - the
@@ -192,6 +243,8 @@ pub extern "C" fn __taaj_object_close(handle: u64) {
 fn memory_failure(error: taaj::Error) -> core::ffi::c_int {
     let code = match error {
         taaj::Error::InvalidArgument => crate::errno::EINVAL,
+        // Code stays code; code only with the jit handle (jit-1).
+        taaj::Error::AccessDenied => crate::errno::EACCES,
         _ => crate::errno::ENOMEM,
     };
     crate::errno::errno.store(code, Ordering::Relaxed);

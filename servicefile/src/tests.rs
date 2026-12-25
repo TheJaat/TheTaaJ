@@ -368,6 +368,16 @@ fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("").unwrap(), vec![]);
     assert_eq!(manifest("uses a b").unwrap_err(), Error { line: 1, what: "uses NAME, or uses NAME from OTHER" });
     assert_eq!(manifest("\ngrant a send").unwrap_err(), Error { line: 2, what: "not a line a manifest has" });
+    // jit-1: the jit handle, by its own name only.
+    assert_eq!(manifest("uses jit\nuses windows\n").unwrap(), vec![("jit", "jit"), ("windows", "windows")]);
+    assert_eq!(manifest("uses jit from jit\n").unwrap(), vec![("jit", "jit")]);
+    let only = Error { line: 2, what: "jit is given only as itself: uses jit" };
+    assert_eq!(manifest("uses dev\nuses jit from system\n").unwrap_err(), only, "something else as jit");
+    assert_eq!(manifest("uses dev\nuses code from jit\n").unwrap_err(), only, "jit under another name");
+    assert!(uses_jit("# a JIT\nuses windows\nuses jit\n"));
+    assert!(!uses_jit("uses windows\n"), "not said: no code made");
+    assert!(!uses_jit("uses jit from system\n"), "a manifest that cannot be read gives nothing");
+    assert!(!uses_jit("uses jitter\n"));
 }
 
 /// swap-default-1: a heap may be swapped unless the file says why not,

@@ -1,0 +1,6 @@
+# jitcheck (jit-1): code made at run time - machine code for `return 42`
+# written into an anonymous page, made read-and-run with mprotect, and
+# called; then what must stay refused. The jit handle; and the files, to
+# read only, for a file's mapping refused as code.
+uses jit
+uses files from files.look
