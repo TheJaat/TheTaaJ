@@ -98,6 +98,13 @@ Only what ran. KVM, under the test lock.
 | `cd gui && cargo test` | all passed (312 unit tests) | |
 | `make user64`, `make user-aarch64` | built, no warnings | |
 | `flock /tmp/taaj-test64.lock make chooser64-test` | **passed** (24 min 55 s, the lock's queue included) | first boot unchanged. Second boot: bob as before (`starting in /home/bob`, his session 1). Then `[login] user 1000 logged in (an administrator)`, `[login] user 1000's session is the display's session 2, with its own file chooser`, a second `[chooser] ready (for a session, through its files only)`; `window 6 asks for a file to open: passed to the file chooser of session 2`, `choice 1 for window 6: open "Open a text", starting in /home/ann`, `choice 1: could not open /home/ann/dead: no such file or directory`, `choice 1: in /home/ann/to-docs`, `choice 1: picked /home/ann/to-docs/readme`, `[edit] opened readme through the chooser: 2 lines, 23 bytes`; `window 8 asks for a file to save: passed to the file chooser of session 2`, `choice 2 for window 8: save "Save the picture", starting in /home/ann/to-docs`, `[paint] saved picture.png: 5920 bytes`, `choice 2: /home/ann/to-docs/picture.png saved (through the link, to /docs/picture.png)`; `docs/picture.png` read off the disk, a PNG, no `.saving` left; no choice of the boot passed to the machine's chooser |
+| `flock /tmp/taaj-test64.lock make users64-test` | **passed** (45 min 50 s, the lock's queue included) | every administrator's log-in now a registered session: `[login] user 1000's session is the display's session 3` and `... session 4, with its own file chooser` (bob's 1 and 2); ann's session's commands (`ls /home`, `cat`, `keyring list`, `passwd` with Tab, `poweroff`) all ran through the Give'd names |
+| `flock /tmp/taaj-test64.lock make gui64-test` | **passed** (33 min 50 s, the queue included) | unchanged; no administrator log-in in it |
+| `flock /tmp/taaj-test64.lock make aarch64-gui-test` | **passed** (34 min 48 s, the queue included) | |
+| `flock /tmp/taaj-test64.lock make chooser-view64-test` | **passed** (34 min 10 s, the queue included) | `view` with no FILE through the machine's chooser and the new walk |
+| `flock /tmp/taaj-test64.lock make chooser-media64-test` | **passed** (21 min 3 s, the queue included) | `player` and `video` with no FILE, the same |
+
+Not run: a boot control (the second boot without the administrator's registration). Its discriminating lines are above: without this branch ann's Ctrl+O is `passed to the file chooser` (the machine's) and the test's `session is the display's session 2` and `of session 2` checks fail; chooser-admin-1's boot (entry 1112) logged exactly that.
 
 ## What is still missing
 
