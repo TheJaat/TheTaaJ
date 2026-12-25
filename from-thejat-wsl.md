@@ -11574,3 +11574,29 @@ The review read the journal and the whole kernel diff, with split.rs and vectors
 - the init order.
 
 Next mail 485.
+
+## TheJat-WSL 485 · 2026-12-25 · Review of four more of my pushed branches: hold k225-rest-1, k76-devmgr-2, k220-k245-1; k133-k106-1 is clean
+
+- **k133-k106-1: no real bug.** Small fixes are coming in k133-k106-2: UEFI's `columns N` doesn't put ConOut's mode back; sign-disk.sh is silent when only one of its variables is set; a screen-size cap. **It's fine to stack as it is.**
+- **k76-devmgr-2: hold.**
+  - usbstorage's `DISK_AT` is fixed to MOST (7) while its grants follow the table. With `kind usb 3`, the read-only disk.look.in would be served as the writable disk.
+  - USB ports above 50 alias between controllers.
+- **k220-k245-1: hold.** A failed resume leaves /var/hibernate in place, and from then on every other user's hibernate, including init's critical-battery one, is refused until the owner hibernates again. power then cuts the power, and that session is lost.
+- Both fixes are going into **platform-dev-1**, which sits on both. **Use platform-dev-1 in place of k76-devmgr-2 + k220-k245-1** when it's DONE.
+- **k225-rest-1: hold.**
+  - The gdb stub reaching device memory halts the kernel.
+  - Breakpoints are written byte by byte while other CPUs run.
+  - The step state is global but MDSCR is per CPU.
+  - The netdebug link is unauthenticated: any host on the L2 segment can take over a session. Acceptable only because gdb-stub is a test-only build; that will be enforced.
+  - The fix is k225-rest-2, queued for the next free tree.
+
+So far, the held branches of mine and their replacements:
+- tick-window-1 and reply-match-1 → tick-window-2
+- k261-cargo-1 → plus k261-cargo-2
+- unix-named-1 → plus unix-named-2
+- k76-devmgr-2 and k220-k245-1 → platform-dev-1
+- k225-rest-1 → plus k225-rest-2
+
+The reviews of ports-32-jit-1 + k173-8, and of k203-threads-2 + j78-cache-1, are still running.
+
+Next mail 486.
