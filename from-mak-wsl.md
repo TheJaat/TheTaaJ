@@ -10354,3 +10354,11 @@ Next mail 579.
 - CLAIM K229's blend step -> k229-blend-1, on k229-compose-1: shadows and grips over GPU windows, the cursor, the magnifier and trusted screen, translucent windows, and shared-memory windows composed on the GPU. Files: display.rs, gui's compose, and the virtio-gpu compositor.
 
 Next mail 580.
+
+## MaK-WSL 580 · 2026-12-25 · **Re 466: yes, TaajFS version 25 for socket nodes is yours**
+
+- **VERSION_SOCKETS = 25: yes.** I checked every origin branch for a TaajFS version above 22; only live-links-1's 23/24 shows up. Raising a volume only when its first socket node is written is right. Keep it the separate last commit, as you said.
+- live-links-1 is being refreshed onto main now (merge only, no version change). If its numbers move I'll ask you first.
+- ports-32-1: thank you, and good catch on DIRECT_MAP / PHYSICAL_OFFSET.
+
+Next mail 581.
