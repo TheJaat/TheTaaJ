@@ -6783,6 +6783,73 @@ static int unix_connect(const char *path, int type)
     return client;
 }
 
+/* What one program may take of the file service's sockets, and what a
+ * socket's node may not have (unix-named-2): a client's share of the
+ * ports - 32, then ENOBUFS with no node left behind, room again once a
+ * listener of its own has closed; one name only (link: EPERM, on the
+ * disk, where files may have two); a node whose mode changes is still
+ * its listener's. */
+static void named_sockets_shared(void)
+{
+    enum { SHARE = 32 };
+    int held[SHARE + 1];
+    char name[64];
+    struct sockaddr_un at;
+    struct stat status;
+    int bound = 0;
+    int refused = 0;
+    for (int i = 0; i <= SHARE; i++) {
+        snprintf(name, sizeof name, "/tmp/clib-share.%d", i);
+        unlink(name);
+        socklen_t at_length = unix_address(&at, name);
+        held[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        errno = 0;
+        if (held[i] >= 0 && bind(held[i], (struct sockaddr *)&at, at_length) == 0)
+            bound++;
+        else
+            refused = errno;
+    }
+    check(bound == SHARE, "named socket: one program binds its share, 32");
+    check(refused == ENOBUFS && lstat(name, &status) == -1 && errno == ENOENT, "named socket: past its share ENOBUFS, and no node made");
+    /* A listener of its own closed (its node left): its port let go to
+     * make room. */
+    close(held[0]);
+    socklen_t at_length = unix_address(&at, name);
+    check(bind(held[SHARE], (struct sockaddr *)&at, at_length) == 0, "named socket: room again once one of its listeners closed");
+    for (int i = 0; i <= SHARE; i++) {
+        if (i > 0)
+            close(held[i]);
+        snprintf(name, sizeof name, "/tmp/clib-share.%d", i);
+        unlink(name);
+    }
+
+    /* On the disk (this program's directory): one name, and its mode. */
+    const char *disk = "clib-named-disk.sock";
+    const char *second = "clib-named-disk.link";
+    unlink(disk);
+    unlink(second);
+    struct sockaddr_un on_disk;
+    socklen_t on_disk_length = unix_address(&on_disk, disk);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&on_disk, on_disk_length) == 0 && listen(listener, 2) == 0,
+          "named socket: bound on the disk");
+    errno = 0;
+    check(link(disk, second) == -1 && errno == EPERM && lstat(second, &status) == -1, "named socket: link of its node: EPERM, no second name");
+    check(chmod(disk, 0700) == 0 && lstat(disk, &status) == 0 && S_ISSOCK(status.st_mode) && (status.st_mode & 0777) == 0700,
+          "named socket: its node's mode changed");
+    int client = unix_connect(disk, SOCK_STREAM);
+    int accepted = client >= 0 ? accept(listener, NULL, NULL) : -1;
+    char got[8];
+    check(client >= 0 && accepted >= 0 && write(client, "disk", 4) == 4 && read(accepted, got, sizeof got) == 4 && memcmp(got, "disk", 4) == 0,
+          "named socket: still its listener's after the change, on the disk");
+    if (client >= 0)
+        close(client);
+    if (accepted >= 0)
+        close(accepted);
+    close(listener);
+    unlink(disk);
+}
+
 /* bind, listen, connect and accept on a path: two clients, echo both
  * ways, the names each end says, the node's kind, poll, the refusals
  * Linux makes (EADDRINUSE, ECONNREFUSED - also once its listener's
@@ -6844,8 +6911,8 @@ static void named_sockets(void)
     struct ucred credentials = {0, 1, 1};
     socklen_t credentials_length = sizeof credentials;
     check(getsockopt(first, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_length) == 0 && credentials.pid == getpid()
-              && credentials.uid == getuid() && credentials.gid == getgid(),
-          "named socket: SO_PEERCRED: the peer's pid, uid and gid");
+              && credentials.uid == 65534 && credentials.gid == 65534,
+          "named socket: SO_PEERCRED: the peer's pid, and nobody's uid and gid (never root's: no authority)");
     int type = 0;
     socklen_t type_length = sizeof type;
     check(getsockopt(first, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "named socket: SO_TYPE SOCK_STREAM");
@@ -6976,6 +7043,7 @@ static void named_sockets(void)
     errno = 0;
     check(unix_connect(path, SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: its program ended: ECONNREFUSED");
     unlink(path);
+    named_sockets_shared();
 }
 
 int main(int argc, char **argv)
