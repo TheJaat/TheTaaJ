@@ -1253,9 +1253,18 @@ A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (
     }
 ```
 
-A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. AArch64 has no gdb stub yet, over either wire.
+A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. Since k225-rest-1 the card may also be a virtio network card in one of the tree's virtio-mmio places, on AArch64's and RISC-V's `virt` alike, through either of their register interfaces (version 1, QEMU's default, or 2). A PCI card is still preferred. The kept place is never handed to init, and the boot says so (`[virtio] 0x...: kept by the kernel for debugging over the network, not handed to init`). RISC-V skips the coherence check: its devices see the caches unless the machine says otherwise, as the kernel's own DMA assumes, and QEMU writes no `dma-coherent` on its places.
 
-**Other cards** (k225-netdebug-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps a Realtek RTL8139 (`netcons/rtl8139.rs`) or a virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC. Each is driven the least way that sends a frame and takes one in, polled. Intel's is preferred, so a machine with a real card and a virtual one keeps the real one. Each card answers to one small trait:
+**gdb on AArch64** (k225-rest-1). A `gdb-stub` AArch64 kernel booted with `netdebug=` waits for gdb on the card, as a PC's does (`arch/aarch64/gdb.rs`, the same protocol code, `kernel64::gdbstub`). There is no second serial port to fall back on, so without a card it says so and goes on. The registers are gdb's `org.gnu.gdb.aarch64.core` (x0-x30, sp, pc, cpsr), and the stub hands gdb that target description (`qXfer:features:read`). A breakpoint is `brk #0`, four bytes. The CPU saves the `brk`'s own address, so a stop at one of the stub's breakpoints stays there, and a stop at any other `brk` (the boot's wait, a panic) is reported just past it. A step sets MDSCR_EL1's SS and KDE with the saved PSTATE.SS. For that one instruction PSTATE.D is cleared, because no step is taken while debug exceptions are masked, and PSTATE.I is set, so an interrupt is not stepped into. Code is written through the direct map, then the data cache is cleaned and the instruction cache invalidated.
+
+**Other cards** (k225-netdebug-1, k225-rest-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps one of these:
+
+- Intel's I219, the chipset's Ethernet on most PCs since 2015. Its own start comes first (`e1000::pch`, the i219 driver's crate: the semaphore shared with the Management Engine, the PHY out of ULP, the address from the NVM), then its rings.
+- Realtek's RTL8111/8168 (the `rtl8168` crate), the revisions that crate drives.
+- A Realtek RTL8139 (`netcons/rtl8139.rs`).
+- A virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC.
+
+Each is driven the least way that sends a frame and takes one in, polled. The real cards are preferred, so a machine with a real card and a virtual one keeps the real one. QEMU has neither an I219 nor an RTL8168, so those two are tested on the host against the crates' simulated cards, and are on the hand-test list for a real PC. Each card answers to one small trait:
 
 `kernel64/src/netcons.rs`
 ```rust
@@ -1277,7 +1286,15 @@ trait Wire {
 
 The ring keeps the first 16 KiB as they came and the last 48 KiB before the card. If a boot says more, the bytes in between are lost and one late line says how many, never silently. The lines on either side of that gap are kept whole or not at all.
 
-`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. `make aarch64-netdebug-test` boots QEMU virt three times: the log over the e1000, a tree whose bridge is not `dma-coherent`, where the card must be left alone, and the log over a virtio card on the PCI bus. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
+`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. It then boots the 82574L once more on the I219's rings, from a kernel built with `netdebug-i219-rings`. `make aarch64-netdebug-test` boots QEMU virt six times:
+
+- the log over the e1000;
+- a tree whose bridge is not `dma-coherent`, where the card must be left alone;
+- the log over a virtio card on the PCI bus;
+- the log over a virtio-mmio card, once with each interface;
+- gdb over the e1000.
+
+The host's gdb knows only x86, so the gdb boot is driven by `scripts/gdb-client.py`. It speaks gdb's protocol itself: the target description, registers, memory, a breakpoint, `continue`, a register written, a step, and detach. With `gdb-multiarch` installed, gdb itself runs the same session after it. `make riscv64-netdebug-test` boots RISC-V's `virt` twice, the log over a virtio-mmio card with each interface. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
 
 ### See it work
 

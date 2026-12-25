@@ -178,6 +178,7 @@ dependencies = [
  "console",
  "e1000",
  "heap",
+ "rtl8168",
  "virtio",
 ]
 
