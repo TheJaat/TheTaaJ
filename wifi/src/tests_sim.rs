@@ -341,3 +341,80 @@ fn a_transition_network_is_joined_with_sae_and_still_takes_wpa2_stations() {
     // access point checked in `tests_station`.
     assert_eq!(radio.access_point().security().name(), "WPA2/WPA3-Personal");
 }
+
+// Two access points, and TCP through the air (k218-wifi-1).
+
+const BSSID3: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa3];
+const SSID3: &[u8] = b"TheTaaJ-sim3";
+
+/// A TCP segment from the station's 192.168.51.20:40000 to the router's
+/// port, as an Ethernet frame; and the TCP part of an answer.
+fn tcp_to(port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+    let (me, router) = ([192, 168, 51, 20], [192, 168, 51, 1]);
+    frame(sim::ROUTER_MAC, 0x0800, &sim::ipv4(6, me, router, &sim::tcp_segment(me, router, 40000, port, seq, ack, flags, data)))
+}
+
+fn tcp_of(ethernet: &[u8]) -> (u32, u32, u8, Vec<u8>) {
+    let segment = &ethernet[14 + 20..];
+    let word = |at: usize| u32::from_be_bytes(segment[at..at + 4].try_into().unwrap());
+    // Its checksum, over the pseudo-header, is right.
+    let mut pseudo = 0u32;
+    for pair in ethernet[14 + 12..14 + 20].chunks(2) {
+        pseudo += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    let length = u16::from_be_bytes([ethernet[16], ethernet[17]]) as usize - 20;
+    assert_eq!(sim::checksum(&segment[..length], pseudo + 6 + length as u32), 0, "TCP checksum");
+    (word(4), word(8), segment[13], segment[20..length].to_vec())
+}
+
+#[test]
+fn two_networks_are_found_and_tcp_is_echoed_through_the_wpa3_one() {
+    let (mut station, mut radio) = setup();
+    let wpa3 = AccessPoint::with_security(SSID3, PASSPHRASE, sim::Security::Wpa3, 11, BSSID3, random).unwrap().with_lan(sim::Lan::on([192, 168, 51]));
+    radio.add(wpa3);
+    station.scan(clock()).unwrap();
+    settle(&mut station, &mut radio, 10_000);
+    let found: Vec<_> = station.networks().iter().map(|n| (n.name(), n.channel, n.signal, n.security())).collect();
+    assert_eq!(found, [(alloc::string::String::from("TheTaaJ-sim"), 6, -42, "WPA2-Personal"), (alloc::string::String::from("TheTaaJ-sim3"), 11, -48, "WPA3-Personal")]);
+
+    station.join(SSID3, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected());
+    assert_eq!(station.network().map(|n| n.bssid), Some(BSSID3));
+    assert!(!radio.access_point().is_connected(STA) && radio.access_points()[1].is_connected(STA));
+    // DHCP from its own network.
+    let mut message = [0u8; net::dhcp::MESSAGE_MAX];
+    let n = net::dhcp::discover(&mut message, STA, 9);
+    let ip = |payload: &[u8]| sim::ipv4(17, [0; 4], [255; 4], payload);
+    let got = exchange(&mut station, &mut radio, &frame([0xff; 6], 0x0800, &ip(&sim::udp(68, 67, [0; 4], [255; 4], &message[..n]))));
+    let Some(net::dhcp::Reply::Offer { address, server }) = net::dhcp::parse(&got[0][14 + 20 + 8..], STA, 9) else { panic!("no offer") };
+    assert_eq!((address.0, server.0), ([192, 168, 51, 20], [192, 168, 51, 1]));
+
+    // TCP to the echo port: SYN, SYN-ACK, ACK; data echoed; FIN answered
+    // with FIN; the last ACK ends it.
+    let got = exchange(&mut station, &mut radio, &tcp_to(7, 1000, 0, 0x02, &[]));
+    let (isn, ack, flags, _) = tcp_of(&got[0]);
+    assert_eq!((ack, flags), (1001, 0x12));
+    assert!(exchange(&mut station, &mut radio, &tcp_to(7, 1001, isn + 1, 0x10, &[])).is_empty());
+    let got = exchange(&mut station, &mut radio, &tcp_to(7, 1001, isn + 1, 0x18, b"over WPA3\n"));
+    assert_eq!(tcp_of(&got[0]), (isn + 1, 1011, 0x18, b"over WPA3\n".to_vec()));
+    // The same data again (our ACK lost): acknowledged, not echoed twice.
+    let got = exchange(&mut station, &mut radio, &tcp_to(7, 1001, isn + 1, 0x18, b"over WPA3\n"));
+    assert_eq!(tcp_of(&got[0]), (isn + 11, 1011, 0x10, Vec::new()));
+    let got = exchange(&mut station, &mut radio, &tcp_to(7, 1011, isn + 11, 0x11, &[]));
+    assert_eq!(tcp_of(&got[0]), (isn + 11, 1012, 0x11, Vec::new()));
+    assert!(exchange(&mut station, &mut radio, &tcp_to(7, 1012, isn + 12, 0x10, &[])).is_empty());
+    let lan = radio.access_points()[1].lan().counters();
+    assert_eq!((lan.tcp_accepted, lan.tcp_echoed, lan.tcp_closed, lan.tcp_resets), (1, 10, 1, 0));
+
+    // Another port: reset. A segment of no connection: reset. A reset is
+    // never answered.
+    let got = exchange(&mut station, &mut radio, &tcp_to(80, 5000, 0, 0x02, &[]));
+    assert_eq!(tcp_of(&got[0]), (0, 5001, 0x14, Vec::new()));
+    let got = exchange(&mut station, &mut radio, &tcp_to(7, 1012, 77, 0x10, b"late"));
+    assert_eq!(tcp_of(&got[0]).2, 0x04);
+    assert!(exchange(&mut station, &mut radio, &tcp_to(7, 1012, 77, 0x04, &[])).is_empty());
+    assert_eq!(radio.access_points()[1].lan().counters().tcp_resets, 2);
+    // Everything went under CCMP, nothing dropped.
+    assert_eq!(station.counters().dropped, 0);
+}

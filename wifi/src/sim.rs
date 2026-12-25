@@ -233,6 +233,12 @@ impl AccessPoint {
         self.security
     }
 
+    /// Its network behind it another (a second access point's /24).
+    pub fn with_lan(mut self, lan: Lan) -> AccessPoint {
+        self.lan = lan;
+        self
+    }
+
     /// Its beacon no longer says hash-to-element, as an access point
     /// older than WPA3's H2E: stations make SAE's PWE by hunting and
     /// pecking (both are still taken).
@@ -622,11 +628,30 @@ impl AccessPoint {
     }
 }
 
-/// The network behind the access point: a router at 192.168.50.1 that
-/// answers ARP and pings, and a DHCP server giving 192.168.50.20 on.
+/// The network behind the access point: a router at 192.168.50.1 (or
+/// another /24's .1) that answers ARP and pings, a DHCP server giving
+/// .20 on, and a TCP echo service on port 7 (k218-wifi-1).
 pub struct Lan {
+    /// The network's first three bytes.
+    subnet: [u8; 3],
     leases: Vec<Mac>,
+    connections: Vec<Connection>,
+    /// The next initial sequence number (each connection's differs).
+    isn: u32,
     counters: LanCounters,
+}
+
+/// A TCP connection to the echo service (RFC 793, as little of it as
+/// echoing needs: no window of its own, no retransmission - the air
+/// here loses nothing unless a test says so, and then the station's TCP
+/// sends again and is answered from what was taken).
+struct Connection {
+    peer: ([u8; 4], u16),
+    /// Our next sequence number, and the next of theirs we expect.
+    ours: u32,
+    theirs: u32,
+    /// Our FIN sent (it answered theirs).
+    closing: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -635,6 +660,11 @@ pub struct LanCounters {
     pub offers: u64,
     pub acks: u64,
     pub pings_answered: u64,
+    /// TCP: connections accepted, ended in order, bytes echoed, resets.
+    pub tcp_accepted: u64,
+    pub tcp_closed: u64,
+    pub tcp_echoed: u64,
+    pub tcp_resets: u64,
 }
 
 /// The router's addresses.
@@ -650,10 +680,35 @@ const ARP: u16 = 0x0806;
 const IPV4: u16 = 0x0800;
 const UDP: u8 = 17;
 const ICMP: u8 = 1;
+const TCP: u8 = 6;
+/// The echo service's port (RFC 862).
+pub const ECHO_PORT: u16 = 7;
+/// TCP's flags.
+mod tcp {
+    pub const FIN: u8 = 0x01;
+    pub const SYN: u8 = 0x02;
+    pub const RST: u8 = 0x04;
+    pub const PSH: u8 = 0x08;
+    pub const ACK: u8 = 0x10;
+}
+/// The most connections at once, and the window offered.
+const CONNECTIONS_MAX: usize = 16;
+const WINDOW: u16 = 8192;
 
 impl Lan {
+    /// 192.168.50.0/24.
     pub fn new() -> Lan {
-        Lan { leases: Vec::new(), counters: LanCounters::default() }
+        Lan::on([192, 168, 50])
+    }
+
+    /// The /24 network `subnet`.0, its router at .1.
+    pub fn on(subnet: [u8; 3]) -> Lan {
+        Lan { subnet, leases: Vec::new(), connections: Vec::new(), isn: 0x5441_0000, counters: LanCounters::default() }
+    }
+
+    /// The router's address.
+    pub fn router(&self) -> [u8; 4] {
+        [self.subnet[0], self.subnet[1], self.subnet[2], 1]
     }
 
     pub fn counters(&self) -> LanCounters {
@@ -662,7 +717,7 @@ impl Lan {
 
     /// The address leased to `mac`, if any.
     pub fn leased(&self, mac: Mac) -> Option<[u8; 4]> {
-        self.leases.iter().position(|&m| m == mac).map(|at| [192, 168, 50, FIRST_LEASE + at as u8])
+        self.leases.iter().position(|&m| m == mac).map(|at| [self.subnet[0], self.subnet[1], self.subnet[2], FIRST_LEASE + at as u8])
     }
 
     fn lease(&mut self, mac: Mac) -> [u8; 4] {
@@ -678,16 +733,17 @@ impl Lan {
         if frame.len() < 14 {
             return out;
         }
+        let router = self.router();
         let source: Mac = frame[6..12].try_into().unwrap_or([0; 6]);
         let payload = &frame[14..];
         match u16::from_be_bytes([frame[12], frame[13]]) {
             ARP => {
                 // A request (1) for the router's address.
-                if payload.len() >= 28 && payload[6..8] == [0, 1] && payload[24..28] == ROUTER {
+                if payload.len() >= 28 && payload[6..8] == [0, 1] && payload[24..28] == router {
                     let mut answer = Vec::with_capacity(28);
                     answer.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
                     answer.extend_from_slice(&ROUTER_MAC);
-                    answer.extend_from_slice(&ROUTER);
+                    answer.extend_from_slice(&router);
                     answer.extend_from_slice(&payload[8..18]);
                     self.counters.arp_answered += 1;
                     out.push(ethernet(source, ARP, &answer));
@@ -702,7 +758,7 @@ impl Lan {
                 let (protocol, from, to) = (payload[9], &payload[12..16], &payload[16..20]);
                 let data = &payload[ihl..total.max(ihl)];
                 match protocol {
-                    ICMP if to == ROUTER && data.len() >= 8 && data[0] == 8 => {
+                    ICMP if to == router && data.len() >= 8 && data[0] == 8 => {
                         let mut reply = data.to_vec();
                         reply[0] = 0;
                         reply[2..4].copy_from_slice(&[0, 0]);
@@ -710,12 +766,18 @@ impl Lan {
                         reply[2..4].copy_from_slice(&sum.to_be_bytes());
                         let to: [u8; 4] = from.try_into().unwrap_or([0; 4]);
                         self.counters.pings_answered += 1;
-                        out.push(ethernet(source, IPV4, &ipv4(ICMP, ROUTER, to, &reply)));
+                        out.push(ethernet(source, IPV4, &ipv4(ICMP, router, to, &reply)));
                     }
                     UDP if data.len() >= 8 && data[2..4] == 67u16.to_be_bytes() => {
                         if let Some(answer) = self.dhcp(source, &data[8..]) {
-                            let udp = udp(67, 68, ROUTER, [255; 4], &answer);
-                            out.push(ethernet([0xff; 6], IPV4, &ipv4(UDP, ROUTER, [255; 4], &udp)));
+                            let udp = udp(67, 68, router, [255; 4], &answer);
+                            out.push(ethernet([0xff; 6], IPV4, &ipv4(UDP, router, [255; 4], &udp)));
+                        }
+                    }
+                    TCP if to == router && data.len() >= 20 => {
+                        let from: [u8; 4] = from.try_into().unwrap_or([0; 4]);
+                        if let Some(segment) = self.tcp(from, data) {
+                            out.push(ethernet(source, IPV4, &ipv4(TCP, router, from, &segment)));
                         }
                     }
                     _ => {}
@@ -763,10 +825,11 @@ impl Lan {
         out[4..8].copy_from_slice(&message[4..8]);
         out[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
         out[16..20].copy_from_slice(&address);
-        out[20..24].copy_from_slice(&ROUTER);
+        out[20..24].copy_from_slice(&self.router());
         out[28..44].copy_from_slice(&message[28..44]);
         out[236..240].copy_from_slice(&[99, 130, 83, 99]);
-        for (option, value) in [(53u8, &[answer][..]), (54, &ROUTER[..]), (51, &LEASE_SECONDS.to_be_bytes()[..]), (1, &[255, 255, 255, 0][..]), (3, &ROUTER[..])] {
+        let router = self.router();
+        for (option, value) in [(53u8, &[answer][..]), (54, &router[..]), (51, &LEASE_SECONDS.to_be_bytes()[..]), (1, &[255, 255, 255, 0][..]), (3, &router[..])] {
             out.push(option);
             out.push(value.len() as u8);
             out.extend_from_slice(value);
@@ -774,6 +837,102 @@ impl Lan {
         out.push(255);
         Some(out)
     }
+}
+
+impl Lan {
+    /// A TCP segment from `from` to the router: the segment
+    /// to answer with, if any. Port 7 echoes; any other port, or a
+    /// segment of no connection, is reset (RFC 793 3.4).
+    fn tcp(&mut self, from: [u8; 4], segment: &[u8]) -> Option<Vec<u8>> {
+        let port = |at: usize| u16::from_be_bytes([segment[at], segment[at + 1]]);
+        let word = |at: usize| u32::from_be_bytes([segment[at], segment[at + 1], segment[at + 2], segment[at + 3]]);
+        let (their_port, our_port, seq, ack) = (port(0), port(2), word(4), word(8));
+        let offset = usize::from(segment[12] >> 4) * 4;
+        let flags = segment[13];
+        if offset < 20 || offset > segment.len() || flags & tcp::RST != 0 {
+            // (A reset is never answered.)
+            if flags & tcp::RST != 0 {
+                self.connections.retain(|c| c.peer != (from, their_port));
+            }
+            return None;
+        }
+        let data = &segment[offset..];
+        let router = self.router();
+        let reply = |ours: u32, theirs: u32, flags: u8, data: &[u8]| tcp_segment(router, from, our_port, their_port, ours, theirs, flags, data);
+        let at = self.connections.iter().position(|c| c.peer == (from, their_port));
+        if flags & tcp::SYN != 0 && flags & tcp::ACK == 0 {
+            if our_port != ECHO_PORT || (at.is_none() && self.connections.len() >= CONNECTIONS_MAX) {
+                self.counters.tcp_resets += 1;
+                return Some(reply(0, seq.wrapping_add(1), tcp::RST | tcp::ACK, &[]));
+            }
+            // A SYN again (our SYN-ACK lost, or a new connection from
+            // the same port): it starts over.
+            if let Some(at) = at {
+                self.connections.remove(at);
+            }
+            let isn = self.isn;
+            self.isn = self.isn.wrapping_add(0x0001_0000);
+            self.connections.push(Connection { peer: (from, their_port), ours: isn.wrapping_add(1), theirs: seq.wrapping_add(1), closing: false });
+            self.counters.tcp_accepted += 1;
+            return Some(reply(isn, seq.wrapping_add(1), tcp::SYN | tcp::ACK, &[]));
+        }
+        let Some(at) = at else {
+            self.counters.tcp_resets += 1;
+            return Some(reply(ack, 0, tcp::RST, &[]));
+        };
+        let connection = &mut self.connections[at];
+        if seq != connection.theirs {
+            // Sent again, or out of order: what we have, acknowledged.
+            return Some(reply(connection.ours, connection.theirs, tcp::ACK, &[]));
+        }
+        let fin = flags & tcp::FIN != 0;
+        if data.is_empty() && !fin {
+            // An acknowledgement alone: of our FIN, it is the end.
+            if connection.closing && ack == connection.ours {
+                self.connections.remove(at);
+                self.counters.tcp_closed += 1;
+            }
+            return None;
+        }
+        connection.theirs = connection.theirs.wrapping_add(data.len() as u32 + u32::from(fin));
+        // What came, sent back; their FIN answered with ours.
+        let mut flags = tcp::ACK;
+        if !data.is_empty() {
+            flags |= tcp::PSH;
+        }
+        if fin && !connection.closing {
+            flags |= tcp::FIN;
+            connection.closing = true;
+        }
+        let ours = connection.ours;
+        connection.ours = ours.wrapping_add(data.len() as u32 + u32::from(flags & tcp::FIN != 0));
+        let theirs = connection.theirs;
+        self.counters.tcp_echoed += data.len() as u64;
+        Some(reply(ours, theirs, flags, data))
+    }
+}
+
+/// A TCP segment from `from`:`from_port`, its checksum over the
+/// pseudo-header (RFC 793 3.1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tcp_segment(from: [u8; 4], to: [u8; 4], from_port: u16, to_port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + data.len());
+    out.extend_from_slice(&from_port.to_be_bytes());
+    out.extend_from_slice(&to_port.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ack.to_be_bytes());
+    out.extend_from_slice(&[5 << 4, flags]);
+    out.extend_from_slice(&WINDOW.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(data);
+    let mut pseudo = 0u32;
+    for pair in [from, to].concat().chunks(2) {
+        pseudo += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    pseudo += u32::from(TCP) + out.len() as u32;
+    let sum = checksum(&out, pseudo);
+    out[16..18].copy_from_slice(&sum.to_be_bytes());
+    out
 }
 
 impl Default for Lan {
@@ -840,13 +999,14 @@ pub(crate) fn udp(from_port: u16, to_port: u16, from: [u8; 4], to: [u8; 4], data
     out
 }
 
-/// A radio that hears the simulated access point (k218-sim-1): on its
-/// channel, every frame it sends; anything sent on that channel, given
-/// to it. `clock` is the time in ms.
+/// A radio that hears the simulated access points (k218-sim-1; more
+/// than one since k218-wifi-1): on an access point's channel, every
+/// frame it sends; anything sent on that channel, given to it (each
+/// takes what is addressed to it). `clock` is the time in ms.
 pub struct SimRadio {
     mac: Mac,
     channel: u8,
-    ap: AccessPoint,
+    aps: Vec<AccessPoint>,
     clock: fn() -> u64,
     /// The signal the access point is heard with, in dBm.
     pub signal: i8,
@@ -858,11 +1018,21 @@ pub struct SimRadio {
 
 impl SimRadio {
     pub fn new(mac: Mac, ap: AccessPoint, clock: fn() -> u64) -> SimRadio {
-        SimRadio { mac, channel: 0, ap, clock, signal: -42, lose: Vec::new(), data_sent: 0 }
+        SimRadio { mac, channel: 0, aps: alloc::vec![ap], clock, signal: -42, lose: Vec::new(), data_sent: 0 }
     }
 
+    /// Another access point in range.
+    pub fn add(&mut self, ap: AccessPoint) {
+        self.aps.push(ap);
+    }
+
+    /// The first access point.
     pub fn access_point(&self) -> &AccessPoint {
-        &self.ap
+        &self.aps[0]
+    }
+
+    pub fn access_points(&self) -> &[AccessPoint] {
+        &self.aps
     }
 }
 
@@ -882,22 +1052,25 @@ impl Radio for SimRadio {
                 return true;
             }
         }
-        if self.channel == self.ap.channel() {
-            let now = (self.clock)();
-            self.ap.receive(frame, now);
+        let now = (self.clock)();
+        for ap in self.aps.iter_mut().filter(|ap| ap.channel() == self.channel) {
+            ap.receive(frame, now);
         }
         true
     }
 
     fn receive(&mut self, pass: &mut dyn FnMut(&[u8], Rx)) {
         let now = (self.clock)();
-        self.ap.poll(now);
-        let heard = self.channel == self.ap.channel();
-        let rx = Rx { channel: self.channel, signal: self.signal };
-        while let Some(frame) = self.ap.take_air() {
-            // Off its channel, the access point is not heard.
-            if heard {
-                pass(&frame, rx);
+        // Each further access point is heard 6 dB weaker.
+        for (n, ap) in self.aps.iter_mut().enumerate() {
+            ap.poll(now);
+            let heard = self.channel == ap.channel();
+            let rx = Rx { channel: self.channel, signal: self.signal.saturating_sub(6 * n as i8) };
+            while let Some(frame) = ap.take_air() {
+                // Off its channel, an access point is not heard.
+                if heard {
+                    pass(&frame, rx);
+                }
             }
         }
     }
