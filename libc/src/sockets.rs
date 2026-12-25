@@ -25,6 +25,28 @@
 //! AF_INET6 (K36): the same, with a struct sockaddr_in6 for an address;
 //! an IPv6 socket reaches IPv4 machines too, as ::ffff:a.b.c.d (Linux's
 //! default - IPV6_V6ONLY 0, and 1 is not offered).
+//!
+//! **socketpair(AF_UNIX, SOCK_STREAM)** (k264-4): two sockets connected
+//! to each other, made of one channel - a channel carries messages both
+//! ways, so each end reads what the other writes, as stream DATA
+//! messages, the way a pipe's ends do (pipes.rs's Reader reads them).
+//! No network service is asked, and no right is needed: the pair is
+//! this program's own, as a pipe is. What CPython's asyncio wakes its
+//! loop with (`socket.socketpair()`, its "self-pipe"), and
+//! multiprocessing's duplex Pipe. shutdown(SHUT_WR) sends PAIR_SHUT,
+//! and the other end reads to the end; a closed end is the other's
+//! EPIPE (SIGPIPE as for a pipe) and end of stream. A read or a write
+//! on a pair waits with the socket's lock let go, so one thread may
+//! write on an end while another waits to read from it. Not here: a
+//! named AF_UNIX socket (bind to a path), SOCK_DGRAM and SOCK_SEQPACKET
+//! pairs, and descriptors passed over a pair (SCM_RIGHTS).
+//!
+//! **socket(AF_UNIX, ...)** (k264-4) makes a socket that can be nothing
+//! but unnamed: bind and connect - to a name in the file system, which
+//! is not here - say EOPNOTSUPP, listen too. It was EAFNOSUPPORT at the
+//! socket call, and programs that see AF_UNIX defined make one to find
+//! out whether bind works (CPython's tests ask so before every AF_UNIX
+//! test, and a failed socket call ended whole modules of them).
 
 use core::ffi::{c_int, c_uint, c_void};
 
@@ -34,8 +56,10 @@ use taaj::net::{Arrival, Ip, Ipv4, Ipv6, NetError, TcpListener, TcpStream, UdpSo
 use taaj::{Error, Handle};
 
 use crate::descriptors::{fail, shared, with, Open, Shared, State};
+use crate::pipes::Reader;
 use crate::errno::*;
 
+const AF_UNIX: c_int = 1;
 const AF_INET: c_int = 2;
 const AF_INET6: c_int = 10;
 const IPPROTO_IPV6: c_int = 41;
@@ -70,7 +94,7 @@ const SOCKADDR_IN6: usize = 28;
 // socket, whichever kind it is, with its own lock - a thread waiting in
 // `accept` or `read` holds that, not the table.
 pub struct Socket {
-    pub is: Is,
+    pub(crate) is: Is,
     /// What would wait fails with EAGAIN instead (K33).
     pub nonblocking: bool,
     /// AF_INET6 (K36): its addresses are struct sockaddr_in6.
@@ -78,11 +102,16 @@ pub struct Socket {
 }
 
 #[allow(clippy::large_enum_variant)]
-pub enum Is {
+pub(crate) enum Is {
     Fresh { port: u16, datagram: bool },
     Connected { stream: TcpStream, shut: bool },
     Listening(TcpListener),
     Datagram { socket: UdpSocket, peer: Option<(Ip, u16)> },
+    /// One end of a socketpair (k264-4): reads the channel, and writes
+    /// on it; `shut` once shutdown(SHUT_WR) sent PAIR_SHUT.
+    Pair { end: Arc<Reader>, shut: bool },
+    /// socket(AF_UNIX, ...) (k264-4): never named, never connected.
+    Unnamed { datagram: bool },
 }
 
 /// The network service's reasons, as errno numbers.
@@ -114,6 +143,9 @@ pub struct Readiness {
     pub writable: bool,
     pub hung_up: bool,
     pub wait_on: Option<[Handle; 2]>,
+    /// What changes it is not all in `wait_on`: poll looks again soon
+    /// (a socketpair's end waiting for a message and for room at once).
+    pub look_again: bool,
 }
 
 impl Socket {
@@ -169,6 +201,7 @@ impl Socket {
                     }
                 }
             }
+            Is::Pair { end, .. } => pair_read(end, out, dont_wait).map(|count| (count, None)),
             _ => Err(ENOTCONN),
         }
     }
@@ -182,7 +215,9 @@ impl Socket {
             self.is = Is::Datagram { socket: udp_bind(port, self.six)?, peer: None };
         }
         match &mut self.is {
-            Is::Connected { shut: true, .. } => Err(EPIPE),
+            Is::Connected { shut: true, .. } | Is::Pair { shut: true, .. } => Err(EPIPE),
+            Is::Pair { .. } if to.is_some() => Err(EISCONN),
+            Is::Pair { end, .. } => pair_write(end.channel.0, bytes, dont_wait),
             Is::Connected { .. } if to.is_some() => Err(EISCONN),
             Is::Connected { stream, .. } if dont_wait => match stream.try_write(bytes) {
                 Ok(0) if !bytes.is_empty() => Err(EAGAIN),
@@ -225,7 +260,7 @@ impl Socket {
 
     /// Whether a read or a write would wait (K49), and what to wait on.
     pub fn ready(&mut self) -> Readiness {
-        let none = Readiness { readable: false, writable: false, hung_up: false, wait_on: None };
+        let none = Readiness { readable: false, writable: false, hung_up: false, wait_on: None, look_again: false };
         match &mut self.is {
             Is::Connected { stream, shut } => {
                 let readable = stream.readable();
@@ -239,7 +274,7 @@ impl Socket {
                 } else {
                     None
                 };
-                Readiness { readable, writable, hung_up: false, wait_on }
+                Readiness { readable, writable, hung_up: false, wait_on, look_again: false }
             }
             Is::Listening(listener) => match listener.acceptable() {
                 Ok(true) => Readiness { readable: true, ..none },
@@ -255,12 +290,111 @@ impl Socket {
                 } else {
                     None
                 };
-                Readiness { readable, writable, hung_up: false, wait_on }
+                Readiness { readable, writable, hung_up: false, wait_on, look_again: false }
             }
             // Nothing to read from yet, nor to write to; a datagram socket
             // can be written to (sendto binds it).
             Is::Fresh { datagram, .. } => Readiness { writable: *datagram, ..none },
+            Is::Unnamed { .. } => none,
+            // A pair's end (k264-4): readable with bytes held or come,
+            // or at the end; writable with room in the other end's
+            // queue, or the other end gone (the write says EPIPE).
+            Is::Pair { end, shut } => {
+                let channel = end.channel.0;
+                // None: another thread is reading it - what it waits
+                // for, poll waits for too, on the channel.
+                let readable = end.ready().is_some_and(|(bytes, ended)| bytes || ended);
+                let writable = !*shut && matches!(taaj::object_wait_for(&[[channel, abi::wait::WRITABLE]], Some(0)), Ok(Some(_)));
+                // One thing to wait on: the next message when nothing is
+                // readable; room, when it is and a write would wait.
+                // Neither readable nor writable (the queue full, nothing
+                // come): waited on for a message, and looked at again
+                // soon for room.
+                let wait_on = if !readable {
+                    Some([channel, abi::wait::READY])
+                } else if !writable && !*shut {
+                    Some([channel, abi::wait::WRITABLE])
+                } else {
+                    None
+                };
+                Readiness { readable, writable, hung_up: false, wait_on, look_again: !readable && !writable && !*shut }
+            }
         }
+    }
+}
+
+/// A read from a socketpair's end (k264-4): as a pipe's - waiting for
+/// bytes, or `dont_wait` EAGAIN for none there now (or another thread
+/// reading it); 0 at the end.
+fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_int> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    if dont_wait {
+        end.read_now(out).ok_or(EAGAIN)
+    } else {
+        Ok(end.read(out))
+    }
+}
+
+/// A write on a socketpair's end (k264-4): all of `bytes`, waiting for
+/// room - or, `dont_wait`, what fits now (EAGAIN for nothing). The
+/// other end gone: EPIPE (the caller says SIGPIPE), unless some went
+/// first - then the count, and the next write meets it.
+fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c_int> {
+    if !dont_wait {
+        return match taaj::write_to_stream_counted(channel, bytes) {
+            Ok(()) => Ok(bytes.len()),
+            Err((went, _)) if went > 0 => Ok(went),
+            Err((_, Error::PeerClosed)) => Err(EPIPE),
+            Err(_) => Err(EIO),
+        };
+    }
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    message[0] = abi::stream::DATA;
+    let mut written = 0;
+    for chunk in bytes.chunks(abi::stream::DATA_MAX) {
+        message[1..=chunk.len()].copy_from_slice(chunk);
+        let code = match taaj::send(channel, &message[..=chunk.len()], &[]) {
+            Ok(()) => {
+                written += chunk.len();
+                continue;
+            }
+            Err(Error::QueueFull) => EAGAIN,
+            Err(Error::PeerClosed) => EPIPE,
+            Err(_) => EIO,
+        };
+        return if written > 0 { Ok(written) } else { Err(code) };
+    }
+    Ok(written)
+}
+
+/// A socketpair's end and whether it is non-blocking, if `socket` is
+/// one: taken under its lock, used without - a read on it may wait, and
+/// a write from another thread must not wait for that (k264-4).
+fn pair_of(socket: &Shared<Socket>) -> Option<(Arc<Reader>, bool, bool)> {
+    let socket = socket.lock();
+    match &socket.is {
+        Is::Pair { end, shut } => Some((end.clone(), socket.nonblocking, *shut)),
+        _ => None,
+    }
+}
+
+/// `read` on a socket (descriptors.rs): a pair's with its lock let go.
+pub(crate) fn read(socket: &Shared<Socket>, out: &mut [u8]) -> isize {
+    match pair_of(socket) {
+        Some((end, nonblocking, _)) => pair_read(&end, out, nonblocking).map_or_else(fail, |count| count as isize),
+        None => socket.lock().read(out),
+    }
+}
+
+/// `write` on a socket (descriptors.rs): as `Socket::write`, a pair's
+/// with its lock let go. EPIPE is the caller's to say.
+pub(crate) fn write(socket: &Shared<Socket>, bytes: &[u8]) -> Result<usize, c_int> {
+    match pair_of(socket) {
+        Some((_, _, true)) => Err(EPIPE),
+        Some((end, nonblocking, false)) => pair_write(end.channel.0, bytes, nonblocking),
+        None => socket.lock().write(bytes),
     }
 }
 
@@ -351,6 +485,24 @@ unsafe fn address_to(address: *mut c_void, length: *mut c_uint, ip: Ip, port: u1
     }
 }
 
+/// An unnamed AF_UNIX socket's address, a socketpair end's (k264-4):
+/// the family alone, as Linux gives it - sa_family_t's two bytes, and
+/// `*length` 2. 0, as getsockname returns.
+///
+/// # Safety
+/// As `address_to`'s.
+unsafe fn unnamed_to(address: *mut c_void, length: *mut c_uint) -> c_int {
+    let family = (AF_UNIX as u16).to_ne_bytes();
+    // SAFETY: the caller's promise: `length` points to a socklen_t, and
+    // `address` to that many bytes, of which no more are written.
+    unsafe {
+        let room = (*length as usize).min(family.len());
+        core::ptr::copy_nonoverlapping(family.as_ptr(), address.cast::<u8>(), room);
+        *length = family.len() as c_uint;
+    }
+    0
+}
+
 /// The network service: asked for once, at the first socket.
 fn net_in(state: &mut State) -> Result<Arc<taaj::net::Net>, c_int> {
     // EACCES, as for files: the program was not given it.
@@ -366,6 +518,9 @@ pub(crate) fn net() -> Result<Arc<taaj::net::Net>, c_int> {
 /// SOCK_NONBLOCK and SOCK_CLOEXEC may be or'd into `type`.
 #[no_mangle]
 pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
+    if family == AF_UNIX {
+        return unnamed(kind, protocol);
+    }
     if family != AF_INET && family != AF_INET6 {
         return fail(EAFNOSUPPORT);
     }
@@ -387,6 +542,24 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
     })
 }
 
+/// socket(AF_UNIX, ...) (k264-4): SOCK_STREAM or SOCK_DGRAM, protocol
+/// 0, the flags as socket takes them; no network service asked - it
+/// will never reach one.
+fn unnamed(kind: c_int, protocol: c_int) -> c_int {
+    let (nonblocking, cloexec) = (kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0);
+    let datagram = match (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol) {
+        (SOCK_STREAM, 0) => false,
+        (SOCK_DGRAM, 0) => true,
+        _ => return fail(EPROTONOSUPPORT),
+    };
+    with(|state| {
+        let Some(slot) = state.free_slot() else { return fail(EMFILE) };
+        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Unnamed { datagram }, nonblocking, six: false })));
+        state.set_cloexec(slot, cloexec);
+        slot as c_int
+    })
+}
+
 /// `connect(fd, address, length)`: a stream socket makes a connection to
 /// the address, and waits until it is made or known not to be. A
 /// datagram socket only remembers it: where send goes, and from where
@@ -401,6 +574,9 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    if let Is::Unnamed { .. } = socket.is {
+        return fail(EOPNOTSUPP);
+    }
     // SAFETY: the caller's promise.
     let (to, port) = match unsafe { address_from(address, length, socket.six) } {
         Ok(found) => found,
@@ -423,8 +599,8 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         // (A connection from a port chosen with bind is not something
         // the service can make yet.)
         Is::Fresh { .. } => return fail(EOPNOTSUPP),
-        Is::Connected { .. } => return fail(EISCONN),
-        Is::Listening(_) => return fail(EOPNOTSUPP),
+        Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
+        Is::Listening(_) | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     }
     if port == 0 {
         return fail(EINVAL);
@@ -451,6 +627,9 @@ pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint)
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    if let Is::Unnamed { .. } = socket.is {
+        return fail(EOPNOTSUPP);
+    }
     // SAFETY: the caller's promise.
     let (_, port) = match unsafe { address_from(address, length, socket.six) } {
         Ok(found) => found,
@@ -488,8 +667,8 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
     let port = match &socket.is {
         Is::Fresh { port, datagram: false } => *port,
         Is::Listening(_) => return 0,
-        Is::Connected { .. } => return fail(EISCONN),
-        Is::Fresh { .. } | Is::Datagram { .. } => return fail(EOPNOTSUPP),
+        Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
+        Is::Fresh { .. } | Is::Datagram { .. } | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     };
     let six = socket.six;
     let listener = match net().map(|net| if six { net.tcp_listen6(port) } else { net.tcp_listen(port) }) {
@@ -569,6 +748,20 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
+    if let Some((end, nonblocking, shut)) = pair_of(&socket) {
+        // A pair's end (k264-4): its lock let go; connected, so no
+        // address (EISCONN, as Linux says for a connected AF_UNIX one).
+        let sent = match () {
+            _ if !address.is_null() => Err(EISCONN),
+            _ if shut => Err(EPIPE),
+            _ => pair_write(end.channel.0, bytes, nonblocking || flags & MSG_DONTWAIT != 0),
+        };
+        return match sent {
+            Ok(count) => count as isize,
+            Err(EPIPE) => crate::descriptors::broken_pipe(flags & MSG_NOSIGNAL == 0),
+            Err(code) => fail(code),
+        };
+    }
     let mut socket = socket.lock();
     let to = if address.is_null() {
         None
@@ -610,6 +803,16 @@ pub unsafe extern "C" fn recvfrom(fd: c_int, buffer: *mut c_void, count: usize, 
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
+    if let Some((end, nonblocking, _)) = pair_of(&socket) {
+        // A pair's end (k264-4): its lock let go. Its peer has no name:
+        // the address is left unwritten, its length 0 (Linux's for an
+        // unnamed AF_UNIX peer).
+        if !length.is_null() {
+            // SAFETY: the caller's promise.
+            unsafe { length.write(0) };
+        }
+        return pair_read(&end, out, nonblocking || flags & MSG_DONTWAIT != 0).map_or_else(fail, |count| count as isize);
+    }
     let mut socket = socket.lock();
     let dont_wait = socket.nonblocking || flags & MSG_DONTWAIT != 0;
     match socket.receive(out, dont_wait) {
@@ -665,6 +868,27 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
             Err(error) => fail(reason(error)),
         },
         (Is::Connected { .. }, _) => fail(EINVAL),
+        // A pair's end (k264-4): SHUT_WR tells the other end nothing
+        // more comes (PAIR_SHUT, which it reads as the end); SHUT_RD, as
+        // for TCP here, changes nothing.
+        (Is::Pair { .. }, SHUT_RD) => 0,
+        (Is::Pair { shut: true, .. }, SHUT_WR | SHUT_RDWR) => 0,
+        (Is::Pair { end, shut }, SHUT_WR | SHUT_RDWR) => {
+            let channel = end.channel.0;
+            loop {
+                match taaj::send(channel, &[crate::pipes::PAIR_SHUT], &[]) {
+                    // The other end gone: nothing to tell.
+                    Ok(()) | Err(Error::PeerClosed) => break,
+                    Err(Error::QueueFull) => {
+                        let _ = taaj::wait_writable(channel, None);
+                    }
+                    Err(_) => return fail(EIO),
+                }
+            }
+            *shut = true;
+            0
+        }
+        (Is::Pair { .. }, _) => fail(EINVAL),
         (_, _) => fail(ENOTCONN),
     }
 }
@@ -708,7 +932,7 @@ pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *con
 
 /// Whether the socket is UDP's.
 fn is_datagram(socket: &Socket) -> bool {
-    matches!(socket.is, Is::Fresh { datagram: true, .. } | Is::Datagram { .. })
+    matches!(socket.is, Is::Fresh { datagram: true, .. } | Is::Datagram { .. } | Is::Unnamed { datagram: true })
 }
 
 /// `getsockopt(fd, level, option, value, length)`: an option's value, an
@@ -779,6 +1003,8 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
     };
     let socket = socket.lock();
     let port = match &socket.is {
+        // SAFETY: the caller's promise.
+        Is::Pair { .. } | Is::Unnamed { .. } => return unsafe { unnamed_to(address, length) },
         Is::Fresh { port, .. } => *port,
         Is::Connected { stream, .. } => stream.local_port(),
         Is::Listening(listener) => listener.port(),
@@ -810,9 +1036,69 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
     let (ip, port) = match &socket.is {
         Is::Connected { stream, .. } => stream.peer(),
         Is::Datagram { peer: Some(peer), .. } => *peer,
-        Is::Fresh { .. } | Is::Listening(_) | Is::Datagram { peer: None, .. } => return fail(ENOTCONN),
+        // SAFETY: the caller's promise.
+        Is::Pair { .. } => return unsafe { unnamed_to(address, length) },
+        Is::Fresh { .. } | Is::Listening(_) | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
     };
     // SAFETY: the caller's promise.
     unsafe { address_to(address, length, ip, port, socket.six) };
     0
+}
+
+/// `socketpair(domain, type, protocol, sockets)` (k264-4): two sockets
+/// connected to each other - AF_UNIX (AF_LOCAL) and SOCK_STREAM, with
+/// SOCK_NONBLOCK and SOCK_CLOEXEC or'd in as socket takes them; made of
+/// one channel (above), the lowest two free descriptors, `sockets[0]`
+/// first. Refused, as Linux refuses them: another AF_UNIX type
+/// (EPROTONOSUPPORT here - SOCK_DGRAM and SOCK_SEQPACKET are not made),
+/// a protocol other than 0 (EPROTONOSUPPORT), TCP and UDP (EOPNOTSUPP:
+/// they have no pairs), any other family (EAFNOSUPPORT).
+///
+/// # Safety
+/// `sockets` must be null or valid for writing two ints.
+#[no_mangle]
+pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, sockets: *mut c_int) -> c_int {
+    match domain {
+        AF_UNIX => {}
+        AF_INET | AF_INET6 => return fail(EOPNOTSUPP),
+        _ => return fail(EAFNOSUPPORT),
+    }
+    let (nonblocking, cloexec) = (kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0);
+    if kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM || protocol != 0 {
+        return fail(EPROTONOSUPPORT);
+    }
+    if sockets.is_null() {
+        return fail(EFAULT);
+    }
+    let Ok((one, other)) = taaj::channel_create() else { return fail(ENFILE) };
+    let end = |handle| Open::Socket(shared(Socket { is: Is::Pair { end: Arc::new(Reader::for_pair(handle)), shut: false }, nonblocking, six: false }));
+    let made = with(|state| {
+        let Some(first) = state.free_slot() else {
+            let _ = taaj::close(one);
+            return None;
+        };
+        state.table[first] = Some(end(one));
+        let Some(second) = state.free_slot() else {
+            state.table[first] = None; // closes `one`
+            return None;
+        };
+        state.table[second] = Some(end(other));
+        state.set_cloexec(first, cloexec);
+        state.set_cloexec(second, cloexec);
+        Some((first, second))
+    });
+    match made {
+        Some((first, second)) => {
+            // SAFETY: the caller's promise, and not null.
+            unsafe {
+                *sockets = first as c_int;
+                *sockets.add(1) = second as c_int;
+            }
+            0
+        }
+        None => {
+            let _ = taaj::close(other);
+            fail(EMFILE)
+        }
+    }
 }

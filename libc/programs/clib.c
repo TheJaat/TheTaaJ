@@ -4063,7 +4063,7 @@ static void queries(void)
 
 /* What CMake's libuv asked of the library (K263, cmake-1): getrusage;
  * the socket message types and their CMSG macros, as Linux lays them
- * out; sendmsg's refusal of control data, and socketpair's two. */
+ * out; sendmsg's refusal of control data. (socketpair: socket_pairs.) */
 /* What cargo's crates asked of the library (K261, cargo-1): POSIX's
  * threads said in unistd.h (libgit2), and sigwait (libgit2: a pending
  * SIGPIPE taken). */
@@ -4451,9 +4451,152 @@ static void for_cmake(void)
     check(CMSG_NXTHDR(&message, second) == NULL, "CMSG_NXTHDR after the last: NULL");
     errno = 0;
     check(sendmsg(-1, &message, 0) == -1 && errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
-    int pair[2];
+}
+
+/* ---- socketpair (k264-4) ---- */
+
+/* CPython's asyncio wakes its loop through socket.socketpair() (its
+ * "self-pipe"), multiprocessing's duplex Pipe is one: an AF_UNIX
+ * SOCK_STREAM pair, made of one channel (sockets.rs). Both ways, send
+ * and recv, fstat and the socket options, non-blocking and poll,
+ * shutdown and close, the flags, the refusals - and a read waiting on
+ * an end while another thread writes on that same end (the socket's
+ * lock let go), and more than a channel's queue holds at once. */
+static int pair_reader_fd;
+static char pair_reader_got[8];
+static ssize_t pair_reader_count;
+static void *pair_reader(void *unused)
+{
+    (void)unused;
+    pair_reader_count = read(pair_reader_fd, pair_reader_got, sizeof pair_reader_got);
+    return NULL;
+}
+static int pair_bulk_fd;
+static size_t pair_bulk_sum;
+static void *pair_bulk(void *unused)
+{
+    (void)unused;
+    static unsigned char room[65536];
+    for (size_t i = 0; i < sizeof room; i++)
+        room[i] = (unsigned char)(i * 7);
+    for (int round = 0; round < 4; round++) {
+        if (write(pair_bulk_fd, room, sizeof room) != (ssize_t)sizeof room)
+            return NULL;
+    }
+    pair_bulk_sum = 4 * sizeof room;
+    return NULL;
+}
+static void socket_pairs(void)
+{
+    int pair[2] = {-1, -1};
+    char got[16];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && pair[0] >= 0 && pair[1] > pair[0], "socketpair AF_UNIX: two descriptors");
+    check(write(pair[0], "ping", 4) == 4 && read(pair[1], got, sizeof got) == 4 && memcmp(got, "ping", 4) == 0,
+          "socketpair: one end reads what the other wrote");
+    check(send(pair[1], "pong!", 5, 0) == 5 && recv(pair[0], got, sizeof got, 0) == 5 && memcmp(got, "pong!", 5) == 0,
+          "socketpair: and back, by send and recv");
+    struct stat status;
+    check(fstat(pair[0], &status) == 0 && S_ISSOCK(status.st_mode), "socketpair: fstat says a socket");
+    int type = 0;
+    socklen_t type_length = sizeof type;
+    check(getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "socketpair: SO_TYPE SOCK_STREAM");
+    struct sockaddr_storage name;
+    socklen_t name_length = sizeof name;
+    memset(&name, 0xff, sizeof name);
+    check(getsockname(pair[0], (struct sockaddr *)&name, &name_length) == 0 && name_length == sizeof(sa_family_t) && name.ss_family == AF_UNIX,
+          "socketpair: getsockname: an unnamed AF_UNIX socket");
+    name_length = sizeof name;
+    check(getpeername(pair[1], (struct sockaddr *)&name, &name_length) == 0 && name_length == sizeof(sa_family_t) && name.ss_family == AF_UNIX,
+          "socketpair: getpeername: its peer unnamed too");
+    check(fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0 && (fcntl(pair[1], F_GETFL) & O_NONBLOCK), "socketpair: O_NONBLOCK set");
     errno = 0;
-    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && errno == EAFNOSUPPORT, "socketpair AF_UNIX: EAFNOSUPPORT");
+    check(read(pair[1], got, 1) == -1 && errno == EAGAIN, "socketpair: a non-blocking read of nothing: EAGAIN");
+    struct pollfd wanted = {pair[1], POLLIN | POLLOUT, 0};
+    check(poll(&wanted, 1, 0) == 1 && wanted.revents == POLLOUT, "socketpair: poll: writable, nothing to read");
+    check(write(pair[0], "x", 1) == 1, "socketpair: one byte more");
+    wanted.revents = 0;
+    check(poll(&wanted, 1, 1000) == 1 && (wanted.revents & POLLIN), "socketpair: poll: readable once written");
+    check(recv(pair[1], got, sizeof got, MSG_DONTWAIT) == 1 && got[0] == 'x', "socketpair: and read");
+    check(shutdown(pair[0], SHUT_WR) == 0 && read(pair[1], got, sizeof got) == 0, "socketpair: SHUT_WR: the other end reads to the end");
+    errno = 0;
+    check(send(pair[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "socketpair: SHUT_WR: no more written (EPIPE)");
+    check(write(pair[1], "still", 5) == 5 && read(pair[0], got, sizeof got) == 5 && memcmp(got, "still", 5) == 0,
+          "socketpair: SHUT_WR: the other way still goes");
+    close(pair[1]);
+    check(read(pair[0], got, sizeof got) == 0, "socketpair: the other end closed: the end");
+    close(pair[0]);
+
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair: another");
+    close(pair[1]);
+    errno = 0;
+    check(send(pair[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "socketpair: written to a closed end: EPIPE");
+    close(pair[0]);
+
+    check(socketpair(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0
+              && (fcntl(pair[0], F_GETFD) & FD_CLOEXEC) && (fcntl(pair[1], F_GETFD) & FD_CLOEXEC)
+              && (fcntl(pair[0], F_GETFL) & O_NONBLOCK) && (fcntl(pair[1], F_GETFL) & O_NONBLOCK),
+          "socketpair: SOCK_NONBLOCK and SOCK_CLOEXEC, on both");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* A thread waits to read on pair[0]; this one writes on pair[0]
+     * meanwhile - it must not wait for that read - then answers on
+     * pair[1], which the waiting read gets. */
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair: for two threads");
+    pthread_t reader;
+    pair_reader_fd = pair[0];
+    pair_reader_count = -2;
+    check(pthread_create(&reader, NULL, pair_reader, NULL) == 0, "socketpair: a reading thread");
+    usleep(50000);
+    check(write(pair[0], "a", 1) == 1 && read(pair[1], got, sizeof got) == 1 && got[0] == 'a',
+          "socketpair: written on an end another thread waits to read");
+    check(write(pair[1], "b", 1) == 1, "socketpair: the answer");
+    pthread_join(reader, NULL);
+    check(pair_reader_count == 1 && pair_reader_got[0] == 'b', "socketpair: the waiting read got it");
+
+    /* 256 KiB one way, more than the channel's queue: the writer waits
+     * for room, every byte arrives in order. */
+    pthread_t bulk;
+    pair_bulk_fd = pair[1];
+    pair_bulk_sum = 0;
+    check(pthread_create(&bulk, NULL, pair_bulk, NULL) == 0, "socketpair: a writing thread");
+    static unsigned char room[8192];
+    size_t total = 0;
+    int in_order = 1;
+    while (total < 4 * 65536) {
+        ssize_t n = read(pair[0], room, sizeof room);
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n; i++)
+            in_order &= room[i] == (unsigned char)(((total + (size_t)i) % 65536) * 7);
+        total += (size_t)n;
+    }
+    pthread_join(bulk, NULL);
+    check(total == 4 * 65536 && pair_bulk_sum == total && in_order, "socketpair: 256 KiB through, in order");
+    close(pair[0]);
+    close(pair[1]);
+
+    /* socket(AF_UNIX): made, but never named - no names in the file
+     * system for sockets here. */
+    int unnamed = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    check(unnamed >= 0 && (fcntl(unnamed, F_GETFD) & FD_CLOEXEC), "socket AF_UNIX: made");
+    struct sockaddr_storage path;
+    memset(&path, 0, sizeof path);
+    path.ss_family = AF_UNIX;
+    memcpy((char *)&path + sizeof(sa_family_t), "clib.sock", 10);
+    errno = 0;
+    check(bind(unnamed, (struct sockaddr *)&path, sizeof path) == -1 && errno == EOPNOTSUPP, "socket AF_UNIX: bind to a name: EOPNOTSUPP");
+    errno = 0;
+    check(connect(unnamed, (struct sockaddr *)&path, sizeof path) == -1 && errno == EOPNOTSUPP, "socket AF_UNIX: connect to a name: EOPNOTSUPP");
+    name_length = sizeof name;
+    check(getsockname(unnamed, (struct sockaddr *)&name, &name_length) == 0 && name.ss_family == AF_UNIX, "socket AF_UNIX: unnamed");
+    errno = 0;
+    check(send(unnamed, "x", 1, MSG_NOSIGNAL) == -1 && errno == ENOTCONN, "socket AF_UNIX: send: ENOTCONN");
+    close(unnamed);
+    errno = 0;
+    check(socket(AF_UNIX, SOCK_SEQPACKET, 0) == -1 && errno == EPROTONOSUPPORT, "socket AF_UNIX SOCK_SEQPACKET: EPROTONOSUPPORT");
+    errno = 0;
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == -1 && errno == EPROTONOSUPPORT, "socketpair AF_UNIX SOCK_DGRAM: EPROTONOSUPPORT here");
     errno = 0;
     check(socketpair(AF_INET, SOCK_DGRAM, 0, pair) == -1 && errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP");
 }
@@ -5940,6 +6083,13 @@ int main(int argc, char **argv)
         }
         return lock_child(argv[2]);
     }
+    /* socketpair's checks alone (k264-4): what a quick boot of a changed
+     * library asks (its journal's mutants). */
+    if (argc > 1 && strcmp(argv[1], "pairs") == 0) {
+        socket_pairs();
+        printf("clib pairs: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
         assert(number == 2);
@@ -5977,6 +6127,7 @@ int main(int argc, char **argv)
     for_python();
     spawn_standard_files();
     for_cmake();
+    socket_pairs();
     for_cargo();
     locks();
     thread_masks();
