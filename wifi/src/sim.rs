@@ -345,14 +345,25 @@ impl AccessPoint {
         let Some(authenticator) = self.clients[at].authenticator.as_mut() else { return };
         match authenticator.receive(body) {
             Ok(ap::Step::Send(message3)) => {
+                // Its receive key from now on: a message 4 sent again
+                // by a station that installed its keys comes sealed.
+                // (Message 3 itself, and any again, go in the clear.)
+                let pending = authenticator.pending_tk();
+                let client = &mut self.clients[at];
+                if let (Some(tk), None) = (pending, client.rx.as_ref()) {
+                    client.rx = Some(Receiver::new(&tk));
+                }
                 // Sent again if message 4 does not come in time.
-                self.clients[at].phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
                 self.send_eapol(mac, &message3);
             }
             Ok(ap::Step::Install(tk)) => {
                 let client = &mut self.clients[at];
                 client.tx = Some(Sender::new(&tk, 0));
-                client.rx = Some(Receiver::new(&tk));
+                // (Kept if message 3 made it: its replay counter stays.)
+                if client.rx.is_none() {
+                    client.rx = Some(Receiver::new(&tk));
+                }
                 client.phase = Phase::Connected;
                 self.counters.joined += 1;
             }
@@ -632,11 +643,15 @@ pub struct SimRadio {
     clock: fn() -> u64,
     /// The signal the access point is heard with, in dBm.
     pub signal: i8,
+    /// Data frames the station sent that the air loses: their numbers,
+    /// counting from 1 (the tests' lost message 2 or 4).
+    pub lose: Vec<u64>,
+    data_sent: u64,
 }
 
 impl SimRadio {
     pub fn new(mac: Mac, ap: AccessPoint, clock: fn() -> u64) -> SimRadio {
-        SimRadio { mac, channel: 0, ap, clock, signal: -42 }
+        SimRadio { mac, channel: 0, ap, clock, signal: -42, lose: Vec::new(), data_sent: 0 }
     }
 
     pub fn access_point(&self) -> &AccessPoint {
@@ -654,6 +669,12 @@ impl Radio for SimRadio {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
+        if Header::parse(frame).is_ok_and(|header| header.control.kind() == Kind::Data) {
+            self.data_sent += 1;
+            if self.lose.contains(&self.data_sent) {
+                return true;
+            }
+        }
         if self.channel == self.ap.channel() {
             let now = (self.clock)();
             self.ap.receive(frame, now);

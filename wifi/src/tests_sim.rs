@@ -222,3 +222,55 @@ fn llc_to_station_is_from_ethernet_turned_round() {
     assert_eq!((header.addr1, header.addr2, header.addr3, header.tid()), (STA, BSSID, sim::ROUTER_MAC, 3));
     assert_eq!(crate::llc::to_ethernet(&header, &frame[header.length..]).unwrap(), ethernet);
 }
+
+/// Runs the station and access point `ms` more, connected or not.
+fn run_for(station: &mut Station, radio: &mut SimRadio, ms: u64) {
+    for _ in 0..ms / 10 {
+        station.run(radio, clock());
+        NOW.with(|now| now.set(now.get() + 10));
+    }
+}
+
+/// A ping to the router, sent and answered: whether the answer came.
+fn ping(station: &mut Station, radio: &mut SimRadio, from: [u8; 4], router: [u8; 4]) -> bool {
+    let mut echo = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
+    let sum = sim::checksum(&echo, 0);
+    echo[2..4].copy_from_slice(&sum.to_be_bytes());
+    let request = sim::ipv4(1, from, router, &echo);
+    let got = exchange(station, radio, &frame(sim::ROUTER_MAC, 0x0800, &request));
+    got.len() == 1 && got[0][14 + 20] == 0
+}
+
+#[test]
+fn a_lost_message_4_is_sent_again_sealed_and_the_access_point_takes_it() {
+    // Message 2 is the station's first data frame, message 4 its second:
+    // the air loses message 4. The station has installed its keys; the
+    // access point sends message 3 again, and the station's answer comes
+    // sealed under the new key (12.7.6.4). The access point's receive key
+    // from message 3 opens it (k218-wifi-1: before, it had none until
+    // message 4, dropped it, and gave up with reason 15).
+    let (mut station, mut radio) = setup();
+    radio.lose = alloc::vec![2];
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected(), "the station installed its keys");
+    assert!(!radio.access_point().is_connected(STA), "message 4 was lost");
+    run_for(&mut station, &mut radio, 2 * sim::RESEND_AFTER);
+    assert!(radio.access_point().is_connected(STA), "the sealed message 4 was taken");
+    let counters = radio.access_point().counters();
+    assert_eq!((counters.joined, counters.timed_out, counters.opened), (1, 0, 1));
+    // The keys were not installed twice (no nonce reuse): data passes.
+    assert!(station.is_connected());
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    assert_eq!(station.counters().dropped, 0);
+
+    // A lost message 2: the access point sends message 1 again, the same
+    // ANonce; the station answers with the same SNonce, and joins.
+    let (mut station, mut radio) = setup();
+    radio.lose = alloc::vec![1];
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    run_for(&mut station, &mut radio, 100);
+    assert!(station.is_connected() && radio.access_point().is_connected(STA));
+    assert_eq!(radio.access_point().counters().bad_mic, 0);
+}

@@ -355,7 +355,7 @@ fn association_refused_unanswered_or_ended_by_the_access_point() {
     station.receive(&deauth(OTHER, 6), RX, now);
     assert!(matches!(station.phase(), Phase::Associating { .. }), "not from its access point");
     station.receive(&deauth(BSSID, 6), RX, now);
-    assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(Failure::AssocRefused(6))));
+    assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(Failure::Deauthenticated(6))));
 }
 
 #[test]

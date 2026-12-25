@@ -130,8 +130,8 @@ pub enum Failure {
     /// it, or it took too long. With WPA2-Personal that is nearly always
     /// a wrong passphrase.
     Handshake,
-    /// Connected, then sent away (Deauthentication or Disassociation),
-    /// with this reason code.
+    /// Sent away (Deauthentication or Disassociation) with this reason
+    /// code: connected, or while authenticating or associating.
     Deauthenticated(u16),
     /// The access point's message 3 had another RSN element than its
     /// beacon: someone in between. Left at once.
@@ -492,10 +492,10 @@ impl Station {
             }
             (subtype::DEAUTH | subtype::DISASSOC, phase) if phase != Phase::Idle => {
                 let reason = frame::reason(body).unwrap_or(0);
+                // (A reason code, not a status: said as one.)
                 let why = match phase {
                     Phase::Handshake { .. } => Failure::Handshake,
-                    Phase::Connected => Failure::Deauthenticated(reason),
-                    _ => Failure::AssocRefused(reason),
+                    _ => Failure::Deauthenticated(reason),
                 };
                 self.fail(why);
             }

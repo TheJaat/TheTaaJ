@@ -104,6 +104,19 @@ impl Authenticator {
         matches!(self.state, State::Done | State::GroupSent)
     }
 
+    /// The pairwise key message 3 tells the station to install, once
+    /// message 2 was good and until message 4 comes. An access point
+    /// takes frames under it from then on: a station that installed its
+    /// keys and whose message 4 was lost seals that message when it
+    /// answers message 3 again (12.7.6.4), and only this key opens it.
+    /// Nothing is sent under it before message 4.
+    pub fn pending_tk(&self) -> Option<[u8; 16]> {
+        match self.state {
+            State::Sent3 => self.ptk.as_ref().map(|ptk| ptk.tk),
+            _ => None,
+        }
+    }
+
     /// A key frame from the access point, its counter one past the last.
     fn key(&mut self, bits: u16, nonce: [u8; 32], rsc: u64, data: Vec<u8>) -> Key {
         self.replay += 1;
