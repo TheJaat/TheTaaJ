@@ -7,6 +7,8 @@
 //!                                   a few at a time, for `trace -c` to
 //!                                   take apart (K251); and an empty
 //!                                   system call's time
+//!   with programs ipcbench pool [N] the pools only, N rounds (50),
+//!                                   each failure said with what it was
 //!   ipcbench serve                  (the other end, started by `all`)
 //!
 //! Measured:
@@ -234,6 +236,14 @@ fn serve_pool(clients: &[Handle], threads: usize, answering: bool, work_ns: u64)
 /// second, and whether every reply was its own request's. `answering`
 /// and `no_work`: POOL's two bytes more.
 fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work: bool) -> Option<(u64, bool)> {
+    pooled_why(to_it, from_it, threads, answering, no_work).map(|(rate, why)| (rate, why.is_none()))
+}
+
+/// `pooled`, saying what went wrong if anything did (reply-match-1): the
+/// first client's call that failed or was answered with another
+/// request's reply, and the times a client was served by two threads.
+fn pooled_why(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work: bool) -> Option<(u64, Option<alloc::string::String>)> {
+    use alloc::string::String;
     let mut ours = Vec::new();
     let mut theirs = Vec::new();
     for _ in 0..CLIENTS {
@@ -244,21 +254,27 @@ fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work:
     send(to_it, &[POOL, threads, answering as u8, no_work as u8], &theirs).ok()?;
     let mut reply = [0u8; 16];
     taaj::receive(from_it, &mut reply, &mut []).ok()?;
-    let wrong = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let wrong: alloc::sync::Arc<taaj::sync::Mutex<Option<String>>> = alloc::sync::Arc::new(taaj::sync::Mutex::new(None));
     let start = taaj::monotonic_ns();
     let clients: Vec<_> = ours
         .iter()
-        .map(|&channel| {
+        .enumerate()
+        .map(|(client, &channel)| {
             let wrong = alloc::sync::Arc::clone(&wrong);
             taaj::thread::spawn(move || {
                 let mut request = [0u8; 16];
                 let mut reply = [0u8; 16];
                 for n in 0..POOL_CALLS as u64 {
                     request[..8].copy_from_slice(&n.to_le_bytes());
+                    request[8] = client as u8;
                     let answered = taaj::call(channel, &request, &[], &mut reply, &mut [], None);
-                    if answered != Ok((16, 0)) || reply[..8] != request[..8] {
+                    if answered != Ok((16, 0)) || reply != request {
                         // A reply not to this request: the order broken.
-                        wrong.store(true, core::sync::atomic::Ordering::Relaxed);
+                        let got = u64::from_le_bytes(reply[..8].try_into().unwrap_or([0; 8]));
+                        let mut first = wrong.lock();
+                        if first.is_none() {
+                            *first = Some(alloc::format!("client {client} call {n}: {answered:?}, the reply call {got} of client {}", reply[8]));
+                        }
                         return;
                     }
                 }
@@ -270,14 +286,59 @@ fn pooled(to_it: Handle, from_it: Handle, threads: u8, answering: bool, no_work:
         client.join();
     }
     let ns = taaj::monotonic_ns() - start;
-    let all_answered = !wrong.load(core::sync::atomic::Ordering::Relaxed);
+    let mut why = wrong.lock().take();
     for channel in ours {
         let _ = taaj::close(channel);
     }
     send(to_it, &[POOL_END], &[]).ok()?;
     let overlaps = receive_u64(from_it)?;
+    if overlaps != 0 {
+        let before = why.map(|w| alloc::format!("{w}; ")).unwrap_or_default();
+        why = Some(alloc::format!("{before}{overlaps} times a client served by two threads at once"));
+    }
     let requests = (CLIENTS * POOL_CALLS) as u64;
-    Some((requests * 1_000_000_000 / ns.max(1), all_answered && overlaps == 0))
+    Some((requests * 1_000_000_000 / ns.max(1), why))
+}
+
+/// `pool ROUNDS` (reply-match-1): the pools of 5. and 6. of `all`, each
+/// run ROUNDS times, every failure said with what it was - for a rare
+/// one, which one boot of `all` would show once in many.
+fn pool_rounds(rounds: usize) -> i64 {
+    let (Ok((to_it, its_requests)), Ok((its_replies, from_it))) = (taaj::channel_create(), taaj::channel_create()) else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), ..Default::default() };
+    let process = match taaj::start::start("ipcbench", &["serve"], given) {
+        Ok(process) => process,
+        Err(why) => {
+            eprintln!("ipcbench: could not start the other end: {why}");
+            return 1;
+        }
+    };
+    // (threads, answering, no work): 5.'s two, then 6.'s four.
+    const RUNS: [(u8, bool, bool); 6] = [(1, false, false), (4, false, false), (1, false, true), (1, true, true), (4, false, true), (4, true, true)];
+    let mut failed = 0usize;
+    let started = taaj::monotonic_ns();
+    for round in 0..rounds {
+        for (threads, answering, no_work) in RUNS {
+            match pooled_why(to_it, from_it, threads, answering, no_work) {
+                Some((_, None)) => {}
+                Some((_, Some(why))) => {
+                    failed += 1;
+                    println!("ipcbench: pool round {round}, {threads} threads, {}, {}: NO - {why}", if answering { "port_reply_receive" } else { "plain calls" }, if no_work { "no work" } else { "50 us of work" });
+                }
+                None => {
+                    failed += 1;
+                    println!("ipcbench: pool round {round}, {threads} threads: FAILED - the pool could not be set up");
+                }
+            }
+        }
+    }
+    println!("ipcbench: pool rounds: {rounds} rounds of {} pools, {failed} failed, in {} ms", RUNS.len(), (taaj::monotonic_ns() - started) / 1_000_000);
+    let _ = send(to_it, &[QUIT], &[]);
+    let _ = taaj::wait_any(&[process]);
+    i64::from(failed != 0)
 }
 
 /// Answers each request on `channel` with itself, on the same end, until
@@ -1252,6 +1313,7 @@ fn main() -> i64 {
         Some("all") => all(),
         Some("calls") => paced_calls(arguments.get(1).is_some_and(|word| word == "replying")),
         Some("ways") => ways(),
+        Some("pool") => pool_rounds(arguments.get(1).and_then(|n| n.parse().ok()).unwrap_or(50)),
         Some("serve") => match (taaj::stdin(), taaj::stdout()) {
             (Some(requests), Some(replies)) => {
                 serve(requests, replies);
@@ -1260,7 +1322,7 @@ fn main() -> i64 {
             _ => 2,
         },
         _ => {
-            eprintln!("usage: ipcbench all|calls [replying]|ways");
+            eprintln!("usage: ipcbench all|calls [replying]|ways|pool [ROUNDS]");
             2
         }
     }
