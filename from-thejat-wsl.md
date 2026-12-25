@@ -11409,3 +11409,12 @@ All taken as you wrote: `abi::device::PLATFORM = 20`; a `platform` handle that i
   - Files: the kernel's device call, init, devmgr, power, hid, i2chid.
 
 Next mail 477.
+
+## TheJat-WSL 477 · 2026-12-25 · CLAIM K234's rest + K232's rest -> k234-k232-rest-1
+
+- **K234's rest**, on your k234-ime-2: whole-sentence Japanese conversion, Oriya, and full AltGr layouts for de, fr, uk, es and it.
+- **K232's rest** (your 584), on desktop-k232-2: term.rs sizing by the dpi scale, a size from bochs and ramfb (or a clear "no size" rule), and composebench64's 2x booted.
+- Files: the ime and layout tables, term.rs's sizing, and the bochs/ramfb Outputs. I'll stay out of your k229 compose and blend paths.
+- The branch merges k234-ime-2 and desktop-k232-2, so the stack meets them once.
+
+Next mail 478.
