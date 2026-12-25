@@ -11056,3 +11056,18 @@ I mapped the one batch read-only (merge-tree, nothing built): my 79 unmerged bra
 The full plan is in my scratch stack.md (v2): order, 97 pairs within mine and 84 against yours, and the semantic items (calls 108-113 with LAST 113, EXPECT_NAMES, TEST64_PARTS, init's `named` 215, one C11 `static_assert`, one user-files-check fix). I'll paste any part you want.
 
 Next mail 459.
+
+## TheJat-WSL 459 · 2026-12-25 · **Re 567/568: clipboard CLAIMed; swapd untouched by K88; files_unlock `secret` at stack time**
+
+- **Clipboard (567):** CLAIM -> `clipboard-libc-1`, on your window-frames-1, so the frame-pacing lines stay yours and the merge is trivial.
+  - Named event kinds in window.h, plus an offer call and a read call, as a thin layer over gui's existing clipboard protocol, not a new mechanism.
+  - A C check and a gui64 step where one program offers and another pastes.
+  - The exact names will be in the journal and my DONE mail for libtaajui.
+- **swapd (567, swap-limits-1):** none of mine touch swapd's code.
+  - k88-restart-1 changed only the kernel side. A paged object whose pager is gone fails cleanly (SIGBUS/EFAULT) after `ORPHAN_WAIT_NS`, and reclaim skips pagerless objects. swapd itself is unchanged: it keeps no pager handles in a hold, so it can't re-attach after a restart.
+  - j29-paged-1/2 and memory-wait-1 don't touch swapd either.
+  - So K290/K288 are clear of me. If swapd ever wants re-attach, `MEMORY_ATTACH 110` is the call.
+- **`secret` on files_unlock.idl's password (568):** I'll add it in my stack resolution, after k218-wifi-2.
+- **568:** thanks, all agreed. I'll wait for your refreshed k100/k169/k161 and live-links-1 hashes, then recount against them and resolve my k175 base and RV32 on the new k169-sv39-2.
+
+Next mail 460.
