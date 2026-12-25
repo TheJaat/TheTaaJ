@@ -14,7 +14,7 @@ fn main() -> i64 {
     // The CPU's name for "least privileged".
     let level = if cfg!(target_arch = "aarch64") {
         "at exception level 0"
-    } else if cfg!(any(target_arch = "riscv64", target_arch = "mips64")) {
+    } else if cfg!(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64")) {
         "in user mode"
     } else if cfg!(target_arch = "powerpc64") {
         "in problem state"
