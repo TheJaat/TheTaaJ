@@ -12,7 +12,13 @@
  *   - samples of every kind, planar or not, any channels, interleaved;
  *   - the sound's clock through any sends: never before its start nor
  *     past what was sent while more is to come, never not a number;
- *   - vplay_seek_target and vplay_decide for any times. */
+ *   - vplay_seek_target and vplay_decide for any times;
+ *   - since k236-video-3: SubRip files of any bytes (every cue inside
+ *     the file, its end not before its start, its text not empty, and
+ *     the cue found at a time holding that time; the text cleaned never
+ *     longer), what a pause sends again (never more than was taken nor
+ *     than the history holds), the bar and its clicks for any lengths,
+ *     the time's text, and a blend in any pixel format. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -167,15 +173,81 @@ static void times(struct bytes *b)
         abort(); /* never shown early once the clock runs */
 }
 
+/* SubRip from the rest of the bytes, copied so that ASan sees every read
+ * past its end. */
+static void srt(struct bytes *b)
+{
+    size_t length = b->left;
+    char *text = malloc(length ? length : 1);
+    memcpy(text, b->at, length);
+    size_t most = take(b, 1) % 16 + 1;
+    struct vplay_cue *cues = malloc(most * sizeof *cues);
+    size_t n = vplay_srt_parse(text, length, cues, most);
+    if (n > most)
+        abort();
+    char *clean = malloc(length ? length : 1);
+    for (size_t k = 0; k < n; k++) {
+        const struct vplay_cue *c = &cues[k];
+        if (c->length == 0 || c->at > length || c->length > length - c->at || !(c->end >= c->start) || c->start < 0)
+            abort();
+        if (k && c->at <= cues[k - 1].at)
+            abort(); /* in the file's order */
+        if (vplay_srt_clean(text + c->at, c->length, clean) > c->length)
+            abort();
+        long at = vplay_srt_at(cues, n, c->start);
+        if (c->end > c->start && (at < (long)k || cues[at].start > c->start || !(c->start < cues[at].end)))
+            abort(); /* the cue found holds the time; a later one, if any */
+    }
+    free(clean);
+    free(cues);
+    free(text);
+}
+
+static void overlays(struct bytes *b)
+{
+    double taken = (double)take(b, 3), heard = (double)(int32_t)take(b, 4) / 16.0, kept = (double)take(b, 3);
+    long back = vplay_replay(taken, heard, kept);
+    if (back < -1 || back > taken || (back >= 0 && back > kept))
+        abort();
+    double position = (double)(int32_t)take(b, 4), duration = (double)(int32_t)take(b, 4);
+    uint32_t width = take(b, 2);
+    uint32_t fill = vplay_bar_fill(position, duration, width);
+    if (fill > width)
+        abort();
+    double target = vplay_bar_seek((int32_t)take(b, 4), width, duration);
+    if (target != -1 && (target < 0 || target >= duration))
+        abort();
+    char text[16];
+    size_t n = vplay_time_text((double)(int64_t)((uint64_t)take(b, 4) << 16 | take(b, 2)), text);
+    if (n >= sizeof text || strlen(text) != n)
+        abort();
+    struct vplay_format f;
+    f.red_size = (uint8_t)(take(b, 1) % 8 + 1);
+    f.green_size = (uint8_t)(take(b, 1) % 8 + 1);
+    f.blue_size = (uint8_t)(take(b, 1) % 8 + 1);
+    f.blue_shift = 0;
+    f.green_shift = f.blue_size;
+    f.red_shift = (uint8_t)(f.blue_size + f.green_size);
+    uint32_t under = take(b, 4) & ((1u << (f.red_shift + f.red_size)) - 1);
+    uint8_t alpha = (uint8_t)take(b, 1);
+    uint32_t out = vplay_blend(&f, under, (uint8_t)take(b, 1), (uint8_t)take(b, 1), (uint8_t)take(b, 1), alpha);
+    if (out >> (f.red_shift + f.red_size))
+        abort(); /* nothing outside the format's bits */
+    if (alpha == 0 && out != under)
+        abort(); /* none laid over: as it was */
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     struct bytes b = { data, size };
-    switch (take(&b, 1) % 5) {
+    switch (take(&b, 1) % 7) {
     case 0: draw(&b); break;
     case 1: place(&b); break;
     case 2: samples(&b); break;
     case 3: aclock(&b); break;
-    default: times(&b); break;
+    case 4: times(&b); break;
+    case 5: srt(&b); break;
+    default: overlays(&b); break;
     }
     return 0;
 }

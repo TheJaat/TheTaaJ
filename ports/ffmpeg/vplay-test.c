@@ -436,6 +436,109 @@ static void pause_kept(void)
     CHECK(vplay_aclock_ms(&c, 99) == 5000); /* never before it */
 }
 
+/* The progress bar (k236-video-3). */
+static void bar(void)
+{
+    CHECK(vplay_bar_fill(0, 30000, 300) == 0);
+    CHECK(vplay_bar_fill(15000, 30000, 300) == 150);
+    CHECK(vplay_bar_fill(29999, 30000, 300) == 299);
+    CHECK(vplay_bar_fill(30000, 30000, 300) == 300);  /* the end: all */
+    CHECK(vplay_bar_fill(90000, 30000, 300) == 300);  /* never more */
+    CHECK(vplay_bar_fill(-5, 30000, 300) == 0);
+    CHECK(vplay_bar_fill(-5000, 30000, 300) == 0);   /* before the start (a negative share is no count) */
+    CHECK(vplay_bar_fill(1000, 0, 300) == 0);         /* no length known */
+    CHECK(vplay_bar_fill(1000, -1, 300) == 0);
+    CHECK(vplay_bar_fill(0.0 / 0.0, 30000, 300) == 0);
+    CHECK(vplay_bar_seek(150, 300, 30000) == 15000);
+    CHECK(vplay_bar_seek(0, 300, 30000) == 0);
+    CHECK(vplay_bar_seek(-20, 300, 30000) == 0);
+    CHECK(vplay_bar_seek(300, 300, 30000) == 29999);  /* the end, a step short */
+    CHECK(vplay_bar_seek(1000, 300, 30000) == 29999);
+    CHECK(vplay_bar_seek(299, 300, 30000) == 29900);
+    CHECK(vplay_bar_seek(10, 300, 0) == -1);
+    CHECK(vplay_bar_seek(10, 0, 30000) == -1);
+    char text[16];
+    CHECK(vplay_time_text(0, text) == 4 && strcmp(text, "0:00") == 0);
+    CHECK(vplay_time_text(65999, text) == 4 && strcmp(text, "1:05") == 0);
+    CHECK(vplay_time_text(599000, text) == 4 && strcmp(text, "9:59") == 0);
+    CHECK(vplay_time_text(600000, text) == 5 && strcmp(text, "10:00") == 0);
+    CHECK(vplay_time_text(3599999, text) == 5 && strcmp(text, "59:59") == 0);
+    CHECK(vplay_time_text(3600000, text) == 7 && strcmp(text, "1:00:00") == 0);
+    CHECK(vplay_time_text(3600000.0 * 123 + 61000, text) == 9 && strcmp(text, "123:01:01") == 0);
+    CHECK(vplay_time_text(-500, text) == 4 && strcmp(text, "0:00") == 0);
+    CHECK(vplay_time_text(0.0 / 0.0, text) == 4 && strcmp(text, "0:00") == 0);
+
+    struct vplay_format x8 = { 8, 16, 8, 8, 8, 0 };
+    CHECK(vplay_blend(&x8, 0x000000, 255, 255, 255, 255) == 0xffffff);
+    CHECK(vplay_blend(&x8, 0x123456, 255, 255, 255, 0) == 0x123456);    /* none: as it was */
+    CHECK(vplay_blend(&x8, 0x000000, 255, 255, 255, 128) == 0x808080);  /* half */
+    CHECK(vplay_blend(&x8, 0xff0000, 0, 0, 255, 51) == 0xcc0033);       /* a fifth of blue over red */
+    CHECK(vplay_blend(&x8, 0x000000, 1, 1, 1, 128) == 0x010101);        /* 0.502 rounds to 1 */
+    struct vplay_format r565 = { 5, 11, 6, 5, 5, 0 };
+    CHECK(vplay_blend(&r565, 0xffff, 0, 0, 0, 0) == 0xffff);           /* 5 and 6-bit white stays white */
+    CHECK(vplay_blend(&r565, 0x0000, 255, 255, 255, 255) == 0xffff);
+    CHECK(vplay_blend(&r565, 0xf800, 0, 0, 0, 0) == 0xf800);
+    CHECK(vplay_expand(31, 5) == 255 && vplay_expand(0, 5) == 0 && vplay_expand(16, 5) == 132);
+    CHECK(vplay_expand(1, 1) == 255 && vplay_expand(5, 3) == 182 && vplay_expand(1023, 10) == 255);
+}
+
+static int cue_is(const char *text, const struct vplay_cue *c, double start, double end, const char *words)
+{
+    return c->start == start && c->end == end && c->length == strlen(words) && memcmp(text + c->at, words, c->length) == 0;
+}
+
+/* Subtitles (k236-video-3): SubRip read and timed. */
+static void srt(void)
+{
+    struct vplay_cue cues[8];
+    const char *a = "1\n00:00:01,000 --> 00:00:04,500\nHello\nthere\n\n2\n00:00:05,250 --> 00:00:06,000\n<i>Second</i>\n";
+    CHECK(vplay_srt_parse(a, strlen(a), cues, 8) == 2);
+    CHECK(cue_is(a, &cues[0], 1000, 4500, "Hello\nthere"));
+    CHECK(cue_is(a, &cues[1], 5250, 6000, "<i>Second</i>"));
+    CHECK(vplay_srt_at(cues, 2, 999) == -1);
+    CHECK(vplay_srt_at(cues, 2, 1000) == 0);  /* from its start */
+    CHECK(vplay_srt_at(cues, 2, 4499) == 0);
+    CHECK(vplay_srt_at(cues, 2, 4500) == -1); /* to its end, not at it */
+    CHECK(vplay_srt_at(cues, 2, 5500) == 1);
+    CHECK(vplay_srt_at(cues, 2, 9000) == -1);
+
+    /* A BOM, CR LF, '.' before the milliseconds, positions after the
+     * time, no index, two blank lines, hours past 99, no blank at the end. */
+    const char *b = "\xef\xbb\xbf" "1\r\n00:00:02.5 --> 00:00:03.25 X1:10 X2:20\r\nCR LF\r\n\r\n\r\n"
+                    "00:01:00,000 --> 00:01:02,000\r\nno index\r\n\r\n100:00:00,000 --> 100:00:01,000\r\nlast";
+    CHECK(vplay_srt_parse(b, strlen(b), cues, 8) == 3);
+    CHECK(cue_is(b, &cues[0], 2500, 3250, "CR LF"));
+    CHECK(cue_is(b, &cues[1], 60000, 62000, "no index"));
+    CHECK(cue_is(b, &cues[2], 360000000, 360001000, "last"));
+
+    /* Broken cues passed over: a bad time, minutes of 60, no arrow, an
+     * end before the start, no text; the good one after them kept. */
+    const char *c = "1\n00:00:01,000 -> 00:00:02,000\nno arrow\n\n2\n00:60:00,000 --> 00:61:00,000\nbad minutes\n\n"
+                    "3\n00:00:09,000 --> 00:00:08,000\nbackwards\n\n4\n00:00:10,000 --> 00:00:11,000\n\n"
+                    "5\n00:00:12,000 --> 00:00:13,000\ngood\n";
+    CHECK(vplay_srt_parse(c, strlen(c), cues, 8) == 1);
+    CHECK(cue_is(c, &cues[0], 12000, 13000, "good"));
+    const char *c60 = "00:00:59,000 --> 00:00:60,000\nsixty seconds\n";
+    CHECK(vplay_srt_parse(c60, strlen(c60), cues, 8) == 0); /* seconds of 60: not a time */
+    /* At most `most`; overlapping cues: the later one shows. */
+    const char *d = "00:00:01,000 --> 00:00:05,000\nfirst\n\n00:00:02,000 --> 00:00:03,000\nsecond\n\n"
+                    "00:00:04,000 --> 00:00:06,000\nthird\n";
+    CHECK(vplay_srt_parse(d, strlen(d), cues, 2) == 2);
+    CHECK(vplay_srt_parse(d, strlen(d), cues, 8) == 3);
+    CHECK(vplay_srt_at(cues, 3, 2500) == 1);
+    CHECK(vplay_srt_at(cues, 3, 3500) == 0);
+    CHECK(vplay_srt_at(cues, 3, 4500) == 2);
+    CHECK(vplay_srt_parse("", 0, cues, 8) == 0);
+    CHECK(vplay_srt_parse("\xef\xbb", 2, cues, 8) == 0);
+    const char *e = "00:00:01,000 --> 00:00:0";
+    CHECK(vplay_srt_parse(e, strlen(e), cues, 8) == 0);
+
+    char out[64];
+    const char *f = "<i>it</i> is {\\an8}<font color=\"red\">red</font> a < b\r\nok";
+    size_t n = vplay_srt_clean(f, strlen(f), out);
+    CHECK(n == strlen("it is red a < b\nok") && memcmp(out, "it is red a < b\nok", n) == 0);
+}
+
 /* The depth measured though the thread was held up after its first
  * sends and the card ran dry (k236-video-3, sound-vorbis.mkv's 202 ms):
  * measured from after the stall, so still the service's queue. */
@@ -515,6 +618,8 @@ int main(void)
     pause_kept();
     depth_after_stall();
     after_underrun();
+    bar();
+    srt();
     if (failures) {
         printf("vplay-test: %d failed\n", failures);
         return 1;

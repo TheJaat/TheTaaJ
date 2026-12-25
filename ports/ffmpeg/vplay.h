@@ -4,7 +4,8 @@
  * a film, YUV to RGB, a frame drawn into the window's pixels, when a
  * frame is shown, waited for or passed over, the sound's samples made
  * 16-bit, the clock the sound keeps, and where an arrow key goes; and
- * since k236-video-3 what a pause keeps of the sound. */
+ * since k236-video-3 what a pause keeps of the sound, the progress bar
+ * and the subtitles (SRT) read and timed. */
 #ifndef VPLAY_H
 #define VPLAY_H
 
@@ -471,6 +472,273 @@ static inline void vplay_aclock_run_on(struct vplay_aclock *c, double base_ms, d
     c->fix_pos = 0;
     c->sent = 0;
     c->ended = 1;
+}
+
+/* ---- the progress bar (k236-video-3) ----
+ * A strip along the window's foot while paused, and for a few seconds
+ * after a key, a seek or the pointer moving: the part played filled,
+ * the time beside it ("1:05 / 4:30"). A click on it goes there. */
+#define VPLAY_BAR_HEIGHT 6      /* the bar itself */
+#define VPLAY_BAR_MARGIN 10     /* from the window's sides and foot */
+#define VPLAY_BAR_REACH 28      /* how high above the foot a click counts */
+#define VPLAY_BAR_SHOW_MS 3000.0
+
+/* How many of the bar's `width` pixels are filled at `position` of a
+ * film `duration` ms long: none for an unknown length (0 or less), all
+ * at or past the end, never more than `width`. */
+static inline uint32_t vplay_bar_fill(double position, double duration, uint32_t width)
+{
+    if (!(duration > 0) || !(position > 0))
+        return 0;
+    if (position >= duration)
+        return width;
+    return (uint32_t)(position / duration * (double)width);
+}
+
+/* Where a click `x` pixels along a bar `width` wide goes, in ms of a
+ * film `duration` long: the same share of it; -1 if the length is not
+ * known. Clicks off its ends go to its ends (the end itself, -1 for
+ * vplay_seek_target's "past the end", is kept a frame short). */
+static inline double vplay_bar_seek(int32_t x, uint32_t width, double duration)
+{
+    if (!(duration > 0) || width == 0)
+        return -1;
+    if (x <= 0)
+        return 0;
+    if ((uint32_t)x >= width)
+        return duration - 1;
+    return (double)x / (double)width * duration;
+}
+
+/* `ms` as the clock shows it, "m:ss" or "h:mm:ss" (an hour or more),
+ * into `out` (at least 16 bytes); negative as 0:00. Its length. */
+static inline size_t vplay_time_text(double ms, char *out)
+{
+    long s = ms > 0 && ms < 1e12 ? (long)(ms / 1e3) : 0;
+    long h = s / 3600, m = s / 60 % 60, sec = s % 60;
+    size_t n = 0;
+    char digits[24];
+    int d = 0;
+    long lead = h ? h : s / 60;
+    do {
+        digits[d++] = (char)('0' + lead % 10);
+        lead /= 10;
+    } while (lead);
+    while (d)
+        out[n++] = digits[--d];
+    out[n++] = ':';
+    if (h) {
+        out[n++] = (char)('0' + m / 10);
+        out[n++] = (char)('0' + m % 10);
+        out[n++] = ':';
+    }
+    out[n++] = (char)('0' + sec / 10);
+    out[n++] = (char)('0' + sec % 10);
+    out[n] = 0;
+    return n;
+}
+
+/* A channel of `size` bits (1 to 16) back to 8: its bits repeated
+ * below, so that all ones is 255 and 0 is 0. */
+static inline uint32_t vplay_expand(uint32_t v, uint8_t size)
+{
+    if (size == 0)
+        return 0;
+    if (size >= 8)
+        return v >> (size - 8);
+    uint32_t out = 0;
+    int bits = 0;
+    while (bits < 8) {
+        out = out << size | v;
+        bits += size;
+    }
+    return out >> (bits - 8);
+}
+
+/* A window pixel with (r, g, b) laid over it, `alpha` of 255: what a
+ * glyph's coverage and the bar are drawn with. */
+static inline uint32_t vplay_blend(const struct vplay_format *f, uint32_t under, uint8_t r, uint8_t g, uint8_t b,
+                                   uint8_t alpha)
+{
+    uint32_t ur = vplay_expand((under >> f->red_shift) & ((1u << f->red_size) - 1), f->red_size);
+    uint32_t ug = vplay_expand((under >> f->green_shift) & ((1u << f->green_size) - 1), f->green_size);
+    uint32_t ub = vplay_expand((under >> f->blue_shift) & ((1u << f->blue_size) - 1), f->blue_size);
+    uint32_t a = alpha;
+    return vplay_pixel(f, (uint8_t)((r * a + ur * (255 - a) + 127) / 255), (uint8_t)((g * a + ug * (255 - a) + 127) / 255),
+                       (uint8_t)((b * a + ub * (255 - a) + 127) / 255));
+}
+
+/* ---- subtitles (k236-video-3): SubRip (.srt) ----
+ * A file of cues, each an index line (optional here), a time line
+ * "00:00:01,000 --> 00:00:04,000" (',' or '.' before the milliseconds;
+ * anything after the second time - SRT's positions - left out), then
+ * lines of text to a blank line. A UTF-8 BOM, CR LF and a missing blank
+ * line at the end are taken. A cue whose time line does not read is
+ * passed over, as players do. The text stays in the file's bytes: a
+ * cue says where. */
+struct vplay_cue {
+    double start, end; /* ms */
+    size_t at, length; /* its text, lines joined by '\n', in the file's bytes */
+};
+
+/* "HH:MM:SS,mmm" at text[*i]: ms, *i after it; -1 if it is not one.
+ * Hours of any digits (at least 1), minutes and seconds two each, under
+ * 60; one to three digits of milliseconds. */
+static inline double vplay_srt_time(const char *text, size_t length, size_t *i)
+{
+    size_t j = *i;
+    double h = 0, m = 0, sec = 0, ms = 0;
+    int digits = 0;
+    while (j < length && text[j] >= '0' && text[j] <= '9' && digits < 9) {
+        h = h * 10 + (text[j++] - '0');
+        digits++;
+    }
+    if (!digits || j >= length || text[j] != ':')
+        return -1;
+    j++;
+    for (int part = 0; part < 2; part++) {
+        if (j + 2 > length || text[j] < '0' || text[j] > '9' || text[j + 1] < '0' || text[j + 1] > '9')
+            return -1;
+        double v = (text[j] - '0') * 10 + (text[j + 1] - '0');
+        if (v >= 60)
+            return -1;
+        j += 2;
+        if (part == 0) {
+            m = v;
+            if (j >= length || text[j] != ':')
+                return -1;
+            j++;
+        } else {
+            sec = v;
+        }
+    }
+    if (j < length && (text[j] == ',' || text[j] == '.')) {
+        j++;
+        double scale = 100;
+        digits = 0;
+        while (j < length && text[j] >= '0' && text[j] <= '9') {
+            if (digits < 3)
+                ms += (text[j] - '0') * scale;
+            scale /= 10;
+            digits++;
+            j++;
+        }
+        if (!digits)
+            return -1;
+    }
+    *i = j;
+    return ((h * 60 + m) * 60 + sec) * 1e3 + ms;
+}
+
+/* The end of the line at `i` (its '\n' or `length`), and the length of
+ * its text without a CR. */
+static inline size_t vplay_srt_line(const char *text, size_t length, size_t i, size_t *text_length)
+{
+    size_t e = i;
+    while (e < length && text[e] != '\n')
+        e++;
+    size_t n = e - i;
+    if (n && text[i + n - 1] == '\r')
+        n--;
+    *text_length = n;
+    return e;
+}
+
+/* The cues of `text` into `cues` (at most `most`), in the file's order:
+ * how many. */
+static inline size_t vplay_srt_parse(const char *text, size_t length, struct vplay_cue *cues, size_t most)
+{
+    size_t i = 0, count = 0;
+    if (length >= 3 && (uint8_t)text[0] == 0xef && (uint8_t)text[1] == 0xbb && (uint8_t)text[2] == 0xbf)
+        i = 3;
+    while (i < length && count < most) {
+        size_t n, e = vplay_srt_line(text, length, i, &n);
+        /* A time line: this one, or the next after an index. */
+        size_t t = i;
+        double start = vplay_srt_time(text, i + n, &t);
+        if (start < 0 && e < length) {
+            size_t n2, i2 = e + 1;
+            size_t e2 = vplay_srt_line(text, length, i2, &n2);
+            t = i2;
+            start = vplay_srt_time(text, i2 + n2, &t);
+            if (start >= 0) {
+                i = i2;
+                n = n2;
+                e = e2;
+            }
+        }
+        if (start < 0) {
+            i = e + 1; /* not a cue's start: passed over */
+            continue;
+        }
+        while (t < i + n && text[t] == ' ')
+            t++;
+        double end = -1;
+        if (t + 3 <= i + n && text[t] == '-' && text[t + 1] == '-' && text[t + 2] == '>') {
+            t += 3;
+            while (t < i + n && text[t] == ' ')
+                t++;
+            end = vplay_srt_time(text, i + n, &t);
+        }
+        /* Its text: the lines to a blank one. */
+        size_t at = e + 1, last = at;
+        i = at;
+        while (i < length) {
+            size_t ln, le = vplay_srt_line(text, length, i, &ln);
+            if (ln == 0)
+                break;
+            last = i + ln;
+            i = le + 1;
+        }
+        if (end >= start && last > at) {
+            cues[count].start = start;
+            cues[count].end = end;
+            cues[count].at = at;
+            cues[count].length = last - at;
+            count++;
+        }
+        while (i < length) { /* the blank lines after it */
+            size_t ln, le = vplay_srt_line(text, length, i, &ln);
+            if (ln)
+                break;
+            i = le + 1;
+        }
+    }
+    return count;
+}
+
+/* The cue showing at film time `t`, or -1: the last of those whose
+ * [start, end) holds it (a later cue is laid over an earlier). */
+static inline long vplay_srt_at(const struct vplay_cue *cues, size_t count, double t)
+{
+    for (size_t k = count; k-- > 0;)
+        if (cues[k].start <= t && t < cues[k].end)
+            return (long)k;
+    return -1;
+}
+
+/* A cue's text as drawn, into `out` (as long as the text at least): its
+ * tags - <i>, </b>, <font ...> and SSA's {\an8} - left out, its CRs too.
+ * The length. */
+static inline size_t vplay_srt_clean(const char *text, size_t length, char *out)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < length; i++) {
+        char c = text[i];
+        if (c == '<' || c == '{') {
+            char close = c == '<' ? '>' : '}';
+            size_t j = i + 1;
+            while (j < length && text[j] != close && text[j] != '\n' && j - i < 64)
+                j++;
+            if (j < length && text[j] == close) {
+                i = j;
+                continue;
+            }
+        }
+        if (c != '\r')
+            out[n++] = c;
+    }
+    return n;
 }
 
 #endif

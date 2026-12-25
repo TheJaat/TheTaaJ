@@ -5,7 +5,10 @@
  * MD5s printed, for the boot test to compare with the host's FFmpeg
  * (video-codecs-test.sh).
  *
- *   vplay [-t THREADS] FILE        play FILE in a window, with its sound
+ *   vplay [-s SUBTITLES.srt] [-t THREADS] FILE
+ *                                  play FILE in a window, with its sound
+ *                                  (and FILE's name with .srt, if there
+ *                                  is one, its subtitles)
  *   vplay -c [-q] [-t THREADS] FILE
  *                                  decode FILE; with -q, the totals only
  *
@@ -28,6 +31,9 @@
  *   [vplay] NAME: paused at P ms (the sound kept: K ms queued, to play first)
  *   [vplay] NAME: playing again from P ms
  *   [vplay] NAME: the first frame after the pause: T ms, D ms from the clock
+ *   [vplay] NAME: subtitles: N cue(s) from FILE.srt
+ *   [vplay] NAME: subtitle K shown at T ms: ITS FIRST LINE
+ *   [vplay] NAME: the bar shown at M:SS of M:SS (F of W pixels)
  *   [vplay] NAME: sound played: N samples (T ms) at R Hz, no underrun(s)
  *   [vplay] NAME: in step with the sound: frames shown A ms from it on average, B ms at most (N frames); the sound ended E ms from the frames' time
  *   [vplay] NAME: played to the end: N frames shown, M passed over
@@ -38,8 +44,12 @@
  *
  * Keys in the window: Escape stops, space pauses (the sound queued for
  * the card kept, to play first again: k236-video-3), Left and Right go
- * back or on ten seconds (to the keyframe at or before). A resized
- * window shows the film as large as fits, its proportions kept. The
+ * back or on ten seconds (to the keyframe at or before). A bar along the
+ * foot shows how far the film is, while paused and for a few seconds
+ * after a key or the pointer moving; a click on it goes there. SubRip
+ * subtitles are drawn over the film in TheTaaJ's own font (taaj/font.h).
+ * A resized window shows the film as large as fits, its proportions
+ * kept. The
  * file is untrusted: FFmpeg's demuxers and decoders check it, and a
  * frame larger than TAAJ_WINDOW_SIZE_MAX a side, or not 8-bit 4:2:0,
  * 4:2:2 or 4:4:4, is decoded (and hashed) but not drawn. */
@@ -58,6 +68,7 @@
 #include <libavutil/md5.h>
 
 #include <taaj/audio.h>
+#include <taaj/font.h>
 #include <taaj/window.h>
 
 #include "vplay.h"
@@ -83,6 +94,9 @@ static const char *name; /* the file's name, for the log */
 #define SEEK_MS 10000.0
 /* The longest wait between looks at the sound and the window. */
 #define LOOK_MS 5
+/* The largest subtitle file read, and the most lines of a cue drawn. */
+#define SRT_BYTES_MAX (4 << 20)
+#define CUE_LINES_MAX 8
 
 static double now_ms(void)
 {
@@ -187,6 +201,16 @@ struct player {
     double last_shown_at, last_pts;
     struct vplay_drift drift;
     long frames, shown, passed, broken;
+    /* what is laid over the film (k236-video-3) */
+    taaj_fonts *fonts;          /* made when first wanted */
+    int fonts_failed;
+    char *srt;                  /* the subtitle file's bytes */
+    struct vplay_cue *cues;
+    size_t cue_count;
+    long cue_said;              /* the last cue logged; -1: none */
+    double bar_until;           /* monotonic ms the bar shows to (or paused) */
+    int bar_said;               /* logged since it last showed */
+    uint8_t buttons;            /* the pointer's, as last seen */
 };
 
 /* ---- the sound ---- */
@@ -546,9 +570,228 @@ static int picture_of(const AVFrame *frame, struct vplay_picture *pic)
     return 1;
 }
 
+/* ---- what is laid over the film (k236-video-3) ---- */
+
+static taaj_fonts *fonts_of(struct player *p)
+{
+    if (!p->fonts && !p->fonts_failed) {
+        p->fonts = taaj_fonts_new(0);
+        p->fonts_failed = !p->fonts;
+        if (p->fonts)
+            taaj_fonts_load_family(p->fonts, TAAJ_FONT_SANS, TAAJ_FONT_SANS_DIR);
+    }
+    return p->fonts;
+}
+
+struct canvas {
+    uint32_t *pixels;
+    size_t stride;
+    uint32_t width, height;
+    const struct vplay_format *format;
+};
+
+/* A box of (r, g, b) at `alpha` over the canvas, clipped. */
+static void fill(const struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b,
+                 uint8_t alpha)
+{
+    int32_t x1 = x + w, y1 = y + h;
+    x = x < 0 ? 0 : x;
+    y = y < 0 ? 0 : y;
+    x1 = x1 > (int32_t)c->width ? (int32_t)c->width : x1;
+    y1 = y1 > (int32_t)c->height ? (int32_t)c->height : y1;
+    for (int32_t row = y; row < y1; row++) {
+        uint32_t *line = c->pixels + (size_t)row * c->stride;
+        for (int32_t col = x; col < x1; col++)
+            line[col] = vplay_blend(c->format, line[col], r, g, b, alpha);
+    }
+}
+
+/* `text` in white with a dark shadow a pixel down and right, its pen
+ * starting at (x, baseline), clipped to the canvas. */
+static void text_at(struct player *p, const struct canvas *c, int32_t x, int32_t baseline, const char *text,
+                    size_t length, int size)
+{
+    taaj_fonts *fonts = fonts_of(p);
+    if (!fonts)
+        return;
+    for (int pass = 0; pass < 2; pass++) {
+        int32_t pen = x + (pass ? 0 : 1), base = baseline + (pass ? 0 : 1);
+        uint8_t v = pass ? 255 : 0;
+        for (size_t at = 0; at < length;) {
+            taaj_glyph g;
+            at = taaj_font_next(fonts, TAAJ_FONT_SANS, size, text, length, at, &g);
+            for (uint32_t gy = 0; g.coverage && gy < g.height; gy++) {
+                int32_t py = base - g.top + (int32_t)gy;
+                if (py < 0 || py >= (int32_t)c->height)
+                    continue;
+                uint32_t *line = c->pixels + (size_t)py * c->stride;
+                for (uint32_t gx = 0; gx < g.width; gx++) {
+                    int32_t px = pen + g.left + (int32_t)gx;
+                    uint8_t alpha = g.coverage[gy * g.width + gx];
+                    if (px >= 0 && px < (int32_t)c->width && alpha)
+                        line[px] = vplay_blend(c->format, line[px], v, v, v, alpha);
+                }
+            }
+            pen += g.advance;
+        }
+    }
+}
+
+/* The bar's place: from x0, `width` pixels, its top at y. */
+static void bar_place(const struct player *p, uint32_t window_width, uint32_t window_height, int32_t *x0, uint32_t *width,
+                      int32_t *y)
+{
+    /* The time's room at the right: "h:mm:ss / h:mm:ss" at 14 px. */
+    uint32_t room = window_width >= 240 ? 130 : 0;
+    *x0 = VPLAY_BAR_MARGIN;
+    *width = window_width > 2 * VPLAY_BAR_MARGIN + room ? window_width - 2 * VPLAY_BAR_MARGIN - room : 0;
+    *y = (int32_t)window_height - VPLAY_BAR_MARGIN - VPLAY_BAR_HEIGHT;
+    (void)p;
+}
+
+static int bar_showing(const struct player *p)
+{
+    return p->paused || now_ms() < p->bar_until;
+}
+
+static void bar_draw(struct player *p, const struct canvas *c, double at)
+{
+    int32_t x0, y;
+    uint32_t width;
+    bar_place(p, c->width, c->height, &x0, &width, &y);
+    if (width == 0 || y < 0)
+        return;
+    uint32_t filled = vplay_bar_fill(at, p->duration_ms, width);
+    fill(c, x0 - 2, y - 2, (int32_t)width + 4, VPLAY_BAR_HEIGHT + 4, 0, 0, 0, 120);
+    fill(c, x0, y, (int32_t)filled, VPLAY_BAR_HEIGHT, 255, 255, 255, 230);
+    fill(c, x0 + (int32_t)filled, y, (int32_t)(width - filled), VPLAY_BAR_HEIGHT, 255, 255, 255, 70);
+    char now[16], all[16], text[40];
+    vplay_time_text(at, now);
+    vplay_time_text(p->duration_ms, all);
+    int n = snprintf(text, sizeof text, "%s / %s", now, p->duration_ms > 0 ? all : "?");
+    if (c->width >= 240)
+        text_at(p, c, x0 + (int32_t)width + 10, y + VPLAY_BAR_HEIGHT + 1, text, (size_t)n, 14);
+    if (!p->bar_said) {
+        printf("[vplay] %s: the bar shown at %s of %s (%u of %u pixels)\n", name, now, p->duration_ms > 0 ? all : "?",
+               filled, width);
+        p->bar_said = 1;
+    }
+}
+
+/* The cue showing at film time `at`, its lines wrapped to the window and
+ * stacked above the window's foot (above the bar when it shows). */
+static void subtitle_draw(struct player *p, const struct canvas *c, double at, int bar)
+{
+    long k = vplay_srt_at(p->cues, p->cue_count, at);
+    if (k < 0)
+        return;
+    const struct vplay_cue *cue = &p->cues[k];
+    char clean[1024];
+    size_t length = cue->length < sizeof clean ? cue->length : sizeof clean;
+    length = vplay_srt_clean(p->srt + cue->at, length, clean);
+    if (k != p->cue_said) {
+        size_t first = 0;
+        while (first < length && clean[first] != '\n')
+            first++;
+        printf("[vplay] %s: subtitle %ld shown at %.0f ms: %.*s\n", name, k + 1, at, (int)first, clean);
+        p->cue_said = k;
+    }
+    taaj_fonts *fonts = fonts_of(p);
+    if (!fonts)
+        return;
+    int size = (int)(c->height / 16);
+    size = size < 12 ? 12 : size > 40 ? 40 : size;
+    int most = (int)c->width * 9 / 10;
+    /* The lines, each cue line split to fit `most`. */
+    size_t starts[CUE_LINES_MAX], lengths[CUE_LINES_MAX];
+    int widths[CUE_LINES_MAX], lines = 0;
+    for (size_t i = 0; i < length && lines < CUE_LINES_MAX;) {
+        size_t e = i;
+        while (e < length && clean[e] != '\n')
+            e++;
+        size_t from = i;
+        while (from < e && lines < CUE_LINES_MAX) {
+            int w;
+            size_t cut = taaj_font_split(fonts, TAAJ_FONT_SANS, size, clean + from, e - from, most, &w);
+            if (cut == 0)
+                cut = e - from;
+            starts[lines] = from;
+            lengths[lines] = cut;
+            widths[lines] = w;
+            lines++;
+            from += cut;
+            while (from < e && clean[from] == ' ')
+                from++;
+        }
+        i = e + 1;
+    }
+    int line_height = size * 5 / 4;
+    int32_t bottom = (int32_t)c->height - (bar ? VPLAY_BAR_REACH + 6 : 12);
+    for (int l = 0; l < lines; l++) {
+        int32_t baseline = bottom - (lines - 1 - l) * line_height - size / 4;
+        int32_t x = ((int32_t)c->width - widths[l]) / 2;
+        text_at(p, c, x < 0 ? 0 : x, baseline, clean + starts[l], lengths[l], size);
+    }
+}
+
+/* What lies over the film: its subtitle at `at`, and the bar if it shows
+ * (then logged once a showing). */
+static void overlay(struct player *p, uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, double at)
+{
+    struct canvas c = { pixels, stride, width, height, &p->pixel };
+    int bar = bar_showing(p);
+    if (!bar)
+        p->bar_said = 0;
+    if (p->cue_count)
+        subtitle_draw(p, &c, at, bar);
+    if (bar)
+        bar_draw(p, &c, at);
+}
+
+/* A subtitle file read: `path`, or (NULL) the film's own name with .srt
+ * for its extension, if there is one. */
+static void subtitles_open(struct player *p, const char *film, const char *path)
+{
+    char guess[1024];
+    if (!path) {
+        const char *dot = strrchr(film, '.');
+        const char *slash = strrchr(film, '/');
+        size_t stem = dot && (!slash || dot > slash) ? (size_t)(dot - film) : strlen(film);
+        if (stem + 5 > sizeof guess)
+            return;
+        memcpy(guess, film, stem);
+        memcpy(guess + stem, ".srt", 5);
+        path = guess;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (path != guess)
+            printf("[vplay] %s: no subtitles: %s: %s\n", name, path, strerror(errno));
+        return;
+    }
+    p->srt = malloc(SRT_BYTES_MAX);
+    size_t length = p->srt ? fread(p->srt, 1, SRT_BYTES_MAX, f) : 0;
+    int whole = p->srt && feof(f);
+    fclose(f);
+    if (!whole) {
+        printf("[vplay] %s: no subtitles: %s is larger than %d bytes\n", name, path, SRT_BYTES_MAX);
+        free(p->srt);
+        p->srt = NULL;
+        return;
+    }
+    /* A cue takes 25 bytes at the least ("0:00:00,0 --> 0:00:00,0" and a
+     * line of text). */
+    size_t most = length / 25 + 1;
+    p->cues = malloc(most * sizeof *p->cues);
+    if (p->cues)
+        p->cue_count = vplay_srt_parse(p->srt, length, p->cues, most);
+    const char *base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    printf("[vplay] %s: subtitles: %zu cue(s) from %s\n", name, p->cue_count, base);
+}
+
 /* `frame` (or, NULL, black) drawn in the window as large as fits, black
  * bars around it. 0 if there was nothing to draw it in. */
-static int draw(struct player *p, const AVFrame *frame)
+static int draw(struct player *p, const AVFrame *frame, double at)
 {
     struct vplay_picture pic;
     if (frame && !picture_of(frame, &pic))
@@ -578,6 +821,7 @@ static int draw(struct player *p, const AVFrame *frame)
     }
     if (frame)
         vplay_draw(&pic, pixels, stride, x, y, fw, fh, &p->pixel);
+    overlay(p, pixels, stride, w, h, at);
     taaj_window_damage(p->window, 0, 0, w, h);
     return 1;
 }
@@ -723,6 +967,7 @@ static void seek_to(struct player *p, double target, int exact)
     }
     if (!exact) {
         p->sought = 1;
+        p->bar_until = now_ms() + VPLAY_BAR_SHOW_MS;
         printf("[vplay] %s: to %.0f ms\n", name, target);
     }
 }
@@ -828,6 +1073,9 @@ static void pause_or_play(struct player *p)
         } else {
             printf("[vplay] %s: paused at %.0f ms\n", name, p->paused_position);
         }
+        /* The bar, while paused, and the subtitle of the paused time. */
+        p->bar_said = 0;
+        draw(p, p->last->data[0] ? p->last : NULL, p->paused_position);
         return;
     }
     if (p->has_sound && p->sound_kept) {
@@ -858,7 +1106,28 @@ static void resize(struct player *p, uint32_t width, uint32_t height)
     uint32_t x, y, fw, fh;
     vplay_place(p->film_width, p->film_height, width, height, &x, &y, &fw, &fh);
     printf("[vplay] %s: the window resized to %ux%u: the film drawn at %ux%u\n", name, width, height, fw, fh);
-    draw(p, p->last->data[0] ? p->last : NULL);
+    draw(p, p->last->data[0] ? p->last : NULL, p->last_pts);
+}
+
+/* The pointer moved: the bar shows; a left click on it (or just above)
+ * goes to that share of the film. */
+static void pointer(struct player *p, int32_t x, int32_t y, uint8_t buttons)
+{
+    int pressed = (buttons & 1) && !(p->buttons & 1);
+    p->buttons = buttons;
+    int was = bar_showing(p);
+    p->bar_until = now_ms() + VPLAY_BAR_SHOW_MS;
+    int32_t x0, top;
+    uint32_t width;
+    bar_place(p, p->width, p->height, &x0, &width, &top);
+    if (pressed && !p->paused && y >= (int32_t)p->height - VPLAY_BAR_REACH && x >= x0 - VPLAY_BAR_MARGIN
+        && x < x0 + (int32_t)width + VPLAY_BAR_MARGIN) {
+        double target = vplay_bar_seek(x - x0, width, p->duration_ms);
+        if (target >= 0)
+            seek_to(p, target, 0);
+    } else if (!was && p->paused) {
+        draw(p, p->last->data[0] ? p->last : NULL, p->paused_position);
+    }
 }
 
 /* The window's events, waiting up to `ms` (0: only looks). */
@@ -877,6 +1146,7 @@ static void events(struct player *p, int ms)
             p->stopped = 1;
             break;
         case TAAJ_WINDOW_KEY:
+            p->bar_until = now_ms() + VPLAY_BAR_SHOW_MS;
             if (length == 1 && key[0] == 0x1b)
                 p->stopped = 1;
             else if (length == 1 && key[0] == ' ')
@@ -890,11 +1160,14 @@ static void events(struct player *p, int ms)
                     seek_to(p, target, 0);
             }
             break;
+        case TAAJ_WINDOW_POINTER:
+            pointer(p, event.u.pointer.x, event.u.pointer.y, event.u.pointer.buttons);
+            break;
         case TAAJ_WINDOW_RESIZE:
             resize(p, event.u.resize.width, event.u.resize.height);
             break;
         case TAAJ_WINDOW_REDRAW:
-            draw(p, p->last->data[0] ? p->last : NULL);
+            draw(p, p->last->data[0] ? p->last : NULL, p->last_pts);
             break;
         default:
             break;
@@ -965,7 +1238,7 @@ static void present(struct player *p, AVFrame *frame)
     default:
         break;
     }
-    if (draw(p, frame)) {
+    if (draw(p, frame, pts)) {
         double now = now_ms();
         if (p->first && !p->has_sound)
             p->wall_start = now - pts;
@@ -1136,22 +1409,24 @@ static void check(struct player *p)
 
 int main(int argc, char **argv)
 {
-    struct player p = { .stream = -1, .wall_start = -1, .first = 1, .skip_until = -1e300};
+    struct player p = { .stream = -1, .wall_start = -1, .first = 1, .skip_until = -1e300, .cue_said = -1 };
     int threads = 0, option;
+    const char *subtitles = NULL;
     /* A line at a time: the tests wait for lines while it plays. */
     setvbuf(stdout, NULL, _IOLBF, 0);
-    while ((option = getopt(argc, argv, "cqt:")) != -1) {
+    while ((option = getopt(argc, argv, "cqs:t:")) != -1) {
         switch (option) {
         case 'c': p.check = 1; break;
         case 'q': p.quiet = 1; break;
+        case 's': subtitles = optarg; break;
         case 't': threads = atoi(optarg); break;
         default:
-            fprintf(stderr, "usage: vplay [-c [-q]] [-t THREADS] FILE\n");
+            fprintf(stderr, "usage: vplay [-c [-q]] [-s SUBTITLES.srt] [-t THREADS] FILE\n");
             return 2;
         }
     }
     if (optind + 1 != argc || threads < 0 || threads > 16) {
-        fprintf(stderr, "usage: vplay [-c [-q]] [-t THREADS] FILE\n");
+        fprintf(stderr, "usage: vplay [-c [-q]] [-s SUBTITLES.srt] [-t THREADS] FILE\n");
         return 2;
     }
     const char *path = argv[optind];
@@ -1236,6 +1511,7 @@ int main(int argc, char **argv)
         taaj_window_format(p.window, &f);
         p.pixel = (struct vplay_format){ f.red_size, f.red_shift, f.green_size, f.green_shift, f.blue_size, f.blue_shift };
         printf("[vplay] %s: a window of %ux%u\n", name, p.width, p.height);
+        subtitles_open(&p, path, subtitles);
         p.has_sound = sound && sound_start(&p);
         play(&p);
         if (p.sound.threaded) {
@@ -1262,6 +1538,9 @@ int main(int argc, char **argv)
     av_free(p.sound.md5);
     free(p.sound.ring);
     free(p.sound.history);
+    free(p.srt);
+    free(p.cues);
+    taaj_fonts_free(p.fonts);
     free(p.sound.convert);
     free(p.sound.pending);
     return p.broken ? 1 : 0;
