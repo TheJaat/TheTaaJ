@@ -136,7 +136,7 @@ const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
-use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN};
+use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU};
 
 /// The program images the shell's starts have read (images-1): a
 /// command typed again is not read again (taaj::images).
@@ -303,7 +303,7 @@ const HELP: &[(&str, &str)] = &[
     ("& jobs fg bg kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background (+ the current, - the previous)\nfg [JOB]   continue JOB (the current one) in the foreground\nbg [JOB]   continue the stopped JOB in the background\nkill JOB   end JOB, stopped or not\nwait   wait for them all - not the stopped ones (Ctrl+C: stop waiting)\n  JOB: N, %N, %%, %-, %NAME (its line starts so), %?TEXT (has TEXT)\nCtrl+Z stops the foreground job and gives the prompt back: fg or bg\n  continue it, kill ends it\n"),
     ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
     ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
-    ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\n"),
+    ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\nstty tostop   a background job that writes here is stopped until fg\n  (stty -tostop: its output shows, as at first; stty: which)\n"),
     ("terminal", "terminal   another terminal, in a window, with a shell of its own\n"),
     ("exit", "exit   end this shell, in a terminal opened by `terminal`\n"),
     ("source", "source FILE   run FILE's lines as commands; stop at one that fails\n"),
@@ -388,6 +388,12 @@ struct Shell {
     /// as one program would. None between lines, or if it could not be
     /// made (the programs then start in a group each, as init gives).
     job_group: Cell<Option<Handle>>,
+    /// `stty tostop` (K45's SIGTTOU, k45-k253-1): a job in the background
+    /// that writes to the terminal is stopped, `stopped (wants output)`,
+    /// until `fg`. Off at first, as on Unix: background output shows.
+    /// The shell keeps it, for it owns the jobs - every program it
+    /// starts, and every job's, is told (abi::job_terminal's word).
+    tostop: Cell<bool>,
     /// Whether the line being run has failed: a program that ended with
     /// a code other than 0 (or was killed), a command that is not
     /// there, a directory `cd` could not go to. Cleared as each line
@@ -582,9 +588,31 @@ impl Job {
 
     /// How its stop is said: "stopped (wants input)" when the shell
     /// stopped it for asking for the keyboard in the background
-    /// (SIGTTIN, K45) - bash's "Stopped (tty input)" - "stopped" else.
+    /// (SIGTTIN, K45) - bash's "Stopped (tty input)" - "stopped (wants
+    /// output)" when it wrote to the terminal from the background under
+    /// `stty tostop` (SIGTTOU, k45-k253-1: bash's "Stopped (tty
+    /// output)"), "stopped" else.
     fn stopped_as(&self) -> &'static str {
-        if self.stop_signal() == SIGTTIN { "stopped (wants input)" } else { "stopped" }
+        match self.stop_signal() {
+            SIGTTIN => "stopped (wants input)",
+            SIGTTOU => "stopped (wants output)",
+            _ => "stopped",
+        }
+    }
+
+    /// Tells each of its programs still there where it is now (K45's
+    /// SIGTTOU, k45-k253-1): behind unless it is the foreground job (0),
+    /// and whether `stty tostop` is on - the word the kernel's
+    /// JOB_TERMINAL decides by when a program writes to the terminal or
+    /// changes its settings. Before a continue: `fg` tells it it is in
+    /// front first, so that the write it was stopped in goes on.
+    fn tell_place(&self, tostop: bool) {
+        let word = (if self.number != 0 { abi::job_terminal::BACKGROUND } else { 0 }) | (if tostop { abi::job_terminal::TOSTOP } else { 0 });
+        for (n, &process) in self.processes.iter().enumerate() {
+            if self.codes[n].is_none() {
+                let _ = taaj::job_terminal_set(process, word);
+            }
+        }
     }
 
     /// The signal that stopped it: the first stopped program's.
@@ -1441,7 +1469,9 @@ impl Shell {
                     Ok(count @ 1..=RAW_KEYS_MAX) => self.raw_keys(count),
                     _ => say!(self, "usage: stty raw N (1 to {RAW_KEYS_MAX} keys)\n"),
                 },
-                _ => self.write(b"usage: stty size, stty raw N\n"),
+                [word] if word == "tostop" || word == "-tostop" => self.set_tostop(word == "tostop"),
+                [] => say!(self, "{}\n", if self.tostop.get() { "tostop" } else { "-tostop" }),
+                _ => self.write(b"usage: stty size, stty raw N, stty tostop, stty -tostop\n"),
             },
             "mem" => self.mem(),
             "ps" => self.ps(),
@@ -1865,6 +1895,20 @@ impl Shell {
                 None
             }
         }
+    }
+
+    /// `stty tostop` and `stty -tostop` (K45's SIGTTOU, k45-k253-1):
+    /// on, a background job that writes to the terminal is stopped -
+    /// told `[N]+ stopped (wants output)` - until `fg` brings it in
+    /// front, where its write goes on. Every job is told at once (its
+    /// programs' words), and every program started from here on at its
+    /// start.
+    fn set_tostop(&self, on: bool) {
+        self.tostop.set(on);
+        for job in self.jobs.borrow().iter() {
+            job.tell_place(on);
+        }
+        println!("[shell] stty: tostop {} (K45)", if on { "on" } else { "off" });
     }
 
     /// `stty raw N`: the terminal asked for every key as it comes, with
@@ -3010,6 +3054,20 @@ impl Shell {
         if keyboard && stdin.is_some() {
             flags |= abi::startup::KEYBOARD as u16;
         }
+        // Its place at the terminal from its first instruction (K45's
+        // SIGTTOU, k45-k253-1): behind for a line run with `&`, and
+        // whether `stty tostop` is on - the kernel sets its word from
+        // these at its start, before it could write a line. Not for a
+        // terminal or a shell of a terminal of its own: no job of this
+        // terminal's.
+        if !matches!(grant, Grant::Terminal | Grant::Shell) {
+            if self.redirection.try_borrow().is_ok_and(|redirection| redirection.background) {
+                flags |= abi::startup::BACKGROUND as u16;
+            }
+            if self.tostop.get() {
+                flags |= abi::startup::TOSTOP as u16;
+            }
+        }
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
         let offered = [
@@ -3193,6 +3251,9 @@ impl Shell {
             job.text = job.names.join(" | ");
         }
         job.told_stopped = true;
+        // Behind now (K45's SIGTTOU): continued from elsewhere, or by `bg`,
+        // it is a background job's write that `stty tostop` stops.
+        job.tell_place(self.tostop.get());
         let signal = job.stop_signal();
         println!("[shell] job {number} stopped by {} (K45), in the background", abi::signal::name(signal));
         tell!(self, "[{number}]+ stopped  {}\n", job.text);
@@ -3787,6 +3848,9 @@ impl Shell {
             };
             job.number = 0;
             let stopped = job.is_stopped();
+            // In front before it is continued (K45's SIGTTOU): a program
+            // stopped in a write asks again once continued, and goes on.
+            job.tell_place(self.tostop.get());
             // Continued before it is waited for: SIGCONT, after which
             // the kernel's continue is news this wait takes.
             job.resume();
@@ -3855,6 +3919,10 @@ impl Shell {
                 drop(jobs);
                 return say!(self, "bg: {}\n", lineedit::jobs::describe(lineedit::jobs::Problem::NoSuch));
             };
+            // Behind (K45's SIGTTOU): a program stopped in a write under
+            // `stty tostop` asks again once continued, and is stopped
+            // again - as a Unix job is when its write is tried again.
+            job.tell_place(self.tostop.get());
             job.resume();
             // Stopped while it waited for the keyboard (Ctrl+Z on `cat`):
             // its question is still asked, and asked again of nobody - in
@@ -5052,7 +5120,10 @@ impl Shell {
         let mut jobs = self.jobs.borrow_mut();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], stopped: alloc::vec![None], told_stopped: false, output: None, sink: None, feed: None, failed: None });
+        let job = Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], stopped: alloc::vec![None], told_stopped: false, output: None, sink: None, feed: None, failed: None };
+        // A job behind, as one started with `&` (K45's SIGTTOU).
+        job.tell_place(self.tostop.get());
+        jobs.push(job);
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
@@ -5194,6 +5265,7 @@ fn main() -> i64 {
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
         job_group: Cell::new(None),
+        tostop: Cell::new(false),
         status: Cell::new(0),
         timings: RefCell::new(Vec::new()),
         copies: Cell::new(0),

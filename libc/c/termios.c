@@ -11,6 +11,7 @@
 /* libc/src/terminal.rs. The mode's bits are abi::display::MODE_*. */
 int __taaj_tty_mode(int fd, int mode);
 int __taaj_tty_size(int fd, unsigned short *rows, unsigned short *columns);
+int __taaj_tty_tostop(void);
 
 #define MODE_CANONICAL 1
 #define MODE_ECHO 2
@@ -68,6 +69,14 @@ int tcgetattr(int fd, struct termios *t)
         kept_set = 1;
     }
     *t = kept;
+    /* TOSTOP is the shell's (K45, k45-k253-1): `stty tostop` at the
+     * keyboard's shell, which owns the jobs and tells each of its
+     * programs (abi::job_terminal's word) - read as it is now. A program
+     * cannot set it for the jobs beside it: what it sets is kept in its
+     * copy, and the shell's says. */
+    t->c_lflag &= ~TOSTOP;
+    if (__taaj_tty_tostop())
+        t->c_lflag |= TOSTOP;
     return 0;
 }
 

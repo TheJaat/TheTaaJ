@@ -4155,8 +4155,22 @@ fn serve_request(launcher: Handle, requests: Handle) {
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
-        // after the descriptors'.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | u64::from(abi::init::SHELL)) == 0
+        // after the descriptors'. BACKGROUND and TOSTOP (K45's SIGTTOU,
+        // k45-k253-1): where the shell's job is, passed on to the kernel
+        // as they are, which sets the program's terminal word from them
+        // before its first instruction - no handle, no right.
+        flags
+            & !(STDOUT
+                | SERVICES
+                | STDIN
+                | STDERR
+                | KEYBOARD
+                | SCREEN
+                | abi::startup::GROUP
+                | abi::startup::BACKGROUND
+                | abi::startup::TOSTOP
+                | u64::from(abi::init::SHELL))
+            == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
