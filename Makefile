@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-s390x s390x-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-mips64el mips64el-test kernel-sparc64 sparc64-test cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-s390x s390x-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3655,50 +3655,77 @@ else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
 
-# s390x (K172, k172-2): the sixth CPU's kernel, the first big-endian
-# one - the SCLP's console, interruptions through the lowcore, its own
-# five-level tables, the clock comparator, threads, on one CPU, and the
-# first programs (user-s390x's, built in, as RISC-V's). k172-3: the
-# channel subsystem's devices (a virtio disk driven by blk over
-# virtio-ccw), and init with the shell on the SCLP's console - its
-# fourth boot, typed at, with a TaajFS disk holding `welcome` (a line
-# for the shell's `source`). k172-4: that disk is s390x-disk, the test
-# disk with every program and the C programs built for s390x.
-# Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
-# Rust ships no ready-built library for
-# s390x-unknown-none-softfloat, so core and alloc are built from the
-# pinned toolchain's rust-src (build-std; RUSTC_BOOTSTRAP=1, as user64's
-# hard-float target). QEMU's `-kernel` takes the ELF file itself
-# (hw/s390x/ipl.c). qemu-system-s390x is Ubuntu's qemu-system-s390x
-# package; QEMU_S390X names another binary.
-KERNEL_S390X_TARGET = s390x-unknown-none-softfloat
-KERNEL_S390X_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_S390X_TARGET)/release/kernel64
-QEMU_S390X         ?= qemu-system-s390x
-HAVE_S390X         := $(shell command -v $(QEMU_S390X) >/dev/null && echo yes)
+# MIPS64 little-endian (K173, k173-3): the seventh CPU's kernel -
+# exceptions, the XTLB refill over its own page tables, CP0's timer,
+# threads, on QEMU's Malta with a 48-bit core (Loongson-3A1000); since
+# k173-4 the i8259 pair, and init, the services and the shell on the
+# serial line (mips64el-test's init boot types a command at it).
+# Asked for by name only (kernel-mips64el, mips64el-test), as LoongArch's.
+# Rust has no bare-metal MIPS target ready-built, so the kernel's target
+# is its own JSON (kernel/kernel64/mips64el-unknown-none-softfloat.json),
+# with core, alloc and compiler_builtins from the pinned toolchain's
+# rust-src (build-std, RUSTC_BOOTSTRAP=1 as for user/). QEMU's `-kernel`
+# takes the ELF file itself. qemu-system-mips64el is Debian's
+# qemu-system-mips: on PATH, or unpacked in ~/opt/qemu-misc.
+KERNEL_MIPS64EL_TARGET = mips64el-unknown-none-softfloat
+KERNEL_MIPS64EL_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_MIPS64EL_TARGET)/release/kernel64
+QEMU_MIPS64EL         ?= $(shell command -v qemu-system-mips64el || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-mips64el 2>/dev/null)
 
-kernel-s390x: PATH := $(SYSTEM_PATH)
-kernel-s390x: user-s390x
-	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
-	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+# The kernel embeds every program (programs.rs: init, the services and
+# the shell since k173-4), from user-mips64el's target directory: built
+# first, the same list as user-mips64el's.
+KERNEL_MIPS64EL_BINS = $(USER_MIPS64EL_BINS)
+kernel-mips64el: PATH := $(SYSTEM_PATH)
+kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
+	cd user && $(MIPS64EL_CARGO) build --release --target ../targets/$(USER_MIPS64EL_TARGET).json $(addprefix --bin ,$(KERNEL_MIPS64EL_BINS))
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_MIPS64EL_TARGET).json -Zjson-target-spec \
+	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_MIPS64EL_ELF)
 
-# s390x's disk (k172-4): the test disk, as RISC-V's (make-test-disk-from)
-# - every program a package, built for s390x, the C programs with
-# cprogs-s390x's libc - but the debugger (debug), which is not built
-# for s390x yet. The init boot of s390x-test runs on it: ls, cat and a
-# C program from /bin.
-S390X_USER_BIN     = user/target/s390x-cc/$(USER_S390X_TARGET)/release
-S390X_INIT_DISK    = $(BUILD_DIR)/s390x/taaj-disk.img
-s390x-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
-s390x-disk: user-s390x cprogs-s390x tfstool-rs
-	@mkdir -p $(BUILD_DIR)/s390x
-	$(call make-test-disk-from,$(S390X_INIT_DISK),$(S390X_USER_BIN),$(C_S390X_BIN))
-	@echo "s390x-disk: $(S390X_INIT_DISK)"
-
-s390x-test: kernel-s390x s390x-disk
-ifeq ($(HAVE_S390X),yes)
-	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x $(S390X_INIT_DISK)
+# The init boot's disk (k173-5): on Malta's PCI bus, behind the
+# GT-64120, a virtio-blk-pci disk - since k173-7 the test disk,
+# mips64el-disk (below): the shell runs C programs from it.
+mips64el-test: kernel-mips64el mips64el-disk
+ifneq ($(QEMU_MIPS64EL),)
+	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_DISK)
 else
-	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
+	@echo "qemu-system-mips64el not found: the MIPS64 kernel was built, its boots are not run (sudo apt install qemu-system-mips)"
+endif
+
+# SPARC64 (K173, k173-4): the eighth CPU's kernel, first step - the trap
+# table and the register windows' spill and fill, the TLB miss handler
+# over its own page tables (8 KiB pages), %tick as the timer, threads, on
+# QEMU's sun4u under OpenBIOS; since k173-5 programs (the user checks,
+# IPC, files, kill); then off.
+# Asked for by name only (kernel-sparc64, sparc64-test), as MIPS's: its
+# own target JSON (kernel/kernel64/sparc64-unknown-none.json), build-std.
+# QEMU's sun4u `-kernel` takes a raw image, loaded at 0x404000: the ELF
+# file made flat (llvm-objcopy). qemu-system-sparc64 is Debian's
+# qemu-system-sparc: on PATH, or unpacked in ~/opt/qemu-misc.
+KERNEL_SPARC64_TARGET = sparc64-unknown-none
+KERNEL_SPARC64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_SPARC64_TARGET)/release/kernel64
+KERNEL_SPARC64_IMAGE  = $(BUILD_DIR)/sparc64/kernel.bin
+QEMU_SPARC64         ?= $(shell command -v qemu-system-sparc64 || ls $(HOME)/opt/qemu-misc/usr/bin/qemu-system-sparc64 2>/dev/null)
+
+# k173-5: programs - the kernel embeds every one user-sparc64 builds
+# (programs.rs), so they are built first, the same list.
+kernel-sparc64: PATH := $(SYSTEM_PATH)
+kernel-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
+	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_SPARC64_TARGET).json -Zjson-target-spec \
+	    -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_SPARC64_ELF)
+	@mkdir -p $(dir $(KERNEL_SPARC64_IMAGE))
+	$(LLVM_OBJCOPY) -O binary $(KERNEL_SPARC64_ELF) $(KERNEL_SPARC64_IMAGE)
+
+# The init boot's disk (k173-6): a virtio-blk-pci disk in the Sabre
+# bridge's bus B - since k173-7 the test disk, sparc64-disk (below), as
+# MIPS64's.
+sparc64-test: kernel-sparc64 sparc64-disk
+ifneq ($(QEMU_SPARC64),)
+	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64 $(SPARC64_DISK)
+else
+	@echo "qemu-system-sparc64 not found: the SPARC64 kernel was built, its boots are not run (sudo apt install qemu-system-sparc)"
 endif
 
 # K175 (k175-1): the 32-bit build's first step - what can be checked
@@ -3818,6 +3845,53 @@ else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
 endif
 
+# s390x (K172, k172-2): the sixth CPU's kernel, the first big-endian
+# one - the SCLP's console, interruptions through the lowcore, its own
+# five-level tables, the clock comparator, threads, on one CPU, and the
+# first programs (user-s390x's, built in, as RISC-V's). k172-3: the
+# channel subsystem's devices (a virtio disk driven by blk over
+# virtio-ccw), and init with the shell on the SCLP's console - its
+# fourth boot, typed at, with a TaajFS disk holding `welcome` (a line
+# for the shell's `source`). k172-4: that disk is s390x-disk, the test
+# disk with every program and the C programs built for s390x.
+# Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
+# Rust ships no ready-built library for
+# s390x-unknown-none-softfloat, so core and alloc are built from the
+# pinned toolchain's rust-src (build-std; RUSTC_BOOTSTRAP=1, as user64's
+# hard-float target). QEMU's `-kernel` takes the ELF file itself
+# (hw/s390x/ipl.c). qemu-system-s390x is Ubuntu's qemu-system-s390x
+# package (on PATH, or unpacked in ~/opt/qemu-s390x); QEMU_S390X names
+# another binary.
+KERNEL_S390X_TARGET = s390x-unknown-none-softfloat
+KERNEL_S390X_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_S390X_TARGET)/release/kernel64
+QEMU_S390X         ?= $(shell command -v qemu-system-s390x || ls $(HOME)/opt/qemu-s390x/usr/bin/qemu-system-s390x 2>/dev/null || echo qemu-system-s390x)
+HAVE_S390X         := $(shell command -v $(QEMU_S390X) >/dev/null && echo yes)
+
+kernel-s390x: PATH := $(SYSTEM_PATH)
+kernel-s390x: user-s390x
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
+	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+
+# s390x's disk (k172-4): the test disk, as RISC-V's (make-test-disk-from)
+# - every program a package, built for s390x, the C programs with
+# cprogs-s390x's libc - but the debugger (debug), which is not built
+# for s390x yet. The init boot of s390x-test runs on it: ls, cat and a
+# C program from /bin.
+S390X_USER_BIN     = user/target/s390x-cc/$(USER_S390X_TARGET)/release
+S390X_INIT_DISK    = $(BUILD_DIR)/s390x/taaj-disk.img
+s390x-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+s390x-disk: user-s390x cprogs-s390x tfstool-rs
+	@mkdir -p $(BUILD_DIR)/s390x
+	$(call make-test-disk-from,$(S390X_INIT_DISK),$(S390X_USER_BIN),$(C_S390X_BIN))
+	@echo "s390x-disk: $(S390X_INIT_DISK)"
+
+s390x-test: kernel-s390x s390x-disk
+ifeq ($(HAVE_S390X),yes)
+	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x $(S390X_INIT_DISK)
+else
+	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
+endif
+
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
 # for a fifth CPU, built and not run - no kernel boots on it yet.
 # Rust has no bare-metal PowerPC64 target ready-built (and none is
@@ -3923,6 +3997,98 @@ SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
 user-sparc64: PATH := $(SYSTEM_PATH)
 user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+
+# MIPS64's and SPARC64's C library and C programs (K173, k173-7), as
+# s390x's (k172-4): libc's Rust half built for each CPU's programs'
+# target, its C half by the system's clang with the same flags as
+# crypto's C (tools/crypto-c.sh) - long double IEEE's 128 bits in
+# software on both (LIBM_LD128: little-endian on MIPS64's n64,
+# big-endian on SPARC64) - and every C program linked against it.
+# MIPS64's are static PIEs, as its Rust programs, with user-mips.ld's
+# GOT section before user.ld; SPARC64's are linked at user.ld's 4 MiB
+# (lld makes no SPARC PIE), as its Rust programs. clang has no strict
+# FP exception behaviour for either CPU (LIBC_PART_FLAGS asks for it,
+# and libm's fma.c for FENV_ACCESS): it warns and compiles as it would
+# without, which is allowed once here rather than failing the build -
+# the order of the FP operations and fenv's calls is the optimiser's.
+C_MIPS64EL_BIN      = $(BUILD_DIR)/c-mips64el
+LIBC_MIPS64EL_RUST  = $(LIBC_DIR)/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/libc.a
+TAAJ_MIPS64EL_CFLAGS = --target=mips64el-unknown-none-elf -mabi=64 -march=mips64r2 -mxgot \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_MIPS64EL_LDFLAGS = -T user/user-mips.ld $(TAAJ_A64_LDFLAGS)
+C_SPARC64_BIN       = $(BUILD_DIR)/c-sparc64
+LIBC_SPARC64_RUST   = $(LIBC_DIR)/target/sparc64-cc/$(USER_SPARC64_TARGET)/release/libc.a
+TAAJ_SPARC64_CFLAGS = --target=sparcv9-unknown-none-elf -mcmodel=medlow \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fno-pie \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_SPARC64_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) -z text -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
+
+# cprogs-for KIND CARGO TARGET BIN RUSTLIB CFLAGS LDFLAGS: the recipe.
+define cprogs-for
+	cd $(LIBC_DIR) && $(2) build --release --target ../targets/$(3).json
+	@mkdir -p $(4)
+	@if $(call libc-stale,$(4)/libc.a,$(5)); then \
+	    mkdir -p $(4)/lib/libm/ld128 $(4)/lib/musl && \
+	    for part in $(LIBC_C_A64); do \
+	        clang $(6) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(4)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(5) $(4)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(4)/libc.a.new && \
+	    ar rs $(4)/libc.a.new $(addprefix $(4)/lib/,$(addsuffix .o,$(LIBC_C_A64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(4)/libc.a.new && \
+	    { $(call replace-if-changed,$(4)/libc.a); }; \
+	else echo "  libc.a ($(1)) is up to date"; fi
+	@for program in $(C_A64_PROGRAMS); do \
+	    echo "  CC      $$program.c ($(1))"; \
+	    clang $(6) -c $(LIBC_DIR)/programs/$$program.c -o $(4)/$$program.o || exit 1; \
+	    ld.lld $(7) $(4)/$$program.o $(4)/libc.a -o $(4)/$$program || exit 1; \
+	done
+endef
+
+cprogs-mips64el: PATH := $(SYSTEM_PATH)
+cprogs-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,mips64el,$(MIPS64EL_CARGO),$(USER_MIPS64EL_TARGET),$(C_MIPS64EL_BIN),$(LIBC_MIPS64EL_RUST),$(TAAJ_MIPS64EL_CFLAGS),$(TAAJ_MIPS64EL_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for MIPS64 (sudo apt install clang lld)"
+endif
+
+cprogs-sparc64: PATH := $(SYSTEM_PATH)
+cprogs-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,sparc64,$(SPARC64_CARGO),$(USER_SPARC64_TARGET),$(C_SPARC64_BIN),$(LIBC_SPARC64_RUST),$(TAAJ_SPARC64_CFLAGS),$(TAAJ_SPARC64_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for SPARC64 (sudo apt install clang lld)"
+endif
+
+# The test disks (k173-7), as s390x's (make-test-disk-from): every
+# program a package, built for the CPU, the C programs with its libc -
+# but the debugger's two, not built for either - and, as k173-5/-6's
+# disks had, bin/diskhello (hello, which exits 42) put unsigned. 64 MiB,
+# twice the PC's: MIPS64's and SPARC64's code is bigger, and the PC's
+# 32 MiB ran out at wifi.
+MIPS64EL_DISK_BLOCKS = 16384
+SPARC64_DISK_BLOCKS  = 16384
+MIPS64EL_USER_BIN = user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release
+MIPS64EL_DISK     = $(BUILD_DIR)/mips64el/taaj-disk.img
+mips64el-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+mips64el-disk: user-mips64el cprogs-mips64el tfstool-rs
+	@mkdir -p $(BUILD_DIR)/mips64el
+	$(call make-test-disk-from,$(MIPS64EL_DISK),$(MIPS64EL_USER_BIN),$(C_MIPS64EL_BIN),$(MIPS64EL_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(MIPS64EL_DISK) bin/diskhello $(MIPS64EL_USER_BIN)/hello > /dev/null
+	@echo "mips64el-disk: $(MIPS64EL_DISK)"
+
+SPARC64_USER_BIN = user/target/sparc64-cc/$(USER_SPARC64_TARGET)/release
+SPARC64_DISK     = $(BUILD_DIR)/sparc64/taaj-disk.img
+sparc64-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+sparc64-disk: user-sparc64 cprogs-sparc64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/sparc64
+	$(call make-test-disk-from,$(SPARC64_DISK),$(SPARC64_USER_BIN),$(C_SPARC64_BIN),$(SPARC64_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(SPARC64_DISK) bin/diskhello $(SPARC64_USER_BIN)/hello > /dev/null
+	@echo "sparc64-disk: $(SPARC64_DISK)"
 
 # K166: libc's per-CPU files for every Tier 1-3 CPU. percpu-test builds
 # setjmp.c and fenv.c with tools/percpu-test.c for each CPU and runs it
