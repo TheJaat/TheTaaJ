@@ -351,6 +351,30 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// ARMv7-A (K175, k175-armv7-1): the kernel starts the program with the
+// two u64 arguments in r0:r1 and r2:r3 (AAPCS), so the third - the
+// stack pointer at entry - goes on the stack. The frame chain ends with
+// fp (r11) and lr zero; the stack is 8-aligned at the call, as AAPCS
+// asks (the kernel's ENTRY_STACK_GAP leaves it 16-aligned).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "mov r4, sp",
+    "mov r11, #0",
+    "mov lr, #0",
+    "bic sp, sp, #7",
+    "sub sp, sp, #8",
+    "str r4, [sp]",
+    "bl __taaj_c_start",
+    "udf #0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the

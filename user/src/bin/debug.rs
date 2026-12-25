@@ -43,6 +43,10 @@ const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_RISCV64;
 // i686 (K175, k175-6a): `int3` is the same byte as on x86_64.
 #[cfg(target_arch = "x86")]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
+// ARMv7-A (K175, k175-armv7-1): `bkpt #0` in A32 (0xE1200070), a
+// prefetch abort with a debug event, which the kernel gives the debugger.
+#[cfg(target_arch = "arm")]
+const BREAKPOINT: &[u8] = &0xE120_0070u32.to_le_bytes();
 
 #[cfg(target_arch = "x86_64")]
 const REGISTERS: [&str; 16] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", ""];
@@ -61,6 +65,10 @@ const REGISTERS: [&str; 31] = [
 // (abi::signal::Context); r8 to r15's places are not shown.
 #[cfg(target_arch = "x86")]
 const REGISTERS: [&str; 7] = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"];
+// ARMv7-A: r0 to r12, then sp (shown with pc) and lr, in the kernel's
+// places (kernel64::armv7::user).
+#[cfg(target_arch = "arm")]
+const REGISTERS: [&str; 15] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "", "lr"];
 
 /// How many hex digits a register is shown with: its width.
 #[cfg(target_pointer_width = "64")]

@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 kernel-armv7 run-armv7 armv7-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3770,6 +3770,42 @@ ifeq ($(HAVE_I686),yes)
 	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686
 else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
+endif
+
+# ARMv7-A (K175, k175-armv7-1): the 32-bit Arm kernel for QEMU's `virt`
+# with a Cortex-A15 - LPAE, the 2/2 split, the GICv2 and the generic
+# timer. Its programs: user/ for Rust's armv7a-none-eabihf (hard float,
+# VFPv3), core and alloc from rust-src; crypto's audited C by the
+# system's clang (LLVM 23 here is built without Arm), as RISC-V's. The
+# kernel: armv7a-none-eabi (soft float), from rust-src too. QEMU loads
+# the ELF file itself (-kernel): no image to make.
+USER_ARMV7_TARGET   = armv7a-none-eabihf
+USER_ARMV7_BINS    := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
+KERNEL_ARMV7_TARGET = armv7a-none-eabi
+KERNEL_ARMV7_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_ARMV7_TARGET)/release/kernel64
+ARMV7_QEMU          = qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 1G -nographic -no-reboot
+
+user-armv7 kernel-armv7: PATH := $(SYSTEM_PATH)
+user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET) $(addprefix --bin ,$(USER_ARMV7_BINS))
+
+kernel-armv7: user-armv7
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem --target $(KERNEL_ARMV7_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_ARMV7_ELF)
+
+run-armv7: kernel-armv7
+	$(ARMV7_QEMU) -kernel $(KERNEL_ARMV7_ELF)
+
+# The ARMv7 kernel's boots, as i686-test's: one with `noinit` - the
+# kernel's checks and the programs' (user mode, IPC, files, kill) - then
+# switched off. scripts/armv7-test.sh says what it must print.
+HAVE_ARM := $(shell command -v qemu-system-arm >/dev/null && echo yes)
+armv7-test: kernel-armv7
+ifeq ($(HAVE_ARM),yes)
+	$(KERNEL64_DIR)/scripts/armv7-test.sh $(KERNEL_ARMV7_ELF) $(BUILD_DIR)/armv7
+else
+	@echo "qemu-system-arm not found: the ARMv7 kernel was built, its boots are not run (sudo apt install qemu-system-arm)"
 endif
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
