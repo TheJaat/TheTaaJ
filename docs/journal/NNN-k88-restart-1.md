@@ -20,7 +20,7 @@ The kernel must stay file-agnostic: "the kernel knows memory objects, never file
 - A program's touch that fails is a SIGBUS (`Fault::PagerGone`, `signals::bus_error`): its handler runs if it catches it. Otherwise it ends by SIGBUS, and its waiter sees `exit_code(SIGBUS)`, as for a mapped file cut short on Unix. A system call's touch fails with BadAddress (EFAULT). The kernel's own read of a program file (the loader) fails the start, as for a page lost.
 - Pages that are there stay. Reclaim (K89) passes over an object whose pager is gone (`has_pager`): a page dropped then could never be filled again. Without that, memory short would end a program whose pages were all read before its file service died.
 
-**A new pager: MEMORY_ATTACH (call 109).** `memory_attach(handle, channel, key)`:
+**A new pager: MEMORY_ATTACH (call 110; 109 is k45-k253-1's JOB_TERMINAL).** `memory_attach(handle, channel, key)`:
 - The object's pages not there are asked through `channel` from now on, with `key`. Every page still Asked is made Missing, and every waiter is woken: it asks the new pager.
 - `channel` 0 means no pager will come: waiting touchers and later ones fail at once.
 - It needs WRITE, which a pager's handle (`PagerMemory`) has. It is refused (AccessDenied) while the old pager's end is open: a live pager is never replaced.
