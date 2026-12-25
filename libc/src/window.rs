@@ -41,6 +41,7 @@ pub mod kind {
     pub const CONTRAST: c_int = 9;
     pub const LIGHT: c_int = 10;
     pub const READER: c_int = 11;
+    pub const SHOWN: c_int = 12;
 }
 
 #[repr(C)]
@@ -81,6 +82,29 @@ pub struct Size {
     pub height: u32,
 }
 
+/// A frame's answer (window-frames-1): the time in two halves, so that
+/// the union keeps its 4-byte alignment and the event its layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub serial: u32,
+    pub refresh_ns: u32,
+    pub time_low: u32,
+    pub time_high: u32,
+    pub outcome: u8,
+}
+
+/// struct taaj_window_frame_stats.
+#[repr(C)]
+pub struct FrameStats {
+    pub shown: u64,
+    pub throttled: u64,
+    pub discarded: u64,
+    pub measured: u64,
+    pub latency_total_ns: u64,
+    pub latency_max_ns: u64,
+}
+
 /// struct taaj_window_event's union `u`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,6 +115,7 @@ pub union Payload {
     pub wheel: Wheel,
     pub resize: Size,
     pub on: c_int,
+    pub shown: Shown,
 }
 
 /// struct taaj_window_event. `kind` is the C enum: an int on every
@@ -303,6 +328,65 @@ pub unsafe extern "C" fn taaj_window_damage(window: *mut CWindow, x: i32, y: i32
 /// # Safety
 /// `window` is NULL or open.
 #[no_mangle]
+pub unsafe extern "C" fn taaj_window_present(window: *mut CWindow, x: i32, y: i32, width: u32, height: u32) {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return;
+    };
+    let bounds = Rect { x: 0, y: 0, width: window.window.width(), height: window.window.height() };
+    // An empty part is still a frame: asked about, so that the pacing
+    // goes on (the display answers it at its next tick).
+    window.window.present(Rect { x, y, width, height }.clip(&bounds));
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_until_frame(window: *const CWindow) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_ref() }) else {
+        return 0;
+    };
+    // Up, to the millisecond: a wait that ends early draws a frame the
+    // display would hold for its next tick anyway.
+    window.window.until_frame().div_ceil(1_000_000).min(c_int::MAX as u64) as c_int
+}
+
+/// # Safety
+/// `window` is NULL or open; `stats` is NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_frame_stats(window: *const CWindow, stats: *mut FrameStats) {
+    // SAFETY: the caller's.
+    let (Some(window), Some(out)) = (unsafe { window.as_ref() }, unsafe { stats.as_mut() }) else {
+        return;
+    };
+    let s = window.window.frame_stats();
+    *out = FrameStats { shown: s.shown, throttled: s.throttled, discarded: s.discarded, measured: s.measured, latency_total_ns: s.latency_total_ns, latency_max_ns: s.latency_max_ns };
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_frame_stats_reset(window: *mut CWindow) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_ref() } {
+        window.window.frame_stats_reset();
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_pace_by_tick(window: *mut CWindow, on: c_int) {
+    // SAFETY: the caller's.
+    if let Some(window) = unsafe { window.as_ref() } {
+        window.window.pace_by_tick(on != 0);
+    }
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
 pub unsafe extern "C" fn taaj_window_resize(window: *mut CWindow, width: u32, height: u32) -> c_int {
     // SAFETY: the caller's.
     let Some(window) = (unsafe { window.as_mut() }) else {
@@ -441,6 +525,12 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                     u.on = on as c_int;
                     kind::READER
                 }
+                // The pacer has it already (taaj::window's receive);
+                // passed on for a program that counts its frames.
+                Event::Shown { serial, outcome, time, refresh } => {
+                    u.shown = Shown { serial, refresh_ns: refresh, time_low: time as u32, time_high: (time >> 32) as u32, outcome: outcome as u8 };
+                    kind::SHOWN
+                }
                 _ => kind::OTHER,
             };
         };
@@ -474,6 +564,10 @@ const _: () = {
     assert!(offset_of!(WindowEvent, u) == 4);
     assert!(size_of::<WindowEvent>() == 40);
     assert!(size_of::<WindowFormat>() == 6);
+    // window-frames-1's answer fits the union as it was: no layout moved.
+    assert!(size_of::<Shown>() == 20);
+    assert!(align_of::<Shown>() == 4);
+    assert!(size_of::<FrameStats>() == 48);
     assert!(KEY_MAX >= 4, "a piece must hold any one character");
 };
 

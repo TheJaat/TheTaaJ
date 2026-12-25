@@ -76,6 +76,40 @@ void taaj_window_damage(taaj_window *window, int32_t x, int32_t y, uint32_t widt
  * failure (the event may still be answered). */
 int taaj_window_resize(taaj_window *window, uint32_t width, uint32_t height);
 
+/* A frame drawn (window-frames-1): the part changed damaged, as
+ * taaj_window_damage, and the display asked to say when it is on the
+ * screen. Draw the next frame when taaj_window_until_frame says 0: the
+ * display composes at most once a tick, so a frame drawn sooner would be
+ * drawn over before it was seen. Never blocks. */
+void taaj_window_present(taaj_window *window, int32_t x, int32_t y, uint32_t width, uint32_t height);
+
+/* Milliseconds to wait for events (taaj_window_wait) before drawing the
+ * next frame - 0: draw now. Until the display says the last frame is
+ * shown (a TAAJ_WINDOW_SHOWN event, read by taaj_window_event - which
+ * the library counts first), at most 1.2 s; then until the time to start
+ * so that the next is presented just before the display's next
+ * composition (the frame's drawing time is measured from its presents:
+ * gui::frames::Pacer). A display that does not answer - an older one -
+ * paces it by its tick (10 ms) instead. A minimised window is answered
+ * once a second. */
+int taaj_window_until_frame(const taaj_window *window);
+
+/* What the display said of the frames presented. */
+struct taaj_window_frame_stats {
+    uint64_t shown, throttled, discarded;
+    /* From each shown frame's present to its flush: how many were
+     * measured (the mean is latency_total_ns / measured), the sum and the
+     * longest. */
+    uint64_t measured, latency_total_ns, latency_max_ns;
+};
+void taaj_window_frame_stats(const taaj_window *window, struct taaj_window_frame_stats *stats);
+/* Started again from 0: to time a stretch of frames, its longest its own. */
+void taaj_window_frame_stats_reset(taaj_window *window);
+
+/* 1: paced by the tick even when the display answers, as before
+ * window-frames-1 (to measure one against the other); 0: by the answers. */
+void taaj_window_pace_by_tick(taaj_window *window, int on);
+
 /* Cut as taaj_window_open's title is. */
 void taaj_window_set_title(taaj_window *window, const char *title);
 
@@ -95,7 +129,14 @@ enum taaj_window_kind {
     TAAJ_WINDOW_CONTRAST, /* u.on: high contrast */
     TAAJ_WINDOW_LIGHT,    /* u.on: the light theme */
     TAAJ_WINDOW_READER,   /* u.on: the screen reader */
+    TAAJ_WINDOW_SHOWN,    /* u.shown: a frame's answer (taaj_window_present) - already counted by the
+                           * library's pacing; for a program that measures its own frames */
 };
+
+/* u.shown.outcome (gui::frames::Outcome). */
+#define TAAJ_WINDOW_THROTTLED 0 /* not drawn: the window minimised or the screen off (answered a second later) */
+#define TAAJ_WINDOW_ON_SCREEN 1 /* drawn on the screen and flushed */
+#define TAAJ_WINDOW_DISCARDED 2 /* drawn over by the window's next frame before it was shown */
 
 #define TAAJ_WINDOW_SHIFT 1   /* gui::protocol's modifier bits */
 #define TAAJ_WINDOW_CONTROL 2
@@ -110,8 +151,16 @@ struct taaj_window_event {
         struct { int32_t x, y; int8_t clicks; } wheel;
         struct { uint32_t width, height; } resize;
         int on;
+        /* serial: the frame's (taaj_window_present numbers them from 1);
+         * refresh_ns: from one of the display's frames to the next;
+         * time_low/high: the monotonic clock's nanoseconds when it was
+         * flushed to the screen (or answered, if not shown) - halves, so
+         * the event keeps its layout: TAAJ_WINDOW_SHOWN_NS(e) joins them. */
+        struct { uint32_t serial, refresh_ns, time_low, time_high; uint8_t outcome; } shown;
     } u;
 };
+
+#define TAAJ_WINDOW_SHOWN_NS(e) ((uint64_t)(e)->u.shown.time_high << 32 | (e)->u.shown.time_low)
 
 /* Waits up to `timeout_ms` for an event - to the millisecond, on the
  * monotonic clock as poll() waits, and again after a signal's handler

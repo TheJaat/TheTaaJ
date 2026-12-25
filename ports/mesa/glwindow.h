@@ -12,11 +12,12 @@
  *   - answers the display's RESIZE (new pixels, the context made
  *     current on them, glViewport set) and REDRAW (the last frame
  *     damaged again) itself, and passes both on;
- *   - paces frames to the display's: it composes a window's damage at
- *     most once a tick (display-frame-1, 100 a second), so a frame
- *     presented sooner than a tick after the last would never be seen.
- *     taaj_glwindow_until_frame says how long to wait for events
- *     before drawing the next.
+ *   - paces frames to the display's: each present asks the display to
+ *     say when the frame is on the screen (window-frames-1), and
+ *     taaj_glwindow_until_frame says how long to wait for events -
+ *     until that answer - before drawing the next. The display composes
+ *     at most once a tick (display-frame-1, 100 a second); a frame
+ *     drawn before the last was shown would be drawn over unseen.
  *
  * A typical loop (ports/mesa/glspin.c):
  *
@@ -72,13 +73,18 @@ int taaj_glwindow_direct(const taaj_glwindow *gw);
 const uint32_t *taaj_glwindow_frame(const taaj_glwindow *gw, size_t *stride, GLenum *layout);
 
 /* Ends the frame: glFinish (OSMesa copies its picture into the pixels),
- * converted if not direct, and the whole window damaged - never
- * waiting on the display (a gone display shows at the next event). 0,
- * or -1 (EIO: a resize left the context nothing to draw in). */
+ * converted if not direct, and the whole window presented
+ * (taaj_window_present: damaged, and the display asked when it is
+ * shown) - never waiting on the display (a gone display shows at the
+ * next event). 0, or -1 (EIO: a resize left the context nothing to draw
+ * in). */
 int taaj_glwindow_present(taaj_glwindow *gw);
 
-/* Milliseconds until the next frame is due - a tick after the last
- * present - or 0 when it is due now. */
+/* Milliseconds to wait for events before the next frame - until the
+ * display says the last one is shown (a TAAJ_WINDOW_SHOWN event, passed
+ * on by taaj_glwindow_event) - or 0 when it is due now
+ * (taaj_window_until_frame: a display that does not answer paces it by
+ * its tick). */
 int taaj_glwindow_until_frame(const taaj_glwindow *gw);
 
 /* The next event, waiting up to `timeout_ms` (negative: no limit, 0:

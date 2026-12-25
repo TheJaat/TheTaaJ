@@ -766,3 +766,5 @@ gpu3d 1 Opened reply status:u8 context:u32 bytes:u64 capset:u32 capset_version:u
 gpu3d 1 Capset reply status:u8 data:bytes
 gpu3d 1 Created reply status:u8 resource:u32 offset:u64
 gpu3d 1 Done reply status:u8
+window 1 Frame 18 serial:u32
+window 1 Shown reply kind:u8 serial:u32 shown:u8 time:u64 refresh:u32

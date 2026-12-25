@@ -92,9 +92,13 @@ in memory - QEMU's screens), so there is one copy per frame, Mesa's
 own, and never a half-drawn frame in the window. Any other screen
 format gets a buffer of the library's, converted at each present. The
 library answers RESIZE (new pixels, the context put on them,
-glViewport) and REDRAW itself, and paces frames to the display's: it
-composes a window's damage at most once a tick, so frames start a tick
-apart (100 a second) unless drawing takes longer. Its demo is
+glViewport) and REDRAW itself, and paces frames to the display's: each
+present asks the display to say when the frame is on the screen (the
+window protocol's frame request, window-frames-1), and the next frame
+is drawn when it has said - at most once a tick (100 a second), the
+display's rate, and never a frame drawn over unseen. (mesa-3 paced by
+a frame clock of one tick instead; libc keeps it for a display that
+does not answer.) Its demo is
 **`glspin`**, a lit, turning cube through the compatibility profile's
 vertex arrays and fixed-function lighting; `mesa64-test` (and
 `aarch64-mesa-test`) runs it, checks its first frame's every pixel on
@@ -123,7 +127,7 @@ presenting into the display service's window buffer) - which is what
 programs written to EGL (or SDL, GLFW over it) need. glwindow (mesa-3)
 is the same idea over OSMesa, for TheTaaJ's own C programs now, and
 what the EGL platform's present will do: draw into the window's
-pixels, damage, pace to the display.
+pixels, damage, and wait for the display's answer (swap interval 1).
 
 ## The paths after it, in order
 

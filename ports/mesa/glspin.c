@@ -1,7 +1,7 @@
 /* glspin.c - a turning, lit cube drawn by Mesa in a TheTaaJ window
  * (ports/mesa, K230, mesa-3): the first OpenGL program on the screen.
  *
- *   glspin [--still] [--frames N] [--size WxH]
+ *   glspin [--still] [--frames N] [--size WxH] [--tick]
  *   glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]
  *
  * In a window (glwindow.c: OSMesa drawing into the window's pixels) of
@@ -12,8 +12,12 @@
  *
  *   --still     the first frame only, until g is pressed (then it
  *               turns): what boot tests take a picture of
- *   --frames N  after N frames say how long a frame took and how many
- *               were shown a second (then go on turning)
+ *   --frames N  after N frames say how long a frame took, how many were
+ *               presented and shown a second, and the time from present
+ *               to screen (then go on turning); t then paces by the tick
+ *               and times N more, to compare (window-frames-1)
+ *   --tick      paced by the tick (10 ms), as before window-frames-1,
+ *               not by the display's answers (which are still counted)
  *   --headless  no window: the first frame into memory, its hash said
  *               and, with FILE, written as a PPM; with --frames, N more
  *               drawn and timed. On Linux (make mesa-host) this gives
@@ -353,8 +357,28 @@ static int headless(const char *file, const char *ref, long frames)
 }
 
 #ifdef __TAAJ__
+/* The timing line (window-frames-1): `frames` drawn since `since`
+ * (us), `spent` us of it drawing; the display's answers since the stats
+ * were last reset (taaj_window_frame_stats_reset, at the same time).
+ * "presented" counts the frames given to the display, "shown" those it
+ * said it drew - the two differ when frames are drawn over unseen. */
+static void timed(const char *how, long frames, uint32_t width, uint32_t height, long long spent, long long since,
+                  taaj_glwindow *gw)
+{
+    long long wall = now_us() - since;
+    struct taaj_window_frame_stats now;
+    taaj_window_frame_stats(taaj_glwindow_window(gw), &now);
+    unsigned long long shown = now.shown, discarded = now.discarded;
+    long long mean = now.measured > 0 ? (long long)(now.latency_total_ns / now.measured / 1000) : 0;
+    say("%s%ld frames, %ux%u: %lld us a frame drawn (%lld a second), %lld frames a second presented, "
+        "%lld shown (%llu shown, %llu discarded); present to screen %lld us, longest %llu us",
+        how, frames, width, height, spent / frames, spent > 0 ? frames * 1000000LL / spent : 0,
+        wall > 0 ? frames * 1000000LL / wall : 0, wall > 0 ? (long long)shown * 1000000LL / wall : 0, shown, discarded,
+        mean, (unsigned long long)now.latency_max_ns / 1000);
+}
+
 /* In a window, until it is closed. */
-static int windowed(uint32_t width, uint32_t height, int still, long frames)
+static int windowed(uint32_t width, uint32_t height, int still, long frames, int tick)
 {
     long long started = now_us();
     taaj_glwindow *gw = taaj_glwindow_open("glspin", width, height, 16);
@@ -364,6 +388,7 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames)
         say_at(1, "FAIL: no window (errno %d, \"%s\")", errno, why);
         return 1;
     }
+    taaj_window_pace_by_tick(taaj_glwindow_window(gw), tick);
     setup();
     project(width, height);
     long long made = now_us();
@@ -386,6 +411,9 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames)
     unsigned long n = 0;
     long counted = 0;
     long long spent = 0, since = 0;
+    /* Whether the display last said a frame was not seen (minimised):
+     * each change said once, for the boot test. */
+    int unseen = 0;
     for (;;) {
         struct taaj_window_event e;
         int got;
@@ -402,6 +430,29 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames)
                     going = 1;
                     say("turning");
                     since = now_us();
+                    taaj_window_frame_stats_reset(taaj_glwindow_window(gw));
+                }
+                /* The pacing before window-frames-1, timed again, to
+                 * compare in the same boot. */
+                if (key == 't' && going && !tick) {
+                    tick = 1;
+                    taaj_window_pace_by_tick(taaj_glwindow_window(gw), 1);
+                    say("paced by the tick");
+                    counted = 0;
+                    spent = 0;
+                    since = now_us();
+                    /* The longest of this stretch only, not of the
+                     * minimised one before (window-frames-1's Bugs 1). */
+                    taaj_window_frame_stats_reset(taaj_glwindow_window(gw));
+                }
+            }
+            if (e.kind == TAAJ_WINDOW_SHOWN) {
+                if (e.u.shown.outcome == TAAJ_WINDOW_THROTTLED && !unseen) {
+                    unseen = 1;
+                    say("not seen: the display answers its frames throttled");
+                } else if (e.u.shown.outcome == TAAJ_WINDOW_ON_SCREEN && unseen) {
+                    unseen = 0;
+                    say("seen again: its frames shown");
                 }
             }
             if (e.kind == TAAJ_WINDOW_RESIZE) {
@@ -428,12 +479,8 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames)
             return fail("a frame could not be presented");
         }
         spent += now_us() - start;
-        if (++counted == frames) {
-            long long wall = now_us() - since;
-            say("%ld frames, %ux%u: %lld us a frame drawn (%lld a second), %lld frames a second shown",
-                frames, width, height, spent / frames, spent > 0 ? frames * 1000000LL / spent : 0,
-                wall > 0 ? frames * 1000000LL / wall : 0);
-        }
+        if (++counted == frames)
+            timed(tick ? "paced by the tick: " : "", frames, width, height, spent, since, gw);
     }
 closed:
     taaj_glwindow_close(gw);
@@ -448,7 +495,7 @@ int main(int argc, char **argv)
     /* Its lines say whose they are: "[glspin] ...". */
     openlog(NAME, 0, LOG_USER);
 #endif
-    int still = 0, bad = 0;
+    int still = 0, bad = 0, tick = 0;
     long frames = 0;
     unsigned width = WIDTH, height = HEIGHT;
     const char *file = NULL, *ref = NULL;
@@ -456,6 +503,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--still") == 0)
             still = 1;
+        else if (strcmp(argv[i], "--tick") == 0)
+            tick = 1;
         else if (strcmp(argv[i], "--headless") == 0)
             window = 0;
         else if (strcmp(argv[i], "--compare") == 0 && i + 1 < argc)
@@ -472,16 +521,17 @@ int main(int argc, char **argv)
         }
     }
     if (bad || frames < 0 || width == 0 || height == 0) {
-        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH]\n"
+        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH] [--tick]\n"
                         "       glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]\n");
         return 2;
     }
     if (!window)
         return headless(file, ref, frames);
 #ifdef __TAAJ__
-    return windowed(width, height, still, frames);
+    return windowed(width, height, still, frames, tick);
 #else
     (void)still;
+    (void)tick;
     fprintf(stderr, "glspin: no windows on this system: glspin --headless\n");
     return 2;
 #endif
