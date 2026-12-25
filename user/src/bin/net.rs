@@ -103,7 +103,7 @@ const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS + 64 <= abi::HAN
 const PINGS: usize = 8;
 /// Where ports given out to programs that asked for "any" begin (the
 /// range set aside for that: 49152 to 65535).
-const FIRST_FREE_PORT: u16 = 49152;
+const FIRST_FREE_PORT: u16 = net::stack::EPHEMERAL_FIRST;
 /// The stack counts in milliseconds; a tick is ten.
 const MS_PER_TICK: u64 = 10;
 /// How many frames are taken from the driver before anyone else gets a
@@ -717,18 +717,6 @@ fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
 /// Listener `listener` left in the hold (K59): under its port, whether
 /// it is IPv6's and how many connections its program will take, and its
 /// channel. Kept again whenever that number changes.
-/// The next port from `next` on that nothing on this machine uses, and
-/// `next` moved past it (`Service::free_tcp_port`).
-fn free_tcp_port(stack: &Stack, next: &mut u16) -> u16 {
-    loop {
-        let port = *next;
-        *next = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
-        if stack.tcp_port_free(port) {
-            return port;
-        }
-    }
-}
-
 fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
     if let Some(hold) = hold {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
@@ -1490,8 +1478,11 @@ impl Service {
     /// A port for a connection made from here, or for a listener that
     /// asked for any: the next one nothing uses. (There are far more
     /// ports than connections: one is always free.)
-    fn free_tcp_port(&mut self) -> u16 {
-        free_tcp_port(&self.stack, &mut self.next_tcp_port)
+    /// The next port from `next_tcp_port` on that nothing on this
+    /// machine uses, `next_tcp_port` moved past it; None if every
+    /// dynamic port is taken (Stack::free_tcp_port: a bounded scan).
+    fn free_tcp_port(&mut self) -> Option<u16> {
+        self.stack.free_tcp_port(&mut self.next_tcp_port)
     }
 
     /// A connection from here: made by the thread of the shard it lands
@@ -1502,8 +1493,15 @@ impl Service {
         // aside until that thread has made it.
         let mut next = self.next_tcp_port;
         let stack = &self.stack;
-        let port = stack.port_for(to, to_port, &mut || free_tcp_port(stack, &mut next));
+        let port = stack.port_for(to, to_port, &mut || stack.free_tcp_port(&mut next));
         self.next_tcp_port = next;
+        // Every dynamic port in use (or held for a TIME-WAIT): refused at
+        // once, as a full table is (k203-threads-2's review: the scan
+        // never ended).
+        let Some(port) = port else {
+            let _ = taaj::close(channel);
+            return answer(reply, &[protocol::NO_ROOM]);
+        };
         self.stack.reserve_port(port);
         let s = self.stack.shard_of(port, to, to_port);
         self.shared.orders[s].lock().push_back(Order::Connect { port, to, to_port, reply, channel });
@@ -1521,7 +1519,13 @@ impl Service {
         let Some(slot) = self.shared.listeners.lock().iter().position(|listener| listener.is_none()) else {
             return refuse(protocol::NO_ROOM);
         };
-        let port = if asked != 0 { asked } else { self.free_tcp_port() };
+        let port = match asked {
+            0 => match self.free_tcp_port() {
+                Some(port) => port,
+                None => return refuse(protocol::NO_ROOM),
+            },
+            asked => asked,
+        };
         if !self.stack.tcp_port_free(port) {
             return refuse(protocol::IN_USE);
         }

@@ -685,9 +685,17 @@ pub struct Shard {
     held_ports: Vec<(u16, u64)>,
 }
 
-/// The most ports a shard holds for TIME-WAITs given back their places
-/// (one each): beyond them a TIME-WAIT keeps its place, as any other.
+/// The most ports the machine holds for TIME-WAITs given back their
+/// places (one each), whatever its shards: beyond them a TIME-WAIT keeps
+/// its place, as any other. A quarter of the ports a connection from
+/// here is given (`EPHEMERAL_FIRST..=65535`): it was 4096 a shard, and
+/// four shards could hold all 16384, so that no connect found a free
+/// port (k203-threads-2's review, `free_tcp_port`).
 const HELD_PORTS_MAX: usize = 4096;
+
+/// The first port a connection from here, or a listener that asked for
+/// none, is given (IANA's dynamic ports, 49152 to 65535).
+pub const EPHEMERAL_FIRST: u16 = 49152;
 
 impl Shard {
     fn new(index: usize, places: usize) -> Shard {
@@ -739,16 +747,23 @@ impl Shard {
     /// until then, and a connection is made only from a free port (the
     /// other port is the listener's, and listened on again at once, as
     /// before: a program that listens on it anew must not hear
-    /// EADDRINUSE for 10 s). A FIN asked again (the ACK dropped from a full queue)
-    /// finds no connection and is answered with a RST, which ends the
-    /// other end as its LAST-ACK would have. False: kept in its place
-    /// (another kind of connection, or HELD_PORTS_MAX ports held).
+    /// EADDRINUSE for 10 s). A FIN asked again (the ACK dropped from a
+    /// full queue) finds no connection and is answered with a RST, which
+    /// ends the other end as its LAST-ACK would have. False: kept in its
+    /// place (another kind of connection, or HELD_PORTS_MAX ports held
+    /// on the machine).
     fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
         let Some(slot) = self.slots[place].as_ref() else { return false };
-        if slot.connection.state() != State::TimeWait || !slot.released || !tables.is_mine_ip(slot.remote) || self.held_ports.len() >= HELD_PORTS_MAX {
+        if slot.connection.state() != State::TimeWait || !slot.released || !tables.is_mine_ip(slot.remote) {
             return false;
         }
         let Some(until) = slot.connection.next_timer() else { return false };
+        // One more held on the machine, if there is room (every shard's
+        // count together, not this one's).
+        if common.held.fetch_add(1, Ordering::AcqRel) >= HELD_PORTS_MAX {
+            common.held.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
         let port = if slot.from_here { slot.local_port } else { slot.remote_port };
         *common.ports.lock().entry(port).or_insert(0) += 1;
         self.held_ports.push((port, until));
@@ -763,6 +778,7 @@ impl Shard {
             let keep = now < until;
             if !keep {
                 release_port(common, port);
+                common.held.fetch_sub(1, Ordering::AcqRel);
             }
             keep
         });
@@ -968,6 +984,9 @@ pub struct Common {
     /// (and those set aside for a connection being made on another
     /// thread, `reserve_port`): what `tcp_port_free` looks at.
     ports: Mutex<BTreeMap<u16, u32>>,
+    /// The ports every shard holds for TIME-WAITs given back their
+    /// places (`Shard::held_ports`), together: HELD_PORTS_MAX at most.
+    held: AtomicUsize,
     /// Each shard's connections, kept by whoever serves it.
     loads: [AtomicUsize; SHARDS_MAX],
     /// Places promised on each shard (k203-threads-1, bug 5): a
@@ -1231,6 +1250,7 @@ impl Stack {
             identification: AtomicU32::new(0),
             listening: RwLock::new([0; TCP_LISTENERS]),
             ports: Mutex::new(BTreeMap::new()),
+            held: AtomicUsize::new(0),
             loads: core::array::from_fn(|_| AtomicUsize::new(0)),
             promised: core::array::from_fn(|_| AtomicUsize::new(0)),
             tables: Mutex::new(Arc::clone(&tables)),
@@ -1405,20 +1425,40 @@ impl Stack {
     /// `tcp_port_free`), the first whose connection would be on the
     /// shard with the fewest - or the first, if none of them is. With
     /// one shard, the first.
-    pub fn port_for(&self, remote: Ip, remote_port: u16, next_free: &mut dyn FnMut() -> u16) -> u16 {
-        let first = next_free();
+    pub fn port_for(&self, remote: Ip, remote_port: u16, next_free: &mut dyn FnMut() -> Option<u16>) -> Option<u16> {
+        let first = next_free()?;
         if self.shards.len() == 1 {
-            return first;
+            return Some(first);
         }
         let wanted = self.least_loaded_shard();
         let mut port = first;
         for _ in 0..PORT_TRIES {
             if self.shard_of(port, remote, remote_port) == wanted {
-                return port;
+                return Some(port);
             }
-            port = next_free();
+            let Some(next) = next_free() else { break };
+            port = next;
         }
-        first
+        Some(first)
+    }
+
+    /// The first free port (`tcp_port_free`) from `*next` on, round
+    /// EPHEMERAL_FIRST..=65535, `*next` moved past it; None if every one
+    /// is taken (k203-threads-2's review: the scan looped for ever, and
+    /// took the ports' lock once a port). Each port looked at once, both
+    /// locks taken once.
+    pub fn free_tcp_port(&self, next: &mut u16) -> Option<u16> {
+        let listening = self.common.listening.read();
+        let ports = self.common.ports.lock();
+        let span = usize::from(u16::MAX - EPHEMERAL_FIRST) + 1;
+        for _ in 0..span {
+            let port = (*next).max(EPHEMERAL_FIRST);
+            *next = port.checked_add(1).unwrap_or(EPHEMERAL_FIRST);
+            if !listening.contains(&port) && !ports.contains_key(&port) {
+                return Some(port);
+            }
+        }
+        None
     }
 
     /// `port` set aside for a connection another thread is to make
@@ -5197,6 +5237,64 @@ mod tests {
     }
 
     #[test]
+    fn the_ports_held_for_time_waits_are_counted_for_the_machine_not_a_shard() {
+        // Four shards: HELD_PORTS_MAX for them all (k203-threads-2's
+        // review: 4096 a shard held all 16384 of the dynamic ports).
+        let mut stack = sharded(4, 0x24);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let mut next = EPHEMERAL_FIRST;
+        // Until the machine's cap is met, and five connections past it
+        // (each closed from both ends at once: two TIME-WAITs).
+        let mut past = 0;
+        for k in 0.. {
+            if stack.common.held.load(Ordering::Relaxed) >= HELD_PORTS_MAX {
+                past += 1;
+                if past > 5 {
+                    break;
+                }
+            }
+            let port = stack.free_tcp_port(&mut next).unwrap();
+            let client = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap_or_else(|e| panic!("connect {k}: {e:?}, held {}", stack.common.held.load(Ordering::Relaxed)));
+            settle(&mut stack, 0, &mut cards);
+            let (server, _, _) = stack.tcp_accept(9000).unwrap();
+            stack.tcp_close(client, 0, &mut cards);
+            stack.tcp_close(server, 0, &mut cards);
+            settle(&mut stack, 0, &mut cards);
+        }
+        let held: usize = (0..4).map(|s| stack.shards[s].as_ref().unwrap().held_ports.len()).sum();
+        assert_eq!(held, HELD_PORTS_MAX, "the machine's cap, across its shards");
+        assert_eq!(stack.common.held.load(Ordering::Relaxed), HELD_PORTS_MAX);
+        assert!(stack.free_tcp_port(&mut next).is_some(), "ports left for the next connect");
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert_eq!(stack.common.held.load(Ordering::Relaxed), 0, "given back with their ports");
+    }
+
+    #[test]
+    fn the_free_port_scan_ends_when_every_port_is_taken() {
+        let stack = sharded(1, 0x25);
+        {
+            let mut ports = stack.common.ports.lock();
+            for port in EPHEMERAL_FIRST..=u16::MAX {
+                ports.insert(port, 1);
+            }
+        }
+        let mut next = 60000;
+        assert_eq!(stack.free_tcp_port(&mut next), None, "all taken: no port, and no endless loop");
+        stack.unreserve_port(EPHEMERAL_FIRST + 3);
+        assert_eq!(stack.free_tcp_port(&mut next), Some(EPHEMERAL_FIRST + 3), "round past 65535 to the one free");
+        assert_eq!(next, EPHEMERAL_FIRST + 4);
+        // A port listened on is not free either; below the range is
+        // never given.
+        let mut next = 1000;
+        stack.reserve_port(EPHEMERAL_FIRST + 3);
+        stack.unreserve_port(u16::MAX);
+        assert_eq!(stack.free_tcp_port(&mut next), Some(u16::MAX));
+        assert_eq!(next, EPHEMERAL_FIRST, "wrapped");
+    }
+
+    #[test]
     fn a_time_wait_with_another_machine_keeps_its_place() {
         let mut stack = sharded(1, 0x22);
         let mut cards = Cards::default();
@@ -5307,10 +5405,12 @@ mod tests {
         let mut next = 50000u16;
         let mut others = Vec::new();
         for _ in 0..8 {
-            let from = stack.port_for(to, 9000, &mut || {
-                next += 1;
-                next
-            });
+            let from = stack
+                .port_for(to, 9000, &mut || {
+                    next += 1;
+                    Some(next)
+                })
+                .unwrap();
             others.push(stack.tcp_connect(from, to, 9000, 0, &mut cards).unwrap());
         }
         let data: Vec<u8> = (0..3_000_000u32).map(|n| (n * 31 + n / 1009) as u8).collect();
@@ -5443,10 +5543,12 @@ mod tests {
         let mut next = 30000u16;
         for _ in 0..40 {
             let wanted = stack.least_loaded_shard();
-            let port = stack.port_for(to, 9000, &mut || {
-                next += 1;
-                next
-            });
+            let port = stack
+                .port_for(to, 9000, &mut || {
+                    next += 1;
+                    Some(next)
+                })
+                .unwrap();
             let landed = stack.shard_of(port, to, 9000);
             let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
             assert_eq!(stack.locate(n).unwrap().0, landed);
@@ -5466,9 +5568,9 @@ mod tests {
         assert_eq!(
             one.port_for(to, 9000, &mut || {
                 asked += 1;
-                777
+                Some(777)
             }),
-            777
+            Some(777)
         );
         assert_eq!(asked, 1);
     }
