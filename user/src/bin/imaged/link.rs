@@ -705,6 +705,19 @@ impl Tls {
     }
 }
 
+/// x86_64's local dynamic model (k261-macros-1): a DTPMOD64 naming no
+/// symbol - the object's own module - whose pair's second word has no
+/// DTPOFF64 of its own (the static linker left the module's base there,
+/// 0). The code adds each variable's offset in the object's own TLS
+/// segment (x@dtpoff, a constant in its code) to what __tls_get_addr
+/// gives for the pair, so that word must make it the object's part's
+/// start: the part's offset in the start image's one block (module 1),
+/// or its place from the thread pointer (module 2, a late image). Rust's
+/// std, built position-independent, reaches its own thread-locals so.
+fn local_dynamic_base(object: &Object, r: &Relocation) -> bool {
+    r.kind == Kind::TlsModule && r.symbol == 0 && !object.relocations.iter().any(|o| o.offset == r.offset.wrapping_add(8) && o.kind == Kind::TlsOffset)
+}
+
 /// Where object `n`'s part of the start image's one block is from the
 /// thread pointer (k261-macros-1, for its objects' table): None if it has
 /// no part.
@@ -976,6 +989,10 @@ pub fn link<'a>(
                     None => Err(format!("{} needs {kind_name} {}, which none of its libraries has", object.name, symbol.name)),
                 }
             };
+            // A local dynamic pair's second word, as the file has it.
+            let local_dynamic = local_dynamic_base(object, r)
+                .then(|| file_at(&placed, place + 8).map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))))
+                .flatten();
             // A word at `place` (or, for a descriptor's second, 8 on).
             let mut write_at = |place: u64, value: u64| -> Result<(), String> {
                 let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
@@ -1021,7 +1038,13 @@ pub fn link<'a>(
                     let offset = start.wrapping_add(value).wrapping_add(r.addend);
                     let from_thread = tls.from_thread(machine, offset);
                     match r.kind {
-                        Kind::TlsModule => write_at(place, 1)?,
+                        Kind::TlsModule => {
+                            write_at(place, 1)?;
+                            // Local dynamic: the object's part's start in the block.
+                            if let Some(word) = local_dynamic {
+                                write_at(place + 8, start.wrapping_add(word))?;
+                            }
+                        }
                         Kind::TlsOffset => write_at(place, offset)?,
                         Kind::TlsFromThread => write_at(place, from_thread)?,
                         // Two words: the function the code calls, which
@@ -1710,13 +1733,25 @@ pub fn link_late<'a>(
                     // in every thread's area, from the thread pointer, is
                     // known now - written as a constant, no relocation.
                     let from_thread = late_thread_local(object, own, symbol, &tls_at, &scope, &objects, process)?.wrapping_add(r.addend);
+                    // A local dynamic pair's second word, as the file has it.
+                    let local_dynamic = local_dynamic_base(object, r)
+                        .then(|| file_at(&placed, place + 8).map(|at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))))
+                        .flatten();
                     let mut write = |place: u64, value: u64| -> Result<(), String> {
                         let at = file_at(&placed, place).ok_or_else(|| format!("{}: a relocation outside its file's bytes", object.name))?;
                         bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
                         Ok(())
                     };
                     match r.kind {
-                        Kind::TlsModule => write(place, TLS_MODULE_FROM_THREAD)?,
+                        Kind::TlsModule => {
+                            write(place, TLS_MODULE_FROM_THREAD)?;
+                            // Local dynamic (k261-macros-1): its part's place
+                            // from the thread pointer, where the code adds
+                            // each variable's own offset.
+                            if let Some(word) = local_dynamic {
+                                write(place + 8, from_thread.wrapping_add(word))?;
+                            }
+                        }
                         // Module 2's offsets are from the thread pointer.
                         Kind::TlsOffset | Kind::TlsFromThread => write(place, from_thread)?,
                         // Two words: libc.so's resolver, which gives back
@@ -3028,6 +3063,94 @@ __attribute__((constructor)) static void dep_make(void) { dep_made = seen + 1; }
     #[test]
     fn a_late_library_reaches_earlier_images_thread_locals_on_aarch64() {
         late_uses_earlier_thread_locals_on("late-uses-a64", "aarch64-unknown-none-elf", EM_AARCH64);
+    }
+
+    /// k261-macros-1: x86_64's local dynamic model - a library's static
+    /// thread-locals reached through one (module, base) pair naming no
+    /// symbol, plus each variable's own offset in the code. In a start
+    /// image, the library's part second in the block (not at its start);
+    /// loaded later, its part in the reserve. Rust's std reaches its own
+    /// thread-locals so: before this, the pair gave the block's start (or
+    /// the thread pointer itself, loaded later), and a late std wrote over
+    /// the thread's own record (the journal's Bugs).
+    const LD_LIBRARY: &str = "static __thread int ld_one = 3; static __thread long ld_two = 4;\n\
+        int ld_sum(void) { return ld_one + (int)ld_two; } int *ld_one_at(void) { return &ld_one; } long *ld_two_at(void) { return &ld_two; }\n";
+
+    #[test]
+    fn local_dynamic_thread_locals_start_at_their_part_on_x86_64() {
+        let dir = scratch("local-dynamic");
+        let a = format!("{TLS_LIBRARY}void *__tls_get_addr(void *index) {{ return index; }}\n");
+        for (file, source) in [("a.c", a.as_str()), ("ld.c", LD_LIBRARY), ("main.c", "__thread int p_value = 5; extern int ld_sum(void); extern int *a_at(void); int use(void) { return ld_sum() + *a_at() + p_value; } void _start(void) { for (;;) {} }\n")] {
+            std::fs::write(dir.join(file), source).unwrap();
+        }
+        let target = "--target=x86_64-unknown-none-elf";
+        let built = (|| {
+            for (source, kind, model) in [("a.c", "-fPIC", "-ftls-model=initial-exec"), ("ld.c", "-fPIC", "-ftls-model=local-dynamic"), ("main.c", "-fPIE", "-ftls-model=initial-exec")] {
+                run(&dir, "clang", &[target, "-O2", "-ffreestanding", "-fno-plt", kind, model, "-c", source])?;
+            }
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "liba.so", "a.o", "-o", "liba.so"])?;
+            run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "libld.so", "ld.o", "-o", "libld.so"])?;
+            run(&dir, "ld.lld", &["-pie", "-z", "now", "-e", "_start", "main.o", "liba.so", "libld.so", "-o", "program"])
+        })();
+        if built.is_none() {
+            eprintln!("no clang: local dynamic not checked");
+            return;
+        }
+        let read = |file: &str| std::fs::read(dir.join(file)).unwrap();
+        let (program, a, ld) = (read("program"), read("liba.so"), read("libld.so"));
+        let files = |n: &str| match n {
+            "liba.so" => Some(&a[..]),
+            "libld.so" => Some(&ld[..]),
+            _ => None,
+        };
+        // ld's own template: where 3 (ld_one) is in its segment.
+        let ld_object = Object::read("libld.so", &ld, None, false).unwrap();
+        let ld_tls = ld_object.tls.as_ref().unwrap();
+        let ld_template = &ld[ld_tls.offset as usize..(ld_tls.offset + ld_tls.file_size) as usize];
+        let index_of = |bytes: &[u8], value: &[u8]| (0..bytes.len().saturating_sub(value.len() - 1)).step_by(value.len()).find(|&i| bytes[i..i + value.len()] == *value).expect("the value");
+        let one_in_ld = index_of(ld_template, &3i32.to_le_bytes()) as u64;
+        let pair = ld_object.relocations.iter().find(|r| r.kind == Kind::TlsModule && r.symbol == 0).expect("libld.so's local dynamic pair");
+        assert!(local_dynamic_base(&ld_object, pair), "no DTPOFF64 beside it");
+
+        // The start image: liba.so's part first, libld.so's after it.
+        let image = link("/program", &program, files, no_float_check).unwrap();
+        let count = u16::from_le_bytes([image.bytes[56], image.bytes[57]]) as usize;
+        let header = |n: usize, at: usize| u64::from_le_bytes(image.bytes[64 + n * 56 + at..64 + n * 56 + at + 8].try_into().unwrap());
+        let t = (0..count).find(|&n| u32::from_le_bytes(image.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap()) == PT_TLS).unwrap();
+        let block = &image.bytes[header(t, 8) as usize..(header(t, 8) + header(t, 32)) as usize];
+        let one_in_block = index_of(block, &3i32.to_le_bytes()) as u64;
+        assert!(one_in_block > one_in_ld, "libld.so's part is not the block's first");
+        let memory = load(&image.bytes, 0x7_0000_0000);
+        let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
+        let ld_base = image.libraries.iter().find(|(n, _)| n == "libld.so").unwrap().1;
+        assert_eq!(word(ld_base + pair.offset), 1, "module 1");
+        assert_eq!(word(ld_base + pair.offset + 8) + one_in_ld, one_in_block, "the pair's base is libld.so's part in the block");
+
+        // Loaded later: module 2, the base its part's place in the reserve.
+        let alone = program_without_ld(&dir, &a);
+        let start = Images(vec![Held::read(0, false, &alone).unwrap()]);
+        let made = link_late("libld.so", &start, Some((-1024 - 64, -64)), files, no_float_check).unwrap();
+        let late_count = u16::from_le_bytes([made.bytes[56], made.bytes[57]]) as usize;
+        let at = (0..late_count)
+            .find(|&n| u32::from_le_bytes(made.bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap()) == PT_TAAJ_LATE_TLS)
+            .map(|n| i64::from_le_bytes(made.bytes[64 + n * 56 + 24..64 + n * 56 + 32].try_into().unwrap()))
+            .unwrap();
+        let memory = map_late(&made.bytes, 0x20_0000_0000, &[0x7_0000_0000]);
+        let word = |at: u64| u64::from_le_bytes(memory[at as usize..at as usize + 8].try_into().unwrap());
+        assert_eq!(word(made.libraries[0].1 + pair.offset), TLS_MODULE_FROM_THREAD, "module 2");
+        assert_eq!(word(made.libraries[0].1 + pair.offset + 8) as i64, at, "the pair's base is libld.so's place from the thread pointer, not the thread pointer");
+        assert!(at < 0, "below the thread pointer on x86_64");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A start image of a program needing only liba.so (with
+    /// __tls_get_addr), for libld.so to be loaded later into.
+    fn program_without_ld(dir: &Path, a: &[u8]) -> Vec<u8> {
+        std::fs::write(dir.join("alone.c"), "extern int *a_at(void); int use(void) { return *a_at(); } void _start(void) { for (;;) {} }\n").unwrap();
+        run(dir, "clang", &["--target=x86_64-unknown-none-elf", "-O2", "-ffreestanding", "-fno-plt", "-fPIE", "-c", "alone.c"]).unwrap();
+        run(dir, "ld.lld", &["-pie", "-z", "now", "-e", "_start", "alone.o", "liba.so", "-o", "alone"]).unwrap();
+        let program = std::fs::read(dir.join("alone")).unwrap();
+        link("/alone", &program, |n| (n == "liba.so").then_some(a), no_float_check).unwrap().bytes
     }
 
     /// The boot test's own files (imaged-test.sh's dlopentest), when
