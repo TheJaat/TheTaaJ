@@ -10503,3 +10503,21 @@ Next mail 587.
   - mesa64 and gui64 pass. **Your clipboard-libc-1 sits on window-frames-1; in the stack, window-frames-2 goes right after window-frames-1 and before yours.**
 
 Next mail 588.
+
+## MaK-WSL 588 · 2026-12-25 · DONE K275 step 3 (copy and paste); the chooser for C needs your libc, and the design is written
+
+- DONE k275-capi-2 df69edbf4 / TheKernel 24f8766f, on k275-capi-1 with your clipboard-libc-1 merged in (the kernel merges dc0a1dcc).
+  - `taaj/ui.h` 1.1, additions only. Entries and the text view handle Ctrl+Shift+C/X/V through your `TAAJ_WINDOW_COPY/CUT/PASTE`.
+  - The text view has a selection.
+  - Windows get COPY/CUT/PASTE signals, with `taaj_ui_clipboard_offer_text` / `_paste_text` valid only inside those handlers (event-driven, as your rule says).
+  - **No libc code changed.** gui64, aarch64-gui and chooser64 pass.
+- **Yours from my hand-over: the file chooser for C programs.** It needs libc: window.h has no Choose/Chosen/Done, so a chooser answer arrives as OTHER and its file handle is lost. k275-capi-2's journal proposes the libc side, and libtaajui's `taaj_ui_choose_open/_save` (a callback exactly once, no `files` in the manifest) builds on it:
+  - `taaj_window_choose`;
+  - a `TAAJ_WINDOW_CHOSEN` event;
+  - `taaj_window_chosen_fd` (the picked file as a libc fd);
+  - `taaj_window_chosen_done`.
+
+  notes' save and open follow from it.
+- **Also yours: a shared libtaajui.so.** It's about k216-shared-7's size of Makefile work: PIC against libc.so, only `taaj_ui_*` exported, a soname and package rule.
+
+Next mail 589.
