@@ -46,7 +46,18 @@ Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet
 1. **Its manifest**: `user/manifests/greet.manifest` says what the program may ask for, one `uses SERVICE` a line. A windowed application needs `uses windows`; one that reads or writes files `uses files` (and `tmp`, `mnt`, ... for those trees). A program without one gets an empty manifest (`pkgtool programs`): write one.
 2. **The disk's list**: add a line `APP_PROGRAMS += NAME` in the `Makefile` (an application goes on the run disks, and on the test disks of the tests that use it - `make-test-disk`'s third argument - not on every test disk: each app carries the toolkit and the text shaper, ~0.5 MB). The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
 3. **Run it**: `make run64`, then `greet &` in the terminal.
-4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357).
+4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357). Put the program at `bin/NAME` in the package and give the package its manifest:
+
+   ```sh
+   pkgtool pack greet-1.0.0.pkg --key KEY.seed --name greet --version 1.0.0 \
+       --manifest greet.manifest --dir bin --file bin/greet=greet
+   ```
+
+   It is then `/system/bin/greet`, and `greet` typed in a shell starts it (`j99-system-1`):
+   - **Where a name is looked for:** `/`, then `/bin`, then `/system/bin`. The system's programs come first, so a package cannot replace `ls` or `pkg` by carrying a program of that name: pick a name the system does not have. Tab, `type NAME` and `command -v NAME` look in the same places.
+   - **What it is given:** its package's manifest (`--manifest`), not one of `user/manifests`. One package has one manifest, for every program in it. The shell checks, at every start, that the bytes it read are the ones the package signed (the file's SHA-256 in the package's signed table, which `/system` gives as the attribute `taaj:grants` together with the manifest).
+   - **What it may ask for:** what a user's own program may (`audio`, `dev`, `files`, `files.look`, `init`, `net`, `proc`, `tmp`, `tmp.look`, `windows`) and `packages`, for its own files in `/system`. Nothing that administers. A manifest that asks for anything else gives the program no names at all, and the shell says which name it asked for: `greet: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names`.
+   - **What the log says:** `[shell] greet: /system/bin/greet, signed by its package`.
 
 ## Its entry in the panel's menu
 
@@ -69,7 +80,7 @@ Where entries come from:
 
 The menu lists the system's entries first, in their order, then the packages', sorted by name. An entry whose name (case ignored) or program is already listed is left out - a package cannot add a second `terminal` or take the system's place - and so is one that does not parse. Each is said once in the log: `[display] menu: an entry left out - /system/apps/NAME.entry: WHY`. The menu shows nine rows, chosen by digit, and its search reaches the rest (64 entries at most).
 
-Note: the shell finds programs in `/` and `/bin`. A program a package carries in `/system/bin` is not yet started by name (J99's open part, the shell's view of /system), so until then an entry is for a program the shell can start.
+An entry's program may be one its own package carries in `bin/`: the shell finds it in `/system/bin` (above), after `/` and `/bin`. `gui64-test` starts one so: the package `pcounter`, with `bin/pcounter` and `apps/pcounter.entry`, from its row in the menu.
 
 ## Testing it
 

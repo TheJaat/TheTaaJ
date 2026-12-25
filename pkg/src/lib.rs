@@ -40,6 +40,7 @@ pub mod programs;
 pub mod repo;
 pub mod record;
 pub mod switch;
+pub mod system;
 pub mod signature;
 pub mod stream;
 

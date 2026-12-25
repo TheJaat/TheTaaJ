@@ -2464,6 +2464,28 @@ define put-probe-package
 	@rm -rf $(1).probe
 endef
 
+# A package with a program and its menu entry (j99-system-1, J99 with
+# K275): DISK gets `pcounter` 1.0.0 - bin/pcounter, a copy of BIN's
+# counter, and apps/pcounter.entry ("Package counter") - with the
+# manifest "uses windows", signed by the build's key (which the test
+# disks trust) and in use. gui-test.sh finds it in the menu, starts it,
+# and sees the shell start it from /system/bin, signed by its package,
+# and its window open. Any other package in use on DISK is replaced:
+# test disks have none.
+define put-menu-package
+	@rm -rf $(1).menu && mkdir -p $(1).menu
+	@printf 'program pcounter\nname Package counter\n' > $(1).menu/pcounter.entry
+	@printf 'uses windows\n' > $(1).menu/manifest
+	@$(PKGTOOL) pack $(1).menu/pcounter-1.0.0.pkg --key $(SIGNING_KEY).seed --name pcounter --version 1.0.0 \
+	    --summary "the tests' package with a menu entry" --manifest $(1).menu/manifest --dir bin --dir apps \
+	    --file bin/pcounter=$(2)/counter --file apps/pcounter.entry=$(1).menu/pcounter.entry > /dev/null
+	@echo "pcounter 1.0.0" > $(1).menu/active
+	@$(TFSTOOL_RS) put $(1) packages/pcounter-1.0.0.pkg $(1).menu/pcounter-1.0.0.pkg > /dev/null
+	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; true
+	@$(TFSTOOL_RS) put $(1) packages/active $(1).menu/active > /dev/null
+	@rm -rf $(1).menu
+endef
+
 # Users and the log-in (K108, users-1 to 3): a user list made in the
 # shell, a log-in at the next start, an administrator's session and a
 # user's with only their view of the disk, no password logged, and a
@@ -5259,6 +5281,10 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
+	@# pcounter, the package with a menu entry (j99-system-1), first: it
+	@# writes packages/active whole, where put-notes' put-store-package
+	@# adds its line to what is there.
+	$(call put-menu-package,$(GUI64_LOG).disk,$(USER_BIN))
 	@# notes, libtaajui's demo (k275-capi-1): gui-test.sh's last step.
 	$(call put-notes,$(GUI64_LOG).disk,$(C_BIN)/notes)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
@@ -5282,6 +5308,7 @@ aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 taajui-aarch64 tfst
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	$(call put-menu-package,$(GUI_A64_LOG).disk,$(A64_USER_BIN))
 	$(call put-notes,$(GUI_A64_LOG).disk,$(C_A64_BIN)/notes)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GUI_A64_LOG).disk $(GUI_A64_LOG)
 	@echo "aarch64-gui-test passed"
@@ -7301,12 +7328,16 @@ watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 
 # packagefs (J99): packages shown at /system, never unpacked - one put
 # in use on the host and one changed after it was signed, then pkg add,
-# an update, two refusals and pkg remove, each checked by pkgcheck - on
-# both CPUs (scripts/packages-test.sh).
+# an update, two refusals and pkg remove, each checked by pkgcheck; then
+# a package's own programs started by name from /system/bin (j99-system-1:
+# copies of cat - one given its package's manifest, one refused the mnt
+# its manifest asks for, one that cannot take /bin's pkg) - on both CPUs
+# (scripts/packages-test.sh).
 PACKAGES64_LOG = $(BUILD_DIR)/packages64.log
 packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/packages-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
-	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck
+	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck \
+	    $(CURDIR)/$(USER_BIN)/cat $(CURDIR)/$(A64_USER_BIN)/cat
 	@echo "packages64-test passed"
 
 # A signed repository (J101): pkg update and pkg fetch over HTTPS from

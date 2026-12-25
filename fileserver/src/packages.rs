@@ -43,6 +43,25 @@ use crate::{names, Attribute, Store};
 /// mailbox 19).
 pub const SIGNED_HASH: &str = "taaj:sha256";
 
+/// The attribute every file in /system has (J99, j99-system-1): what a
+/// program in the file is given - its SHA-256 as signed (32 bytes), then
+/// its package's manifest (K105's text, which the package's signature
+/// covers; empty for none), RAW. The shell starts a package's program by
+/// name from /system/bin and reads this, once, to know both together:
+/// the hash its sealed image must have and the names it may get. One
+/// attribute, not two, so that the two cannot come from two sets of
+/// packages - a `pkg add` between two reads could pair one version's
+/// hash with another's manifest; one answer is one store.
+pub const GRANTS: &str = "taaj:grants";
+
+/// The longest manifest GRANTS carries. Every manifest TheTaaJ has is a
+/// few lines. A package may hold MANIFEST_MAX (16 KiB), but GRANTS must
+/// stay small enough to be copied with the file (`cp` keeps attributes,
+/// and a TaajFS file holds at most ATTRIBUTE_VALUE_MAX, under 4 KiB, of
+/// them all together): a longer manifest gives its files no GRANTS, and
+/// a program from it is started with no names - the shell says so.
+pub const GRANTS_MANIFEST_MAX: usize = 2048;
+
 /// A file of a layer: what it is, its mode, its path from the root of
 /// the tree, and where its bytes are in its package - a link's bytes
 /// are its target.
@@ -62,6 +81,9 @@ pub struct LayerFile {
 pub struct Layer {
     /// The package's name, for what `new` says.
     pub name: String,
+    /// The package's manifest (K105's text, signed with it): what its
+    /// programs are given, said by GRANTS.
+    pub manifest: String,
     pub files: Vec<LayerFile>,
 }
 
@@ -100,6 +122,8 @@ pub struct PackageStore<S: Source> {
     /// Each directory's names, in name order.
     children: BTreeMap<String, Vec<String>>,
     names: Vec<String>,
+    /// Each layer's manifest, by layer: what GRANTS says.
+    manifests: Vec<String>,
     source: S,
     /// Every file's change stamp: one for the whole set, higher for
     /// each new set the service makes (STAT's "changed later").
@@ -118,6 +142,7 @@ impl<S: Source> PackageStore<S> {
             nodes: BTreeMap::new(),
             children: BTreeMap::new(),
             names: layers.iter().map(|layer| layer.name.clone()).collect(),
+            manifests: layers.iter().map(|layer| layer.manifest.clone()).collect(),
             source,
             stamp,
         };
@@ -231,15 +256,24 @@ impl<S: Source> Store for PackageStore<S> {
         Ok((node.kind, node.size))
     }
 
-    /// A file's signed hash (SIGNED_HASH); a directory has none, and a
-    /// link has its target's hash only through its target.
+    /// A file's signed hash (SIGNED_HASH), and its hash with its
+    /// package's manifest (GRANTS) if that is not too long; a directory
+    /// has none, and a link has its target's only through its target.
     fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>, Status> {
+        use taajfs::format::attribute_type::RAW;
         let node = self.find(path)?;
-        Ok(if node.kind == Kind::File {
-            alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &node.hash)]
-        } else {
-            Vec::new()
-        })
+        if node.kind != Kind::File {
+            return Ok(Vec::new());
+        }
+        let mut attributes = alloc::vec![Attribute::new(SIGNED_HASH, RAW, &node.hash)];
+        let manifest = self.manifests.get(node.layer).map_or("", String::as_str);
+        if manifest.len() <= GRANTS_MANIFEST_MAX {
+            let mut grants = Vec::with_capacity(32 + manifest.len());
+            grants.extend_from_slice(&node.hash);
+            grants.extend_from_slice(manifest.as_bytes());
+            attributes.push(Attribute::new(GRANTS, RAW, &grants));
+        }
+        Ok(attributes)
     }
 
     fn read_only(&self) -> bool {
@@ -365,6 +399,7 @@ mod tests {
         let layers = alloc::vec![
             Layer {
                 name: String::from("ls"),
+                manifest: String::from("uses files from files.look\n"),
                 files: alloc::vec![
                     file(Kind::File, 0o755, "bin/ls", 8, 12),
                     file(Kind::Symlink, 0o777, "bin/dir", 21, 2),
@@ -373,6 +408,7 @@ mod tests {
             },
             Layer {
                 name: String::from("libc"),
+                manifest: String::new(),
                 files: alloc::vec![
                     file(Kind::Directory, 0o700, "bin", 0, 0),
                     file(Kind::Directory, 0o755, "lib", 0, 0),
@@ -428,7 +464,11 @@ mod tests {
         let hash = file(Kind::File, 0, "lib/libc.a", 0, 0).hash;
         assert_eq!(
             store.attributes("lib/libc.a"),
-            Ok(alloc::vec![Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &hash)])
+            Ok(alloc::vec![
+                Attribute::new(SIGNED_HASH, taajfs::format::attribute_type::RAW, &hash),
+                // No manifest: the hash alone.
+                Attribute::new(GRANTS, taajfs::format::attribute_type::RAW, &hash),
+            ])
         );
         assert_eq!(store.attributes("/bin/ls").unwrap()[0].value, file(Kind::File, 0, "bin/ls", 0, 0).hash);
         // A directory and a link have none; nothing, NotFound.
@@ -437,6 +477,42 @@ mod tests {
         assert_eq!(store.attributes("nothing"), Err(Status::NotFound));
         // Nobody can give a file in /system another.
         assert!(store.set_attribute("lib/libc.a", Attribute::new(SIGNED_HASH, 0, &[0; 32])).is_err());
+    }
+
+    #[test]
+    fn every_file_says_its_grants_with_its_hash() {
+        use taajfs::format::attribute_type::RAW;
+        let (mut layers, memory) = two();
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        // ls's program: its own hash, then its package's manifest - one
+        // value, so the two are always of one set (J99).
+        let mut grants = file(Kind::File, 0, "bin/ls", 0, 0).hash.to_vec();
+        grants.extend_from_slice(b"uses files from files.look\n");
+        let got = store.attributes("bin/ls").unwrap();
+        assert_eq!(got[1], Attribute::new(GRANTS, RAW, &grants));
+        // Every file of the package, its manual too, with its own hash.
+        let mut manual = file(Kind::File, 0, "share/man/ls", 0, 0).hash.to_vec();
+        manual.extend_from_slice(b"uses files from files.look\n");
+        assert_eq!(store.attributes("share/man/ls").unwrap()[1].value, manual);
+        // None for a directory or a link.
+        assert!(store.attributes("bin").unwrap().is_empty());
+        assert!(store.attributes("bin/dir").unwrap().is_empty());
+        assert!(store.set_attribute("bin/ls", Attribute::new(GRANTS, RAW, &[0; 32])).is_err());
+        // What the shell reads it as (pkg::system).
+        assert_eq!(GRANTS, pkg::system::GRANTS);
+        assert_eq!(pkg::system::grants(&grants), Some((file(Kind::File, 0, "bin/ls", 0, 0).hash, "uses files from files.look\n")));
+        // A manifest of GRANTS_MANIFEST_MAX is carried; one byte more is
+        // not, and SIGNED_HASH stays.
+        let (_, memory) = two();
+        layers[0].manifest = "#".repeat(GRANTS_MANIFEST_MAX);
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        assert_eq!(store.attributes("bin/ls").unwrap()[1].value.len(), 32 + GRANTS_MANIFEST_MAX);
+        let (_, memory) = two();
+        layers[0].manifest.push('#');
+        let mut store = PackageStore::new(&layers, memory, 7).unwrap();
+        let got = store.attributes("bin/ls").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, SIGNED_HASH);
     }
 
     #[test]
