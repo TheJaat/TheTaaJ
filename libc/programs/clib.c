@@ -67,6 +67,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/timeb.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -792,6 +793,13 @@ static void clocks_and_dates(void)
     check(first >= 0 && time(&stored) >= first && stored >= first, "time");
     struct timeval tv;
     check(gettimeofday(&tv, NULL) == 0 && tv.tv_sec >= first && tv.tv_usec >= 0 && tv.tv_usec < 1000000, "gettimeofday");
+    struct timeb tb;
+    memset(&tb, 0x55, sizeof tb);
+    check(ftime(&tb) == 0 && tb.time >= first && tb.time <= time(NULL) && tb.millitm < 1000 && tb.timezone == 0 &&
+              tb.dstflag == 0,
+          "ftime: time()'s second, milliseconds, no zone");
+    check(_POSIX_VDISABLE == 0 && pathconf("/", _PC_VDISABLE) == _POSIX_VDISABLE,
+          "_POSIX_VDISABLE: '\\0', as pathconf(_PC_VDISABLE)");
     check(is_date(0, 70, 0, 1, 0, 0, 0, 4, 0), "gmtime of 0: Thursday 1 January 1970");
     check(is_date(951782400, 100, 1, 29, 0, 0, 0, 2, 59), "gmtime of 29 February 2000");
     check(is_date(68169600, 72, 1, 29, 0, 0, 0, 2, 59), "gmtime of 29 February 1972");

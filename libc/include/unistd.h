@@ -158,6 +158,13 @@ int getentropy(void *buffer, size_t length);
 /* POSIX's threads (pthread.h) are here: POSIX 2008's value, as glibc's.
  * Programs that ask whether there are threads ask this. */
 #define _POSIX_THREADS 200809L
+/* The c_cc value meaning "this terminal key is turned off" (termios.h):
+ * '\0', Linux's and glibc's, which ports compile against, and what
+ * pathconf(_PC_VDISABLE) answers. TheTaaJ's terminal keeps c_cc but
+ * does not read it (termios.h): its keys are fixed - Ctrl+C a signal
+ * only while ISIG is on - so a key set to this, as any other c_cc
+ * change, changes nothing yet. */
+#define _POSIX_VDISABLE '\0'
 long sysconf(int name);
 
 /* A file system's limits (J40): the same on every one TheTaaJ has -
