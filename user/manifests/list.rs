@@ -23,6 +23,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("calc", include_str!("calc.manifest")),
     ("calendar", include_str!("calendar.manifest")),
     ("cat", include_str!("cat.manifest")),
+    ("cchoose", include_str!("cchoose.manifest")),
     ("cexec", include_str!("cexec.manifest")),
     ("choosecheck", include_str!("choosecheck.manifest")),
     ("ckeys", include_str!("ckeys.manifest")),

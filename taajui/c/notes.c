@@ -9,6 +9,12 @@
    moves to its text. Ctrl+S says every note's title; Escape or the close
    box ends it. A timer says, every two seconds, when the notes changed.
 
+   Files (k275-chooser-1), through the system's file chooser only - its
+   manifest gives it windows and nothing else: Ctrl+O opens a file the
+   user picks as a new note (its name the title), Ctrl+E saves the
+   selected note's text to a file the user picks (its title, ".txt",
+   suggested). The chooser hands notes that one file, open.
+
    Copy and paste (k275-capi-2): in the title field and the text, the
    widgets' own (Shift with the arrows or Ctrl+A to select, then
    Ctrl+Shift+C, X or V). With the list's focus, Ctrl+Shift+C copies the
@@ -17,9 +23,7 @@
    window's COPY, CUT and PASTE handlers.
 
    Everything it does is said as "[notes] ..." lines in the system log
-   (syslog), which the boot test reads. The notes live in memory: files
-   wait for the chooser in taaj/ui.h, which needs taaj/window.h to pass the
-   chooser's answer on (k275-capi-2's journal, "Not done"). */
+   (syslog), which the boot tests read. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +32,7 @@
 #include <string.h>
 #include <syslog.h>
 #include <taaj/ui.h>
+#include <unistd.h>
 
 /* The header's struct as the library lays it out (its host tests check
    the same offsets). */
@@ -40,6 +45,8 @@ _Static_assert(offsetof(struct taaj_ui_event, canvas) == 48, "the canvas last, p
 #define WIDTH 520
 #define HEIGHT 340
 #define SKETCH_HEIGHT 80
+/* The most of a file Ctrl+O reads into a note: a text view's. */
+#define FILE_MAX TAAJ_UI_TEXT_MAX
 
 struct note {
     char title[TITLE_MAX * 4 + 1]; /* UTF-8: up to 4 bytes a character */
@@ -263,6 +270,111 @@ static void on_pointer(taaj_ui_widget *widget, const struct taaj_ui_event *event
     }
 }
 
+/* ---- files, through the chooser (k275-chooser-1) --------------------- */
+
+static const char *chosen_words(int status) {
+    switch (status) {
+    case TAAJ_UI_CHOSEN_CANCELLED: return "cancelled";
+    case TAAJ_UI_CHOSEN_FAILED: return "failed";
+    case TAAJ_UI_CHOSEN_REFUSED: return "refused";
+    default: return "picked";
+    }
+}
+
+/* Ctrl+O's answer: the file's text (its first FILE_MAX bytes) as a new
+   note, its name the title. */
+static void on_opened(taaj_ui_widget *widget, int status, int fd, const char *name, void *data) {
+    (void)widget;
+    (void)data;
+    if (status != TAAJ_UI_CHOSEN_PICKED) {
+        say("open: the chooser: %s", chosen_words(status));
+        return;
+    }
+    char *body = malloc(FILE_MAX + 1);
+    if (body == NULL) {
+        syslog(LOG_ERR, "FAILED: out of memory");
+        exit(1);
+    }
+    size_t length = 0;
+    for (;;) {
+        ssize_t n = read(fd, body + length, FILE_MAX - length);
+        if (n <= 0 || (length += (size_t)n) == FILE_MAX)
+            break;
+    }
+    close(fd);
+    /* A 0 byte would end the note there: the text view's text is a
+       string. */
+    body[length] = 0;
+    int row = add(name, body);
+    free(body);
+    if (row < 0) {
+        say("no room for %s", name);
+        return;
+    }
+    must(taaj_ui_list_select(list, row), "the opened row");
+    show(row);
+    say("opened %s: %zu bytes as note %d", name, length, row + 1);
+}
+
+/* What Ctrl+E saves: the note's number and its text as it was when
+   asked (the note may change, or go, while the chooser is open). Freed by
+   the callback, which is called once whatever happens. */
+struct saving {
+    int n;
+    char *body;
+};
+
+/* Ctrl+E's answer: the note's text written to the file, then the save
+   said done - kept only if every byte was written. */
+static void on_saved(taaj_ui_widget *widget, int status, int fd, const char *name, void *data) {
+    struct saving *saving = data;
+    int n = saving->n;
+    char *body = saving->body;
+    free(saving);
+    if (status != TAAJ_UI_CHOSEN_PICKED) {
+        say("save: the chooser: %s", chosen_words(status));
+        free(body);
+        return;
+    }
+    size_t length = strlen(body), at = 0;
+    while (at < length) {
+        ssize_t wrote = write(fd, body + at, length - at);
+        if (wrote <= 0)
+            break;
+        at += (size_t)wrote;
+    }
+    int kept = at == length && close(fd) == 0;
+    if (at != length)
+        close(fd);
+    free(body);
+    must(taaj_ui_choose_done(widget, kept), "the save done");
+    if (kept)
+        say("saved note %d as %s: %zu bytes", n + 1, name, length);
+    else
+        say("could not save note %d as %s: %zu of %zu bytes", n + 1, name, at, length);
+}
+
+/* The note's title as a file's name: what a name may not hold (a '/', a
+   control character) as '-', cut at a character's edge to leave room for
+   ".txt" within 64 bytes; "note.txt" for a title with nothing left. */
+static void file_name(const char *title, char *out, size_t size) {
+    size_t at = 0, limit = 64 - 4 < size - 5 ? 64 - 4 : size - 5;
+    for (const unsigned char *p = (const unsigned char *)title; *p && at < limit; p++) {
+        if ((*p & 0xC0) == 0xC0) { /* a character's first byte: does it all fit? */
+            size_t length = (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : 4;
+            if (at + length > limit)
+                break;
+        }
+        out[at++] = (*p == '/' || *p < 0x20 || *p == 0x7F) ? '-' : (char)*p;
+    }
+    while (at > 0 && out[at - 1] == '.') /* "." and ".." are not names */
+        at--;
+    if (at == 0)
+        snprintf(out, size, "note.txt");
+    else
+        snprintf(out + at, size - at, ".txt");
+}
+
 /* Keys nothing in the window took. */
 static void on_key(taaj_ui_widget *widget, const struct taaj_ui_event *event, void *data) {
     (void)data;
@@ -272,6 +384,33 @@ static void on_key(taaj_ui_widget *widget, const struct taaj_ui_event *event, vo
         for (int n = 0; n < count && at < sizeof line - 1; n++)
             at += (size_t)snprintf(line + at, sizeof line - at, "%s%s", n ? " / " : "", notes[n].title);
         say("%d notes: %s", count, line);
+    } else if ((event->modifiers & TAAJ_UI_MOD_CONTROL) && event->key == 'o') {
+        int asked = taaj_ui_choose_open(widget, "Open a file as a note", on_opened, NULL);
+        if (asked < 0)
+            say("open: %s", taaj_ui_strerror(asked));
+        else
+            say("asked for a file to open");
+    } else if ((event->modifiers & TAAJ_UI_MOD_CONTROL) && event->key == 'e') {
+        if (current < 0) {
+            say("save: no note selected");
+            return;
+        }
+        char name[65];
+        file_name(notes[current].title, name, sizeof name);
+        struct saving *saving = malloc(sizeof *saving);
+        if (saving == NULL) {
+            syslog(LOG_ERR, "FAILED: out of memory");
+            exit(1);
+        }
+        saving->n = current;
+        saving->body = copy(notes[current].body);
+        int asked = taaj_ui_choose_save(widget, "Save the note", name, on_saved, saving);
+        if (asked < 0) {
+            say("save: %s", taaj_ui_strerror(asked));
+            free(saving->body);
+            free(saving);
+        } else
+            say("asked where to save note %d, as %s", current + 1, name);
     } else if (event->key == TAAJ_UI_KEY_ESCAPE) {
         say("closing");
         must(taaj_ui_widget_destroy(widget), "the window");

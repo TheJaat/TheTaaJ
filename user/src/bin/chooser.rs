@@ -202,7 +202,16 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
     };
     browser.set_entries(listed);
     let heading = format!("{}: {}", if forward.save { "Save" } else { "Open" }, forward.title);
-    let mut app = match App::open_on(channel, heading.as_bytes(), WIDTH, HEIGHT) {
+    // The window's title is at most the protocol's TITLE_MAX (32 bytes),
+    // the heading up to 6 + chooser::TITLE_MAX (48): cut at a character's
+    // edge, or the display refuses the window and the choice fails - any
+    // title over 26 bytes did (k275-chooser-1's first chooser64-test).
+    // The whole heading is still drawn in the window.
+    let mut title_end = heading.len().min(gui::protocol::TITLE_MAX);
+    while !heading.is_char_boundary(title_end) {
+        title_end -= 1;
+    }
+    let mut app = match App::open_on(channel, heading[..title_end].as_bytes(), WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
             log!("choice {number} for window {}: no window ({})", forward.window, error.describe());

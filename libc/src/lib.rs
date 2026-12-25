@@ -144,6 +144,9 @@ pub mod fsquery;
 pub mod xattr;
 /// taaj/window.h: windows for C programs (c-window-1).
 pub mod window;
+/// A window's file choice, one at a time (k275-chooser-1): host-tested
+/// on its own.
+pub mod choice;
 /// taaj/tls.h's two calls that need the machine: the trust's loading
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).

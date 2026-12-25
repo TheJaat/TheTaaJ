@@ -1644,6 +1644,39 @@ define notes-package
 	@$(PKGTOOL) pack $(1)/notes-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name notes --version $(PACKAGE_VERSION) \
 	    --summary "notes, libtaajui's demo: its menu entry" --dir apps --file apps/notes.entry=$(TAAJUI_DIR)/apps/notes.entry > /dev/null
 endef
+# libtaajui.so.1 (k275-chooser-1): the toolkit as a shared library, on
+# k216-shared-7's pattern - the same crate built position-independent,
+# linked against libc.so, only taaj_ui_* exported, its SONAME the
+# interface's major version (minor versions only add); and notes linked
+# with it, in C_BIN/dynamic (tools/build-taajui-so.sh says how). The
+# taajui package puts it at /system/lib, where imaged links it ahead of
+# time with a program that names it; it needs libc (libc.so). Its header
+# is libc-dev's (include/taaj/ui.h: one owner per file).
+TAAJUI_SONAME = libtaajui.so.$(shell sed -n 's/^\#define TAAJ_UI_VERSION_MAJOR \([0-9][0-9]*\).*/\1/p' $(LIBC_DIR)/include/taaj/ui.h)
+.PHONY: taajui-shared64 taajui-shared-aarch64 taajui-package64 taajui-package-aarch64
+taajui-shared64: libc-shared64 taajui64
+ifeq ($(HAVE_CC),yes)
+	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) tools/build-taajui-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)"
+endif
+taajui-shared-aarch64: libc-shared-aarch64 taajui-aarch64
+ifeq ($(HAVE_CC),yes)
+	@USER_A64_TARGET=$(USER_A64_TARGET) LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_NM=$(LLVM_NM) tools/build-taajui-so.sh aarch64 $(C_A64_BIN) "$(TAAJ_A64_CFLAGS)"
+endif
+# taajui-package DIR: DIR/taajui-VERSION.pkg, from DIR's libtaajui.so build.
+define taajui-package
+	@[ -f $(1)/$(TAAJUI_SONAME) ] || { echo "FAIL: no $(1)/$(TAAJUI_SONAME) (make taajui-shared64 or taajui-shared-aarch64)" >&2; exit 1; }
+	@$(PKGTOOL) pack $(1)/taajui-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name taajui --version $(PACKAGE_VERSION) \
+	    --summary "libtaajui, the window toolkit for C programs, as a shared library" --needs libc --dir lib \
+	    --file lib/$(TAAJUI_SONAME)=$(1)/$(TAAJUI_SONAME) > /dev/null
+endef
+taajui-package64: taajui-shared64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call taajui-package,$(C_BIN))
+endif
+taajui-package-aarch64: taajui-shared-aarch64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call taajui-package,$(C_A64_BIN))
+endif
 # put-notes DISK FILE: notes in DISK's /bin, signed with the disk's
 # other programs (sign-disk-for) - its manifest, user/manifests/
 # notes.manifest, gives it "windows" - and the notes package (its menu
@@ -2208,11 +2241,21 @@ paint64-test: iso64 cprogs64 tfstool-rs
 # (asked first) and opens through the chooser's window; a second request
 # at once refused; a program that ends before its save is done leaves
 # the file as it was, and no FILE.saving (scripts/chooser-test.sh).
-# choosecheck is the test's own program, on its disk only.
+# choosecheck is the test's own program, on its disk only. And from C
+# (k275-chooser-1): cchoose (libc/programs/cchoose.c, built for this test
+# alone) through taaj/window.h, and notes through libtaajui's
+# taaj_ui_choose_open and _save - each given windows and no files.
 CHOOSER64_LOG = $(BUILD_DIR)/chooser64.log
 .PHONY: chooser64-test
-chooser64-test: iso64 cprogs64 tfstool-rs
+chooser64-test: iso64 cprogs64 taajui64 tfstool-rs
 	$(call make-test-disk,$(CHOOSER64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),paint choosecheck)
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/cchoose.c -o $(C_BIN)/cchoose.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/cchoose.o $(LIBC_A) -o $(C_BIN)/cchoose
+	$(call sign-disk-for,$(CHOOSER64_LOG).disk,cchoose=$(C_BIN)/cchoose)
+	@$(TFSTOOL_RS) put $(CHOOSER64_LOG).disk bin/cchoose $(C_BIN)/cchoose > /dev/null
+	$(call put-notes,$(CHOOSER64_LOG).disk,$(C_BIN)/notes)
+endif
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/chooser-test.sh $(ISO64_IMG) $(CHOOSER64_LOG).disk $(CHOOSER64_LOG)
 	@echo "chooser64-test passed"
 
@@ -3195,6 +3238,9 @@ libc-test:
 	$(LIBC_DIR)/target/imaged-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/named.rs -o $(LIBC_DIR)/target/named-test
 	$(LIBC_DIR)/target/named-test
+	@# A window's file choice, one at a time (k275-chooser-1).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/choice.rs -o $(LIBC_DIR)/target/choice-test
+	$(LIBC_DIR)/target/choice-test
 	@# dlsym's and dladdr's reading of the objects' symbol tables (shlib-7).
 	rustc --edition 2021 --test $(LIBC_DIR)/src/symbols.rs -o $(LIBC_DIR)/target/symbols-test
 	$(LIBC_DIR)/target/symbols-test

@@ -15,8 +15,16 @@
 //! CUT and PASTE named, and the two calls over taaj::window's own
 //! `Window::copy` and `Window::pasted` - the display's protocol as the
 //! Rust programs use it (the terminal, counter, edit), nothing new.
+//!
+//! The file chooser (k275-chooser-1, for libtaajui's taaj_ui_choose_*):
+//! CHOSEN named, and three calls over taaj::window's `Window::choose`,
+//! `chosen` and `done` - as paint, edit and view ask. The one file the
+//! user picked enters this program's descriptor table as any open file
+//! does (descriptors.rs's `File`): its channel, an offset, the flags.
+//! One choice at a time per window (choice.rs).
 
-use crate::errno::{errno, EACCES, EAGAIN, EINVAL, EIO, ENOENT, ENOMEM, EPIPE};
+use crate::choice::Choice;
+use crate::errno::{errno, EACCES, EAGAIN, EBUSY, EINVAL, EIO, EMFILE, ENOENT, ENOMEM, EPIPE};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::ffi::{c_char, c_int, CStr};
@@ -50,7 +58,24 @@ pub mod kind {
     pub const COPY: c_int = 13;
     pub const CUT: c_int = 14;
     pub const PASTE: c_int = 15;
+    // 16 is BUFFERED's (MaK-WSL's, another branch): the next one taken
+    // here is 17, said in the header as an explicit `= 17`.
+    pub const CHOSEN: c_int = 17;
 }
+
+/// TAAJ_WINDOW_CHOOSER_TITLE_MAX and _NAME_MAX.
+pub const CHOOSER_TITLE_BYTES: usize = 48;
+pub const CHOOSER_NAME_BYTES: usize = 64;
+const _: () = assert!(CHOOSER_TITLE_BYTES == gui::chooser::TITLE_MAX && CHOOSER_NAME_BYTES == gui::chooser::NAME_MAX);
+// TAAJ_WINDOW_PICKED... are gui::chooser::Status's bytes.
+const _: () = {
+    use gui::chooser::Status;
+    assert!(Status::Picked as u8 == crate::choice::PICKED);
+    assert!(Status::Picked as u8 == 0 && Status::Cancelled as u8 == 1 && Status::Failed as u8 == 2 && Status::Refused as u8 == 3);
+};
+/// fcntl.h's O_RDONLY and O_WRONLY: a picked file's descriptor's flags.
+const O_RDONLY: c_int = 0;
+const O_WRONLY: c_int = 1;
 
 /// TAAJ_WINDOW_CLIPBOARD_MAX.
 pub const CLIPBOARD_BYTES: usize = 65536;
@@ -117,6 +142,15 @@ pub struct Paste {
     pub length: u32,
 }
 
+/// The chooser's answer (k275-chooser-1): its status, and the picked
+/// name's length.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Chosen {
+    pub status: u32,
+    pub length: u32,
+}
+
 /// struct taaj_window_frame_stats.
 #[repr(C)]
 pub struct FrameStats {
@@ -140,6 +174,7 @@ pub union Payload {
     pub on: c_int,
     pub shown: Shown,
     pub paste: Paste,
+    pub chosen: Chosen,
 }
 
 /// struct taaj_window_event. `kind` is the C enum: an int on every
@@ -182,6 +217,12 @@ pub struct CWindow {
     /// The last TAAJ_WINDOW_PASTE's length, until it is read: its text
     /// is in the memory `window` keeps for `Window::pasted`.
     paste: Option<u32>,
+    /// The window's file choice: asked, a save being written, or none.
+    choice: Choice,
+    /// The last TAAJ_WINDOW_CHOSEN's pick, until taaj_window_chosen_fd
+    /// takes it: whether it is a save's (to write), and its name. The
+    /// file itself is in `window` (`Window::chosen`).
+    picked: Option<(bool, [u8; CHOOSER_NAME_BYTES], usize)>,
 }
 
 /// The display's words for the last EACCES from taaj_window_open, and
@@ -258,7 +299,7 @@ pub unsafe extern "C" fn taaj_window_open(title: *const c_char, width: u32, heig
     match Window::open(title, width, height) {
         Ok(window) => {
             let buffer = vec![0u8; MESSAGE].into_boxed_slice().try_into().expect("MESSAGE bytes");
-            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None }))
+            Box::into_raw(Box::new(CWindow { window, buffer, key_at: 0, key_end: 0, resize_asked: false, copy_asked: false, paste: None, choice: Choice::Idle, picked: None }))
         }
         Err(error) => {
             if let WindowError::Refused(words, length) = error {
@@ -577,6 +618,25 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                     u.paste = Paste { length };
                     kind::PASTE
                 }
+                // The file, when picked, is the window's (taaj::window's
+                // receive), until taaj_window_chosen_fd or the next
+                // answer; the name is kept here with it.
+                Event::Chosen { status, name } => {
+                    let save = window.choice.answered(status as u8);
+                    let mut length = 0;
+                    window.picked = None;
+                    if status == gui::chooser::Status::Picked {
+                        // A plain name, at most NAME_MAX: the protocol's
+                        // decode checked it.
+                        let bytes = name.as_bytes();
+                        length = bytes.len().min(CHOOSER_NAME_BYTES);
+                        let mut kept = [0u8; CHOOSER_NAME_BYTES];
+                        kept[..length].copy_from_slice(&bytes[..length]);
+                        window.picked = Some((save, kept, length));
+                    }
+                    u.chosen = Chosen { status: status as u32, length: length as u32 };
+                    kind::CHOSEN
+                }
                 _ => kind::OTHER,
             };
         };
@@ -672,6 +732,128 @@ pub unsafe extern "C" fn taaj_window_clipboard_read(window: *mut CWindow, out: *
     window.window.pasted(length, out).len() as c_int
 }
 
+/// A C string's bytes, cut at a character's edge to `max`; NULL is "".
+///
+/// # Safety
+/// `text` is NULL or a string ended with a 0.
+unsafe fn c_bytes<'a>(text: *const c_char, max: usize) -> &'a [u8] {
+    if text.is_null() {
+        return b"";
+    }
+    // SAFETY: the caller's.
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    &bytes[..cut(bytes, max)]
+}
+
+/// # Safety
+/// `window` is NULL or open; `title` and `name` are NULL or strings
+/// ended with a 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_choose(window: *mut CWindow, save: c_int, title: *const c_char, name: *const c_char) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    let save = save != 0;
+    // SAFETY: NULL or ended with a 0, the caller's. A title is cut, as a
+    // window's is; a name never is - cut, it would be another name.
+    let title = unsafe { c_bytes(title, CHOOSER_TITLE_BYTES) };
+    let name: &[u8] = if name.is_null() {
+        b""
+    } else {
+        // SAFETY: as above.
+        unsafe { CStr::from_ptr(name) }.to_bytes()
+    };
+    let (Ok(title), Ok(name)) = (core::str::from_utf8(title), core::str::from_utf8(name)) else {
+        return fail(EINVAL, -1);
+    };
+    // The display's own rule (protocol.rs's choose_valid): for a save a
+    // plain name, for an open none - said here, not sent to be refused.
+    let fits = if save { gui::chooser::plain_name(name) } else { name.is_empty() };
+    if !fits {
+        return fail(EINVAL, -1);
+    }
+    if !window.choice.ask(save) {
+        return fail(EBUSY, -1);
+    }
+    if !window.window.choose(save, title, name) {
+        // Checked above, so only the send failed: the display has gone.
+        window.choice = Choice::Idle;
+        return fail(EPIPE, -1);
+    }
+    0
+}
+
+/// # Safety
+/// `window` is NULL or open; `name` is NULL or has room for `size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_chosen_fd(window: *mut CWindow, name: *mut c_char, size: usize) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if name.is_null() && size > 0 {
+        return fail(EINVAL, -1);
+    }
+    let Some((save, kept, length)) = window.picked else {
+        return fail(ENOENT, -1);
+    };
+    // A descriptor free first: the file stays the window's if not (the
+    // table is looked at again below - another thread may take the last).
+    if crate::descriptors::with(|state| state.free_slot().is_none()) {
+        return fail(EMFILE, -1);
+    }
+    window.picked = None;
+    let Some(handle) = window.window.chosen() else {
+        return fail(ENOENT, -1);
+    };
+    // Its kind asked of the file service on its own channel - with no
+    // lock held (descriptors.rs: nothing that waits under the table's).
+    let Ok(file) = taaj::files::File::from_handle(handle) else {
+        return fail(EIO, -1); // from_handle's File closed it
+    };
+    let picked = &kept[..length];
+    let path = alloc::string::String::from(core::str::from_utf8(picked).unwrap_or(""));
+    let flags = if save { O_WRONLY } else { O_RDONLY };
+    let open = crate::descriptors::Open::File(crate::descriptors::shared(crate::descriptors::File::new(file, path, 0, flags)));
+    let fd = crate::descriptors::with(|state| {
+        let slot = state.free_slot()?;
+        state.table[slot] = Some(open);
+        Some(slot)
+    });
+    // None: the last descriptor taken meanwhile - the file was closed
+    // with `open`, dropped.
+    let Some(fd) = fd else {
+        return fail(EMFILE, -1);
+    };
+    if size > 0 {
+        // snprintf's way, at a character's edge (a plain name is UTF-8).
+        let n = cut(picked, size - 1);
+        // SAFETY: room for `size` bytes at `name`, not NULL (above); n <
+        // size, and the 0 at n.
+        unsafe {
+            ptr::copy_nonoverlapping(picked.as_ptr(), name.cast::<u8>(), n);
+            *name.add(n) = 0;
+        }
+    }
+    fd as c_int
+}
+
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_chosen_done(window: *mut CWindow, kept: c_int) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        return fail(EINVAL, -1);
+    };
+    if !window.choice.done() {
+        return fail(EINVAL, -1);
+    }
+    window.window.done(kept != 0);
+    0
+}
+
 // Checked at every build, for every target: libc's crate builds only
 // for TheTaaJ, so tests here could not run on the host.
 
@@ -693,6 +875,8 @@ const _: () = {
     assert!(size_of::<FrameStats>() == 48);
     // clipboard-libc-1's paste fits the union as it was too.
     assert!(size_of::<Paste>() == 4);
+    // k275-chooser-1's answer fits the union as it was too.
+    assert!(size_of::<Chosen>() == 8);
     assert!(CLIPBOARD_BYTES <= c_int::MAX as usize, "an offer's or a read's count is an int");
     assert!(CLIPBOARD_BYTES as u64 <= abi::MEMORY_COPY_MAX, "a paste is read whole in one MEMORY_READ");
     assert!(KEY_MAX >= 4, "a piece must hold any one character");

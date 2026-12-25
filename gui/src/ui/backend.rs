@@ -10,9 +10,12 @@
 //! must not keep any of the program's system state of its own - it
 //! asks libc, by C names, for everything (windows, memory, the clock).
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use gfx::{Format, Rect, Surface};
+
+use super::Error;
 
 /// What a wait on a window found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +49,12 @@ pub enum RawEvent {
     /// libc at once (its memory is freed by the read; a paste is read
     /// once), at most CLIPBOARD_MAX bytes.
     Paste(Vec<u8>),
+    /// The file chooser's answer (k275-chooser-1): its status
+    /// (`chooser::Status`'s byte, as taaj/window.h's TAAJ_WINDOW_PICKED...),
+    /// and for a pick the file as a descriptor of libc's - taken from libc
+    /// at once - and its name. A pick whose file libc could not give is
+    /// FAILED, with no descriptor (-1).
+    Chosen { status: u8, fd: i32, name: String },
     /// Something this library does not use (the reader, frames' answers).
     Other,
     Gone,
@@ -102,6 +111,13 @@ mod libc_windows {
     struct Paste {
         length: u32,
     }
+    /// u.chosen (k275-chooser-1).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Chosen {
+        status: u32,
+        length: u32,
+    }
     /// struct taaj_window_event's union (libc/include/taaj/window.h).
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -113,6 +129,7 @@ mod libc_windows {
         resize: Size,
         on: c_int,
         paste: Paste,
+        chosen: Chosen,
     }
     #[repr(C)]
     struct WindowEvent {
@@ -143,6 +160,11 @@ mod libc_windows {
     const KIND_COPY: c_int = 13;
     const KIND_CUT: c_int = 14;
     const KIND_PASTE: c_int = 15;
+    /// TAAJ_WINDOW_CHOSEN (k275-chooser-1: 17 - 16 is BUFFERED's).
+    const KIND_CHOSEN: c_int = 17;
+    /// errno's EBUSY and EINVAL, as taaj_window_choose says them.
+    const EBUSY: c_int = 16;
+    const EINVAL: c_int = 22;
     /// TAAJ_WINDOW_CLIPBOARD_MAX: a paste's length is never more (libc
     /// says so); a bigger one is read only this far.
     const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
@@ -159,6 +181,11 @@ mod libc_windows {
         fn taaj_window_event(window: *mut c_void, event: *mut WindowEvent) -> c_int;
         fn taaj_window_clipboard_offer(window: *mut c_void, kind: *const c_char, data: *const c_void, size: usize) -> c_int;
         fn taaj_window_clipboard_read(window: *mut c_void, out: *mut c_void, size: usize) -> c_int;
+        fn taaj_window_choose(window: *mut c_void, save: c_int, title: *const c_char, name: *const c_char) -> c_int;
+        fn taaj_window_chosen_fd(window: *mut c_void, name: *mut c_char, size: usize) -> c_int;
+        fn taaj_window_chosen_done(window: *mut c_void, kept: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn __errno_location() -> *mut c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
     }
 
@@ -311,6 +338,28 @@ mod libc_windows {
                         text.truncate(usize::try_from(read).unwrap_or(0));
                         RawEvent::Paste(text)
                     }
+                    KIND_CHOSEN => {
+                        let status = u8::try_from(event.u.chosen.status).unwrap_or(FAILED);
+                        if status != PICKED {
+                            return RawEvent::Chosen { status, fd: -1, name: String::new() };
+                        }
+                        // The file into libc's descriptor table now, with
+                        // its name: a later event would close it.
+                        let mut name = [0u8; NAME_MAX + 1];
+                        // Safety: a handle of ours, and room for the name
+                        // and its 0.
+                        let fd = taaj_window_chosen_fd(window, name.as_mut_ptr().cast(), name.len());
+                        if fd < 0 {
+                            // A save's choice stays open in libc until
+                            // its done: given up here, as the program is
+                            // told FAILED and will never say it (for an
+                            // open libc refuses the done, harmlessly).
+                            taaj_window_chosen_done(window, 0);
+                            return RawEvent::Chosen { status: FAILED, fd: -1, name: String::new() };
+                        }
+                        let length = name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX);
+                        RawEvent::Chosen { status, fd, name: String::from_utf8_lossy(&name[..length]).into_owned() }
+                    }
                     _ => RawEvent::Other,
                 }
             }
@@ -328,6 +377,37 @@ mod libc_windows {
             // plain text. libc copies them before it returns.
             let offered = unsafe { taaj_window_clipboard_offer(window, core::ptr::null(), text.as_ptr().cast(), text.len()) };
             usize::try_from(offered).ok()
+        }
+
+        /// Asks the chooser (libc checks the name as the display would).
+        pub fn choose(&mut self, id: usize, save: bool, title: &str, name: &str) -> Result<(), Error> {
+            let window = self.window(id);
+            if window.is_null() {
+                return Err(Error::NoWindow);
+            }
+            let (title, name) = (c_string(title), c_string(name));
+            // Safety: a handle of ours, strings ended by 0.
+            if unsafe { taaj_window_choose(window, c_int::from(save), title.as_ptr().cast(), name.as_ptr().cast()) } == 0 {
+                return Ok(());
+            }
+            // Safety: libc's errno, this thread's.
+            Err(match unsafe { *__errno_location() } {
+                EBUSY => Error::Busy,
+                EINVAL => Error::Invalid,
+                _ => Error::NoWindow,
+            })
+        }
+
+        /// A picked save written (`kept`) or given up.
+        pub fn chosen_done(&mut self, id: usize, kept: bool) -> bool {
+            // Safety: a handle of ours (or NULL, which libc refuses).
+            unsafe { taaj_window_chosen_done(self.window(id), c_int::from(kept)) == 0 }
+        }
+
+        /// A descriptor nobody will be given (an answer nothing waits for).
+        pub fn close_fd(&mut self, fd: i32) {
+            // Safety: a descriptor libc gave this library, closed once.
+            unsafe { close(fd) };
         }
 
         pub fn now_ms(&self) -> u64 {
@@ -374,6 +454,15 @@ pub mod memory {
         pub offers: Vec<(usize, Vec<u8>)>,
         /// The display takes no offer (it has gone).
         pub refuse_offers: bool,
+        /// What each window asked the chooser: (window, save, title, name).
+        pub choices: Vec<(usize, bool, String, String)>,
+        /// The answer the next ask gets instead of being sent (the
+        /// display gone: NoWindow; libc's own one-at-a-time: Busy).
+        pub refuse_choose: Option<Error>,
+        /// What each window said of its save: (window, kept).
+        pub dones: Vec<(usize, bool)>,
+        /// Descriptors this library closed itself.
+        pub closed: Vec<i32>,
     }
 
     impl Backend {
@@ -463,6 +552,50 @@ pub mod memory {
         }
     }
 
+    impl Backend {
+        /// As libc: the name checked as the display would (a plain one for
+        /// a save, none for an open), the title cut to TITLE_MAX.
+        pub fn choose(&mut self, id: usize, save: bool, title: &str, name: &str) -> Result<(), Error> {
+            if !self.windows.get(id).is_some_and(|w| w.open) {
+                return Err(Error::NoWindow);
+            }
+            let fits = if save { crate::chooser::plain_name(name) } else { name.is_empty() };
+            if !fits {
+                return Err(Error::Invalid);
+            }
+            if let Some(error) = self.refuse_choose {
+                return Err(error);
+            }
+            let mut end = title.len().min(crate::chooser::TITLE_MAX);
+            while !title.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.choices.push((id, save, String::from(&title[..end]), String::from(name)));
+            Ok(())
+        }
+
+        pub fn chosen_done(&mut self, id: usize, kept: bool) -> bool {
+            if !self.windows.get(id).is_some_and(|w| w.open) {
+                return false;
+            }
+            self.dones.push((id, kept));
+            true
+        }
+
+        pub fn close_fd(&mut self, fd: i32) {
+            self.closed.push(fd);
+        }
+    }
+
     /// gui::protocol::CLIPBOARD_MAX, as libc's TAAJ_WINDOW_CLIPBOARD_MAX.
     pub const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
 }
+
+/// `chooser::Status`'s bytes (taaj/window.h's TAAJ_WINDOW_PICKED...,
+/// taaj/ui.h's TAAJ_UI_CHOSEN_*).
+pub const PICKED: u8 = crate::chooser::Status::Picked as u8;
+pub const CANCELLED: u8 = crate::chooser::Status::Cancelled as u8;
+pub const FAILED: u8 = crate::chooser::Status::Failed as u8;
+pub const REFUSED: u8 = crate::chooser::Status::Refused as u8;
+/// The longest name a pick has (TAAJ_WINDOW_CHOOSER_NAME_MAX).
+pub const NAME_MAX: usize = crate::chooser::NAME_MAX;

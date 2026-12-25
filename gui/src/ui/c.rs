@@ -161,7 +161,7 @@ pub extern "C" fn taaj_ui_strerror(error: c_int) -> *const c_char {
         -4 => b"in a container already, an app already, or a call in progress\0",
         -5 => b"the display did not open the window\0",
         -6 => b"an index past the end, or more than a limit\0",
-        -7 => b"nothing to answer: no copy asked, or no paste being handled\0",
+        -7 => b"nothing to answer: no copy asked, no paste being handled, or no save picked\0",
         _ => b"not an error of taaj/ui.h\0",
     };
     text.as_ptr().cast()
@@ -733,6 +733,68 @@ pub unsafe extern "C" fn taaj_ui_clipboard_paste_text(window: *mut c_void, buffe
     });
     // Safety: as the caller promises.
     number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+// ---- files the user picks (k275-chooser-1) ----------------------------------------------
+
+/// A title from C for the chooser's window: NULL is none.
+///
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+unsafe fn title_or_none(title: *const c_char) -> Result<String, Error> {
+    if title.is_null() {
+        return Ok(String::new());
+    }
+    // Safety: as the caller promises.
+    unsafe { string(title, TEXT_MAX) }
+}
+
+/// # Safety
+/// `title` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_choose_open(window: *mut c_void, title: *const c_char, callback: Option<ChosenCallback>, data: *mut c_void) -> c_int {
+    let Some(callback) = callback else { return Error::Invalid.code() };
+    // Safety: as the caller promises.
+    let title = match unsafe { title_or_none(title) } {
+        Ok(title) => title,
+        Err(error) => return error.code(),
+    };
+    code(with(|state| {
+        let window = window_handle(state, window)?;
+        state.choose(window, false, &title, "", callback, data)
+    }))
+}
+
+/// # Safety
+/// `title` is NULL or a string ended by 0; `suggested` is a string
+/// ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_choose_save(window: *mut c_void, title: *const c_char, suggested: *const c_char, callback: Option<ChosenCallback>, data: *mut c_void) -> c_int {
+    let Some(callback) = callback else { return Error::Invalid.code() };
+    // Safety: as the caller promises.
+    let title = match unsafe { title_or_none(title) } {
+        Ok(title) => title,
+        Err(error) => return error.code(),
+    };
+    // A name is never cut (it would be another name): over NAME_MAX is
+    // not plain, and the backend says Invalid.
+    // Safety: as the caller promises.
+    let suggested = match unsafe { string(suggested, TEXT_MAX) } {
+        Ok(name) => name,
+        Err(error) => return error.code(),
+    };
+    code(with(|state| {
+        let window = window_handle(state, window)?;
+        state.choose(window, true, &title, &suggested, callback, data)
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_choose_done(window: *mut c_void, kept: c_int) -> c_int {
+    code(with(|state| {
+        let window = window_handle(state, window)?;
+        state.choose_done(window, kept != 0)
+    }))
 }
 
 // ---- drawing --------------------------------------------------------------------------

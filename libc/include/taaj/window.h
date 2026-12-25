@@ -117,8 +117,8 @@ void taaj_window_pace_by_tick(taaj_window *window, int on);
 void taaj_window_set_title(taaj_window *window, const char *title);
 
 /* What the display says (gui::protocol::Event). Kinds not listed - the
- * chooser's, the terminal's own - come as TAAJ_WINDOW_OTHER, to be
- * skipped: a later display may say more than this library knows. */
+ * terminal's own - come as TAAJ_WINDOW_OTHER, to be skipped: a later
+ * display may say more than this library knows. */
 enum taaj_window_kind {
     TAAJ_WINDOW_OTHER = 0,
     TAAJ_WINDOW_KEY,      /* u.key.bytes, u.key.length: what a terminal sends ("a", "\r", "\x1b[A") */
@@ -140,7 +140,18 @@ enum taaj_window_kind {
     TAAJ_WINDOW_CUT,      /* Ctrl+Shift+X: as COPY, and the program takes what it offered out of its text */
     TAAJ_WINDOW_PASTE,    /* u.paste.length: Ctrl+Shift+V (or text dropped on the window) - read it
                            * with taaj_window_clipboard_read */
+    /* 16 is MaK-WSL's TAAJ_WINDOW_BUFFERED (another branch): taken, not used here. */
+    /* The file chooser (K279; k275-chooser-1) - see "Files the user picks" below:
+     * the display's window event 21 (gui::protocol's Chosen), as this kind. */
+    TAAJ_WINDOW_CHOSEN = 17, /* u.chosen: the answer to taaj_window_choose - status (TAAJ_WINDOW_PICKED...)
+                           * and the picked name's length; take the file with taaj_window_chosen_fd */
 };
+
+/* u.chosen.status (gui::chooser::Status). */
+#define TAAJ_WINDOW_PICKED 0    /* the user picked: the file waits for taaj_window_chosen_fd */
+#define TAAJ_WINDOW_CANCELLED 1 /* the user closed the chooser or pressed Escape */
+#define TAAJ_WINDOW_FAILED 2    /* the file could not be opened (or the chooser ended) */
+#define TAAJ_WINDOW_REFUSED 3   /* the display said no: no chooser, or one open for this window */
 
 /* u.shown.outcome (gui::frames::Outcome). */
 #define TAAJ_WINDOW_THROTTLED 0 /* not drawn: the window minimised or the screen off (answered a second later) */
@@ -168,6 +179,9 @@ struct taaj_window_event {
         struct { uint32_t serial, refresh_ns, time_low, time_high; uint8_t outcome; } shown;
         /* length: the bytes of text pasted, 0 to TAAJ_WINDOW_CLIPBOARD_MAX. */
         struct { uint32_t length; } paste;
+        /* status: TAAJ_WINDOW_PICKED...; length: the bytes of the picked
+         * file's name, 1 to TAAJ_WINDOW_CHOOSER_NAME_MAX (0 when not picked). */
+        struct { uint32_t status, length; } chosen;
     } u;
 };
 
@@ -219,6 +233,57 @@ int taaj_window_clipboard_offer(taaj_window *window, const char *kind, const voi
  * EINVAL (`out` NULL with `size` over 0, a NULL window). A paste that
  * cannot be read gives 0 bytes, as Rust's Window::pasted does. */
 int taaj_window_clipboard_read(taaj_window *window, void *out, size_t size);
+
+/* Files the user picks (K279's powerbox; k275-chooser-1): the program
+ * asks, the file chooser's own window opens, and the user picks a file
+ * there - the program is given that one file, open, and nothing else: no
+ * path, no folder, no file service. So it needs no "files" in its
+ * manifest, only "windows". The chooser's protocol as the Rust programs
+ * use it (taaj::window's choose, chosen and done), nothing new.
+ *
+ * One choice at a time per window: asked with taaj_window_choose, it is
+ * answered by one TAAJ_WINDOW_CHOSEN; a save that was picked stays open
+ * until taaj_window_chosen_done says the file is written, or given up. */
+
+#define TAAJ_WINDOW_CHOOSER_TITLE_MAX 48 /* gui::chooser::TITLE_MAX, bytes */
+#define TAAJ_WINDOW_CHOOSER_NAME_MAX 64  /* gui::chooser::NAME_MAX, bytes */
+
+/* Asks the user for a file: to open (`save` 0) or to save (1). `title`
+ * is the chooser window's (NULL is none; UTF-8, cut at a character's
+ * edge to TAAJ_WINDOW_CHOOSER_TITLE_MAX bytes). `name`, for a save, is
+ * the name suggested: a plain name - 1 to TAAJ_WINDOW_CHOOSER_NAME_MAX
+ * bytes, no '/', no control character, not "." or "..", not ending in
+ * ".saving" - never a path: where it goes is the user's choice; for an
+ * open, NULL or "". Where the chooser starts is its own choice too. 0
+ * (the answer comes as TAAJ_WINDOW_CHOSEN), or -1: EBUSY (a choice of
+ * this window is open: not answered yet, or a picked save not done),
+ * EINVAL (a name for an open, none or not a plain one for a save, a
+ * title or name that is not UTF-8, a NULL window), EPIPE (the display
+ * has gone). */
+int taaj_window_choose(taaj_window *window, int save, const char *title, const char *name);
+
+/* The file the last TAAJ_WINDOW_CHOSEN picked, as a file descriptor of
+ * this program's - open to read (O_RDONLY) for an open, to write
+ * (O_WRONLY, at its start, empty) for a save - for read, write, lseek,
+ * fstat, fdopen and close, as any other; the caller closes it. Once: a
+ * second call has nothing to give. Its name (a plain name, never a path)
+ * into `name`, snprintf's way (NULL and 0: not wanted). The descriptor,
+ * or -1: ENOENT (no file waiting: nothing picked, or taken already),
+ * EMFILE (no descriptor free - the file is kept: close one and ask
+ * again), EINVAL (`name` NULL with `size` over 0, a NULL window), EIO
+ * (the file service did not answer for it - for a save, the choice is
+ * still open: say taaj_window_chosen_done(window, 0)). A file not taken
+ * is closed by the next TAAJ_WINDOW_CHOSEN or the window's close. */
+int taaj_window_chosen_fd(taaj_window *window, char *name, size_t size);
+
+/* A picked save is written (`kept` 1: the chooser puts the file in place
+ * of the one chosen, at once and whole) or given up (0: the file chosen
+ * is left as it was). Close the descriptor, or flush what was written to
+ * it, first. A window closed (or a program ended) before it says so
+ * gives the save up. 0, or -1: EINVAL (no picked save open: an open's
+ * file, a save not picked, or said already; a NULL window). The display
+ * having gone is not an error here: the save is given up with it. */
+int taaj_window_chosen_done(taaj_window *window, int kept);
 
 #ifdef __cplusplus
 }

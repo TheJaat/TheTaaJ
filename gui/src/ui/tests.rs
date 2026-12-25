@@ -123,8 +123,9 @@ fn the_event_is_laid_out_as_c_says() {
     assert_eq!(core::mem::offset_of!(CEvent, width), 36);
     assert_eq!(core::mem::offset_of!(CEvent, canvas), 48);
     assert_eq!(core::mem::size_of::<CEvent>(), 56);
-    // 1.1 since k275-capi-2 (the clipboard: an addition).
-    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
+    // 1.1 since k275-capi-2 (the clipboard: an addition), 1.2 since
+    // k275-chooser-1 (the file chooser: another).
+    assert_eq!(taaj_ui_version(), 1 << 16 | 2);
 }
 
 #[test]
@@ -1388,7 +1389,234 @@ fn the_clipboard_signals_and_version() {
     assert_eq!(Signal::from_code(12), Some(Signal::Cut));
     assert_eq!(Signal::from_code(13), Some(Signal::Paste));
     assert_eq!(Signal::from_code(14), None);
-    assert_eq!(taaj_ui_version(), 1 << 16 | 1);
+    assert_eq!(taaj_ui_version(), 1 << 16 | 2);
     let words = unsafe { std::ffi::CStr::from_ptr(taaj_ui_strerror(Error::Nothing.code())) };
     assert!(words.to_str().unwrap().starts_with("nothing to answer"));
+}
+
+// ---- files the user picks (k275-chooser-1) ------------------------------------------
+
+/// What one chosen callback was called with: (window, status, fd, name,
+/// user data).
+type Answer = (usize, i32, i32, String, usize);
+static CHOSEN: Mutex<Vec<Answer>> = Mutex::new(Vec::new());
+
+fn chosen_answers() -> Vec<Answer> {
+    std::mem::take(&mut *CHOSEN.lock().unwrap())
+}
+
+extern "C" fn on_chosen(window: *mut c_void, status: c_int, fd: c_int, name: *const c_char, data: *mut c_void) {
+    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().unwrap().to_owned();
+    CHOSEN.lock().unwrap().push((window as usize, status, fd, name, data as usize));
+}
+
+/// Asks again from inside its own callback (the state is let go there).
+extern "C" fn choose_again(window: *mut c_void, status: c_int, fd: c_int, name: *const c_char, data: *mut c_void) {
+    on_chosen(window, status, fd, name, data);
+    let again = unsafe { taaj_ui_choose_open(window, c"again".as_ptr(), Some(on_chosen), null_mut()) };
+    ANSWERS.lock().unwrap().push(again);
+}
+
+extern "C" fn destroy_from_chosen(window: *mut c_void, status: c_int, fd: c_int, name: *const c_char, data: *mut c_void) {
+    on_chosen(window, status, fd, name, data);
+    ANSWERS.lock().unwrap().push(taaj_ui_widget_destroy(window));
+}
+
+fn choices() -> Vec<(usize, bool, String, String)> {
+    with(|state| Ok(std::mem::take(&mut state.backend.choices))).unwrap()
+}
+
+fn dones() -> Vec<(usize, bool)> {
+    with(|state| Ok(std::mem::take(&mut state.backend.dones))).unwrap()
+}
+
+fn closed_fds() -> Vec<i32> {
+    with(|state| Ok(std::mem::take(&mut state.backend.closed))).unwrap()
+}
+
+fn picked(fd: i32, name: &str) -> RawEvent {
+    RawEvent::Chosen { status: backend::PICKED, fd, name: name.to_owned() }
+}
+
+#[test]
+fn an_open_is_answered_once() {
+    let t = start();
+    let w = window(t.app, 200, 100);
+    let id = backend_id(w);
+    chosen_answers();
+    let data = 0x5eed as *mut c_void;
+    unsafe {
+        assert_eq!(taaj_ui_choose_open(w, c"Open a note".as_ptr(), Some(on_chosen), data), 0);
+        assert_eq!(choices(), vec![(id, false, "Open a note".to_owned(), String::new())]);
+        // One at a time: the second not sent.
+        assert_eq!(taaj_ui_choose_open(w, c"b".as_ptr(), Some(on_chosen), data), Error::Busy.code());
+        assert_eq!(taaj_ui_choose_save(w, c"b".as_ptr(), c"b.txt".as_ptr(), Some(on_chosen), data), Error::Busy.code());
+        assert!(choices().is_empty());
+    }
+    settle(t.app);
+    assert!(chosen_answers().is_empty(), "no answer before the chooser's");
+    push(w, picked(7, "a.txt"));
+    // A second answer for the same choice: dropped, its file closed.
+    push(w, picked(8, "b.txt"));
+    settle(t.app);
+    assert_eq!(chosen_answers(), vec![(w as usize, 0, 7, "a.txt".to_owned(), 0x5eed)]);
+    assert_eq!(closed_fds(), vec![8], "the descriptor nobody waits for is closed");
+    // An open has no done; the next choice may be asked.
+    assert_eq!(taaj_ui_choose_done(w, 1), Error::Nothing.code());
+    assert!(dones().is_empty());
+    assert_eq!(unsafe { taaj_ui_choose_open(w, null_mut(), Some(on_chosen), null_mut()) }, 0, "a NULL title is none");
+    assert_eq!(choices(), vec![(id, false, String::new(), String::new())]);
+}
+
+#[test]
+fn a_picked_save_is_open_until_done() {
+    let t = start();
+    let w = window(t.app, 200, 100);
+    let id = backend_id(w);
+    chosen_answers();
+    unsafe {
+        assert_eq!(taaj_ui_choose_save(w, c"Save the note".as_ptr(), c"note.txt".as_ptr(), Some(on_chosen), null_mut()), 0);
+    }
+    assert_eq!(choices(), vec![(id, true, "Save the note".to_owned(), "note.txt".to_owned())]);
+    assert_eq!(taaj_ui_choose_done(w, 1), Error::Nothing.code(), "not before the pick");
+    push(w, picked(5, "mine.txt"));
+    settle(t.app);
+    assert_eq!(chosen_answers(), vec![(w as usize, 0, 5, "mine.txt".to_owned(), 0)]);
+    // Busy until done, as libc and the display are.
+    assert_eq!(unsafe { taaj_ui_choose_open(w, c"x".as_ptr(), Some(on_chosen), null_mut()) }, Error::Busy.code());
+    assert_eq!(taaj_ui_choose_done(w, 1), 0);
+    assert_eq!(dones(), vec![(id, true)]);
+    assert_eq!(taaj_ui_choose_done(w, 1), Error::Nothing.code(), "done once");
+    assert!(dones().is_empty());
+    // Given up, the next time.
+    unsafe {
+        assert_eq!(taaj_ui_choose_save(w, null_mut(), c"note.txt".as_ptr(), Some(on_chosen), null_mut()), 0);
+    }
+    push(w, picked(6, "note.txt"));
+    settle(t.app);
+    assert_eq!(chosen_answers().len(), 1);
+    assert_eq!(taaj_ui_choose_done(w, 0), 0);
+    assert_eq!(dones(), vec![(id, false)]);
+}
+
+#[test]
+fn a_choice_not_picked_has_no_file() {
+    let t = start();
+    let w = window(t.app, 200, 100);
+    chosen_answers();
+    for (status, save) in [(backend::CANCELLED, true), (backend::FAILED, false), (backend::REFUSED, true)] {
+        unsafe {
+            let asked = if save {
+                taaj_ui_choose_save(w, c"t".as_ptr(), c"n.txt".as_ptr(), Some(on_chosen), null_mut())
+            } else {
+                taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), null_mut())
+            };
+            assert_eq!(asked, 0);
+        }
+        push(w, RawEvent::Chosen { status, fd: -1, name: String::new() });
+        settle(t.app);
+        assert_eq!(chosen_answers(), vec![(w as usize, i32::from(status), -1, String::new(), 0)]);
+        assert_eq!(taaj_ui_choose_done(w, 1), Error::Nothing.code(), "no done for a save not picked ({status})");
+    }
+    assert!(closed_fds().is_empty());
+}
+
+#[test]
+fn choices_are_checked() {
+    let t = start();
+    let w = window(t.app, 200, 100);
+    let b = unsafe { taaj_ui_button_new(t.app, c"b".as_ptr()) };
+    unsafe {
+        assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), None, null_mut()), Error::Invalid.code());
+        assert_eq!(taaj_ui_choose_open(null_mut(), c"t".as_ptr(), Some(on_chosen), null_mut()), Error::Invalid.code());
+        assert_eq!(taaj_ui_choose_open(b, c"t".as_ptr(), Some(on_chosen), null_mut()), Error::Kind.code());
+        assert_eq!(taaj_ui_choose_save(w, c"t".as_ptr(), null_mut(), Some(on_chosen), null_mut()), Error::Invalid.code());
+        // Never a path, never empty, never the chooser's own names.
+        for name in ["", "a/b", "../x", ".", "..", "x.saving", "tab\there"] {
+            let name = s(name);
+            assert_eq!(taaj_ui_choose_save(w, c"t".as_ptr(), name.as_ptr(), Some(on_chosen), null_mut()), Error::Invalid.code(), "{name:?}");
+        }
+        // 64 bytes is a name; 65 is not, and is not cut into one.
+        let longest = s(&"n".repeat(64));
+        assert_eq!(taaj_ui_choose_save(w, c"t".as_ptr(), longest.as_ptr(), Some(on_chosen), null_mut()), 0);
+        push(w, RawEvent::Chosen { status: backend::CANCELLED, fd: -1, name: String::new() });
+        settle(t.app);
+        let over = s(&"n".repeat(65));
+        assert_eq!(taaj_ui_choose_save(w, c"t".as_ptr(), over.as_ptr(), Some(on_chosen), null_mut()), Error::Invalid.code());
+        // A title over the chooser's 48 bytes is cut at a character's edge.
+        let title = s(&format!("{}é", "t".repeat(47)));
+        assert_eq!(taaj_ui_choose_open(w, title.as_ptr(), Some(on_chosen), null_mut()), 0);
+        push(w, RawEvent::Chosen { status: backend::CANCELLED, fd: -1, name: String::new() });
+        settle(t.app);
+        // The display gone: said, and nothing left waiting.
+        with(|state| {
+            state.backend.refuse_choose = Some(Error::NoWindow);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), null_mut()), Error::NoWindow.code());
+        with(|state| {
+            state.backend.refuse_choose = None;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), null_mut()), 0, "the refused one left nothing waiting");
+    }
+    let titles: Vec<String> = choices().into_iter().map(|(_, _, title, _)| title).collect();
+    assert_eq!(titles, vec!["t".to_owned(), "t".repeat(47), "t".to_owned()]);
+    chosen_answers();
+    assert_eq!(taaj_ui_choose_done(null_mut(), 1), Error::Invalid.code());
+    assert_eq!(taaj_ui_choose_done(b, 1), Error::Kind.code());
+    // Stale.
+    assert_eq!(taaj_ui_widget_destroy(w), 0);
+    assert_eq!(unsafe { taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), null_mut()) }, Error::Stale.code());
+    assert_eq!(taaj_ui_choose_done(w, 1), Error::Stale.code());
+    // The one left waiting was answered at the destroy.
+    assert_eq!(chosen_answers(), vec![(w as usize, i32::from(backend::CANCELLED), -1, String::new(), 0)]);
+}
+
+#[test]
+fn a_window_gone_answers_its_choice_once() {
+    let t = start();
+    chosen_answers();
+    // Destroyed by the program.
+    let w = window(t.app, 200, 100);
+    unsafe { assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), 0x77 as *mut c_void), 0) };
+    assert_eq!(taaj_ui_widget_destroy(w), 0);
+    assert_eq!(chosen_answers(), vec![(w as usize, i32::from(backend::CANCELLED), -1, String::new(), 0x77)]);
+    // The display gone.
+    let w = window(t.app, 200, 100);
+    unsafe { assert_eq!(taaj_ui_choose_save(w, c"t".as_ptr(), c"n.txt".as_ptr(), Some(on_chosen), null_mut()), 0) };
+    push(w, RawEvent::Gone);
+    settle(t.app);
+    assert_eq!(chosen_answers(), vec![(w as usize, i32::from(backend::CANCELLED), -1, String::new(), 0)]);
+    // The app destroyed with one waiting.
+    let w = window(t.app, 200, 100);
+    unsafe { assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(on_chosen), null_mut()), 0) };
+    assert_eq!(taaj_ui_app_destroy(t.app), 0);
+    assert_eq!(chosen_answers(), vec![(w as usize, i32::from(backend::CANCELLED), -1, String::new(), 0)]);
+}
+
+#[test]
+fn a_chosen_callback_may_call_in() {
+    let t = start();
+    let w = window(t.app, 200, 100);
+    chosen_answers();
+    answers();
+    // It asks again from inside: allowed, and its own answer comes later.
+    unsafe { assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(choose_again), null_mut()), 0) };
+    push(w, picked(3, "one.txt"));
+    settle(t.app);
+    assert_eq!(answers(), vec![0]);
+    push(w, picked(4, "two.txt"));
+    settle(t.app);
+    let got: Vec<(i32, String)> = chosen_answers().into_iter().map(|(_, _, fd, name, _)| (fd, name)).collect();
+    assert_eq!(got, vec![(3, "one.txt".to_owned()), (4, "two.txt".to_owned())]);
+    // It destroys its window: called once, not again by the destroy.
+    unsafe { assert_eq!(taaj_ui_choose_open(w, c"t".as_ptr(), Some(destroy_from_chosen), null_mut()), 0) };
+    push(w, RawEvent::Chosen { status: backend::CANCELLED, fd: -1, name: String::new() });
+    settle(t.app);
+    assert_eq!(answers(), vec![0]);
+    assert_eq!(chosen_answers().len(), 1);
+    assert_eq!(taaj_ui_app_iterate(t.app, 0), 0);
 }

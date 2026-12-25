@@ -1,0 +1,119 @@
+//! A window's file choice (k275-chooser-1), as taaj/window.h keeps it:
+//! one at a time, from taaj_window_choose to its TAAJ_WINDOW_CHOSEN -
+//! and for a save that was picked, on until taaj_window_chosen_done. The
+//! display keeps a window's choice the same way (display.rs: `choose`
+//! refuses a window with one open; `choice_done` ends a picked save), so
+//! libc says EBUSY where the display would answer Refused, and EINVAL
+//! for a done the display would drop without a word.
+//!
+//! No other part of libc here: tested on the host by itself (`make
+//! libc-test`: rustc --test libc/src/choice.rs).
+
+/// gui::chooser::Status's byte for a pick (`Status::Picked`).
+pub const PICKED: u8 = 0;
+
+/// Where a window's choice is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    /// None asked, or the last one over.
+    Idle,
+    /// Asked, not yet answered: to save, or to open.
+    Asked { save: bool },
+    /// A save picked: its file is written, until `done`.
+    Saving,
+}
+
+impl Choice {
+    /// taaj_window_choose: false if one is open (EBUSY).
+    pub fn ask(&mut self, save: bool) -> bool {
+        if *self != Choice::Idle {
+            return false;
+        }
+        *self = Choice::Asked { save };
+        true
+    }
+
+    /// A TAAJ_WINDOW_CHOSEN with `status`: whether its file (if picked)
+    /// is a save's - written - or an open's - read. An answer nothing
+    /// asked for (a display started again, say) is taken as an open's,
+    /// and leaves the choice as it was.
+    pub fn answered(&mut self, status: u8) -> bool {
+        match *self {
+            Choice::Asked { save } => {
+                *self = if save && status == PICKED { Choice::Saving } else { Choice::Idle };
+                save
+            }
+            // Not asked: never a save, so never a file to write.
+            Choice::Idle | Choice::Saving => false,
+        }
+    }
+
+    /// taaj_window_chosen_done: false if no picked save is open (EINVAL).
+    pub fn done(&mut self) -> bool {
+        if *self != Choice::Saving {
+            return false;
+        }
+        *self = Choice::Idle;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANCELLED: u8 = 1;
+    const FAILED: u8 = 2;
+    const REFUSED: u8 = 3;
+
+    #[test]
+    fn an_open_is_over_with_its_answer() {
+        let mut choice = Choice::Idle;
+        assert!(choice.ask(false));
+        assert_eq!(choice, Choice::Asked { save: false });
+        assert!(!choice.ask(false), "a second while the first is open");
+        assert!(!choice.ask(true));
+        assert!(!choice.done(), "nothing to be done before the answer");
+        assert!(!choice.answered(PICKED), "an open's file is read");
+        assert_eq!(choice, Choice::Idle);
+        assert!(!choice.done(), "an open has no done");
+        assert!(choice.ask(false), "the next may be asked");
+    }
+
+    #[test]
+    fn a_picked_save_is_open_until_done() {
+        let mut choice = Choice::Idle;
+        assert!(choice.ask(true));
+        assert!(choice.answered(PICKED), "a save's file is written");
+        assert_eq!(choice, Choice::Saving);
+        assert!(!choice.ask(false), "busy until done, as the display is");
+        assert!(!choice.ask(true));
+        assert!(choice.done());
+        assert_eq!(choice, Choice::Idle);
+        assert!(!choice.done(), "done once");
+        assert!(choice.ask(true));
+    }
+
+    #[test]
+    fn a_save_not_picked_is_over_with_its_answer() {
+        for status in [CANCELLED, FAILED, REFUSED] {
+            let mut choice = Choice::Idle;
+            assert!(choice.ask(true));
+            assert!(choice.answered(status), "still a save's answer ({status})");
+            assert_eq!(choice, Choice::Idle, "no done for a save not picked ({status})");
+            assert!(!choice.done());
+            assert!(choice.ask(false));
+        }
+    }
+
+    #[test]
+    fn an_answer_nothing_asked_for_changes_nothing() {
+        let mut choice = Choice::Idle;
+        assert!(!choice.answered(PICKED), "not a save: never a file to write");
+        assert_eq!(choice, Choice::Idle);
+        let mut choice = Choice::Saving;
+        assert!(!choice.answered(PICKED), "a second answer: an open's at most");
+        assert_eq!(choice, Choice::Saving, "the save still waits for its done");
+        assert!(choice.done());
+    }
+}
