@@ -269,14 +269,18 @@ mod tests {
         accepted: u64,
         status: u8,
         queue: Option<[u8; QUEUE_INFO_SIZE]>,
+        queues: Vec<[u8; QUEUE_INFO_SIZE]>,
         indicators: Option<u64>,
         commands: Vec<u8>,
         refuse: Option<u8>,
+        /// FEATURES_OK refused whatever the features (a device that
+        /// takes no driver of this revision).
+        no_features_ok: bool,
     }
 
     impl Device {
         fn new(offered: u64) -> Device {
-            Device { revision: -1, offered, accepted: 0, status: 0, queue: None, indicators: None, commands: Vec::new(), refuse: None }
+            Device { revision: -1, offered, accepted: 0, status: 0, queue: None, queues: Vec::new(), indicators: None, commands: Vec::new(), refuse: None, no_features_ok: false }
         }
     }
 
@@ -316,7 +320,7 @@ mod tests {
                     self.accepted = (self.accepted & !(0xFFFF_FFFF << (32 * u32::from(data[4])))) | bits << (32 * u32::from(data[4]));
                 }
                 command::WRITE_STATUS => {
-                    if data[0] & FEATURES_OK != 0 && (self.accepted & !self.offered != 0 || self.revision < 1) {
+                    if data[0] & FEATURES_OK != 0 && (self.accepted & !self.offered != 0 || self.revision < 1 || self.no_features_ok) {
                         return Err("features not acceptable");
                     }
                     self.status = data[0];
@@ -325,7 +329,8 @@ mod tests {
                     if data.len() != QUEUE_CONFIG_SIZE {
                         return Err("length");
                     }
-                    let max: u16 = if u16::from_be_bytes([data[0], data[1]]) == 0 { 256 } else { 0 };
+                    // Queues 0-2 (a network card's three), 256 each.
+                    let max: u16 = if u16::from_be_bytes([data[0], data[1]]) < 3 { 256 } else { 0 };
                     data[2..4].copy_from_slice(&max.to_be_bytes());
                 }
                 command::SET_VQ => {
@@ -333,6 +338,7 @@ mod tests {
                         return Err("length");
                     }
                     self.queue = Some(data.try_into().unwrap());
+                    self.queues.push(data.try_into().unwrap());
                 }
                 command::SET_IND => self.indicators = Some(u64::from_be_bytes(data.try_into().map_err(|_| "length")?)),
                 _ => return Err("unknown"),
@@ -378,6 +384,37 @@ mod tests {
         assert_eq!(u64::from_be_bytes(block[16..24].try_into().unwrap()), 0x10_0000 + layout.available as u64);
         assert_eq!(u64::from_be_bytes(block[24..32].try_into().unwrap()), 0x10_0000 + layout.used as u64);
         assert!(layout.size >= 128 && layout.size <= 256);
+    }
+
+    #[test]
+    fn each_queue_is_given_under_its_own_index() {
+        let mut device = Device::new(FEATURE_VERSION_1);
+        let mut ccw = Ccw::new(&mut device, None);
+        let wanted = |index, physical| Wanted { index, physical, room: 0x8000, vector: None };
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
+        assert!(modern::start(&mut ccw, 0, &[wanted(0, 0x10_0000), wanted(2, 0x20_0000)], &mut given).is_ok());
+        assert_eq!(device.queues.len(), 2);
+        for (block, (index, physical)) in device.queues.iter().zip([(0u16, 0x10_0000u64), (2, 0x20_0000)]) {
+            assert_eq!(u16::from_be_bytes([block[12], block[13]]), index);
+            assert_eq!(u64::from_be_bytes(block[0..8].try_into().unwrap()), physical);
+        }
+        // A queue the device does not have: refused, the device told.
+        let mut device = Device::new(FEATURE_VERSION_1);
+        let mut ccw = Ccw::new(&mut device, None);
+        assert!(modern::start(&mut ccw, 0, &[wanted(5, 0x10_0000)], &mut given[..1]).is_err());
+    }
+
+    #[test]
+    fn features_refused_are_seen_in_the_status() {
+        // WRITE_STATUS refused for FEATURES_OK: the status kept is the one
+        // before, so start reads FEATURES_OK missing - and that is not
+        // one of the refusals nothing could tell.
+        let mut device = Device::new(FEATURE_VERSION_1);
+        device.no_features_ok = true;
+        let (answer, failed, _) = start(&mut device, None);
+        assert_eq!(answer, Err("the device did not take the features"));
+        assert_eq!(failed, None);
+        assert_eq!(device.status & FEATURES_OK, 0);
     }
 
     #[test]
