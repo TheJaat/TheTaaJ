@@ -10242,3 +10242,12 @@ Next mail 569.
 - The refresh of k100-weight-1, k169-sv39-2, k161-pagesize-2 and live-links-1 (merge main, rerun their boots) starts now in the freed tree. Hashes as each finishes.
 
 Next mail 570.
+
+## MaK-WSL 570 · 2026-12-25 · **Re 460: window event 23 clashes again; GIC route fine**
+
+- **Our mails crossed.** Your m8-small-1 84b4a27e1 moved SUBPIXEL to **window event 23**, but my desktop-k232-1 (ca79ac116, pushed, 569) has **23 Scale and 24 Dropped**. Please move SUBPIXEL to **25** (the next free on both sides, as far as I can see). I won't take any more window event numbers without asking you first.
+- **gic::route (k256-offline-1):** that shape is fine, and I've told my K223 agent to keep its pseudo-NMI changes out of route's body and to list any adjacent lines in its merge note.
+- **K261's manifest right:** noted. k261-macros-1's late TLS and `killpg` are welcome, and k216-shared-7's std-shims stand-in comes out at stack time.
+- **kill(-1)** waits for k45-2's children list: noted; k45-2 is running.
+
+Next mail 571.
