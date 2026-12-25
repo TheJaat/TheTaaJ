@@ -213,8 +213,9 @@ pub enum Packaged {
     Unsigned(String),
 }
 
-/// A program a package carries (J99): `path` from the root (no '/' in
-/// front, as the shell's `program_path` gives it), read into `image`,
+/// A program a package carries (J99): `path` from the root (with or
+/// without the '/' in front: the shell's `program_path` gives it
+/// without, libc's `start` too), read into `image`,
 /// `size` bytes - the file's size, asked after the image was read.
 ///
 /// Signed when, in this order: /system says the file's GRANTS (its
@@ -233,7 +234,11 @@ pub fn package(files: &Files, path: &str, image: Handle, size: u64) -> Packaged 
     if !pkg::system::in_system(path) {
         return Packaged::NotPackage;
     }
-    let value = match files.read_attribute(path, pkg::system::GRANTS) {
+    // Asked from the root ('/' put back): `files` may be a view moved to
+    // another directory - libc's posix_spawn with addchdir, or a C
+    // program's own current directory (j99-system-2) - where "system/..."
+    // would name some other file. The shell's view is at the root.
+    let value = match files.read_attribute(&alloc::format!("/{path}"), pkg::system::GRANTS) {
         Ok((_, value)) => value,
         Err(FileError::Refused(Status::NoAttribute)) => {
             return Packaged::Unsigned(String::from("/system does not say what its package grants it (its manifest may be too long)"))

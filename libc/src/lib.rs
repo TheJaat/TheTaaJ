@@ -126,6 +126,9 @@ pub mod sched;
 pub mod semaphores;
 /// Named semaphores' deciding (semopen-1): host-tested on its own.
 pub mod named;
+/// Where a command is found, and what a package's program started from
+/// C is given (J99, j99-system-2): host-tested on its own.
+pub mod command;
 pub mod spawn;
 pub mod status;
 pub mod statvfs;

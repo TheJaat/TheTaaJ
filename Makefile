@@ -3137,6 +3137,11 @@ libc-test:
 	$(LIBC_DIR)/target/number-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/words.rs -o $(LIBC_DIR)/target/words-test
 	$(LIBC_DIR)/target/words-test
+	@# Where a command is found - the shell's order, root, /bin, /system/bin
+	@# (lineedit's COMMAND_DIRECTORIES, read from its source) - and a
+	@# package's program's names cut to its starter's (j99-system-2).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/command.rs -o $(LIBC_DIR)/target/command-test
+	$(LIBC_DIR)/target/command-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/sh.rs -o $(LIBC_DIR)/target/sh-test
 	$(LIBC_DIR)/target/sh-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/imaged.rs -o $(LIBC_DIR)/target/imaged-test
@@ -7004,10 +7009,10 @@ watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 # its manifest asks for, one that cannot take /bin's pkg) - on both CPUs
 # (scripts/packages-test.sh).
 PACKAGES64_LOG = $(BUILD_DIR)/packages64.log
-packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs cprogs64 cprogs-aarch64
 	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/packages-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
 	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck \
-	    $(CURDIR)/$(USER_BIN)/cat $(CURDIR)/$(A64_USER_BIN)/cat
+	    $(CURDIR)/$(USER_BIN)/cat $(CURDIR)/$(A64_USER_BIN)/cat $(CURDIR)/$(C_BIN)/sh $(CURDIR)/$(C_A64_BIN)/sh
 	@echo "packages64-test passed"
 
 # A signed repository (J101): pkg update and pkg fetch over HTTPS from
