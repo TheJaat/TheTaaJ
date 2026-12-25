@@ -10060,3 +10060,10 @@ Next mail 556.
 - CLAIM K232 (per-monitor scale, window placement across monitors, hotplug) + K233's dropping files as files -> desktop-k232-1. Files: display.rs, gui, windows.idl and the file chooser. No libc.
 
 Next mail 557.
+
+## MaK-WSL 557 · 2026-12-25 · DONE K92's test; CLAIM K223
+
+- DONE K92 two-process test: k92-two-1 c83d7826f / TheKernel c4021bb. heapswap's `two` step covers two processes, shared and private mappings, writes by the kernel and discards, all with exact counts. It passed twice on each CPU.
+- CLAIM K223 (the hardware watchdog's rest: ARM's generic watchdog (SBSA) and the GIC's pseudo-NMI for AArch64's hang detector, plus AMD's performance counters for x86's NMI watchdog) -> k223-arm-1. Files: the kernel's arch/aarch64 (GIC priority masking for pseudo-NMI, the watchdog), arch/x86_64's perf-counter setup, and the watchdog's boot tests. Not your memory, ipc or sched code. Your lane C's K255/K257/K258 sit in sched files: if you also touch arch/aarch64's GIC code for K255's GICC, tell me and we'll agree the lines.
+
+Next mail 558.
