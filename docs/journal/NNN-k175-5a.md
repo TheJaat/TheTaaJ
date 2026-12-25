@@ -119,6 +119,7 @@ The kernel as linked: entry 0x10000c (`_start`), the header at 0x100000. Text 0x
 None in existing code: every 64-bit build is unchanged in what it compiles to (its cfg arms are the same), checked by builds and host tests. Found while building, and fixed before the commit:
 - **`mov eax, offset 4f`** (a numeric local label as an immediate) does not assemble in LLVM's Intel syntax ("unexpected token"). It became a named label, `_start_high`.
 - **`__boot_stack_guard` undefined** at link: mm.rs's `kernel_layout` names it on every CPU, and each linker script or entry defines it. linker-i686.ld now places it, a page below the boot stack, as x86_64's linker.ld does.
+- **"the machine could not be switched off" on a machine that was** (found at the first boot): QEMU acts on the write to PM1a a little after it, and carried on long enough to print half the failure line ("...the CPU stops he"). `power_off` now spins some tens of milliseconds before calling it a failure. Booted again on both CPU models: no line, QEMU exits 0.
 - **fill-symbols.py refused ELF32** ("not a 64-bit little-endian ELF file"). It now reads ELF32 program headers too. Its ELF64 path was checked again on an ELF64 file (a MIPS64 program): the same file offsets.
 
 ## Tests
@@ -160,6 +161,10 @@ None in existing code: every 64-bit build is unchanged in what it compiles to (i
 - W+X on the text;
 - the machine;
 - the header gone.
+
+**The first boots** (`qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel .../i686-unknown-none/release/kernel64`):
+- `-cpu qemu32` (the default): every line above as expected - the GDT, TSS and IDT; the breakpoint's round trip; "PAE on, root at 0x15d000 ... NX off: the CPU has none"; the jump to 0x80100000; the multiboot memory map (1023 MiB usable, all of it low memory, k175-4); then the power-off.
+- `-cpu max`: the same, with "NX on (EFER.NXE)".
 
 ## What is still missing
 
