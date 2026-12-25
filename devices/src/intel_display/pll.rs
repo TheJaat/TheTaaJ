@@ -189,9 +189,12 @@ const COMBO_DCO_MAX: u64 = 10_000_000;
 const COMBO_DCO_MID: u64 = 8_999_000;
 /// DisplayPort's DCO: 8100 MHz, every standard rate a whole divider of it.
 const COMBO_DCO_DP: u64 = 8_100_000;
-/// The dividers HDMI's DCO is searched over (Vol 12's list: P * Q * K the
-/// PLL can make, all even).
-const COMBO_DIVIDERS: [u32; 38] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 50, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98];
+/// The dividers HDMI's DCO is searched over (Vol 12's list, as Linux's
+/// i915 has it: P * Q * K the PLL can make) - the even ones first, then
+/// the odd 3, 5, 7 (P alone) and 9, 15, 21 (P with K = 3), so an even one
+/// wins a tie. Without the odd ones (k217-kms-2's review) every clock
+/// between dividers 6 and 8 above 200 MHz had no setting.
+pub const COMBO_DIVIDERS: [u32; 46] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 50, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98, 100, 102, 3, 5, 7, 9, 15, 21];
 
 impl Combo {
     /// HDMI's settings for a pixel clock of `clock_khz`: the divider whose

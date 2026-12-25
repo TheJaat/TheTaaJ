@@ -28,6 +28,14 @@ pub mod dpcd {
     /// Lanes in 4:0; bit 7, enhanced framing.
     pub const MAX_LANE_COUNT: u32 = 0x002;
     pub const ENHANCED_FRAMING: u8 = 1 << 7;
+    /// TRAINING_AUX_RD_INTERVAL (6:0): how long the source waits before
+    /// it reads the lanes' status in training - 0 the default (100 us in
+    /// clock recovery, 400 us in equalization), else 4 ms times it (DP
+    /// 1.2, values 1-4). From DP 1.4 it is equalization's alone.
+    pub const TRAINING_AUX_RD_INTERVAL: u32 = 0x00E;
+    /// DPCD revision 1.4: its clock recovery waits 100 us whatever the
+    /// interval says, and tries at most 10 times.
+    pub const REVISION_1_4: u8 = 0x14;
     pub const LINK_BW_SET: u32 = 0x100;
     pub const LANE_COUNT_SET: u32 = 0x101;
     pub const TRAINING_PATTERN_SET: u32 = 0x102;
@@ -204,17 +212,54 @@ pub struct Sink {
     pub max_bw_code: u8,
     pub max_lanes: u8,
     pub enhanced_framing: bool,
+    /// TRAINING_AUX_RD_INTERVAL's value (k217-kms-2's review): 0-4.
+    pub aux_rd_interval: u8,
+}
+
+impl Sink {
+    /// How long clock recovery waits before reading the lanes' status
+    /// (DP 1.2, "Link Training"; Linux's drm_dp_helper does the same):
+    /// 100 us from DPCD 1.4 or with no interval, else 4 ms times it.
+    pub fn clock_recovery_us(&self) -> u32 {
+        if self.revision >= dpcd::REVISION_1_4 || self.aux_rd_interval == 0 {
+            100
+        } else {
+            4_000 * u32::from(self.aux_rd_interval)
+        }
+    }
+
+    /// How long equalization waits: 400 us with no interval, else 4 ms
+    /// times it.
+    pub fn equalization_us(&self) -> u32 {
+        match self.aux_rd_interval {
+            0 => 400,
+            n => 4_000 * u32::from(n),
+        }
+    }
+
+    /// The most clock recovery tries in all, whatever the swing does:
+    /// DP 1.4's 10; before it, 80 - every swing and pre-emphasis level
+    /// (4 x 4) tried 5 times, as Linux's i915 bounds it.
+    pub fn clock_recovery_tries(&self) -> u32 {
+        if self.revision >= dpcd::REVISION_1_4 {
+            10
+        } else {
+            80
+        }
+    }
 }
 
 /// The sink's first DPCD bytes; None if nothing answers (no DP monitor).
 pub fn sink<R: Registers>(r: &mut R, port: u8) -> Option<Sink> {
-    let mut caps = [0u8; 3];
+    let mut caps = [0u8; 15];
     read(r, port, dpcd::REVISION, &mut caps).ok()?;
     let lanes = caps[2] & 0x1F;
     if caps[0] == 0 || !matches!(lanes, 1 | 2 | 4) {
         return None;
     }
-    Some(Sink { revision: caps[0], max_bw_code: caps[1], max_lanes: lanes, enhanced_framing: caps[2] & dpcd::ENHANCED_FRAMING != 0 })
+    // Values above 4 are reserved: the longest defined is used.
+    let aux_rd_interval = (caps[dpcd::TRAINING_AUX_RD_INTERVAL as usize] & 0x7F).min(4);
+    Some(Sink { revision: caps[0], max_bw_code: caps[1], max_lanes: lanes, enhanced_framing: caps[2] & dpcd::ENHANCED_FRAMING != 0, aux_rd_interval })
 }
 
 /// The DDI_BUF_TRANS entry for a swing and pre-emphasis level (Vol 12,
@@ -257,11 +302,21 @@ pub enum TrainingFailed {
     Equalization,
 }
 
-/// Trains `lanes` lanes at `bw_code` on DDI `port` (DP 1.2's procedure):
-/// the levels the sink asks for are taken while the pattern runs. The
-/// sink is told to stop training at the end only by `finish`.
-pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw_code: u8, lanes: u8, enhanced: bool) -> Result<(), TrainingFailed> {
+/// Trains `lanes` lanes at `bw_code` on DDI `port` (DP 1.2's procedure,
+/// with the bounds Linux's i915 keeps): the levels the sink asks for are
+/// taken while the pattern runs. The sink is told to stop training at
+/// the end only by `finish`.
+///
+/// Clock recovery ends, failed, at the first of: the same swing driven 5
+/// times; a status read after the source has driven its maximum swing
+/// (it has nothing more to give); `Sink::clock_recovery_tries` reads in
+/// all (k217-kms-2's review: a sink alternating its swing requests,
+/// 1, 0, 1 ..., kept the count of "the same swing" from ever reaching 5
+/// and looped forever). Each status is read after the sink's
+/// TRAINING_AUX_RD_INTERVAL.
+pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, sink: &Sink, bw_code: u8, lanes: u8) -> Result<(), TrainingFailed> {
     let aux = TrainingFailed::Aux;
+    let enhanced = sink.enhanced_framing;
     write(r, port, dpcd::SET_POWER, &[dpcd::POWER_D0]).map_err(aux)?;
     let lane_count = lanes | if enhanced { dpcd::ENHANCED_FRAMING } else { 0 };
     write(r, port, dpcd::LINK_BW_SET, &[bw_code, lane_count]).map_err(aux)?;
@@ -269,37 +324,37 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw
     let max = if source.fixed() { 0 } else { MAX_SWING };
     source.pattern(r, regs::tp::PATTERN_1);
     set_levels(r, source, port, lanes, swing, emphasis, Some(dpcd::PATTERN_1)).map_err(aux)?;
-    // Clock recovery: up to 5 tries at one swing, and the swing at most
-    // to its maximum (DP 1.2: "5 times at the same voltage swing").
-    let mut same = 0;
-    loop {
-        r.delay_us(100);
+    // The first setting is the first try at its swing.
+    let mut same = 1;
+    let mut max_reached = false;
+    let mut recovered = false;
+    for _ in 0..sink.clock_recovery_tries() {
+        r.delay_us(sink.clock_recovery_us());
         let status = lane_status(r, port).map_err(aux)?;
         if (0..lanes).all(|lane| nibble(&status, lane) & dpcd::CR_DONE != 0) {
+            recovered = true;
+            break;
+        }
+        if same == 5 || max_reached {
             break;
         }
         let (want_swing, want_emphasis) = adjust(r, port, lanes).map_err(aux)?;
         // The swing that will be driven, not the one asked for: a request
-        // past the source's maximum is clamped to the same swing each time
-        // (k217-kms-2: counting the asked one never reached 5, and a sink
-        // asking for more than the source has kept this loop going).
+        // past the source's maximum is clamped to the same swing each time.
         let (next_swing, next_emphasis) = clamp(want_swing, want_emphasis, max);
-        if next_swing == swing {
-            same += 1;
-            if same == 5 {
-                return Err(TrainingFailed::ClockRecovery);
-            }
-        } else {
-            same = 0;
-        }
+        same = if next_swing == swing { same + 1 } else { 1 };
         (swing, emphasis) = (next_swing, next_emphasis);
         set_levels(r, source, port, lanes, swing, emphasis, None).map_err(aux)?;
+        max_reached = swing == max;
+    }
+    if !recovered {
+        return Err(TrainingFailed::ClockRecovery);
     }
     // Channel equalization: up to 5 tries.
     source.pattern(r, regs::tp::PATTERN_2);
     write(r, port, dpcd::TRAINING_PATTERN_SET, &[dpcd::PATTERN_2]).map_err(aux)?;
     for _ in 0..5 {
-        r.delay_us(400);
+        r.delay_us(sink.equalization_us());
         let status = lane_status(r, port).map_err(aux)?;
         let done = dpcd::CR_DONE | dpcd::CHANNEL_EQ_DONE | dpcd::SYMBOL_LOCKED;
         if (0..lanes).all(|lane| nibble(&status, lane) & done == done) && status[2] & dpcd::INTERLANE_ALIGN_DONE != 0 {

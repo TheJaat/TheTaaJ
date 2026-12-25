@@ -72,6 +72,16 @@ struct Sink {
     broken: bool,
     /// Defer the next native request once.
     defer: bool,
+    /// It never recovers its clock and asks for swing 1, then 0, then 1
+    /// ... (k217-kms-2's review: the same swing never asked twice).
+    alternating: bool,
+    /// How many times its adjust requests were read.
+    adjust_reads: u32,
+    /// The training pattern the source's port really sends it now (1 or
+    /// 2; 0 none), worked out by `Sim` from DP_TP_CTL, the port's buffer
+    /// and - on Tiger Lake - the transcoder routed to the port: a sink
+    /// recovers its clock only from a pattern it receives.
+    wire: u8,
 }
 
 impl Sink {
@@ -80,7 +90,7 @@ impl Sink {
         dpcd.insert(0x000, 0x12);
         dpcd.insert(0x001, max_bw);
         dpcd.insert(0x002, lanes | 0x80);
-        Sink { dpcd, edid, i2c_offset: 0, wants_swing: 0, broken: false, defer: false }
+        Sink { dpcd, edid, i2c_offset: 0, wants_swing: 0, broken: false, defer: false, alternating: false, adjust_reads: 0, wire: 0 }
     }
 
     fn get(&self, address: u32) -> u8 {
@@ -93,9 +103,9 @@ impl Sink {
         let lanes = self.get(0x101) & 0x1F;
         let pattern = self.get(0x102) & 3;
         let swing = self.get(0x103) & 3;
-        let cr = !self.broken && swing >= self.wants_swing && pattern != 0;
+        let cr = !self.broken && !self.alternating && swing >= self.wants_swing && pattern != 0 && self.wire != 0;
         let nibble = if cr {
-            if pattern == 2 {
+            if pattern == 2 && self.wire == 2 {
                 0x7
             } else {
                 0x1
@@ -108,11 +118,11 @@ impl Sink {
             let b = if first + 1 < lanes { nibble } else { 0 };
             a | b << 4
         };
-        let adjust = self.wants_swing.min(2);
+        let adjust = if self.alternating { u8::from(self.adjust_reads % 2 == 1) } else { self.wants_swing.min(2) };
         match address {
             0x202 => two(0),
             0x203 => two(2),
-            0x204 => u8::from(cr && pattern == 2),
+            0x204 => u8::from(cr && pattern == 2 && self.wire == 2),
             0x206 | 0x207 => adjust | adjust << 4,
             _ => self.get(address),
         }
@@ -128,6 +138,9 @@ impl Sink {
         }
         match command {
             0x9 => {
+                if address == 0x206 {
+                    self.adjust_reads += 1;
+                }
                 let mut reply = vec![0];
                 reply.extend((0..length as u32).map(|k| self.status(address + k)));
                 reply
@@ -174,13 +187,40 @@ struct Sim {
     /// The power controller answers after this many reads of its mailbox
     /// (k217-kms-2): 0 at once.
     pcode_busy: u32,
+    /// Every AUX request answered: when, on which port, its bytes.
+    aux_log: Vec<(u64, u8, Vec<u8>)>,
+    /// The generation it is (k217-kms-2's review): where DP_TP_CTL is,
+    /// which power wells there are.
+    generation: Generation,
+    /// When power gate 0's fuses are distributed (0: at once).
+    pg0_at: u64,
+    /// Power well 1 was asked for before power gate 0's fuses were
+    /// distributed: it never comes on.
+    pw1_early: bool,
+    /// When each DP_TP_CTL was set to the idle pattern.
+    idle_at: BTreeMap<u32, u64>,
+    /// The DP_TP_CTLs just set to idle, whose "done" is reported.
+    idle_pending: Vec<u32>,
+    /// DDI A's sink is a laptop's panel (its AUX needs VDD), not a socket.
+    panel_on_a: bool,
+    /// The ports whose lanes the board wires reversed: a sink there sees
+    /// a link only with DDI_BUF_CTL's port reversal set.
+    reversed: u8,
+    /// The PCH: Cannon Point has no PP_DIVISOR, and its PWM's period and
+    /// duty are two registers.
+    pch: panel::Pch,
+    /// What the hardware would not have taken, in the order done.
+    violations: Vec<&'static str>,
 }
+
+/// How long a port takes to send its idle patterns.
+const IDLE_US: u64 = 50;
 
 const FRAME_US: u64 = 16_000;
 
 impl Sim {
     fn new() -> Sim {
-        let mut sim = Sim { regs: BTreeMap::new(), writes: vec![], now: 0, next_vblank: FRAME_US, ddc: BTreeMap::new(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: BTreeMap::new(), pcode_busy: 0 };
+        let mut sim = Sim { regs: BTreeMap::new(), writes: vec![], now: 0, next_vblank: FRAME_US, ddc: BTreeMap::new(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: BTreeMap::new(), pcode_busy: 0, aux_log: vec![], generation: Generation::Nine, pg0_at: 0, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt };
         // A 675 MHz core clock: (675 * 2) - 2.
         sim.regs.insert(regs::CDCLK_CTL, 1348);
         // The core the firmware started (k217-kms-2): power well 1 and the
@@ -250,7 +290,14 @@ impl Sim {
         }
         request.truncate(size);
         // A panel's AUX (DDI A) answers only with its VDD on.
-        let powered = port != 0 || self.panel_vdd();
+        let powered = port != 0 || !self.panel_on_a || self.panel_vdd();
+        if powered && self.sinks.contains_key(&port) {
+            self.aux_log.push((self.now, port, request.clone()));
+        }
+        let wire = self.wire(port);
+        if let Some(sink) = self.sinks.get_mut(&port) {
+            sink.wire = wire;
+        }
         let reply = match self.sinks.get_mut(&port).filter(|_| powered) {
             Some(sink) => sink.request(&request),
             None => {
@@ -265,6 +312,79 @@ impl Sim {
             self.set(regs::aux_data(port, word), u32::from_be_bytes(bytes));
         }
         self.set(regs::aux_ctl(port), regs::aux::DONE | regs::aux::size(reply.len()));
+    }
+
+    /// The training pattern DDI `port` sends (1, 2; 0 none): its buffer
+    /// on, and the DP_TP_CTL that drives it enabled with a training
+    /// pattern - the port's own before generation 12; on 12 a
+    /// transcoder's, only if its TRANS_DDI_FUNC_CTL selects the port.
+    fn wire(&self, port: u8) -> u8 {
+        if !self.driven(port, (self.get(regs::ddi_buf_ctl(port)) >> 24 & 0xF) as u8) {
+            return 0;
+        }
+        let tp = if self.generation == Generation::Twelve {
+            (0..3).find(|&t| self.get(regs::trans_ddi_func_ctl(Transcoder::ALL[t as usize])) >> 27 & 0xF == u32::from(port) + 1).map(|t| self.get(regs::combo::tgl_dp_tp_ctl(t)))
+        } else {
+            Some(self.get(regs::dp_tp_ctl(port)))
+        };
+        match tp {
+            Some(ctl) if ctl & regs::tp::ENABLE != 0 && ctl & regs::tp::PATTERN_MASK == regs::tp::PATTERN_1 => 1,
+            Some(ctl) if ctl & regs::tp::ENABLE != 0 && ctl & regs::tp::PATTERN_MASK == regs::tp::PATTERN_2 => 2,
+            _ => 0,
+        }
+    }
+
+    /// Whether DDI `port`'s buffer sends a signal a monitor locks to, from
+    /// translation entry `entry`: on, its lanes in the board's order, and
+    /// - on generation 9 - the entry filled (DDI_BUF_TRANS: a sleep
+    /// empties them all).
+    fn driven(&self, port: u8, entry: u8) -> bool {
+        let ctl = self.get(regs::ddi_buf_ctl(port));
+        let reversed = self.reversed & 1 << port != 0;
+        let filled = self.generation != Generation::Nine || self.get(buf_trans::trans_lo(port, entry)) != 0;
+        ctl & regs::buf::ENABLE != 0 && (ctl & regs::buf::PORT_REVERSAL != 0) == reversed && filled
+    }
+
+    /// Whether an HDMI monitor on DDI `port` shows a picture: the port
+    /// driven from HDMI's entry 9.
+    fn hdmi_signal(&self, port: u8) -> bool {
+        let ctl = self.get(regs::ddi_buf_ctl(port));
+        let entry = if self.generation == Generation::Nine { regs::buf::HDMI_ENTRY } else { (ctl >> 24 & 0xF) as u8 };
+        (ctl >> 24 & 0xF) as u8 == entry && self.driven(port, entry)
+    }
+
+    /// Whether the panel's backlight shines: the sequencer's bit, the PWM
+    /// on, a period and a duty (no more than the period) in the PCH's own
+    /// registers.
+    fn backlight_lit(&self) -> bool {
+        let (period, duty) = match self.pch {
+            panel::Pch::Spt => (self.get(regs::BLC_PWM_PCH_CTL2) >> 16, self.get(regs::BLC_PWM_PCH_CTL2) & 0xFFFF),
+            panel::Pch::Cnp => (self.get(regs::CNP_BLC_PWM_FREQ), self.get(regs::CNP_BLC_PWM_DUTY)),
+        };
+        self.get(regs::PP_CONTROL) & regs::pp::BACKLIGHT != 0 && self.get(regs::BLC_PWM_PCH_CTL1) & regs::BLC_PWM_ENABLE != 0 && period != 0 && duty != 0 && duty <= period
+    }
+
+    /// Power well 1's PWR_WELL_CTL2 index: 14 on generation 9, 0 after.
+    fn well_1(&self) -> u32 {
+        if self.generation == Generation::Nine {
+            regs::WELL_1
+        } else {
+            regs::WELL_1_ICL
+        }
+    }
+
+    /// Whether a DP_TP_CTL's idle patterns have all been sent.
+    fn idle_done(&self, tp_ctl: u32) -> bool {
+        self.get(tp_ctl) & regs::tp::PATTERN_MASK == regs::tp::IDLE && self.idle_at.get(&tp_ctl).is_some_and(|&at| self.now >= at + IDLE_US)
+    }
+
+    /// The DP_TP_CTL registers, and whether each reports "idle done"
+    /// (not DDI A's before generation 12).
+    fn tp_ctl_reports(&self, offset: u32) -> Option<bool> {
+        if (0..3).any(|t| regs::combo::tgl_dp_tp_ctl(t) == offset) {
+            return Some(true);
+        }
+        (0..9u8).find(|&p| regs::dp_tp_ctl(p) == offset).map(|p| p != 0 || self.generation == Generation::Twelve)
     }
 
     fn port_of_aux(offset: u32) -> Option<u8> {
@@ -287,20 +407,37 @@ impl Registers for Sim {
                 return stored & !regs::buf::IDLE | if stored & regs::buf::ENABLE == 0 { regs::buf::IDLE } else { 0 };
             }
             if offset == regs::dp_tp_status(port) {
-                let idle = self.get(regs::dp_tp_ctl(port)) & regs::tp::PATTERN_MASK == regs::tp::IDLE;
-                return if idle { regs::TP_STATUS_IDLE_DONE } else { 0 };
+                // DDI A reports nothing before generation 12.
+                let reports = port != 0 || self.generation == Generation::Twelve;
+                return if reports && self.idle_done(regs::dp_tp_ctl(port)) { regs::TP_STATUS_IDLE_DONE } else { 0 };
             }
         }
         // Tiger Lake's transcoders' DP_TP_STATUS: idle done once asked.
         for t in 0..3 {
             if offset == regs::combo::tgl_dp_tp_status(t) {
-                let idle = self.get(regs::combo::tgl_dp_tp_ctl(t)) & regs::tp::PATTERN_MASK == regs::tp::IDLE;
-                return if idle { regs::TP_STATUS_IDLE_DONE } else { 0 };
+                return if self.idle_done(regs::combo::tgl_dp_tp_ctl(t)) { regs::TP_STATUS_IDLE_DONE } else { 0 };
             }
         }
         match offset {
             regs::DPLL_STATUS => (0..4).filter(|&id| self.pll_enabled(id)).fold(0, |bits, id| bits | regs::dpll::locked(id)),
-            regs::PWR_WELL_CTL2 | regs::combo::PWR_WELL_CTL_DDI2 | regs::combo::PWR_WELL_CTL_AUX2 => {
+            regs::PWR_WELL_CTL2 => {
+                let requests = stored & 0xAAAA_AAAA;
+                let mut states = requests >> 1;
+                if self.pw1_early {
+                    states &= !regs::well_state(self.well_1());
+                }
+                // Generations 11-12: well 3 only with well 2, well 4 only
+                // with well 3.
+                if self.generation != Generation::Nine {
+                    for well in regs::WELL_3_ICL..=regs::WELL_4_ICL {
+                        if states & regs::well_state(well - 1) == 0 {
+                            states &= !regs::well_state(well);
+                        }
+                    }
+                }
+                requests | states
+            }
+            regs::combo::PWR_WELL_CTL_DDI2 | regs::combo::PWR_WELL_CTL_AUX2 => {
                 let requests = stored & 0xAAAA_AAAA;
                 requests | requests >> 1
             }
@@ -315,9 +452,30 @@ impl Registers for Sim {
             regs::DBUF_CTL => stored & !regs::DBUF_POWER_STATE | if stored & regs::DBUF_POWER_REQUEST != 0 { regs::DBUF_POWER_STATE } else { 0 },
             // The fuses downloaded; power gate 1's distributed once well 1
             // is on.
+            // Power gate 0's after `pg0_at`; each other one's once its well
+            // is on (generation 9's well 2 is gate 2; 11-12's well n gate n).
             regs::FUSE_STATUS => {
-                let pg1 = self.get(regs::PWR_WELL_CTL2) & regs::well_request(regs::WELL_1) != 0;
-                regs::FUSE_DOWNLOAD_DONE | if pg1 { regs::fuse_pg_done(1) } else { 0 }
+                let wells = self.read(regs::PWR_WELL_CTL2);
+                let on = |well: u32| wells & regs::well_state(well) != 0;
+                let mut done = regs::FUSE_DOWNLOAD_DONE;
+                if self.now >= self.pg0_at {
+                    done |= regs::fuse_pg_done(0);
+                }
+                if on(self.well_1()) {
+                    done |= regs::fuse_pg_done(1);
+                }
+                if self.generation == Generation::Nine {
+                    if on(regs::WELL_2) {
+                        done |= regs::fuse_pg_done(2);
+                    }
+                } else {
+                    for well in regs::WELL_2_ICL..=regs::WELL_4_ICL {
+                        if on(well) {
+                            done |= regs::fuse_pg_done(well + 1);
+                        }
+                    }
+                }
+                done
             }
             regs::PCODE_MAILBOX if stored & regs::PCODE_READY != 0 => {
                 if self.pcode_busy > 0 {
@@ -376,6 +534,37 @@ impl Registers for Sim {
                 self.set(offset, left);
             }
             return;
+        }
+        if offset == regs::PP_DIVISOR && self.pch == panel::Pch::Cnp {
+            self.violations.push("PP_DIVISOR written on Cannon Point, which has none");
+        }
+        // A panel's power cut while its link still runs: no T10.
+        if offset == regs::PP_CONTROL && self.get(offset) & regs::pp::TARGET_ON != 0 && value & regs::pp::TARGET_ON == 0 {
+            let running = self.get(regs::trans_conf(Transcoder::Edp)) & regs::TRANS_CONF_ENABLE != 0 || self.get(regs::ddi_buf_ctl(0)) & regs::buf::ENABLE != 0;
+            if running {
+                self.violations.push("the panel's power cut while its transcoder or port ran");
+            }
+        }
+        if offset == regs::PWR_WELL_CTL2 {
+            let pw1 = regs::well_request(self.well_1());
+            if value & pw1 != 0 && self.get(offset) & pw1 == 0 && self.now < self.pg0_at {
+                self.pw1_early = true;
+            }
+        }
+        // A port sending its idle patterns is waited for (its DP_TP_STATUS
+        // says when they are done) before anything else is written.
+        for tp_ctl in core::mem::take(&mut self.idle_pending) {
+            if !self.idle_done(tp_ctl) {
+                self.violations.push("written to before the idle patterns were done");
+            }
+        }
+        if let Some(reports) = self.tp_ctl_reports(offset) {
+            if value & regs::tp::PATTERN_MASK == regs::tp::IDLE {
+                self.idle_at.insert(offset, self.now);
+                if reports {
+                    self.idle_pending.push(offset);
+                }
+            }
         }
         match offset {
             regs::GMBUS1 if value & regs::gmbus::SW_RDY != 0 => {
@@ -472,7 +661,7 @@ fn the_vbt_says_which_ports_are_wired_and_how() {
     ];
     let table = vbt::build(&children);
     let outputs = vbt::outputs(&table).unwrap();
-    let expect = |port, dp, hdmi, internal, ddc_pin, hdmi_level| vbt::Output { port, dp, hdmi, internal, ddc_pin, hdmi_level };
+    let expect = |port, dp, hdmi, internal, ddc_pin, hdmi_level| vbt::Output { port, dp, hdmi, internal, ddc_pin, hdmi_level: Some(hdmi_level), lane_reversal: false, low_vswing: false };
     assert_eq!(
         outputs,
         vec![expect(0, true, false, true, 0, 0), expect(1, false, true, false, 5, 8), expect(2, true, false, false, 0, 0), expect(3, true, true, false, 6, 0)]
@@ -501,6 +690,53 @@ fn the_vbt_says_which_ports_are_wired_and_how() {
         wrong[cut] ^= 0xFF;
         let _ = vbt::outputs(&wrong);
     }
+}
+
+#[test]
+fn the_vbt_says_how_each_port_is_wired() {
+    // A reversed DisplayPort socket, and a panel whose type (3) asks for
+    // the low-voltage-swing tables: read from version 184 (reversal), 173
+    // (the panel's levels), 158 (HDMI's level).
+    let children = [vbt::child(0x78C6, vbt::dvo::DP_A, 0, 0), vbt::reversed(vbt::child(0x68C6, vbt::dvo::DP_C, 0, 0)), vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 3)];
+    let outputs = vbt::outputs(&vbt::build_with(228, &children, &vbt::panel_blocks(3, 0))).unwrap();
+    assert!(outputs[0].low_vswing && !outputs[0].lane_reversal);
+    assert!(outputs[1].lane_reversal && !outputs[1].low_vswing, "only a panel has the panel's levels");
+    assert_eq!(outputs[2].hdmi_level, Some(3));
+    // Another nibble for type 3: the ordinary tables.
+    let outputs = vbt::outputs(&vbt::build_with(228, &children, &vbt::panel_blocks(3, 1))).unwrap();
+    assert!(!outputs[0].low_vswing);
+    // Older tables: none of those fields read.
+    let outputs = vbt::outputs(&vbt::build_with(183, &children, &vbt::panel_blocks(3, 0))).unwrap();
+    assert!(outputs[0].low_vswing && !outputs[1].lane_reversal);
+    let outputs = vbt::outputs(&vbt::build_with(172, &children, &vbt::panel_blocks(3, 0))).unwrap();
+    assert!(!outputs[0].low_vswing && outputs[2].hdmi_level == Some(3));
+    let outputs = vbt::outputs(&vbt::build_with(157, &children, &[])).unwrap();
+    assert_eq!(outputs[2].hdmi_level, None);
+    // A panel type past 15, a block 27 too short: not low swing.
+    let mut blocks = vbt::panel_blocks(3, 0);
+    blocks[0].1[0] = 16;
+    assert!(!vbt::outputs(&vbt::build_with(228, &children, &blocks)).unwrap()[0].low_vswing);
+    let mut blocks = vbt::panel_blocks(3, 0);
+    blocks[1].1.truncate(210);
+    assert!(!vbt::outputs(&vbt::build_with(228, &children, &blocks)).unwrap()[0].low_vswing);
+    // A broken block after the outputs' block: the outputs still read.
+    let mut table = vbt::build_with(228, &children, &vbt::panel_blocks(3, 0));
+    let n = table.len();
+    // (Block 27, last: its id 215 bytes from the end, its length after.)
+    assert_eq!(table[n - 215], 27);
+    table[n - 214..n - 212].copy_from_slice(&0x7FFFu16.to_le_bytes());
+    let outputs = vbt::outputs(&table).unwrap();
+    assert!(outputs.len() == 3 && !outputs[0].low_vswing);
+    for cut in 0..table.len() {
+        let _ = vbt::outputs(&table[..cut]);
+    }
+    // The tables by part: Skylake's desktop, a Kaby Lake U (Coffee Lake
+    // U's too), a Comet Lake desktop, an Amber Lake Y.
+    use buf_trans::Part;
+    assert_eq!((Part::of(0x1912), Part::of(0x1916), Part::of(0x191E)), (Part::SkylakeHs, Part::SkylakeU, Part::SkylakeY));
+    assert_eq!((Part::of(0x3EA0), Part::of(0x9BC5), Part::of(0x87C0), Part::of(0x3E92)), (Part::KabyU, Part::KabyHs, Part::KabyY, Part::KabyHs));
+    assert_eq!((buf_trans::dp_entries(0, Part::SkylakeU.edp_low_vswing()), buf_trans::dp_entries(1, Part::SkylakeU.edp_low_vswing())), (10, 9));
+    assert_eq!((buf_trans::trans_lo(1, 9), buf_trans::trans_hi(0, 0)), (0x64E60 + 72, 0x64E04));
 }
 
 #[test]
@@ -560,14 +796,15 @@ fn a_displayport_sinks_dpcd_and_edid_are_read_over_aux() {
     sink.defer = true;
     sim.sinks.insert(2, sink);
     // Deferred once, then answered.
-    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true }));
+    assert_eq!(aux::sink(&mut sim, 2), Some(aux::Sink { revision: 0x12, max_bw_code: 0x14, max_lanes: 4, enhanced_framing: true, aux_rd_interval: 0 }));
     let (bytes, n) = aux::edid(&mut sim, 2).unwrap();
     assert_eq!(&bytes[..n], &edid[..]);
     // A request's bytes as the data registers hold them: a native read of
-    // three bytes at 0 is 90 00 00 02, the first byte in the first
-    // register's top byte; the control register says 4 bytes.
+    // fifteen bytes at 0 (up to TRAINING_AUX_RD_INTERVAL) is 90 00 00 0E,
+    // the first byte in the first register's top byte; the control
+    // register says 4 bytes.
     let first = sim.writes.iter().position(|&(o, _)| o == regs::aux_data(2, 0)).unwrap();
-    assert_eq!(sim.writes[first], (regs::aux_data(2, 0), 0x9000_0002));
+    assert_eq!(sim.writes[first], (regs::aux_data(2, 0), 0x9000_000E));
     let send = sim.writes.iter().find(|&&(o, v)| o == regs::aux_ctl(2) && v & regs::aux::SEND_BUSY != 0).unwrap().1;
     assert_eq!(regs::aux::size_of(send), 4);
     // Writes go where asked.
@@ -575,6 +812,110 @@ fn a_displayport_sinks_dpcd_and_edid_are_read_over_aux() {
     assert_eq!((sim.sinks[&2].get(0x100), sim.sinks[&2].get(0x101)), (0x0A, 0x84));
     // No sink on DDI B: nothing.
     assert_eq!(aux::sink(&mut sim, 1), None);
+}
+
+/// A source for `aux::train` alone: its levels recorded.
+struct Levels(Vec<u8>, bool);
+
+impl aux::Source<Sim> for Levels {
+    fn pattern(&mut self, r: &mut Sim, pattern: u32) {
+        r.write(regs::dp_tp_ctl(2), regs::tp::ENABLE | pattern);
+    }
+    fn level(&mut self, _r: &mut Sim, entry: u8) {
+        self.0.push(entry);
+    }
+    fn fixed(&self) -> bool {
+        self.1
+    }
+}
+
+/// Link training against `sink` on DDI C, four RBR lanes: its result,
+/// the levels driven and the lanes' status reads.
+fn train_alone(sink: Sink, fixed: bool) -> (Result<(), aux::TrainingFailed>, Vec<u8>, usize, Sim) {
+    let mut sim = Sim::new();
+    sim.sinks.insert(2, sink);
+    sim.set(regs::ddi_buf_ctl(2), regs::buf::ENABLE | regs::buf::width(4));
+    for (entry, &(lo, hi)) in buf_trans::Part::SkylakeHs.dp().iter().enumerate() {
+        sim.set(buf_trans::trans_lo(2, entry as u8), lo);
+        sim.set(buf_trans::trans_hi(2, entry as u8), hi);
+    }
+    let caps = aux::sink(&mut sim, 2).unwrap();
+    let mut source = Levels(vec![], fixed);
+    let result = aux::train(&mut sim, &mut source, 2, &caps, 0x06, 4);
+    let reads = sim.aux_log.iter().filter(|(_, _, q)| q[0] >> 4 == 0x9 && q[1] == 0x02 && q[2] == 0x02).count();
+    (result, source.0, reads, sim)
+}
+
+#[test]
+fn clock_recovery_ends_whatever_the_sink_asks() {
+    // A sink asking for swing 1, 0, 1, ... and never recovering: before
+    // the review the count of tries at one swing restarted each time and
+    // training never ended. Now DPCD 1.2's 80 tries in all ...
+    let mut sink = Sink::new(0x06, 4, vec![]);
+    sink.alternating = true;
+    let (result, levels, reads, _) = train_alone(sink.clone(), false);
+    assert_eq!(result, Err(aux::TrainingFailed::ClockRecovery));
+    assert_eq!(reads, 80);
+    assert!(levels.windows(2).all(|w| w[0] != w[1]), "it did drive what was asked: {levels:?}");
+    // ... and DPCD 1.4's 10.
+    sink.dpcd.insert(0x000, 0x14);
+    assert_eq!(train_alone(sink, false).2, 10);
+    // A sink asking for more swing than the source has: the maximum
+    // driven once, its status read, and that is the end - not five more
+    // tries at the same level.
+    let mut sink = Sink::new(0x06, 4, vec![]);
+    sink.wants_swing = 3;
+    let (result, levels, reads, _) = train_alone(sink, false);
+    assert_eq!(result, Err(aux::TrainingFailed::ClockRecovery));
+    assert_eq!((levels, reads), (vec![0, aux::level_entry(2, 0).unwrap()], 2));
+    // A source at a fixed level (a combo PHY) that does not recover the
+    // clock at once: told "maximum reached" with the second setting, so
+    // one more read and the end.
+    let mut sink = Sink::new(0x06, 4, vec![]);
+    sink.wants_swing = 1;
+    let (result, _, reads, _) = train_alone(sink, true);
+    assert_eq!((result, reads), (Err(aux::TrainingFailed::ClockRecovery), 2));
+    // The same swing five times: the end (swing 1 asked, never enough) -
+    // swing 0 first, then swing 1 set five times, each read.
+    let mut sink = Sink::new(0x06, 4, vec![]);
+    sink.wants_swing = 1;
+    sink.broken = true;
+    let (_, levels, reads, _) = train_alone(sink, false);
+    assert_eq!((levels, reads), (vec![0, 4, 4, 4, 4, 4], 6));
+}
+
+#[test]
+fn training_waits_the_sinks_read_interval() {
+    // TRAINING_AUX_RD_INTERVAL 2: 8 ms before each status read, in both
+    // phases (DPCD 1.2). Without it 100 us and 400 us.
+    let gaps = |interval: u8, revision: u8| {
+        let mut sink = Sink::new(0x06, 4, vec![]);
+        sink.dpcd.insert(0x000, revision);
+        sink.dpcd.insert(0x00E, interval);
+        let (result, _, _, sim) = train_alone(sink, false);
+        assert_eq!(result, Ok(()));
+        // The time from each pattern's setting to the next status read.
+        let mut out = vec![];
+        let mut set = None;
+        for (at, _, q) in &sim.aux_log {
+            let address = u32::from(q[1]) << 8 | u32::from(q[2]);
+            if q[0] >> 4 == 0x8 && address == 0x102 {
+                set = Some(*at);
+            } else if q[0] >> 4 == 0x9 && address == 0x202 {
+                if let Some(t) = set.take() {
+                    out.push(at - t);
+                }
+            }
+        }
+        out
+    };
+    let g = gaps(2, 0x12);
+    assert!(g.len() == 2 && g.iter().all(|&us| (8_000..9_000).contains(&us)), "{g:?}");
+    let g = gaps(0, 0x12);
+    assert!(g[0] >= 100 && g[0] < 1_000 && g[1] >= 400 && g[1] < 1_000, "{g:?}");
+    // DPCD 1.4: clock recovery 100 us whatever, equalization the interval.
+    let g = gaps(2, 0x14);
+    assert!(g[0] < 1_000 && (8_000..9_000).contains(&g[1]), "{g:?}");
 }
 
 // --- Machines ---------------------------------------------------------------
@@ -670,7 +1011,7 @@ fn the_outputs_are_found_and_the_firmwares_mode_read() {
     let fw = display.shown().crtcs[0];
     assert_eq!(fw.mode, Some(mode_of(&DTD_1080P)));
     assert_eq!((fw.connector, fw.plane), (Some(0), Some(0)));
-    assert_eq!(fw.framebuffer, Some(Framebuffer { address: 32 << 20, width: 1920, height: 1080, pitch: 7680, format: Format::Xrgb8888 }));
+    assert_eq!(fw.framebuffer, Some(Framebuffer { memory: 0, address: 32 << 20, width: 1920, height: 1080, pitch: 7680, format: Format::Xrgb8888 }));
     assert!(!display.shown().crtcs[1].active() && !display.shown().crtcs[2].active());
     // Without a VBT: the ports tried - eDP on A, HDMI on B where the
     // straps say it is wired (C and D are not).
@@ -880,7 +1221,7 @@ fn what_the_hardware_cannot_do_is_refused_with_nothing_written() {
     assert_eq!(refused(&mut kms, dp), "its pixel clock is over the display's core clock");
     kms.backend_mut().cdclk_khz = 675_000;
     // A one-lane RBR sink: 1080p does not fit.
-    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false };
+    let narrow = aux::Sink { revision: 0x12, max_bw_code: 0x06, max_lanes: 1, enhanced_framing: false, aux_rd_interval: 0 };
     kms.backend_mut().outputs[1].sink = Some(narrow);
     let dp = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
     assert_eq!(refused(&mut kms, dp), "more than the DisplayPort link carries");
@@ -899,6 +1240,7 @@ fn what_the_hardware_cannot_do_is_refused_with_nothing_written() {
 /// and C's off), the reference clock 24 MHz.
 fn tiger_lake_desktop() -> (Sim, Vec<vbt::Output>) {
     let (mut sim, outputs) = desktop();
+    sim.generation = Generation::Twelve;
     sim.set(regs::combo::DPCLKA_CFGCR0, regs::combo::clock_off(0) | regs::combo::clock_off(2) | regs::combo::clock_select(1, 0));
     sim.set(regs::combo::dpll_enable(0), regs::PLL_ENABLE | regs::combo::POWER_ENABLE);
     (sim, outputs)
@@ -999,7 +1341,10 @@ fn a_tiger_lake_displayport_link_trains_at_the_phys_own_level() {
         (regs::combo::cfgcr0(true, 0), settings.cfgcr0()),
         (regs::combo::cfgcr1(true, 0), settings.cfgcr1()),
         (regs::trans_clk_sel(t), 3 << 28),
-        // Tiger Lake's DP_TP_CTL is the transcoder's.
+        // The transcoder routed to DDI C (port, mode, lanes; not enabled)
+        // before its DP_TP_CTL - the transcoder's on Tiger Lake - can
+        // train the port.
+        (regs::trans_ddi_func_ctl(t), 3 << 27 | regs::ddi_func::MODE_DP_SST | 3 << 16 | 3 << 1),
         (tp, regs::tp::ENABLE | regs::tp::PATTERN_1 | framing),
         (regs::ddi_buf_ctl(2), regs::buf::ENABLE | regs::buf::width(4)),
         (tp, regs::tp::ENABLE | regs::tp::PATTERN_2 | framing),
@@ -1011,12 +1356,95 @@ fn a_tiger_lake_displayport_link_trains_at_the_phys_own_level() {
     ];
     let writes = kms.backend().registers.register_writes();
     assert_eq!(in_order(&writes, &enable), Ok(()));
-    // The port's own DP_TP_CTL (generation 9's place) never written.
+    // The port's own DP_TP_CTL (generation 9's place) never written; the
+    // idle patterns waited for.
     assert!(kms.backend().registers.writes_to(regs::dp_tp_ctl(2)).is_empty());
+    assert!(kms.backend().registers.violations.is_empty(), "{:?}", kms.backend().registers.violations);
     // The sink told level 0 with both maximums reached.
     let sink = &kms.backend().registers.sinks[&2];
     assert_eq!((sink.get(0x103), sink.get(0x102)), (regs_lane_max(), 0));
     assert_eq!(kms.current(), &state);
+}
+
+#[test]
+fn pipes_b_and_c_get_their_power_wells_on_ice_and_tiger_lake() {
+    // The wells each pipe asked for, in order, on each generation: Tiger
+    // Lake's pipe A none (well 1), B wells 2-3, C 2-4; Ice Lake's A and B
+    // wells 2-3 (its transcoders are in well 3), C 2-4.
+    for (generation, pipe, wells) in [
+        (Generation::Twelve, 0, &[][..]),
+        (Generation::Twelve, 1, &[regs::WELL_2_ICL, regs::WELL_3_ICL][..]),
+        (Generation::Twelve, 2, &[regs::WELL_2_ICL, regs::WELL_3_ICL, regs::WELL_4_ICL][..]),
+        (Generation::Eleven, 0, &[regs::WELL_2_ICL, regs::WELL_3_ICL][..]),
+        (Generation::Eleven, 2, &[regs::WELL_2_ICL, regs::WELL_3_ICL, regs::WELL_4_ICL][..]),
+    ] {
+        let (mut sim, outputs) = tiger_lake_desktop();
+        sim.generation = generation;
+        // Only the firmware's well 1 and misc I/O.
+        sim.set(regs::PWR_WELL_CTL2, regs::well_request(regs::WELL_1) | regs::well_request(regs::WELL_MISC_IO));
+        let mut kms = device((sim, outputs), generation);
+        kms.backend_mut().registers.writes.clear();
+        let state = kms.backend().screen(pipe, 0, mode_of(&DTD_720P));
+        assert_eq!(kms.apply(state), Ok(()), "{generation:?} pipe {pipe}");
+        let sim = &kms.backend().registers;
+        let asked: Vec<u32> = sim.writes_to(regs::PWR_WELL_CTL2).iter().map(|v| (0..5).rev().find(|&w| v & regs::well_request(w) != 0 && w != 0).unwrap_or(0)).filter(|&w| w != 0).collect();
+        assert_eq!(asked, wells, "{generation:?} pipe {pipe}: each well after the one it needs");
+        // A well whose parent is off does not come on: the mode set fails
+        // (the old screen back) rather than run a pipe without power.
+    }
+    // Well 3 asked without well 2 never comes on in the simulated engine.
+    let mut sim = Sim::new();
+    sim.generation = Generation::Twelve;
+    sim.set(regs::PWR_WELL_CTL2, regs::well_request(regs::WELL_3_ICL));
+    assert_eq!(sim.read(regs::PWR_WELL_CTL2) & regs::well_state(regs::WELL_3_ICL), 0);
+}
+
+#[test]
+fn a_firmwares_pll_choice_past_the_combo_plls_is_not_turned_off() {
+    // DDI B's clock from "PLL 2" - not a combo PLL; DPLL_ENABLE's next
+    // register is another PLL's. The mode change gates DDI B's clock and
+    // leaves that register alone.
+    let (mut sim, outputs) = tiger_lake_desktop();
+    sim.set(regs::combo::DPCLKA_CFGCR0, regs::combo::clock_off(0) | regs::combo::clock_off(2) | regs::combo::clock_select(1, 2));
+    let mut kms = device((sim, outputs), Generation::Twelve);
+    kms.backend_mut().registers.writes.clear();
+    let state = kms.backend().screen(0, 0, mode_of(&DTD_720P));
+    assert_eq!(kms.apply(state), Ok(()));
+    let sim = &kms.backend().registers;
+    assert!(sim.writes_to(regs::combo::dpll_enable(2)).is_empty() && sim.writes_to(regs::combo::dpll_enable(3)).is_empty());
+    // Both combo PLLs taken by other ports: the enable fails, nothing of
+    // theirs touched, the old screen set again.
+    let (mut sim, outputs) = tiger_lake_desktop();
+    // DDI A on PLL 0 with the firmware's B, DDI C on PLL 1: B's new mode
+    // has neither once B lets PLL 0 go (A keeps it).
+    sim.set(regs::combo::DPCLKA_CFGCR0, regs::combo::clock_select(0, 0) | regs::combo::clock_select(1, 0) | regs::combo::clock_select(2, 1));
+    let mut kms = device((sim, outputs), Generation::Twelve);
+    let state = kms.backend().screen(0, 0, mode_of(&DTD_720P));
+    kms.backend_mut().registers.writes.clear();
+    // (Nor can the old mode come back: it too needs a PLL of its own.)
+    assert_eq!(kms.apply(state), Err(NotSet::Failed { why: Failed("both combo PLLs are in use by other ports"), restored: false }));
+    let sim = &kms.backend().registers;
+    assert!(sim.writes_to(regs::combo::dpll_enable(0)).is_empty() && sim.writes_to(regs::combo::dpll_enable(1)).is_empty(), "another port's PLL touched");
+}
+
+#[test]
+fn a_tiger_lake_displayport_socket_on_ddi_a_waits_for_its_idle_patterns() {
+    // Generation 12 reports DDI A's idle patterns (its DP_TP_CTL is the
+    // transcoder's): waited for there too. A VBT's DP_A that is not
+    // internal is a socket, not a panel.
+    let (mut sim, _) = tiger_lake_desktop();
+    sim.sinks.insert(0, Sink::new(0x0A, 4, edid_with(&[DTD_1080P], false)));
+    sim.panel_on_a = false;
+    let outputs = vbt::outputs(&vbt::build(&[vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 8), vbt::child(0x68C6, vbt::dvo::DP_A, 0, 0)])).unwrap();
+    let mut kms = device((sim, outputs), Generation::Twelve);
+    assert_eq!(kms.backend().outputs[1].kind, ConnectorKind::DisplayPort);
+    let state = kms.backend().screen(0, 1, mode_of(&DTD_1080P));
+    assert_eq!(kms.apply(state), Ok(()));
+    let sim = &kms.backend().registers;
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+    // Generation 9's DDI A reports none: not waited for there (a wait
+    // would time out), and its panel still lights - see
+    // a_laptops_panel_is_lit_again_after_a_sleep.
 }
 
 /// TRAINING_LANE0_SET for a fixed level: swing 0, pre-emphasis 0, both
@@ -1074,19 +1502,22 @@ fn combo_plls_make_every_clock_asked() {
     assert_eq!(regs::combo::reference_khz(2 << 29), 19_200);
     assert_eq!(regs::combo::reference_khz(0), 24_000);
     // Every HDMI clock from 25 to 340 MHz: a DCO in range, Q only with
-    // K 2, the clock itself made - or, where no divider of the PRM's list
-    // puts the DCO in range (250.25 MHz: 6 is too few, 8 too many; 340 MHz
-    // likewise), none:
-    // `check` refuses that mode. The common clocks are all made.
+    // K 2, the clock itself made. 250.25 MHz, between the even dividers 6
+    // (too few) and 8 (too many), takes the odd 7 (P 7, K 1); 340 MHz the
+    // odd 5 - without the odd ones (before the review) neither was made.
     for clock in [25_175, 74_250, 108_000, 148_500, 162_000, 241_500, 297_000] {
         assert!(pll::Combo::for_hdmi(clock, 24_000).is_some(), "{clock}");
     }
-    assert_eq!(pll::Combo::for_hdmi(250_250, 24_000), None);
+    let c = pll::Combo::for_hdmi(250_250, 24_000).unwrap();
+    assert_eq!((c.p, c.q, c.k, c.dco_khz), (7, 1, 1, 8_758_750));
+    let c = pll::Combo::for_hdmi(340_000, 24_000).unwrap();
+    assert_eq!((c.p, c.q, c.k), (5, 1, 1));
+    // 9 is P 3 with K 3 (i915's split of 9, 15, 21).
+    let c = pll::Combo::for_hdmi(200_000, 24_000).unwrap();
+    assert_eq!((c.p * c.q * c.k, c.p, c.k), (9, 3, 3));
     let mut made = 0;
     for clock in (25_000..=340_000).step_by(250) {
-        let fits = [2u64, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 50, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98]
-            .iter()
-            .any(|d| (7_998_000..=10_000_000).contains(&(u64::from(clock) * 5 * d)));
+        let fits = pll::COMBO_DIVIDERS.iter().any(|&d| (7_998_000..=10_000_000).contains(&(u64::from(clock) * 5 * u64::from(d))));
         let Some(c) = pll::Combo::for_hdmi(clock, 24_000) else {
             assert!(!fits, "{clock} kHz");
             continue;
@@ -1096,8 +1527,8 @@ fn combo_plls_make_every_clock_asked() {
         assert!([2, 3, 5, 7].contains(&c.p) && [1, 2, 3].contains(&c.k) && (c.q == 1 || c.k == 2), "{clock}: {c:?}");
         assert_eq!(c.afe_khz(), u64::from(clock) * 5, "{clock}");
     }
-    // 1168 of the 1261 (the gaps are above 200 MHz, between 6 and 8).
-    assert_eq!(made, 1168);
+    // All 1261 (1168 before the odd dividers).
+    assert_eq!(made, 1261);
 }
 
 // --- After a sleep (k217-kms-2) ----------------------------------------------
@@ -1113,9 +1544,40 @@ fn woken(mut sim: Sim, outputs: &[vbt::Output], generation: Generation) -> Kms<I
     if vdd && !found.iter().any(|o| o.kind == ConnectorKind::Edp) {
         panel::vdd_off(&mut sim);
     }
-    let display = IntelDisplay::new(sim, generation, found, MEMORY);
+    let mut display = IntelDisplay::new(sim, generation, found, MEMORY);
+    if vdd && display.outputs.iter().any(|o| o.kind == ConnectorKind::Edp) {
+        display.vdd_forced();
+    }
     let now = display.shown().clone();
     Kms::new(display, now)
+}
+
+#[test]
+fn a_panels_forced_vdd_is_let_go_when_no_mode_comes() {
+    let (mut sim, outputs) = laptop();
+    sim.sleep();
+    let mut kms = woken(sim, &outputs, Generation::Nine);
+    let deadline = kms.backend().vdd_deadline().unwrap();
+    // Not before its time.
+    assert!(!kms.backend_mut().release_idle_vdd());
+    assert!(kms.backend().registers.panel_vdd());
+    let now = kms.backend().registers.now;
+    kms.backend_mut().registers.delay_us((deadline - now) as u32);
+    assert!(kms.backend_mut().release_idle_vdd());
+    assert!(!kms.backend().registers.panel_vdd(), "VDD let go");
+    assert_eq!(kms.backend().vdd_deadline(), None);
+    // The panel still lights later: its power target brings VDD back.
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    assert!(kms.backend().registers.backlight_lit());
+    // Lit at once: nothing left to let go, ever.
+    let (mut sim, outputs) = laptop();
+    sim.sleep();
+    let mut kms = woken(sim, &outputs, Generation::Nine);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    assert_eq!(kms.backend().vdd_deadline(), None);
+    kms.backend_mut().registers.delay_us(20_000_000);
+    assert!(!kms.backend_mut().release_idle_vdd());
+    assert!(kms.backend().registers.panel_vdd(), "the lit panel's power holds VDD");
 }
 
 #[test]
@@ -1169,6 +1631,25 @@ fn the_display_core_is_started_again_after_a_sleep() {
     sim.sleep();
     assert!(bringup::start_core(&mut sim, Generation::Twelve).is_err());
     assert!(sim.writes.is_empty());
+    // ... and igfx goes on, as before this step, rather than stop
+    // (k217-kms-2's review): `ensure_core` says so, writing nothing.
+    assert!(matches!(bringup::ensure_core(&mut sim, Generation::Twelve), Ok(bringup::Core::NotStarted(_))));
+    assert!(sim.writes.is_empty());
+    assert_eq!(bringup::ensure_core(&mut desktop().0, Generation::Nine), Ok(bringup::Core::Up));
+    // A firmware's running screen is a running core, whatever the core's
+    // own bits read: its plane is still ours to change.
+    let (mut sim, outputs) = tiger_lake_desktop();
+    sim.set(regs::CDCLK_PLL_ENABLE, 0);
+    let mut kms = device((sim, outputs), Generation::Twelve);
+    assert!(kms.backend().core_up);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    // Power gate 0's fuses distributed late: power well 1 waits for them
+    // (asked before, it would never come on).
+    let (mut sim, _) = desktop();
+    sim.sleep();
+    sim.pg0_at = sim.now + 1_000;
+    assert_eq!(bringup::start_core(&mut sim, Generation::Nine), Ok(675_000));
+    assert!(!sim.pw1_early);
 }
 
 fn kms_screen(kms: &Kms<IntelDisplay<Sim>>, pipe: usize, connector: usize, dtd: &[u8; 18]) -> State {
@@ -1201,7 +1682,45 @@ fn an_hdmi_screen_comes_back_after_a_sleep() {
     assert!(sim.writes_to(regs::ps_ctrl(0, 0)).is_empty(), "nothing disabled: nothing ran");
     // The GTT written again: the sleep lost it.
     assert_eq!(sim.get(regs::GTT_OFFSET), 0x7C00_0000 | 1);
+    // HDMI's drive level written again into entry 9 (the sleep emptied
+    // it): the VBT's level 8 of Skylake's HDMI table.
+    assert_eq!((sim.get(buf_trans::trans_lo(1, 9)), sim.get(buf_trans::trans_hi(1, 9))), (0x8000_3015, 0xCD));
+    assert!(sim.hdmi_signal(1));
     assert_eq!(kms.current(), &state);
+}
+
+#[test]
+fn a_displayport_screen_comes_back_after_a_sleep_with_its_drive_tables() {
+    // DisplayPort on DDI C, its lanes reversed on the board (the VBT says
+    // so), on a Kaby Lake U: lit, slept, lit again.
+    let (mut sim, _) = desktop();
+    sim.reversed = 1 << 2;
+    let outputs = vbt::outputs(&vbt::build(&[vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 8), vbt::reversed(vbt::child(0x68C6, vbt::dvo::DP_C, 0, 0))])).unwrap();
+    let mut kms = device((sim, outputs.clone()), Generation::Nine);
+    kms.backend_mut().part = buf_trans::Part::KabyU;
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 1, &DTD_1080P)), Ok(()));
+    let mut sim = kms.into_backend().registers;
+    sim.sleep();
+    let mut kms = woken(sim, &outputs, Generation::Nine);
+    kms.backend_mut().part = buf_trans::Part::KabyU;
+    let state = kms_screen(&kms, 0, 1, &DTD_1080P);
+    assert_eq!(kms.apply(state.clone()), Ok(()));
+    let sim = &kms.backend().registers;
+    // Entries 0-8 of Kaby Lake U's DisplayPort table; entry 9 (HDMI's on
+    // DDI C) untouched.
+    for (entry, &(lo, hi)) in buf_trans::Part::KabyU.dp().iter().enumerate() {
+        assert_eq!((sim.get(buf_trans::trans_lo(2, entry as u8)), sim.get(buf_trans::trans_hi(2, entry as u8))), (lo, hi), "entry {entry}");
+    }
+    assert!(sim.writes_to(buf_trans::trans_lo(2, 9)).is_empty());
+    // Every DDI_BUF_CTL write with the port reversal.
+    assert!(sim.writes_to(regs::ddi_buf_ctl(2)).iter().all(|v| v & regs::buf::PORT_REVERSAL != 0));
+    assert_eq!(kms.current(), &state);
+    // Without the VBT's word the sink sees no link: it does not train.
+    let (mut sim, outputs) = desktop();
+    sim.reversed = 1 << 2;
+    let mut kms = device((sim, outputs), Generation::Nine);
+    let dp = kms_screen(&kms, 0, 1, &DTD_1080P);
+    assert_eq!(kms.apply(dp), Err(NotSet::Failed { why: Failed("the DisplayPort link did not train"), restored: true }));
 }
 
 #[test]
@@ -1250,10 +1769,27 @@ fn a_laptops_panel_is_lit_again_after_a_sleep() {
     assert_eq!(in_order(&sim.register_writes(), &lit), Ok(()));
     // No transcoder clock for the eDP transcoder: it runs from DDI A's.
     assert!(sim.writes.iter().all(|&(o, _)| !(0x4_6140..0x4_6150).contains(&o)));
+    // Sunrise Point: PP_DIVISOR's reference divider (24 MHz: 1199) and
+    // T12 (500 ms: 5, plus one); the backlight shines.
+    assert_eq!(sim.writes_to(regs::PP_DIVISOR), [1199 << 8 | 6]);
+    assert!(sim.backlight_lit());
     assert_eq!(kms.current(), &state);
+    // DDI A's entries from the ordinary DisplayPort table (this VBT asks
+    // for no low swing): its nine, though A could select a tenth.
+    assert_eq!(sim.writes_to(buf_trans::trans_lo(0, 0)), [0x0000_2016]);
+    assert!(sim.writes_to(buf_trans::trans_lo(0, 9)).is_empty(), "Skylake's DisplayPort table has nine");
     // Lit, the panel keeps that mode (as the firmware's).
     let other = kms_screen(&kms, 0, 0, &DTD_720P);
     assert_eq!(refused(&mut kms, other), "the laptop's panel keeps the firmware's mode: its power and link are not driven in this step");
+    // A panel whose VBT asks for low voltage swing: the eDP table, ten.
+    let (mut sim, _) = laptop();
+    let low = vbt::outputs(&vbt::build_with(228, &[vbt::child(0x78C6, vbt::dvo::DP_A, 0, 0), vbt::child(0x60D2, vbt::dvo::HDMI_B, 5, 8)], &vbt::panel_blocks(2, 0))).unwrap();
+    sim.sleep();
+    let mut kms = woken(sim, &low, Generation::Nine);
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    let sim = &kms.backend().registers;
+    assert_eq!(sim.get(buf_trans::trans_lo(0, 0)), 0x0000_0018);
+    assert_eq!((sim.get(buf_trans::trans_lo(0, 9)), sim.get(buf_trans::trans_hi(0, 9))), (0x0000_0018, 0xDF));
     // The backlight's own period, when it survived, is kept.
     let (mut sim, outputs) = laptop();
     sim.sleep();
@@ -1263,8 +1799,41 @@ fn a_laptops_panel_is_lit_again_after_a_sleep() {
     assert!(kms.backend().registers.writes_to(regs::BLC_PWM_PCH_CTL2).is_empty());
 }
 
+#[test]
+fn a_cannon_point_laptops_panel_is_lit_by_its_own_registers() {
+    // A Coffee Lake laptop (Cannon Point): T12 in PP_CONTROL, no
+    // PP_DIVISOR; the backlight's 200 Hz in whole raw clocks - 24 MHz
+    // here (SFUSE_STRAP's bit 8), so 120000 - in its own two registers.
+    assert_eq!((panel::Pch::of(0x3E9B), panel::Pch::of(0x9BC4), panel::Pch::of(0x87CA)), (panel::Pch::Cnp, panel::Pch::Cnp, panel::Pch::Cnp));
+    assert_eq!((panel::Pch::of(0x1916), panel::Pch::of(0x5917), panel::Pch::of(0x87C0)), (panel::Pch::Spt, panel::Pch::Spt, panel::Pch::Spt));
+    for (strap, period) in [(regs::SFUSE_STRAP_RAW_24MHZ, 120_000), (0, 96_000)] {
+        let (mut sim, outputs) = laptop();
+        sim.pch = panel::Pch::Cnp;
+        sim.sleep();
+        sim.set(regs::SFUSE_STRAP, strap);
+        let mut kms = woken(sim, &outputs, Generation::Nine);
+        kms.backend_mut().pch = panel::Pch::Cnp;
+        assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+        let sim = &kms.backend().registers;
+        assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+        assert_eq!(sim.get(regs::PP_CONTROL) & regs::pp::CNP_CYCLE_MASK, 6 << 4);
+        assert_eq!((sim.get(regs::CNP_BLC_PWM_FREQ), sim.get(regs::CNP_BLC_PWM_DUTY)), (period, period));
+        assert!(sim.backlight_lit());
+    }
+    // Its PWM's own period, kept when it survived.
+    let (mut sim, outputs) = laptop();
+    sim.pch = panel::Pch::Cnp;
+    sim.sleep();
+    sim.set(regs::CNP_BLC_PWM_FREQ, 50_000);
+    sim.set(regs::CNP_BLC_PWM_DUTY, 20_000);
+    let mut kms = woken(sim, &outputs, Generation::Nine);
+    kms.backend_mut().pch = panel::Pch::Cnp;
+    assert_eq!(kms.apply(kms_screen(&kms, 0, 0, &DTD_1080P)), Ok(()));
+    assert!(kms.backend().registers.writes_to(regs::CNP_BLC_PWM_FREQ).is_empty());
+}
+
 fn sim_clone(sim: &Sim) -> Sim {
-    Sim { regs: sim.regs.clone(), writes: vec![], now: sim.now, next_vblank: sim.next_vblank, ddc: sim.ddc.clone(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: sim.sinks.clone(), pcode_busy: 0 }
+    Sim { regs: sim.regs.clone(), writes: vec![], now: sim.now, next_vblank: sim.next_vblank, ddc: sim.ddc.clone(), gmbus: vec![], gmbus_nak: false, gmbus_active: false, sinks: sim.sinks.clone(), pcode_busy: 0, aux_log: vec![], generation: sim.generation, pg0_at: sim.pg0_at, pw1_early: false, idle_at: BTreeMap::new(), idle_pending: vec![], violations: vec![], panel_on_a: true, reversed: 0, pch: panel::Pch::Spt }
 }
 
 #[test]
@@ -1280,6 +1849,9 @@ fn a_panel_whose_link_does_not_train_is_switched_off_again() {
     assert_eq!(sim.get(regs::PP_CONTROL) & (regs::pp::TARGET_ON | regs::pp::BACKLIGHT | regs::pp::FORCE_VDD), 0);
     assert_eq!(sim.get(regs::ddi_buf_ctl(0)) & regs::buf::ENABLE, 0);
     assert_eq!(sim.get(regs::trans_ddi_func_ctl(Transcoder::Edp)), 0);
+    // In eDP's order: the backlight first, the power once the link
+    // stopped.
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
     assert!(kms.current().active().next().is_none());
 }
 

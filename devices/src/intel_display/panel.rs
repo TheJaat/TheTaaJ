@@ -19,7 +19,19 @@
 //! - **backlight** (`backlight_on`), after the pipe sends pixels: the
 //!   PWM's period and duty kept if they survived, else 200 Hz at full
 //!   duty; the PWM on, then the sequencer's backlight bit;
-//! - and off again in the reverse order (`off`), when a mode set fails.
+//! - and off again in the reverse order (`backlight_off` before the
+//!   pipe stops, `power_off` after its port), when a mode set fails.
+//!
+//! Two PCHs (k217-kms-2's review): Sunrise Point (with Skylake and Kaby
+//! Lake) has PP_DIVISOR - the sequencer's reference divider and the power
+//! cycle delay (T12) - and a backlight PWM counted in 16ths of its 24 MHz
+//! clock, its period and duty in BLC_PWM_PCH_CTL2's two halves. Cannon
+//! Point (with Coffee Lake and Comet Lake) has no PP_DIVISOR: T12 is in
+//! PP_CONTROL's 8:4, the sequencer runs from the raw clock, and the PWM
+//! counts whole raw clocks (19.2 or 24 MHz, SFUSE_STRAP's bit 8), its
+//! period in 0xC8254 and its duty in 0xC8258, 32 bits each (Linux's i915:
+//! intel_pps.c's "cycle delay moved from PP_DIVISOR to PP_CONTROL",
+//! cnp_hz_to_pwm). Which PCH is chosen by the graphics' PCI id (`Pch::of`).
 //!
 //! Every write to PP_CONTROL carries the unlock key in 31:16 (Vol 2c:
 //! the sequencer's registers are locked otherwise; a PCH without the lock
@@ -29,6 +41,33 @@
 use super::{regs, wait_for, Registers};
 use crate::kms::Failed;
 use regs::pp;
+
+/// The platform controller hub the panel's sequencer and PWM are in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pch {
+    /// Sunrise Point (and Kaby Point, which is the same to software).
+    Spt,
+    /// Cannon Point (and Comet Point).
+    Cnp,
+}
+
+impl Pch {
+    /// The PCH of generation 9 device `device` (its PCI id): Coffee Lake's
+    /// (0x3E9x, 0x3EAx - Whiskey Lake's too - and Amber Lake's 0x87CA) and
+    /// Comet Lake's (0x9Bxx) are Cannon Point; Skylake's and Kaby Lake's
+    /// Sunrise Point. A board pairing a Coffee Lake with a 200-series
+    /// chipset (Z370), or a Comet Lake with a 400-series H410/B460 (CMP-V,
+    /// Sunrise Point inside), is taken for Cannon Point: the PCH's own id
+    /// is not this driver's to read (i915 reads the ISA bridge's, and
+    /// falls back to this same table).
+    pub fn of(device: u16) -> Pch {
+        match device & 0xFF00 {
+            0x3E00 | 0x9B00 => Pch::Cnp,
+            _ if device == 0x87CA => Pch::Cnp,
+            _ => Pch::Spt,
+        }
+    }
+}
 
 /// PP_CONTROL with `set` added and `clear` taken away, the key written.
 fn control<R: Registers>(r: &mut R, set: u32, clear: u32) {
@@ -59,12 +98,16 @@ pub fn vdd_off<R: Registers>(r: &mut R) {
 }
 
 /// The panel powered (see the module's comment).
-pub fn power_on<R: Registers>(r: &mut R) -> Result<(), Failed> {
+pub fn power_on<R: Registers>(r: &mut R, pch: Pch) -> Result<(), Failed> {
     if r.read(regs::PP_ON_DELAYS) == 0 {
         r.write(regs::PP_ON_DELAYS, pp::ON_DELAYS);
         r.write(regs::PP_OFF_DELAYS, pp::OFF_DELAYS);
-        let divisor = r.read(regs::PP_DIVISOR) & !0x1F;
-        r.write(regs::PP_DIVISOR, divisor | pp::CYCLE_500MS);
+        match pch {
+            // The reference divider (from the 24 MHz raw clock) and T12:
+            // both lost with the delays.
+            Pch::Spt => r.write(regs::PP_DIVISOR, pp::REFERENCE_24MHZ | pp::CYCLE_500MS),
+            Pch::Cnp => control(r, pp::CYCLE_500MS << pp::CNP_CYCLE_SHIFT, pp::CNP_CYCLE_MASK),
+        }
     }
     // A power cycle delay still running ends first; then the target on.
     let idle = pp::SEQUENCE_MASK | pp::CYCLE_DELAY_ACTIVE;
@@ -80,23 +123,43 @@ pub fn power_on<R: Registers>(r: &mut R) -> Result<(), Failed> {
 }
 
 /// The backlight on (see the module's comment).
-pub fn backlight_on<R: Registers>(r: &mut R) {
-    let pwm = r.read(regs::BLC_PWM_PCH_CTL2);
-    let (period, duty) = (pwm >> 16, pwm & 0xFFFF);
-    if period == 0 || duty == 0 || duty > period {
-        let period = if period == 0 { regs::BLC_PERIOD_200HZ } else { period };
-        r.write(regs::BLC_PWM_PCH_CTL2, period << 16 | period);
+pub fn backlight_on<R: Registers>(r: &mut R, pch: Pch) {
+    match pch {
+        Pch::Spt => {
+            let pwm = r.read(regs::BLC_PWM_PCH_CTL2);
+            let (period, duty) = (pwm >> 16, pwm & 0xFFFF);
+            if period == 0 || duty == 0 || duty > period {
+                let period = if period == 0 { regs::BLC_PERIOD_200HZ } else { period };
+                r.write(regs::BLC_PWM_PCH_CTL2, period << 16 | period);
+            }
+        }
+        Pch::Cnp => {
+            let (period, duty) = (r.read(regs::CNP_BLC_PWM_FREQ), r.read(regs::CNP_BLC_PWM_DUTY));
+            if period == 0 || duty == 0 || duty > period {
+                // 200 Hz in whole raw clocks.
+                let period = if period == 0 { regs::cnp_rawclk_khz(r.read(regs::SFUSE_STRAP)) * 1000 / 200 } else { period };
+                r.write(regs::CNP_BLC_PWM_FREQ, period);
+                r.write(regs::CNP_BLC_PWM_DUTY, period);
+            }
+        }
     }
     let ctl1 = r.read(regs::BLC_PWM_PCH_CTL1);
     r.write(regs::BLC_PWM_PCH_CTL1, ctl1 | regs::BLC_PWM_ENABLE);
     control(r, pp::BACKLIGHT, 0);
 }
 
-/// The backlight, then the panel's power and VDD, off; not waited for
-/// beyond the sequencer's own delays.
-pub fn off<R: Registers>(r: &mut R) {
+/// The backlight off: the sequencer's bit, then the PWM - the first step
+/// of taking a panel down, while its pipe still sends pixels.
+pub fn backlight_off<R: Registers>(r: &mut R) {
     control(r, 0, pp::BACKLIGHT);
     let ctl1 = r.read(regs::BLC_PWM_PCH_CTL1);
     r.write(regs::BLC_PWM_PCH_CTL1, ctl1 & !regs::BLC_PWM_ENABLE);
+}
+
+/// The panel's power and VDD off - the last step, once its transcoder
+/// and port have stopped (eDP's T10 runs from the end of valid video to
+/// the power going; k217-kms-2's review). Not waited for beyond the
+/// sequencer's own delays.
+pub fn power_off<R: Registers>(r: &mut R) {
     control(r, 0, pp::TARGET_ON | pp::FORCE_VDD);
 }

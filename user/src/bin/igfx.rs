@@ -155,9 +155,12 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     let mut r = Mapped(base);
     // After an S3 sleep the core is off (k217-kms-2): started, or this
     // driver cannot show anything - its AUX and GMBUS are in its power.
-    if !intel::bringup::core_up(&mut r, generation) {
-        let khz = intel::bringup::start_core(&mut r, generation).map_err(|why| why.0)?;
-        println!("[igfx] the display core was off (after a sleep): started, its core clock {} MHz", khz / 1000);
+    // Generations 11-12 (their start not written) go on as before: the
+    // firmware's state kept, a mode set refused while the core is off.
+    match intel::bringup::ensure_core(&mut r, generation).map_err(|why| why.0)? {
+        intel::bringup::Core::Up => {}
+        intel::bringup::Core::Started(khz) => println!("[igfx] the display core was off (after a sleep): started, its core clock {} MHz", khz / 1000),
+        intel::bringup::Core::NotStarted(why) => println!("[igfx] the display core is off: {why} - the firmware's state is kept"),
     }
     let from_vbt = match vbt_outputs(device) {
         Ok(outputs) => Some(outputs),
@@ -172,7 +175,8 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     let panel_named = from_vbt.as_ref().map_or(true, |outputs| outputs.iter().any(|o| o.internal || o.port == 0));
     let vdd = generation == intel::Generation::Nine && panel_named && intel::panel::vdd_on(&mut r);
     let outputs = intel::probe(&mut r, generation, from_vbt.as_deref());
-    if vdd && !outputs.iter().any(|o| o.kind == devices::kms::ConnectorKind::Edp) {
+    let panel_found = outputs.iter().any(|o| o.kind == devices::kms::ConnectorKind::Edp);
+    if vdd && !panel_found {
         intel::panel::vdd_off(&mut r);
     }
     for output in &outputs {
@@ -186,7 +190,14 @@ fn start(device: Handle) -> Result<Started, &'static str> {
     if outputs.is_empty() {
         println!("[igfx] no monitor answered: the firmware's screen is kept");
     }
-    let display = IntelDisplay::new(r, generation, outputs, memory);
+    let mut display = IntelDisplay::new(r, generation, outputs, memory);
+    // Generation 9's drive tables and panel registers by part and PCH.
+    display.part = intel::buf_trans::Part::of(id);
+    display.pch = intel::panel::Pch::of(id);
+    // A panel's forced VDD: let go if no mode comes to light it.
+    if vdd && panel_found {
+        display.vdd_forced();
+    }
     for (pipe, crtc) in display.shown().active() {
         if let (Some(mode), Some(connector)) = (crtc.mode, crtc.connector) {
             let name = display.outputs[connector].name();
@@ -260,6 +271,18 @@ fn main() -> i64 {
     let mut message = [0u8; 64];
     let mut handles = [0u64; 1];
     loop {
+        // A dark panel's forced VDD (after a sleep): its deadline waited
+        // for alongside the requests, then let go.
+        if let Some(deadline) = kms.backend().vdd_deadline() {
+            let left_us = deadline.saturating_sub(taaj::monotonic_ns() / 1000);
+            let ticks = taaj::ticks() + left_us.saturating_mul(abi::TICKS_PER_SECOND) / 1_000_000 + 1;
+            if matches!(taaj::object_wait_until(&[requests], ticks), Ok(None)) {
+                if kms.backend_mut().release_idle_vdd() {
+                    println!("[igfx] no mode asked for the panel: its VDD let go");
+                }
+                continue;
+            }
+        }
         let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return 0 };
         let answer = (count == 1).then_some(handles[0]);
         let mut reply = Text::new();

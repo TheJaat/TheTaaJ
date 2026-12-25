@@ -28,8 +28,9 @@
 //! only ever given a new framebuffer); **more than one screen**; the
 //! Type-C ports of generations 11-12 and their panels; 11-12's core start
 //! after a sleep; the core clock (CDCLK: a mode above it is refused);
-//! the drive level tables (generation 9's DDI_BUF_TRANS and 11-12's
-//! combo PHY swing registers - the firmware's values are used).
+//! 11-12's combo PHY swing registers (the firmware's values are used).
+//! Generation 9's drive level tables (DDI_BUF_TRANS) are written on every
+//! enable, from the part's tables (`buf_trans`) and the VBT's choices.
 //!
 //! Nothing here has run on a real display engine: QEMU has none. The
 //! tests (`tests.rs`) run every sequence against a simulated register
@@ -45,6 +46,7 @@ use crate::kms::{self, Backend, ConnectorKind, CrtcState, Failed, Format, Frameb
 
 pub mod aux;
 pub mod bringup;
+pub mod buf_trans;
 mod combo;
 pub mod gmbus;
 pub mod panel;
@@ -244,6 +246,17 @@ pub struct Output {
     pub sink: Option<aux::Sink>,
     /// The monitor, if its EDID was read.
     pub monitor: Option<edid::Monitor>,
+    /// What the VBT says of the port (k217-kms-2's review): its HDMI drive
+    /// level, its lanes reversed, a panel's low-voltage-swing tables.
+    pub board: Board,
+}
+
+/// What the VBT says of a port's wiring; nothing without a VBT.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Board {
+    pub hdmi_level: Option<u8>,
+    pub lane_reversal: bool,
+    pub low_vswing: bool,
 }
 
 impl Output {
@@ -304,7 +317,7 @@ pub const STOLEN_KEPT: u64 = 8 << 20;
 /// read.
 pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&[vbt::Output]>) -> Vec<Output> {
     let mut found = Vec::new();
-    let mut try_port = |r: &mut R, port: u8, dp: bool, hdmi: bool, internal: bool, pin: u8| {
+    let mut try_port = |r: &mut R, port: u8, dp: bool, hdmi: bool, internal: bool, pin: u8, board: Board| {
         // Generations 11-12: a combo port's AUX channel has its own power
         // well (k217-kms-2), requested before it is asked - a request
         // only, nothing the screen depends on.
@@ -318,8 +331,10 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
         if dp {
             if let Some(sink) = aux::sink(r, port) {
                 let monitor = aux::edid(r, port).and_then(|(bytes, n)| edid::Monitor::parse(&bytes[..n]).ok());
-                let kind = if internal || port == 0 { ConnectorKind::Edp } else { ConnectorKind::DisplayPort };
-                found.push(Output { port, kind, ddc_pin: pin, sink: Some(sink), monitor });
+                // A panel where the VBT says so (or, with no VBT, on DDI A):
+                // a VBT's DP_A that is not internal is a desktop's socket.
+                let kind = if internal { ConnectorKind::Edp } else { ConnectorKind::DisplayPort };
+                found.push(Output { port, kind, ddc_pin: pin, sink: Some(sink), monitor, board });
                 return;
             }
         }
@@ -328,7 +343,7 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
                 let monitor = edid::Monitor::parse(&bytes[..n]).ok();
                 // A monitor with HDMI's vendor block is HDMI; else DVI.
                 let kind = if monitor.as_ref().is_some_and(|m| m.cta.as_ref().is_some_and(|c| c.hdmi().is_some())) { ConnectorKind::Hdmi } else { ConnectorKind::Dvi };
-                found.push(Output { port, kind, ddc_pin: pin, sink: None, monitor });
+                found.push(Output { port, kind, ddc_pin: pin, sink: None, monitor, board });
             }
         }
     };
@@ -336,7 +351,8 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
         Some(outputs) => {
             for o in outputs {
                 let pin = if o.ddc_pin != 0 { o.ddc_pin } else { generation.ddc_pin(o.port) };
-                try_port(r, o.port, o.dp, o.hdmi, o.internal, pin);
+                let board = Board { hdmi_level: o.hdmi_level, lane_reversal: o.lane_reversal, low_vswing: o.low_vswing };
+                try_port(r, o.port, o.dp, o.hdmi, o.internal, pin, board);
             }
         }
         None => {
@@ -344,7 +360,7 @@ pub fn probe<R: Registers>(r: &mut R, generation: Generation, from_vbt: Option<&
             for port in 0..generation.ports() {
                 let wired = generation != Generation::Nine || port == 0 || straps & regs::strap_present(port) != 0;
                 if wired {
-                    try_port(r, port, true, port != 0, port == 0, generation.ddc_pin(port));
+                    try_port(r, port, true, port != 0, port == 0, generation.ddc_pin(port), Board::default());
                 }
             }
         }
@@ -363,6 +379,15 @@ pub struct IntelDisplay<R: Registers> {
     /// Whether the display core runs (`bringup::core_up`): at boot the
     /// firmware's; after a sleep only once `igfx` started it.
     pub core_up: bool,
+    /// Generation 9's drive tables: whose part (`buf_trans::Part::of` its
+    /// PCI id; `igfx` sets it).
+    pub part: buf_trans::Part,
+    /// The PCH a laptop's panel sequencer and PWM are in (`panel::Pch::of`
+    /// its PCI id; `igfx` sets it).
+    pub pch: panel::Pch,
+    /// When `igfx` forced a dark panel's VDD on for its AUX (k217-kms-2's
+    /// review): let go after `VDD_IDLE_US` if no mode lights the panel.
+    vdd_forced_at: Option<u64>,
     resources: Resources,
     /// What the hardware shows: read at start, then what was committed.
     shown: State,
@@ -371,6 +396,12 @@ pub struct IntelDisplay<R: Registers> {
 /// PWR_WELL_CTL2's request bits (the odd ones): the even ones are the
 /// wells' states, read only.
 const REQUEST_BITS: u32 = 0xAAAA_AAAA;
+
+/// How long a panel's VDD stays forced on with no mode asked: the panel's
+/// logic is not left powered for nothing (Linux's i915 lets it go a few
+/// power cycle delays after its last use; this driver waits for init's
+/// request after a wake, which comes at once).
+pub const VDD_IDLE_US: u64 = 10_000_000;
 
 /// The CRTCs used: pipes A-C (Tiger Lake's D is not).
 pub const PIPES: usize = 3;
@@ -423,8 +454,13 @@ impl<R: Registers> IntelDisplay<R> {
                 })
                 .collect(),
         };
-        let mut display = IntelDisplay { registers, generation, outputs, memory, cdclk_khz, core_up, resources, shown: State::off(PIPES) };
+        let mut display = IntelDisplay { registers, generation, outputs, memory, cdclk_khz, core_up, part: buf_trans::Part::SkylakeHs, pch: panel::Pch::Spt, vdd_forced_at: None, resources, shown: State::off(PIPES) };
         display.shown = display.read_state();
+        // A transcoder the firmware left running is a core that runs,
+        // whatever the core's own bits say (a generation 11-12 part whose
+        // core reads as off kept its firmware's screen before this step,
+        // and keeps it: k217-kms-2's review).
+        display.core_up |= display.shown.active().next().is_some();
         display
     }
 
@@ -474,7 +510,7 @@ impl<R: Registers> IntelDisplay<R> {
             let framebuffer = linear_xrgb.then(|| {
                 let (w, h) = regs::unpair(r.read(regs::plane_size(pipe)));
                 let pitch = (r.read(regs::plane_stride(pipe)) & 0x3FF) * regs::plane::STRIDE_UNIT;
-                Framebuffer { address: u64::from(r.read(regs::plane_surf(pipe)) & !0xFFF), width: w, height: h, pitch, format: Format::Xrgb8888 }
+                Framebuffer { memory: 0, address: u64::from(r.read(regs::plane_surf(pipe)) & !0xFFF), width: w, height: h, pitch, format: Format::Xrgb8888 }
             });
             let Some(connector) = self.outputs.iter().position(|o| o.port == port) else { continue };
             let modes = &mut self.resources.connectors[connector].modes;
@@ -496,7 +532,7 @@ impl<R: Registers> IntelDisplay<R> {
     /// aperture's, BAR 2's, to the CPU), rows a whole number of 64 bytes.
     pub fn framebuffer_for(mode: &Mode) -> Framebuffer {
         let pitch = (mode.width * 4).next_multiple_of(regs::plane::STRIDE_UNIT);
-        Framebuffer { address: 0, width: mode.width, height: mode.height, pitch, format: Format::Xrgb8888 }
+        Framebuffer { memory: 0, address: 0, width: mode.width, height: mode.height, pitch, format: Format::Xrgb8888 }
     }
 
     /// The configuration showing `mode` from connector `connector` on
@@ -515,6 +551,35 @@ impl<R: Registers> IntelDisplay<R> {
     /// What the hardware shows now.
     pub fn shown(&self) -> &State {
         &self.shown
+    }
+
+    /// The panel's VDD was forced on (`panel::vdd_on`) before this device
+    /// was made: from now, it is let go after `VDD_IDLE_US` unless a mode
+    /// lights the panel.
+    pub fn vdd_forced(&mut self) {
+        self.vdd_forced_at = Some(self.registers.now_us());
+    }
+
+    /// When the forced VDD is to be let go (`release_idle_vdd`), in
+    /// `Registers::now_us`'s microseconds; None if it is not forced.
+    pub fn vdd_deadline(&self) -> Option<u64> {
+        self.vdd_forced_at.map(|at| at.saturating_add(VDD_IDLE_US))
+    }
+
+    /// The forced VDD let go if its time is up and the panel is not lit
+    /// (a lit panel's power target holds VDD, and its force was let go
+    /// when it was lit). Whether it was let go now.
+    pub fn release_idle_vdd(&mut self) -> bool {
+        let Some(deadline) = self.vdd_deadline() else { return false };
+        if self.registers.now_us() < deadline {
+            return false;
+        }
+        self.vdd_forced_at = None;
+        if self.registers.read(regs::PP_CONTROL) & regs::pp::FORCE_VDD == 0 {
+            return false;
+        }
+        panel::vdd_off(&mut self.registers);
+        true
     }
 
     /// The bytes of stolen memory a framebuffer may use.
@@ -741,6 +806,11 @@ impl<R: Registers> IntelDisplay<R> {
                 self.combo_release(pipe, port);
             }
         }
+        // A panel lit (its power target now holds VDD) or switched off
+        // again: either way VDD's force is gone, nothing left to let go.
+        if edp && self.registers.read(regs::PP_CONTROL) & regs::pp::FORCE_VDD == 0 {
+            self.vdd_forced_at = None;
+        }
         result
     }
 
@@ -751,8 +821,10 @@ impl<R: Registers> IntelDisplay<R> {
     fn release(&mut self, pipe: usize, port: u8, edp: bool) {
         let t = if edp { Transcoder::Edp } else { Transcoder::for_pipe(pipe) };
         let id = pipe as u8 + 1;
+        // A panel: its backlight first; its power only once the transcoder
+        // and the port have stopped (below).
         if edp {
-            panel::off(&mut self.registers);
+            panel::backlight_off(&mut self.registers);
         }
         let r = &mut self.registers;
         r.write(regs::plane_ctl(pipe), 0);
@@ -772,6 +844,9 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::DPLL_CTRL2, ctrl2 | regs::dpll::clock_off(port));
         let enable = r.read(regs::dpll::enable(id));
         r.write(regs::dpll::enable(id), enable & !(regs::dpll::ENABLE | regs::PLL_LOCK));
+        if edp {
+            panel::power_off(r);
+        }
     }
 
     fn enable_steps(&mut self, pipe: usize, crtc: &CrtcState) -> Result<(), Failed> {
@@ -789,7 +864,7 @@ impl<R: Registers> IntelDisplay<R> {
         // The panel powered before its link is trained (Vol 12, "eDP
         // enable sequence": panel power first).
         if edp {
-            panel::power_on(&mut self.registers)?;
+            panel::power_on(&mut self.registers, self.pch)?;
         }
         let r = &mut self.registers;
 
@@ -804,6 +879,11 @@ impl<R: Registers> IntelDisplay<R> {
             if !wait_for(r, regs::PWR_WELL_CTL2, regs::well_state(well), regs::well_state(well), WELL_WAIT_US) {
                 return Err(Failed("a display power well did not come on"));
             }
+        }
+        // Well 2 is power gate 2: its fuses distributed before it is used
+        // (Vol 12's power well enable; i915's has_fuses).
+        if !wait_for(r, regs::FUSE_STATUS, regs::fuse_pg_done(2), regs::fuse_pg_done(2), WELL_WAIT_US) {
+            return Err(Failed("power gate 2's fuses were not distributed"));
         }
 
         // 2. The PLL: its rate (DisplayPort) or its DCO and dividers (HDMI),
@@ -833,6 +913,8 @@ impl<R: Registers> IntelDisplay<R> {
         // DDI A's four lanes (DDI E then has none): what a panel of four
         // lanes needs; the firmware's strap is gone after a sleep.
         let a_lanes = if port == 0 && link.is_some_and(|(_, lanes)| lanes == 4) { regs::buf::A_4_LANES } else { 0 };
+        // The port's lanes reversed, as the VBT says the board has them.
+        let reversal = if output.board.lane_reversal { regs::buf::PORT_REVERSAL } else { 0 };
         // The eDP transcoder's input: pipe A always on (0), B 5, C 6.
         let edp_input = match (edp, pipe) {
             (false, _) | (true, 0) => 0,
@@ -843,14 +925,22 @@ impl<R: Registers> IntelDisplay<R> {
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };
         let func;
         if let Some((rate, lanes)) = link {
-            let enhanced = output.sink.is_some_and(|s| s.enhanced_framing);
+            let sink = output.sink.ok_or(Failed("no DisplayPort sink"))?;
+            let enhanced = sink.enhanced_framing;
             let framing = if enhanced { regs::tp::ENHANCED_FRAMING } else { 0 };
-            // 4. Training pattern 1 ready, then the port's buffer on.
+            // 4. The drive levels' entries (lost in a sleep), training
+            // pattern 1 ready, then the port's buffer on.
+            let table = if edp && output.board.low_vswing { self.part.edp_low_vswing() } else { self.part.dp() };
+            for (entry, &(lo, hi)) in table.iter().enumerate().take(buf_trans::dp_entries(port, table)) {
+                r.write(buf_trans::trans_lo(port, entry as u8), lo);
+                r.write(buf_trans::trans_hi(port, entry as u8), hi);
+            }
+            let extra = a_lanes | reversal;
             r.write(regs::dp_tp_ctl(port), regs::tp::ENABLE | regs::tp::PATTERN_1 | framing);
-            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | a_lanes | regs::buf::width(lanes) | regs::buf::translation(0));
+            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | extra | regs::buf::width(lanes) | regs::buf::translation(0));
             r.delay_us(BUFFER_US);
             // 5. The link trained.
-            aux::train(r, &mut PortSource { port, lanes, framing, extra: a_lanes }, port, rate.bw_code, lanes, enhanced).map_err(|_| Failed("the DisplayPort link did not train"))?;
+            aux::train(r, &mut PortSource { port, lanes, framing, extra }, port, &sink, rate.bw_code, lanes).map_err(|_| Failed("the DisplayPort link did not train"))?;
             // 6. Idle patterns until the pipe sends pixels.
             r.write(regs::dp_tp_ctl(port), regs::tp::ENABLE | regs::tp::IDLE | framing);
             if port != 0 && !wait_for(r, regs::dp_tp_status(port), regs::TP_STATUS_IDLE_DONE, regs::TP_STATUS_IDLE_DONE, 2_000) {
@@ -905,11 +995,17 @@ impl<R: Registers> IntelDisplay<R> {
             r.write(regs::dp_tp_ctl(port), regs::tp::ENABLE | regs::tp::NORMAL | framing);
             aux::finish(r, port).map_err(|_| Failed("the DisplayPort sink did not take the end of training"))?;
         } else {
-            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | regs::buf::translation(regs::buf::HDMI_ENTRY));
+            // HDMI's level (the VBT's, else the default) into entry 9.
+            let table = self.part.hdmi();
+            let level = output.board.hdmi_level.filter(|&l| usize::from(l) < table.len()).unwrap_or(buf_trans::HDMI_DEFAULT);
+            let (lo, hi) = table[usize::from(level)];
+            r.write(buf_trans::trans_lo(port, regs::buf::HDMI_ENTRY), lo);
+            r.write(buf_trans::trans_hi(port, regs::buf::HDMI_ENTRY), hi);
+            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | reversal | regs::buf::translation(regs::buf::HDMI_ENTRY));
         }
         // 11. A panel's backlight, once it shows pixels.
         if edp {
-            panel::backlight_on(r);
+            panel::backlight_on(r, self.pch);
         }
         Ok(())
     }
@@ -921,7 +1017,8 @@ struct PortSource {
     port: u8,
     lanes: u8,
     framing: u32,
-    /// DDI_BUF_CTL's other bits kept with each level (DDI A's four lanes).
+    /// DDI_BUF_CTL's other bits kept with each level (DDI A's four lanes,
+    /// the lane reversal).
     extra: u32,
 }
 

@@ -14,8 +14,9 @@
 //! (Skylake), in its order:
 //!
 //! 1. the PCH reset handshake on (NDE_RSTWRN_OPT);
-//! 2. power well 1 and the misc I/O requested, their states and power
-//!    gate 1's fuse distribution waited for;
+//! 2. power gate 0's fuse distribution waited for; power well 1 and the
+//!    misc I/O requested, their states and power gate 1's fuse
+//!    distribution waited for;
 //! 3. the core clock: DPLL0 at link rate 810 (its VCO at 8100 MHz) on
 //!    and locked; the power controller asked to prepare (the mailbox's
 //!    CDCLK command, data 3, until it answers ready); CDCLK_CTL written;
@@ -84,7 +85,13 @@ pub fn start_core<R: Registers>(r: &mut R, generation: Generation) -> Result<u32
     // 1. The PCH reset handshake.
     let option = r.read(regs::NDE_RSTWRN_OPT);
     r.write(regs::NDE_RSTWRN_OPT, option | regs::RST_PCH_HANDSHAKE_ENABLE);
-    // 2. Power well 1 and the misc I/O; then power gate 1's fuses.
+    // 2. Power gate 0's fuses distributed first (Vol 12: "poll for
+    // FUSE_STATUS PG0 distribution done" before power well 1 - i915 waits
+    // for it in its well 1 enable); then power well 1 and the misc I/O;
+    // then power gate 1's fuses.
+    if !wait_for(r, regs::FUSE_STATUS, regs::fuse_pg_done(0), regs::fuse_pg_done(0), WAIT_US) {
+        return Err(Failed("power gate 0's fuses were not distributed"));
+    }
     let ctl = r.read(regs::PWR_WELL_CTL2) & 0xAAAA_AAAA;
     r.write(regs::PWR_WELL_CTL2, ctl | regs::well_request(regs::WELL_1) | regs::well_request(regs::WELL_MISC_IO));
     for well in [regs::WELL_1, regs::WELL_MISC_IO] {
@@ -128,4 +135,31 @@ pub fn start_core<R: Registers>(r: &mut R, generation: Generation) -> Result<u32
         return Err(Failed("the display's data buffer did not power up"));
     }
     Ok(khz)
+}
+
+/// What `ensure_core` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Core {
+    /// It was running (the firmware's, at boot): nothing written.
+    Up,
+    /// It was off, and was started: its core clock, kHz.
+    Started(u32),
+    /// It is off on a generation whose start is not written (11-12):
+    /// nothing written, and the driver goes on as before this step did -
+    /// keeping whatever the firmware set (k217-kms-2's review: refusing
+    /// to start at all took away what that driver could still do).
+    NotStarted(&'static str),
+}
+
+/// The display core as `igfx` needs it at start: left alone if up,
+/// started on generation 9, left off (and said so) on 11-12. An error
+/// only when generation 9's start was tried and failed.
+pub fn ensure_core<R: Registers>(r: &mut R, generation: Generation) -> Result<Core, Failed> {
+    if core_up(r, generation) {
+        return Ok(Core::Up);
+    }
+    if generation != Generation::Nine {
+        return Ok(Core::NotStarted("this generation's display core start (its combo PHYs' calibration) is not written"));
+    }
+    start_core(r, generation).map(Core::Started)
 }

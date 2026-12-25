@@ -11,20 +11,28 @@
 //!   driver read one (`set_modes`);
 //! - one **encoder** and one **CRTC** per scanout, wired only to each
 //!   other: scanout n's picture is always output n's;
-//! - one **plane** per scanout, its framebuffer a rectangle of **the
-//!   screen's resource** (`Screen`): `Framebuffer::address` is the byte
-//!   offset of the rectangle's top left corner in the resource, its pitch
-//!   the resource's row - so x = address % pitch / 4, y = address / pitch.
+//! - one **plane** per scanout, its framebuffer a rectangle of **a
+//!   screen's resource** (`Screen`): `Framebuffer::memory` is the
+//!   resource's id, `Framebuffer::address` the byte offset of the
+//!   rectangle's top left corner in it, its pitch the resource's row - so
+//!   x = address % pitch / 4, y = address / pitch. The backend knows the
+//!   resources the old and the new configuration show (`set_screen`, up
+//!   to two): a layout moving from one resource to another sets every
+//!   scanout again, and its restore sets the old resource back.
 //!
 //! The commit is a SET_SCANOUT per scanout that changed: those going off
 //! first (resource 0, an empty rectangle - the spec's "disable"), then
-//! those coming on. The driver's own commands stay its own (`Scanouts`):
-//! this module holds no queue and writes no memory, so it is host-tested
-//! with a device that records what it is asked (`tests.rs`).
+//! those coming on. Each is sent even if one before it was refused - a
+//! failed commit's restore (`Kms::apply`) puts back as much of the old
+//! configuration as the device takes, not only what came before the
+//! refusal - and the first refusal is what the commit says. The driver's
+//! own commands stay its own (`Scanouts`): this module holds no queue and
+//! writes no memory, so it is host-tested with a device that records what
+//! it is asked (`tests.rs`).
 //!
 //! What the driver does around it is unchanged: the resource is made,
 //! backed and let go by `gpu` (user/src/bin/gpu.rs) before and after a
-//! layout is applied; this backend is told which resource the scanouts
+//! layout is applied; this backend is told which resources the scanouts
 //! show (`set_screen`). No flips: the host shows a resource's new pixels
 //! when it is flushed, not at a vertical blank the guest can wait for.
 
@@ -69,14 +77,15 @@ impl Screen {
     /// The framebuffer that is `rect` of it.
     pub fn framebuffer(&self, rect: Rect) -> Framebuffer {
         let address = u64::from(rect.y) * u64::from(self.pitch()) + u64::from(rect.x) * 4;
-        Framebuffer { address, width: rect.width, height: rect.height, pitch: self.pitch(), format: Format::Xrgb8888 }
+        Framebuffer { memory: self.resource, address, width: rect.width, height: rect.height, pitch: self.pitch(), format: Format::Xrgb8888 }
     }
 
     /// The rectangle `framebuffer` is of it; None if it is not one
-    /// (another pitch, not on a pixel, past its right or bottom edge).
+    /// (another resource, another pitch, not on a pixel, past its right or
+    /// bottom edge).
     pub fn rect(&self, framebuffer: &Framebuffer) -> Option<Rect> {
         let pitch = u64::from(self.pitch());
-        if framebuffer.pitch != self.pitch() || pitch == 0 || framebuffer.address % 4 != 0 {
+        if framebuffer.memory != self.resource || framebuffer.pitch != self.pitch() || pitch == 0 || framebuffer.address % 4 != 0 {
             return None;
         }
         let y = framebuffer.address / pitch;
@@ -86,11 +95,15 @@ impl Screen {
     }
 }
 
-/// The device: its scanouts, and the resource they show.
+/// The most resources the backend is told of at once: what the scanouts
+/// show now, and what they are to show.
+pub const SCREENS_KNOWN: usize = 2;
+
+/// The device: its scanouts, and the resources they show.
 pub struct VirtioGpu<S: Scanouts> {
     pub device: S,
     resources: Resources,
-    screen: Option<Screen>,
+    screens: [Option<Screen>; SCREENS_KNOWN],
 }
 
 impl<S: Scanouts> VirtioGpu<S> {
@@ -104,17 +117,24 @@ impl<S: Scanouts> VirtioGpu<S> {
             crtcs: (0..n).map(|_| Crtc { name: "scanout" }).collect(),
             planes: (0..n).map(|k| Plane { crtcs: 1 << k, primary: true, max_width: MAX_SIDE, max_height: MAX_SIDE, pitch_align: 4, address_align: 4 }).collect(),
         };
-        VirtioGpu { device, resources, screen: None }
+        VirtioGpu { device, resources, screens: [None; SCREENS_KNOWN] }
     }
 
-    /// The resource the next configuration's framebuffers are rectangles
-    /// of (made by the driver before it is applied).
+    /// A resource configurations' framebuffers are rectangles of (made by
+    /// the driver before it is applied): it replaces what was known of the
+    /// same id; else it is added, the oldest forgotten when two are known.
     pub fn set_screen(&mut self, screen: Screen) {
-        self.screen = Some(screen);
+        if let Some(slot) = self.screens.iter_mut().find(|s| s.is_some_and(|s| s.resource == screen.resource)) {
+            *slot = Some(screen);
+            return;
+        }
+        self.screens.rotate_left(1);
+        self.screens[SCREENS_KNOWN - 1] = Some(screen);
     }
 
-    pub fn screen(&self) -> Option<Screen> {
-        self.screen
+    /// The resource `framebuffer` is a rectangle of, if known (and not 0).
+    fn screen_of(&self, framebuffer: &Framebuffer) -> Option<Screen> {
+        self.screens.iter().flatten().copied().find(|s| s.resource == framebuffer.memory && s.resource != 0)
     }
 
     /// Output `scanout`'s monitor's sizes (from its EDID), its preferred
@@ -126,22 +146,30 @@ impl<S: Scanouts> VirtioGpu<S> {
     }
 
     /// The configuration showing `rects` of `screen`, the first on scanout
-    /// `scanouts[0]` and so on; every other scanout off.
-    pub fn layout(&self, screen: Screen, scanouts: &[(u32, Rect)]) -> State {
+    /// `scanouts[0]` and so on; every other scanout off. Refused if a
+    /// scanout is one the device does not have (k217-kms-2's review: it
+    /// was dropped, and the rest set as if it had not been asked).
+    pub fn layout(&self, screen: Screen, scanouts: &[(u32, Rect)]) -> Result<State, Refused> {
         let mut state = State::off(self.resources.crtcs.len());
         for &(scanout, rect) in scanouts {
             let n = scanout as usize;
-            if let Some(slot) = state.crtcs.get_mut(n) {
-                *slot = CrtcState { mode: Some(Mode::sized(rect.width, rect.height)), connector: Some(n), encoder: Some(n), plane: Some(n), framebuffer: Some(screen.framebuffer(rect)) };
-            }
+            let slot = state.crtcs.get_mut(n).ok_or(Refused::NoSuchPart)?;
+            *slot = CrtcState { mode: Some(Mode::sized(rect.width, rect.height)), connector: Some(n), encoder: Some(n), plane: Some(n), framebuffer: Some(screen.framebuffer(rect)) };
         }
-        state
+        Ok(state)
     }
 
-    /// The scanouts `state` shows, with their rectangles, in order.
-    pub fn shown(&self, state: &State) -> Vec<(u32, Rect)> {
-        let Some(screen) = self.screen else { return Vec::new() };
-        state.active().filter_map(|(n, crtc)| Some((n as u32, screen.rect(&crtc.framebuffer?)?))).collect()
+    /// The scanouts `state` shows, with their rectangles and resources, in
+    /// order.
+    pub fn shown(&self, state: &State) -> Vec<(u32, Rect, u32)> {
+        state
+            .active()
+            .filter_map(|(n, crtc)| {
+                let fb = crtc.framebuffer?;
+                let screen = self.screen_of(&fb)?;
+                Some((n as u32, screen.rect(&fb)?, screen.resource))
+            })
+            .collect()
     }
 }
 
@@ -151,14 +179,11 @@ impl<S: Scanouts> Backend for VirtioGpu<S> {
     }
 
     fn check(&self, state: &State) -> Result<(), Refused> {
-        if state.active().next().is_none() {
-            return Ok(());
-        }
-        let Some(screen) = self.screen.filter(|s| s.resource != 0) else {
-            return Err(Refused::Hardware("no screen resource to show"));
-        };
         for (_, crtc) in state.active() {
             let (Some(mode), Some(fb)) = (crtc.mode, crtc.framebuffer) else { continue };
+            let Some(screen) = self.screen_of(&fb) else {
+                return Err(Refused::Hardware("no screen resource to show"));
+            };
             // A scanout shows its rectangle at that size: the mode is it.
             if screen.rect(&fb).is_none() || (fb.width, fb.height) != (mode.width, mode.height) {
                 return Err(Refused::Hardware("a scanout's rectangle is not inside the screen's resource"));
@@ -168,22 +193,26 @@ impl<S: Scanouts> Backend for VirtioGpu<S> {
     }
 
     fn commit(&mut self, old: &State, new: &State) -> Result<(), Failed> {
-        let screen = self.screen;
-        // What goes off first, then what comes on or moves.
+        // Best effort: every change sent, the first refusal said at the
+        // end (see the module's comment).
+        let mut first: Option<Failed> = None;
+        // What goes off first, then what comes on or moves - a framebuffer
+        // of another resource is a change, even over the same rectangle.
         for (n, (o, c)) in old.crtcs.iter().zip(&new.crtcs).enumerate() {
             if o.active() && !c.active() && !self.device.set_scanout(n as u32, 0, Rect::default()) {
-                return Err(Failed("a scanout would not go off"));
+                first.get_or_insert(Failed("a scanout would not go off"));
             }
         }
         for (n, (o, c)) in old.crtcs.iter().zip(&new.crtcs).enumerate() {
             let Some(fb) = c.framebuffer.filter(|_| c.active() && o != c) else { continue };
-            let (Some(screen), Some(rect)) = (screen, screen.and_then(|s| s.rect(&fb))) else {
-                return Err(Failed("no screen resource to show"));
+            let Some((screen, rect)) = self.screen_of(&fb).and_then(|s| Some((s, s.rect(&fb)?))) else {
+                first.get_or_insert(Failed("no screen resource to show"));
+                continue;
             };
             if !self.device.set_scanout(n as u32, screen.resource, rect) {
-                return Err(Failed("an output refused its part of the screen"));
+                first.get_or_insert(Failed("an output refused its part of the screen"));
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 }

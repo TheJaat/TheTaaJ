@@ -286,6 +286,9 @@ pub mod buf {
     }
     /// Read only: the buffer is idle.
     pub const IDLE: u32 = 1 << 7;
+    /// The port's lanes in reverse order (the board wires them so; the
+    /// VBT says it): set by the firmware at boot, lost in a sleep.
+    pub const PORT_REVERSAL: u32 = 1 << 16;
     /// DDI A drives four lanes (DDI E then none): set by the firmware.
     pub const A_4_LANES: u32 = 1 << 4;
     /// DisplayPort's lanes, less one, 3:1.
@@ -574,10 +577,14 @@ pub const PCODE_CDCLK_READY: u32 = 0x1;
 /// CDCLK_PLL_ENABLE (generations 11-12): the core clock's own PLL - on
 /// (31), locked (30). Read here only, to know whether the core is up.
 pub const CDCLK_PLL_ENABLE: u32 = 0x4_6070;
-/// Power well 1's index on generations 11-12 (PWR_WELL_CTL2 bit 1), and
-/// well 3's (bit 5: pipes B and C).
+/// Power wells 1-4's indices on generations 11-12 (PWR_WELL_CTL2's
+/// request bits 1, 3, 5, 7). Well n is power gate n: its fuses'
+/// distribution is `fuse_pg_done(n)`. Which pipes need which:
+/// `IntelDisplay::pipe_wells_on`.
 pub const WELL_1_ICL: u32 = 0;
+pub const WELL_2_ICL: u32 = 1;
 pub const WELL_3_ICL: u32 = 2;
+pub const WELL_4_ICL: u32 = 3;
 
 // --- A laptop's panel (k217-kms-2): the PCH's panel power sequencer and
 // backlight PWM (Vol 2c PP_STATUS, PP_CONTROL, PP_ON_DELAYS,
@@ -603,10 +610,16 @@ pub mod pp {
     /// have been lost (an S3 sleep resets them): PP_ON_DELAYS' power up
     /// (T1+T3, 28:16) and power on to backlight (T8, 12:0), PP_OFF_DELAYS'
     /// power down (T10) and backlight off (T9), in 100 us units; the power
-    /// cycle (T12) in PP_DIVISOR's 4:0, 100 ms units plus one.
+    /// cycle (T12) in 100 ms units plus one (i915 writes "delay + 1") -
+    /// PP_DIVISOR's 4:0 on Sunrise Point, PP_CONTROL's 8:4 on Cannon Point.
     pub const ON_DELAYS: u32 = 2100 << 16 | 500;
     pub const OFF_DELAYS: u32 = 5000 << 16 | 2000;
     pub const CYCLE_500MS: u32 = 6;
+    pub const CNP_CYCLE_SHIFT: u32 = 4;
+    pub const CNP_CYCLE_MASK: u32 = 0x1F << CNP_CYCLE_SHIFT;
+    /// PP_DIVISOR's reference divider, 31:8 (Sunrise Point): the 24 MHz
+    /// raw clock's MHz x 100 / 2, less one.
+    pub const REFERENCE_24MHZ: u32 = (100 * 24 / 2 - 1) << 8;
     /// How long the panel may take to power up or down (T1+T3, T10, with
     /// the power cycle before): well over the spec's 210 + 500 ms.
     pub const WAIT_US: u64 = 1_500_000;
@@ -616,6 +629,7 @@ pub mod pp {
 pub const PP_CONTROL: u32 = 0xC_7204;
 pub const PP_ON_DELAYS: u32 = 0xC_7208;
 pub const PP_OFF_DELAYS: u32 = 0xC_720C;
+/// Sunrise Point only: Cannon Point has no PP_DIVISOR.
 pub const PP_DIVISOR: u32 = 0xC_7210;
 /// BLC_PWM_PCH_CTL1: the backlight PWM on (31). BLC_PWM_PCH_CTL2: its
 /// period (31:16) and duty cycle (15:0), in PWM clocks (the 24 MHz raw
@@ -624,8 +638,22 @@ pub const BLC_PWM_PCH_CTL1: u32 = 0xC_8250;
 pub const BLC_PWM_PCH_CTL2: u32 = 0xC_8254;
 pub const BLC_PWM_ENABLE: u32 = 1 << 31;
 /// A 200 Hz PWM (24 MHz / 16 / 200) at full duty: what the backlight is
-/// given when its period was lost.
+/// given when its period was lost (Sunrise Point).
 pub const BLC_PERIOD_200HZ: u32 = 7500;
+/// Cannon Point's PWM: its period and its duty, whole raw clocks, 32 bits
+/// each (CTL1, at BLC_PWM_PCH_CTL1's place, keeps its enable in 31).
+pub const CNP_BLC_PWM_FREQ: u32 = 0xC_8254;
+pub const CNP_BLC_PWM_DUTY: u32 = 0xC_8258;
+/// Cannon Point's raw clock from SFUSE_STRAP: 24 MHz with bit 8 set,
+/// else 19.2 MHz.
+pub const SFUSE_STRAP_RAW_24MHZ: u32 = 1 << 8;
+pub const fn cnp_rawclk_khz(strap: u32) -> u32 {
+    if strap & SFUSE_STRAP_RAW_24MHZ != 0 {
+        24_000
+    } else {
+        19_200
+    }
+}
 
 // --- Generations 11 and 12's combo PHY ports (k217-kms-2): Ice Lake's and
 // Tiger Lake's Vol 2c ("DPLL_ENABLE", "DPLL_CFGCR0", "DPLL_CFGCR1",

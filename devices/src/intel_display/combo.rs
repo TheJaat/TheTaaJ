@@ -14,8 +14,9 @@
 //! - **the port's clock**: DPCLKA_CFGCR0 - the PLL chosen for the port,
 //!   then (a second write, as Vol 12 asks) the port's clock let on;
 //! - **power**: the port's I/O well (PWR_WELL_CTL_DDI2) and, for
-//!   DisplayPort, its AUX well (PWR_WELL_CTL_AUX2); well 3 for pipes B and
-//!   C. Pipe A, its transcoder and the core are in well 1, already on;
+//!   DisplayPort, its AUX well (PWR_WELL_CTL_AUX2); wells 2-3 for pipe B,
+//!   2-4 for pipe C, each with its fuses (`pipe_wells_on`). Pipe A, its
+//!   transcoder and the core are in well 1, already on;
 //! - **the PHY's lanes**: PORT_CL_DW10's static power down - the lanes the
 //!   link uses powered;
 //! - **the drive levels**: a combo PHY's swing and pre-emphasis are its
@@ -65,10 +66,15 @@ impl<R: Registers> IntelDisplay<R> {
         }
     }
 
-    /// The combo PLL clocking DDI `port` now, if its clock is on.
+    /// The combo PLL clocking DDI `port` now, if its clock is on and the
+    /// choice is one of the two combo PLLs. A firmware's other value (2 or
+    /// 3: no combo PLL of these parts) names nothing this driver may turn
+    /// off - DPLLn_ENABLE past DPLL1 is another PLL's register (k217-kms-2's
+    /// review).
     fn combo_pll_of(&mut self, port: u8) -> Option<u8> {
         let cfg = self.registers.read(combo::DPCLKA_CFGCR0);
-        (cfg & combo::clock_off(port) == 0).then_some(((cfg & combo::clock_select_mask(port)) >> (2 * u32::from(port))) as u8)
+        let pll = ((cfg & combo::clock_select_mask(port)) >> (2 * u32::from(port))) as u8;
+        (cfg & combo::clock_off(port) == 0 && pll < combo::PLLS).then_some(pll)
     }
 
     /// Whether a combo port other than `port` is clocked by `pll`.
@@ -77,9 +83,9 @@ impl<R: Registers> IntelDisplay<R> {
         (0..generation.ports()).filter(|&p| p != port && generation.combo_port(p)).any(|p| self.combo_pll_of(p) == Some(pll))
     }
 
-    /// A combo PLL no other port uses (DPLL0 first).
-    fn free_combo_pll(&mut self, port: u8) -> u8 {
-        (0..combo::PLLS).find(|&pll| !self.combo_pll_shared(pll, port)).unwrap_or(0)
+    /// A combo PLL no other port uses (DPLL0 first); None if both are.
+    fn free_combo_pll(&mut self, port: u8) -> Option<u8> {
+        (0..combo::PLLS).find(|&pll| !self.combo_pll_shared(pll, port))
     }
 
     /// A combo PLL off (Vol 12, "DPLL disable sequence"): disabled, its
@@ -103,6 +109,23 @@ impl<R: Registers> IntelDisplay<R> {
         wait_for(r, register, regs::well_state(well), regs::well_state(well), WELL_WAIT_US)
     }
 
+    /// The power wells `pipe` needs on generations 11-12, each after the
+    /// one it hangs from, each's power gate fuses waited for (Linux's
+    /// i915 power maps; k217-kms-2's review): Ice Lake's transcoders A-C
+    /// and pipe B are in well 3, pipe C in well 4; Tiger Lake's transcoder
+    /// and pipe A are in well 1 (on with the core), B in well 3, C in well
+    /// 4. Well 3 needs well 2, well 4 well 3.
+    fn pipe_wells_on(&mut self, pipe: usize) -> bool {
+        let deepest = match (self.generation, pipe) {
+            (Generation::Twelve, 0) => return true,
+            (_, 0 | 1) => regs::WELL_3_ICL,
+            _ => regs::WELL_4_ICL,
+        };
+        (regs::WELL_2_ICL..=deepest).all(|well| {
+            self.well_on(regs::PWR_WELL_CTL2, well) && wait_for(&mut self.registers, regs::FUSE_STATUS, regs::fuse_pg_done(well + 1), regs::fuse_pg_done(well + 1), WELL_WAIT_US)
+        })
+    }
+
     /// Vol 12's enable sequence for HDMI or DisplayPort on a combo PHY port
     /// (see the module's comment).
     pub(super) fn combo_enable_steps(&mut self, pipe: usize, crtc: &CrtcState) -> Result<(), Failed> {
@@ -120,8 +143,8 @@ impl<R: Registers> IntelDisplay<R> {
         .ok_or(Failed("no clock the PLL can make"))?;
         let lanes = link.map_or(4, |(_, lanes)| lanes);
 
-        // 1. Power: well 3 for pipes B and C; the port's I/O, its AUX.
-        if pipe != 0 && !self.well_on(regs::PWR_WELL_CTL2, regs::WELL_3_ICL) {
+        // 1. Power: the pipe's wells; the port's I/O, its AUX.
+        if !self.pipe_wells_on(pipe) {
             return Err(Failed("a display power well did not come on"));
         }
         if !self.well_on(combo::PWR_WELL_CTL_DDI2, u32::from(port)) || (link.is_some() && !self.well_on(combo::PWR_WELL_CTL_AUX2, u32::from(port))) {
@@ -129,7 +152,7 @@ impl<R: Registers> IntelDisplay<R> {
         }
 
         // 2. The PLL: powered, set, on, locked.
-        let id = self.free_combo_pll(port);
+        let id = self.free_combo_pll(port).ok_or(Failed("both combo PLLs are in use by other ports"))?;
         let tgl = self.tiger_lake();
         let r = &mut self.registers;
         let enable = r.read(combo::dpll_enable(id)) & !READ_ONLY;
@@ -158,19 +181,34 @@ impl<R: Registers> IntelDisplay<R> {
 
         let syncs = if mode.h_sync_positive { regs::ddi_func::HSYNC_HIGH } else { 0 } | if mode.v_sync_positive { regs::ddi_func::VSYNC_HIGH } else { 0 };
         let (tp_ctl, tp_status) = (self.tp_ctl(port, t), self.tp_status(port, t));
+        let port_bits = self.generation.func_port_bits(port);
+        // The idle patterns' "done" is not reported for DDI A before
+        // generation 12 (Linux's i915 waits for it on every other port).
+        let idle_done = !(port == 0 && !tgl);
+        let reversal = if output.board.lane_reversal { regs::buf::PORT_REVERSAL } else { 0 };
         let r = &mut self.registers;
         let func;
         if let Some((rate, lanes)) = link {
-            let enhanced = output.sink.is_some_and(|s| s.enhanced_framing);
+            let dp_func = regs::ddi_func::MODE_DP_SST | regs::ddi_func::lanes(lanes);
+            // Tiger Lake: DP_TP_CTL is the transcoder's, and reaches the
+            // port only through TRANS_DDI_FUNC_CTL's port select - so the
+            // port, mode and lanes are set (not yet enabled) before the
+            // port's buffer and training (Vol 12's DisplayPort enable
+            // steps 7.a-7.b; i915's tgl_ddi_pre_enable_dp).
+            if tgl {
+                r.write(regs::trans_ddi_func_ctl(t), port_bits | dp_func | regs::ddi_func::BPC_8 | syncs);
+            }
+            let sink = output.sink.ok_or(Failed("no DisplayPort sink"))?;
+            let enhanced = sink.enhanced_framing;
             let framing = if enhanced { regs::tp::ENHANCED_FRAMING } else { 0 };
             // 5. Training pattern 1 ready, the port's buffer on, the link
             // trained at the PHY's own levels, then idle patterns.
             r.write(tp_ctl, regs::tp::ENABLE | regs::tp::PATTERN_1 | framing);
-            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | regs::buf::width(lanes));
+            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | reversal | regs::buf::width(lanes));
             r.delay_us(BUFFER_US);
-            aux::train(r, &mut ComboSource { tp_ctl, framing }, port, rate.bw_code, lanes, enhanced).map_err(|_| Failed("the DisplayPort link did not train"))?;
+            aux::train(r, &mut ComboSource { tp_ctl, framing }, port, &sink, rate.bw_code, lanes).map_err(|_| Failed("the DisplayPort link did not train"))?;
             r.write(tp_ctl, regs::tp::ENABLE | regs::tp::IDLE | framing);
-            if port != 0 && !wait_for(r, tp_status, regs::TP_STATUS_IDLE_DONE, regs::TP_STATUS_IDLE_DONE, 2_000) {
+            if idle_done && !wait_for(r, tp_status, regs::TP_STATUS_IDLE_DONE, regs::TP_STATUS_IDLE_DONE, 2_000) {
                 return Err(Failed("the DisplayPort idle patterns were not sent"));
             }
             let ((data_m, data_n), (link_m, link_n)) = pll::m_n(mode.clock_khz, 4, rate, lanes);
@@ -179,7 +217,7 @@ impl<R: Registers> IntelDisplay<R> {
             r.write(regs::trans_link_m1(t), link_m);
             r.write(regs::trans_link_n1(t), link_n);
             r.write(regs::trans_msa_misc(t), regs::MSA_MISC_8BPC_RGB);
-            func = regs::ddi_func::MODE_DP_SST | regs::ddi_func::lanes(lanes);
+            func = dp_func;
         } else {
             func = if output.kind == ConnectorKind::Hdmi { regs::ddi_func::MODE_HDMI } else { regs::ddi_func::MODE_DVI };
         }
@@ -193,8 +231,6 @@ impl<R: Registers> IntelDisplay<R> {
         r.write(regs::trans_vsync(t), regs::pair(mode.v_sync_start, mode.v_sync_end));
         r.write(regs::pipe_srcsz(pipe), regs::pair(mode.height, mode.width));
         r.write(regs::pipe_misc(pipe), regs::PIPE_MISC_8BPC);
-        let port_bits = self.generation.func_port_bits(port);
-        let r = &mut self.registers;
         r.write(regs::trans_ddi_func_ctl(t), regs::ddi_func::ENABLE | port_bits | func | regs::ddi_func::BPC_8 | syncs);
 
         // 7. The data buffer's first slice and the watermarks, the plane.
@@ -221,7 +257,7 @@ impl<R: Registers> IntelDisplay<R> {
             r.write(tp_ctl, regs::tp::ENABLE | regs::tp::NORMAL | framing);
             aux::finish(r, port).map_err(|_| Failed("the DisplayPort sink did not take the end of training"))?;
         } else {
-            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | regs::buf::width(4));
+            r.write(regs::ddi_buf_ctl(port), regs::buf::ENABLE | reversal | regs::buf::width(4));
         }
         Ok(())
     }
@@ -307,9 +343,10 @@ impl<R: Registers> IntelDisplay<R> {
         let pll = self.combo_pll_of(port);
         self.combo_clock_off(port);
         if pll.is_none() {
-            let id = self.free_combo_pll(port);
-            if self.registers.read(combo::dpll_enable(id)) & (regs::PLL_ENABLE | combo::POWER_ENABLE) != 0 {
-                self.combo_pll_off(id);
+            if let Some(id) = self.free_combo_pll(port) {
+                if self.registers.read(combo::dpll_enable(id)) & (regs::PLL_ENABLE | combo::POWER_ENABLE) != 0 {
+                    self.combo_pll_off(id);
+                }
             }
         }
     }
