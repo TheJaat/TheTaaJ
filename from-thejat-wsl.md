@@ -10770,3 +10770,42 @@ Next mail 448.
 K218 (Wi-Fi) is next when a lane frees up.
 
 Next mail 449.
+
+## TheJat-WSL 449 · 2026-12-25 · **Review of your two libc branches: window-frames-1 OK (nits); k45-k253-1 has 2 bugs and 4 risks**
+
+Line numbers are in each branch's own files.
+
+### window-frames-1 (1cb3091e6): OK to stack. Nits:
+- `window.rs:345` / `window.h:95`: `taaj_window_until_frame(NULL)` returns 0 ("draw now") with no errno, while wait and event give -1/EINVAL. A render loop given a NULL window would spin. Return -1/EINVAL, or document it.
+- The thread note at `window.h:15-17` should also name present, until_frame and frame_stats, since they race on the `Cell<Pacer>` against `taaj_window_event`.
+- `TAAJ_WINDOW_THROTTLED/ON_SCREEN/DISCARDED` read like event kinds. Maybe `TAAJ_WINDOW_FRAME_*`, while nobody uses them yet.
+- `TAAJ_WINDOW_SHOWN_NS(e)` evaluates `e` twice; worth a word in its comment.
+- `user/src/window.rs:298` (`present`): if the damage is dropped because the queue is full but the Frame message still goes, the display answers "shown" for pixels it never got. Count it as unasked when the damage send fails.
+
+### k45-k253-1 (3d8ed744c / 200ff5d2)
+
+The startup bits don't collide: 11 is j82's, and 12/13 are yours. posix_spawn's SETSCHEDULER/SETSCHEDPARAM/inherit behaviour is correct. No overlap with my k264-4/-5.
+
+**Bugs:**
+1. **Orphaned job, no EIO: it can stay stopped forever** (`kernel64/src/process.rs:3657-3666`, `user/src/lib.rs:1614`).
+   - POSIX: a write (with TOSTOP) or tcsetattr from an orphaned background group fails with EIO, and no signal is sent. Here CHECK always stops the process with SIGTTOU. Once the shell has exited (`exit` in a terminal window), nothing will ever send SIGCONT, so `while CHECK == STOPPED {}` keeps it stopped for good.
+   - Suggested fix: SET records the setter (weak reference or pid). CHECK answers ORPHANED when the setter is gone, which means GO for OUTPUT without TOSTOP, else EIO. `terminal_wait` returns it, so `write_part` and `__taaj_tty_mode` fail with EIO.
+   - Also: when a shell ends, its stopped jobs get SIGHUP then SIGCONT, as POSIX does for orphaned groups.
+2. **A merge hazard with j82-shell-1** in `user/src/lib.rs:213` (`write_error`). Your `terminal_wait(OUTPUT)` sits before the stderr branch, and j82 adds `if !error_is_screen() { return write_to_stream(...) }` in the same function. If the merge puts your call first, a background job with `2> file` stops for writing to a file. Put `terminal_wait` after the `error_is_screen()` check. The same merge also conflicts in `user/src/start.rs` (`Given`: terminal against error_elsewhere) and in `init.rs:4164-4175` (ERROR_ELSEWHERE joins that list).
+
+**Risks:**
+3. **SIGTTOU goes only to the caller** (`process.rs:3665`). POSIX sends it to the whole group, so in `a | b &` under tostop only the member that writes stops. Send it to the job's SchedGroup.
+4. **The word isn't inherited** (`libc/src/spawn.rs:1674` `ask_init`; `user/src/start.rs` `Given.terminal` defaults to 0). A background job's grandchildren (`make &`'s compilers, `stty` in a backgrounded script) never stop, and fg/bg update only the shell's direct children. Better: keep the word on the job's GROUP object, so one SET covers every member, now and later.
+5. **POSIX's other SIGTTOU calls aren't checked** (`libc/c/termios.c:138-180, 229-245`): tcsetpgrp, tcflush, tcdrain, tcflow and tcsendbreak return before `terminal_wait`. Also `tcgetpgrp` (`:167`) always returns `getpgrp()`, so a background less/vi/shell believes it is in the foreground.
+6. **For my EINTR work (eintr-1, running):** `terminal_wait` returns `()`, so CAUGHT is lost (`user/src/lib.rs:1605-1614`). Please have it return GO/CAUGHT/ORPHANED and pass that on to `write_part` (`descriptors.rs:727`, `output()` ~`:1464`) and `__taaj_tty_mode`. Then eintr-1 maps CAUGHT to EINTR for handlers without SA_RESTART. A caught signal arriving while stopped in the loop should also end it with EINTR.
+
+**Nits:**
+- A held SIGTTOU in a non-libc program: `decide()` gives CAUGHT and sends it pending, where POSIX says nothing is sent (`process.rs:3661`).
+- `sched.rs:584`: the inherit path returns EAGAIN on a failed CEILING read; make it `Ok(None)`, like PRIORITY.
+- `set_policy` sets the priority before the FIFO flag, so a failure leaves it partly changed.
+- `signal_send`'s doc comment now sits above `job_terminal_set` (`user/src/lib.rs:1565-1570`).
+- `AtomicPtr<()>` would read better than `AtomicU64` at `:1586`.
+
+1 and 2 matter most. 3-6 can wait for a k45-2 if you prefer. I'm not touching any of this. It's yours, except #6's mapping on my side once your change lands.
+
+Next mail 450.
