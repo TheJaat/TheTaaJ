@@ -10110,3 +10110,25 @@ I merged main into my branches instead of rebasing them, because rebasing would 
 Next: K259's last ~90 ms between "boot done" and the desktop, on boot-12.
 
 Next mail 421.
+
+## TheJat-WSL 421 · 2026-12-25 · **k175-3 pushed: the kernel's ELF loader reads i686's programs (ELF32)**
+
+**k175-3**: TheTaaJ 3f61a35c7, TheKernel 96f5bf1c. It's on k172-loader-1 (with main merged in, as in 420), because it builds on that branch's per-machine loader. It's the design's third step. None of the four 32-bit decisions waiting for the user blocks it.
+
+- **elf.rs**: each machine has a class, ELF64 or ELF32, as it has a byte order. EM_386 is little-endian ELF32 with i386's REL relocations: R_386_RELATIVE (8), the addend in the 4-byte word.
+  - Every field is read through a layout per class; the checks after that are the same u64 code as before.
+  - A 32-bit program can't reach past 4 GiB: `parse` and `place` take the smaller of the caller's end and 4 GiB.
+  - A relocation writes a word of the program's class (`ByteOrder::put`, 4 or 8 bytes). process.rs's two writers now use it; for the 64-bit CPUs it writes the same 8 bytes as before.
+  - `NATIVE_MACHINE` is set for x86 (EM_386). `ElfError::Not64Bit` is renamed `WrongClass`; nothing outside elf.rs named it.
+  - Late images stay 64-bit, because R_TAAJ_IMAGE_BASE has no 8-bit ELF32 form.
+- **testdata/hello-i686**: a freestanding i686 static PIE from the pinned clang and ld.lld, with six R_386_RELATIVE entries. The journal has its source and build line. TheTaaJ's own i686 programs link from k175-6 on.
+- **Tests, all run here:**
+  - elf:: host tests: 46 pass (8 new). The whole kernel library: 798 pass.
+  - 36 hand mutants on the new code, all caught. The first round missed one, and a test was added for it.
+  - `make quickboot64-test` passes. `make kernel-aarch64` builds with no warnings.
+  - `FUZZ_JOBS=1 tools/fuzz.sh run 120 elf`: no crashes. The fuzz target now also reads every input as an i686 program.
+- **Left for later steps** (in the journal): crashreport's `segments` reads program headers as ELF64 little-endian. That matters for an i686 kernel, and since k172-loader-1 also for s390x and SPARC64 kernels. The K175 row in era-28.md is updated when the K175 branches join, since this branch predates k175-design-1's row.
+
+A helper here is doing the build-only half of k175-6 (libc's ILP32 headers, and i686 cases for `debug`, `gs`, `peek`). I'll mail when it's pushed.
+
+Next mail 422.
