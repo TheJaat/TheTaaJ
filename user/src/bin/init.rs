@@ -1679,9 +1679,13 @@ fn main() -> i64 {
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // A virtio console (K280): vconsole's, where logd writes the log.
     let mut console_device: Option<(Device, [Handle; 3], usize)> = None;
-    // QEMU's standard VGA (K217): its driver changes the screen's mode
-    // when asked, and gives the new screen here.
+    // The screen's mode-setting driver (K217): QEMU's standard VGA's
+    // (bochs), or Intel's built-in graphics' (igfx, k217-kms-1) - its
+    // name in `screen_driver`. It changes the screen's mode when asked,
+    // and gives the new screen here; the two share the channels below,
+    // as a machine has one screen the firmware set up.
     let mut bochs_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    let mut screen_driver: &str = "";
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     // The disks besides the system's, in the order found (K12, K76).
@@ -1808,7 +1812,10 @@ fn main() -> i64 {
                                     .map(|(memory, physical, _)| (memory, physical));
                                 usb_controller = Some((info, kept, 2));
                             }
-                            (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
+                            (devices::Kind::Gpu, _) if name == "bochs" || name == "igfx" => {
+                                bochs_device = Some((info, kept, 2));
+                                screen_driver = name;
+                            }
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
@@ -2568,7 +2575,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 203] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2791,6 +2798,12 @@ fn main() -> i64 {
         ("bochs.requests.in", bochs_requests_in),
         ("bochs.requests.out", bochs_requests_out),
         ("bochs.told.tx", bochs_told_tx),
+        // Intel's built-in graphics' driver (k217-kms-1): the same three,
+        // under its own names (only one of the two runs: `screen_driver`).
+        ("igfx.device", bochs_handle),
+        ("igfx.requests.in", bochs_requests_in),
+        ("igfx.requests.out", bochs_requests_out),
+        ("igfx.told.tx", bochs_told_tx),
     ];
     // The screen, as it is now: the firmware's (or a GPU's) at first;
     // another when the display driver changes the mode (K217) - then the
@@ -2829,7 +2842,11 @@ fn main() -> i64 {
     let holds = |fact: &str| match fact {
         "framebuffer" => framebuffer.is_some(),
         // QEMU's standard VGA, as the screen the firmware set up.
-        "bochs" => bochs_device.is_some() && framebuffer.is_some(),
+        "bochs" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "bochs",
+        // Intel's built-in graphics, generations 9-12, as that screen
+        // (k217-kms-1): without the firmware's framebuffer there is no
+        // screen to fall back to, and its driver is not started.
+        "igfx" => bochs_device.is_some() && framebuffer.is_some() && screen_driver == "igfx",
         // A TPM the kernel handed over (tpmd-1).
         "tpm" => tpm_device != 0,
         // The audio service was started (above): a sound card, or a USB

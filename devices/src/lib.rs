@@ -30,6 +30,10 @@ pub mod power;
 pub mod acpi_backlight;
 pub mod acpi_regions;
 pub mod igd_opregion;
+/// Mode setting, the same for every display driver (k217-kms-1).
+pub mod kms;
+/// Intel's display engine, generation 9 and on (k217-kms-1): `igfx`'s.
+pub mod intel_display;
 pub mod acpi_battery;
 pub mod acpi_cstate;
 pub mod acpi_pstate;
@@ -134,6 +138,10 @@ pub enum Match {
     IntelCard,
     /// An Intel I219, the chipset's own Ethernet (K5).
     IntelI219,
+    /// Intel's built-in graphics of a generation `intel_display` drives
+    /// (9, 11, 12; k217-kms-1): a display controller (class 3) with one of
+    /// its device numbers.
+    IntelDisplay,
     /// A virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
 }
@@ -258,6 +266,10 @@ pub const DRIVERS: &[Driver] = &[
     // is its own video memory, BAR 0 (user/src/bin/bochs.rs). (A page all
     // the same: every driver here is given some.)
     Driver { name: "bochs", kind: Kind::Gpu, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[BOCHS_DEVICE]) },
+    // Intel's built-in graphics, generations 9-12 (k217-kms-1): no DMA -
+    // its screens are in the firmware's stolen memory, seen through the
+    // aperture (user/src/bin/igfx.rs). A page all the same, as bochs.
+    Driver { name: "igfx", kind: Kind::Gpu, dma_pages: 1, matches: Match::IntelDisplay },
     // One small queue of events (two pages), and the events (one).
     Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
     // Intel's Serial IO I2C controllers (i2c-hid-1, K220), where a
@@ -306,6 +318,7 @@ impl Match {
             Match::PciSubclass(class, subclass) => (pci.class, pci.subclass) == (class, subclass),
             Match::IntelCard => e1000::model(pci.vendor, pci.device).is_some(),
             Match::IntelI219 => e1000::pch::i219(pci.vendor, pci.device).is_some(),
+            Match::IntelDisplay => pci.class == 3 && intel_display::generation(pci.vendor, pci.device).is_some(),
             Match::Mmio(_) => false,
         }
     }
