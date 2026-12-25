@@ -74,6 +74,21 @@ pub const GIVE: u8 = 8;
 /// and never narrowed or given on.
 pub const GIVE_NAME: &str = "registry.give";
 
+/// A carried name's prefix (k261-cargo-1): `carried.build-code` in a
+/// namespace is build-code held only to be handed on - a LOOKUP never
+/// finds it, so its holder cannot use it; a NARROW may give it to a
+/// program the holder starts, as itself (`carried.build-code`) or as the
+/// name it carries (`build-code`), and under no other name. cargo's
+/// manifest says `carries build-code`: cargo hands it to the rustc it
+/// starts, and to nothing else it runs (libc's posix_spawn decides).
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// The name `name` carries, if it is a carried one: `build-code` for
+/// `carried.build-code`.
+pub fn carried(name: &str) -> Option<&str> {
+    name.strip_prefix(CARRIED_PREFIX).filter(|carried| !carried.is_empty())
+}
+
 /// Most handles one GIVE brings: a message carries 8, one of them the
 /// reply's channel.
 pub const GIVEN_MAX: usize = 7;

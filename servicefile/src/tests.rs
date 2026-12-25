@@ -378,6 +378,23 @@ fn a_manifest_says_what_a_program_is_given() {
     assert!(!uses_build_code("uses files\nuses imaged\n"), "not said: signed libraries only");
     assert!(!uses_build_code("uses build-code from imaged\n"), "a manifest that cannot be read gives nothing");
     assert!(!uses_build_code("uses build-codes\nuses build\n"));
+    // k261-cargo-1: carried, to hand on - as `carried.build-code`.
+    assert_eq!(manifest("uses files\ncarries build-code\n").unwrap(), vec![("files", "files"), ("carried.build-code", "build-code")]);
+    assert!(carries_build_code("# cargo\nuses init\ncarries build-code\n"));
+    assert!(!uses_build_code("carries build-code\n"), "carried is not used");
+    assert!(!carries_build_code("uses build-code\n"), "used is not carried");
+    let only = Error { line: 1, what: "only build-code is carried: carries build-code" };
+    assert_eq!(manifest("carries files\n").unwrap_err(), only);
+    assert_eq!(manifest("carries build-code files\n").unwrap_err(), only);
+    assert_eq!(manifest("carries\n").unwrap_err(), only);
+    let said = Error { line: 2, what: "a carried name is said with carries: carries build-code" };
+    assert_eq!(manifest("uses files\nuses carried.build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses carried.build-code from build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses build-code from carried.build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses files from carried.files\n").unwrap_err(), said);
+    let once = Error { line: 0, what: "build-code is used or carried, once" };
+    assert_eq!(manifest("uses build-code\ncarries build-code\n").unwrap_err(), once);
+    assert_eq!(manifest("carries build-code\ncarries build-code\n").unwrap_err(), once);
 }
 
 /// swap-default-1: a heap may be swapped unless the file says why not,

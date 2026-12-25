@@ -8,7 +8,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::protocol::{valid_name, GIVEN_MAX, GIVE_NAME};
+use crate::protocol::{carried, valid_name, CARRIED_PREFIX, GIVEN_MAX, GIVE_NAME};
 
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
@@ -63,6 +63,9 @@ pub enum Miss {
     /// It is, but nothing is registered under it - the service has not
     /// started, or the machine has no such device.
     NotRegistered,
+    /// It is a carried name (`protocol::CARRIED_PREFIX`, k261-cargo-1):
+    /// held to be handed on, never looked up by its holder.
+    Carried,
 }
 
 impl Miss {
@@ -193,6 +196,13 @@ impl<H> Table<H> {
         let mut meant = Vec::new();
         for &(new, old) in names {
             if new == GIVE_NAME || old == GIVE_NAME || !valid_name(new) {
+                return None;
+            }
+            // A carried name (k261-cargo-1) is handed on as itself or as
+            // what it carries, and a name is made carried only under its
+            // own: `carried.build-code` always means build-code.
+            let marked = |name: &str| name.starts_with(CARRIED_PREFIX);
+            if (marked(old) || marked(new)) && !(new == old || carried(old) == Some(new) || carried(new) == Some(old)) {
                 return None;
             }
             let (_, service) = from.names.iter().find(|(name, _)| name == old)?;
@@ -345,6 +355,11 @@ impl<H> Table<H> {
     /// The service `name`, as seen from the namespace at `index`: its
     /// handle, and the rights a copy is to carry.
     pub fn lookup(&self, index: usize, name: &str) -> Result<(&H, u32), Miss> {
+        // Carried (k261-cargo-1): never found by its holder, whose
+        // namespace has it only to hand on.
+        if name.starts_with(CARRIED_PREFIX) {
+            return Err(Miss::Carried);
+        }
         let meant = self.namespaces.get(index).and_then(|namespace| namespace.names.iter().find(|(allowed, _)| allowed == name));
         let Some((_, meant)) = meant else { return Err(Miss::NotInNamespace) };
         self.service(meant).map(|service| (&service.handle, service.rights)).ok_or(Miss::NotRegistered)
@@ -493,6 +508,40 @@ mod tests {
         assert_eq!(table.list(2), ["files"]);
         // And the shell's own is as it was.
         assert_eq!(table.lookup(0, "files"), Ok((&10, 1)));
+    }
+
+    /// k261-cargo-1: cargo's namespace has `carried.build-code`, which it
+    /// cannot look up, and hands on - to rustc as build-code, to nothing
+    /// else under any other name.
+    #[test]
+    fn a_carried_name_is_handed_on_never_found() {
+        let mut table = filled();
+        assert_eq!(table.register("build-code", 13, 1), Ok(None));
+        // The shell (0) has build-code; it makes cargo's namespace (2).
+        table.add_namespace("shell2", &["files", "build-code"], 102).unwrap();
+        assert_eq!(table.narrow(2, "cargo", &[("files", "files"), ("carried.build-code", "build-code")], 300), Ok(()));
+        assert_eq!(table.lookup(3, "carried.build-code"), Err(Miss::Carried), "its holder cannot use it");
+        assert_eq!(table.lookup(3, "build-code"), Err(Miss::NotInNamespace));
+        assert_eq!(table.list(3), ["files", "carried.build-code"], "listed: how libc knows what it carries");
+        // To rustc as build-code; to a build script without it.
+        assert_eq!(table.narrow(3, "rustc", &[("files", "files"), ("build-code", "carried.build-code")], 301), Ok(()));
+        assert_eq!(table.lookup(4, "build-code"), Ok((&13, 1)));
+        assert_eq!(table.narrow(3, "build-script", &[("files", "files")], 302), Ok(()));
+        assert_eq!(table.lookup(5, "build-code"), Err(Miss::NotInNamespace));
+        // Carried on as itself: still not found.
+        assert_eq!(table.narrow(3, "cargo2", &[("carried.build-code", "carried.build-code")], 303), Ok(()));
+        assert_eq!(table.lookup(6, "carried.build-code"), Err(Miss::Carried));
+        // Under any other name, or another name as carried: refused.
+        assert_eq!(table.narrow(3, "sneak", &[("files.look", "carried.build-code")], 304), Err(304));
+        assert_eq!(table.narrow(3, "sneak", &[("carried.files", "carried.build-code")], 305), Err(305));
+        assert_eq!(table.narrow(2, "sneak", &[("carried.build-code", "files")], 306), Err(306));
+        assert_eq!(table.narrow(2, "sneak", &[("carried.files", "build-code")], 307), Err(307));
+        assert_eq!(table.narrow(2, "sneak", &[("carried.", "build-code")], 308), Err(308));
+        assert_eq!(table.lookup(0, "carried."), Err(Miss::Carried));
+        // What a name carries.
+        assert_eq!(crate::protocol::carried("carried.build-code"), Some("build-code"));
+        assert_eq!(crate::protocol::carried("carried."), None);
+        assert_eq!(crate::protocol::carried("build-code"), None);
     }
 
     #[test]

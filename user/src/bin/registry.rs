@@ -302,6 +302,7 @@ fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8
                 let why = match miss {
                     Miss::NotInNamespace => "it is not in its namespace",
                     Miss::NotRegistered => "nothing is registered under that name",
+                    Miss::Carried => "it is carried, to hand on, not to use (k261-cargo-1)",
                 };
                 // "swap" is asked for by every heap that may be swapped
                 // (swap-default-1), once, as it first grows: by programs

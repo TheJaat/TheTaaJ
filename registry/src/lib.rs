@@ -45,6 +45,14 @@
 //! The right to give is never itself given: it is not a service, and
 //! NARROW and GIVE refuse the name.
 //!
+//! A name may be *carried* (k261-cargo-1): `carried.build-code` in
+//! cargo's namespace, which the shell made from its manifest's `carries
+//! build-code`. A LOOKUP never finds a carried name, so its holder cannot
+//! use it; a NARROW hands it on as itself, or as the name it carries
+//! (`build-code`) to a program the holder starts - libc's posix_spawn
+//! does so only for the signed rustc - and under no other name
+//! (`protocol::CARRIED_PREFIX`).
+//!
 //! The registry holds a copy of every service's handle, and answers a
 //! lookup with a fresh copy. It keeps nothing that cannot be given
 //! again: if it crashes, init starts another and tells it everything

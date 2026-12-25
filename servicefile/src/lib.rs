@@ -69,7 +69,10 @@
 //! only). A program without one is given nothing. `uses build-code`
 //! (k261-macros-2) lets the program load a library that is no signed
 //! package's (rustc, its proc-macros); build-code is never given under
-//! another name, nor another name as build-code.
+//! another name, nor another name as build-code. `carries build-code`
+//! (k261-cargo-1, cargo) gives it as `carried.build-code`: held to hand
+//! on - libc's posix_spawn gives it to the signed rustc alone, as
+//! build-code - and never looked up by its holder (the registry's rule).
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -586,6 +589,11 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut swap_said = false;
     for (line, words) in lines(text) {
         match words[..] {
+            // A carried name (k261-cargo-1) is said with `carries`, and
+            // means only what it carries.
+            ["uses", name] | ["uses", name, "from", _] | ["uses", _, "from", name] if name.starts_with(CARRIED_PREFIX) => {
+                return Err(Error { line, what: "a carried name is said with carries: carries build-code" })
+            }
             ["uses", name] => uses.push((name, name)),
             // build-code (k261-macros-2) only under its own name: libc
             // asks for "build-code", and a manifest says plainly that
@@ -595,9 +603,20 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
+            // k261-cargo-1, the user's choice for cargo: build-code held
+            // to hand on to the programs it starts that may have it (the
+            // signed rustc, libc's posix_spawn decides), never used by
+            // the carrier itself - its name for it is `carried.build-code`,
+            // which the registry never answers a lookup of.
+            ["carries", BUILD_CODE_NAME] => uses.push((CARRIED_BUILD_CODE, BUILD_CODE_NAME)),
+            ["carries", ..] => return Err(Error { line, what: "only build-code is carried: carries build-code" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
+    }
+    // Used or carried, not both; and said once.
+    if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME).count() > 1 {
+        return Err(Error { line: 0, what: "build-code is used or carried, once" });
     }
     Ok(uses)
 }
@@ -622,6 +641,20 @@ pub const BUILD_CODE_NAME: &str = "build-code";
 /// read gives nothing.
 pub fn uses_build_code(text: &str) -> bool {
     manifest(text).is_ok_and(|uses| uses.contains(&(BUILD_CODE_NAME, BUILD_CODE_NAME)))
+}
+
+/// A carried name's prefix (k261-cargo-1): the registry's
+/// (`registry::protocol::CARRIED_PREFIX`, which a lookup never finds).
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// build-code as a carrier holds it (k261-cargo-1): `carries build-code`.
+pub const CARRIED_BUILD_CODE: &str = "carried.build-code";
+
+/// Whether a program whose manifest is `text` carries build-code to hand
+/// on (k261-cargo-1): it says `carries build-code` (cargo). A manifest
+/// that cannot be read gives nothing.
+pub fn carries_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, BUILD_CODE_NAME)))
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

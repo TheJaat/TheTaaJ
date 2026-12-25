@@ -105,7 +105,8 @@ fn what_must_not_swap_says_so() {
 /// Who may load unsigned code (k261-macros-2, the user's option A for
 /// Rust proc-macros): the programs whose manifest says `uses build-code`
 /// - rustc, which loads the proc-macros cargo has just built, and
-/// codeload, imaged64-test's check of it - and no service: imaged serves
+/// codeload, imaged64-test's check of it - those that carry it to hand on
+/// (cargo, codecarry; k261-cargo-1) - and no service: imaged serves
 /// it, and the shell alone holds it to give on. Adding a program here is
 /// a choice made in this list, not by accident.
 #[test]
@@ -113,6 +114,19 @@ fn who_may_load_unsigned_code_says_so() {
     let mut code: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_build_code(text)).map(|(name, _)| *name).collect();
     code.sort_unstable();
     assert_eq!(code, ["codeload", "rustc"], "the manifests that say `uses build-code`");
+    // Carried (k261-cargo-1, the user's choice): cargo, which hands it to
+    // the signed rustc alone - and codecarry, imaged64-test's check that a
+    // carrier cannot use it and gives it to nothing else.
+    let mut carried: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::carries_build_code(text)).map(|(name, _)| *name).collect();
+    carried.sort_unstable();
+    assert_eq!(carried, ["cargo", "codecarry"], "the manifests that say `carries build-code`");
+    for (name, text) in manifests::FILES {
+        let names = servicefile::manifest(text).unwrap_or_default();
+        assert!(
+            names.iter().all(|&(given, from)| !given.starts_with(servicefile::CARRIED_PREFIX) || (given, from) == (servicefile::CARRIED_BUILD_CODE, servicefile::BUILD_CODE_NAME)),
+            "{name}.manifest has a carried name other than by `carries build-code`"
+        );
+    }
     for (name, text) in services::FILES {
         let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
         assert!(service.grants.iter().all(|grant| grant.handle != "build-code.out"), "{name}.service is granted build-code's sending end");

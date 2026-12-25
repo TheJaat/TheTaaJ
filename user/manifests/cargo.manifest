@@ -1,0 +1,25 @@
+# cargo (K261): Rust's build tool, run by name. What `with programs`
+# gave it before it had a manifest, and build-code carried:
+#   files       the project, its target/, the crates' mirror or vendor/
+#               directory, and $CARGO_HOME
+#   tmp         its temporary files
+#   dev         /dev/null, given to the programs it runs
+#   proc        /proc/self/exe: how it finds itself
+#   packages    /system: what rustc links with
+#   init        starting rustc, build scripts and test programs
+#               (imaged with it: rustc is linked against libc.so)
+#   build-code  carried, not used (k261-cargo-1, the user's choice):
+#               cargo holds it as `carried.build-code`, which it cannot
+#               look up, and libc's posix_spawn hands it on - as
+#               build-code - to the signed /bin/rustc alone, so rustc can
+#               load the proc-macros cargo has just built. Build scripts,
+#               test programs and anything else cargo runs never get it.
+#               servicefile's who_may_load_unsigned_code_says_so lists
+#               who carries it
+uses files
+uses tmp
+uses dev
+uses proc
+uses packages
+uses init
+carries build-code

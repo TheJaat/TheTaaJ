@@ -1,0 +1,9 @@
+# codecarry (k261-cargo-1): imaged64-test's check of a carried name - a
+# program that holds build-code to hand on, as cargo does, and cannot use
+# it itself; and what it starts that is not /bin/rustc never gets it.
+#   files       /codecheck and the library file at /target, on the test disk
+#   init        starting codecheck (linked with libc.so)
+#   build-code  carried (`carried.build-code`), never looked up here
+uses files
+uses init
+carries build-code
