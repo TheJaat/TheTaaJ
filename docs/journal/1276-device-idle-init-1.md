@@ -68,3 +68,10 @@ Not booted.
   - `ahci64-test`: init's line names ahci when the system disk is SATA;
   - `boot64-test` (virtio-blk): init's line says `takes no options`, and its other lines are unchanged.
 - By hand: `profile performance` in the shell. Within 5 s the log says `[power] disks: the performance profile's choices (nvme.apst=5000 ahci.lpm=max_performance) sent to init`, then `[init] power profile performance: the disk's driver (...) told ...`. On a real laptop, `[nvme] APST now: ...` follows without the deepest state, or `[ahci] port N: link power management now off (Linux's max_performance: ...)`.
+
+## Merged in round 4 (MaK-WSL, 2026-12-24): nvme-test's init check
+
+- **Evidence:** round 4's full test (night-r5-1), nvme64-test: "pc: init did not take power's profile for the disk's driver". The logs have `[init] the balanced profile's disk choices sent to nvme` (build/nvme64.log.pc line 389, .q35 line 432) and power's own line.
+- **Cause:** this branch's init half was dropped in m7-1 as a duplicate of main's K246 (TheJat-WSL, mail 413), but its TheKernel commits b57b7c2 and 968faa4 kept nvme-test.sh checking that half's words ("[init] power profile balanced: the disk's driver (nvme) told ...").
+- **Fix:** nvme-test.sh checks main's line, `\[init\] the balanced profile.s disk choices sent to nvme$`, still anywhere in a line, with a comment saying why.
+- **Proof:** both kept logs (pc, q35) match the new pattern; the rerun of nvme64-test is in round 4's testing notes.

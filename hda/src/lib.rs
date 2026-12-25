@@ -96,6 +96,10 @@ pub mod reg {
         /// The ring's length in bytes, and its last BDL entry.
         pub const CBL: usize = 0x08;
         pub const LVI: usize = 0x0C;
+        /// FIFO size (audio-r4-1): the most bytes the controller may
+        /// have fetched from the ring ahead of LPIB. Valid once FMT is
+        /// set (the standard's 3.3.40).
+        pub const FIFOS: usize = 0x10;
         pub const FMT: usize = 0x12;
         pub const BDPL: usize = 0x18;
         pub const BDPU: usize = 0x1C;
@@ -782,6 +786,14 @@ impl<B: Bus> Controller<B> {
         Ok(self.bus.read32(sd + reg::sd::LPIB))
     }
 
+    /// How many bytes the output stream may have fetched ahead of where
+    /// it says it is (`position`): its FIFOS, read after `stream_setup`
+    /// set the format (audio-r4-1).
+    pub fn fifo_size(&mut self) -> Result<u16, Failure> {
+        let sd = self.stream()?;
+        Ok(self.bus.read16(sd + reg::sd::FIFOS))
+    }
+
     /// Where the controller is in the input ring, in bytes.
     pub fn input_position(&mut self) -> Result<u32, Failure> {
         let sd = self.input_stream()?;
@@ -947,6 +959,12 @@ pub struct Player<B: Bus> {
     /// Where the controller was at the last underrun or the last step
     /// back: the lead steps back once `RELAX_MS` more is played.
     steady_since: u64,
+    /// How far ahead of `ring.played` the controller may already have
+    /// read (audio-r4-1): its FIFO size (`Controller::fifo_size`), at
+    /// most `AHEAD_OF_CONTROLLER`. What is fed closer to it than this
+    /// may land behind what it fetched, so `feed` takes the feeding to
+    /// have fallen behind.
+    read_ahead: u32,
     /// Bytes played and made silent again behind the controller.
     cleared: u64,
     /// Asked to start whatever is fed so far (`begin`).
@@ -984,6 +1002,16 @@ pub const START_GRACE_MS: u32 = 100;
 /// When the feeding has fallen behind, what comes next is written this
 /// far ahead of the controller, in bytes: past what it may already have
 /// read (a segment). The gap of silence an underrun costs.
+///
+/// It is not the test of whether the feeding has fallen behind: that is
+/// the controller's FIFO (`Player::read_ahead`, a few hundred bytes).
+/// Until audio-r4-1 it was this segment, and with k239-lead-1's 10 ms
+/// lead (1920 bytes at 48 kHz stereo) the controller is less than a
+/// segment behind what was fed after each segment's interrupt - so
+/// nearly every piece fed was moved on to a segment past the controller,
+/// leaving tens of bytes of silence before it and counting no underrun:
+/// a tone heard about 8% longer and lower, with a gap every 5 to 10 ms
+/// (round 4's audio64-test and video64-test).
 pub const AHEAD_OF_CONTROLLER: u32 = SEGMENT as u32;
 
 /// `ms` milliseconds of a stream of `per_second` bytes, in whole 4-byte
@@ -1056,6 +1084,7 @@ impl<B: Bus> Player<B> {
             underruns: 0,
             lead_most: bytes_for(LEAD_MS, 176_400),
             steady_since: 0,
+            read_ahead: AHEAD_OF_CONTROLLER,
             cleared: 0,
             begun: false,
             recorder,
@@ -1080,7 +1109,18 @@ impl<B: Bus> Player<B> {
         self.cleared = 0;
         self.controller.open(&self.path, TAG, format)?;
         let entries = (size as usize / SEGMENT) as u16;
-        self.controller.stream_setup(TAG, self.dma.physical, entries, size, format)
+        self.controller.stream_setup(TAG, self.dma.physical, entries, size, format)?;
+        // The FIFO is the format's (read after it is set); a controller
+        // that says more than a segment (or all ones: gone) is taken
+        // at a segment, the most this player ever assumed.
+        self.read_ahead = u32::from(self.controller.fifo_size()?).min(AHEAD_OF_CONTROLLER);
+        Ok(())
+    }
+
+    /// How far ahead of where it says it is the controller may have
+    /// read, in bytes (its FIFO, from `start`).
+    pub fn read_ahead(&self) -> u32 {
+        self.read_ahead
     }
 
     /// Writes as much of `samples` as there is room for - in the ring,
@@ -1091,11 +1131,14 @@ impl<B: Bus> Player<B> {
         if self.running && self.poll().is_err() {
             return 0;
         }
-        if self.running && !samples.is_empty() && self.ring.played + u64::from(AHEAD_OF_CONTROLLER) > self.ring.written {
-            // The controller has caught up with what was fed (or nearly:
-            // it may have read ahead): what comes now goes after where
-            // it is - the ring there is silence, `poll` keeps it so.
-            if self.ring.played >= self.fed && self.ring.played > u64::from(bytes_for(START_GRACE_MS, self.per_second)) {
+        let fetched = self.ring.played + u64::from(self.read_ahead);
+        if self.running && !samples.is_empty() && fetched >= self.ring.written {
+            // The controller has caught up with what was fed (or may
+            // have: its FIFO may hold the last of it): what comes now
+            // goes after where it is - the ring there is silence, `poll`
+            // keeps it so. An underrun, if it may have read all that was
+            // fed (audio-r4-1: within its FIFO too, not only past it).
+            if fetched >= self.fed && self.ring.played > u64::from(bytes_for(START_GRACE_MS, self.per_second)) {
                 self.underruns += 1;
                 let most = bytes_for(LEAD_MOST_MS, self.per_second).min(self.ring.size / 2);
                 self.lead = (self.lead + bytes_for(LEAD_STEP_MS, self.per_second)).min(most);
