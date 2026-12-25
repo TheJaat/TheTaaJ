@@ -13,7 +13,7 @@ tools/build-cargo.sh copies them out of host-tools/rustc-1.100.0 (which
 tools/build-rustc.sh made) and applies what is here:
 
   cargo-taaj.patch   TheTaaJ's changes, a diff of the copied tree:
-    src/Cargo.toml   on TheTaaJ, curl and curl-sys without TLS or
+    src/Cargo.toml   on TheTaaJ, curl and curl-sys without OpenSSL or
                      HTTP/2, git2 without HTTPS or SSH (but its
                      credential helpers), no git2-curl, clap without
                      wrap_help; the feature http-transport-none (gix's
@@ -22,11 +22,26 @@ tools/build-rustc.sh made) and applies what is here:
     src/Cargo.lock   the same, locked
     src/src/sources/git/utils.rs
                      no git2-curl on TheTaaJ
+    src/src/context/mod.rs
+                     on TheTaaJ /.cargo when there is no $HOME; HTTP/1.1
+                     (multiplexing off) when curl has no HTTP/2 and the
+                     config does not say (k261-tls-1)
     patched/         eight vendored crates given a TheTaaJ case:
                      tempfile, gix-index and gix-prompt without rustix
                      (std's own calls); getrandom 0.2 and 0.3 (the C
                      library's getrandom, as rustc's patch for 0.2.16 and
                      0.3.3); filetime (utimensat); curl-sys (no peer
-                     names or Unix sockets); socket2 (msghdr's size_t)
+                     names or Unix sockets, a pipe for its wake-up, and
+                     TheTaaJ's own TLS: USE_TAAJTLS in its build script,
+                     curl_setup.h and vtls.c); socket2 (msghdr's size_t)
+  curl-taaj-tls.c    curl's TLS on TheTaaJ (k261-tls-1): a vtls backend
+                     over the C library's taaj/tls.h (TLS 1.3, the
+                     server's certificate always checked, the roots
+                     /etc/tls's unless CAINFO or CAPATH says), copied
+                     into curl-sys's curl as lib/vtls/taaj.c
+  curl-taaj-tls-host.c, curl-taaj-tls-test.c
+                     its host test (tools/curl-taaj-tls-test.sh): the two
+                     machine calls of taaj/tls.h for the host, and the
+                     cases driven through libcurl
 
 Everywhere but TheTaaJ, cargo is built as before.
