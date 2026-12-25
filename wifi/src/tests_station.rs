@@ -160,7 +160,7 @@ fn connected() -> (Station, Authenticator, [u8; 16], u64) {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let pmk = keys::psk(PASSPHRASE, SSID).unwrap();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0 };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
     let mut ap = Authenticator::new(Akm::Psk, pmk, BSSID, STA, &rsn, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -392,7 +392,7 @@ fn a_message_3_with_other_security_than_the_beacon_leaves_at_once() {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let downgraded = Rsn { pairwise: alloc::vec![CIPHER_TKIP, CIPHER_CCMP], ..Rsn::wpa2_psk() }.to_element();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0 };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
     let mut ap = Authenticator::new(Akm::Psk, keys::psk(PASSPHRASE, SSID).unwrap(), BSSID, STA, &downgraded, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -412,7 +412,7 @@ fn a_new_group_key_is_taken_under_the_pairwise_key() {
     let (mut station, mut ap, tk, now) = connected();
     let (mut to_station, mut from_station) = (Sender::new(&tk, 0), Receiver::new(&tk));
     // The group handshake: its message sealed, the answer sealed too.
-    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0 };
+    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0, igtk: None };
     let message = ap.group_message(&new).unwrap();
     station.receive(&to_station.seal(&eapol_frame(&message)).unwrap(), RX, now);
     let answer = eapol_sent(&mut station, Some(&mut from_station));
@@ -837,8 +837,10 @@ fn a_udp_checksum_of_zero_is_sent_as_all_ones() {
 // SAE (k218-wifi-1): the station's commit and confirm, and the
 // simulated access point's side, given what they should not get.
 
+/// WPA3-Personal's element: SAE, with management frame protection
+/// required (k218-wifi-2: SAE is chosen only with it).
 fn wpa3() -> Vec<u8> {
-    Rsn { akm: alloc::vec![AKM_SAE], ..Rsn::wpa2_psk() }.to_element()
+    Rsn { akm: alloc::vec![AKM_SAE], capabilities: element::MFP_CAPABLE | element::MFP_REQUIRED, group_management: Some(element::CIPHER_BIP_CMAC), ..Rsn::wpa2_psk() }.to_element()
 }
 
 /// A station joining SSID with SAE, just past its scan, its commit sent:

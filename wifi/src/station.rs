@@ -23,6 +23,7 @@
 //! else hunting and pecking); a network offering both is joined with
 //! SAE. Not open networks: a passphrase is asked for.
 
+use crate::bip;
 use crate::ccmp::{self, Receiver, Sender};
 use crate::element::{Rsn, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
 use crate::frame::{self, flag, subtype, Auth, AssocResponse, Beacon, Header, Kind};
@@ -74,6 +75,24 @@ pub const HANDSHAKE_WAIT: u64 = 5000;
 pub const RATES: [u8; 8] = [0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24];
 /// The most networks a scan keeps.
 pub const NETWORKS_MAX: usize = 32;
+/// Beacon loss (k218-wifi-2): connected, and nothing heard from the
+/// access point - no beacon, no frame - for this long, in ms (about 20
+/// beacons): the link is lost.
+pub const LINK_LOST_AFTER: u64 = 2000;
+/// The SA Query procedure, as the station (802.11-2020 11.13, k218-wifi-2):
+/// an unprotected Deauthentication or Disassociation on a protected
+/// connection is checked by asking the access point, under the keys; no
+/// answer in this long (dot11AssociationSAQueryMaximumTimeout, in ms)
+/// and the connection is taken as ended. Asked again this often.
+pub const SA_QUERY_MAX: u64 = 1000;
+pub const SA_QUERY_RETRY: u64 = 201;
+/// Association refused for now (status 30: the access point is checking
+/// an old association of ours) is tried again after its comeback time,
+/// this many times in one join.
+pub const COMEBACKS_MAX: u8 = 4;
+/// Status 30, and the Timeout Interval element's type for the comeback.
+const REFUSED_TEMPORARILY: u16 = 30;
+const COMEBACK: u8 = 3;
 
 /// A network found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +164,9 @@ pub enum Failure {
     /// The access point's message 3 had another RSN element than its
     /// beacon: someone in between. Left at once.
     Downgrade,
+    /// Connected, and the access point was not heard for
+    /// `LINK_LOST_AFTER` (k218-wifi-2): out of range, or switched off.
+    LinkLost,
 }
 
 impl Failure {
@@ -160,6 +182,7 @@ impl Failure {
             Failure::Password => String::from("SAE's exchange failed: the password is probably wrong"),
             Failure::Deauthenticated(reason) => alloc::format!("the access point ended the connection (reason {reason})"),
             Failure::Downgrade => String::from("the access point's keys came with other security than its beacon's: left"),
+            Failure::LinkLost => alloc::format!("the access point was not heard for {} s: the link was lost", LINK_LOST_AFTER / 1000),
         }
     }
 }
@@ -192,6 +215,12 @@ pub struct Counters {
     /// Frames dropped: a bad MIC, a replay, unprotected data while
     /// keys are installed, or not for this station.
     pub dropped: u64,
+    /// Management frame protection (k218-wifi-2): robust management
+    /// frames dropped - unprotected on a protected connection, or failing
+    /// BIP's or CCMP's check (a forged deauthentication, a replay) - and
+    /// SA Queries started to check one.
+    pub forged: u64,
+    pub sa_queries: u64,
 }
 
 /// A join asked for, waiting for its scan to end.
@@ -227,6 +256,25 @@ struct Joined {
     rx: Option<Receiver>,
     /// The group keys, by key ID.
     group: [Option<Receiver>; 4],
+    /// Management frame protection agreed (k218-wifi-2), the IGTKs by key
+    /// ID (4 and 5), and an SA Query under way.
+    pmf: bool,
+    igtk: [Option<bip::Receiver>; 2],
+    sa_query: Option<SaQuery>,
+    /// When the access point was last heard (beacon loss), and the
+    /// association comebacks taken in this join.
+    heard: u64,
+    comebacks: u8,
+}
+
+/// An SA Query the station started: its transaction ID, when, when to
+/// ask again, and the reason the unprotected frame gave.
+#[derive(Clone, Copy)]
+struct SaQuery {
+    id: u16,
+    started: u64,
+    next: u64,
+    reason: u16,
 }
 
 impl Drop for Joined {
@@ -249,13 +297,16 @@ pub struct Station {
     out: VecDeque<Out>,
     delivered: VecDeque<Vec<u8>>,
     counters: Counters,
+    /// The time of the last call that gave one (ms): for the paths that
+    /// are not given it (data, EAPOL), when the access point was heard.
+    clock_hint: u64,
 }
 
 impl Station {
     /// The station with the card's address `mac`; `nonces` gives 32
     /// random bytes a call (the system's random source).
     pub fn new(mac: Mac, nonces: fn() -> [u8; 32]) -> Station {
-        Station { mac, phase: Phase::Idle, networks: Vec::new(), wanted: None, joined: None, failure: None, scanned: false, sequence: 0, nonces, out: VecDeque::new(), delivered: VecDeque::new(), counters: Counters::default() }
+        Station { mac, phase: Phase::Idle, networks: Vec::new(), wanted: None, joined: None, failure: None, scanned: false, sequence: 0, nonces, out: VecDeque::new(), delivered: VecDeque::new(), counters: Counters::default(), clock_hint: 0 }
     }
 
     pub fn address(&self) -> Mac {
@@ -347,6 +398,14 @@ impl Station {
                 let sequence = self.next_sequence();
                 let mut frame = Header::management(subtype::DEAUTH, bssid, self.mac, bssid, sequence).to_bytes();
                 frame.extend_from_slice(&3u16.to_le_bytes());
+                // Under the pairwise key once protection is in use, or the
+                // access point would not believe it (k218-wifi-2).
+                let mut joined = joined;
+                if let (true, Some(tx)) = (joined.pmf, joined.tx.as_mut()) {
+                    if let Ok(sealed) = tx.seal(&frame) {
+                        frame = sealed;
+                    }
+                }
                 self.out.push_back(Out::Send(frame));
             }
         }
@@ -397,6 +456,7 @@ impl Station {
     /// The timers: the next channel of a scan, a request sent again, a
     /// join given up on.
     pub fn poll(&mut self, now: u64) {
+        self.clock_hint = now;
         match self.phase {
             Phase::Scanning { channel, until } if now >= until => {
                 if channel < *CHANNELS.end() {
@@ -423,7 +483,67 @@ impl Station {
                 self.associate(tries + 1, now);
             }
             Phase::Handshake { until } if now >= until => self.fail(Failure::Handshake),
+            Phase::Connected => self.watch(now),
             _ => {}
+        }
+    }
+
+    /// Connected: the SA Query under way, and beacon loss (k218-wifi-2).
+    fn watch(&mut self, now: u64) {
+        let Some(joined) = self.joined.as_mut() else { return };
+        if let Some(query) = joined.sa_query {
+            if now >= query.started + SA_QUERY_MAX {
+                // Not answered under the keys: the access point did end
+                // the connection (it has forgotten the keys: restarted).
+                return self.fail(Failure::Deauthenticated(query.reason));
+            }
+            if now >= query.next {
+                joined.sa_query = Some(SaQuery { next: now + SA_QUERY_RETRY, ..query });
+                self.send_protected(bip::ACTION, &bip::sa_query(bip::SA_QUERY_REQUEST, query.id));
+            }
+        }
+        let heard = self.joined.as_ref().map_or(now, |joined| joined.heard);
+        if now.saturating_sub(heard) >= LINK_LOST_AFTER {
+            self.fail(Failure::LinkLost);
+        }
+    }
+
+    /// Whether robust management frames are protected now: agreed, and
+    /// the keys installed.
+    pub fn is_protected(&self) -> bool {
+        self.phase == Phase::Connected && self.joined.as_ref().is_some_and(|joined| joined.pmf && joined.tx.is_some())
+    }
+
+    /// A robust management frame to the access point, under the pairwise
+    /// key.
+    fn send_protected(&mut self, subtype: u8, body: &[u8]) {
+        let Some(bssid) = self.bssid() else { return };
+        let sequence = self.next_sequence();
+        let frame = [Header::management(subtype, bssid, self.mac, bssid, sequence).to_bytes(), body.to_vec()].concat();
+        let Some(tx) = self.joined.as_mut().and_then(|joined| joined.tx.as_mut()) else { return };
+        if let Ok(sealed) = tx.seal(&frame) {
+            self.out.push_back(Out::Send(sealed));
+        }
+    }
+
+    /// An unprotected Deauthentication or Disassociation on a protected
+    /// connection: anyone could have sent it. The access point is asked,
+    /// under the keys, whether it still has the connection (11.13).
+    fn start_sa_query(&mut self, reason: u16, now: u64) {
+        let random = (self.nonces)();
+        let Some(joined) = self.joined.as_mut() else { return };
+        if joined.sa_query.is_some() {
+            return;
+        }
+        let id = u16::from_le_bytes([random[0], random[1]]);
+        joined.sa_query = Some(SaQuery { id, started: now, next: now + SA_QUERY_RETRY, reason });
+        self.counters.sa_queries += 1;
+        self.send_protected(bip::ACTION, &bip::sa_query(bip::SA_QUERY_REQUEST, id));
+    }
+
+    fn heard(&mut self, now: u64) {
+        if let Some(joined) = self.joined.as_mut() {
+            joined.heard = now;
         }
     }
 
@@ -453,7 +573,24 @@ impl Station {
             None
         };
         self.out.push_back(Out::Tune(network.channel));
-        self.joined = Some(Joined { network, akm, ours: chosen.to_element(), pmk: wanted.pmk, sae, committed: false, supplicant: None, tx: None, rx: None, group: [None, None, None, None] });
+        let pmf = chosen.pmf();
+        self.joined = Some(Joined {
+            network,
+            akm,
+            ours: chosen.to_element(),
+            pmk: wanted.pmk,
+            sae,
+            committed: false,
+            supplicant: None,
+            tx: None,
+            rx: None,
+            group: [None, None, None, None],
+            pmf,
+            igtk: [None, None],
+            sa_query: None,
+            heard: now,
+            comebacks: 0,
+        });
         self.authenticate(1, now);
     }
 
@@ -527,10 +664,10 @@ impl Station {
 
     /// A frame the radio heard. Anything that is not right is dropped.
     pub fn receive(&mut self, frame: &[u8], rx: Rx, now: u64) {
+        self.clock_hint = now;
         let Ok(header) = Header::parse(frame) else { return };
-        let body = &frame[header.length..];
         match header.control.kind() {
-            Kind::Management => self.management(&header, body, rx, now),
+            Kind::Management => self.management(&header, frame, rx, now),
             Kind::Data => self.data(&header, frame),
             _ => {}
         }
@@ -540,17 +677,66 @@ impl Station {
         self.joined.as_ref().map(|joined| joined.network.bssid)
     }
 
-    fn management(&mut self, header: &Header, body: &[u8], rx: Rx, now: u64) {
+    fn management(&mut self, header: &Header, frame: &[u8], rx: Rx, now: u64) {
+        let body = &frame[header.length..];
         let subtype = header.control.subtype();
         if matches!(subtype, subtype::BEACON | subtype::PROBE_RESPONSE) {
             if let Phase::Scanning { .. } = self.phase {
                 self.found(header, body, rx);
+            } else if self.phase == Phase::Connected && self.bssid() == Some(header.addr2) {
+                self.heard(now);
             }
             return;
         }
-        // The rest only from the network joined, and to this station.
-        if self.bssid() != Some(header.addr2) || header.addr1 != self.mac {
+        // The rest only from the network joined, to this station or (a
+        // Deauthentication, k218-wifi-2) to every station.
+        let group = header.addr1[0] & 1 != 0;
+        if self.bssid() != Some(header.addr2) || !group && header.addr1 != self.mac {
             return;
+        }
+        // Management frame protection (802.11w, k218-wifi-2): once in
+        // use, a robust frame is believed only sealed under the pairwise
+        // key (to this station) or with BIP's MIC under the IGTK (to
+        // everyone). An unprotected Deauthentication is anyone's: checked
+        // with the access point by an SA Query, never obeyed.
+        let protected = self.is_protected();
+        let opened;
+        let body = if header.control.has(flag::PROTECTED) {
+            let plain = match (protected && !group, self.joined.as_mut().and_then(|joined| joined.rx.as_mut())) {
+                (true, Some(rx)) => rx.open(frame).ok().map(|(plain, _)| plain),
+                _ => None,
+            };
+            let Some(plain) = plain else {
+                self.counters.forged += 1;
+                return;
+            };
+            opened = plain;
+            let Ok(header) = Header::parse(&opened) else { return };
+            &opened[header.length..]
+        } else if protected && bip::robust(subtype, body) {
+            if !group {
+                self.counters.forged += 1;
+                if matches!(subtype, subtype::DEAUTH | subtype::DISASSOC) {
+                    self.start_sa_query(frame::reason(body).unwrap_or(0), now);
+                }
+                return;
+            }
+            let checked = self.joined.as_mut().and_then(|joined| joined.igtk.iter_mut().flatten().find_map(|igtk| igtk.check(frame).ok()));
+            let Some(checked) = checked else {
+                self.counters.forged += 1;
+                return;
+            };
+            checked
+        } else {
+            body
+        };
+        // A group frame that is not a Deauthentication or Disassociation
+        // is not this station's business.
+        if group && !matches!(subtype, subtype::DEAUTH | subtype::DISASSOC) {
+            return;
+        }
+        if self.phase == Phase::Connected {
+            self.heard(now);
         }
         match (subtype, self.phase) {
             (subtype::AUTH, Phase::Authenticating { .. }) => {
@@ -572,6 +758,20 @@ impl Station {
             }
             (subtype::ASSOC_RESPONSE, Phase::Associating { .. }) => {
                 let Ok(response) = AssocResponse::parse(body) else { return };
+                // Not now (k218-wifi-2): the access point is checking an
+                // old association of ours with an SA Query. Asked again
+                // after the comeback time it gives (in time units),
+                // within reason, a few times.
+                let comebacks = self.joined.as_ref().map_or(COMEBACKS_MAX, |joined| joined.comebacks);
+                if response.status == REFUSED_TEMPORARILY && comebacks < COMEBACKS_MAX {
+                    let units = response.elements.get(crate::element::TIMEOUT_INTERVAL).filter(|t| t.len() == 5 && t[0] == COMEBACK).map_or(1000, |t| u32::from_le_bytes([t[1], t[2], t[3], t[4]]));
+                    let wait = (u64::from(units) * 1024 / 1000).clamp(100, 5000);
+                    if let Some(joined) = self.joined.as_mut() {
+                        joined.comebacks += 1;
+                    }
+                    self.phase = Phase::Associating { tries: 0, until: now + wait };
+                    return;
+                }
                 if response.status != 0 {
                     return self.fail(Failure::AssocRefused(response.status));
                 }
@@ -583,6 +783,18 @@ impl Station {
                 crypto::ct::wipe(&mut joined.pmk);
                 self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
             }
+            (bip::ACTION, Phase::Connected) if protected => match bip::parse_sa_query(body) {
+                // The access point checking that we are still here.
+                Some((bip::SA_QUERY_REQUEST, id)) => self.send_protected(bip::ACTION, &bip::sa_query(bip::SA_QUERY_RESPONSE, id)),
+                // It is there, with the keys: the deauthentication that
+                // started the query was forged.
+                Some((bip::SA_QUERY_RESPONSE, id)) => {
+                    if let Some(joined) = self.joined.as_mut().filter(|joined| joined.sa_query.is_some_and(|query| query.id == id)) {
+                        joined.sa_query = None;
+                    }
+                }
+                _ => {}
+            },
             (subtype::DEAUTH | subtype::DISASSOC, phase) if phase != Phase::Idle => {
                 let reason = frame::reason(body).unwrap_or(0);
                 // (A reason code, not a status: said as one.)
@@ -628,6 +840,9 @@ impl Station {
             return;
         }
         let Some(joined) = self.joined.as_mut() else { return };
+        if self.phase == Phase::Connected {
+            joined.heard = self.clock_hint;
+        }
         let plain = if control.has(flag::PROTECTED) {
             let receiver = if group {
                 let key_id = ccmp::parse_header(&frame[header.length..]).map(|(_, id)| id as usize).unwrap_or(0);
@@ -690,6 +905,10 @@ impl Station {
                 if let Ok(gtk) = <[u8; 16]>::try_from(&keys.group.key[..]) {
                     joined.group[usize::from(keys.group.id & 3)] = Some(Receiver::with_start(&gtk, keys.group.rsc));
                 }
+                if let Some(igtk) = keys.group.igtk.as_ref() {
+                    joined.igtk[usize::from(igtk.id & 1)] = Some(bip::Receiver::new(igtk));
+                }
+                joined.heard = self.clock_hint;
                 self.phase = Phase::Connected;
                 self.failure = None;
             }
@@ -698,6 +917,9 @@ impl Station {
                 let Some(joined) = self.joined.as_mut() else { return };
                 if let Ok(gtk) = <[u8; 16]>::try_from(&group.key[..]) {
                     joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
+                }
+                if let Some(igtk) = group.igtk.as_ref() {
+                    joined.igtk[usize::from(igtk.id & 1)] = Some(bip::Receiver::new(igtk));
                 }
             }
             Err(Error::Downgrade) => {

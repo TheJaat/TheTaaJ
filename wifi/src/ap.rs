@@ -78,6 +78,10 @@ pub struct Authenticator {
     ptk: Option<Ptk>,
     group: GroupKey,
     state: State,
+    /// Whether the station's element agreed to management frame
+    /// protection (MFPC, and a group management cipher): then the IGTK
+    /// goes with the group key (k218-wifi-2).
+    pmf: bool,
 }
 
 impl Drop for Authenticator {
@@ -92,7 +96,34 @@ impl Authenticator {
     /// that associated with `theirs`; `ours` is the beacon's RSN element,
     /// `anonce` random (the caller's), `group` the group key in use.
     pub fn new(akm: Akm, pmk: [u8; 32], aa: Mac, spa: Mac, ours: &[u8], theirs: &[u8], anonce: [u8; 32], group: &GroupKey) -> Authenticator {
-        Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1 }
+        let pmf = theirs
+            .get(2..)
+            .and_then(|body| crate::element::Rsn::parse(body).ok())
+            .is_some_and(|rsn| rsn.capabilities & crate::element::MFP_CAPABLE != 0 && rsn.group_management.is_some());
+        Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1, pmf }
+    }
+
+    /// Whether management frame protection was agreed with the station.
+    pub fn pmf(&self) -> bool {
+        self.pmf
+    }
+
+    /// The IGTK's last IPN, as the access point has used it since: what
+    /// the next message carrying the IGTK says (k218-wifi-2).
+    pub fn igtk_ipn(&mut self, ipn: u64) {
+        if let Some(igtk) = self.group.igtk.as_mut() {
+            igtk.ipn = ipn;
+        }
+    }
+
+    /// The group key's KDE, and the IGTK's when management frame
+    /// protection was agreed.
+    fn group_kdes(&self, group: &GroupKey) -> Vec<u8> {
+        let mut out = eapol::gtk_kde(group.id, &group.key);
+        if let (true, Some(igtk)) = (self.pmf, group.igtk.as_ref()) {
+            out.extend_from_slice(&eapol::igtk_kde(igtk.id, igtk.ipn, &igtk.key));
+        }
+        out
     }
 
     pub fn state(&self) -> State {
@@ -142,7 +173,7 @@ impl Authenticator {
         if self.state != State::Sent3 {
             return Err(Error::Unexpected);
         }
-        let data = self.wrap([&self.ours[..], &eapol::gtk_kde(self.group.id, &self.group.key)].concat())?;
+        let data = self.wrap([&self.ours[..], &self.group_kdes(&self.group)].concat())?;
         let (anonce, rsc) = (self.anonce, self.group.rsc);
         let key = self.key(info::PAIRWISE | info::ACK | info::MIC | info::INSTALL | info::SECURE | info::ENCRYPTED, anonce, rsc, data);
         self.signed(key)
@@ -155,7 +186,7 @@ impl Authenticator {
             return Err(Error::Unexpected);
         }
         self.group = group.clone();
-        let data = self.wrap(eapol::gtk_kde(group.id, &group.key))?;
+        let data = self.wrap(self.group_kdes(group))?;
         let key = self.key(info::ACK | info::MIC | info::SECURE | info::ENCRYPTED, [0; 32], group.rsc, data);
         self.state = State::GroupSent;
         self.signed(key)
@@ -248,7 +279,7 @@ mod tests {
     const STA: Mac = [2, 0, 0, 0, 0, 9];
 
     fn group() -> GroupKey {
-        GroupKey { key: alloc::vec![0x5a; 16], id: 1, rsc: 7 }
+        GroupKey { key: alloc::vec![0x5a; 16], id: 1, rsc: 7, igtk: None }
     }
 
     fn pair(akm: Akm, station_pass: &[u8]) -> (Authenticator, Supplicant) {
@@ -281,12 +312,56 @@ mod tests {
             assert_eq!(tk, keys.tk);
             assert!(ap.is_done() && sta.is_done());
             // A new group key.
-            let next = GroupKey { key: alloc::vec![0x6b; 16], id: 2, rsc: 0 };
+            let next = GroupKey { key: alloc::vec![0x6b; 16], id: 2, rsc: 0, igtk: None };
             let Station::Group(answer, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("no group key") };
             assert_eq!((got.key.as_slice(), got.id), (&[0x6b; 16][..], 2));
             assert_eq!(ap.receive(&answer), Ok(Step::GroupDone));
             assert_eq!(ap.state(), State::Done);
         }
+    }
+
+    #[test]
+    fn the_igtk_goes_with_the_group_key_once_protection_is_agreed() {
+        // k218-wifi-2: a station whose element agrees to management frame
+        // protection gets BIP's key in message 3 and in group messages,
+        // with the IPN the access point last used; one that does not, does
+        // not; and a protected station refuses a message 3 without it.
+        let protected = Rsn { capabilities: crate::element::MFP_CAPABLE, group_management: Some(crate::element::CIPHER_BIP_CMAC), ..Rsn::wpa2_psk() }.to_element();
+        let igtk = crate::bip::Igtk { key: [0x3c; 16], id: 4, ipn: 41 };
+        let mut with_igtk = group();
+        with_igtk.igtk = Some(igtk.clone());
+        let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
+        let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &with_igtk);
+        assert!(ap.pmf());
+        ap.igtk_ipn(57);
+        let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]);
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+        let Station::Install(m4, keys) = sta.receive(&m3).unwrap() else { panic!("not installed") };
+        let got = keys.group.igtk.as_ref().expect("the IGTK");
+        assert_eq!((got.key, got.id, got.ipn), ([0x3c; 16], 4, 57));
+        assert!(matches!(ap.receive(&m4), Ok(Step::Install(_))));
+        // A rekey of the IGTK alone (the GTK the same): installed.
+        let mut next = with_igtk.clone();
+        next.igtk = Some(crate::bip::Igtk { key: [0x4d; 16], id: 5, ipn: 0 });
+        let Station::Group(_, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("the new IGTK not installed") };
+        assert_eq!(got.igtk.as_ref().map(|igtk| igtk.id), Some(5));
+        // The same keys again: answered, not installed (KRACK).
+        assert!(matches!(sta.receive(&ap.group_message(&next).unwrap()).unwrap(), Station::Send(_)));
+        // No protection agreed: no IGTK sent, none asked for.
+        let (mut ap, mut sta) = pair(Akm::Psk, b"correct horse");
+        ap.group = with_igtk.clone();
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+        let Station::Install(_, keys) = sta.receive(&m3).unwrap() else { panic!() };
+        assert!(keys.group.igtk.is_none());
+        // Protection agreed, and a message 3 without the IGTK: refused.
+        let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &group());
+        let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]);
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+        assert_eq!(sta.receive(&m3).err(), Some(Error::Malformed));
+        assert!(!sta.is_done());
     }
 
     #[test]

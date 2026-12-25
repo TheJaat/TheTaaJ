@@ -418,3 +418,179 @@ fn two_networks_are_found_and_tcp_is_echoed_through_the_wpa3_one() {
     // Everything went under CCMP, nothing dropped.
     assert_eq!(station.counters().dropped, 0);
 }
+
+// Management frame protection (802.11w, k218-wifi-2): forged and
+// replayed deauthentications, the SA Query both ways, and association
+// comebacks.
+
+const REASON: u16 = 7;
+
+/// A station connected to `security`'s access point (management frame
+/// protection as that security has it, or `pmf` if given).
+fn connected(security: sim::Security, pmf: Option<sim::Pmf>) -> (Station, SimRadio) {
+    let mut ap = AccessPoint::with_security(SSID, PASSPHRASE, security, 6, BSSID, random).unwrap();
+    if let Some(pmf) = pmf {
+        ap = ap.with_pmf(pmf);
+    }
+    let (mut station, mut radio) = (Station::new(STA, random), SimRadio::new(STA, ap, clock));
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected(), "{:?}", station.failure());
+    run_for(&mut station, &mut radio, 50);
+    (station, radio)
+}
+
+#[test]
+fn a_forged_deauthentication_is_ignored_with_protection_and_obeyed_without() {
+    // WPA3: protection required and agreed.
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    assert!(radio.access_point().is_protected(STA));
+    // Someone sends a deauthentication in the access point's name, to the
+    // station and to everyone: not believed. The station asks the access
+    // point (an SA Query under the keys); it answers; the connection stays.
+    radio.access_point_mut(0).forge_deauth(STA, REASON);
+    radio.access_point_mut(0).forge_deauth([0xff; 6], REASON);
+    run_for(&mut station, &mut radio, 2 * crate::station::SA_QUERY_MAX);
+    assert!(station.is_connected() && radio.access_point().is_connected(STA));
+    let counters = station.counters();
+    assert_eq!((counters.forged, counters.sa_queries), (2, 1));
+    assert_eq!(radio.access_point().counters().sa_answered, 1);
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // Again later: another query.
+    radio.access_point_mut(0).forge_deauth(STA, REASON);
+    run_for(&mut station, &mut radio, 300);
+    assert_eq!((station.counters().sa_queries, station.is_connected()), (2, true));
+
+    // WPA2 without protection: the same frame ends the connection - all a
+    // station without 802.11w can do.
+    let (mut station, mut radio) = connected(sim::Security::Wpa2, None);
+    assert!(!radio.access_point().is_protected(STA));
+    radio.access_point_mut(0).forge_deauth(STA, REASON);
+    run_for(&mut station, &mut radio, 50);
+    assert_eq!(station.failure(), Some(Failure::Deauthenticated(REASON)));
+    // And one to everyone, too.
+    let (mut station, mut radio) = connected(sim::Security::Wpa2, None);
+    radio.access_point_mut(0).forge_deauth([0xff; 6], REASON);
+    run_for(&mut station, &mut radio, 50);
+    assert_eq!(station.failure(), Some(Failure::Deauthenticated(REASON)));
+
+    // WPA2 with protection offered (PMF capable): agreed, and the forged
+    // frame ignored there too.
+    let (mut station, mut radio) = connected(sim::Security::Wpa2, Some(sim::Pmf::Capable));
+    assert!(radio.access_point().is_protected(STA));
+    radio.access_point_mut(0).forge_deauth(STA, REASON);
+    run_for(&mut station, &mut radio, 2 * crate::station::SA_QUERY_MAX);
+    assert!(station.is_connected());
+}
+
+#[test]
+fn a_protected_broadcast_deauthentication_is_obeyed_once_and_its_replay_is_not() {
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    radio.record = true;
+    // The access point stops: everyone sent away, under BIP. Believed.
+    radio.access_point_mut(0).deauthenticate_all(3);
+    run_for(&mut station, &mut radio, 50);
+    assert_eq!(station.failure(), Some(Failure::Deauthenticated(3)));
+    let captured = radio.recorded.iter().find(|frame| frame[0] == 0xc0 && frame[4] == 0xff).cloned().expect("the broadcast deauthentication");
+    assert_eq!(&captured[captured.len() - 18..captured.len() - 16], &[crate::bip::MME, 16]);
+    radio.record = false;
+    // Joined again: the IGTK's IPN came in message 3, past the captured
+    // frame's - sent again by someone, it is a replay, and ignored.
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected());
+    let forged = station.counters().forged;
+    radio.inject(captured.clone());
+    run_for(&mut station, &mut radio, 50);
+    assert!(station.is_connected());
+    assert_eq!(station.counters().forged, forged + 1);
+    // Changed (another reason): its MIC fails.
+    let mut changed = captured;
+    changed[24] ^= 1;
+    radio.inject(changed);
+    run_for(&mut station, &mut radio, 50);
+    assert_eq!((station.is_connected(), station.counters().forged), (true, forged + 2));
+    // An unprotected one to everyone: no SA Query for a group frame, no
+    // effect.
+    radio.access_point_mut(0).forge_deauth([0xff; 6], 1);
+    run_for(&mut station, &mut radio, 50);
+    assert_eq!((station.is_connected(), station.counters().sa_queries), (true, 0));
+}
+
+#[test]
+fn an_unanswered_sa_query_ends_the_connection() {
+    // The access point restarts and forgets the station and its keys;
+    // the station's frames make it say so, unprotected (it has no keys).
+    // The station asks, under keys the access point no longer has: no
+    // answer in SA_QUERY_MAX, and the connection is taken as ended.
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    radio.access_point_mut(0).forget(STA);
+    radio.access_point_mut(0).forge_deauth(STA, REASON);
+    run_for(&mut station, &mut radio, crate::station::SA_QUERY_MAX - 100);
+    assert!(station.is_connected(), "still asking");
+    run_for(&mut station, &mut radio, 200);
+    assert_eq!(station.failure(), Some(Failure::Deauthenticated(REASON)));
+    assert_eq!(station.counters().sa_queries, 1);
+    // And it can join again at once: the access point has room.
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected() && radio.access_point().is_protected(STA));
+}
+
+#[test]
+fn a_station_back_after_a_lost_link_waits_for_the_access_points_sa_query() {
+    // WPA2 with protection: the access point still holds the station when
+    // the link comes back; a new authentication in its name makes it ask
+    // the old association (no answer: the station dropped its keys), and
+    // association is refused for now (30) with a comeback time - which the
+    // station waits, then joins.
+    let (mut station, mut radio) = connected(sim::Security::Wpa2, Some(sim::Pmf::Capable));
+    let away = clock() + crate::station::LINK_LOST_AFTER + 500;
+    radio.silence(0, away);
+    run_for(&mut station, &mut radio, crate::station::LINK_LOST_AFTER + 100);
+    assert_eq!(station.failure(), Some(Failure::LinkLost));
+    assert!(radio.access_point().is_connected(STA), "the access point still holds it");
+    run_for(&mut station, &mut radio, 500);
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected(), "{:?}", station.failure());
+    let counters = radio.access_point().counters();
+    assert_eq!((counters.comebacks >= 1, counters.sa_timed_out), (true, 1));
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+
+    // WPA3: SAE's commit waits out the query (dropped meanwhile, sent
+    // again by the station's timer).
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    radio.silence(0, clock() + crate::station::LINK_LOST_AFTER + 500);
+    run_for(&mut station, &mut radio, crate::station::LINK_LOST_AFTER + 600);
+    assert_eq!(station.failure(), Some(Failure::LinkLost));
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected(), "{:?}", station.failure());
+    assert_eq!(radio.access_point().counters().sa_timed_out, 1);
+}
+
+#[test]
+fn protection_is_required_where_the_network_requires_it() {
+    // An access point requiring protection refuses a station that does
+    // not offer it (31); WPA3 joined by this station always has it.
+    let mut ap = AccessPoint::with_security(SSID, PASSPHRASE, sim::Security::Wpa2, 6, BSSID, random).unwrap().with_pmf(sim::Pmf::Required);
+    ap.receive(&crate::frame::open_auth_request(STA, BSSID, 1), 0);
+    while ap.take_air().is_some() {}
+    let plain = crate::element::Rsn::wpa2_psk().to_element();
+    ap.receive(&crate::frame::assoc_request(STA, BSSID, SSID, &crate::station::RATES, &plain, 2).unwrap(), 0);
+    let answer = core::iter::from_fn(|| ap.take_air()).find(|frame| frame[0] == 0x10).unwrap();
+    assert_eq!(&answer[26..28], &sim::ROBUST_POLICY_VIOLATION.to_le_bytes());
+    // This station joins it, protected.
+    let ap = AccessPoint::with_security(SSID, PASSPHRASE, sim::Security::Wpa2, 6, BSSID, random).unwrap().with_pmf(sim::Pmf::Required);
+    let (mut station, mut radio) = (Station::new(STA, random), SimRadio::new(STA, ap, clock));
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected() && radio.access_point().is_protected(STA));
+    // Leaving, its deauthentication goes sealed, and the access point
+    // believes it.
+    station.leave();
+    run_for(&mut station, &mut radio, 50);
+    assert!(!radio.access_point().is_connected(STA));
+    assert_eq!(radio.access_point().counters().unprotected_dropped, 0);
+}
