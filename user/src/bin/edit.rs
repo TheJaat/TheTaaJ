@@ -949,7 +949,7 @@ fn run(edit: &mut Edit, bounds: Rect, theme: Theme) -> i64 {
                 let name = String::from(name);
                 edit.file_chosen(status, &name);
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Fullscreen(_) => {}
         }
         // The screen reader (K127): the line moved to, the character
         // typed or moved over. Not while a dialog or a menu has the keys.

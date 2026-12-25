@@ -581,12 +581,18 @@ fn no_swap(words: &[&str], said: &mut bool) -> Result<(), &'static str> {
 pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut uses = Vec::new();
     let mut swap_said = false;
+    let mut full_said = false;
     for (line, words) in lines(text) {
         match words[..] {
             ["uses", name] => uses.push((name, name)),
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
+            // k125-lock-1: its windows may cover the screen when it asks
+            // (`fullscreen`, below) - once, and nothing after the word.
+            ["fullscreen"] if !full_said => full_said = true,
+            ["fullscreen"] => return Err(Error { line, what: "a second fullscreen line" }),
+            ["fullscreen", ..] => return Err(Error { line, what: "fullscreen, alone" }),
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
     }
@@ -599,6 +605,15 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
 /// so a developer's signed list (devsign, K106) need not name it.
 pub fn swaps(text: &str) -> bool {
     !lines(text).any(|(_, words)| words.first() == Some(&"swap"))
+}
+
+/// Whether a program whose manifest is `text` may make its windows
+/// cover the whole screen when it asks (K125, k125-lock-1): its manifest
+/// says `fullscreen`. Not a name: whoever starts it tells the display,
+/// with the program's own door (`gui::protocol::PROGRAM`). Without it,
+/// only the user's Super+F makes its window full screen.
+pub fn fullscreen(text: &str) -> bool {
+    lines(text).any(|(_, words)| words[..] == ["fullscreen"])
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

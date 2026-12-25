@@ -47,12 +47,18 @@ pub fn log_line(name: &str, value: &str) -> String {
 ///   administrators log in over SSH when `yes` (logind reads it); any
 ///   later setting of the SSH server's goes under `ssh.` too.
 ///
+/// - `desktop.window-limit` (K125, k125-lock-1): how many windows one
+///   program may have open. Raised, a program opening windows in a loop
+///   takes more of the display's room; the terminal and the display hold
+///   settings.change, and a program asking for it in its manifest would
+///   be given it - none of them may loosen a limit kept on programs.
+///
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
-/// rest - every name in use besides `ssh.admins` (terminal.*, desktop.*,
+/// rest - every name in use besides those (terminal.*, desktop.*,
 /// audio.volume, speech.*, power.*, test.*) - says how the machine looks,
 /// sounds or behaves for whoever is at it, and stays on settings.change.
-pub const GUARDED_PREFIXES: &[&str] = &["ssh."];
+pub const GUARDED_PREFIXES: &[&str] = &["ssh.", "desktop.window-limit"];
 
 /// Whether a change to `name` is taken only on "settings.admin"
 /// (GUARDED_PREFIXES).

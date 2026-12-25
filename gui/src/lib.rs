@@ -20,7 +20,10 @@
 //! - `widgets`: the toolkit (K118) - layout, a text field, a list and its
 //!   scroll bar, a form that moves the focus, a dialog.
 //! - `trusted`: the key that always reaches the system, and the screen
-//!   lock (K125).
+//!   lock (K125) - its passphrase the session's user's, checked by the
+//!   log-in (k125-lock-1).
+//! - `limits`: how many windows a program may open, and whether it may
+//!   cover the screen (K125, k125-lock-1).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
 //!   and the keys that change them - for the editor.
 //!
@@ -43,6 +46,7 @@ pub mod escape;
 pub mod gesture;
 pub mod glyphs;
 pub mod launcher;
+pub mod limits;
 pub mod idle;
 pub mod ime_credit;
 pub mod protocol;

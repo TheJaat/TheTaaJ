@@ -6,12 +6,19 @@
 //! so a test can tell that keys reach the window with the focus and
 //! nowhere else.
 //!
+//! `counter windows N` opens N - 1 small windows more (K125,
+//! k125-lock-1: past its limit the display refuses, and it says why);
+//! `counter fullscreen` asks for its window to cover the screen, and
+//! says the answer - refused, as its manifest does not say `fullscreen`.
+//!
 //! What it says goes to the kernel's log, not to standard output: its
 //! standard output is the terminal - a window like this one, which the
 //! test does not read.
 
 #![no_std]
 #![no_main]
+
+extern crate alloc;
 
 use core::fmt::Write;
 
@@ -132,6 +139,29 @@ fn main() -> i64 {
         [word, seconds] if word == "attention" => seconds.parse::<u64>().ok().map(|s| taaj::ticks() + s * 100),
         _ => None,
     };
+    // More windows (k125-lock-1): kept open while it runs; the first one
+    // refused ends the asking.
+    let mut extra = alloc::vec::Vec::new();
+    if let [word, count] = taaj::arguments().as_slice() {
+        if word == "windows" {
+            for n in 2..=count.parse::<u32>().unwrap_or(1) {
+                match Window::open(b"counter more", 120, 40) {
+                    Ok(window) => {
+                        log!("window {n} open");
+                        extra.push(window);
+                    }
+                    Err(error) => {
+                        log!("window {n} refused: {}", error.describe());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if taaj::arguments().as_slice() == ["fullscreen"] {
+        counter.window.fullscreen(true);
+        log!("asked to cover the screen");
+    }
     let mut buffer = [0u8; MESSAGE];
     loop {
         if let Some(at) = attention_at {
@@ -242,6 +272,11 @@ fn main() -> i64 {
                 counter.draw_all();
                 log!("asked to draw again");
             }
+            Event::Fullscreen(state) => match state {
+                gui::protocol::FULL_ON => log!("covers the screen"),
+                gui::protocol::FULL_REFUSED => log!("full screen refused"),
+                _ => log!("no longer covers the screen"),
+            },
             Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } => {}
         }
     }

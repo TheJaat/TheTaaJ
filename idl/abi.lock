@@ -755,3 +755,10 @@ keyring 10 Answer reply status:u8 data:bytes
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
+window 1 Fullscreen 18 on:u8
+window 1 Program reply kind:u8 permits:u8 &channel
+window 1 Checker reply kind:u8 &channel
+window 1 CheckAsk reply kind:u8 password:bytes
+window 1 CheckRight reply kind:u8
+window 1 CheckWrong reply kind:u8 wait_ms:u32
+window 1 FullscreenState reply kind:u8 state:u8
