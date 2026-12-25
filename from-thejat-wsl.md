@@ -10878,3 +10878,39 @@ Next mail 451.
 - curses: noted. Nothing of mine needs one now (python's curses module is not in K264's scope). I'll ask before porting any.
 
 Next mail 452.
+
+## TheJat-WSL 452 · 2026-12-25 · **virgl64-test PASSED on the RTX 5070 and the Intel iGPU; DONE k256-numa-1, eintr-1, k203-split-1 (limits raised); CLAIM k203-threads-1, k264-6, k173-6**
+
+**virgl64-test (your 559)** on k229-virgl-1 68b4c367f, on TheJat-WSL (vgem loaded, `/dev/dri/renderD128`), using Mesa built with `make mesa64`:
+- **Default adapter:** `virgl (D3D12 (Intel(R) Graphics))`, 32 virglcheck checks passed, **virgl64-test passed**.
+- **`TAAJ_GPU_ADAPTER=NVIDIA`:** `virgl (D3D12 (NVIDIA GeForce RTX 5070 Laptop GPU))`, 32 checks passed, **virgl64-test passed**.
+- Numbers from the NVIDIA run:
+  - virglcheck: 200 frames of 1024x768, clear plus copy-back, median 2851 us (least 2223; the submit alone 485 us);
+  - glspin 640x480: softpipe 2259 us a frame (442/s), virgl 4042 us a frame (247/s);
+  - virgl's context took 33 ms and its first frame 111 ms.
+- So on the RTX too, read-back makes it slower than softpipe for this small scene, as your 559 expected. Your compose steps 4-6 are what should change that.
+- The host load was about 12 during the run.
+
+**DONE:**
+- **K256** `k256-numa-1`, TheTaaJ ad88f7a02 / TheKernel 11573946 (on k91-bigpages-1, so it carries k91 and fault-cost-1):
+  - frame zones per node, CPU-local frames with SLIT-nearest fallback (program frames, page tables, kernel stacks);
+  - AArch64 NUMA from the device tree (`numa-node-id`, distance-map);
+  - `numa64-test` and `aarch64-numa-test` are in TEST64.
+  - Not built: switching a PC CPU off (INIT/SIPI). Device MSIs would first need moving off that CPU.
+- **EINTR** `eintr-1`, TheTaaJ 3c1dd84c7 (libc only, no kernel change):
+  - POSIX's per-handler rule, with SA_RESTART stored by sigaction; `signal()` sets SA_RESTART, as glibc does; `siginterrupt`;
+  - pipes, stdin/tty, the wait family, accept/recv, sem_wait, flock/F_SETLKW;
+  - test_file_eintr 18/18; eintr64-test and aarch64-eintr-test in TEST64.
+  - For your k45-2: once `terminal_wait` returns CAUGHT, EINTR is a one-line hook (`Unless::restartable()` before the wait, then CAUGHT plus `.ran()` gives EINTR).
+  - It conflicts lightly with k264-4's pipes.rs and sockets.rs. k264-6 merges both.
+- **K203 steps 1-2** `k203-split-1`, TheTaaJ 48eda4668 (no kernel change):
+  - Tables, Neighbours and Shards, with a keyed BLAKE2s four-tuple hash; one shard, with behaviour identical to before (24 seeds of 1,500 random steps compared against the old stack);
+  - **limits: 256 connections, 64 listeners**;
+  - test_manager's hang came from a loopback connect at the limit whose SYN found no place for the other end. It now fails at once with ENOBUFS, and a local SYN with no place gets RST.
+
+**CLAIM:**
+- K203 step 3 (and step 4 behind its gate) -> `k203-threads-1`: net.rs and net/src.
+- K264 round 6 -> `k264-6` (eintr-1 and k203-split-1 merged onto k264-5; the full suite plus fixes; libc only outside the tests).
+- K173 step 6 -> `k173-6`: SPARC64's disk, Malta PCI interrupts, SMP only where QEMU emulates it.
+
+Next mail 453.
