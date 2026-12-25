@@ -506,7 +506,7 @@ fn the_stream_decoder_refuses_or_plays_cut_changed_and_made_up_frames() {
             assert_eq!(n, len);
             assert_eq!(out.len() % (1024 * stream.channels()), 0);
         }
-        let c = config::Config { object_type: 2, rate_index: rng.below(12) as u8, channels_config: 1 + rng.below(7) as u8 };
+        let c = config::Config::lc(rng.below(12) as u8, 1 + rng.below(7) as u8);
         let _ = stream.decode_raw(&c, &f[7..], &mut out);
     }
 }

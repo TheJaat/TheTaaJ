@@ -20,6 +20,9 @@
 //! `mp4` (m4a-1: the first audio track's AudioSpecificConfig and the
 //! place of each sample, fed to `Stream::decode_raw`).
 //!
+//! **HE-AAC** (m8-small-1): spectral band replication and parametric
+//! stereo (`sbr`, `sbr::ps`) on top of the core - see `Stream`.
+//!
 //! # Where it comes from
 //!
 //! Written here from the syntax and decoding process of ISO/IEC 14496-3
@@ -51,6 +54,7 @@ pub mod huffman;
 pub mod ics;
 mod maths;
 pub mod mp4;
+pub mod sbr;
 pub mod tables;
 pub mod tools;
 
@@ -183,14 +187,39 @@ pub fn channels(config: u8) -> usize {
 /// with fewer leaves the rest silent, one with more has the extra
 /// dropped. A change of rate or configuration starts the memories
 /// afresh (a new stream glued on).
+///
+/// **HE-AAC** (m8-small-1): when the config signals SBR, or the first
+/// frame carries SBR payloads (implicit signalling, as every ADTS file
+/// and many MP4 files do), every channel element goes through SBR
+/// (`sbr`), and a raw data block gives 2048 samples a channel at twice
+/// the core's rate. A mono stream whose first frame has parametric
+/// stereo (HE-AAC v2), or whose config signals it, comes out as two
+/// channels. Whether SBR is used is settled by the first frame, so the
+/// rate never changes under a player.
 pub struct Stream {
     decoder: Decoder,
     filterbank: filterbank::Filterbank,
     memory: Vec<Memory>,
     noise: tools::Noise,
     rate_index: u8,
+    /// The channel configuration's count (the core's), and the count
+    /// that comes out (two for a mono core with PS).
+    core: usize,
     channels: usize,
+    /// Whether the first frame has been seen (SBR and PS settled).
+    settled: bool,
+    sbr: Option<SbrState>,
+    shared: Option<Box<sbr::Shared>>,
     samples: Box<[f32; 1024]>,
+}
+
+/// The SBR of each channel element, by its place in the block.
+struct SbrState {
+    elements: Vec<sbr::Sbr>,
+    /// The mono core's output is two channels (PS).
+    stereo: bool,
+    /// No block decoded yet (PS in it may still make two channels).
+    fresh: bool,
 }
 
 impl Default for Stream {
@@ -207,29 +236,49 @@ impl Stream {
             memory: Vec::new(),
             noise: tools::Noise(0x1F2E_3D4C),
             rate_index: 0,
+            core: 0,
             channels: 0,
+            settled: false,
+            sbr: None,
+            shared: None,
             samples: Box::new([0.0; 1024]),
         }
     }
 
     /// The rate in Hz and the channel count of the last frame decoded
-    /// (0 channels before the first).
+    /// (0 channels before the first) - with SBR, twice the core's rate.
     pub fn rate(&self) -> u32 {
-        tables::RATES.get(usize::from(self.rate_index)).copied().unwrap_or(0)
+        let core = tables::RATES.get(usize::from(self.rate_index)).copied().unwrap_or(0);
+        if self.sbr.is_some() {
+            2 * core
+        } else {
+            core
+        }
     }
 
     pub fn channels(&self) -> usize {
         self.channels
     }
 
+    /// Whether SBR is in use (HE-AAC), and parametric stereo.
+    pub fn sbr(&self) -> bool {
+        self.sbr.is_some()
+    }
+
+    pub fn ps(&self) -> bool {
+        self.sbr.as_ref().is_some_and(|s| s.stereo)
+    }
+
     /// The ADTS frame at the start of `data`: its samples appended to
-    /// `out`, interleaved, 1024 a channel per raw data block. Returns the
-    /// frame's length in bytes (where the next one starts). On an error
-    /// nothing is appended and the memories are as before.
+    /// `out`, interleaved, 1024 a channel per raw data block (2048 with
+    /// SBR). Returns the frame's length in bytes (where the next one
+    /// starts). On an error nothing is appended and the memories are as
+    /// before.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<i16>) -> Result<usize, Error> {
         let frame = self.decoder.frame(data)?;
         let length = frame.header.frame_length;
-        self.start(frame.header.rate_index, channels(frame.header.channels_config));
+        let found = frame.blocks.iter().flatten().any(|e| matches!(e, Element::Sbr { .. }));
+        self.start(frame.header.rate_index, channels(frame.header.channels_config), found, false);
         for block in frame.blocks {
             self.block(block, out)?;
         }
@@ -244,56 +293,187 @@ impl Stream {
         if count == 0 {
             return Err(Error::Unsupported("channels laid out by a program config element"));
         }
-        self.start(config.rate_index, count);
+        let found = config.sbr || block.iter().any(|e| matches!(e, Element::Sbr { .. }));
+        self.start(config.rate_index, count, found, config.ps);
         self.block(block, out)
     }
 
-    fn start(&mut self, rate_index: u8, channels: usize) {
-        if rate_index != self.rate_index || channels != self.channels {
+    /// A new rate or layout starts afresh; the first frame settles SBR
+    /// (`sbr`: SBR signalled or found) and an explicitly signalled PS.
+    fn start(&mut self, rate_index: u8, channels: usize, sbr: bool, ps: bool) {
+        if rate_index != self.rate_index || channels != self.core || !self.settled {
             self.rate_index = rate_index;
+            self.core = channels;
             self.channels = channels;
             self.memory = (0..channels).map(|_| Memory { overlap: Box::new([0.0; 1024]), shape: filterbank::SINE }).collect();
+            // SBR's output rates are those of its tables: a core of 8 to
+            // 48 kHz.
+            let core = tables::RATES.get(usize::from(rate_index)).copied().unwrap_or(0);
+            self.sbr = if sbr && (8000..=48000).contains(&core) {
+                if self.shared.is_none() {
+                    self.shared = Some(Box::new(sbr::Shared::new()));
+                }
+                Some(SbrState { elements: Vec::new(), stereo: ps && channels == 1, fresh: true })
+            } else {
+                None
+            };
+            if self.sbr.as_ref().is_some_and(|s| s.stereo) {
+                self.channels = 2;
+            }
+            self.settled = true;
         }
     }
 
     fn block(&mut self, block: Vec<Element>, out: &mut Vec<i16>) -> Result<(), Error> {
         let (long, short) = tables::bands(usize::from(self.rate_index)).ok_or(Error::Malformed("a reserved sampling rate index"))?;
         let bands = Bands { long, short };
+        if self.sbr.is_some() {
+            return self.block_sbr(&bands, block, out);
+        }
         let first = out.len();
         out.resize(first + 1024 * self.channels, 0);
         let frame = &mut out[first..];
         let mut slot = 0;
+        let stride = self.channels;
+        let mut put = |samples: &[f32; 1024], slot: usize| {
+            if slot < stride {
+                for (i, &v) in samples.iter().enumerate() {
+                    frame[i * stride + slot] = to_i16(v);
+                }
+            }
+        };
         for element in block {
             match element {
                 Element::Single { mut channel, .. } | Element::Lfe { mut channel, .. } => {
                     tools::noise(&bands, &mut channel, None, &mut self.noise);
-                    self.finish(&bands, &mut channel, slot, frame);
+                    if self.finish(&bands, &mut channel, slot) {
+                        put(&self.samples, slot);
+                    }
                     slot += 1;
                 }
                 Element::Pair { mid_side, mut left, mut right, .. } => {
                     tools::noise(&bands, &mut left, Some((&mut right, &mid_side)), &mut self.noise);
                     tools::mid_side(&bands, &mid_side, &mut left, &mut right);
                     tools::intensity(&bands, &mid_side, &left, &mut right);
-                    self.finish(&bands, &mut left, slot, frame);
-                    self.finish(&bands, &mut right, slot + 1, frame);
+                    if self.finish(&bands, &mut left, slot) {
+                        put(&self.samples, slot);
+                    }
+                    if self.finish(&bands, &mut right, slot + 1) {
+                        put(&self.samples, slot + 1);
+                    }
                     slot += 2;
                 }
+                Element::Sbr { .. } => {}
             }
         }
         Ok(())
     }
 
-    /// TNS and the filterbank for one channel, into its slot of the
-    /// interleaved frame (dropped past the configuration's channels).
-    fn finish(&mut self, bands: &Bands, channel: &mut Channel, slot: usize, frame: &mut [i16]) {
-        let Some(memory) = self.memory.get_mut(slot) else { return };
+    /// A block through SBR: each channel element's SBR payload read
+    /// first (the first block settles PS), then its core samples made
+    /// and doubled.
+    fn block_sbr(&mut self, bands: &Bands, block: Vec<Element>, out: &mut Vec<i16>) -> Result<(), Error> {
+        let shared = self.shared.as_deref().expect("made with the SBR state");
+        let state = self.sbr.as_mut().expect("checked by the caller");
+        let mono = self.core == 1;
+        // The channel elements' places, and SBR's payloads read into
+        // them. Only the elements within the configuration's channels
+        // get SBR (the rest are dropped, as without it).
+        let rate = 2 * tables::RATES.get(usize::from(self.rate_index)).copied().unwrap_or(0);
+        let (mut place, mut slot) = (0usize, 0usize);
+        let mut last: Option<usize> = None;
+        for element in &block {
+            match element {
+                Element::Single { .. } | Element::Lfe { .. } | Element::Pair { .. } => {
+                    let pair = matches!(element, Element::Pair { .. });
+                    last = None;
+                    if slot < self.core {
+                        if state.elements.len() <= place {
+                            state.elements.push(sbr::Sbr::new(rate, pair, mono));
+                        } else if state.elements[place].pair() != pair {
+                            state.elements[place] = sbr::Sbr::new(rate, pair, mono);
+                        }
+                        last = Some(place);
+                        place += 1;
+                    }
+                    slot += if pair { 2 } else { 1 };
+                }
+                Element::Sbr { crc, data } => {
+                    if let Some(at) = last.take() {
+                        state.elements[at].read(shared, data, *crc);
+                    }
+                }
+            }
+        }
+        if state.fresh && mono && !state.stereo && state.elements.first().is_some_and(|e| e.ps.started()) {
+            // PS in the first block: two channels from the start.
+            state.stereo = true;
+            self.channels = 2;
+        }
+        state.fresh = false;
+        let stride = self.channels;
+        let first = out.len();
+        out.resize(first + 2048 * stride, 0);
+        let frame = &mut out[first..];
+        let mut core = [alloc::vec![0.0f32; 1024], alloc::vec![0.0f32; 1024]];
+        let mut doubled = [alloc::vec![0.0f32; 2048], alloc::vec![0.0f32; 2048]];
+        let (mut slot, mut core_slot, mut place) = (0, 0, 0);
+        for element in block {
+            let pair = matches!(element, Element::Pair { .. });
+            if matches!(element, Element::Sbr { .. }) {
+                continue;
+            }
+            if core_slot >= self.core {
+                break;
+            }
+            core_slot += if pair { 2 } else { 1 };
+            let count = match element {
+                Element::Single { mut channel, .. } | Element::Lfe { mut channel, .. } => {
+                    tools::noise(bands, &mut channel, None, &mut self.noise);
+                    self.finish(bands, &mut channel, core_slot - 1);
+                    core[0].copy_from_slice(&self.samples[..]);
+                    1
+                }
+                Element::Pair { mid_side, mut left, mut right, .. } => {
+                    tools::noise(bands, &mut left, Some((&mut right, &mid_side)), &mut self.noise);
+                    tools::mid_side(bands, &mid_side, &mut left, &mut right);
+                    tools::intensity(bands, &mid_side, &left, &mut right);
+                    self.finish(bands, &mut left, core_slot - 2);
+                    core[0].copy_from_slice(&self.samples[..]);
+                    self.finish(bands, &mut right, core_slot - 1);
+                    core[1].copy_from_slice(&self.samples[..]);
+                    2
+                }
+                Element::Sbr { .. } => continue,
+            };
+            let state = self.sbr.as_mut().expect("checked by the caller");
+            let shared = self.shared.as_deref().expect("made with the SBR state");
+            let stereo = count == 1 && state.stereo;
+            let [d0, d1] = &mut doubled;
+            state.elements[place].apply(shared, [&core[0], &core[1]], [d0, d1], stereo);
+            let made = if stereo { 2 } else { count };
+            for (c, samples) in doubled.iter().enumerate().take(made) {
+                if slot + c < stride {
+                    for (i, &v) in samples.iter().enumerate() {
+                        frame[i * stride + slot + c] = to_i16(v);
+                    }
+                }
+            }
+            slot += made;
+            place += 1;
+        }
+        Ok(())
+    }
+
+    /// TNS and the filterbank for one channel into `samples`, with the
+    /// memory of its slot (false, and nothing made, past the
+    /// configuration's channels).
+    fn finish(&mut self, bands: &Bands, channel: &mut Channel, slot: usize) -> bool {
+        let Some(memory) = self.memory.get_mut(slot) else { return false };
         tools::tns(bands, self.rate_index, channel);
         self.filterbank.frame(&channel.info, memory.shape, &channel.coefficients, &mut memory.overlap, &mut self.samples);
         memory.shape = channel.info.window_shape;
-        let stride = self.channels;
-        for (i, &v) in self.samples.iter().enumerate() {
-            frame[i * stride + slot] = to_i16(v);
-        }
+        true
     }
 }
 

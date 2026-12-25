@@ -2,7 +2,7 @@
 name = "aac"
 version = "0.1.0"
 edition = "2021"
-description = "AAC-LC (K238): ADTS frames and AudioSpecificConfig read, raw data blocks to dequantized spectral coefficients (step 1), then noise substitution, mid/side and intensity stereo, TNS, the inverse MDCT with sine and KBD windows and overlap-add to 16-bit samples (step 2), no_std - host-tested and built to be fuzzed"
+description = "AAC-LC (K238): ADTS frames and AudioSpecificConfig read, raw data blocks to dequantized spectral coefficients (step 1), then noise substitution, mid/side and intensity stereo, TNS, the inverse MDCT with sine and KBD windows and overlap-add to 16-bit samples (step 2), then HE-AAC: SBR and PS (m8-small-1), no_std - host-tested and built to be fuzzed"
 publish = false
 
 [dependencies]

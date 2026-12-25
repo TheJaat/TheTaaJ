@@ -12,16 +12,16 @@ use std::vec::Vec;
 
 // ---- making frames ---------------------------------------------------
 
-struct Writer {
-    bytes: Vec<u8>,
+pub(crate) struct Writer {
+    pub(crate) bytes: Vec<u8>,
     bits: usize,
 }
 
 impl Writer {
-    fn new() -> Writer {
+    pub(crate) fn new() -> Writer {
         Writer { bytes: Vec::new(), bits: 0 }
     }
-    fn put(&mut self, value: u32, n: u32) {
+    pub(crate) fn put(&mut self, value: u32, n: u32) {
         for i in (0..n).rev() {
             if self.bits.is_multiple_of(8) {
                 self.bytes.push(0);
@@ -36,7 +36,7 @@ impl Writer {
         let (code, length) = table[index];
         self.put(code, u32::from(length));
     }
-    fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         while !self.bits.is_multiple_of(8) {
             self.put(0, 1);
         }
@@ -249,7 +249,7 @@ fn the_channel(f: &crate::Frame) -> &Channel {
     }
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -257,7 +257,7 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -397,9 +397,12 @@ fn the_first_frame_is_found_after_junk() {
 #[test]
 fn an_audio_specific_config_is_read() {
     // AAC-LC, 44.1 kHz, stereo: 00010 0100 0010 0 0 0.
-    assert_eq!(config::read(&[0x12, 0x10]), Ok(config::Config { object_type: 2, rate_index: 4, channels_config: 2 }));
-    // HE-AAC (5): refused, saying why.
-    assert!(matches!(config::read(&[0x2B, 0x92, 0x08, 0x00]), Err(Error::Unsupported(_))));
+    assert_eq!(config::read(&[0x12, 0x10]), Ok(config::Config::lc(4, 2)));
+    // HE-AAC (5): 22.05 kHz stereo, the output at 44.1 kHz, the core
+    // AAC-LC (sbr::tests has more).
+    assert_eq!(config::read(&[0x2B, 0x92, 0x08, 0x00]), Ok(config::Config { object_type: 2, rate_index: 7, channels_config: 2, sbr: true, ps: false }));
+    // HE-AAC whose core is itself HE-AAC: malformed.
+    assert_eq!(config::read(&[0x2B, 0x92, 0x14, 0x00]), Err(Error::Malformed("SBR signalled as its own core")));
     // 960-sample frames.
     assert!(matches!(config::read(&[0x12, 0x14]), Err(Error::Unsupported(_))));
     // An escaped object type (31 + 6 bits: 32 + 0 = 32, layer 1).
@@ -706,7 +709,7 @@ fn made_up_frames_are_refused_or_read_never_a_panic() {
             f[..7].copy_from_slice(&h);
         }
         let _ = d.frame(&f);
-        let c = config::Config { object_type: 2, rate_index: rng.below(12) as u8, channels_config: 2 };
+        let c = config::Config::lc(rng.below(12) as u8, 2);
         let _ = d.raw_block(&c, &f);
     }
 }
