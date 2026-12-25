@@ -600,10 +600,12 @@ impl Plan {
     /// PAIRS_MOST: only with MSI-X (`msix` - a line per queue) and with
     /// a card that sees the caches (`sync_queues` syncs one DMA memory).
     /// Each further pair's memory and the control queue's asked of the
-    /// device; fewer pairs if it gives less, one if none.
-    fn make(handle: Handle, first: Area, offered: u32, max_pairs: u16, msix: bool) -> Plan {
+    /// device; fewer pairs if it gives less, one if none. `allowed`: as
+    /// many as the options let it (`multiqueue::queues_option`: 1 unless
+    /// `nic.queues=N` asks).
+    fn make(handle: Handle, first: Area, offered: u32, max_pairs: u16, msix: bool, allowed: u16) -> Plan {
         let mut plan = Plan::one(first);
-        let wanted = multiqueue::wanted_pairs(offered, max_pairs, msix, taaj::device::coherent(handle), PAIRS_MOST);
+        let wanted = multiqueue::wanted_pairs(offered, max_pairs, msix, taaj::device::coherent(handle), allowed.min(PAIRS_MOST));
         if wanted <= 1 {
             return plan;
         }
@@ -751,7 +753,7 @@ impl Card {
     /// holds MSI-X entry 0's line, if it interrupts; entries for every
     /// queue are added (K79, K228 step 4).
     #[cfg(target_arch = "x86_64")]
-    fn start(info: &PciDeviceInfo, handle: Handle, first: Area, lines: &mut alloc::vec::Vec<Handle>) -> Result<Card, &'static str> {
+    fn start(info: &PciDeviceInfo, handle: Handle, first: Area, lines: &mut alloc::vec::Vec<Handle>, allowed: u16) -> Result<Card, &'static str> {
         let ports = info.io_base;
         let register = |offset: u16| ports + offset;
         let config = register(legacy::device_config(info.msix));
@@ -763,7 +765,7 @@ impl Card {
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER);
 
             let offered = in32(register(legacy::HOST_FEATURES));
-            let plan = Plan::make(handle, first, offered, max_pairs(offered, |at| in8(config + at as u16)), info.msix && !lines.is_empty());
+            let plan = Plan::make(handle, first, offered, max_pairs(offered, |at| in8(config + at as u16)), info.msix && !lines.is_empty(), allowed);
             let accepted = net::accepted(offered) | plan.features(offered);
             out32(register(legacy::GUEST_FEATURES), accepted);
             let pairs = plan.pairs();
@@ -961,6 +963,7 @@ impl Card {
     /// # Safety
     /// `bar` must be a mapping of the BAR, `bar_size` bytes, and `first`
     /// one of the DMA memory `info` describes.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn start_modern(
         handle: Handle,
         structures: &Structures,
@@ -969,6 +972,7 @@ impl Card {
         first: Area,
         wiring: Wiring,
         lines: &mut alloc::vec::Vec<Handle>,
+        allowed: u16,
     ) -> Result<Card, &'static str> {
         // MSI-X: the queues told their vectors. On its pin (K14,
         // nic-pin-1), none: the pin, and the ISR read (`Registers`).
@@ -990,7 +994,7 @@ impl Card {
         let has_pairs = u64::from(device.length) >= u64::from(multiqueue::CONFIG_MAX_PAIRS) + 2;
         // SAFETY: a byte of the device structure, inside it (`has_pairs`).
         let read = |at: u32| unsafe { config.add(at as usize).read_volatile() };
-        let plan = Plan::make(handle, first, offered, if has_pairs { max_pairs(offered, read) } else { 1 }, interrupt);
+        let plan = Plan::make(handle, first, offered, if has_pairs { max_pairs(offered, read) } else { 1 }, interrupt, allowed);
         let more = plan.features(offered);
         let pairs = plan.pairs();
         let control_queue = plan.control_queue(more);
@@ -1222,7 +1226,7 @@ fn interrupts(card: &Card) -> alloc::string::String {
 
 /// The description is a PCI device's: its registers are I/O ports.
 #[cfg(target_arch = "x86_64")]
-fn start_on_pci(info: &PciDeviceInfo, handle: Handle, ports: Handle, dma: Handle, lines: &mut alloc::vec::Vec<Handle>) -> Result<Card, i64> {
+fn start_on_pci(info: &PciDeviceInfo, handle: Handle, ports: Handle, dma: Handle, lines: &mut alloc::vec::Vec<Handle>, allowed: u16) -> Result<Card, i64> {
     if info.dma_size < DMA_NEEDED {
         println!("[nic] no usable device description");
         return Err(2);
@@ -1231,7 +1235,7 @@ fn start_on_pci(info: &PciDeviceInfo, handle: Handle, ports: Handle, dma: Handle
         return Err(3);
     }
     let memory = map(dma, "the DMA memory")?;
-    let card = Card::start(info, handle, Area { memory, physical: info.dma_physical }, lines).map_err(|why| {
+    let card = Card::start(info, handle, Area { memory, physical: info.dma_physical }, lines, allowed).map_err(|why| {
         println!("[nic] the card would not start: {why}");
         5
     })?;
@@ -1251,7 +1255,7 @@ fn start_on_pci(info: &PciDeviceInfo, handle: Handle, ports: Handle, dma: Handle
 
 /// No PCI bus on this CPU's machines so far.
 #[cfg(not(target_arch = "x86_64"))]
-fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Handle, _: &mut alloc::vec::Vec<Handle>) -> Result<Card, i64> {
+fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Handle, _: &mut alloc::vec::Vec<Handle>, _: u16) -> Result<Card, i64> {
     println!("[nic] a PCI device, which this build cannot drive");
     Err(2)
 }
@@ -1259,7 +1263,8 @@ fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Handle, _: &mut allo
 /// A modern virtio card on a PCI bus (K81): its structures in the BAR
 /// `registers` maps (`structures` says where). `lines`: its interrupt's
 /// line, if any; emptied if it cannot be used.
-fn start_modern_on_pci(info: &PciDeviceInfo, handle: Handle, structures: &Structures, bar: u8, registers: Handle, dma: Handle, lines: &mut alloc::vec::Vec<Handle>) -> Result<Card, i64> {
+#[allow(clippy::too_many_arguments)]
+fn start_modern_on_pci(info: &PciDeviceInfo, handle: Handle, structures: &Structures, bar: u8, registers: Handle, dma: Handle, lines: &mut alloc::vec::Vec<Handle>, allowed: u16) -> Result<Card, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
     let offset = (info.registers % taaj::page_size()) as usize; // the mapping starts on a page of the kernel's size (K205)
@@ -1284,7 +1289,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, handle: Handle, structures: &Struct
     }
     // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
     // DMA memory `info` describes.
-    let card = unsafe { Card::start_modern(handle, structures, page.add(offset), size, Area { memory, physical: info.dma_physical }, wiring, lines) }.map_err(|why| {
+    let card = unsafe { Card::start_modern(handle, structures, page.add(offset), size, Area { memory, physical: info.dma_physical }, wiring, lines, allowed) }.map_err(|why| {
         println!("[nic] the card would not start: {why}");
         5
     })?;
@@ -1364,11 +1369,22 @@ fn main() -> i64 {
         return 1;
     };
 
+    // Its options from the kernel's command line, if init sends any
+    // (K228 step 4: `nic.queues=N`, how many queue pairs it may take - 1
+    // if not said), come first; then the description.
+    // The default is `queues_option`'s for no words at all: one pair.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let described = match taaj::receive(device, &mut message, &mut []) {
-        Ok((n, _)) => &message[..n],
-        Err(_) => &[],
+    let mut options = alloc::string::String::new();
+    let described = loop {
+        match taaj::receive(device, &mut message, &mut []) {
+            Ok((n, _)) if devices::options_words(&message[..n]).is_some() => {
+                options = devices::options_words(&message[..n]).unwrap_or("").into();
+            }
+            Ok((n, _)) => break &message[..n],
+            Err(_) => break &[][..],
+        }
     };
+    let allowed = multiqueue::queues_option(&options);
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio card: its ports in BAR 0, MSI-X or no interrupt.
     // The lines the card raises: its first interrupt's, then - on MSI-X
@@ -1386,7 +1402,7 @@ fn main() -> i64 {
             Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX, abi::device::WIRED], "nic") {
                 Ok((registers, line)) => {
                     lines.extend(line);
-                    start_modern_on_pci(&info, handle, &structures, bar, registers, dma, &mut lines)
+                    start_modern_on_pci(&info, handle, &structures, bar, registers, dma, &mut lines, allowed)
                 }
                 Err(error) => {
                     println!("[nic] the card's registers or interrupt: {error:?}");
@@ -1406,7 +1422,7 @@ fn main() -> i64 {
         match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "nic") {
             Ok((ports, line)) => {
                 lines.extend(line);
-                start_on_pci(&info, handle, ports, dma, &mut lines)
+                start_on_pci(&info, handle, ports, dma, &mut lines, allowed)
             }
             Err(error) => {
                 println!("[nic] the card's ports or interrupt: {error:?}");

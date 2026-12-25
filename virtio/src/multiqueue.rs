@@ -57,6 +57,21 @@ pub fn pairs(accepted: u32, max_pairs: u16, cpus: usize, driver_max: u16) -> u16
     max_pairs.min(cpus).min(driver_max).max(1)
 }
 
+/// The pairs a driver may take, from its options (the kernel's command
+/// line's `nic.queues=N`, as init passes a driver's words on): 1 unless
+/// asked - several pairs are taken only on request until K203's threads
+/// serve them (one thread serving four pairs measured no faster, and
+/// TCP in with vhost-net slower). The last word counts; digits only,
+/// 1 to PAIRS_MAX; anything else is 1.
+pub fn queues_option(options: &str) -> u16 {
+    match options.split(' ').filter_map(|w| w.strip_prefix("nic.queues=")).last() {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits.parse::<u16>().ok().filter(|n| (PAIRS_MIN..=PAIRS_MAX).contains(n)).unwrap_or(1)
+        }
+        _ => 1,
+    }
+}
+
 /// How many pairs a driver should set up (K228 step 4): `pairs`, and
 /// only on a card whose queues each have an interrupt of their own to
 /// be (`msix`) and whose DMA sees the caches (`coherent`: a driver that
@@ -229,6 +244,22 @@ mod tests {
         assert_eq!(pairs(mq, 0, 4, 16), 1, "a card saying 0: one");
         assert_eq!(pairs(mq, 0x8001, 4, 16), 1, "past the specification's range: one");
         assert_eq!(pairs(mq, PAIRS_MAX, 100_000, u16::MAX), PAIRS_MAX);
+    }
+
+    #[test]
+    fn one_pair_unless_the_options_ask_for_more() {
+        assert_eq!(queues_option(""), 1, "the default");
+        assert_eq!(queues_option("dmi.sys_vendor=QEMU"), 1);
+        assert_eq!(queues_option("nic.queues=4"), 4);
+        assert_eq!(queues_option("nic.queues=4 dmi.sys_vendor=QEMU"), 4);
+        assert_eq!(queues_option("nic.queues=2 nic.queues=8"), 8, "the last counts");
+        assert_eq!(queues_option("nic.queues=0"), 1);
+        assert_eq!(queues_option("nic.queues=+4"), 1);
+        assert_eq!(queues_option("nic.queues="), 1);
+        assert_eq!(queues_option("nic.queues=many"), 1);
+        assert_eq!(queues_option("nic.queues=32769"), 1, "past the specification's range");
+        assert_eq!(queues_option("nic.queues=99999"), 1, "past u16");
+        assert_eq!(queues_option("xnic.queues=4"), 1);
     }
 
     #[test]
