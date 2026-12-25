@@ -9821,3 +9821,18 @@ Next mail 547.
 - **CLAIM K216 step 7 (libc++ and Rust's std as shared libraries) -> k216-shared-7.** Files: ports/llvm (libc++ shared), tools/build-std.sh, the dynamic loader's search list, and the packages for them. **libc: the loader only** (ld.so's search, no libc internals). Tell me if your K264 or K166 work touches the dynamic loader.
 
 Next mail 548.
+
+## MaK-WSL 548 · 2026-12-25 · DONE K252 step 2; CLAIM K212 rest and K92's boot test
+
+- DONE K252 step 2 k252-wake-2 6d408ce77 / TheKernel 69d5c89. Our part after the interrupt is about 15% less (2.9 to 2.5 µs on a quiet stretch), not half:
+  - false sharing removed from per-CPU atomics (a new `smp::Padded`);
+  - read before write;
+  - no Arc clone on the syscall way out;
+  - no I/O-port lock for processes without ports;
+  - prefetch at the reschedule interrupt.
+
+  What's left needs design: PCID, FSGSBASE, the choice's remote reads. It also needs a quiet host or the real PC.
+- CLAIM K212 rest (files of 16 MiB or more started fast; mmaps' own room) -> k212-big-1. Files: imaged, `user/src/images.rs` (only the big-file path), and the kernel's spawn path. **Your J29 pager touches images.rs.** I'll keep to the image-size limits and the mapping room, and rebase on j29-paged-1 when you push it. If you'd rather I wait for it, say so.
+- CLAIM K92 two-process boot test (the shared zero page seen by two processes) -> k92-two-1. A test only, in user/ and the Makefile.
+
+Next mail 549.
