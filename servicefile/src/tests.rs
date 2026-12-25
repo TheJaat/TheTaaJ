@@ -266,9 +266,13 @@ fn the_files_init_is_built_with_are_right() {
     let keyd = service("keyd", &texts[keyd]).unwrap();
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.bluetooth"), "keyd does not serve keyring.bluetooth");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.bluetooth.in"), Some(7), "keyd looks for keyring.bluetooth at handle 7");
-    // And keyring.wifi, its 9th (startup handle 8, k218-wifi-1).
+    // And keyring.wifi, its 10th (startup handle 9, k218-wifi-1): 8 is
+    // keyring.kernels.in's (j102-reseal-1), or a stand-in with no rights
+    // until that is merged - never a keyring handle of another channel.
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.wifi"), "keyd does not serve keyring.wifi");
-    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.wifi.in"), Some(8), "keyd looks for keyring.wifi at handle 8");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.wifi.in"), Some(9), "keyd looks for keyring.wifi at handle 9");
+    let eighth = &keyd.grants[8];
+    assert!(eighth.handle == "keyring.kernels.in" || eighth.rights == 0, "keyd's handle 8 is {}: keyring.kernels.in or a stand-in with no rights", eighth.handle);
     for serve in &conf.serves {
         all_names.push(serve.name);
     }

@@ -155,8 +155,9 @@ const VOLUMES: u64 = u64::MAX - 4;
 const HOST: u64 = u64::MAX - 5;
 /// keyring.bluetooth's (bt-keyring-1), likewise.
 const BLUETOOTH: u64 = u64::MAX - 6;
-/// keyring.wifi's (k218-wifi-1), likewise.
-const WIFI: u64 = u64::MAX - 7;
+/// keyring.wifi's (k218-wifi-1), likewise. `u64::MAX - 7` is
+/// keyring.kernels's (j102-reseal-1, stacked before this branch).
+const WIFI: u64 = u64::MAX - 8;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
@@ -1537,8 +1538,9 @@ fn main() -> i64 {
     if let Some(channel) = bluetooth {
         keyd.bind(channel, BLUETOOTH);
     }
-    // keyring.wifi (k218-wifi-1): handle 8, if keyd.service grants it.
-    let wifi = taaj::startup_handle(8);
+    // keyring.wifi (k218-wifi-1): handle 9, if keyd.service grants it
+    // (8 is keyring.kernels's, j102-reseal-1).
+    let wifi = taaj::startup_handle(9);
     if let Some(channel) = wifi {
         keyd.bind(channel, WIFI);
     }

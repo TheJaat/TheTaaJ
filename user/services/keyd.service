@@ -30,7 +30,12 @@ grant keyring.host.in receive
 # unsealing alone, and the wait for the ring - for btd, which holds no
 # other key, nor keyring.admin.
 grant keyring.bluetooth.in receive
-# wlan's Wi-Fi networks across boots (k218-wifi-1, K218): handle 8. The
+# Handle 8 is keyring.kernels.in's (j102-reseal-1, J102, merged before
+# this branch). Until it is here, files.out again with no rights holds
+# its place, so that keyring.wifi is at 9 either way; keyd reads nothing
+# at 8. The merge puts keyring.kernels.in here instead.
+grant files.out none
+# wlan's Wi-Fi networks across boots (k218-wifi-1, K218): handle 9. The
 # same for a kept sealing key named wifi.* - for wlan, whose table of
 # networks and passphrases it seals; wlan holds no other key.
 grant keyring.wifi.in receive

@@ -109,8 +109,9 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
     // Version 10 (bt-keyring-1): keyring.bluetooth, no request new;
-    // version 11 (k218-wifi-1): keyring.wifi, none new either.
-    assert_eq!(VERSION, 11);
+    // version 12 (k218-wifi-1): keyring.wifi, none new either (11 is
+    // j102-reseal-1's TpmNext, stacked before it).
+    assert_eq!(VERSION, 12);
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);
