@@ -33,6 +33,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod fresh;
 pub mod magazines;
 pub mod pieces;
 
@@ -52,6 +53,12 @@ const _: () = assert!(core::mem::size_of::<FreeBlock>() <= UNIT);
 
 const fn round_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
+}
+
+/// The bytes a block of `layout` really takes in the heap (for
+/// `fresh::Fresh::take`, malloc-large-1).
+pub fn block_bytes(layout: &Layout) -> usize {
+    block_size(layout)
 }
 
 /// The size a request really takes, so `allocate` and `deallocate`
@@ -274,6 +281,52 @@ impl Heap {
             (*previous).next = block;
         }
         (start, size)
+    }
+}
+
+/// The whole pages inside `start..start + length`: (the first one's
+/// address, their bytes), or None if not one page lies wholly inside.
+/// `page` is a power of two. (malloc-large-1: what calloc may have the
+/// kernel zero, `zero`.)
+pub fn pages_inside(start: usize, length: usize, page: usize) -> Option<(usize, usize)> {
+    let end = start.checked_add(length)? & !(page - 1);
+    let first = start.checked_add(page - 1)? & !(page - 1);
+    (end > first).then(|| (first, end - first))
+}
+
+/// Zeroes `start..start + length` (calloc's big blocks, malloc-large-1):
+/// the whole pages inside by `discard(first, bytes)` - the kernel's
+/// MEMORY_DISCARD, after which each page is zero at its next touch and
+/// costs nothing until then - and the bytes either side of them by hand.
+/// If `discard` says it did not (false), those pages are written with
+/// zeros too.
+///
+/// Why: a big block that was handed out before (and so is not fresh,
+/// `fresh`) written with zeros has every page faulted in, charged and
+/// written, though the program may touch a few - and a page a big free
+/// gave back already is zeroed twice, by the kernel and then here. glibc
+/// gives a big calloc fresh pages and writes nothing; this does the
+/// same for a block of the heap.
+///
+/// # Safety
+/// `start..start + length` is writable memory no one else uses, and
+/// `discard` touches nothing outside the range it is given.
+pub unsafe fn zero(start: *mut u8, length: usize, page: usize, discard: impl FnOnce(usize, usize) -> bool) {
+    let at = start as usize;
+    let Some((first, bytes)) = pages_inside(at, length, page) else {
+        // SAFETY: the caller's promise.
+        unsafe { ptr::write_bytes(start, 0, length) };
+        return;
+    };
+    // SAFETY: both edges, and the pages if they were not discarded, lie
+    // in the caller's range: `first..first + bytes` is inside it.
+    unsafe {
+        ptr::write_bytes(start, 0, first - at);
+        let end = first + bytes;
+        ptr::write_bytes(end as *mut u8, 0, at + length - end);
+        if !discard(first, bytes) {
+            ptr::write_bytes(first as *mut u8, 0, bytes);
+        }
     }
 }
 
@@ -515,5 +568,68 @@ mod tests {
         assert_eq!(h.used(), 0);
         assert_eq!(h.free_blocks(), 1);
         assert_eq!(h.allocate(layout(SIZE, 16)).map(|p| p as usize), Some(base));
+    }
+
+    #[test]
+    fn the_pages_wholly_inside_a_block() {
+        const P: usize = 4096;
+        assert_eq!(pages_inside(0x10000, 4 * P, P), Some((0x10000, 4 * P)));
+        assert_eq!(pages_inside(0x10010, 4 * P, P), Some((0x10000 + P, 3 * P)), "the first and last partly");
+        assert_eq!(pages_inside(0x10010, 2 * P - 16, P), Some((0x10000 + P, P)), "ends on a page's end");
+        assert_eq!(pages_inside(0x10010, 2 * P - 17, P), None, "one byte short of a whole page");
+        assert_eq!(pages_inside(0x10000, P - 1, P), None);
+        assert_eq!(pages_inside(0x10000, 0, P), None);
+        assert_eq!(pages_inside(usize::MAX - 10, 100, P), None, "past the address space");
+    }
+
+    /// zero(), at random places and lengths in memory full of 0x5a: the
+    /// block all zero, every byte around it as it was; the pages it hands
+    /// to `discard` wholly inside the block, and zeroed whether discard
+    /// does it (as the kernel would) or says it could not.
+    #[test]
+    fn zero_writes_the_block_and_nothing_else() {
+        const P: usize = 4096;
+        const SIZE: usize = 64 * P;
+        let layout = Layout::from_size_align(SIZE, P).unwrap();
+        let memory = unsafe { std::alloc::alloc(layout) };
+        let _backing = Backing(memory, layout);
+        let base = memory as usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut discarded = 0;
+        for round in 0..4000 {
+            unsafe { memory.write_bytes(0x5a, SIZE) };
+            let offset = (random() as usize) % (SIZE / 2);
+            // Mostly small, some many pages: both of zero's ways.
+            let length = match round % 3 {
+                0 => (random() as usize) % (2 * P),
+                _ => (random() as usize) % (SIZE / 2),
+            };
+            let works = round % 5 != 0;
+            let start = base + offset;
+            unsafe {
+                zero(memory.add(offset), length, P, |first, bytes| {
+                    assert!(first >= start && first + bytes <= start + length, "a page outside the block");
+                    assert!(first % P == 0 && bytes % P == 0 && bytes > 0);
+                    if works {
+                        (first as *mut u8).write_bytes(0, bytes);
+                        discarded += 1;
+                    } else {
+                        // The kernel refused: the bytes are left as they were.
+                    }
+                    works
+                })
+            };
+            let bytes = unsafe { std::slice::from_raw_parts(memory, SIZE) };
+            assert!(bytes[offset..offset + length].iter().all(|&b| b == 0), "round {round}: not all zero");
+            assert!(bytes[..offset].iter().all(|&b| b == 0x5a), "round {round}: before the block written");
+            assert!(bytes[offset + length..].iter().all(|&b| b == 0x5a), "round {round}: after the block written");
+        }
+        assert!(discarded > 1000, "the pages' way was taken: {discarded}");
     }
 }

@@ -737,7 +737,7 @@ What is still not done (entry 208): blocks over 8 KiB still go to the O(n) heap 
 
 | Type | You should see |
 |---|---|
-| `cmem` | `strings: 28 checks, all passed`, `memory: 20 checks, all passed` |
+| `cmem` | `strings: 28 checks, all passed`, `memory: 23 checks, all passed` |
 | `cmem sort pear apple fig apple` | `apple apple fig pear` |
 | `cmem huge` | `cmem: no memory for a terabyte`, exit code 1 |
 | `cmem twice` | `malloc: free or realloc of a block already freed (the block at 0x...)`, then `cmem was ended by signal 6 (SIGABRT)` |
@@ -1758,7 +1758,7 @@ From entry 057:
 ### See it work
 
 - On the host: `make cprogs-aarch64` builds `build/c-aarch64/libc.a` and the programs.
-- `make aarch64-keys-test` boots AArch64 and types the C programs; it expects, among others, `library: N checks, all passed` from `clib` and `memory: 20 checks, all passed` from `cmem`.
+- `make aarch64-keys-test` boots AArch64 and types the C programs; it expects, among others, `library: N checks, all passed` from `clib` and `memory: 23 checks, all passed` from `cmem`.
 
 ### Read more
 
