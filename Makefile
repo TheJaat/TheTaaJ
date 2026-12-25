@@ -8471,13 +8471,14 @@ TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-
 # sc's boot (office-1), the same way: run where sc is built already
 # (make sc64: it downloads sc's and PDCursesMod's releases), and said
 # where not. Its build is seconds, so TEST64_SC=yes builds and runs it
-# anyway; =no leaves it out.
+# anyway; =no leaves it out. sc64 and sc-host are then built in the
+# shared step (TEST64_SHARED), as mesa64 is on the mesa branches.
 TEST64_SC ?= auto
 TEST64_SC_X86 = $(if $(filter yes,$(TEST64_SC)),yes,$(if $(filter auto,$(TEST64_SC)),$(if $(wildcard $(SC_X86_DIR)/sc),yes)))
 TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_SC_X86),sc64 sc-host)
 
 test64-shared: $(TEST64_SHARED)
 

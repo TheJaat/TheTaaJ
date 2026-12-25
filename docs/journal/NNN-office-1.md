@@ -36,7 +36,7 @@ Why sc is sound here: it is a complete spreadsheet (formulas with @sum, @avg, @l
 - **The run disk** (`make run64`) gets `sc`, `psc` and `/share/sc/tutorial.sc` when sc is built, as NetSurf is.
 - **`user/manifests/sc.manifest`**: `files`, `tmp`, `dev` - a spreadsheet's files and its own beside them. Not `init`: sc's `|` commands (a range piped to sort or a printer) start a shell, not given yet.
 - **`make sc64-test`** (ports/sc/sc-test.sh, beside the port as mesa's test is): in a boot, sc opens `budget.sc` in the terminal; `g B5`, `=` `@sum(B1:B4)` (1065.00 shown); Up, Up to B3 (the arrow keys' escape sequences through PDCurses), `=` 125 (1115.00 shown); `P` saves; `q`; `sc -W% budget.sc` opens it again, outside curses, and prints the sheet; `psc -d, < items.csv > items.sc` and `sc -W% items.sc` import a CSV. On the host, budget.sc is read back off the disk: the formula and the new cost are in it, and the host's own sc (`make sc-host`, same sources and patches) shows the same total line as TheTaaJ's did.
-- **test64** runs sc64-test only where sc is built already (`TEST64_SC=auto`, as TEST64_MESA on the mesa branches), and says so where not; `TEST64_SC=yes` builds and runs it (seconds to build).
+- **test64** runs sc64-test only where sc is built already (`TEST64_SC=auto`, as TEST64_MESA on the mesa branches), and says so where not; `TEST64_SC=yes` builds and runs it (seconds to build). Where it runs, sc64 and sc-host are built in test64's shared step (`TEST64_SHARED`). Checked with `make -n test64`: with sc built, the shared step lists `sc64 sc-host` and the parts `sc64-test`; with `TEST64_SC=no`, neither, and the skip is said.
 
 ## Bugs
 
