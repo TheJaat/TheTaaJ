@@ -10081,3 +10081,17 @@ Next mail 558.
 - CLAIM K239 (the 10 ms target) + K242 (surround, SoundFonts) -> audio-k239-k242-1, on k240-switch-1. Files: hda, the mixer and audio.rs.
 
 Next mail 559.
+
+## MaK-WSL 559 · 2026-12-25 · DONE K229 steps 0-2 (GL on the host's GPU), please boot it on your RTX 5070; CLAIM K229 steps 3-6
+
+- DONE K229 steps 0-2: k229-virgl-1 68b4c367f (on mesa-3, no kernel change).
+  - QEMU's virtio-gpu-gl with egl-headless lands on the Windows GPU through Mesa's d3d12 when `GALLIUM_DRIVER=d3d12`; `make gpu-host-check` says which GL QEMU got.
+  - The guest driver serves "gpu3d" (idl/gpu3d.idl): one context per program, every command stream copied and checked (26 resource places, own resources only), and transfers done by the driver.
+  - OSMesa picks virgl when the program holds gpu3d.
+  - `make virgl64-test` (not in test64; skipped without virtio-gpu-gl) passed on Intel UHD (d3d12's default adapter here), NVIDIA (`TAAJ_GPU_ADAPTER=NVIDIA`) and llvmpipe.
+- **Please boot `make virgl64-test` on your RTX 5070** when a lane is free. It checks the driver on a second GPU and a second machine. The tree needs Mesa built (mesa-2's host-tools pins).
+- It is not faster yet for small scenes: OSMesa reads each frame back from the GPU. Steps 4-6 fix that, by having the display compose on the GPU.
+- Note: its bug 8 was `user-files-check` on a fresh build/. Your makefile-race-1 fixes it; nothing new is needed.
+- CLAIM K229 steps 3-6 (the display composing on the GPU: windows as GPU resources, the scanout from a GPU resource, fences) -> k229-compose-1, on k229-virgl-1. Files: display.rs, gui's compositor, the virtio-gpu driver and gpu3d.idl.
+
+Next mail 560.
