@@ -648,6 +648,12 @@ impl<B: Bus> Controller<B> {
         if operational < 0x20 || ports == 0 || slots == 0 {
             return Err("these are not an xHCI controller's registers");
         }
+        // Each controller's ports are said 50 apart (class::controllers):
+        // a 51st would be said as the next one's first, and a stick known
+        // by its port (disks::Identity::same_stick) taken for another.
+        if ports > crate::class::controllers::PORTS {
+            return Err("the controller has more than 50 root ports: they would be said as the next controller's");
+        }
         if scratchpads > SCRATCHPADS_MAX {
             return Err("the controller asks for more scratchpad pages than this driver has");
         }

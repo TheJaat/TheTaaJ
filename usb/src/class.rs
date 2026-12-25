@@ -305,8 +305,9 @@ pub mod controllers {
     pub const SLOTS: u8 = 32;
     /// Each controller's ports are said after the one before's 50: the
     /// second's from 51 ("port 53"), the third's from 101, the fourth's
-    /// from 151 - a root port past 105 on the fourth is said as 255. (100
-    /// apart while there were two: the second's from 101.)
+    /// from 151. A controller with more than 50 root ports is refused
+    /// (xhci::Controller::start): its 51st would be the next one's
+    /// first. (100 apart while there were two: the second's from 101.)
     pub const PORTS: u8 = 50;
 
     /// Which controller a device's slot, as a class driver holds it, is
@@ -321,6 +322,8 @@ pub mod controllers {
     // Every controller's first ports are its own: a QEMU or PC xHCI has
     // up to 30 root ports, said below the next controller's.
     const _: () = assert!(MOST * PORTS as usize <= u8::MAX as usize && PORTS >= 32);
+    // xhci::Controller::start's refusal says the number.
+    const _: () = assert!(PORTS == 50);
 }
 
 impl Message {

@@ -67,6 +67,19 @@ fn the_controller_is_taken_from_the_firmware_reset_and_started() {
     assert_eq!(sim.0.borrow().commands.len(), 301);
 }
 
+/// review of k76-devmgr-2, bug 2: ports are said 50 apart per
+/// controller (class::controllers::PORTS), so a controller with a 51st
+/// root port would say it as the next controller's first - and a stick
+/// without a serial number (disks::Identity::same_stick, by port) could
+/// be taken for another. Such a controller is refused, plainly.
+#[test]
+fn a_controller_with_more_root_ports_than_are_said_apart_is_refused() {
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS) + 1, 2);
+    assert_eq!(start(&sim).err(), Some("the controller has more than 50 root ports: they would be said as the next controller's"));
+    let sim = Sim::new(usize::from(crate::class::controllers::PORTS), 2);
+    assert!(start(&sim).is_ok(), "50 are said apart");
+}
+
 #[test]
 fn a_controller_that_will_not_be_had_is_refused() {
     let sim = Sim::new(4, 2);
