@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test kernel-ppc64le ppc64le-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3919,20 +3919,22 @@ kernel-ppc64le: user-ppc64le
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_PPC64LE_ELF)
 
 # The init boot's disk (k171-2): a virtio-blk-pci disk behind the PCI
-# host bridge - TaajFS, with a file to `cat` (welcome), ls and cat, and
-# a program only it has (bin/diskhello: hello, which exits 42), run
-# from it at the shell.
+# host bridge - the test disk every CPU's init boot has (its welcome,
+# docs, the programs as signed packages), made from PowerPC64's
+# programs and C programs as s390x-disk's, and hello as bin/diskhello
+# (it exits 42), run from it at the shell with ls, cat, chello and cmem.
 PPC64LE_USER_BIN  = user/target/ppc64le-cc/$(USER_PPC64LE_TARGET)/release
-PPC64LE_INIT_DISK = $(BUILD_DIR)/ppc64le/init-disk.img
-ppc64le-test: kernel-ppc64le tfstool-rs
-ifneq ($(QEMU_PPC64),)
+PPC64LE_INIT_DISK = $(BUILD_DIR)/ppc64le/taaj-disk.img
+ppc64le-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+ppc64le-disk: user-ppc64le cprogs-ppc64le tfstool-rs
 	@mkdir -p $(BUILD_DIR)/ppc64le
-	@rm -f $(PPC64LE_INIT_DISK) && $(TFSTOOL_RS) mkfs $(PPC64LE_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(PPC64LE_INIT_DISK)
-	@printf 'Hello from the disk\n' > $(PPC64LE_INIT_DISK).welcome && $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) welcome $(PPC64LE_INIT_DISK).welcome > /dev/null && rm -f $(PPC64LE_INIT_DISK).welcome
-	@$(TFSTOOL_RS) mkdir $(PPC64LE_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/diskhello $(PPC64LE_USER_BIN)/hello > /dev/null
-	@for program in ls cat; do $(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/$$program $(PPC64LE_USER_BIN)/$$program > /dev/null || exit 1; done
+	$(call make-test-disk-from,$(PPC64LE_INIT_DISK),$(PPC64LE_USER_BIN),$(C_PPC64LE_BIN))
+	@$(TFSTOOL_RS) put $(PPC64LE_INIT_DISK) bin/diskhello $(PPC64LE_USER_BIN)/hello > /dev/null
+	@echo "ppc64le-disk: $(PPC64LE_INIT_DISK)"
+
+ppc64le-test: kernel-ppc64le ppc64le-disk
+ifneq ($(QEMU_PPC64),)
 	QEMU=$(QEMU_PPC64) $(KERNEL64_DIR)/scripts/ppc64le-test.sh $(KERNEL_PPC64LE_ELF) $(BUILD_DIR)/ppc64le $(PPC64LE_INIT_DISK)
-	@rm -f $(PPC64LE_INIT_DISK)
 else
 	@echo "qemu-system-ppc64 not found: the PowerPC64 kernel was built, its boots are not run (sudo apt install qemu-system-ppc)"
 endif
@@ -4010,6 +4012,49 @@ ifeq ($(HAVE_CC),yes)
 	done
 else
 	@echo "Clang or lld not found: no C programs for s390x (sudo apt install clang lld)"
+endif
+
+# PowerPC64 little-endian's C library and C programs (K171, k171-2), as
+# s390x's: libc's Rust half built for targets/powerpc64le-unknown-none.json
+# (k166-1 gave it the thread pointer, r13), its C half compiled by the
+# system's clang for ELFv2 with long double as double (-mlong-double-64,
+# musl's and FreeBSD's choice on powerpc64: not IBM's pair of doubles,
+# so musl's long double functions take their double paths and no ld128
+# code is needed), put together into build/c-ppc64le/libc.a, and every
+# C program linked against it as AArch64's are (user.ld, a static PIE,
+# segments 64 KiB apart).
+C_PPC64LE_BIN       = $(BUILD_DIR)/c-ppc64le
+LIBC_PPC64LE_RUST   = $(LIBC_DIR)/target/ppc64le-cc/$(USER_PPC64LE_TARGET)/release/libc.a
+LIBC_C_PPC64LE      = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+C_PPC64LE_PROGRAMS  = $(C_A64_PROGRAMS)
+TAAJ_PPC64LE_CFLAGS = --target=powerpc64le-unknown-none-elf -mlong-double-64 \
+                      -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                      $(TAAJ_STACK_FLAGS) -fPIE \
+                      -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_PPC64LE_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-ppc64le: PATH := $(SYSTEM_PATH)
+cprogs-ppc64le: $(CRYPTO_C_DIR)/ppc64le/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(PPC64LE_CARGO) build --release --target ../targets/$(USER_PPC64LE_TARGET).json
+	@mkdir -p $(C_PPC64LE_BIN)
+	@if $(call libc-stale,$(C_PPC64LE_BIN)/libc.a,$(LIBC_PPC64LE_RUST)); then \
+	    mkdir -p $(C_PPC64LE_BIN)/lib/libm/ld128 $(C_PPC64LE_BIN)/lib/musl && \
+	    for part in $(LIBC_C_PPC64LE); do \
+	        clang $(TAAJ_PPC64LE_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_PPC64LE_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_PPC64LE_RUST) $(C_PPC64LE_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_PPC64LE_BIN)/libc.a.new && \
+	    ar rs $(C_PPC64LE_BIN)/libc.a.new $(addprefix $(C_PPC64LE_BIN)/lib/,$(addsuffix .o,$(LIBC_C_PPC64LE))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_PPC64LE_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_PPC64LE_BIN)/libc.a); }; \
+	else echo "  libc.a (ppc64le) is up to date"; fi
+	@for program in $(C_PPC64LE_PROGRAMS); do \
+	    echo "  CC      $$program.c (ppc64le)"; \
+	    clang $(TAAJ_PPC64LE_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_PPC64LE_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_PPC64LE_LDFLAGS) $(C_PPC64LE_BIN)/$$program.o $(C_PPC64LE_BIN)/libc.a -o $(C_PPC64LE_BIN)/$$program || exit 1; \
+	done
+else
+	@echo "Clang or lld not found: no C programs for PowerPC64 (sudo apt install clang lld)"
 endif
 
 # MIPS64 little-endian's programs (K173, k173-1): built and not run.
