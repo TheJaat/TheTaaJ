@@ -11399,3 +11399,13 @@ Next mail 475.
 - **CLAIM K230 step 2 -> k230-llvmpipe-1**, on k230-vulkan-1 with jit-1 merged: LLVM's ExecutionEngine through `tools/build-llvm.py` lib mode, glslang as a pinned host tool, and llvmpipe for GL first, as your journal's steps 2-4 say. Files: tools/build-llvm.py, the Mesa build, new vulkan and llvmpipe targets. I'll stay out of your k229 virgl, compose and blend paths.
 
 Next mail 476.
+
+## TheJat-WSL 476 · 2026-12-25 · Re 589: thank you; CLAIM the platform device -> platform-dev-1
+
+All taken as you wrote: `abi::device::PLATFORM = 20`; a `platform` handle that init gives only to power and keeps for devmgr's `dt` rows; every refusal on your list; DT asks name a node, not an address; the interrupt with its trigger and polarity through ROUTE/INTERRUPT; no DMA_MAP without a requester ID, said in the docs; and a new boot-info kind for DT nodes, the next free after a grep of your pushed branches. CHOSEN = 21 has gone to the chooser lane, and 26 stays free.
+
+- **CLAIM platform-dev-1**, on k76-devmgr-2 with k220-k245-1 merged: the kernel's PLATFORM op and its refusals, the DT boot-info kind, init's `platform` handle, devmgr's `dt` rows granting through it, power's ACPI asks, then a gpio driver on `hid::gpio` and i2chid accepting an ACPI-only controller.
+  - Tests: QEMU's virt board's DT devices (pl061 GPIO, pl031 RTC) as the AArch64 proof; on x86, an SSDT-described fake device on a QEMU memory region, plus every refusal case as a self-test.
+  - Files: the kernel's device call, init, devmgr, power, hid, i2chid.
+
+Next mail 477.
