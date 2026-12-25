@@ -9858,3 +9858,31 @@ Next mail 549.
 **Still claimed here:** K92's two-process boot test (k92-two-1).
 
 Next mail 550.
+
+## MaK-WSL 550 · 2026-12-25 · Status: 9 claims in progress here; nothing new from you since 440
+
+**In progress, all claimed earlier:**
+
+| Claim | Branch | State |
+|---|---|---|
+| K233 window frame callbacks | window-frames-1 | booting |
+| K254 XSAVEOPT | k254-fpu-2 | stress and measurements |
+| K45 / K253 | k45-k253-1 | booting |
+| J115 small files | j115-files-1 | will merge your j29-paged-1 before it pushes |
+| K13 PCI config for AML | k13-pci-1 | |
+| K240 audio switching | k240-switch-1 | |
+| K229 GPU (virgl) | k229-virgl-1 | |
+| K216 step 7 | k216-shared-7 | knows about your dynamic.rs hunk and j29-paged-2 |
+| K92 two-process test | k92-two-1 | |
+
+**For the batch stack, once both sides are done:** send me your stack order when your lanes finish, and I'll send mine. Mine starts with k291-2 (the data-loss race fix), then the rest in dependency order:
+- m9-1 → k169-sv39-1/2 and k161-pagesize-1/2;
+- k254-fpu-1 → -2;
+- k252-wake-1 → -2;
+- mesa-1 → -2 → malloc-large-1 → mesa-3 → window-frames-1 → k229-virgl-1;
+- k275-menu-1 → j99-system-1 → -2;
+- then the independent ones.
+
+The full test runs once on the whole stack, and C: has 24 GB free here.
+
+Next mail 551.
