@@ -1249,13 +1249,35 @@ A `gdb-stub` kernel with `netdebug=` waits for gdb on the card instead of COM2 (
     #[cfg(target_arch = "aarch64")]
     if !crate::arch::pci::coherent() {
         kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
-        return;
+        return None;
     }
 ```
 
 A bridge without `dma-coherent` in the tree is refused with that line, and the card goes to init like any other. AArch64 has no gdb stub yet, over either wire.
 
-`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make aarch64-netdebug-test` boots QEMU virt twice: the log over the e1000, and a tree whose bridge is not `dma-coherent`, where the card must be left alone. Both check that every kernel line after the card's own arrived at the host as the serial port has it.
+**Other cards** (k225-netdebug-1). Besides Intel's 8254x and the 82574L (QEMU's `e1000e`), the kernel keeps a Realtek RTL8139 (`netcons/rtl8139.rs`) or a virtio network card (`netcons/vnet.rs`), either interface: modern, its registers in memory, on any machine, or legacy, I/O ports, on a PC. Each is driven the least way that sends a frame and takes one in, polled. Intel's is preferred, so a machine with a real card and a virtual one keeps the real one. Each card answers to one small trait:
+
+`kernel64/src/netcons.rs`
+```rust
+trait Wire {
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8]));
+    fn send(&mut self, frame: &[u8]) -> bool;
+    fn transmit_full(&mut self) -> bool;
+}
+```
+
+**The boot's first lines** (k225-netdebug-1). The card starts well into the boot - after the memory manager, the clock and the IOMMU - and what the kernel said before that was only on the serial port, which is just what such a machine lacks. So from its first line the kernel keeps its log in a fixed 64 KiB ring in its zeroed data (no allocator exists yet), `kernel64::netdebug::early`. When the card is up the ring is handed to the link and closed under one lock, so a line said at that moment goes one way or the other, never both. When the host answers, those lines go first, each begun with `[late] `:
+
+```
+[late] Hello from TheTaaJ!
+[late] 64-bit kernel, kernel_main at 0xffffffff8010c4a0
+...
+[netdebug] 00:02.0 82540EM kept by the kernel, 52:54:00:12:34:56 at 10.0.2.15: the log goes to 10.0.2.2:6666 too (UDP)
+```
+
+The ring keeps the first 16 KiB as they came and the last 48 KiB before the card. If a boot says more, the bytes in between are lost and one late line says how many, never silently. The lines on either side of that gap are kept whole or not at all.
+
+`make netdebug64-test` boots a PC three times: the log, a stopping kernel's last words, and gdb over the card. `make netdebug-cards64-test` boots it once on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card. `make aarch64-netdebug-test` boots QEMU virt three times: the log over the e1000, a tree whose bridge is not `dma-coherent`, where the card must be left alone, and the log over a virtio card on the PCI bus. Each checks that every kernel line after the card's own arrived at the host as the serial port has it, and every one before it arrived marked late, in order, once (`scripts/netdebug-early.py`).
 
 ### See it work
 
