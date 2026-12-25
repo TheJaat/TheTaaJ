@@ -87,12 +87,42 @@ power refused a P-state table whose `_PSD` says SW_ALL/SW_ANY (the firmware asks
 - Per-CPU tables (processors with differing `_PSS`), `_CSD` (C-state domains), HW_ALL handled as the hardware's (nothing to do).
 - Real hardware: an AMD or Arm laptop with `_CPC` - `[power] CPPC of ...` lines; a PC with SW_ALL `_PSD` - `the kernel took N states, one speed for every CPU (software-coordinated domains)`.
 
+## K243: AMD's temperature sensors, the device tree's thermal zones
+
+### Why
+
+The kernel read only Intel's digital thermal sensor (CPUID leaf 6, IA32_PACKAGE_THERM_STATUS). AMD CPUs have none of it; their temperature is k10temp's: the northbridge's register D18F3 0xA4 (families 10h-16h) or, from Zen (17h), the System Management Network's THM_TCON_CUR_TMP (SMN 0x59800) read through the root complex's index/data pair (00:00.0 0x60/0x64). On ARM the device tree describes thermal zones (the `thermal-zones` binding), which nothing read.
+
+### What changed
+
+- **kernel64/src/thermal.rs (host-tested):** `amd_sensor(family, model)` - Northbridge for 10h-16h, SMN 0x59800 for 17h/19h/1Ah, SMN 0xD8200CA4 for 15h models 60h-7Fh (Carrizo/Bristol Ridge) as k10temp; `amd_tctl_eighths` decodes CUR_TMP (bits 31:21 in eighths of a degree; bit 19 / TJ_SEL's range: -49 °C); `tctl_offset` - the Tctl offsets k10temp keeps by brand, family 17h only (Ryzen 5 1600X, Ryzen 7 1700X/1800X 20 °C; Ryzen 7 2700X 10 °C; Threadripper 19xx and 29xx 27 °C); `amd_celsius`; `amd_limit` (95 °C, 70 °C for the oldest). Test `amd_sensors_by_family_and_their_readings`.
+- **arch/x86_64/thermal.rs:** AMD or Hygon CPUs: the sensor chosen, but only through AMD's own bridge (vendor 0x1022 at 00:18.3 or 00:00.0): on QEMU's q35, 00:00.0's 0x60 is the PCIEXBAR, and writing it as an SMN index would move the PCI Express window. The SMN pair under a lock with interrupts off.
+- **thermals.rs:** the AMD reading every second on CPU 0 into the package reading (and the kernel's warning watch); THERMAL_INFO's header says `SENSOR_AMD` (abi, = 2). The line for no sensor now says where one comes from: `(CPUID leaf 6 on Intel; AMD's from family 10h, through AMD's own bridge)`.
+- **devices::power / temp:** `package N °C (AMD's sensor); limit L °C`; no sensor: `(an emulator's CPU, an AMD CPU before family 10h, or AArch64's)`. sysinfo-test's pattern follows.
+- **kernel64/src/dtthermal.rs (new, host-tested):** the `thermal-zones` node read - each zone's sensor (phandle, compatible, channel), polling delays, trips (`temperature` in m°C, `type` passive/active/hot/critical) and cooling maps (trip, cooling device names). AArch64's kernel_main says each zone, or that there are none: no ARM sensor driver exists yet, so it is told, not used (`- no driver reads its sensor yet`).
+- **scripts/dtb-thermal.py (new):** adds a fake sensor, a fan and a `cpu-thermal` zone (trips 80 °C passive, 90 °C critical, a cooling map) to QEMU's dumped device tree. **aarch64-test.sh:** the plain boot requires `[thermal] the device tree has no thermal zones`; a new `thermal` job boots with that tree and requires the zone's line.
+- sysinfo-thermal-1 (merged first): the ACPI zones in `sysinfo`.
+
+### K243 tests
+
+- `make sysinfo64-test` passed (BIOS and UEFI); `make thermal64-test` passed (sysinfo's zone lines in boots 1 and 4).
+- `make aarch64-test`: run at the end of the lane - its result is in the K83 commit's journal.
+- Host: kernel64 `thermal` 6, `dtthermal` 2; devices `power` 17.
+- Hand mutants (each alone, restored): 14. Killed: TJ_SEL's -49 °C range left to bit 19 alone; -49 x 8 made -49; Tctl from bit 20; the offset table for every family before 17h too; AMD's limit 95 °C from family 18h; the extended model bits dropped; the device tree's disabled zones kept; `#cooling-cells`' default 2 made 0; the sensor's channel dropped; the passive polling said when equal; `degrees` truncating instead of flooring; millidegrees divided by 10. Survived and killed by a test added: family 15h's model range ending before 7Fh. Equivalent: `amd_celsius`'s floor made truncation (clamped at 0 either way).
+
+### K243 left, and the hand test
+
+- QEMU cannot show AMD's sensor: TCG's CPU is family 0Fh (before 10h), and with `-cpu EPYC` the bridge at 00:00.0 is Intel's, which the guard refuses. **By hand, on an AMD PC (family 10h or later):** boot, then `temp` must say `package N °C (AMD's sensor); limit 95 °C` with N near what the firmware setup shows (Zen: Tctl; on a Threadripper/1800X/2700X/1600X, Tctl less the offset), and the kernel log `[thermal] AMD's sensor (...)`. Warm it (`forever spin &` a few times): N rises within seconds.
+- **By hand, on an ARM board with thermal zones (Raspberry Pi 4, RK3399):** the log's `[thermal] device tree zone ...` lines name the board's zones and trips as its .dts has them. A driver for an ARM sensor (bcm2711, rockchip TSADC) is later work.
+- `_FPS`/`_FIF` (ACPI 4 fans with levels): not started.
+
 ## Bugs
 
-None found.
+None found in what was there. A trap avoided, noted for whoever comes next: on QEMU's q35, 00:00.0's register 0x60 is the PCIEXBAR, so AMD's SMN index is only written through a bridge whose vendor is AMD's.
 
 ## Testing note
 
 - `make thermal64-test` (boot 10 new: a zone that notifies; boot 3 also: CPPC, `_PSD`).
-- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor).
-- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157).
+- `make sysinfo64-test`, `make aarch64-test` (its `thermal` job is new: the device tree's zone).
+- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
+- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243).

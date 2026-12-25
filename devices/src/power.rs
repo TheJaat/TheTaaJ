@@ -206,7 +206,12 @@ pub fn shares(use_: &[(u64, u64)], out: &mut [u64]) {
 /// or why there is no reading at all.
 pub fn temperature_line(header: &[u64; abi::thermal::HEADER_WORDS], cpus: &[u64]) -> alloc::string::String {
     if header[0] == abi::thermal::SENSOR_NONE {
-        return alloc::string::String::from("no CPU sensor this system can read (an emulator's CPU, AMD's, or AArch64's)");
+        return alloc::string::String::from("no CPU sensor this system can read (an emulator's CPU, an AMD CPU before family 10h, or AArch64's)");
+    }
+    if header[0] == abi::thermal::SENSOR_AMD {
+        // m7-power-1: AMD's package reading only; the limit is AMD's.
+        let now = if header[2] == 0 { alloc::string::String::from("not read yet") } else { alloc::format!("{} °C", header[2]) };
+        return alloc::format!("package {now} (AMD's sensor); limit {} °C", header[1]);
     }
     let mut parts = alloc::vec::Vec::new();
     if header[2] != 0 {
@@ -246,11 +251,15 @@ mod tests {
     #[test]
     fn the_temperature_line() {
         use abi::thermal::{SENSOR_INTEL, SENSOR_NONE};
-        assert_eq!(temperature_line(&[SENSOR_NONE, 0, 0, 0], &[]), "no CPU sensor this system can read (an emulator's CPU, AMD's, or AArch64's)");
+        assert_eq!(temperature_line(&[SENSOR_NONE, 0, 0, 0], &[]), "no CPU sensor this system can read (an emulator's CPU, an AMD CPU before family 10h, or AArch64's)");
         assert_eq!(temperature_line(&[SENSOR_INTEL, 100, 54, 90], &[52, 56, 0, 56]), "package 54 °C, hottest core 56 °C (CPU 1 of 4); TjMax 100 °C");
         // No package sensor (before Sandy Bridge), and no core read yet.
         assert_eq!(temperature_line(&[SENSOR_INTEL, 95, 0, 85], &[40]), "hottest core 40 °C (CPU 0 of 1); TjMax 95 °C");
         assert_eq!(temperature_line(&[SENSOR_INTEL, 100, 0, 90], &[0, 0]), "no core read yet; TjMax 100 °C");
+        // m7-power-1 (K243): AMD's - the package only, AMD's limit.
+        use abi::thermal::SENSOR_AMD;
+        assert_eq!(temperature_line(&[SENSOR_AMD, 95, 51, 85], &[0, 0]), "package 51 °C (AMD's sensor); limit 95 °C");
+        assert_eq!(temperature_line(&[SENSOR_AMD, 70, 0, 60], &[]), "package not read yet (AMD's sensor); limit 70 °C");
     }
     use super::*;
     extern crate std;
