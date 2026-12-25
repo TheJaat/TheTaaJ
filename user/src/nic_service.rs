@@ -463,17 +463,22 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
 }
 
 /// The most interrupt lines a card has here (K79): receive, transmit,
-/// and the rest.
+/// and the rest. (What e1000 asks for.)
 pub const LINES_MAX: usize = 3;
+
+/// The most lines `serve_lines` waits on (K228 step 4): a virtio card
+/// with several queue pairs has an MSI-X entry for each queue - nic's
+/// PAIRS_MOST pairs, two each.
+pub const LINES_MOST: usize = 8;
 
 /// As `serve`, for a card with several interrupt lines (K79: MSI-X
 /// entries, each raised on a CPU of its own - receive on one, transmit
 /// on another). Any of them is handled the same way: taken, the card
 /// told, and both rings looked at.
 pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[Handle]) -> i64 {
-    assert!(lines.len() <= LINES_MAX);
+    assert!(lines.len() <= LINES_MOST);
     // What is waited on: the lines, then the requests.
-    let mut watched = [0 as Handle; LINES_MAX + 1];
+    let mut watched = [0 as Handle; LINES_MOST + 1];
     watched[..lines.len()].copy_from_slice(lines);
     watched[lines.len()] = requests;
     let both = &watched[..=lines.len()];

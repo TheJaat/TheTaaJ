@@ -57,6 +57,17 @@ pub fn pairs(accepted: u32, max_pairs: u16, cpus: usize, driver_max: u16) -> u16
     max_pairs.min(cpus).min(driver_max).max(1)
 }
 
+/// How many pairs a driver should set up (K228 step 4): `pairs`, and
+/// only on a card whose queues each have an interrupt of their own to
+/// be (`msix`) and whose DMA sees the caches (`coherent`: a driver that
+/// syncs its memory by hand syncs one DMA memory, K164) - else one.
+pub fn wanted_pairs(offered: u32, max_pairs: u16, msix: bool, coherent: bool, driver_max: u16) -> u16 {
+    if !msix || !coherent {
+        return 1;
+    }
+    pairs(accepted(offered), max_pairs, usize::MAX, driver_max)
+}
+
 /// Pair `pair`'s receive queue.
 pub const fn receive_queue(pair: u16) -> u16 {
     2 * pair
@@ -115,6 +126,86 @@ pub fn pair_for_flow(a: ([u8; 4], u16), b: ([u8; 4], u16), pairs: u16) -> u16 {
     (hash % u32::from(pairs)) as u16
 }
 
+/// The MSI-X entry for pair `pair`'s receive queue, or its transmit
+/// queue, when `entries` entries could be had (K228 step 4, the driver).
+/// The kernel raises entry `n` on CPU `n` (K79), so receive queues - the
+/// ones that interrupt - take entries 0 to pairs - 1, one CPU each, and
+/// transmit queues the next `pairs`: with one pair, receive on 0 and
+/// transmit on 1, as before. Fewer entries than queues: a pair's two
+/// queues share its entry; fewer than pairs: every queue on entry 0.
+pub fn vector(pair: u16, transmit: bool, pairs: u16, entries: u16) -> u16 {
+    if pair >= pairs {
+        return 0;
+    }
+    if u32::from(entries) >= 2 * u32::from(pairs) {
+        if transmit {
+            pairs + pair
+        } else {
+            pair
+        }
+    } else if entries >= pairs {
+        pair
+    } else {
+        0
+    }
+}
+
+/// The Ethernet frame's flow, for `pair_for_flow`: its two ends' addresses
+/// and ports, IPv4 or IPv6 (an IPv6 address folded to four bytes by its
+/// words' XOR, the same for both ends). Ports 0 for a protocol other than
+/// TCP or UDP, and for any IPv4 fragment - every fragment of a datagram,
+/// the first too, so that they go on one pair. None for anything else
+/// (ARP, a VLAN's tag): pair 0.
+pub fn flow_of(frame: &[u8]) -> Option<(([u8; 4], u16), ([u8; 4], u16))> {
+    let ether = u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]);
+    let ip = frame.get(14..)?;
+    let ports = |at: usize, has: bool| -> (u16, u16) {
+        match ip.get(at..at + 4) {
+            Some(&[a, b, c, d]) if has => (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])),
+            _ => (0, 0),
+        }
+    };
+    let transport = |protocol: u8| protocol == 6 || protocol == 17;
+    match ether {
+        0x0800 => {
+            let header = ip.first().map(|&b| usize::from(b & 0xF) * 4)?;
+            if header < 20 || ip.len() < 20 {
+                return None;
+            }
+            let fragment = u16::from_be_bytes([ip[6], ip[7]]) & 0x3FFF != 0;
+            let (from, to) = ports(header, transport(ip[9]) && !fragment);
+            let address = |at: usize| [ip[at], ip[at + 1], ip[at + 2], ip[at + 3]];
+            Some(((address(12), from), (address(16), to)))
+        }
+        0x86DD => {
+            if ip.len() < 40 {
+                return None;
+            }
+            let fold = |at: usize| {
+                let mut folded = [0u8; 4];
+                for (n, byte) in ip[at..at + 16].iter().enumerate() {
+                    folded[n % 4] ^= byte;
+                }
+                folded
+            };
+            let (from, to) = ports(40, transport(ip[6]));
+            Some(((fold(8), from), (fold(24), to)))
+        }
+        _ => None,
+    }
+}
+
+/// The pair an outgoing Ethernet frame goes on: its flow's
+/// (`pair_for_flow`), so that one connection keeps one pair - and the
+/// card, which steers a flow's incoming frames to the pair its last
+/// outgoing one took, answers on it. Anything without a flow: pair 0.
+pub fn pair_for_frame(frame: &[u8], pairs: u16) -> u16 {
+    if pairs <= 1 {
+        return 0;
+    }
+    flow_of(frame).map_or(0, |(a, b)| pair_for_flow(a, b, pairs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +229,17 @@ mod tests {
         assert_eq!(pairs(mq, 0, 4, 16), 1, "a card saying 0: one");
         assert_eq!(pairs(mq, 0x8001, 4, 16), 1, "past the specification's range: one");
         assert_eq!(pairs(mq, PAIRS_MAX, 100_000, u16::MAX), PAIRS_MAX);
+    }
+
+    #[test]
+    fn several_pairs_only_with_msix_and_caches_seen() {
+        let mq = FEATURE_MQ | FEATURE_CTRL_VQ;
+        assert_eq!(wanted_pairs(mq, 4, true, true, 4), 4);
+        assert_eq!(wanted_pairs(mq, 8, true, true, 4), 4, "the driver's limit");
+        assert_eq!(wanted_pairs(mq, 4, false, true, 4), 1, "polled, or on its pin");
+        assert_eq!(wanted_pairs(mq, 4, true, false, 4), 1, "DMA that does not see the caches");
+        assert_eq!(wanted_pairs(FEATURE_MQ, 4, true, true, 4), 1, "MQ without the control queue");
+        assert_eq!(wanted_pairs(0, 4, true, true, 4), 1);
     }
 
     #[test]
@@ -174,5 +276,100 @@ mod tests {
         }
         // 400 flows over 4 pairs: each takes a fair part (50 to 150).
         assert!(used.iter().all(|&n| (50..=150).contains(&n)), "{used:?}");
+    }
+
+    #[test]
+    fn receive_queues_take_the_first_entries_one_cpu_each() {
+        // 4 pairs, 8 entries: receive 0-3, transmit 4-7.
+        assert_eq!((0..4).map(|p| vector(p, false, 4, 8)).collect::<std::vec::Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!((0..4).map(|p| vector(p, true, 4, 8)).collect::<std::vec::Vec<_>>(), [4, 5, 6, 7]);
+        // One pair, two entries: as before multi-queue (K79).
+        assert_eq!((vector(0, false, 1, 2), vector(0, true, 1, 2)), (0, 1));
+        assert_eq!((vector(0, false, 1, 1), vector(0, true, 1, 1)), (0, 0));
+        // Fewer entries than queues: a pair's entry; fewer than pairs: 0.
+        assert_eq!((vector(3, false, 4, 7), vector(3, true, 4, 7)), (3, 3));
+        assert_eq!((vector(3, false, 4, 4), vector(2, true, 4, 4)), (3, 2));
+        assert_eq!((vector(3, false, 4, 3), vector(3, true, 4, 3)), (0, 0));
+        assert_eq!(vector(5, false, 4, 8), 0, "no such pair");
+    }
+
+    /// An Ethernet frame: IPv4 from `a` to `b`, `protocol`, the ports.
+    fn ipv4(a: [u8; 4], b: [u8; 4], protocol: u8, from: u16, to: u16, fragment: u16) -> std::vec::Vec<u8> {
+        let mut frame = std::vec![0u8; 14 + 20 + 8];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[14 + 6..14 + 8].copy_from_slice(&fragment.to_be_bytes());
+        frame[14 + 9] = protocol;
+        frame[14 + 12..14 + 16].copy_from_slice(&a);
+        frame[14 + 16..14 + 20].copy_from_slice(&b);
+        frame[34..36].copy_from_slice(&from.to_be_bytes());
+        frame[36..38].copy_from_slice(&to.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_frame_goes_on_its_connections_pair() {
+        let (guest, host) = ([10, 0, 2, 15], [10, 0, 2, 2]);
+        let mut used = [0u32; 4];
+        for port in 40000..40400u16 {
+            let out = ipv4(guest, host, 6, port, 9000, 0);
+            let pair = pair_for_frame(&out, 4);
+            assert_eq!(pair, pair_for_flow((guest, port), (host, 9000), 4));
+            // The answer's frame names the same flow: the same pair.
+            assert_eq!(pair, pair_for_frame(&ipv4(host, guest, 6, 9000, port, 0), 4));
+            used[usize::from(pair)] += 1;
+        }
+        assert!(used.iter().all(|&n| (50..=150).contains(&n)), "{used:?}");
+        // UDP too; another protocol by its addresses alone.
+        assert_eq!(pair_for_frame(&ipv4(guest, host, 17, 5, 53, 0), 4), pair_for_flow((guest, 5), (host, 53), 4));
+        assert_eq!(pair_for_frame(&ipv4(guest, host, 1, 5, 53, 0), 4), pair_for_flow((guest, 0), (host, 0), 4));
+        // Every fragment of a datagram on one pair, the first (MF) too.
+        let first = pair_for_frame(&ipv4(guest, host, 17, 5, 53, 0x2000), 4);
+        assert_eq!(first, pair_for_frame(&ipv4(guest, host, 17, 0, 0, 0x0010), 4));
+        assert_eq!(first, pair_for_flow((guest, 0), (host, 0), 4));
+        // One pair: 0 always.
+        assert_eq!(pair_for_frame(&ipv4(guest, host, 6, 40001, 9000, 0), 1), 0);
+    }
+
+    #[test]
+    fn frames_without_a_flow_go_on_pair_0() {
+        let mut arp = std::vec![0u8; 42];
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        assert_eq!(flow_of(&arp), None);
+        assert_eq!(pair_for_frame(&arp, 4), 0);
+        assert_eq!(flow_of(&[0u8; 13]), None, "too short for its type");
+        let mut short = ipv4([1, 2, 3, 4], [5, 6, 7, 8], 6, 1, 2, 0);
+        short.truncate(14 + 19);
+        assert_eq!(flow_of(&short), None, "shorter than an IPv4 header");
+        let mut bad = ipv4([1, 2, 3, 4], [5, 6, 7, 8], 6, 1, 2, 0);
+        bad[14] = 0x44;
+        assert_eq!(flow_of(&bad), None, "a header length under 20");
+        // Ports past the frame's end: 0.
+        let mut cut = ipv4([1, 2, 3, 4], [5, 6, 7, 8], 6, 1, 2, 0);
+        cut.truncate(14 + 22);
+        assert_eq!(flow_of(&cut), Some((([1, 2, 3, 4], 0), ([5, 6, 7, 8], 0))));
+    }
+
+    #[test]
+    fn ipv6_flows_keep_one_pair_both_ways() {
+        let mut frame = std::vec![0u8; 14 + 40 + 8];
+        frame[12..14].copy_from_slice(&[0x86, 0xDD]);
+        frame[14 + 6] = 6;
+        let a: [u8; 16] = core::array::from_fn(|n| n as u8);
+        let b: [u8; 16] = core::array::from_fn(|n| 0xF0 ^ (3 * n) as u8);
+        let make = |frame: &mut std::vec::Vec<u8>, from: &[u8; 16], to: &[u8; 16], fp: u16, tp: u16| {
+            frame[14 + 8..14 + 24].copy_from_slice(from);
+            frame[14 + 24..14 + 40].copy_from_slice(to);
+            frame[54..56].copy_from_slice(&fp.to_be_bytes());
+            frame[56..58].copy_from_slice(&tp.to_be_bytes());
+        };
+        make(&mut frame, &a, &b, 1234, 22);
+        let ((fa, pa), (fb, pb)) = flow_of(&frame).unwrap();
+        assert_eq!((pa, pb), (1234, 22));
+        assert_eq!(fa, [0 ^ 4 ^ 8 ^ 12, 1 ^ 5 ^ 9 ^ 13, 2 ^ 6 ^ 10 ^ 14, 3 ^ 7 ^ 11 ^ 15]);
+        assert_ne!(fa, fb);
+        let there = pair_for_frame(&frame, 4);
+        make(&mut frame, &b, &a, 22, 1234);
+        assert_eq!(pair_for_frame(&frame, 4), there);
     }
 }
