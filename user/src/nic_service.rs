@@ -36,7 +36,11 @@
 //! of the frames it sends, and no message for a frame - only a doorbell,
 //! when the other side has said it sleeps. A ring that is full drops
 //! the frame, as a full channel does; one to send waits in its ring
-//! while the card has no room, as pieces wait in the channel.
+//! while the card has no room, as pieces wait in the channel. A
+//! listener whose threads each send (net's shards, K203 step 5) brings
+//! further rings of frames to send in the same memory, one a thread:
+//! the k-th's frames go out on the card's queue pair k
+//! (`Card::send_on_pair`).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,6 +83,17 @@ pub trait Card {
         copy[..frame.len()].copy_from_slice(frame);
         hint.finish(&mut copy[..frame.len()]) && self.send(&copy[..frame.len()])
     }
+    /// As `send` or `send_hinted`, on the card's queue pair `pair`
+    /// (modulo its pairs) - a frame from a client's further ring of
+    /// frames to send (K203 step 5: a ring a thread, a pair a ring). A
+    /// card with one queue: `send` or `send_hinted`.
+    fn send_on_pair(&mut self, pair: usize, frame: &[u8], hint: Option<Hint>) -> bool {
+        let _ = pair;
+        match hint {
+            Some(hint) => self.send_hinted(frame, hint),
+            None => self.send(frame),
+        }
+    }
     /// Takes back what the card has finished sending.
     fn take_sent(&mut self);
 
@@ -120,6 +135,9 @@ struct Rings {
     base: *mut u8,
     frames_in: Producer,
     frames_out: Consumer,
+    /// The further rings of frames to send (K203 step 5), the k-th's
+    /// frames for queue pair k.
+    sends: alloc::vec::Vec<Consumer>,
 }
 
 impl Rings {
@@ -127,7 +145,11 @@ impl Rings {
     /// None, and the memory let go, if it is not RING_MEMORY bytes of
     /// fresh rings.
     fn take(who: Handle, memory: Handle) -> Option<Rings> {
-        let big_enough = crate::memory_size(memory).is_ok_and(|size| size >= nic::RING_MEMORY as u64);
+        let size = crate::memory_size(memory).unwrap_or(0);
+        let big_enough = size >= nic::RING_MEMORY as u64;
+        // Further rings to send through (K203 step 5): as many as fit
+        // whole, RING_SENDS_MAX at most.
+        let more = (size.saturating_sub(nic::RING_MEMORY as u64) / nic::RING_SEND_SIZE as u64).min(nic::RING_SENDS_MAX as u64) as usize;
         let base = if big_enough { crate::memory_map(memory, true).ok() } else { None };
         let Some(base) = base else {
             let _ = crate::close(memory);
@@ -137,6 +159,13 @@ impl Rings {
         // above), page-aligned, and kept until `release`. RING_TAKEN_AT
         // is 4-aligned, and both sides reach that word only atomically.
         let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
+        // SAFETY: as RING_TAKEN_AT's: 4-aligned, inside, only atomic.
+        let sends_taken = unsafe { &*(base.add(nic::RING_SENDS_AT) as *const AtomicU32) };
+        // SAFETY: each further ring's `ring::size(RING_CAPACITY)` bytes at
+        // `ring_send_at(k)` (64-aligned) lie inside the mapping, for k
+        // below `more` (from its size, above); this driver is their one
+        // consumer, as for RING_OUT.
+        let sends: Option<alloc::vec::Vec<Consumer>> = (0..more).map(|k| unsafe { Consumer::new(base.add(nic::ring_send_at(k)), nic::RING_CAPACITY) }).collect();
         // SAFETY: RING_IN and RING_OUT are 64-aligned, and each ring's
         // `ring::size(RING_CAPACITY)` bytes lie inside the mapping (the
         // layout's sums, RING_MEMORY at most). This driver is the one
@@ -148,9 +177,12 @@ impl Rings {
         };
         match rings {
             // Fresh: never taken before (a client's mistake, or a test).
-            Some((frames_in, frames_out)) if taken.load(Ordering::Acquire) == 0 => {
+            Some((frames_in, frames_out)) if taken.load(Ordering::Acquire) == 0 && sends.is_some() => {
+                let sends = sends.unwrap_or_default();
+                // (Said before RING_TAKEN, which the client reads first.)
+                sends_taken.store(sends.len() as u32, Ordering::Release);
                 taken.store(nic::RING_TAKEN, Ordering::Release);
-                Some(Rings { who, memory, base, frames_in, frames_out })
+                Some(Rings { who, memory, base, frames_in, frames_out, sends })
             }
             _ => {
                 let _ = crate::memory_unmap(base);
@@ -195,22 +227,73 @@ const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::JOINED_MAX);
 /// True if it was the frame the driver is to die in (K82, CRASH): it is
 /// not sent, and the caller dies.
 fn send_frame(stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card, frame: &[u8], hint: Option<Hint>) -> bool {
+    send_frame_on(stats, crash_in, card, None, frame, hint)
+}
+
+/// As `send_frame`, on queue pair `pair` if one is named (K203 step 5).
+fn send_frame_on(stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card, pair: Option<usize>, frame: &[u8], hint: Option<Hint>) -> bool {
     if *crash_in > 0 {
         *crash_in -= 1;
         if *crash_in == 0 {
             return true;
         }
     }
-    let sent = match hint {
-        Some(hint) => frame.len() >= nic::FRAME_MIN && card.send_hinted(frame, hint),
-        None => (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) && card.send(frame),
+    let fits = match hint {
+        Some(_) => frame.len() >= nic::FRAME_MIN,
+        None => (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()),
     };
+    let sent = fits
+        && match (pair, hint) {
+            (Some(pair), hint) => card.send_on_pair(pair, frame, hint),
+            (None, Some(hint)) => card.send_hinted(frame, hint),
+            (None, None) => card.send(frame),
+        };
     if sent {
         stats.sent += 1;
     } else {
         stats.refused += 1;
     }
     false
+}
+
+/// How a ring of frames to send was left by `drain`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drained {
+    /// Empty, or the card full.
+    Done,
+    /// The frame the driver is to die in (K82).
+    Die,
+    /// Its positions are wrong: not to be trusted.
+    Broken,
+}
+
+/// Sends the frames in `ring` while the card has room: on queue pair
+/// `pair` (a further ring, K203 step 5), or None for the pair each
+/// frame's connection hashes to (RING_OUT).
+fn drain(ring: &mut Consumer, pair: Option<usize>, from_ring: &mut [u8], stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card) -> Drained {
+    while !card.transmit_full() {
+        let (tag, length) = match ring.next(from_ring) {
+            Ok(Some(record)) => record,
+            Ok(None) => break,
+            Err(ring::Error::TooLong) => {
+                stats.refused += 1;
+                continue;
+            }
+            Err(_) => return Drained::Broken,
+        };
+        let record = &from_ring[..length];
+        let (hint, frame) = if tag & nic::RING_HINTED != 0 && length >= Hint::SIZE {
+            let mut message = [nic::HINT; 1 + Hint::SIZE];
+            message[1..].copy_from_slice(&record[..Hint::SIZE]);
+            (Hint::from_message(&message), &record[Hint::SIZE..])
+        } else {
+            (None, record)
+        };
+        if send_frame_on(stats, crash_in, card, pair, frame, hint) {
+            return Drained::Die;
+        }
+    }
+    Drained::Done
 }
 
 /// Lets go of `who`'s rings, if it had any.
@@ -337,41 +420,32 @@ impl Service {
     }
 
     /// The frames waiting in the listeners' rings (K54), sent while the
-    /// card has room. True if one was the frame to die in (K82).
+    /// card has room: each listener's RING_OUT, and its further rings
+    /// (K203 step 5), each on its queue pair. True if one was the frame
+    /// to die in (K82).
     fn send_from_rings(&mut self, card: &mut impl Card) -> bool {
         for slot in &mut self.rings {
             let Some(rings) = slot else { continue };
-            while !card.transmit_full() {
-                let (tag, length) = match rings.frames_out.next(&mut self.from_ring) {
-                    Ok(Some(record)) => record,
-                    Ok(None) => break,
-                    Err(ring::Error::TooLong) => {
-                        self.stats.refused += 1;
-                        continue;
+            let mut drained = drain(&mut rings.frames_out, None, &mut self.from_ring, &mut self.stats, &mut self.crash_in, card);
+            for (k, ring) in rings.sends.iter_mut().enumerate() {
+                if drained != Drained::Done {
+                    break;
+                }
+                drained = drain(ring, Some(k), &mut self.from_ring, &mut self.stats, &mut self.crash_in, card);
+            }
+            match drained {
+                Drained::Done => {}
+                Drained::Die => return true,
+                // The client's mistake: its rings are given up, and it
+                // is a listener no longer (it finds its channel closed,
+                // and asks again).
+                Drained::Broken => {
+                    let who = rings.who;
+                    self.listeners.remove(who);
+                    if let Some(r) = slot.take() {
+                        r.release();
                     }
-                    // The client's mistake: its rings are given up, and
-                    // it is a listener no longer (it finds its channel
-                    // closed, and asks again).
-                    Err(_) => {
-                        let who = rings.who;
-                        self.listeners.remove(who);
-                        if let Some(r) = slot.take() {
-                            r.release();
-                        }
-                        let _ = crate::close(who);
-                        break;
-                    }
-                };
-                let record = &self.from_ring[..length];
-                let (hint, frame) = if tag & nic::RING_HINTED != 0 && length >= Hint::SIZE {
-                    let mut message = [nic::HINT; 1 + Hint::SIZE];
-                    message[1..].copy_from_slice(&record[..Hint::SIZE]);
-                    (Hint::from_message(&message), &record[Hint::SIZE..])
-                } else {
-                    (None, record)
-                };
-                if send_frame(&mut self.stats, &mut self.crash_in, card, frame, hint) {
-                    return true;
+                    let _ = crate::close(who);
                 }
             }
         }
@@ -384,6 +458,9 @@ impl Service {
         let mut asleep = true;
         for rings in self.rings.iter().flatten() {
             asleep &= rings.frames_out.sleep();
+            for ring in &rings.sends {
+                asleep &= ring.sleep();
+            }
         }
         if !asleep {
             self.rings_awake();
@@ -394,6 +471,9 @@ impl Service {
     fn rings_awake(&self) {
         for rings in self.rings.iter().flatten() {
             rings.frames_out.awake();
+            for ring in &rings.sends {
+                ring.awake();
+            }
         }
     }
 

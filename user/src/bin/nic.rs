@@ -1087,10 +1087,16 @@ impl Card {
     /// with a HINT for the card (K58) if there is one. False if the card
     /// has no room. Said once, when frames have gone out on every one of
     /// several pairs: connections are spread over them.
-    fn send(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+    /// On pair `on` (modulo the pairs used) if one is named: a frame
+    /// from a further ring of frames to send, one a thread of net's
+    /// (K203 step 5).
+    fn send(&mut self, on: Option<usize>, frame: &[u8], hint: Option<nic::Hint>) -> bool {
         let (registers, accepted, header, active) = (self.registers, self.accepted, self.header, self.active);
         let pairs = self.active();
-        let pair = usize::from(multiqueue::pair_for_frame(frame, pairs.len() as u16));
+        let pair = match on {
+            Some(on) => on % pairs.len().max(1),
+            None => usize::from(multiqueue::pair_for_frame(frame, pairs.len() as u16)),
+        };
         let sent = match pairs.get_mut(pair) {
             Some(pair) => pair.send(registers, accepted, header, frame, hint),
             None => false,
@@ -1103,6 +1109,16 @@ impl Card {
             }
         }
         sent
+    }
+
+    /// Whether the card was agreed to do what `hint` asks (K58): finish
+    /// the checksum, and cut up a segment only with HOST_TSO4.
+    fn hint_agreed(&self, frame: &[u8], hint: nic::Hint) -> bool {
+        let segmenting = hint.segment != 0;
+        if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
+            return false;
+        }
+        segmenting || frame.len() <= nic::FRAME_MAX
     }
 }
 
@@ -1143,7 +1159,18 @@ impl nic_service::Card for Card {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        Card::send(self, frame, None)
+        Card::send(self, None, frame, None)
+    }
+
+    /// On queue pair `pair` (K203 step 5), as far as the card was agreed
+    /// to do what the hint asks - `send_hinted`'s checks.
+    fn send_on_pair(&mut self, pair: usize, frame: &[u8], hint: Option<nic::Hint>) -> bool {
+        if let Some(hint) = hint {
+            if !self.hint_agreed(frame, hint) {
+                return false;
+            }
+        }
+        Card::send(self, Some(pair), frame, hint)
     }
 
     fn offloads(&self) -> u8 {
@@ -1168,14 +1195,7 @@ impl nic_service::Card for Card {
 
     /// The card does it (K58) - as far as it was agreed to.
     fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
-        let segmenting = hint.segment != 0;
-        if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
-            return false;
-        }
-        if !segmenting && frame.len() > nic::FRAME_MAX {
-            return false;
-        }
-        Card::send(self, frame, Some(hint))
+        self.hint_agreed(frame, hint) && Card::send(self, None, frame, Some(hint))
     }
 
     fn take_sent(&mut self) {

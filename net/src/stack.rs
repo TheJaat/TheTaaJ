@@ -1256,7 +1256,11 @@ impl Stack {
     /// outside can choose ports that all land on one shard. This
     /// machine's own address is left out: it follows from `remote` by the
     /// routes, and the hash must not change while a connection lasts.
-    /// With one shard, 0 without a hash.
+    /// The two ports are taken in order (step 4), so a loopback
+    /// connection's two ends - the same address as `remote` on both -
+    /// are on one shard; one between two of this machine's addresses
+    /// (127.0.0.2 from 127.0.0.1) may still cross. With one shard, 0
+    /// without a hash.
     pub fn shard_of(&self, local_port: u16, remote: Ip, remote_port: u16) -> usize {
         shard_of(&self.secret, self.shards.len(), local_port, remote, remote_port)
     }
@@ -2564,8 +2568,13 @@ fn shard_of(secret: &[u8; SECRET], shards: usize, local_port: u16, remote: Ip, r
     };
     let at = 5 + bytes.len();
     ends[5..at].copy_from_slice(bytes);
-    ends[at..at + 2].copy_from_slice(&local_port.to_be_bytes());
-    ends[at + 2..at + 4].copy_from_slice(&remote_port.to_be_bytes());
+    // The two ports in order, the lower first (K203 step 4): a loopback
+    // connection's two ends - each with this machine as `remote`, and
+    // the other's port as `remote_port` - hash alike and are on one
+    // shard, so that its segments never cross to another thread.
+    let (low, high) = (local_port.min(remote_port), local_port.max(remote_port));
+    ends[at..at + 2].copy_from_slice(&low.to_be_bytes());
+    ends[at + 2..at + 4].copy_from_slice(&high.to_be_bytes());
     let mut hash = [0u8; 4];
     // (Only fails for a key or an output of a size BLAKE2s has not.)
     let _ = crypto::blake2::blake2s(&mut hash, secret, &ends[..at + 4]);
@@ -4975,21 +4984,59 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_across_two_shards_carries_much_whole_and_in_order() {
+    fn a_loopback_connections_two_ends_are_on_one_shard() {
+        let mut stack = sharded(4, 0x3C);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let mut shards_used = [0usize; 4];
+        // To 127.0.0.1, to this machine's card address and to ::1, from
+        // ports chosen and from ports given: each connection's two ends
+        // on one shard, the SYN on that shard's own queue.
+        for (k, to) in [Ip::V4(LOOPBACK), Ip::V4(OURS), Ip::V6(Ipv6::LOOPBACK)].into_iter().enumerate() {
+            for port in (41000 + 100 * k as u16)..(41020 + 100 * k as u16) {
+                let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
+                let s = stack.locate(n).unwrap().0;
+                assert_eq!(s, stack.shard_of(9000, stack.source_for(to), port), "port {port} to {to:?}");
+                let looped = stack.common.looped.lock();
+                assert_eq!(looped.queues.iter().map(VecDeque::len).sum::<usize>(), looped.queues[s].len(), "the SYN on its own shard's queue");
+                drop(looped);
+                settle(&mut stack, 0, &mut cards);
+                let (accepted, _, _) = stack.tcp_accept(9000).unwrap();
+                assert_eq!(stack.locate(accepted).unwrap().0, s, "both ends on shard {s}");
+                assert!(on_its_shard(&stack, accepted) && on_its_shard(&stack, n));
+                shards_used[s] += 1;
+                stack.tcp_abort(n, 0, &mut cards);
+                stack.tcp_abort(accepted, 0, &mut cards);
+                settle(&mut stack, 0, &mut cards);
+            }
+        }
+        // And still spread over every shard.
+        assert!(shards_used.iter().all(|&count| count >= 5), "{shards_used:?}");
+        assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        // The hash takes the ports in either order, and only the ports:
+        // for an address the ends differ on, they may not agree.
+        let to = Ip::V4(PEER);
+        assert!((1..2000u16).all(|port| stack.shard_of(port, to, 80) == stack.shard_of(80, to, port)));
+    }
+
+    #[test]
+    fn a_loopback_connection_carries_much_whole_and_in_order_beside_others() {
         let mut stack = sharded(4, 0x5A);
         assert_eq!((stack.shards(), stack.places), (4, TCP_CONNECTIONS / 4));
         let mut cards = Cards::default();
         assert!(stack.tcp_listen(9000));
-        // A port whose connection's two ends are on two shards.
+        // Its two ends on one shard (step 4), and its SYN on that shard's
+        // own queue (K203: a shard's thread takes its own, in order).
+        // (No other loopback address answers as itself: 127.0.0.2 is
+        // answered from 127.0.0.1, which the connection there does not
+        // take for its own - loopback never crosses shards.)
         let to = Ip::V4(Ipv4([127, 0, 0, 1]));
-        let port = (40000..41000).find(|&port| stack.shard_of(port, to, 9000) != stack.shard_of(9000, to, port)).unwrap();
+        let port = 40000;
         let a = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
-        // Its SYN waits on the queue of the shard of the end it is for,
-        // not on its own shard's (K203: one thread takes them all in
-        // order; a shard's thread will take its own).
         let (ours, theirs) = (stack.locate(a).unwrap().0, stack.shard_of(9000, to, port));
+        assert_eq!(ours, theirs);
         let looped = stack.common.looped.lock();
-        assert_eq!((looped.queues[theirs].len(), looped.queues[ours].len()), (1, 0));
+        assert_eq!((looped.queues[theirs].len(), looped.queues.iter().map(VecDeque::len).sum::<usize>()), (1, 1));
         drop(looped);
         // And eight more beside it, from ports `port_for` chose, each
         // with a little to carry.

@@ -73,7 +73,7 @@ use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::{Ip, Ipv4, Ipv6};
 use taaj::hold::Hold;
-use taaj::nic::{Frames, Nic};
+use taaj::nic::{Frames, Nic, SendRing};
 use taaj::services::Services;
 use taaj::{println, Error, Handle};
 
@@ -465,11 +465,21 @@ impl Card<'_> {
         }
         let deadline = taaj::ticks() + CARD_WAIT;
         // (The cards' lock is held for one frame's push into the ring,
-        // and given back while the driver is waited for.)
+        // and given back while the driver is waited for. A shard's thread
+        // pushes into its own ring to the card, K203 step 5, under a lock
+        // only the control thread ever takes besides - when the card's
+        // driver is listened to again.)
         loop {
-            let sent = match self.cards.lock().get_mut(on) {
-                Some(card) => card.send_hinted(frame, hint),
-                None => Err(Error::InvalidArgument),
+            let own = self.cards.sends.get(self.own).map(|rings| rings.lock());
+            let sent = match own {
+                Some(mut rings) if rings.get(on).is_some_and(Option::is_some) => match rings.get_mut(on) {
+                    Some(Some(ring)) => ring.send_hinted(frame, hint),
+                    _ => Err(Error::InvalidArgument),
+                },
+                _ => match self.cards.lock().get_mut(on) {
+                    Some(card) => card.send_hinted(frame, hint),
+                    None => Err(Error::InvalidArgument),
+                },
             };
             match sent {
                 Ok(()) => {
@@ -489,26 +499,39 @@ impl Card<'_> {
 }
 
 /// The cards (K57), shared by the service's threads (K203 step 3): the
-/// control thread adds, replaces and asks them; every thread sends
-/// through them, one frame at a time under the lock.
+/// control thread adds, replaces and asks them, and sends through them,
+/// one frame at a time under the lock. Each shard's thread sends through
+/// a ring of its own to each card (K203 step 5: `sends[shard][card]`),
+/// which goes out on the card's queue pair of the shard's number - or,
+/// from a driver that took none, through the card's `Nic` as the
+/// control thread does.
 struct Cards {
     cards: taaj::sync::Mutex<alloc::vec::Vec<Nic>>,
+    sends: alloc::vec::Vec<taaj::sync::Mutex<alloc::vec::Vec<Option<SendRing>>>>,
 }
 
-// SAFETY: a `Nic` is not Send for its `Rc` of the ring's mapping, shared
-// with the `Frames` that receives through it. Every `Nic` here is
-// reached only under the lock, and nothing a send does touches that
-// `Rc`'s count: it is cloned (`listen_ring`) and dropped (a `Nic`
-// replaced, a `Frames` dropped) by the control thread alone. So the
-// count is only ever changed on one thread, and the ring's producer
-// only ever used by one thread at a time.
-unsafe impl Sync for Cards {}
-// SAFETY: as above.
-unsafe impl Send for Cards {}
-
 impl Cards {
+    fn new(cards: alloc::vec::Vec<Nic>) -> Cards {
+        Cards { cards: taaj::sync::Mutex::new(cards), sends: (0..SHARDS).map(|_| taaj::sync::Mutex::new(alloc::vec::Vec::new())).collect() }
+    }
+
     fn lock(&self) -> taaj::sync::MutexGuard<'_, alloc::vec::Vec<Nic>> {
         self.cards.lock()
+    }
+
+    /// Card `on`'s driver listened to again (or for the first time):
+    /// `rings`, as many as it took, the shards' rings to it from now on,
+    /// the first shard's first - and the shards past them send through
+    /// the card's `Nic`.
+    fn set_sends(&self, on: usize, rings: alloc::vec::Vec<SendRing>) {
+        let mut rings = rings.into_iter();
+        for shard in &self.sends {
+            let mut shard = shard.lock();
+            if shard.len() <= on {
+                shard.resize_with(on + 1, || None);
+            }
+            shard[on] = rings.next();
+        }
     }
 }
 
@@ -1282,6 +1305,7 @@ impl Service {
                     hotplug::Change::Gone => {
                         self.link_up[on] = false;
                         frames[on] = None;
+                        card.set_sends(on, alloc::vec::Vec::new());
                         self.stack.reset_interface(on, empty([0; 6]));
                         self.groups_told = None;
                         println!("[net] the {what} has gone: its interface dropped");
@@ -1322,7 +1346,10 @@ impl Service {
         self.groups_told = None;
         // The driver answered: it takes LISTEN now. Once; if it does not,
         // it is gone again, which its INFO's answer will say.
-        frames[on] = card.lock()[on].listen_ring(&TYPES).ok();
+        let listened = card.lock()[on].listen_ring_with(&TYPES, SHARDS).ok();
+        let (listened, sends) = listened.map_or((None, alloc::vec::Vec::new()), |(frames, sends)| (Some(frames), sends));
+        frames[on] = listened;
+        card.set_sends(on, sends);
         self.stack.enable_ipv6(on, ms);
         let replaced = matches!(change, hotplug::Change::Replace { .. });
         println!(
@@ -2341,10 +2368,13 @@ const _: () = assert!(net::ports::PORTS_FOR_ALL == protocol::PORTS_FOR_ALL);
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs. Both
 /// ways through shared rings (K54), where the driver takes them.
-fn listen(card: &mut Nic) -> Frames {
+///
+/// With a ring to send through for each shard's thread (K203 step 5),
+/// as many as the driver took: for `Cards::set_sends`.
+fn listen(card: &mut Nic) -> (Frames, alloc::vec::Vec<SendRing>) {
     loop {
-        if let Ok(frames) = card.listen_ring(&TYPES) {
-            return frames;
+        if let Ok(listened) = card.listen_ring_with(&TYPES, SHARDS) {
+            return listened;
         }
         taaj::sleep(10);
     }
@@ -2378,13 +2408,14 @@ fn main() -> i64 {
             return 3;
         }
     };
-    let mut frames: alloc::vec::Vec<Option<Frames>> = card.iter_mut().map(|first| Some(listen(first))).collect();
+    let (frames, first_sends): (alloc::vec::Vec<Option<Frames>>, alloc::vec::Vec<_>) = card.iter_mut().map(|first| listen(first)).map(|(frames, sends)| (Some(frames), sends)).unzip();
+    let mut frames = frames;
     let mac = described.map_or([0; 6], |described| described.address);
     // What the card does itself (K58).
     let offloads = described.map_or(0, |described| described.offloads);
     // What its threads share (K203 step 3).
     let shared = Arc::new(Shared {
-        cards: Cards { cards: taaj::sync::Mutex::new(card) },
+        cards: Cards::new(card),
         listeners: taaj::sync::Mutex::new([None; LISTENERS]),
         hold: Hold::find(),
         bells: (0..SHARDS).filter_map(|_| Bell::new()).collect(),
@@ -2397,6 +2428,9 @@ fn main() -> i64 {
         return 4;
     }
     let card = &shared.cards;
+    for (on, sends) in first_sends.into_iter().enumerate() {
+        card.set_sends(on, sends);
+    }
 
     let mut service = Service {
         // No address until DHCP has said (K30): asked from 0.0.0.0.
@@ -2508,9 +2542,13 @@ fn main() -> i64 {
     if let Some(second) = second {
         let mut second = Nic::new(second);
         if let Ok(info) = second.info() {
-            let mut listened = listen(&mut second);
+            let (mut listened, sends) = listen(&mut second);
             let offloads = offloads_of(&second, info.offloads);
-            card.lock().push(second);
+            let mut cards = card.lock();
+            cards.push(second);
+            let second_on = cards.len() - 1;
+            drop(cards);
+            card.set_sends(second_on, sends);
             service.link_up[1] = info.link_up;
             let on = service.stack.add_interface(Config { mac: info.address, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }).unwrap_or(1);
             // What it does itself (K58): its own, not the first card's.
@@ -2733,7 +2771,9 @@ fn main() -> i64 {
                         // The driver has gone, and init is starting
                         // another: ask that one.
                         Err(_) => {
-                            frames[on] = Some(listen(&mut card.lock()[on]));
+                            let (listened, sends) = listen(&mut card.lock()[on]);
+                            frames[on] = Some(listened);
+                            card.set_sends(on, sends);
                             // Its offloads again: large segments only if
                             // the new driver took the rings (K228 step 2).
                             let offered = service.offered.get(on).copied().unwrap_or(0);

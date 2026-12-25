@@ -580,6 +580,27 @@ fn main() -> i64 {
     check!(next(&mut again, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(200), "the new rings get the answer");
     check!(ringed.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the old rings' listener is told that it is one no longer");
 
+    // Further rings to send through, one a thread (K203 step 5): the
+    // driver takes as many as asked, and a frame through each goes out.
+    let Ok((mut more, mut sends)) = card.listen_ring_with(&[u16::from_be_bytes(TYPE)], 2) else {
+        println!("[niccheck] FAILED: cannot listen with further rings to send through");
+        return line!() as i64;
+    };
+    check!(sends.len() == 2, "the driver takes two further rings to send through");
+    for (k, ring) in sends.iter_mut().enumerate() {
+        let number = 70 + k as u8;
+        frame(&mut out, &ours, ECHO, number, 300);
+        check!(ring.send_hinted(&out[..300], None).is_ok(), "a frame can be put in a further ring");
+        sent += 1;
+        check!(next(&mut more, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(300) && back[15] == number, "a frame through a further ring goes out, and its answer comes back");
+        check!((16..300).all(|i| back[i] == out[i] ^ FLIP), "every byte of it");
+    }
+    frame(&mut out, &ours, ECHO, 72, 200);
+    check!(card.send(&out[..200]).is_ok(), "the first ring to send through still takes frames beside them");
+    sent += 1;
+    check!(next(&mut more, &mut back, ECHOED, taaj::ticks() + WAIT) == Some(200) && back[15] == 72, "and its answer comes back");
+    check!(again.next_until(&mut back, taaj::ticks() + 10) == Err(taaj::Error::PeerClosed), "the rings' listener before is told that it is one no longer");
+
     // The counters add up.
     let Ok(after) = card.stats() else {
         println!("[niccheck] FAILED: the driver stopped counting");

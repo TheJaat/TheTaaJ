@@ -141,7 +141,7 @@ static inline size_t nic_checked_encode(unsigned char *out, size_t room, const v
     return at;
 }
 
-/* Frames through shared rings (K54), in place of messages: as Listen, with `memory`, abi::nic::RING_MEMORY bytes, zeroed, for two rings - the frames received at RING_IN, written by the driver, and the frames to send at RING_OUT, written by the client (the ring crate's layout). Not answered: the client asks Info after it, and finds abi::nic::RING_TAKEN at the memory's start if the driver took the rings; a driver that did not closed both handles. Handles: frames, memory. Its length, or 0 if it does not fit. */
+/* Frames through shared rings (K54), in place of messages: as Listen, with `memory`, abi::nic::RING_MEMORY bytes, zeroed, for two rings - the frames received at RING_IN, written by the driver, and the frames to send at RING_OUT, written by the client (the ring crate's layout). Not answered: the client asks Info after it, and finds abi::nic::RING_TAKEN at the memory's start if the driver took the rings; a driver that did not closed both handles. A memory RING_SEND_SIZE bytes longer for each (K203 step 5, at most RING_SENDS_MAX) asks for further rings of frames to send, one a client's thread, the k-th's frames on the card's queue pair k; the driver says how many it took at RING_SENDS_AT (0: none). Handles: frames, memory. Its length, or 0 if it does not fit. */
 static inline size_t nic_listen_ring_encode(unsigned char *out, size_t room, const void *types, size_t types_length)
 {
     size_t at = 0;
