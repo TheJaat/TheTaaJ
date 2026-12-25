@@ -41,13 +41,18 @@ pub struct Battery {
     /// `_BST`'s state bits.
     pub state: u64,
     pub model: String,
+    /// The design voltage (mV) where the battery counts in mAh (`_BIF`'s
+    /// power unit 1): what turns mWh back into its own units, for
+    /// `_BTP` (battery-trip-1). None: it counts in mWh.
+    pub mah_voltage: Option<u64>,
 }
 
 impl Battery {
     /// Percent of the last full charge, if both are known.
     pub fn percent(&self) -> Option<u64> {
         let (r, f) = (self.remaining?, self.full?);
-        (f > 0).then(|| (r * 100 / f).min(100))
+        // u128: a firmware's capacity is any 64-bit number.
+        (f > 0).then(|| (u128::from(r) * 100 / u128::from(f)).min(100) as u64)
     }
 
     pub fn state_text(&self) -> &'static str {
@@ -135,6 +140,9 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Battery {
         Some(1) => Some(v? * voltage? / 1000),
         _ => v,
     };
+    if unit == Some(1) {
+        b.mah_voltage = voltage.filter(|v| *v > 0);
+    }
     b.design = to_mwh(design);
     b.full = to_mwh(full);
     b.model = model;
@@ -144,6 +152,57 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Battery {
         b.remaining = to_mwh(int(&st, 2));
     }
     b
+}
+
+/// The charge's next step (battery-trip-1, K17): the remaining capacity,
+/// in mWh, at which the firmware should notify through `_BTP` - the
+/// level where power's reading of the battery next changes (a 5 % step,
+/// as `look_at_batteries` says a battery). Discharging: the level of
+/// the step it is in, which the firmware tells when the charge falls
+/// under it (the critical level, 5 %, is a step too). Charging: the
+/// step above. None - `_BTP` cleared (0) - when
+/// neither, when the charge is not known, or at the end (empty, full).
+pub fn trip(b: &Battery) -> Option<u64> {
+    let (remaining, full) = (b.remaining?, b.full?);
+    if !b.present {
+        return None;
+    }
+    // None for a last full charge of 0, too.
+    let percent = b.percent()?;
+    let at = |level: u64| (u128::from(full) * u128::from(level) / 100) as u64;
+    if b.state & CHARGING != 0 {
+        let level = (percent / STEP + 1) * STEP;
+        (level <= 100 && at(level) > remaining).then(|| at(level))
+    } else if b.state & DISCHARGING != 0 {
+        // The reading moves when the charge falls under this step's
+        // level (the percent is rounded down, so what remains is never
+        // under it now).
+        let level = percent / STEP * STEP;
+        (level > 0).then(|| at(level))
+    } else {
+        None
+    }
+}
+
+/// The 5 % steps a battery is said in.
+pub const STEP: u64 = 5;
+
+/// `mwh` in the battery's own units, as `_BTP` takes it: mAh where it
+/// counts in mAh (times 1000, over its design voltage), else itself.
+pub fn in_own_units(b: &Battery, mwh: u64) -> u64 {
+    match b.mah_voltage {
+        Some(v) => u64::try_from(u128::from(mwh) * 1000 / u128::from(v.max(1))).unwrap_or(u64::MAX),
+        None => mwh,
+    }
+}
+
+/// Sets battery `path`'s trip (`_BTP`, ACPI 6.5 10.2.2.8): `level` in
+/// its own units, 0 to clear. None where it has no `_BTP` (optional);
+/// Some(false) where the method failed.
+pub fn set_trip(aml: &mut Interpreter, path: &str, level: u64, host: &mut dyn Host) -> Option<bool> {
+    let method = alloc::format!("{path}._BTP");
+    aml.get(&method)?;
+    Some(aml.evaluate(&method, &[Object::Integer(level)], host).is_ok())
 }
 
 /// Whether adapter `path` says mains is there (`_PSR`).
@@ -408,8 +467,76 @@ mod tests {
     }
 
     #[test]
+    fn the_trip_is_the_charges_next_step() {
+        let b = |remaining, state| Battery { present: true, full: Some(45000), remaining: Some(remaining), state, ..Battery::default() };
+        // 66 %: under 65 % (29250) is the next step down.
+        assert_eq!(trip(&b(30000, DISCHARGING)), Some(29250));
+        // At a step exactly (60 %): still under it - the reading moves
+        // only when the charge falls under 27000; just under, 55 %.
+        assert_eq!(trip(&b(27000, DISCHARGING)), Some(27000));
+        assert_eq!(trip(&b(26999, DISCHARGING)), Some(24750));
+        // The critical level is a step: 7 % trips under 5 %, and 5 %
+        // under itself; under 5 %, nothing left to tell (0 is no trip).
+        assert_eq!(trip(&b(3150, DISCHARGING)), Some(2250));
+        assert_eq!(trip(&b(2250, DISCHARGING)), Some(2250));
+        assert_eq!(trip(&b(2249, DISCHARGING)), None);
+        assert_eq!(trip(&b(1000, DISCHARGING)), None);
+        // Charging: the step above; full, none.
+        assert_eq!(trip(&b(30000, CHARGING)), Some(31500));
+        assert_eq!(trip(&b(29250, CHARGING)), Some(31500), "65 % exactly: 70 % next");
+        assert_eq!(trip(&b(44999, CHARGING)), Some(45000));
+        assert_eq!(trip(&b(45000, CHARGING)), None);
+        // A tiny battery: 15 % of 10 is 1, no more than what remains -
+        // no level the charge could climb to.
+        assert_eq!(trip(&Battery { full: Some(10), ..b(1, CHARGING) }), None);
+        // More than its last full charge: 100 %, nothing to climb to.
+        let over = b(46000, CHARGING);
+        assert_eq!((over.percent(), trip(&over)), (Some(100), None));
+        // Neither, not known, not there.
+        assert_eq!(trip(&b(30000, 0)), None);
+        assert_eq!(trip(&Battery { remaining: None, ..b(30000, DISCHARGING) }), None);
+        assert_eq!(trip(&Battery { full: Some(0), ..b(0, DISCHARGING) }), None);
+        assert_eq!(trip(&Battery { present: false, ..b(30000, DISCHARGING) }), None);
+        // In its own units: mAh at 11.1 V.
+        let mah = Battery { mah_voltage: Some(11100), ..b(30000, DISCHARGING) };
+        assert_eq!(in_own_units(&mah, 29250), 2635);
+        assert_eq!(in_own_units(&b(0, 0), 29250), 29250);
+        // A firmware's numbers past any battery's: no overflow.
+        let huge = Battery { full: Some(u64::MAX - 2), remaining: Some(u64::MAX - 3), ..b(0, DISCHARGING) };
+        assert_eq!(huge.percent(), Some(99));
+        assert!(trip(&huge).is_some());
+        assert_eq!(in_own_units(&Battery { mah_voltage: Some(1), ..huge }, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_battery_that_notifies_at_its_trip() {
+        let mut aml = loaded(include_bytes!("../testdata/ssdt-battery-trip.aml"));
+        let path = "\\_SB_.BAT0";
+        let b = read(&mut aml, path, &mut Nothing);
+        assert_eq!((b.remaining, b.percent(), b.mah_voltage), (Some(29000), Some(64), None), "each read drains 1000");
+        let level = trip(&b).unwrap();
+        assert_eq!(level, 27000);
+        assert_eq!(set_trip(&mut aml, path, level, &mut Nothing), Some(true));
+        assert!(aml.notified.is_empty());
+        // 28000: over the trip, quiet; 27000: not under it; 26000: under.
+        for remaining in [28000, 27000] {
+            assert_eq!(read(&mut aml, path, &mut Nothing).remaining, Some(remaining));
+            assert!(aml.notified.is_empty(), "{remaining}");
+        }
+        assert_eq!(read(&mut aml, path, &mut Nothing).remaining, Some(26000));
+        assert_eq!(aml.notified, [(String::from("\\_SB_.BAT0"), 0x80)]);
+        // The floor: no more, and the trip the firmware cleared stays so.
+        aml.notified.clear();
+        assert_eq!(read(&mut aml, path, &mut Nothing).remaining, Some(26000));
+        assert!(aml.notified.is_empty());
+        // No _BTP: None, nothing evaluated.
+        let mut plain = loaded(ON_BATTERY);
+        assert_eq!(set_trip(&mut plain, path, 1, &mut Nothing), None);
+    }
+
+    #[test]
     fn the_summary_of_two_batteries() {
-        let b = |remaining, full, rate, state| Battery { path: "\\_SB_.BAT0".into(), present: true, design: Some(50000), full: Some(full), remaining: Some(remaining), rate: Some(rate), state, model: String::new() };
+        let b = |remaining, full, rate, state| Battery { path: "\\_SB_.BAT0".into(), present: true, design: Some(50000), full: Some(full), remaining: Some(remaining), rate: Some(rate), state, model: String::new(), mah_voltage: None };
         // Two discharging: 30000 + 10000 of 40000 + 40000 at 8000 + 2000 mW.
         let s = summary(&[b(30000, 40000, 8000, DISCHARGING), b(10000, 40000, 2000, DISCHARGING)], Some(true));
         assert_eq!(s, Summary { source: 2, count: 2, percent: 50, state: 1, rate_mw: 10000, minutes: 240 });

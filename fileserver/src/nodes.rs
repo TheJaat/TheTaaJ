@@ -112,6 +112,8 @@ pub struct MapTarget {
     /// Whether a copy may be kept, and given to the next who asks
     /// (`mapcache::cacheable`).
     pub cache: bool,
+    /// Asked with protocol::MAP_PROGRAM: a program's image.
+    pub program: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -669,8 +671,17 @@ impl Nodes {
     fn mapped(&self, store: &mut impl Store, id: NodeId, message: &[u8]) -> Result<MapTarget, Status> {
         let request = Request::decode(message).filter(|request| request.op == protocol::MAP).ok_or(Status::BadRequest)?;
         let offset = request.number;
-        let length = <[u8; 8]>::try_from(request.data).map(u64::from_le_bytes).map_err(|_| Status::BadRequest)?;
-        if offset % protocol::MAP_ALIGN != 0 || length == 0 {
+        // The length, and the flags after it if there are any.
+        let word = |at: usize| request.data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
+        let (length, flags) = match request.data.len() {
+            8 => (word(0), Some(0)),
+            16 => (word(0), word(8)),
+            _ => (None, None),
+        };
+        let (Some(length), Some(flags)) = (length, flags) else {
+            return Err(Status::BadRequest);
+        };
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !protocol::MAP_PROGRAM != 0 {
             return Err(Status::BadRequest);
         }
         if length > protocol::MAP_MAX {
@@ -687,7 +698,7 @@ impl Nodes {
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0 })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -1245,6 +1256,25 @@ mod tests {
         let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &[1, 2, 3] }.encode(&mut message).unwrap();
         let mut reply = [0u8; MESSAGE_MAX];
         assert!(nodes.map_target(&mut store, ROOT, &message[..n], &mut reply).is_err() && reply[0] == Status::BadRequest as u8, "no length");
+        // The flags after the length (k212-images-2): MAP_PROGRAM, or
+        // none; any other bit, or a length of another size, refused.
+        fn flagged(nodes: &Nodes, store: &mut impl Store, flags: &[u8]) -> Result<bool, u8> {
+            let mut data = [0u8; 24];
+            data[..8].copy_from_slice(&4096u64.to_le_bytes());
+            data[8..8 + flags.len()].copy_from_slice(flags);
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data[..8 + flags.len()] }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, ROOT, &message[..n], &mut reply).map(|target| target.program).map_err(|_| reply[0])
+        }
+        let bad = Err(Status::BadRequest as u8);
+        assert_eq!(flagged(&nodes, &mut store, &protocol::MAP_PROGRAM.to_le_bytes()), Ok(true));
+        assert_eq!(flagged(&nodes, &mut store, &0u64.to_le_bytes()), Ok(false));
+        assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().program, "8 bytes: no flags");
+        assert_eq!(flagged(&nodes, &mut store, &2u64.to_le_bytes()), bad, "an unknown flag");
+        assert_eq!(flagged(&nodes, &mut store, &(1u64 << 63 | 1).to_le_bytes()), bad, "an unknown flag beside MAP_PROGRAM");
+        assert_eq!(flagged(&nodes, &mut store, &[1, 0, 0, 0]), bad, "12 bytes");
+        assert_eq!(flagged(&nodes, &mut store, &[0; 16]), bad, "24 bytes");
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));

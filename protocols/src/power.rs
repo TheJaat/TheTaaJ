@@ -21,6 +21,7 @@ pub const OP_WATCH: u8 = 8;
 pub const OP_EVENT: u8 = 9;
 pub const OP_HOLD: u8 = 10;
 pub const OP_READY: u8 = 11;
+pub const OP_I2C_HID: u8 = 14;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -574,6 +575,57 @@ impl Ready {
     }
 }
 
+/// From a program on "power.watch" (i2c-hid-1, K220), passed on by init as Watch is: which HID-over-I2C devices (touchpads, touchscreens) the firmware describes. Answered on `answer` with I2cDevices, and the channel closed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I2cHid;
+
+impl I2cHid {
+    pub const OP: u8 = 14;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(I2cHid)
+    }
+}
+
+/// I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's controller (PCI device and function, 0xFF 0xFF off PCI), flags (bit 0 a GPIO pin, bit 1 SSCN, bit 2 FMCN), address, speed in Hz, HID descriptor register, GPIO pin, the controller's SSCN and FMCN counts, and its path. A count of 0 where there are none, or no ACPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I2cDevices<'a> {
+    pub devices: &'a [u8],
+}
+
+impl<'a> I2cDevices<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_bytes(out, &mut at, self.devices)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let devices = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(I2cDevices { devices })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -591,6 +643,7 @@ pub enum Request<'a> {
     Event(Event<'a>),
     Hold(Hold<'a>),
     Ready(Ready),
+    I2cHid(I2cHid),
 }
 
 impl<'a> Request<'a> {
@@ -611,6 +664,7 @@ impl<'a> Request<'a> {
             Event::OP => Event::decode(message).map(Request::Event),
             Hold::OP => Hold::decode(message).map(Request::Hold),
             Ready::OP => Ready::decode(message).map(Request::Ready),
+            I2cHid::OP => I2cHid::decode(message).map(Request::I2cHid),
             _ => None,
         }
     }
@@ -702,5 +756,13 @@ mod written_tests {
         assert_eq!(Ready::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Ready(sent)));
         assert_eq!(Ready::decode(&out[..n + 1]), None);
+        let sent = I2cHid;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(I2cHid::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::I2cHid(sent)));
+        assert_eq!(I2cHid::decode(&out[..n + 1]), None);
+        let sent = I2cDevices { devices: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(I2cDevices::decode(&out[..n]), Some(sent));
     }
 }

@@ -78,6 +78,13 @@
 //! keeps its proportion of the limit. Lifted (None), the cache grows
 //! again as it is used.
 //!
+//! Room on the machine (fs-mount-mem-1): past a floor, the cache may ask
+//! before it grows (`with_room`: the file service asks whether memory
+//! is short). No room, and a new block takes the slot of one let go,
+//! as at the limit: the cache stops growing at the moment memory runs
+//! short, not only once the file service has heard of it and set a
+//! limit.
+//!
 //! Every path that changes a block on the device goes through this
 //! cache, and through `remember` or `forget`: `write_block`, and the
 //! trait's `write_blocks` and `write_runs`, which come to it block by
@@ -125,6 +132,10 @@ enum Kind {
 
 /// The longest run of blocks written in one request: 64 blocks, 256 KiB.
 const RUN_MAX: usize = 64;
+
+/// Blocks added between two looks at the machine's room (`with_room`):
+/// at most this many pages more than the machine had room for.
+const ROOM_EVERY: u32 = 8;
 
 /// Where the arena's slots start past a page boundary: 0, so each block
 /// is one page of its own (block-arena-1 measured 64 too: every block
@@ -250,6 +261,14 @@ pub struct Cache<D: BlockDevice> {
     /// What is told of slots let go by `set_limit`: the address and
     /// length of each run of them, whose pages may be given back.
     discard: Option<fn(*mut u8, usize)>,
+    /// Asked before the cache grows past a floor of blocks
+    /// (fs-mount-mem-1, `with_room`): whether the machine has room for
+    /// another page. No: a block let go makes room instead.
+    room: Option<(usize, fn() -> bool)>,
+    /// Blocks the cache may still add before `room` is asked again, and
+    /// what it said last.
+    room_left: u32,
+    room_said: bool,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -280,6 +299,9 @@ impl<D: BlockDevice> Cache<D> {
             limit: capacity,
             data_share: data_share.min(capacity),
             discard: None,
+            room: None,
+            room_left: 0,
+            room_said: true,
             clock: 0,
             hits: 0,
             misses: 0,
@@ -443,13 +465,48 @@ impl<D: BlockDevice> Cache<D> {
         self
     }
 
+    /// The cache, asking `room` before it holds one more block than
+    /// `floor` (fs-mount-mem-1): with no room on the machine it lets a
+    /// block go to take the new one - data first, then the oldest clean
+    /// metadata, as at the limit - and does not grow. Each block is a
+    /// page of its own, so a cache that grows takes the machine's frames
+    /// one by one, and the file service's reaction to memory running low
+    /// (`set_limit`, from its serve loop) comes only once it gets to run:
+    /// a file service started again under a program that was swapping
+    /// filled its cache with swapd's writes - about 400 blocks for each
+    /// MiB - down to the kernel's reserve, before it could. Asked once
+    /// every ROOM_EVERY blocks added, not for each: a system call.
+    pub fn with_room(mut self, floor: usize, room: fn() -> bool) -> Cache<D> {
+        self.room = Some((floor, room));
+        self
+    }
+
+    /// Whether a block may be added without letting another go: under
+    /// the limit, and - past the floor `with_room` set - with room on the
+    /// machine.
+    fn may_grow(&mut self) -> bool {
+        if self.blocks.len() >= self.limit {
+            return false;
+        }
+        let Some((floor, room)) = self.room else { return true };
+        if self.blocks.len() < floor {
+            return true;
+        }
+        if self.room_left == 0 {
+            self.room_said = room();
+            self.room_left = ROOM_EVERY;
+        }
+        self.room_left -= 1;
+        self.room_said
+    }
+
     /// Keeps block `number` of a run just read from the device, on
     /// probation - if it can without letting go of anything but data.
     fn keep_data(&mut self, number: u32, data: &[u8]) {
         if self.share() == 0 || self.blocks.contains_key(&number) {
             return;
         }
-        if (self.data_held() >= self.share() || self.blocks.len() >= self.limit) && !self.evict_data() {
+        if (self.data_held() >= self.share() || !self.may_grow()) && !self.evict_data() {
             // Full of metadata and held writes: never let go for data.
             return;
         }
@@ -514,7 +571,7 @@ impl<D: BlockDevice> Cache<D> {
             return Ok(());
         }
         // Data first: the cheaper to lose, and never held to be written.
-        if self.blocks.len() >= self.limit && !self.evict_data() {
+        if !self.may_grow() && !self.evict_data() {
             if self.held.len() == self.blocks.len() {
                 self.write_back()?;
             }
@@ -1263,6 +1320,144 @@ mod tests {
             consistent(&cache);
             assert!(cache.arena.fresh <= 5);
         }
+    }
+
+    // ---- fs-mount-mem-1: no growth while the machine has no room ------------
+
+    #[test]
+    fn with_no_room_the_cache_stays_at_its_floor_and_keeps_every_block_right() {
+        // A file service started again while a program swaps: swapd's
+        // writes, and its reads, through a cache that may hold 64 but
+        // whose machine has no room past 6. Every write still reaches
+        // the device, every read is what was written, and the arena takes
+        // no page past the floor (and the few asked for between looks).
+        fn no_room() -> bool {
+            false
+        }
+        let mut cache = Cache::new(Counting::new(256), 64).with_room(6, no_room);
+        let mut block = empty_block();
+        for round in 0..300u32 {
+            let number = (round * 13) % 200;
+            let mut data = empty_block();
+            data[0] = round as u8;
+            data[BLOCK_SIZE - 1] = number as u8;
+            cache.write_block(number, &data).unwrap();
+            if round % 5 == 0 {
+                cache.flush().unwrap();
+            }
+            cache.read_block(number, &mut block).unwrap();
+            assert_eq!((block[0], block[BLOCK_SIZE - 1]), (round as u8, number as u8));
+            consistent(&cache);
+            assert!(cache.blocks.len() <= 6, "grew to {} with no room", cache.blocks.len());
+            assert!(cache.arena.fresh <= 6, "took {} slots with no room", cache.arena.fresh);
+        }
+        // Runs read (the data share): not kept past the floor either.
+        let mut run = alloc::vec![0u8; 16 * BLOCK_SIZE];
+        cache.read_blocks(100, &mut run).unwrap();
+        consistent(&cache);
+        assert!(cache.arena.fresh <= 6);
+        cache.flush().unwrap();
+        for number in 0..200u32 {
+            let rounds: Vec<u32> = (0..300u32).filter(|round| (round * 13) % 200 == number).collect();
+            if let Some(&last) = rounds.last() {
+                cache.device.inner.read_block(number, &mut block).unwrap();
+                assert_eq!((block[0], block[BLOCK_SIZE - 1]), (last as u8, number as u8), "block {number} on the device");
+            }
+        }
+    }
+
+    #[test]
+    fn room_is_asked_only_past_the_floor_and_the_cache_grows_again_when_there_is_some() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static ROOM: AtomicBool = AtomicBool::new(true);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn room() -> bool {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            ROOM.load(Ordering::Relaxed)
+        }
+        let mut cache = Cache::new(Counting::new(512), 400).with_room(10, room);
+        let mut block = empty_block();
+        for number in 0..10 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        assert_eq!(ASKED.load(Ordering::Relaxed), 0, "asked under the floor");
+        // Room: it grows as without the hook - asked once every ROOM_EVERY.
+        for number in 10..100 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        assert_eq!(cache.len(), 100);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 90usize.div_ceil(ROOM_EVERY as usize));
+        // None: at most ROOM_EVERY more (what the last look allowed), then
+        // each new block takes an old one's slot.
+        ROOM.store(false, Ordering::Relaxed);
+        for number in 100..300 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        consistent(&cache);
+        assert!(cache.len() <= 100 + ROOM_EVERY as usize, "{} with no room", cache.len());
+        let held = cache.len();
+        // Room again: it grows again, to its limit.
+        ROOM.store(true, Ordering::Relaxed);
+        for number in 300..500 {
+            cache.read_block(number, &mut block).unwrap();
+        }
+        consistent(&cache);
+        // (The last look's no holds for up to ROOM_EVERY blocks more.)
+        assert!(cache.len() >= held + 200 - ROOM_EVERY as usize, "{} after room came back, from {held}", cache.len());
+    }
+
+    #[test]
+    fn with_no_room_and_every_block_held_to_be_written_they_are_written_to_make_room() {
+        // A commit bigger than the floor, with no room: the held blocks
+        // go to the device early (as at a full cache), never lost, and
+        // the flush writes the rest.
+        fn no_room() -> bool {
+            false
+        }
+        let mut cache = Cache::new(Counting::new(64), 32).with_room(4, no_room);
+        for number in 0..20u32 {
+            cache.write_block(number, &filled(number as u8 + 1)).unwrap();
+            consistent(&cache);
+            assert!(cache.blocks.len() <= 4);
+        }
+        assert!(cache.device.writes > 0, "nothing written early");
+        cache.flush().unwrap();
+        let mut block = empty_block();
+        for number in 0..20u32 {
+            cache.device.inner.read_block(number, &mut block).unwrap();
+            assert_eq!(block, filled(number as u8 + 1), "block {number}");
+        }
+    }
+
+    #[test]
+    fn a_volume_over_a_cache_with_no_room_reads_back_every_file() {
+        // The whole volume through such a cache: files written in pieces
+        // over others (copy-on-write, as swapd's file is), read back right,
+        // and the cache no bigger than its floor.
+        fn no_room() -> bool {
+            false
+        }
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut volume = Volume::mount(Cache::new(device, 2048).with_room(64, no_room)).unwrap();
+        let piece = |n: u32| alloc::vec![(n % 251) as u8 + 1; 64 * BLOCK_SIZE];
+        volume.put("swap", &alloc::vec![0u8; 512 * BLOCK_SIZE]).unwrap();
+        for n in 0..24u32 {
+            volume.write_at("swap", u64::from(n % 8) * 64 * BLOCK_SIZE as u64, &piece(n)).unwrap();
+            assert!(volume.device().len() <= 64, "{} blocks with no room", volume.device().len());
+        }
+        let info = volume.lookup("swap").unwrap();
+        let bytes = volume.read_all(&info).unwrap();
+        for slot in 0..8u32 {
+            let last = (0..24u32).filter(|n| n % 8 == slot).last().unwrap();
+            let at = slot as usize * 64 * BLOCK_SIZE;
+            assert!(bytes[at..at + 64 * BLOCK_SIZE] == piece(last)[..], "piece {slot}");
+        }
+        assert!(volume.device().arena.fresh <= 64);
+        let device = volume.into_device().into_device();
+        let mut device = device;
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
     }
 
     // ---- J115: a check kept with the bytes it was seen to match ------------

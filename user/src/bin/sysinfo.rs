@@ -65,6 +65,11 @@ fn main() -> i64 {
         };
         println!("Power          profile {profile}; {measured}");
     }
+    // Temperature (K243, sysinfo-temp-1): the CPU's own sensors as the
+    // kernel last read them (THERMAL_INFO, power-1), as `temp` says them.
+    if let Ok((header, cpus)) = taaj::thermal_info(system) {
+        println!("Temperature    {}", devices::power::temperature_line(&header, &cpus));
+    }
     let disks: alloc::vec::Vec<_> = machine.pci().into_iter().filter(|f| f.class == 0x01).collect();
     if disks.is_empty() {
         println!("Disks          no disk controller on PCI");
@@ -75,3 +80,4 @@ fn main() -> i64 {
     }
     0
 }
+

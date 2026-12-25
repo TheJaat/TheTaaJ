@@ -71,8 +71,17 @@ fn main() -> i64 {
             continue;
         }
         let now = holders(manager, &mut words).map(|holder| Holder { waiting: holder.waiting.max(u64::from(asked.contains(&holder.pid))), ..holder });
-        let Some(chosen) = choose(now) else {
-            println!("[memd] no memory left, and no program to end for it");
+        let chosen = choose(now);
+        // Who waits, said with what is done for it (swap-restart-1): a
+        // service waiting is not the same failure as a program that
+        // touched past what there is, and the log said only whom memd
+        // ended.
+        let waiter = holders(manager, &mut words).find(|holder| holder.waiting > 0 && chosen.is_none_or(|chosen| holder.pid != chosen.pid));
+        let Some(chosen) = chosen else {
+            match waiter {
+                Some(waiter) => println!("[memd] no memory left, and no program to end for it ({} \"{}\" waits)", waiter.pid, waiter.name()),
+                None => println!("[memd] no memory left, and no program to end for it"),
+            }
             taaj::sleep(END_WAIT);
             continue;
         };
@@ -80,7 +89,17 @@ fn main() -> i64 {
         if taaj::memory_stop(manager, chosen.pid).is_err() {
             continue;
         }
-        println!("[memd] no memory left: {} \"{}\" ended, which had {} MiB", chosen.pid, chosen.name(), chosen.memory >> 20);
+        match waiter {
+            Some(waiter) => println!(
+                "[memd] no memory left: {} \"{}\" ended, which had {} MiB, for {} \"{}\" waiting",
+                chosen.pid,
+                chosen.name(),
+                chosen.memory >> 20,
+                waiter.pid,
+                waiter.name()
+            ),
+            None => println!("[memd] no memory left: {} \"{}\" ended, which had {} MiB", chosen.pid, chosen.name(), chosen.memory >> 20),
+        }
         let end = taaj::ticks() + END_WAIT;
         while taaj::ticks() < end && holders(manager, &mut words).any(|holder| holder.pid == chosen.pid) {
             taaj::sleep(1);

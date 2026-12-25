@@ -21,7 +21,12 @@
 //! The monitor's EDID (edid-1): QEMU puts it at the start of BAR 2
 //! (`edid=on`, its default). Read once at start; without one that
 //! parses - `edid=off`, or bytes that are not an EDID - the modes are
-//! the common ones, as before.
+//! the common ones, as before. Its DTA (CTA-861) block, the next 128
+//! bytes, adds the modes QEMU names there by number - 3840x2160 and the
+//! other wide ones (k217-modes-1) - and is said in its own line. The
+//! third block is a DisplayID one for a screen past 4095 pixels a side
+//! (`RUN_SCREEN=5120x2880`), the only place its own mode is said
+//! (k217-displayid-1).
 //!
 //! Startup handles, from init:
 //!   1  the device's handle (its BARs: 0 the video memory, 2 the
@@ -35,7 +40,7 @@
 use core::fmt::Write;
 
 use abi::FramebufferInfo;
-use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET, EDID_OFFSET};
+use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET, EDID_OFFSET, EDID_SIZE};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -53,16 +58,28 @@ impl Registers for Mapped {
         // SAFETY: as `read`.
         unsafe { self.0.add(DISPI_OFFSET + 2 * index).cast::<u16>().write_volatile(value) }
     }
+    fn vga_read(&mut self, port: u16) -> u8 {
+        // SAFETY: inside BAR 2 (`start` checked it reaches past the
+        // DISPI block at 0x500, beyond the VGA ports at 0x400-0x41f);
+        // one byte, as QEMU's region takes them.
+        unsafe { self.0.add(bochs::vga::offset(port)).read_volatile() }
+    }
+    fn vga_write(&mut self, port: u16, value: u8) {
+        // SAFETY: as `vga_read`.
+        unsafe { self.0.add(bochs::vga::offset(port)).write_volatile(value) }
+    }
 }
 
 impl Mapped {
-    /// The EDID's base block, a byte at a time as QEMU's region serves
-    /// it (edid-region.c: one-byte accesses; a wider read is split).
-    fn edid(&self) -> [u8; edid::BLOCK] {
-        let mut block = [0u8; edid::BLOCK];
+    /// The EDID's three blocks (k217-modes-1: the base block and its DTA
+    /// block, read by `edid::Monitor`), a byte at a time as QEMU's region
+    /// serves them (edid-region.c: one-byte accesses; a wider read is
+    /// split).
+    fn edid(&self) -> [u8; EDID_SIZE] {
+        let mut block = [0u8; EDID_SIZE];
         for (i, byte) in block.iter_mut().enumerate() {
             // SAFETY: inside BAR 2 (`start` checked it reaches past the
-            // DISPI block at 0x500, beyond these 128 bytes).
+            // DISPI block at 0x500, beyond these 384 bytes).
             *byte = unsafe { self.0.add(EDID_OFFSET + i).read_volatile() };
         }
         block
@@ -114,10 +131,18 @@ fn main() -> i64 {
         None => println!("[bochs] QEMU's VGA, {} MiB: no mode set by the firmware", dispi.memory >> 20),
     }
     // Read before any mode is set: the block does not change with it.
-    let monitor = edid::Edid::parse(&dispi.registers.edid());
+    let monitor = edid::Monitor::parse(&dispi.registers.edid());
     match &monitor {
         // The words are the edid crate's (`summary`), the same as gpu's.
-        Ok(found) => println!("[bochs] the monitor: {}", found.summary()),
+        Ok(found) => {
+            println!("[bochs] the monitor: {}", found.edid.summary());
+            if let Some(cta) = &found.cta {
+                println!("[bochs] its {}", cta.summary());
+            }
+            if let Some(displayid) = &found.displayid {
+                println!("[bochs] its {}", displayid.summary());
+            }
+        }
         // QEMU with edid=off: nothing answers at BAR 2's start, so no
         // header - the ordinary case of a device without one.
         Err(edid::Error::BadHeader) => println!("[bochs] no EDID: the common modes offered"),

@@ -139,33 +139,54 @@ impl<'a> Notice<'a> {
     }
 }
 
-/// On the server's channel, the machine's only (K279, chooser-session-2):
-/// a user's session registered by the log-in - one byte, SESSION, and
-/// exactly three handles, in this order: the session's door (a channel's
-/// receiving end: its programs' `windows`), its own chooser's requests (a
-/// channel's sending end), and its hold (one end of a channel; the log-in
-/// keeps the other, and closes it when the session ends). Taken only on
-/// the machine's door: on a session's door, or with other handles, all
-/// three are closed and nothing is registered. Answered on the hold
-/// (`SessionAnswer`).
+/// On the display's session door (K279, chooser-session-2; its own door
+/// since k279-door-1: the registry's `windows.sessions`, which only the
+/// log-in is given): a user's session registered by the log-in - one
+/// byte, SESSION, and exactly three handles, in this order: the
+/// session's door (a channel's receiving end: its programs' `windows`),
+/// its own chooser's requests (a channel's sending end), and its hold
+/// (one end of a channel; the log-in keeps the other, and closes it when
+/// the session ends). Taken only there: on the machine's `windows`
+/// (`SESSION_NOT_REGISTRATION`), on a session's door
+/// (`SESSION_FROM_SESSION`), or with other handles, all three are closed
+/// and nothing is registered. Answered on the hold (`SessionAnswer`).
 pub const SESSION: u8 = 3;
+
+/// On a session's hold, from the log-in (K279, k279-restart-1): the
+/// session's file chooser started again after it crashed - one byte,
+/// SESSION_CHOOSER, and exactly one handle: the new chooser's requests
+/// (a channel's sending end). The display puts it in place of the one
+/// that ended, so the session's windows choose again; a choice the old
+/// one had open is answered Cancelled. Answered on the hold, as SESSION
+/// is (`SessionAnswer`: `Registered` with the session's own number, or
+/// `Refused`). Only the log-in holds the hold, so only the log-in can
+/// send it; any other message there is dropped, its handles closed.
+pub const SESSION_CHOOSER: u8 = 4;
 
 /// The display's answer to SESSION, on the session's hold: `[1, id u32
 /// LE]` registered, or `[2, why u8]` refused (`SESSION_FROM_SESSION`,
 /// `SESSION_FULL`, `SESSION_SHARED`). Anything else - the hold closed, or
-/// no answer in time - the log-in takes as refused.
+/// no answer in time - the log-in takes as refused. SESSION_CHOOSER is
+/// answered the same way (`SESSION_UNKNOWN` for a session not live).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionAnswer {
     Registered(u32),
     Refused(u8),
 }
 
-/// SESSION came through a session's door, not the machine's.
+/// SESSION came through a session's door.
 pub const SESSION_FROM_SESSION: u8 = 1;
 /// SESSIONS_MAX sessions are registered already (`gui::choosers`).
 pub const SESSION_FULL: u8 = 2;
 /// One of its handles is another session's, or the machine's, already.
 pub const SESSION_SHARED: u8 = 3;
+/// SESSION_CHOOSER for a session the display does not hold (ended, or
+/// never registered).
+pub const SESSION_UNKNOWN: u8 = 4;
+/// SESSION came on the machine's `windows`, not the session door
+/// (k279-door-1): a program holding `windows` - init's, an
+/// administrator's - can no longer register sessions.
+pub const SESSION_NOT_REGISTRATION: u8 = 5;
 
 impl SessionAnswer {
     pub fn encode(&self, out: &mut [u8; 5]) -> usize {
@@ -194,9 +215,11 @@ impl SessionAnswer {
     /// Why, in words for a person.
     pub fn why(why: u8) -> &'static str {
         match why {
-            SESSION_FROM_SESSION => "it was not asked on the machine's door",
+            SESSION_FROM_SESSION => "it came through a session's door",
             SESSION_FULL => "the display has as many sessions as it can hold",
             SESSION_SHARED => "a handle of it is another session's",
+            SESSION_UNKNOWN => "its session is not the display's",
+            SESSION_NOT_REGISTRATION => "it was not asked on the display's session door",
             _ => "refused",
         }
     }
@@ -205,6 +228,11 @@ impl SessionAnswer {
 /// True for a SESSION message: the one byte, nothing after it.
 pub fn is_session(bytes: &[u8]) -> bool {
     bytes == [SESSION]
+}
+
+/// True for a SESSION_CHOOSER message: the one byte, nothing after it.
+pub fn is_session_chooser(bytes: &[u8]) -> bool {
+    bytes == [SESSION_CHOOSER]
 }
 
 fn valid_size(width: u32, height: u32) -> bool {
@@ -1026,6 +1054,27 @@ mod tests {
         assert_eq!(SessionAnswer::decode(&[2, 1, 0]), None);
         assert_eq!(SessionAnswer::decode(&[3, 1]), None);
         assert_eq!(SessionAnswer::decode(&[]), None);
+        assert_eq!(SessionAnswer::why(SESSION_UNKNOWN), "its session is not the display's");
+        // Every refusal has its own words (k279-door-1).
+        let all = [SESSION_FROM_SESSION, SESSION_FULL, SESSION_SHARED, SESSION_UNKNOWN, SESSION_NOT_REGISTRATION];
+        for (at, a) in all.iter().enumerate() {
+            assert_ne!(SessionAnswer::why(*a), "refused", "{a}");
+            for b in &all[..at] {
+                assert_ne!(a, b);
+                assert_ne!(SessionAnswer::why(*a), SessionAnswer::why(*b));
+            }
+        }
+    }
+
+    /// k279-restart-1: the log-in's word that the session's chooser was
+    /// started again - one byte, never confused with SESSION.
+    #[test]
+    fn a_sessions_chooser_started_again() {
+        assert!(is_session_chooser(&[SESSION_CHOOSER]));
+        assert!(!is_session_chooser(&[SESSION_CHOOSER, 0]), "nothing after it");
+        assert!(!is_session_chooser(&[SESSION]));
+        assert!(!is_session(&[SESSION_CHOOSER]));
+        assert!(!is_session_chooser(&[]));
     }
 
     #[test]

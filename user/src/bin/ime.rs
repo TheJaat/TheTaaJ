@@ -6,7 +6,8 @@
 //! syllables committed as they are finished; or (ime-4) Japanese kana
 //! typed in romaji, `ime kana &` (or `ime japanese`), committed in
 //! hiragana, or katakana with F7 or Ctrl+K, or a word's kanji by its
-//! digit when the dictionary has it (ime-6). Several at once (ime-5):
+//! digit when the dictionary has it (ime-6); or (k234-scripts-1)
+//! Gujarati by Devanagari's spelling, `ime gujarati &`. Several at once (ime-5):
 //! `ime hangul kana &` holds both, the first in use, and F8 turns to the
 //! next - what is being composed committed first, so nothing typed is
 //! lost. `ime pinyin &` starts it: its window tells the
@@ -86,9 +87,10 @@ impl Composer {
             let _ = write!(line, "{}.{} ", n + 1, candidate.text);
         }
         let composition = self.ime.composition();
-        // Devanagari has no candidates: what the letters stand for, and
-        // what each key commits (shaped by the toolkit's text, K117).
-        if self.ime.method() == Method::Devanagari && !composition.is_empty() {
+        // Devanagari and Gujarati have no candidates: what the letters
+        // stand for, and what each key commits (shaped by the toolkit's
+        // text, K117).
+        if self.ime.method().is_indic() && !composition.is_empty() {
             let _ = write!(line, "space: {}   Enter: {composition}", self.ime.preview());
         }
         // Hangul (ime-3): the syllable being typed is the composition,
@@ -194,7 +196,7 @@ fn main() -> i64 {
     let methods = match Methods::from_names(arguments.iter().map(|name| name.as_bytes())) {
         Ok(methods) => methods,
         Err(name) => {
-            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana)", core::str::from_utf8(name).unwrap_or("?"));
+            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana, gujarati)", core::str::from_utf8(name).unwrap_or("?"));
             return 1;
         }
     };
@@ -251,7 +253,7 @@ fn main() -> i64 {
                 ime.draw();
             }
             Event::Key(bytes) => {
-                if !matches!(ime.ime.method(), Method::Devanagari) {
+                if !ime.ime.method().is_indic() {
                     ime.look_for_dictionary();
                 }
                 let outcome = match input::ime::key_of(bytes) {
