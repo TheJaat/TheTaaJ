@@ -183,6 +183,20 @@ impl Disk {
         Ok(Pending { answer, deadline: crate::ticks() + crate::ANSWER_WAIT })
     }
 
+    /// DISCARD, sent and not waited for (j115-14): several may follow
+    /// one another; the driver takes each in turn (`serve_queued` with
+    /// nothing else in flight), so a client waits for the disk once for
+    /// them all. Writes to those sectors still wait for every answer.
+    pub fn send_discard(&self, first: u64, count: u32) -> Result<Pending, DiskError> {
+        let (answer, theirs) = crate::channel_create().map_err(DiskError::Unreachable)?;
+        if let Err(error) = crate::send(self.requests, &block::discard_request(first, count), &[theirs]) {
+            let _ = crate::close(theirs);
+            let _ = crate::close(answer);
+            return Err(DiskError::Unreachable(error));
+        }
+        Ok(Pending { answer, deadline: crate::ticks() + crate::ANSWER_WAIT })
+    }
+
     /// Whether the disk takes DISCARD (J117): its granularity and the
     /// most sectors one names, or None - also for a driver from before
     /// the protocol's version 3, which does not say.
@@ -556,6 +570,71 @@ impl taajfs::BlockDevice for Region {
             }
         }
         Ok(())
+    }
+
+    /// Every run's pieces sent before the first answer is waited for
+    /// (j115-14), up to IN_FLIGHT at once: a batch of small files' freed
+    /// blocks is many short runs, and each was a round trip of its own.
+    /// Every request sent is answered before this returns, so no write
+    /// to those sectors - the volume's, later - goes before its answer,
+    /// as the protocol asks. A run is counted told if all its pieces
+    /// were; a disk that answers UNSUPPORTED is asked for none again.
+    fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
+        let Some((granularity, max)) = self.discard_info() else {
+            // As `discard`: nothing to tell, and nothing failed.
+            return runs.iter().map(|&(_, count)| count).sum();
+        };
+        let _wait = Wait::start(Wait::DISCARD);
+        // (run index, its answer)
+        let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
+        let mut failed = alloc::vec![false; runs.len()];
+        let mut unsupported = false;
+        // The timer counts one request; the others counted as sent.
+        let mut sent = 0usize;
+        let take = |pending: Pending, run: usize, failed: &mut [bool], unsupported: &mut bool| match pending.wait() {
+            Ok(()) => {}
+            Err(DiskError::Refused(block::UNSUPPORTED)) => {
+                *unsupported = true;
+                failed[run] = true;
+            }
+            Err(_) => failed[run] = true,
+        };
+        'runs: for (index, &(first, count)) in runs.iter().enumerate() {
+            if u64::from(first).saturating_add(u64::from(count)) * BLOCK_SECTORS > self.sectors {
+                failed[index] = true;
+                continue;
+            }
+            for (at, sectors) in taajfs::discard_pieces(self.start, BLOCK_SECTORS, first, count, granularity, max) {
+                if out.len() >= IN_FLIGHT {
+                    let (run, pending) = out.pop_front().expect("in flight");
+                    take(pending, run, &mut failed, &mut unsupported);
+                }
+                if unsupported {
+                    break 'runs;
+                }
+                if sent > 0 {
+                    Wait::count(Wait::DISCARD);
+                }
+                sent += 1;
+                match self.disk.send_discard(at, sectors) {
+                    Ok(pending) => out.push_back((index, pending)),
+                    Err(_) => {
+                        failed[index] = true;
+                        break 'runs;
+                    }
+                }
+            }
+        }
+        for (run, pending) in out {
+            take(pending, run, &mut failed, &mut unsupported);
+        }
+        if unsupported {
+            self.discard = Some(None);
+            // The volume is not told: discarding is a saving, never
+            // something a change needs (`discard`).
+            return runs.iter().map(|&(_, count)| count).sum();
+        }
+        runs.iter().zip(&failed).filter(|(_, &failed)| !failed).map(|(&(_, count), _)| count).sum()
     }
 
     fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {

@@ -832,6 +832,18 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.discard(first, count)
     }
 
+    /// The runs' blocks forgotten here, as `discard` forgets them, then
+    /// the runs told to the device all together.
+    fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
+        for &(first, count) in runs {
+            let gone: Vec<u32> = self.blocks.range(first..first.saturating_add(count)).map(|(&number, _)| number).collect();
+            for number in gone {
+                self.forget(number);
+            }
+        }
+        self.device.discard_runs(runs)
+    }
+
     fn discards(&mut self) -> bool {
         self.device.discards()
     }
@@ -1006,6 +1018,9 @@ mod tests {
             }
             self.inner.flush()
         }
+        fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+            self.inner.discard(first, count)
+        }
         fn flush(&mut self) -> Result<(), DeviceError> {
             self.calls.push("flush");
             if self.flush_fails {
@@ -1043,6 +1058,28 @@ mod tests {
         let mut block = empty_block();
         failing.read_block(3, &mut block).unwrap();
         assert_eq!(block, filled(9));
+    }
+
+    #[test]
+    fn runs_discarded_together_are_forgotten_here_and_told_in_one_call() {
+        // j115-14: as `discard`, for several runs at once.
+        let mut cache = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 8);
+        for n in 0..8 {
+            cache.write_block(n, &filled(n as u8 + 1)).unwrap();
+        }
+        cache.flush().unwrap();
+        let mut block = empty_block();
+        for n in [1, 2, 5] {
+            cache.read_block(n, &mut block).unwrap();
+        }
+        assert_eq!(cache.discard_runs(&[(1, 2), (5, 1)]), 3);
+        // MemDevice fills a discarded block: read from the device now.
+        for n in [1, 2, 5] {
+            cache.read_block(n, &mut block).unwrap();
+            assert_eq!(block, [crate::device::DISCARDED; BLOCK_SIZE], "block {n}");
+        }
+        cache.read_block(3, &mut block).unwrap();
+        assert_eq!(block, filled(4));
     }
 
     #[test]

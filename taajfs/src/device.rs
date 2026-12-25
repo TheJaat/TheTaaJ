@@ -183,6 +183,21 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Several runs discarded (j115-14), each `(first, count)` as
+    /// `discard` takes it: how many blocks were told (a run whose discard
+    /// failed is not counted - a hint, not an error). One at a time
+    /// unless a device can do better: a disk sends them all before it
+    /// waits for the first answer (`fs`'s, `user/src/disk.rs`).
+    fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
+        let mut told = 0;
+        for &(first, count) in runs {
+            if self.discard(first, count).is_ok() {
+                told += count;
+            }
+        }
+        told
+    }
+
     /// Whether `discard` tells the medium anything (fstools-1): a disk
     /// that takes no discards does nothing with one.
     fn discards(&mut self) -> bool {
