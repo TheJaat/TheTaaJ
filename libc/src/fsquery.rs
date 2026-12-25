@@ -124,7 +124,8 @@ unsafe fn give_text(text: &str, out: *mut c_char, length: usize) -> Result<(), c
 pub unsafe extern "C" fn fs_read_attr(fd: c_int, attribute: *const c_char, _kind: u32, pos: i64, buffer: *mut c_void, length: usize) -> isize {
     // SAFETY: the caller's promise.
     let read = unsafe { attribute_name(attribute) }.and_then(|name| {
-        let (_, bytes) = Target::fd(fd)?.read(name).map_err(refused)?;
+        let (kind, mut bytes) = Target::fd(fd)?.read(name).map_err(refused)?;
+        native_order(kind, &mut bytes);
         let from = usize::try_from(pos).map_err(|_| EINVAL)?.min(bytes.len());
         Ok(bytes[from..].iter().copied().take(length).collect::<Vec<u8>>())
     });
@@ -137,6 +138,19 @@ pub unsafe extern "C" fn fs_read_attr(fd: c_int, attribute: *const c_char, _kind
             bytes.len() as isize
         }
         Err(code) => fail(code),
+    }
+}
+
+/// A number's value (int32, int64, time, double) is little-endian on
+/// the disk (taajfs::format's index keys read it so), and the CPU's
+/// order in a program's buffer, as Haiku's: turned between the two on a
+/// big-endian CPU (s390x, k172-4: an int32 of 5 was an index key of
+/// 0x05000000, and queries found the wrong files). The turn is its own
+/// inverse; nothing on a little-endian CPU, or for any other type.
+fn native_order(kind: u32, value: &mut [u8]) {
+    use taaj::files::attribute_type::{DOUBLE, INT32, INT64, TIME};
+    if cfg!(target_endian = "big") && matches!(kind, INT32 | INT64 | TIME | DOUBLE) && valid_attribute_value(kind, value.len()) {
+        value.reverse();
     }
 }
 
@@ -170,7 +184,10 @@ pub unsafe extern "C" fn fs_write_attr(fd: c_int, attribute: *const c_char, kind
             Vec::new()
         } else {
             match target.read(name) {
-                Ok((had, bytes)) if had == kind => bytes,
+                Ok((had, mut bytes)) if had == kind => {
+                    native_order(kind, &mut bytes);
+                    bytes
+                }
                 Ok(_) | Err(FileError::Refused(Status::NoAttribute)) => Vec::new(),
                 Err(error) => return Err(refused(error)),
             }
@@ -180,6 +197,7 @@ pub unsafe extern "C" fn fs_write_attr(fd: c_int, attribute: *const c_char, kind
         if !valid_attribute_value(kind, value.len()) {
             return Err(EINVAL);
         }
+        native_order(kind, &mut value);
         target.write(name, kind, &value).map_err(refused)
     });
     match written {

@@ -116,6 +116,20 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 ///
 /// # Safety
 /// `set` must be valid for `bytes` bytes.
+/// A cpu_set_t is `unsigned long`s, CPU n bit n % 64 of word n / 64
+/// (sched.h's macros); the kernel's set is bytes, CPU n bit n % 8 of
+/// byte n / 8. The same bytes on a little-endian CPU; on a big-endian
+/// one (s390x, k172-4) each word's bytes the other way round - turned
+/// here, both ways (the turn is its own inverse). A tail shorter than a
+/// word is left as it is.
+fn words_from_bytes(buffer: &mut [u8]) {
+    if cfg!(target_endian = "big") {
+        for word in buffer.chunks_exact_mut(core::mem::size_of::<core::ffi::c_ulong>()) {
+            word.reverse();
+        }
+    }
+}
+
 unsafe fn get_affinity(target: u64, id: u64, bytes: usize, set: *mut CpuSet) -> c_int {
     if bytes == 0 || set.is_null() {
         return EINVAL;
@@ -124,7 +138,10 @@ unsafe fn get_affinity(target: u64, id: u64, bytes: usize, set: *mut CpuSet) -> 
     let buffer = unsafe { core::slice::from_raw_parts_mut(set.cast::<u8>(), bytes) };
     buffer.fill(0);
     match taaj::sched_affinity_get(target, id, buffer) {
-        Ok(_) => 0,
+        Ok(_) => {
+            words_from_bytes(buffer);
+            0
+        }
         Err(Error::InvalidArgument) => EINVAL, // a CPU of the set past the buffer
         Err(_) => ESRCH,
     }
@@ -140,6 +157,14 @@ unsafe fn set_affinity(target: u64, id: u64, bytes: usize, set: *const CpuSet) -
     }
     // SAFETY: the caller's promise.
     let buffer = unsafe { core::slice::from_raw_parts(set.cast::<u8>(), bytes) };
+    let mut swapped;
+    let buffer = if cfg!(target_endian = "big") {
+        swapped = alloc::vec::Vec::from(buffer);
+        words_from_bytes(&mut swapped);
+        &swapped[..]
+    } else {
+        buffer
+    };
     match taaj::sched_affinity_set(target, id, buffer) {
         Ok(()) => 0,
         Err(Error::InvalidArgument) => EINVAL, // no CPU there

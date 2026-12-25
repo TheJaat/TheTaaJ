@@ -324,7 +324,21 @@ struct LateParts {
 }
 static LATE_PARTS: Mutex<LateParts> = Mutex::new(LateParts { parts: [(0, 0, 0); LATE_PARTS_MAX], count: 0, free: None });
 /// The TCB's size: two words (16 bytes on the 64-bit CPUs, 8 on i686).
+#[cfg(not(target_arch = "s390x"))]
 const TCB: usize = 2 * core::mem::size_of::<usize>();
+/// s390x (k172-4): six words. The stack protector's code reads the guard
+/// at the thread pointer plus 40 (clang's and GCC's SystemZ code, glibc's
+/// tcbhead_t.stack_guard), not from `__stack_chk_guard`: the TCB holds
+/// it, `STACK_GUARD_WORD` words in, beside the two the other CPUs keep.
+/// With a TCB of two words the guard was the word after the area - the
+/// heap's - and a function returned to `__stack_chk_fail` whenever that
+/// word changed under it (cmem's first boot on s390x).
+#[cfg(target_arch = "s390x")]
+const TCB: usize = 6 * core::mem::size_of::<usize>();
+/// s390x: where in the TCB, in words from the thread pointer, the
+/// stack protector's guard is (byte 40).
+#[cfg(target_arch = "s390x")]
+pub(crate) const STACK_GUARD_WORD: usize = 5;
 /// PowerPC64 and MIPS64 (K166): their ABIs put the thread pointer
 /// 0x7000 past the TLS block's start, so that a signed 16-bit offset
 /// from it reaches 60 KiB of thread-locals (lld's "adjusted variant I").
@@ -589,7 +603,7 @@ pub(crate) fn thread_pointer() -> usize {
 /// TPIDRURO (user read-only, written by the kernel), RISC-V 32's tp.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
 #[inline(always)]
-fn tp_register() -> usize {
+pub(crate) fn tp_register() -> usize {
     let tp: usize;
     // SAFETY: reads a register, nothing else (and so each below).
     #[cfg(target_arch = "loongarch64")]
@@ -677,6 +691,10 @@ fn tls_area(record: *mut Thread) -> Option<(*mut u8, Layout, usize)> {
             tp.write(tp as usize);
             tp.add(1).write(record as usize);
         }
+        // s390x: the stack protector's guard, as every thread's TCB has
+        // it (`STACK_GUARD_WORD`).
+        #[cfg(target_arch = "s390x")]
+        tp.add(STACK_GUARD_WORD).write(crate::stack::__stack_chk_guard.load(core::sync::atomic::Ordering::Relaxed));
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tp.write(record as usize);
         // RISC-V: the TCB is the two words below tp; its first says
