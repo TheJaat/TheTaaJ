@@ -150,6 +150,28 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on PowerPC64 (K171,
+/// k171-1; no kernel for it yet, so this is the convention it will
+/// keep): `sc`, the number in r0 and the arguments in r3 to r8, the
+/// answer in r3 - Linux's registers on PowerPC64. As on the other CPUs,
+/// the kernel is to return every register but r3 as it found it, and
+/// no error flag in CR0: errors are in the answer, as everywhere here.
+#[cfg(target_arch = "powerpc64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("sc",
+             in("r0") number,
+             inlateout("r3") a => result,
+             in("r4") b, in("r5") c, in("r6") d, in("r7") e, in("r8") f,
+             options(nostack));
+    }
+    result
+}
+
 pub fn exit(code: i64) -> ! {
     syscall(call::EXIT, code as u64, 0, 0);
     unreachable!("exit returned")

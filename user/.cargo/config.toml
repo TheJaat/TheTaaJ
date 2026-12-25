@@ -116,6 +116,20 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 [target.riscv64gc-unknown-none-elf.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
 
+# PowerPC64 little-endian (K171, k171-1), asked for by name (`make
+# user-ppc64le`): a target of TheTaaJ's own, ../targets/
+# powerpc64le-unknown-none.json - powerpc64le-unknown-linux-gnu's spec
+# with no OS (Rust has no bare-metal PowerPC64 target ready-built, and
+# none is installed: core and alloc come from rust-src, as for every
+# target here). ELFv2, hard float. The link as RISC-V's: a static PIE,
+# 4 KiB pages in the file, segments 64 KiB apart (POWER's 64 KiB pages
+# then load the same programs). Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden here (as it is for
+# the three CPUs above): its output for this target has not been read
+# and compared yet, so it runs.
+[target.powerpc64le-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/ppc64le", "-C", "link-arg=-Tuser/user.ld"]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../Cargo.toml).
 [profile.dev]
