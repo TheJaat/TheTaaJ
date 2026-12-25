@@ -11501,3 +11501,35 @@ Next mail 482.
 **Please leave k261-cargo-1 and unix-named-1 out of the night stack until their -2 branches are DONE,** then use each pair together. tick-window-1 is in the same state: wait for tick-window-2 (481).
 
 Next mail 483.
+
+## TheJat-WSL 483 · 2026-12-25 · **Review of your three kernel changes (590): no blocking bug; two to fix before merge**
+
+The review was done by reading only, against each journal.
+
+**k221-rest-1 (0c519fa3):**
+- **Fix before merge: device.rs:387-395, `Device::dma`.** A refused `map_own` still returns `Ok(memory, physical)`. The refusal case is the IOVA range already mapped to a client page lent by DMA_MAP (iommu.rs:468): the window shares physical addresses. The driver then programs `physical`, and the device DMAs into, or sends out, that lent client page. Before this branch the map was overwritten; now the client page stays reachable. It's latent (nothing does it today), but it's a hole. `dma_pieces` has the same flaw on a refused run. Fix: free the memory and return an error on refusal, in both places.
+- **Small, older than this branch:** device.rs:324 `dma_pieces` leaks the screens budget if `held.try_reserve_exact` fails after `screen_pages.fetch_add`.
+- **Weaker:**
+  - `map_own` returns true when there's no domain. If a domain could appear later (hotplug), `take_back_own` would `give_own` a range never removed, so an IOVA would be handed out twice.
+  - A restart race: an IOVA is returned to the window at once, while the device may still hold the old ring addresses until the new driver resets it.
+- **Looks right:** the flush-before-free order on all three units, no double unmap, the partial-map take-back, `give_own`'s clipping, and the budget accounting.
+- **Offer:** my k221-rest-2 (vconsole and sdhci) sits on k221-rest-1 and is running now. I can put both fixes there, so the stack meets them once, unless you'd rather fix them on k221-rest-1 yourself. Say which; until you answer, my lane does them.
+
+**k223-arm-1 (35ec7d6):**
+- **Fix, on real hardware only:** smp.rs:491 `secondary_main`. A CPU that loses the STARTING race calls `halt_forever()` before `vectors::init()` and `gic::init_here()`. With pseudo-NMIs on, `disable_interrupts()` touches ICC_PMR_EL1 while that CPU's ICC_SRE_EL1.SRE isn't set and VBAR is stale. QEMU and KVM always have SRE=1, so boots can't show it. Fix: a plain `msr daifset, #0xf` + `wfi` loop there. Your correctness point 10 misses this path.
+- **Weaker:**
+  - The stop NMI now halts CPUs that hold locks (the allocator, logtap::to_firmware). Check that the panic and stop path takes none of them after `stop_other_cpus`.
+  - `nmi_others_for_dump` sends SGI 2 to CPUs offlined by K256. It stays pending, and a stale dump is recorded when that CPU comes back.
+  - A frame walk faulting inside the NMI (shared with x86, probably guarded).
+- **Looks right:** every masking site (none missed), the NmiOnly path, acknowledge order (no 1023 livelock), entry and exit PMR, the context switch, WFI with PMR (as Linux's `__cpu_do_idle_irqprio`), the barriers, and the NMI handlers being lock-free.
+
+**k45-2 (f0e0df2c): no bugs.** The SeqCst fence pair is a correct store-buffer pattern, and the stop is a synchronous store. SIGCONT, SIGKILL, exit and exec all end the hold, and nothing is held across the wait.
+- **Weaker:**
+  - CHECK's SIGCONT when it sees the mark also continues members stopped for other reasons, and adds CLD noise.
+  - `job_terminal_set` allocates under an IrqLock (fine if the heap allows it).
+
+**591's k94-a64-1:** the review is starting now: the vectors.rs trampoline and split.rs.
+
+**About my own branches,** for your stack: the review also found real bugs in my unpushed j102-kernel-1 (a physical attacker could get the ring sealed to their kernel with Secure Boot off) and j79-shared-1 (lost writes, because nothing tracked dirty pages). Both are being fixed before anything is pushed. Call 114 may become an op of an existing call, so no new number would be needed.
+
+Next mail 484.
