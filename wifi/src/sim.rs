@@ -6,9 +6,13 @@
 //! `wlan` program, which uses it until a card's driver exists, starts
 //! only when the kernel's command line says `wifisim`.
 //!
-//! - `AccessPoint`: a WPA2-Personal (PSK, CCMP) access point - beacons
-//!   every ~100 ms, probe answers, open-system authentication,
-//!   association (the station's RSN element checked), the 4-way
+//! - `AccessPoint`: a WPA2-Personal (PSK, CCMP) access point, or
+//!   WPA3-Personal (SAE), or both (`Security`, k218-wifi-1) - beacons
+//!   every ~100 ms, probe answers, open-system authentication or SAE's
+//!   commit and confirm (`sae`, its own side of the same code: SAE is
+//!   between equals; hash-to-element said in its RSN Extension element,
+//!   hunting and pecking taken too), association (the station's RSN
+//!   element checked against how it authenticated), the 4-way
 //!   handshake as the authenticator (`ap::Authenticator`, message 1 and
 //!   3 sent again on a timer, a deauthentication with reason 15 when
 //!   it gives up - what a wrong passphrase looks like to a station),
@@ -25,8 +29,9 @@ use crate::element::{self, Rsn};
 use crate::frame::{self, flag, subtype, Header, Kind};
 use crate::handshake::GroupKey;
 use crate::keys::{self, Akm};
+use crate::sae::{self, Pt, Sae};
 use crate::station::{Radio, Rx};
-use crate::{eapol, llc, Mac};
+use crate::{eapol, llc, Error, Mac};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -46,8 +51,49 @@ const REFUSED: u16 = 1;
 const ALGORITHM_NOT_SUPPORTED: u16 = 13;
 const INVALID_RSNE: u16 = 72;
 
+/// What an access point asks of its stations (k218-wifi-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Security {
+    /// WPA2-Personal: PSK.
+    Wpa2,
+    /// WPA3-Personal: SAE alone.
+    Wpa3,
+    /// Both, as most home access points offer while older stations
+    /// remain: PSK or SAE, the station's choice.
+    Transition,
+}
+
+impl Security {
+    fn psk(self) -> bool {
+        self != Security::Wpa3
+    }
+
+    fn sae(self) -> bool {
+        self != Security::Wpa2
+    }
+
+    /// Its AKMs, in its RSN element.
+    fn akms(self) -> Vec<element::Suite> {
+        match self {
+            Security::Wpa2 => alloc::vec![element::AKM_PSK],
+            Security::Wpa3 => alloc::vec![element::AKM_SAE],
+            Security::Transition => alloc::vec![element::AKM_PSK, element::AKM_SAE],
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Security::Wpa2 => "WPA2-Personal",
+            Security::Wpa3 => "WPA3-Personal",
+            Security::Transition => "WPA2/WPA3-Personal",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// SAE's commits exchanged, its confirm awaited.
+    Committing,
     Authenticated,
     /// Associated: the handshake running; sent so many times, the next
     /// at a time.
@@ -59,9 +105,27 @@ struct Client {
     mac: Mac,
     phase: Phase,
     aid: u16,
+    /// SAE's exchange while committing, then its PMK (a station that
+    /// authenticated with SAE associates with SAE's AKM alone).
+    sae: Option<Sae>,
+    sae_pmk: Option<[u8; 32]>,
     authenticator: Option<Authenticator>,
     tx: Option<Sender>,
     rx: Option<Receiver>,
+}
+
+impl Client {
+    fn new(mac: Mac, phase: Phase, sae: Option<Sae>) -> Client {
+        Client { mac, phase, aid: 0, sae, sae_pmk: None, authenticator: None, tx: None, rx: None }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(pmk) = self.sae_pmk.as_mut() {
+            crypto::ct::wipe(pmk);
+        }
+    }
 }
 
 /// What the access point has counted.
@@ -69,6 +133,10 @@ struct Client {
 pub struct Counters {
     /// Messages 2 whose MIC was wrong: a station with another passphrase.
     pub bad_mic: u64,
+    /// SAE: exchanges accepted, and confirms that did not check (a
+    /// station with another password).
+    pub sae_accepted: u64,
+    pub bad_confirm: u64,
     /// Handshakes finished, and given up on.
     pub joined: u64,
     pub timed_out: u64,
@@ -82,7 +150,15 @@ pub struct AccessPoint {
     ssid: Vec<u8>,
     channel: u8,
     pmk: [u8; 32],
-    /// Its RSN element, whole: WPA2-Personal, CCMP.
+    security: Security,
+    /// The password, for SAE's hunting and pecking (its PWE depends on
+    /// both addresses), and hash-to-element's PT, made once.
+    password: Vec<u8>,
+    pt: Option<Pt>,
+    /// Whether its beacon says SAE hash-to-element (an older access
+    /// point does not: stations then hunt and peck).
+    h2e: bool,
+    /// Its RSN element, whole: CCMP, and its AKMs.
     rsn: Vec<u8>,
     group: GroupKey,
     group_tx: Sender,
@@ -98,6 +174,7 @@ pub struct AccessPoint {
 impl Drop for AccessPoint {
     fn drop(&mut self) {
         crypto::ct::wipe(&mut self.pmk);
+        crypto::ct::wipe(&mut self.password);
     }
 }
 
@@ -105,7 +182,15 @@ impl AccessPoint {
     /// The network `ssid` with `passphrase` (WPA2-PSK) on `channel`, its
     /// address `bssid`; `random` for its nonces and group key.
     pub fn new(ssid: &[u8], passphrase: &[u8], channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        AccessPoint::with_security(ssid, passphrase, Security::Wpa2, channel, bssid, random)
+    }
+
+    /// The same, asking for `security` (k218-wifi-1). The passphrase is
+    /// one WPA2 allows (8 to 63 printable characters) whatever the
+    /// security, as a transition network's must be.
+    pub fn with_security(ssid: &[u8], passphrase: &[u8], security: Security, channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
         let pmk = keys::psk(passphrase, ssid)?;
+        let pt = security.sae().then(|| Pt::derive(ssid, passphrase, None));
         let mut key = random();
         let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0 };
         let group_tx = Sender::new(&key[..16].try_into().map_err(|_| crate::Error::Length)?, 1);
@@ -115,7 +200,11 @@ impl AccessPoint {
             ssid: ssid.to_vec(),
             channel,
             pmk,
-            rsn: Rsn::wpa2_psk().to_element(),
+            security,
+            password: passphrase.to_vec(),
+            pt,
+            h2e: security.sae(),
+            rsn: Rsn { akm: security.akms(), ..Rsn::wpa2_psk() }.to_element(),
             group,
             group_tx,
             random,
@@ -134,6 +223,22 @@ impl AccessPoint {
 
     pub fn bssid(&self) -> Mac {
         self.bssid
+    }
+
+    pub fn ssid(&self) -> &[u8] {
+        &self.ssid
+    }
+
+    pub fn security(&self) -> Security {
+        self.security
+    }
+
+    /// Its beacon no longer says hash-to-element, as an access point
+    /// older than WPA3's H2E: stations make SAE's PWE by hunting and
+    /// pecking (both are still taken).
+    pub fn without_h2e(mut self) -> AccessPoint {
+        self.h2e = false;
+        self
     }
 
     pub fn counters(&self) -> Counters {
@@ -175,6 +280,10 @@ impl AccessPoint {
         let _ = element::push(&mut frame, element::RATES, &crate::station::RATES);
         let _ = element::push(&mut frame, element::DS_PARAMETERS, &[self.channel]);
         frame.extend_from_slice(&self.rsn);
+        // SAE's PWE by hash-to-element (what WPA3 asks of new devices).
+        if self.h2e {
+            let _ = element::push(&mut frame, element::RSNX, &[element::RSNX_SAE_H2E]);
+        }
         frame
     }
 
@@ -251,17 +360,20 @@ impl AccessPoint {
         match subtype {
             subtype::AUTH => {
                 let Ok(auth) = frame::Auth::parse(body) else { return };
+                if auth.algorithm == frame::AUTH_SAE && self.security.sae() {
+                    return self.sae_in(from, &auth, body);
+                }
                 if auth.sequence != 1 {
                     return;
                 }
-                let status = if auth.algorithm != frame::AUTH_OPEN {
+                let status = if auth.algorithm != frame::AUTH_OPEN || !self.security.psk() {
                     ALGORITHM_NOT_SUPPORTED
-                } else if !self.clients.iter().any(|client| client.mac == from) && self.clients.len() >= STATIONS_MAX {
+                } else if !self.has_room(from) {
                     REFUSED
                 } else {
                     // Authenticated again: whatever it had is dropped.
                     self.clients.retain(|client| client.mac != from);
-                    self.clients.push(Client { mac: from, phase: Phase::Authenticated, aid: 0, authenticator: None, tx: None, rx: None });
+                    self.clients.push(Client::new(from, Phase::Authenticated, None));
                     0
                 };
                 let mut answer = self.management(subtype::AUTH, from);
@@ -276,18 +388,112 @@ impl AccessPoint {
         }
     }
 
+    /// Whether `mac` may authenticate: there already, or room for it.
+    fn has_room(&self, mac: Mac) -> bool {
+        self.clients.iter().any(|client| client.mac == mac) || self.clients.len() < STATIONS_MAX
+    }
+
+    fn send_auth(&mut self, to: Mac, body: &[u8]) {
+        let mut frame = self.management(subtype::AUTH, to);
+        frame.extend_from_slice(body);
+        self.air.push_back(frame);
+    }
+
+    /// An SAE authentication frame from `from` (k218-wifi-1): its commit,
+    /// answered with ours and our confirm, or its confirm, which gives
+    /// the PMK the 4-way handshake then uses. Hash-to-element if
+    /// the station's commit says so (status 126), else hunting and
+    /// pecking. A frame SAE refuses is dropped, as the standard says
+    /// (12.4.8.6), but counted when it is a confirm that does not check.
+    fn sae_in(&mut self, from: Mac, auth: &frame::Auth, body: &[u8]) {
+        let mut at = self.clients.iter().position(|client| client.mac == from && client.phase == Phase::Committing);
+        // A commit that is not the one this exchange had (not ours
+        // lost, but a new join: another password tried) starts over.
+        if let (1, Some(was)) = (auth.sequence, at) {
+            let again = self.clients[was].sae.as_mut().map(|exchange| exchange.receive(body));
+            match again {
+                Some(Ok(sae::Step::Send(reply))) => return self.send_auth(from, &reply),
+                _ => at = None,
+            }
+        }
+        match (auth.sequence, at) {
+            // A confirm, or a commit again (our confirm lost): its
+            // exchange goes on.
+            (_, Some(at)) => {
+                let Some(exchange) = self.clients[at].sae.as_mut() else { return };
+                match exchange.receive(body) {
+                    Ok(sae::Step::Send(reply)) => self.send_auth(from, &reply),
+                    Ok(sae::Step::Accepted { mut pmk, .. }) => {
+                        let client = &mut self.clients[at];
+                        client.sae = None;
+                        client.sae_pmk = Some(pmk);
+                        crypto::ct::wipe(&mut pmk);
+                        client.phase = Phase::Authenticated;
+                        self.counters.sae_accepted += 1;
+                    }
+                    Err(Error::Mic) => self.counters.bad_confirm += 1,
+                    // Given up (dot11RSNASAESync): the station is forgotten.
+                    Err(Error::Failed) => {
+                        self.counters.bad_confirm += 1;
+                        self.clients.retain(|client| client.mac != from);
+                    }
+                    Err(_) => {}
+                }
+            }
+            (1, None) => {
+                if !self.has_room(from) {
+                    let mut refusal = Vec::from(sae::ALGORITHM.to_le_bytes());
+                    refusal.extend_from_slice(&1u16.to_le_bytes());
+                    refusal.extend_from_slice(&REFUSED.to_le_bytes());
+                    return self.send_auth(from, &refusal);
+                }
+                let made = match (auth.status, self.pt.as_ref()) {
+                    (sae::status::HASH_TO_ELEMENT, Some(pt)) => Sae::new(pt, from, self.bssid, None, self.random),
+                    (sae::status::SUCCESS, _) => Sae::hunting(&self.password, from, self.bssid, None, self.random),
+                    _ => return,
+                };
+                let Ok(mut exchange) = made else { return };
+                let Ok(commit) = exchange.commit() else { return };
+                match exchange.receive(body) {
+                    Ok(sae::Step::Send(confirm)) => {
+                        // Authenticated again: whatever it had is dropped.
+                        self.clients.retain(|client| client.mac != from);
+                        self.clients.push(Client::new(from, Phase::Committing, Some(exchange)));
+                        self.send_auth(from, &commit);
+                        self.send_auth(from, &confirm);
+                    }
+                    Err(Error::Unsupported) => {
+                        // Another group than 19: said so (77), with ours.
+                        let mut refusal = Vec::from(sae::ALGORITHM.to_le_bytes());
+                        refusal.extend_from_slice(&1u16.to_le_bytes());
+                        refusal.extend_from_slice(&sae::status::UNSUPPORTED_GROUP.to_le_bytes());
+                        refusal.extend_from_slice(&sae::GROUP.to_le_bytes());
+                        self.send_auth(from, &refusal);
+                    }
+                    // A reflection, a scalar or element out of range, cut
+                    // short: dropped. (Accepted cannot come of a commit.)
+                    Err(_) | Ok(sae::Step::Accepted { .. }) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn associate(&mut self, from: Mac, body: &[u8], now: u64) {
-        let Some(at) = self.clients.iter().position(|client| client.mac == from) else {
+        let Some(at) = self.clients.iter().position(|client| client.mac == from && client.phase != Phase::Committing) else {
             // Not authenticated: told so (reason 6, class 2 frame).
             return self.deauthenticate(from, 6);
         };
+        // The AKM it may associate with: SAE's if it authenticated with
+        // SAE, PSK's if with open system.
+        let (akm, suite) = if self.clients[at].sae_pmk.is_some() { (Akm::Sae, element::AKM_SAE) } else { (Akm::Psk, element::AKM_PSK) };
         // Capability, listen interval, then elements.
         let elements = body.get(4..).and_then(|rest| element::Elements::new(rest).ok());
         let theirs = elements.and_then(|elements| {
             let rsn = elements.rsn_bytes()?.to_vec();
             let parsed = Rsn::parse(rsn.get(2..)?).ok()?;
             let ours = elements.ssid()? == self.ssid.as_slice();
-            (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [element::AKM_PSK]).then_some(rsn)
+            (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite]).then_some(rsn)
         });
         let status = if theirs.is_some() { 0 } else { INVALID_RSNE };
         let aid = at as u16 + 1;
@@ -299,7 +505,8 @@ impl AccessPoint {
         self.air.push_back(answer);
         let Some(theirs) = theirs else { return };
         let anonce = (self.random)();
-        let mut authenticator = Authenticator::new(Akm::Psk, self.pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
+        let pmk = self.clients[at].sae_pmk.unwrap_or(self.pmk);
+        let mut authenticator = Authenticator::new(akm, pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
         let message1 = authenticator.message1();
         let client = &mut self.clients[at];
         client.aid = aid;

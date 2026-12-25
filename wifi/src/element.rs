@@ -10,6 +10,10 @@ pub const RATES: u8 = 1;
 pub const DS_PARAMETERS: u8 = 3;
 pub const RSN: u8 = 48;
 pub const EXTENDED_RATES: u8 = 50;
+/// The RSN Extension element (9.4.2.241): its first byte's bit 5 says
+/// SAE's password element is made by hash-to-element (k218-wifi-1).
+pub const RSNX: u8 = 244;
+pub const RSNX_SAE_H2E: u8 = 0x20;
 pub const VENDOR: u8 = 221;
 
 /// The longest SSID: 32 bytes.
@@ -60,6 +64,13 @@ impl<'a> Elements<'a> {
     /// The channel, from the DS Parameter Set.
     pub fn channel(&self) -> Option<u8> {
         self.get(DS_PARAMETERS).and_then(|ds| ds.first().copied())
+    }
+
+    /// Whether the RSN Extension element says SAE hash-to-element: a
+    /// station then makes SAE's PWE that way; else by hunting and
+    /// pecking (12.4.4.2).
+    pub fn sae_h2e(&self) -> bool {
+        self.get(RSNX).and_then(|rsnx| rsnx.first()).is_some_and(|&first| first & RSNX_SAE_H2E != 0)
     }
 
     /// The RSN element, read.

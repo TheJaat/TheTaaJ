@@ -15,8 +15,8 @@
 //! | `handshake` | the 4-way and group key handshakes, as the station (supplicant) |
 //! | `ccmp` | CCMP: data frames encrypted and checked, with replay counters |
 //! | `ap` | the 4-way and group key handshakes as the access point (k218-sim-1) |
-//! | `station` | scanning and joining, then Ethernet frames over CCMP; the `Radio` a card's driver gives (k218-sim-1) |
-//! | `sim` | a simulated access point, its network and radio (the `sim` feature: TheTaaJ's mac80211_hwsim) |
+//! | `station` | scanning and joining (WPA2's PSK, or WPA3's SAE since k218-wifi-1), then Ethernet frames over CCMP; the `Radio` a card's driver gives (k218-sim-1) |
+//! | `sim` | simulated access points (WPA2, WPA3 or both), their networks and a radio (the `sim` feature: TheTaaJ's mac80211_hwsim) |
 //!
 //! No randomness of its own: the station's nonce is given (from the
 //! system's random source). No allocation but the frames it builds.

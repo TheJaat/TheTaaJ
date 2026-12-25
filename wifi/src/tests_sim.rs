@@ -274,3 +274,70 @@ fn a_lost_message_4_is_sent_again_sealed_and_the_access_point_takes_it() {
     assert!(station.is_connected() && radio.access_point().is_connected(STA));
     assert_eq!(radio.access_point().counters().bad_mic, 0);
 }
+
+// WPA3-Personal: SAE (k218-wifi-1).
+
+fn setup_with(security: sim::Security) -> (Station, SimRadio) {
+    let ap = AccessPoint::with_security(SSID, PASSPHRASE, security, 6, BSSID, random).unwrap();
+    (Station::new(STA, random), SimRadio::new(STA, ap, clock))
+}
+
+/// Joins with `passphrase`; then the failure, and the access point's
+/// SAE counters (accepted, confirms that did not check).
+fn join_with(station: &mut Station, radio: &mut SimRadio, passphrase: &[u8]) -> (Option<Failure>, u64, u64) {
+    station.join(SSID, passphrase, clock()).unwrap();
+    settle(station, radio, 20_000);
+    let counters = radio.access_point().counters();
+    (station.failure(), counters.sae_accepted, counters.bad_confirm)
+}
+
+#[test]
+fn a_wpa3_network_is_joined_with_sae_and_a_wrong_password_fails_cleanly() {
+    let (mut station, mut radio) = setup_with(sim::Security::Wpa3);
+    station.scan(clock()).unwrap();
+    settle(&mut station, &mut radio, 10_000);
+    let found = &station.networks()[0];
+    assert_eq!((found.security(), found.h2e), ("WPA3-Personal", true));
+    // The wrong password: the access point's confirm does not check at
+    // the station, the station's not at the access point; the station
+    // sends its confirm TRIES times, then gives up.
+    let (failure, accepted, bad) = join_with(&mut station, &mut radio, b"wrong horse battery");
+    assert_eq!((failure, accepted), (Some(Failure::Password), 0));
+    assert_eq!(bad, u64::from(crate::station::TRIES));
+    assert!(!station.is_connected() && !radio.access_point().is_connected(STA));
+    // No 4-way handshake was begun: SAE stopped it before association.
+    assert_eq!(radio.access_point().counters().bad_mic, 0);
+    // The right one: SAE, then association with SAE's AKM, the 4-way
+    // handshake under SAE's PMK (Akm::Sae's KDF and MIC), CCMP.
+    let (failure, accepted, _) = join_with(&mut station, &mut radio, PASSPHRASE);
+    assert_eq!((failure, accepted, station.phase()), (None, 1, Phase::Connected));
+    assert!(radio.access_point().is_connected(STA));
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    assert_eq!(station.counters().dropped, 0);
+}
+
+#[test]
+fn sae_by_hunting_and_pecking_when_the_beacon_does_not_say_hash_to_element() {
+    let ap = AccessPoint::with_security(SSID, PASSPHRASE, sim::Security::Wpa3, 6, BSSID, random).unwrap().without_h2e();
+    let (mut station, mut radio) = (Station::new(STA, random), SimRadio::new(STA, ap, clock));
+    let (failure, accepted, _) = join_with(&mut station, &mut radio, PASSPHRASE);
+    assert_eq!((failure, accepted), (None, 1));
+    assert!(!station.network().unwrap().h2e);
+    assert!(station.is_connected() && radio.access_point().is_connected(STA));
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // And a wrong password there too.
+    let (failure, _, _) = join_with(&mut station, &mut radio, b"wrong horse battery");
+    assert_eq!(failure, Some(Failure::Password));
+}
+
+#[test]
+fn a_transition_network_is_joined_with_sae_and_still_takes_wpa2_stations() {
+    let (mut station, mut radio) = setup_with(sim::Security::Transition);
+    let (failure, accepted, _) = join_with(&mut station, &mut radio, PASSPHRASE);
+    assert_eq!((failure, accepted), (None, 1), "SAE chosen over PSK");
+    assert_eq!(station.network().unwrap().security(), "WPA2/WPA3-Personal");
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // A WPA2 station (the tests' supplicant, by hand) is taken too: the
+    // access point checked in `tests_station`.
+    assert_eq!(radio.access_point().security().name(), "WPA2/WPA3-Personal");
+}

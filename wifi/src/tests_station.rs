@@ -183,7 +183,7 @@ fn from_network(to: Mac, from: Mac, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn security_names_and_failures_in_words() {
-    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy };
+    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false };
     let with = |akm: &[[u8; 4]]| Some(Rsn { akm: akm.to_vec(), ..Rsn::wpa2_psk() }.to_element());
     assert_eq!(network(with(&[AKM_SAE, AKM_PSK]), true).security(), "WPA2/WPA3-Personal");
     assert_eq!(network(with(&[AKM_SAE]), true).security(), "WPA3-Personal");
@@ -201,12 +201,13 @@ fn security_names_and_failures_in_words() {
     // Each failure says what happened, with its code.
     for (failure, says) in [
         (Failure::NotFound, "no network"),
-        (Failure::NotSupported, "only WPA2-Personal"),
+        (Failure::NotSupported, "only WPA2- and WPA3-Personal"),
         (Failure::Passphrase, "8 to 63"),
         (Failure::AuthRefused(17), "authentication (status 17)"),
         (Failure::AssocRefused(72), "association (status 72)"),
         (Failure::NoAnswer, "did not answer"),
         (Failure::Handshake, "passphrase is probably wrong"),
+        (Failure::Password, "SAE's exchange failed: the password is probably wrong"),
         (Failure::Deauthenticated(7), "(reason 7)"),
         (Failure::Downgrade, "other security"),
     ] {
@@ -268,9 +269,10 @@ fn a_scan_skips_hidden_and_broken_beacons_and_keeps_at_most_32() {
 
 #[test]
 fn networks_it_cannot_join_are_refused_after_the_scan() {
-    let wpa3 = Rsn { akm: alloc::vec![AKM_SAE], ..Rsn::wpa2_psk() }.to_element();
+    // (WPA3-Personal is joined since k218-wifi-1; Enterprise is not.)
+    let enterprise = Rsn { akm: alloc::vec![[0x00, 0x0f, 0xac, 1]], ..Rsn::wpa2_psk() }.to_element();
     let tkip = Rsn { pairwise: alloc::vec![CIPHER_TKIP], ..Rsn::wpa2_psk() }.to_element();
-    for rsn in [None, Some(&wpa3[..]), Some(&tkip[..])] {
+    for rsn in [None, Some(&enterprise[..]), Some(&tkip[..])] {
         let mut station = Station::new(STA, nonces);
         station.join(SSID, PASSPHRASE, 0).unwrap();
         scan_hearing(&mut station, &[beacon(BSSID, SSID, rsn)], 0);
@@ -830,4 +832,196 @@ fn a_udp_checksum_of_zero_is_sent_as_all_ones() {
     }
     pseudo += 17 + datagram.len() as u32;
     assert_eq!(sim::checksum(&datagram, pseudo), 0);
+}
+
+// SAE (k218-wifi-1): the station's commit and confirm, and the
+// simulated access point's side, given what they should not get.
+
+fn wpa3() -> Vec<u8> {
+    Rsn { akm: alloc::vec![AKM_SAE], ..Rsn::wpa2_psk() }.to_element()
+}
+
+/// A station joining SSID with SAE, just past its scan, its commit sent:
+/// the station, the time and the commit's body. `h2e`: the beacon has
+/// the RSN Extension element saying hash-to-element.
+fn committing(h2e: bool) -> (Station, u64, Vec<u8>) {
+    let mut station = Station::new(STA, nonces);
+    station.join(SSID, PASSPHRASE, 0).unwrap();
+    let mut heard = beacon(BSSID, SSID, Some(&wpa3()));
+    if h2e {
+        element::push(&mut heard, element::RSNX, &[element::RSNX_SAE_H2E]).unwrap();
+    }
+    let now = scan_hearing(&mut station, &[heard], 0);
+    assert!(matches!(station.phase(), Phase::Authenticating { tries: 1, .. }));
+    let (kind, to, body) = read(sent(&mut station).last().unwrap());
+    assert_eq!((kind, to), (subtype::AUTH, BSSID));
+    (station, now, body)
+}
+
+fn sae_frame(body: &[u8]) -> Vec<u8> {
+    management(subtype::AUTH, BSSID, body)
+}
+
+#[test]
+fn the_station_commits_with_sae_hash_to_element_or_hunting_and_pecking() {
+    for (h2e, status) in [(false, crate::sae::status::SUCCESS), (true, crate::sae::status::HASH_TO_ELEMENT)] {
+        let (station, _, commit) = committing(h2e);
+        let auth = frame::Auth::parse(&commit).unwrap();
+        assert_eq!((auth.algorithm, auth.sequence, auth.status), (frame::AUTH_SAE, 1, status));
+        // Group 19, a scalar, an element: 2 + 32 + 64 bytes.
+        assert_eq!((&auth.rest[..2], auth.rest.len()), (&19u16.to_le_bytes()[..], 98));
+        assert_eq!(station.network().unwrap().h2e, h2e);
+    }
+}
+
+#[test]
+fn sae_refused_unanswered_or_given_a_token() {
+    // An open system answer while SAE runs: ignored. A refusal of its
+    // commit (77, another group wanted) ends the join.
+    let (mut station, now, _) = committing(true);
+    station.receive(&auth_answer(BSSID, frame::AUTH_OPEN, 2, 0), RX, now);
+    assert!(matches!(station.phase(), Phase::Authenticating { .. }) && sent(&mut station).is_empty());
+    station.receive(&sae_frame(&[3, 0, 1, 0, 77, 0, 20, 0]), RX, now);
+    assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(Failure::AuthRefused(77))));
+
+    // No answer: the commit TRIES times, then given up - NoAnswer, not
+    // the password's fault (no commit came back).
+    let (mut station, mut now, commit) = committing(false);
+    for tries in 2..=TRIES {
+        now += ANSWER_WAIT;
+        station.poll(now);
+        assert_eq!(station.phase(), Phase::Authenticating { tries, until: now + ANSWER_WAIT });
+        assert_eq!(read(&sent(&mut station)[0]).2, commit, "the same commit again");
+    }
+    station.poll(now + ANSWER_WAIT);
+    assert_eq!(station.failure(), Some(Failure::NoAnswer));
+
+    // An anti-clogging token asked for (76): the commit again with it,
+    // and the step's tries start over.
+    let (mut station, now, commit) = committing(false);
+    station.receive(&sae_frame(&[&[3u8, 0, 1, 0, 76, 0, 19, 0][..], b"token"].concat()), RX, now + 100);
+    assert_eq!(station.phase(), Phase::Authenticating { tries: 1, until: now + 100 + ANSWER_WAIT });
+    let again = read(&sent(&mut station)[0]).2;
+    assert_eq!(again.len(), commit.len() + 5);
+    assert_eq!(&again[8..13], b"token");
+}
+
+#[test]
+fn sae_with_another_password_ends_as_the_passwords_failure() {
+    let (mut station, mut now, commit) = committing(false);
+    // The access point's side, with another password (hunting and
+    // pecking, as the beacon had no RSN Extension element).
+    let mut theirs = crate::sae::Sae::hunting(b"another password", BSSID, STA, None, || [0x33; 32]).unwrap();
+    let their_commit = theirs.commit().unwrap();
+    let Ok(crate::sae::Step::Send(their_confirm)) = theirs.receive(&commit) else { panic!("our commit refused") };
+    // Its commit: our confirm. Its confirm does not check: dropped.
+    station.receive(&sae_frame(&their_commit), RX, now);
+    let confirm = read(&sent(&mut station)[0]).2;
+    assert_eq!(&confirm[..6], &[3, 0, 2, 0, 0, 0]);
+    station.receive(&sae_frame(&their_confirm), RX, now);
+    assert!(matches!(station.phase(), Phase::Authenticating { tries: 1, .. }));
+    assert!(sent(&mut station).is_empty(), "no association");
+    // Our confirm again (a new send-confirm counter) until TRIES, then
+    // the password's failure.
+    for _ in 2..=TRIES {
+        now += ANSWER_WAIT;
+        station.poll(now);
+        let again = read(&sent(&mut station)[0]).2;
+        assert_eq!(&again[..4], &[3, 0, 2, 0]);
+        assert_ne!(again, confirm);
+    }
+    station.poll(now + ANSWER_WAIT);
+    assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(Failure::Password)));
+    assert!(station.network().is_none());
+}
+
+fn access_point_with(security: sim::Security) -> AccessPoint {
+    let mut ap = AccessPoint::with_security(SSID, PASSPHRASE, security, 6, BSSID, nonces).unwrap();
+    ap.poll(0);
+    let beacon = air(&mut ap).remove(0);
+    // An SAE network's beacon says hash-to-element.
+    let elements = element::Elements::new(&beacon[24 + 12..]).unwrap();
+    assert_eq!(elements.sae_h2e(), security != sim::Security::Wpa2);
+    ap
+}
+
+/// SAE run by hand against the access point, the station's side with
+/// `password`: the access point's frames after the station's confirm.
+fn sae_with(ap: &mut AccessPoint, password: &[u8]) -> Vec<Vec<u8>> {
+    let mut ours = crate::sae::Sae::new(&crate::sae::Pt::derive(SSID, password, None), STA, BSSID, None, || [0x44; 32]).unwrap();
+    let commit = ours.commit().unwrap();
+    let wrap = |body: &[u8]| [Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), body.to_vec()].concat();
+    ap.receive(&wrap(&commit), 0);
+    let answers = air(ap);
+    assert_eq!(answers.len(), 2, "its commit and its confirm");
+    let Ok(crate::sae::Step::Send(confirm)) = ours.receive(&read(&answers[0]).2) else { panic!("its commit refused") };
+    let _ = ours.receive(&read(&answers[1]).2);
+    ap.receive(&wrap(&confirm), 0);
+    air(ap)
+}
+
+#[test]
+fn the_access_point_takes_sae_and_refuses_what_does_not_match_it() {
+    // WPA3 alone: open system refused (13).
+    let mut ap = access_point_with(sim::Security::Wpa3);
+    ap.receive(&auth_request(STA, frame::AUTH_OPEN, 1), 0);
+    assert_eq!(auth_fields(&air(&mut ap)[0]), (frame::AUTH_OPEN, 2, 13));
+    // A commit of another group: refused (77), with the group it does.
+    let mut bad = Vec::from([3u8, 0, 1, 0, 126, 0, 20, 0]);
+    bad.extend_from_slice(&[1; 96]);
+    ap.receive(&[Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), bad].concat(), 0);
+    let refusal = read(&air(&mut ap)[0]).2;
+    assert_eq!(refusal, [3, 0, 1, 0, 77, 0, 19, 0]);
+    // Associating before its confirm: not authenticated (6).
+    let mut ours = crate::sae::Sae::new(&crate::sae::Pt::derive(SSID, PASSPHRASE, None), STA, BSSID, None, || [0x44; 32]).unwrap();
+    let commit = ours.commit().unwrap();
+    ap.receive(&[Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), commit].concat(), 0);
+    assert_eq!(air(&mut ap).len(), 2);
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa3(), 2).unwrap(), 0);
+    assert_eq!(read(&air(&mut ap)[0]), (subtype::DEAUTH, STA, 6u16.to_le_bytes().to_vec()));
+
+    // The wrong password: its confirm does not check; counted, nothing
+    // answered, and an association is still refused.
+    let mut ap = access_point_with(sim::Security::Wpa3);
+    assert!(sae_with(&mut ap, b"wrong horse battery").is_empty());
+    assert_eq!((ap.counters().bad_confirm, ap.counters().sae_accepted), (1, 0));
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa3(), 2).unwrap(), 0);
+    assert_eq!(read(&air(&mut ap)[0]).0, subtype::DEAUTH);
+
+    // The right one: accepted. Associating with PSK's AKM after SAE is
+    // refused (72); with SAE's, message 1 comes.
+    let mut ap = access_point_with(sim::Security::Wpa3);
+    assert!(sae_with(&mut ap, PASSPHRASE).is_empty());
+    assert_eq!(ap.counters().sae_accepted, 1);
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa2(), 2).unwrap(), 0);
+    let answer = air(&mut ap);
+    assert_eq!((answer.len(), &read(&answer[0]).2[2..4]), (1, &72u16.to_le_bytes()[..]));
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa3(), 3).unwrap(), 0);
+    let answer = air(&mut ap);
+    assert_eq!(&read(&answer[0]).2[2..4], &[0, 0]);
+    assert_eq!(eapol_on_air(&answer).len(), 1, "message 1");
+
+    // Transition: a station authenticated with open system associates
+    // with PSK's AKM alone, not SAE's (72).
+    let mut ap = access_point_with(sim::Security::Transition);
+    ap.receive(&auth_request(STA, frame::AUTH_OPEN, 1), 0);
+    assert_eq!(auth_fields(&air(&mut ap)[0]).2, 0);
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa3(), 2).unwrap(), 0);
+    assert_eq!(&read(&air(&mut ap)[0]).2[2..4], &72u16.to_le_bytes()[..]);
+    ap.receive(&frame::assoc_request(STA, BSSID, SSID, &RATES, &wpa2(), 3).unwrap(), 0);
+    assert_eq!(eapol_on_air(&air(&mut ap)).len(), 1);
+
+    // Full: the ninth station's commit is refused (1).
+    let mut ap = access_point_with(sim::Security::Wpa3);
+    for n in 0..sim::STATIONS_MAX as u8 {
+        ap.receive(&auth_request([2, 0, 0, 0, 2, n], frame::AUTH_OPEN, 1), 0);
+    }
+    assert!(air(&mut ap).iter().all(|frame| auth_fields(frame).2 == 13), "open system: no client made");
+    let commit = crate::sae::Sae::new(&crate::sae::Pt::derive(SSID, PASSPHRASE, None), STA, BSSID, None, || [0x44; 32]).unwrap().commit().unwrap();
+    for n in 0..sim::STATIONS_MAX as u8 {
+        ap.receive(&[Header::management(subtype::AUTH, BSSID, [2, 0, 0, 0, 3, n], BSSID, 1).to_bytes(), commit.clone()].concat(), 0);
+    }
+    assert_eq!(air(&mut ap).len(), 2 * sim::STATIONS_MAX);
+    ap.receive(&[Header::management(subtype::AUTH, BSSID, STA, BSSID, 1).to_bytes(), commit].concat(), 0);
+    assert_eq!(read(&air(&mut ap)[0]).2, [3, 0, 1, 0, 1, 0]);
 }

@@ -17,15 +17,18 @@
 //! randomness of its own: the time comes with each call, in ms, and
 //! nonces from the function it is given (the system's random source).
 //!
-//! WPA2-Personal (PSK, PSK-SHA256) is joined. SAE (WPA3) needs its
-//! commit and confirm in the authentication frames (`sae`, host-tested)
-//! wired in here: not yet. Nor open networks: a passphrase is asked for.
+//! WPA2-Personal (PSK, PSK-SHA256) and WPA3-Personal (SAE) are joined
+//! (k218-wifi-1: SAE's commit and confirm in the authentication frames,
+//! hash-to-element when the network's RSN Extension element says so,
+//! else hunting and pecking); a network offering both is joined with
+//! SAE. Not open networks: a passphrase is asked for.
 
 use crate::ccmp::{self, Receiver, Sender};
 use crate::element::{Rsn, AKM_PSK, AKM_PSK_SHA256, AKM_SAE};
 use crate::frame::{self, flag, subtype, Auth, AssocResponse, Beacon, Header, Kind};
 use crate::handshake::{Step, Supplicant};
 use crate::keys::{self, Akm};
+use crate::sae::{self, Pt, Sae};
 use crate::{eapol, llc, Error, Mac};
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -83,6 +86,8 @@ pub struct Network {
     pub rsn: Option<Vec<u8>>,
     /// Its capability's Privacy bit.
     pub privacy: bool,
+    /// Whether its RSN Extension element says SAE hash-to-element.
+    pub h2e: bool,
 }
 
 impl Network {
@@ -130,6 +135,10 @@ pub enum Failure {
     /// it, or it took too long. With WPA2-Personal that is nearly always
     /// a wrong passphrase.
     Handshake,
+    /// SAE's exchange did not finish once both commits were made: the
+    /// access point's confirm did not check, or ours was never answered
+    /// (k218-wifi-1). With WPA3-Personal, a wrong password.
+    Password,
     /// Sent away (Deauthentication or Disassociation) with this reason
     /// code: connected, or while authenticating or associating.
     Deauthenticated(u16),
@@ -142,12 +151,13 @@ impl Failure {
     pub fn describe(self) -> String {
         match self {
             Failure::NotFound => String::from("no network of that name answered"),
-            Failure::NotSupported => String::from("the network asks for security this station does not do (only WPA2-Personal so far)"),
+            Failure::NotSupported => String::from("the network asks for security this station does not do (only WPA2- and WPA3-Personal so far)"),
             Failure::Passphrase => String::from("a WPA2 passphrase is 8 to 63 printable characters"),
             Failure::AuthRefused(status) => alloc::format!("the access point refused authentication (status {status})"),
             Failure::AssocRefused(status) => alloc::format!("the access point refused association (status {status})"),
             Failure::NoAnswer => String::from("the access point did not answer"),
             Failure::Handshake => String::from("the 4-way handshake failed: the passphrase is probably wrong"),
+            Failure::Password => String::from("SAE's exchange failed: the password is probably wrong"),
             Failure::Deauthenticated(reason) => alloc::format!("the access point ended the connection (reason {reason})"),
             Failure::Downgrade => String::from("the access point's keys came with other security than its beacon's: left"),
         }
@@ -188,11 +198,15 @@ pub struct Counters {
 struct Wanted {
     ssid: Vec<u8>,
     pmk: [u8; 32],
+    /// The passphrase itself, for SAE (its PWE needs it, and the access
+    /// point's address): kept until the scan has chosen, then wiped.
+    password: Vec<u8>,
 }
 
 impl Drop for Wanted {
     fn drop(&mut self) {
         crypto::ct::wipe(&mut self.pmk);
+        crypto::ct::wipe(&mut self.password);
     }
 }
 
@@ -202,7 +216,12 @@ struct Joined {
     akm: Akm,
     /// The RSN element sent in the association request.
     ours: Vec<u8>,
+    /// The PSK; with SAE, SAE's PMK once its exchange is accepted.
     pmk: [u8; 32],
+    /// SAE's exchange, while authenticating with it; and whether both
+    /// commits were made (a failure from then on is the password's).
+    sae: Option<Sae>,
+    committed: bool,
     supplicant: Option<Supplicant>,
     tx: Option<Sender>,
     rx: Option<Receiver>,
@@ -314,7 +333,7 @@ impl Station {
         let pmk = keys::psk(passphrase, ssid).map_err(|_| Failure::Passphrase)?;
         self.leave();
         self.failure = None;
-        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk });
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec() });
         self.start_scan(now);
         Ok(())
     }
@@ -392,7 +411,8 @@ impl Station {
             }
             Phase::Authenticating { tries, until } if now >= until => {
                 if tries >= TRIES {
-                    return self.fail(Failure::NoAnswer);
+                    let committed = self.joined.as_ref().is_some_and(|joined| joined.committed);
+                    return self.fail(if committed { Failure::Password } else { Failure::NoAnswer });
                 }
                 self.authenticate(tries + 1, now);
             }
@@ -413,21 +433,87 @@ impl Station {
         let Some(network) = self.networks.iter().find(|network| network.ssid == wanted.ssid).cloned() else {
             return self.fail(Failure::NotFound);
         };
-        let chosen = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).and_then(|rsn| rsn.choose(&[AKM_PSK, AKM_PSK_SHA256]));
+        // (`choose` takes the strongest both have: SAE first.)
+        let chosen = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).and_then(|rsn| rsn.choose(&[AKM_SAE, AKM_PSK_SHA256, AKM_PSK]));
         let Some(chosen) = chosen else { return self.fail(Failure::NotSupported) };
         let Some(akm) = chosen.akm.first().and_then(|&suite| Akm::from_suite(suite).ok()) else {
             return self.fail(Failure::NotSupported);
         };
+        let sae = if akm == Akm::Sae {
+            let made = if network.h2e {
+                Sae::new(&Pt::derive(&network.ssid, &wanted.password, None), self.mac, network.bssid, None, self.nonces)
+            } else {
+                Sae::hunting(&wanted.password, self.mac, network.bssid, None, self.nonces)
+            };
+            // (Only if no password element was found in hunting and
+            // pecking's 40 rounds: about one password in 2^40.)
+            let Ok(sae) = made else { return self.fail(Failure::NotSupported) };
+            Some(sae)
+        } else {
+            None
+        };
         self.out.push_back(Out::Tune(network.channel));
-        self.joined = Some(Joined { network, akm, ours: chosen.to_element(), pmk: wanted.pmk, supplicant: None, tx: None, rx: None, group: [None, None, None, None] });
+        self.joined = Some(Joined { network, akm, ours: chosen.to_element(), pmk: wanted.pmk, sae, committed: false, supplicant: None, tx: None, rx: None, group: [None, None, None, None] });
         self.authenticate(1, now);
     }
 
+    /// The first authentication frame, or the last one again: open
+    /// system's request, or SAE's commit (then its confirm, once both
+    /// commits are made).
     fn authenticate(&mut self, tries: u8, now: u64) {
-        let Some(bssid) = self.joined.as_ref().map(|joined| joined.network.bssid) else { return };
+        let Some(joined) = self.joined.as_mut() else { return };
+        let bssid = joined.network.bssid;
+        let body = match joined.sae.as_mut() {
+            None => None,
+            Some(sae) if sae.state() == sae::State::Nothing => Some(sae.commit()),
+            Some(sae) => Some(sae.timeout()),
+        };
         let sequence = self.next_sequence();
-        self.out.push_back(Out::Send(frame::open_auth_request(self.mac, bssid, sequence)));
+        let frame = match body {
+            None => frame::open_auth_request(self.mac, bssid, sequence),
+            Some(Ok(body)) => [Header::management(subtype::AUTH, bssid, self.mac, bssid, sequence).to_bytes(), body].concat(),
+            // SAE gave up (its retransmissions counted out), or the
+            // random source gave nothing usable.
+            Some(Err(_)) => {
+                let committed = self.joined.as_ref().is_some_and(|joined| joined.committed);
+                return self.fail(if committed { Failure::Password } else { Failure::NoAnswer });
+            }
+        };
+        self.out.push_back(Out::Send(frame));
         self.phase = Phase::Authenticating { tries, until: now + ANSWER_WAIT };
+    }
+
+    /// An SAE authentication frame from the access point: the next of
+    /// ours, or the PMK and association.
+    fn sae_answer(&mut self, body: &[u8], now: u64) {
+        let mac = self.mac;
+        let Some(joined) = self.joined.as_mut() else { return };
+        let Some(sae) = joined.sae.as_mut() else { return };
+        let bssid = joined.network.bssid;
+        match sae.receive(body) {
+            Ok(sae::Step::Send(reply)) => {
+                // Our confirm (or our commit with an anti-clogging
+                // token): each step has TRIES of its own.
+                joined.committed |= sae.state() == sae::State::Confirmed;
+                let sequence = self.next_sequence();
+                self.out.push_back(Out::Send([Header::management(subtype::AUTH, bssid, mac, bssid, sequence).to_bytes(), reply].concat()));
+                self.phase = Phase::Authenticating { tries: 1, until: now + ANSWER_WAIT };
+            }
+            Ok(sae::Step::Accepted { mut pmk, .. }) => {
+                joined.pmk = pmk;
+                crypto::ct::wipe(&mut pmk);
+                joined.sae = None;
+                self.associate(1, now);
+            }
+            Err(Error::Refused(status)) => self.fail(Failure::AuthRefused(status)),
+            Err(Error::Failed) => {
+                let committed = joined.committed;
+                self.fail(if committed { Failure::Password } else { Failure::NoAnswer });
+            }
+            // Dropped (a confirm that does not check is counted by SAE
+            // itself): our timer sends ours again, or gives up.
+            Err(_) => {}
+        }
     }
 
     fn associate(&mut self, tries: u8, now: u64) {
@@ -469,6 +555,13 @@ impl Station {
         match (subtype, self.phase) {
             (subtype::AUTH, Phase::Authenticating { .. }) => {
                 let Ok(auth) = Auth::parse(body) else { return };
+                let with_sae = self.joined.as_ref().is_some_and(|joined| joined.sae.is_some());
+                if with_sae {
+                    if auth.algorithm == frame::AUTH_SAE {
+                        self.sae_answer(body, now);
+                    }
+                    return;
+                }
                 if auth.algorithm != frame::AUTH_OPEN || auth.sequence != 2 {
                     return;
                 }
@@ -517,6 +610,7 @@ impl Station {
             signal: rx.signal,
             rsn: beacon.elements.rsn_bytes().map(<[u8]>::to_vec),
             privacy: beacon.capability & frame::CAPABILITY_PRIVACY != 0,
+            h2e: beacon.elements.sae_h2e(),
         };
         // (Heard on a neighbouring channel: listed with its own.)
         match self.networks.iter().position(|known| known.bssid == network.bssid) {
