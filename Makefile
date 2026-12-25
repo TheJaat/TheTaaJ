@@ -1045,8 +1045,13 @@ DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # Programs paged in from their files (J29 part 2): the test, and the big
-# program it starts.
-DISK_PROGRAMS += pagedcheck pagedprog
+# program it starts. pagedprog (6 MiB of constants, ~1550 blocks) is
+# only on the disks of the tests that start it (PAGED_DISK_PROGRAMS, as
+# make-test-disk's third argument): on every disk it left the 32 MiB boot
+# disk 522 blocks free, and clib's 1 MiB file to map failed in
+# boot64-test (stack-g6-1).
+DISK_PROGRAMS += pagedcheck
+PAGED_DISK_PROGRAMS = pagedprog
 # Paged programs through a restart of the file service (k88-restart-1).
 DISK_PROGRAMS += pagerrestart
 # A heap made of swap (K208).
@@ -1390,7 +1395,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filte
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
-	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -2347,7 +2352,7 @@ PAGED_TEST_DISK_BLOCKS = 32768
 PAGED_A64_LOG = $(BUILD_DIR)/aarch64/paged.log
 .PHONY: paged64-test aarch64-paged-test
 paged64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS),$(PAGED_DISK_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh x86_64 $(ISO64_IMG) $(PAGED64_LOG).disk $(PAGED64_LOG)
 	@echo "paged64-test passed"
 
@@ -2360,7 +2365,7 @@ paged64-test: iso64 cprogs64 tfstool-rs
 PAGERRESTART64_LOG = $(BUILD_DIR)/pagerrestart64.log
 .PHONY: pagerrestart64-test
 pagerrestart64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(PAGERRESTART64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	$(call make-test-disk,$(PAGERRESTART64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS),$(PAGED_DISK_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/pagerrestart-test.sh x86_64 $(ISO64_IMG) $(PAGERRESTART64_LOG).disk $(PAGERRESTART64_LOG)
 	@echo "pagerrestart64-test passed"
 
@@ -3607,7 +3612,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
 	@rm -f $(RUN_A64_DISK).tosign
-	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS) $(PAGED_DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -4423,7 +4428,7 @@ endif
 aarch64-paged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS))
+	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS),$(PAGED_DISK_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PAGED_A64_LOG).disk $(PAGED_A64_LOG)
 	@echo "aarch64-paged-test passed"
 else
