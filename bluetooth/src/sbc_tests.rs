@@ -265,3 +265,29 @@ fn an_independent_decoder_hears_the_same() {
         assert!((i32::from(o.0) - i32::from(r.0)).abs() <= 4 && (i32::from(o.1) - i32::from(r.1)).abs() <= 4, "ours {ours:?}, the reference's {REFERENCE_DECODED:?}");
     }
 }
+
+/// The CRC as FFmpeg's decoder computes it (its table over whole bytes,
+/// then bit by bit; written again from libavcodec/sbc.c and run on the
+/// host): over whole bytes, over a part of a byte, over a header.
+#[test]
+fn the_crc_is_ffmpegs() {
+    assert_eq!(crc8(b"123456789", 72), 0x1E);
+    assert_eq!(crc8(b"123456789", 68), 0xF5);
+    assert_eq!(crc8(&[0xBD, 0x35], 16), 0xB3);
+}
+
+/// Joint stereo joins any band but the last (A2DP 1.3, 12.5.3: its join
+/// bit is always 0): a sound the same on both sides joins every other.
+#[test]
+fn joint_stereo_never_joins_the_last_band() {
+    for subbands in [4u8, 8] {
+        let config = Config { subbands, bitpool: 30, ..Config::high_quality(44_100) };
+        let one = signal(config.samples() * 4, 1, 0.4);
+        let both: Vec<i16> = one.iter().flat_map(|s| [*s, *s]).collect();
+        let (frames, _) = round_trip(config, &both);
+        for frame in frames.chunks(config.frame_bytes()).skip(1) {
+            let join = frame[4] >> (8 - subbands);
+            assert_eq!(u16::from(join), (1u16 << subbands) - 2, "{subbands} subbands: join bits {join:#b}");
+        }
+    }
+}

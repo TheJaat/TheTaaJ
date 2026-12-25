@@ -2521,6 +2521,9 @@ fn main() -> i64 {
     // And its administration (bt-le-1), served as "bluetooth.admin":
     // pairing and bonds, for what the user runs.
     let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
+    // And its headsets as a sound card (k219-a2dp-1), served as
+    // "bluetooth.audio": abi::audio's requests, a driver's.
+    let Ok((bluetooth_audio_in, bluetooth_audio_out)) = keeper.pair("bluetooth.audio.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -2568,7 +2571,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 201] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2726,6 +2729,8 @@ fn main() -> i64 {
         ("wlan.out", wlan_out),
         ("bluetooth.admin.in", bluetooth_admin_in),
         ("bluetooth.admin.out", bluetooth_admin_out),
+        ("bluetooth.audio.in", bluetooth_audio_in),
+        ("bluetooth.audio.out", bluetooth_audio_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),

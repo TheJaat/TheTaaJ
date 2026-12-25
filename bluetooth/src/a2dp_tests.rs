@@ -365,7 +365,7 @@ fn sound_is_sent_paced_and_heard() {
             buf.copy_from_slice(&pcm[at..at + per]);
             at += per;
             config.samples()
-        }, &mut |c, packet| {
+        }, &mut |_| true, &mut |c, packet| {
             assert_eq!(c, TRANSPORT);
             packets.push(packet.to_vec());
             true
@@ -421,7 +421,7 @@ fn run_dry_the_pace_starts_again() {
             *have -= 1;
             buf.fill(1000);
             128
-        }, &mut |_, packet| {
+        }, &mut |_| true, &mut |_, packet| {
             sent += usize::from(packet[12]);
             true
         });
@@ -442,8 +442,37 @@ fn run_dry_the_pace_starts_again() {
     // A send that fails: nothing more now.
     let mut streamer = Streamer::new(cid, ready).unwrap();
     let mut calls = 0;
-    streamer.pump(500, false, &mut |buf| { buf.fill(0); 128 }, &mut |_, _| { calls += 1; false });
+    streamer.pump(500, false, &mut |buf| { buf.fill(0); 128 }, &mut |_| true, &mut |_, _| { calls += 1; false });
     assert_eq!(calls, 1);
     // An MTU that cannot hold a frame: no streamer.
     assert!(Streamer::new(cid, Ready { mtu: 100, ..ready }).is_none());
+}
+
+#[test]
+fn without_room_nothing_is_encoded_and_the_frames_stay_due() {
+    let p = Pair::ready(HEADSET);
+    let (cid, ready) = p.source.stream().unwrap();
+    let mut streamer = Streamer::new(cid, ready).unwrap();
+    let mut taken = 0;
+    let mut sent = Vec::new();
+    streamer.pump(100, false, &mut |buf| { taken += 1; buf.fill(0); 128 }, &mut |bytes| { assert_eq!(bytes, 13 + 5 * 119); false }, &mut |_, _| true);
+    assert_eq!((taken, streamer.frames), (0, 0));
+    // Room again: what was due then is sent now, in whole packets.
+    streamer.pump(100, false, &mut |buf| { taken += 1; buf.fill(0); 128 }, &mut |_| true, &mut |_, p| { sent.push(p.len()); true });
+    // The clock started at the first call: the lead's 60 ms due, 22.5
+    // frames - 23, of which four packets' 20 go.
+    assert_eq!(streamer.frames, 20);
+    assert!(sent.iter().all(|n| *n == 13 + 5 * 119));
+}
+
+/// A packet carries 15 frames at most (the payload header's four bits),
+/// however large the channel's MTU.
+#[test]
+fn fifteen_frames_a_packet_at_most() {
+    let config = sbc::Config { bitpool: 2, ..sbc::Config::high_quality(48_000) };
+    let streamer = Streamer::new(0x40, Ready { config, mtu: 3000 }).unwrap();
+    assert_eq!(streamer.frames_per_packet(), 15);
+    let small = Streamer::new(0x40, Ready { config: sbc::Config::high_quality(48_000), mtu: 13 + 3 * 119 + 118 }).unwrap();
+    assert_eq!(small.frames_per_packet(), 3);
+    assert!(Streamer::new(0x40, Ready { config: sbc::Config::high_quality(48_000), mtu: 13 + 118 }).is_none());
 }

@@ -15,6 +15,9 @@
 //! which types the passkey the host shows and then its line over the HID
 //! profile, and 00:54:61:61:4A:04, Just Works only, which opens its own
 //! interrupt channel to the host and types (and must be refused).
+//! And a headset (k219-a2dp-1), 00:54:61:61:4A:05, Just Works, its class
+//! audio: an A2DP sink that says what it heard (`[btsim] headset ...:
+//! heard N SBC frames ..., level L`).
 //! What a keyboard does is said on the log: `[btsim] passkey NNNNNN` is
 //! the six digits it "shows", for the test to type at `bt pair`'s prompt.
 //! The lines it types are not said: the test looks for the shell's.
@@ -205,6 +208,11 @@ fn classic_note(note: Note) {
         Note::ClassicRejected { device: d, reason } => println!("[btsim] classic keyboard {}: its connection rejected by the host ({reason:#04x})", device(d)),
         Note::ClassicBack { device: d, handle } => println!("[btsim] classic keyboard {}: back on link {handle:#x}, authenticated with its bond's key, encrypted (AES-CCM, 16 bytes)", device(d)),
         Note::ClassicAsks { device: d, psm } => println!("[btsim] classic keyboard {}: asks the host for PSM {psm:#06x}", device(d)),
+        // The headset (k219-a2dp-1).
+        Note::Audio { device: d, event } => println!("[btsim] headset {}: AVDTP {event:?}", device(d)),
+        Note::Heard { device: d, frames, lost, bad, level } => {
+            println!("[btsim] headset {}: heard {frames} SBC frames ({lost} packets lost, {bad} not read), level {level}", device(d))
+        }
         _ => {}
     }
 }

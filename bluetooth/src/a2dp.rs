@@ -532,9 +532,19 @@ impl Streamer {
     /// samples per channel it gave - fewer at a sound's end (the rest
     /// left silent), 0 when it has none. `send` sends a packet on the stream's channel, false if
     /// it could not (then nothing more is sent now; that packet's frames
-    /// are lost, as a radio's would be). A packet is sent when its frames
-    /// are all due, or (`draining`) with whatever is left.
-    pub fn pump(&mut self, now: u64, draining: bool, take: &mut dyn FnMut(&mut [i16]) -> usize, send: &mut dyn FnMut(u16, &[u8]) -> bool) {
+    /// are lost, as a radio's would be). Before each packet `room` is
+    /// asked whether one of that many bytes can be sent now (the ACL
+    /// queue's room): if not, nothing is encoded and its frames stay due
+    /// for the next call. A packet is sent when its frames are all due,
+    /// or (`draining`) with whatever is left.
+    pub fn pump(
+        &mut self,
+        now: u64,
+        draining: bool,
+        take: &mut dyn FnMut(&mut [i16]) -> usize,
+        room: &mut dyn FnMut(usize) -> bool,
+        send: &mut dyn FnMut(u16, &[u8]) -> bool,
+    ) {
         let config = self.encoder.config();
         let per_frame = config.samples() * config.channels();
         let length = config.frame_bytes();
@@ -544,6 +554,9 @@ impl Streamer {
                 return;
             }
             let want = due.min(self.per_packet);
+            if !room(media::HEADER + want * length) {
+                return;
+            }
             let mut packet = [0u8; PACKET_MAX];
             let mut count = 0;
             let mut ended = false;

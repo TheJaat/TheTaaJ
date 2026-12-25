@@ -565,7 +565,7 @@ impl Host {
                     *sent += 1;
                 }
                 128
-            }, &mut |cid, packet| engine.send(handle, cid, packet, &mut |o| Self::put(queue, &info, o)).is_ok());
+            }, &mut |_| true, &mut |cid, packet| engine.send(handle, cid, packet, &mut |o| Self::put(queue, &info, o)).is_ok());
         }
     }
 

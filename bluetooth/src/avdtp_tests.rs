@@ -127,6 +127,9 @@ fn the_configuration_chosen() {
     assert_eq!(Sbc { min_bitpool: 54, ..e }.configuration(), Err(error::INVALID_MINIMUM_BITPOOL));
     assert_eq!(Sbc { max_bitpool: 251, ..e }.configuration(), Err(error::INVALID_MAXIMUM_BITPOOL));
     assert!(HEADSET.allows(&c));
+    // Bitpools out of its range: not allowed.
+    assert!(!Sbc { min_bitpool: 54, max_bitpool: 60, ..HEADSET }.allows(&c));
+    assert!(!Sbc { max_bitpool: 52, ..HEADSET }.allows(&c));
     assert!(!HEADSET.allows(&Config { bitpool: 54, ..c }));
     assert!(!HEADSET.allows(&Config { rate: 32_000, ..c }));
 }
