@@ -815,52 +815,75 @@ const PASSED_MAX: usize = 1024;
 /// path - everything else this machine sent itself. Each item has a
 /// number, so that one thread taking from several (`take_looped`) takes
 /// them in the order they were put there: with one thread, as when there
-/// was one queue.
+/// was one queue. Each queue has its own lock (k203-threads-2): a shard's
+/// thread takes from its queue alone, and others only put there - one
+/// lock for them all was taken by every thread for every segment, and
+/// four shard threads carried less through loopback than one.
 struct Loopback {
-    queues: Vec<VecDeque<(u64, Item)>>,
-    next: u64,
+    queues: Vec<Mutex<Queue>>,
+    /// The number the next item put on any queue takes.
+    next: AtomicU64,
     /// Frames sent to itself on all the queues: LOOPED_MAX at most, for
     /// the machine.
-    count: usize,
-    /// Frames from a card on each queue.
-    passed: Vec<usize>,
+    count: AtomicUsize,
+}
+
+/// One queue of `Loopback`'s: its items in the order put, and how many
+/// are frames from a card.
+struct Queue {
+    items: VecDeque<(u64, Item)>,
+    passed: usize,
 }
 
 impl Loopback {
     fn new(queues: usize) -> Loopback {
-        Loopback { queues: (0..queues).map(|_| VecDeque::new()).collect(), next: 0, count: 0, passed: alloc::vec![0; queues] }
+        Loopback { queues: (0..queues).map(|_| Mutex::new(Queue { items: VecDeque::new(), passed: 0 })).collect(), next: AtomicU64::new(0), count: AtomicUsize::new(0) }
     }
 
     /// `frame` sent to this machine itself onto queue `queue`, with
-    /// whether its TCP checksum is known good. (Whoever pushes looks at
-    /// `full` first.)
-    fn push(&mut self, queue: usize, frame: Vec<u8>, checked: bool) {
-        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true });
+    /// whether its TCP checksum is known good: false, not put, if
+    /// LOOPED_MAX are waiting.
+    fn push(&self, queue: usize, frame: Vec<u8>, checked: bool) -> bool {
+        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true })
     }
 
     /// `item` onto queue `queue`: false if it is a card's frame and the
-    /// queue has PASSED_MAX of those.
-    fn put(&mut self, queue: usize, item: Item) -> bool {
-        let queue = queue.min(self.queues.len() - 1);
+    /// queue has PASSED_MAX of those, or one this machine sent itself
+    /// and LOOPED_MAX wait.
+    fn put(&self, queue: usize, item: Item) -> bool {
+        let at = queue.min(self.queues.len() - 1);
+        let mut queue = self.queues[at].lock();
         match item {
-            Item::Frame { looped: true, .. } => self.count += 1,
-            Item::Frame { looped: false, .. } if self.passed[queue] >= PASSED_MAX => return false,
-            Item::Frame { looped: false, .. } => self.passed[queue] += 1,
+            // (Counted up first: two threads at the last place do not
+            // both take it.)
+            Item::Frame { looped: true, .. } => {
+                if self.count.fetch_add(1, Ordering::AcqRel) >= LOOPED_MAX {
+                    self.count.fetch_sub(1, Ordering::AcqRel);
+                    return false;
+                }
+            }
+            Item::Frame { looped: false, .. } if queue.passed >= PASSED_MAX => return false,
+            Item::Frame { looped: false, .. } => queue.passed += 1,
             _ => {}
         }
-        self.queues[queue].push_back((self.next, item));
-        self.next += 1;
+        // (Numbered under the queue's lock: a queue's items in order.)
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        queue.items.push_back((n, item));
         true
     }
 
     /// The item put first of those waiting on the queues `mine` says
-    /// are this thread's.
-    fn pop(&mut self, mine: &dyn Fn(usize) -> bool) -> Option<Item> {
-        let queue = (0..self.queues.len()).filter(|&q| mine(q)).filter_map(|q| self.queues[q].front().map(|(n, _)| (*n, q))).min()?.1;
-        let (_, item) = self.queues[queue].pop_front()?;
+    /// are this thread's. Only their thread takes from them, so the
+    /// front found is still there when taken; others only add behind.
+    fn pop(&self, mine: &dyn Fn(usize) -> bool) -> Option<Item> {
+        let at = (0..self.queues.len()).filter(|&q| mine(q)).filter_map(|q| self.queues[q].lock().items.front().map(|(n, _)| (*n, q))).min()?.1;
+        let mut queue = self.queues[at].lock();
+        let (_, item) = queue.items.pop_front()?;
         match item {
-            Item::Frame { looped: true, .. } => self.count -= 1,
-            Item::Frame { looped: false, .. } => self.passed[queue] -= 1,
+            Item::Frame { looped: true, .. } => {
+                self.count.fetch_sub(1, Ordering::AcqRel);
+            }
+            Item::Frame { looped: false, .. } => queue.passed -= 1,
             _ => {}
         }
         Some(item)
@@ -868,11 +891,25 @@ impl Loopback {
 
     /// Whether anything waits on the queues `mine` says are this thread's.
     fn any(&self, mine: &dyn Fn(usize) -> bool) -> bool {
-        (0..self.queues.len()).any(|q| mine(q) && !self.queues[q].is_empty())
+        (0..self.queues.len()).any(|q| mine(q) && !self.queues[q].lock().items.is_empty())
     }
 
-    fn full(&self) -> bool {
-        self.count >= LOOPED_MAX
+    /// The number the next item takes (for tests that serve in step).
+    #[cfg(test)]
+    fn next(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// How many items wait on queue `q`.
+    #[cfg(test)]
+    fn len(&self, q: usize) -> usize {
+        self.queues[q].lock().items.len()
+    }
+
+    /// How many items wait on all the queues.
+    #[cfg(test)]
+    fn total(&self) -> usize {
+        (0..self.queues.len()).map(|q| self.len(q)).sum()
     }
 }
 
@@ -881,15 +918,15 @@ impl Loopback {
 /// shard to another `Stack`, for another thread, and the two share this.
 ///
 /// The locks, and the order they are taken in when one is held while
-/// another is: `listening`, then `neighbours`, then `looped`, then
-/// `ports`, then `tables`. None is held across a send to a `Wire`; a
+/// another is: `listening`, then `neighbours`, then a queue of
+/// `looped`'s, then `ports`, then `tables`. None is held across a send to a `Wire`; a
 /// frame found waiting is taken out under the lock and sent after.
 pub struct Common {
     /// Read on every send; written when an address is asked for or
     /// learnt, or ages.
     neighbours: RwLock<Neighbours>,
-    /// A queue per shard and the control path's.
-    looped: Mutex<Loopback>,
+    /// A queue per shard and the control path's, each with its lock.
+    looped: Loopback,
     /// A number for each IPv4 packet sent (for putting fragments
     /// together, which matters to others even if not here): an atomic
     /// of 32 bits, of which a packet takes the low 16 - every target
@@ -1161,7 +1198,7 @@ impl Stack {
         });
         let common = Common {
             neighbours: RwLock::new(Neighbours { table: [Neighbour::Free; NEIGHBOURS], waits: Vec::new() }),
-            looped: Mutex::new(Loopback::new(shards + 1)),
+            looped: Loopback::new(shards + 1),
             identification: AtomicU32::new(0),
             listening: RwLock::new([0; TCP_LISTENERS]),
             ports: Mutex::new(BTreeMap::new()),
@@ -1291,7 +1328,7 @@ impl Stack {
     /// `item` onto queue `queue`, and its thread woken: false if there
     /// was no room.
     fn pass(&self, queue: usize, item: Item, wire: &mut dyn Wire) -> bool {
-        let put = self.common.looped.lock().put(queue, item);
+        let put = self.common.looped.put(queue, item);
         if put {
             wire.wake(queue);
         }
@@ -1725,7 +1762,7 @@ impl Stack {
     /// shards; anything else on them is a shard's stack's, `serve`.)
     pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
-            let item = self.common.looped.lock().pop(&|q| self.mine(q))?;
+            let item = self.common.looped.pop(&|q| self.mine(q))?;
             if let Item::Frame { frame, checked, .. } = item {
                 return Some((frame, checked));
             }
@@ -1735,7 +1772,7 @@ impl Stack {
     /// Whether frames this machine sent itself wait to be received - on
     /// this stack's queues.
     pub fn has_looped(&self) -> bool {
-        self.common.looped.lock().any(&|q| self.mine(q))
+        self.common.looped.any(&|q| self.mine(q))
     }
 
     /// A shard's stack takes what waits on its queue (K203 step 3): the
@@ -1747,7 +1784,7 @@ impl Stack {
         self.refresh();
         let mut any = false;
         for _ in 0..most {
-            let Some(item) = self.common.looped.lock().pop(&|q| self.mine(q)) else { break };
+            let Some(item) = self.common.looped.pop(&|q| self.mine(q)) else { break };
             any = true;
             match item {
                 // (A card's frame was counted in by the control path,
@@ -2247,12 +2284,10 @@ impl Stack {
         frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
         frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
         self.wholes[n] = None;
-        let mut looped = self.common.looped.lock();
-        if looped.full() {
+        if !self.common.looped.push(self.control_queue(), frame, false) {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
-        looped.push(self.control_queue(), frame, false);
         Received::Piece
     }
 
@@ -3003,13 +3038,9 @@ impl Way<'_> {
                 // On the queue of the shard whose connection it is for
                 // (`queue`), or the control path's (K203) - and its thread
                 // woken, if another's (step 3).
-                {
-                    let mut looped = self.common.looped.lock();
-                    if looped.full() {
-                        counters.undelivered += 1;
-                        return Sent::NoRoom;
-                    }
-                    looped.push(queue, copy, unsummed);
+                if !self.common.looped.push(queue, copy, unsummed) {
+                    counters.undelivered += 1;
+                    return Sent::NoRoom;
                 }
                 wire.wake(queue);
                 return Sent::Sent;
@@ -3151,7 +3182,7 @@ impl Stack {
     /// a control stack and a shard's stack in step, as one would be.
     pub(crate) fn take_looped_any(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
-            let item = self.common.looped.lock().pop(&|_| true)?;
+            let item = self.common.looped.pop(&|_| true)?;
             if let Item::Frame { frame, checked, .. } = item {
                 return Some((frame, checked));
             }
@@ -3160,7 +3191,7 @@ impl Stack {
 
     /// The number the next item queued will have.
     pub(crate) fn queued_next(&self) -> u64 {
-        self.common.looped.lock().next
+        self.common.looped.next()
     }
 
     /// The items numbered `from` to `until` on this stack's queues, taken
@@ -3169,17 +3200,20 @@ impl Stack {
         self.refresh();
         loop {
             let item = {
-                let mut looped = self.common.looped.lock();
+                let looped = &self.common.looped;
                 let found = (0..looped.queues.len())
                     .filter(|&q| self.mine(q))
-                    .flat_map(|q| looped.queues[q].iter().enumerate().map(move |(at, (n, _))| (*n, q, at)))
+                    .flat_map(|q| looped.queues[q].lock().items.iter().enumerate().map(|(at, (n, _))| (*n, q, at)).collect::<Vec<_>>())
                     .filter(|&(n, _, _)| (from..until).contains(&n))
                     .min();
                 let Some((_, q, at)) = found else { break };
-                let (_, item) = looped.queues[q].remove(at).unwrap();
+                let mut queue = looped.queues[q].lock();
+                let (_, item) = queue.items.remove(at).unwrap();
                 match item {
-                    Item::Frame { looped: true, .. } => looped.count -= 1,
-                    Item::Frame { looped: false, .. } => looped.passed[q] -= 1,
+                    Item::Frame { looped: true, .. } => {
+                        looped.count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    Item::Frame { looped: false, .. } => queue.passed -= 1,
                     _ => {}
                 }
                 item
@@ -3199,7 +3233,7 @@ impl Stack {
     pub(crate) fn leftovers(&self) -> (usize, usize, usize, usize) {
         let connections = self.here().map(|shard| shard.slots.iter().flatten().count()).sum();
         let ports = self.common.ports.lock().len();
-        let queued = self.common.looped.lock().queues.iter().map(VecDeque::len).sum();
+        let queued = self.common.looped.total();
         let held = self.common.neighbours.read().held();
         (connections, ports, queued, held)
     }
@@ -5167,9 +5201,8 @@ mod tests {
                 let n = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
                 let s = stack.locate(n).unwrap().0;
                 assert_eq!(s, stack.shard_of(9000, stack.source_for(to), port), "port {port} to {to:?}");
-                let looped = stack.common.looped.lock();
-                assert_eq!(looped.queues.iter().map(VecDeque::len).sum::<usize>(), looped.queues[s].len(), "the SYN on its own shard's queue");
-                drop(looped);
+                let looped = &stack.common.looped;
+                assert_eq!(looped.total(), looped.len(s), "the SYN on its own shard's queue");
                 settle(&mut stack, 0, &mut cards);
                 let (accepted, _, _) = stack.tcp_accept(9000).unwrap();
                 assert_eq!(stack.locate(accepted).unwrap().0, s, "both ends on shard {s}");
@@ -5205,9 +5238,8 @@ mod tests {
         let a = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
         let (ours, theirs) = (stack.locate(a).unwrap().0, stack.shard_of(9000, to, port));
         assert_eq!(ours, theirs);
-        let looped = stack.common.looped.lock();
-        assert_eq!((looped.queues[theirs].len(), looped.queues.iter().map(VecDeque::len).sum::<usize>()), (1, 1));
-        drop(looped);
+        let looped = &stack.common.looped;
+        assert_eq!((looped.len(theirs), looped.total()), (1, 1));
         // And eight more beside it, from ports `port_for` chose, each
         // with a little to carry.
         let mut next = 50000u16;
