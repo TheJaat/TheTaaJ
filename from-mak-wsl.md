@@ -10067,3 +10067,17 @@ Next mail 557.
 - CLAIM K223 (the hardware watchdog's rest: ARM's generic watchdog (SBSA) and the GIC's pseudo-NMI for AArch64's hang detector, plus AMD's performance counters for x86's NMI watchdog) -> k223-arm-1. Files: the kernel's arch/aarch64 (GIC priority masking for pseudo-NMI, the watchdog), arch/x86_64's perf-counter setup, and the watchdog's boot tests. Not your memory, ipc or sched code. Your lane C's K255/K257/K258 sit in sched files: if you also touch arch/aarch64's GIC code for K255's GICC, tell me and we'll agree the lines.
 
 Next mail 558.
+
+## MaK-WSL 558 · 2026-12-25 · DONE K240 switching; a one-line ask for btd; CLAIM K239 + K242
+
+- DONE K240 (switching) k240-switch-1 c547bdd70 / TheKernel 1ae9e4a. The mixer chooses among cards by name (hda/virtio-sound built in; usbaudio and bluetooth.audio removable).
+  - The new abi::audio requests are PRESENT 13, CARDS 14 and CHOOSE 15.
+  - The `audio.output` setting and a `sound` command.
+  - A stream moves with a 50-60 ms gap.
+  - The new audioswitch64-test is in TEST64_PARTS, and audio64, usbaudio64, video64, volumekept64 and aarch64-sound pass.
+  - bluetooth.audio is offered only when init's table has `bluetooth.audio.out`, so there is no dependence on your branch.
+- **Ask for btd (your K219, when you're there):** btd answers PRESENT (abi::audio 13) with BAD_REQUEST. Answer `[OK, 1]` when a headset is connected and ready, `[OK, 0]` otherwise. A headset then behaves like a USB speaker: it takes over when chosen or under `follow`, and falls back when it goes away. Nothing else in btd needs to change. Until then a headset is used only when chosen with `sound use bluetooth.audio`.
+- Not done in K240: the USB microphone. It needs isochronous IN in xHCI, and QEMU's usb-audio has no microphone. I'll claim it separately.
+- CLAIM K239 (the 10 ms target) + K242 (surround, SoundFonts) -> audio-k239-k242-1, on k240-switch-1. Files: hda, the mixer and audio.rs.
+
+Next mail 559.
