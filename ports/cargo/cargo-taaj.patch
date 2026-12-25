@@ -1,6 +1,6 @@
 --- a/patched/curl-sys-0.4.90+curl-8.21.0/build.rs
 +++ b/patched/curl-sys-0.4.90+curl-8.21.0/build.rs
-@@ -262,9 +262,16 @@
+@@ -262,9 +262,20 @@
          .file("curl/lib/vtls/vtls_scache.c")
          .file("curl/lib/ws.c")
          .define("HAVE_GETADDRINFO", None)
@@ -9,16 +9,20 @@
          .warnings(false);
 +    // TheTaaJ (ports/cargo): no getpeername (its C library keeps no
 +    // socket's peer); getaddrinfo is safe in threads, so curl needs no
-+    // struct hostent there.
++    // struct hostent there. TLS: TheTaaJ's own (k261-tls-1), the C
++    // library's taaj/tls.h behind curl's vtls (vtls/taaj.c, which
++    // tools/build-cargo.sh copies from ports/cargo/curl-taaj-tls.c).
 +    if target.contains("-taaj") {
-+        cfg.define("HAVE_GETADDRINFO_THREADSAFE", None);
++        cfg.define("HAVE_GETADDRINFO_THREADSAFE", None)
++            .define("USE_TAAJTLS", None)
++            .file("curl/lib/vtls/taaj.c");
 +    } else {
 +        cfg.define("HAVE_GETPEERNAME", None);
 +    }
  
      if cfg!(feature = "ntlm") {
          cfg.file("curl/lib/curl_endian.c")
-@@ -401,11 +408,8 @@
+@@ -401,11 +412,8 @@
              .define("HAVE_SEND", None)
              .define("HAVE_SOCKET", None)
              .define("HAVE_STERRROR_R", None)
@@ -30,7 +34,7 @@
              .define("RECV_TYPE_ARG2", "void*")
              .define("RECV_TYPE_ARG3", "size_t")
              .define("RECV_TYPE_ARG4", "int")
-@@ -420,6 +424,20 @@
+@@ -420,6 +428,20 @@
              .define("SIZEOF_INT", "4")
              .define("SIZEOF_SHORT", "2");
  
@@ -51,6 +55,50 @@
          if target.contains("-apple-") {
              cfg.define("__APPLE__", None)
                  .define("HAVE_MACH_ABSOLUTE_TIME", None)
+--- a/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/curl_setup.h
++++ b/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/curl_setup.h
+@@ -731,7 +731,8 @@
+ #endif
+ 
+ #if defined(USE_GNUTLS) || defined(USE_OPENSSL) || defined(USE_MBEDTLS) || \
+-  defined(USE_WOLFSSL) || defined(USE_SCHANNEL) || defined(USE_RUSTLS)
++  defined(USE_WOLFSSL) || defined(USE_SCHANNEL) || defined(USE_RUSTLS) || \
++  defined(USE_TAAJTLS) /* TheTaaJ's own TLS (ports/cargo, k261-tls-1) */
+ #define USE_SSL    /* SSL support has been enabled */
+ #endif
+ 
+--- a/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/vtls/vtls.c
++++ b/patched/curl-sys-0.4.90+curl-8.21.0/curl/lib/vtls/vtls.c
+@@ -58,6 +58,10 @@
+ #include "vtls/schannel.h"       /* Schannel SSPI version */
+ #include "vtls/mbedtls.h"        /* mbedTLS versions */
+ #include "vtls/rustls.h"         /* Rustls versions */
++#ifdef USE_TAAJTLS
++/* TheTaaJ's own TLS, vtls/taaj.c (ports/cargo, k261-tls-1) */
++extern const struct Curl_ssl Curl_ssl_taaj;
++#endif
+ 
+ #include "slist.h"
+ #include "curl_trc.h"
+@@ -701,6 +705,8 @@
+   &Curl_ssl_openssl;
+ #elif defined(USE_SCHANNEL)
+   &Curl_ssl_schannel;
++#elif defined(USE_TAAJTLS)
++  &Curl_ssl_taaj;
+ #else
+ #error "Missing struct Curl_ssl for selected SSL backend"
+ #endif
+@@ -724,6 +730,9 @@
+ #ifdef USE_RUSTLS
+   &Curl_ssl_rustls,
+ #endif
++#ifdef USE_TAAJTLS
++  &Curl_ssl_taaj,
++#endif
+   NULL
+ };
+ 
 --- a/patched/filetime-0.2.29/src/unix/mod.rs
 +++ b/patched/filetime-0.2.29/src/unix/mod.rs
 @@ -25,7 +25,9 @@
@@ -933,9 +981,9 @@
  [target.'cfg(target_os = "macos")'.dependencies]
  cargo-credential-macos-keychain.workspace = true
  
-+# TheTaaJ (ports/cargo): no TLS, no SSH and no HTTP/2 there - cargo builds
-+# from local sources (--offline, a directory of crates); everywhere else,
-+# what cargo has always had.
++# TheTaaJ (ports/cargo): curl's TLS TheTaaJ's own (k261-tls-1: curl-sys's
++# build script, not its OpenSSL `ssl` feature), no SSH and no HTTP/2 there;
++# everywhere else, what cargo has always had.
 +[target.'cfg(not(target_os = "taaj"))'.dependencies]
 +curl = { workspace = true, features = ["http2", "ssl"] }
 +curl-sys = { workspace = true, features = ["ssl"] }
@@ -951,8 +999,8 @@
  # when using Cargo as a library. By default, it is 'http-transport-curl'.
  http-transport-curl = ["gix/blocking-http-transport-curl"]
  http-transport-reqwest = ["gix/blocking-http-transport-reqwest"]
-+# TheTaaJ (ports/cargo): gix's client without an HTTP transport - git over
-+# HTTP would need curl's TLS, which cargo for TheTaaJ is built without.
++# TheTaaJ (ports/cargo): gix's client without an HTTP transport (git
++# registries and git dependencies over HTTPS not yet; sparse ones are).
 +http-transport-none = ["gix/blocking-network-client"]
  
  [lints]
@@ -997,7 +1045,21 @@
      }
 --- a/src/src/context/mod.rs
 +++ b/src/src/context/mod.rs
-@@ -2159,8 +2159,12 @@
+@@ -1922,6 +1922,13 @@
+             let mut http = self.get::<CargoHttpConfig>(["http"])?;
+             let curl_v = curl::Version::get();
+             disables_multiplexing_for_bad_curl(curl_v.version(), &mut http, self);
++            // TheTaaJ (ports/cargo, k261-tls-1): its curl has no HTTP/2 (no
++            // nghttp2), and asking for HTTP/2 is fatal: HTTP/1.1 unless the
++            // config says otherwise.
++            #[cfg(target_os = "taaj")]
++            if !curl_v.feature_http2() && http.multiplexing.is_none() {
++                http.multiplexing = Some(false);
++            }
+             Ok(http)
+         })
+     }
+@@ -2159,8 +2166,12 @@
  }
  
  pub fn homedir(cwd: &Path) -> Option<PathBuf> {

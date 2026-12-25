@@ -5772,8 +5772,9 @@ endif
 
 # cargo on TheTaaJ (ports/cargo, K261): Rust 1.100.0's cargo, cross-
 # compiled from the release tools/build-rustc.sh built rustc from - its
-# own sources and vendored crates, nothing downloaded - with no TLS, SSH
-# or HTTP/2 (ports/cargo/cargo-taaj.patch): it builds from local crates.
+# own sources and vendored crates, nothing downloaded - with no SSH or
+# HTTP/2, and curl's TLS TheTaaJ's own (ports/cargo/cargo-taaj.patch,
+# curl-taaj-tls.c: k261-tls-1).
 # tools/build-cargo.sh says how. It needs that release built (make
 # rustc64, half an hour the first time) and the host's rustup 1.100.0.
 # cargo64-test builds a project with one vendored dependency on TheTaaJ,
@@ -6679,8 +6680,9 @@ aarch64-self-build-again-disk:
 
 # cargo with no mirror named (cargo-curl-1, tools/cargo-nomirror-test.sh):
 # a project naming a crates.io dependency, no source replacement; crates.io
-# is out of reach (no network for cargo, no TLS in its curl), and cargo
-# must say so and end - no panic (curl_multi_init gave NULL before).
+# is out of reach (cargo started `with programs` has no network; by name,
+# with its manifest, it has - cargo64-https-test), and cargo must say so
+# and end - no panic (curl_multi_init gave NULL before).
 CARGO64_NOMIRROR_LOG = $(BUILD_DIR)/cargo64-nomirror.log
 cargo64-nomirror-test: iso64 cprogs64 tfstool-rs cargo64
 	$(call make-test-disk,$(CARGO64_NOMIRROR_LOG).disk,32768)
@@ -6754,6 +6756,62 @@ ifeq ($(HAVE_A64),yes)
 	@echo "aarch64-cargo-mirror-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo mirror boot is not run"
+endif
+
+# crates over HTTPS (k261-tls-1): cargo's curl speaks TLS 1.3 through
+# TheTaaJ's own client (ports/cargo/curl-taaj-tls.c, the C library's
+# taaj/tls.h), the server's certificate checked against /etc/tls.
+# tools/cargo-https-test.sh serves a registry as crates.io does (a sparse
+# index and .crate downloads, two host names) from this host with a test
+# CA made each run, no internet; on TheTaaJ cargo, run by name (its
+# manifest gives it net), fetches two crates and builds a project from
+# them, and refuses a certificate for another name and one from a CA it
+# was not told to trust. cargo-https-host-test: the same registry with
+# the host's cargo, no boot. cargo is signed on the disk, so that the
+# shell gives it its manifest's names.
+# curl-taaj-tls-host-test: the TLS backend itself, compiled into a host
+# build of the same curl over the tls crate's C names, driven through
+# libcurl (21 cases: roots from CAPATH, CAINFO and a blob; 2 MiB twice on
+# one connection, through a multi handle, and read 1 KiB at a time; a
+# POST, also with its sends blocking; a body ended by close_notify, and
+# one cut short; a wrong name, an untrusted CA, no roots, VERIFYPEER,
+# VERIFYHOST or TLS 1.2 asked for - all refused). Needs cargo64's tree
+# (its patched curl) and the host's cmake.
+.PHONY: cargo-https-host-test cargo64-https-test aarch64-cargo-https-test curl-taaj-tls-host-test
+cargo-https-host-test:
+	@mkdir -p $(BUILD_DIR)
+	@VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) tools/cargo-https-test.sh host $(BUILD_DIR)/cargo-https-host.log
+
+curl-taaj-tls-host-test: crypto-c-host
+	@mkdir -p $(BUILD_DIR)
+	@VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) tools/curl-taaj-tls-test.sh \
+	    $(CARGO_DIR)/patched/curl-sys-0.4.90+curl-8.21.0/curl $(BUILD_DIR)/curl-taaj-tls.log
+
+CARGO64_HTTPS_LOG = $(BUILD_DIR)/cargo64-https.log
+cargo64-https-test: iso64 user64 cprogs64 tfstool-rs cargo64
+	$(call make-test-disk,$(CARGO64_HTTPS_LOG).disk,163840)
+	$(call sign-disk-for,$(CARGO64_HTTPS_LOG).disk,cargo=$(CARGO_DIR)/cargo rustc=$(CARGO_RUSTC))
+	@TFSTOOL=$(TFSTOOL_RS) VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) STD_STAMP=$(CARGO_STD)/x86_64-unknown-taaj/libstd-stamp \
+	    tools/cargo-https-test.sh x86_64 $(ISO64_IMG) $(CARGO64_HTTPS_LOG).disk $(CARGO64_HTTPS_LOG) \
+	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
+	    $(CARGO_LLD) $(CARGO_DIR)/lib
+	@echo "cargo64-https-test passed"
+
+# The same on AArch64 TheTaaJ, under TCG (k261-arm-1): cargo-aarch64 is
+# built with the same backend (tools/build-cargo.sh, the same patch).
+CARGO_A64_HTTPS_LOG = $(BUILD_DIR)/aarch64/cargo-https.log
+aarch64-cargo-https-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CARGO_A64_HTTPS_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	$(call sign-disk-for,$(CARGO_A64_HTTPS_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@TFSTOOL=$(TFSTOOL_RS) VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
+	    tools/cargo-https-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CARGO_A64_HTTPS_LOG).disk $(CARGO_A64_HTTPS_LOG) \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
+	@echo "aarch64-cargo-https-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo HTTPS boot is not run"
 endif
 
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
