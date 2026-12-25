@@ -344,8 +344,11 @@ pub unsafe extern "C" fn taaj_window_present(window: *mut CWindow, x: i32, y: i3
 #[no_mangle]
 pub unsafe extern "C" fn taaj_window_until_frame(window: *const CWindow) -> c_int {
     // SAFETY: the caller's.
+    // NULL: -1 and EINVAL, as taaj_window_wait and taaj_window_event say
+    // (window-frames-2, TheJat-WSL's review, mail 449): 0 - "draw now" -
+    // had a render loop given no window spin.
     let Some(window) = (unsafe { window.as_ref() }) else {
-        return 0;
+        return fail(EINVAL, -1);
     };
     // Up, to the millisecond: a wait that ends early draws a frame the
     // display would hold for its next tick anyway.

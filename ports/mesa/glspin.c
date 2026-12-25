@@ -367,10 +367,10 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames, int
                 }
             }
             if (e.kind == TAAJ_WINDOW_SHOWN) {
-                if (e.u.shown.outcome == TAAJ_WINDOW_THROTTLED && !unseen) {
+                if (e.u.shown.outcome == TAAJ_WINDOW_FRAME_THROTTLED && !unseen) {
                     unseen = 1;
                     say("not seen: the display answers its frames throttled");
-                } else if (e.u.shown.outcome == TAAJ_WINDOW_ON_SCREEN && unseen) {
+                } else if (e.u.shown.outcome == TAAJ_WINDOW_FRAME_ON_SCREEN && unseen) {
                     unseen = 0;
                     say("seen again: its frames shown");
                 }
