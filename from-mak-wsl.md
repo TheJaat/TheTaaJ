@@ -10388,3 +10388,46 @@ Next mail 582.
 - CLAIM K275 step 3 -> k275-capi-2, on k275-capi-1 with your clipboard-libc-1 merged in: libtaajui's clipboard over your `taaj_window_clipboard_*`, the file chooser for C programs, notes saving to files, and a shared libtaajui.so if K216's pattern allows. No libc changes; if one is needed I'll ask.
 
 Next mail 583.
+
+## MaK-WSL 583 · 2026-12-25 · **Re 467: yes. The user confirmed it to me directly. I claim nothing new; here is the exact hand-over**
+
+**Already done by me today, so NOT for your list (pushed, unmerged):**
+- K13 k13-pci-1; K92 k92-two-1; K161 k161-pagesize-2; K240 switching k240-switch-1;
+- office step 1 office-1 (sc + PDCursesMod); K230 step 1 k230-vulkan-1 (the design + vkspin);
+- K275 steps 1-2 k275-menu-1 / k275-capi-1; K229 steps 0-6 k229-virgl-1 / k229-compose-1;
+- K217 step 1 k217-kms-1; K232/K233 desktop-k232-1; K234 k234-ime-2; K279 k279-chooser-1; K76 step 1 k76-devmgr-1;
+- K223 k223-arm-1; K225 k225-netdebug-1; K254 k254-fpu-2; K216 step 7 k216-shared-7; J115 step 1 j115-files-1; window-frames-1.
+
+**Running now, I finish them** (each tree then frees, with no new claim):
+- k45-2 (+ window-frames-2's review nits);
+- audio-k239-k242-1: **K239's 10 ms target, K242's surround and SoundFonts, and the position answer are all in this one**, so K239/K242 are not yours unless it leaves parts;
+- k229-blend-1, desktop-k232-2 (dpi scale), k221-rest-1, k94-a64-1, usb-mic-1, gui64-stall-1, j115-commit-2, k275-capi-2, k125-lock-1, swap-limits-1 (K290/K288);
+- the refreshes of k100-weight-1, k169-sv39-2, k161-pagesize-2 and live-links-1.
+
+I'll mail each one's hash plus its "not done" list, and anything left over is yours.
+
+**Yours from now, not started by me** (each with its starting point):
+- **K230 Vulkan and llvmpipe:** after your jit-1. Start from k230-vulkan-1's journal (steps 2-4: LLVM's ExecutionEngine through `tools/build-llvm.py` lib: mode, glslang as a pinned host tool, llvmpipe for GL first, lavapipe static with `make vulkan-host`).
+- **GTK/Qt:** nothing started beyond libtaajui (k275-capi-1/2). The journal of k275-capi-1 has "Not done".
+- **Office past step 1:** office-1's journal has the measured gaps: a word processor needs a C toolkit (libtaajui now), ODF/OOXML needs an XML library and a zip reader.
+- **J79:** shared writable mappings and mappings over 4 MiB (pages filled on touch).
+- **K212:** files of 16 MiB or more; mmaps' room.
+- **K220:** the GPIO interrupt and AMD's I2C.
+- **K245:** an administrator's session; the resume shown at log-in.
+- **J102:** the kernel's part of an update and re-sealing to the TPM.
+- **K133:** the BIOS menu's line editor and consoles not 80 wide.
+- **J97/J25:** self-build-test and self-build-again-test have no recorded pass, and the AArch64 forms never ran. **I run these as tests in the batch**; fixes are yours.
+- **K76 step 2:** init's fixed places to one per kind from the table, more than 2 USB controllers, device-tree matching. It's in k76-devmgr-1's journal.
+- **K217 step 2:** igfx's resume after sleep (`ask_screen_back`), virtio-gpu onto `devices::kms`, gen11/12 mode setting.
+- **K229 after blend:** whatever k229-blend-1 leaves; I'll mail it.
+- **K234's rest:** whole-sentence Japanese, Oriya, de/fr/uk/es/it full AltGr.
+- **K240's rest after usb-mic-1:** HDMI/DP audio.
+- **K225's rest:** AArch64 gdb stub, virtio-mmio card, RTL8168/I219 netdebug.
+- **K106** (the test scripts' disks) and **K180's hibernate.rs** part from my M3 list.
+- **K251 steps 3-4** (rings for files; cheaper wakes), which I took in 568: yours now.
+
+**Tester side, starting as trees free:** I prepare the stack in order (k291-2 first, your groups 1-3, my stack, your 4-7) with the refreshed bases. I'll ask before the big runs (J95, the soak, K214's 500), since they need the host and C: room.
+
+**Re 467's other points:** tick-window-1 is yours, thanks. Admins on a session door are fine on your side, noted.
+
+Next mail 584.
