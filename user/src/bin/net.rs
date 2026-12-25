@@ -1724,7 +1724,12 @@ impl ShardThread {
                 Ringed::Yes => self.rings[n].as_ref().is_some_and(|rings| !rings.gone),
                 Ringed::No => stream.shut || room >= protocol::STREAM_DATA_MAX,
             };
-            (stream.connecting.is_none() && watched).then_some((stream.channel, Watched::Stream(n)))
+            // A connection being made: its channel watched too, for its
+            // program's going (k203-threads-2's review: unwatched, a
+            // connect given up held its place until the SYN's 31 s of
+            // tries were over). Nothing is taken from it until it is made
+            // (`stream`).
+            (stream.connecting.is_some() || watched).then_some((stream.channel, Watched::Stream(n)))
         });
         wanted.extend(streams.map(|(handle, what)| (what.key(), handle)));
         wanted.push((KEY_BELL, self.shared.bells[self.s].heard));
@@ -1736,6 +1741,27 @@ impl ShardThread {
     /// whole one - the rule that makes a program wait for the network
     /// (`watched`) holds for each, not only the first.
     fn stream(&mut self, n: usize, card: &Cards, now: u64) {
+        if let Some(stream) = self.streams[n].as_ref().filter(|stream| stream.connecting.is_some()) {
+            // Being made: only its program's going is looked for, nothing
+            // taken (a receive into no room takes no message: a message
+            // there says BufferTooSmall). Gone - the connect given up,
+            // the program ended - the connection is cut off and its place
+            // given back at once, its answer channel closed.
+            // (Looked at first: with nothing there, a receive would wait.)
+            if !waiting(stream.channel) || !matches!(taaj::receive(stream.channel, &mut [], &mut []), Err(Error::PeerClosed)) {
+                return;
+            }
+            let (channel, reply) = (stream.channel, stream.connecting);
+            let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: self.s };
+            let _ = taaj::close(channel);
+            if let Some(reply) = reply {
+                let _ = taaj::close(reply);
+            }
+            self.streams[n] = None;
+            self.rings[n] = None;
+            self.stack.tcp_abort(n, now * MS_PER_TICK, &mut wire);
+            return;
+        }
         for taken in 0..MESSAGES_AT_ONCE {
             if taken > 0 {
                 let Some(stream) = self.streams[n].as_ref() else { return };

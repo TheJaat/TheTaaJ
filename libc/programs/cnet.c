@@ -837,6 +837,32 @@ static void *poll_waiting(void *argument)
     return NULL;
 }
 
+/* Connects given up before they are made - a listener whose queue is
+ * full answers no SYN - each closed at once, more of them than the
+ * machine has places for connections: each place given back when its
+ * program lets go (k203-threads-2's review: kept until the SYN's tries
+ * were over, 31 s - the next connects found no place, ENOBUFS). */
+#define ABANDONED 600
+
+static void abandoned_connects(int l, const struct sockaddr_in *named)
+{
+    int started = 0, refused = 0;
+    for (int i = 0; i < ABANDONED; i++) {
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        if (connect(c, (const struct sockaddr *)named, sizeof *named) == -1 && errno == EINPROGRESS)
+            started++;
+        else
+            refused++;
+        close(c);
+    }
+    if (refused)
+        printf("cnet: abandoned connects: %d of %d not started (errno %d)\n", refused, ABANDONED, errno);
+    check(started == ABANDONED, "connects given up before made, more than there are places: each one's place given back");
+    (void)l;
+}
+
 static void unfinished_connects(const struct sockaddr_in *refused)
 {
     /* Refused: why, from SO_ERROR, once. */
@@ -884,6 +910,7 @@ static void unfinished_connects(const struct sockaddr_in *refused)
         close(l);
         return;
     }
+    abandoned_connects(l, &named);
     errno = 0;
     check(connect(pending, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "connect again while it is being made: EALREADY");
     check(socket_error(pending) == 0, "SO_ERROR while it is being made: 0");
