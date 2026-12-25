@@ -30,7 +30,7 @@
    - `devsign --check` says, for each program, signed or why not, as the shell would.
 5. **What the shell grants: the intersection of three sets.**
    - the program's names in the list;
-   - **the names a user's program may have**, a fixed set in `taaj::signed`: `files`, `tmp`, `dev`, `proc`, `windows`, `net`, `audio`, `init` (to start programs, as a shell's own) - nothing that administers. A wider or narrower set per developer (an administrator's `USER.names`) is left for later;
+   - **the names a user's program may have**, a fixed set in `taaj::signed`: `files`, `tmp`, `dev`, `proc`, `windows`, `net`, `audio`, `init` (to start programs, as a shell's own) - nothing that administers. A wider or narrower set per developer (an administrator's `USER.names`) is left for later - **built since, in `k106-release-1`** (below);
    - **the session's names** (as now).
 6. **Who runs it.** The names are given only when the program runs **in its own user's session**: the session's user is the `USER` of the home it lives in. Anywhere else (an administrator's session, the machine's shell, init) it runs with no names, as an unsigned program does, and the shell says why.
 
@@ -60,8 +60,15 @@
     - bob's key signing a `/bin/signed`: refused, the list keeps the release key's;
     - the trust file removed: no names at the next start.
 
+## Per-developer name sets (`k106-release-1`)
+
+- **`/packages/developers/USER.names`**, written by an administrator beside `USER.pub`: a name a line (blank lines and `#` lines are not names), each from `pkg::developer::GRANTABLE` - the default set `ALLOWED` and three more no user's program has without a set, `EXTRA`: `keyring` (the session's own ring, never `keyring.admin`), `bluetooth` (never `bluetooth.admin`), `settings` (read; never `settings.change` or `settings.admin`). Nothing that administers can be written there: a name not known, or one twice, refuses the whole file.
+- **What the shell grants** is then: the program's names in its list, **cut to its user's set** (`USER.names`, or `ALLOWED` if there is none) by the name the session holds - `files.look` in `files=files.look` - and then to the session's names, as before. So a set can narrow (an empty file: no names at all) and widen, never past `GRANTABLE`.
+- **A set that cannot be read or is not a set** gives that user's programs no names, saying why: an administrator's limit is never dropped by a failure.
+- **A list may name** any of `GRANTABLE` (it was `ALLOWED`); `devsign` signs it and says which names the user's set lacks ("not given until it is"); `devsign --check` shows the names after the cut; the shell's log says what it cut (`[signed] NAME: not given X - not in the names an administrator lets USER's programs have`).
+- Code: `pkg::developer` (`GRANTABLE`, `EXTRA`, `names`, `cut`), `taaj::signed::developer_names`; `devkeys64-test` narrows, widens and breaks bob's set.
+
 ## Not in this
 
-- **A release key** rather than each tree's own (K107, K250).
-- **Per-developer name sets** (`USER.names`).
+- **A release key** rather than each tree's own (K107, K250): built since, in `k106-release-1` (docs/signatures.md, "The release key").
 - **Revoking a key that signed already-copied programs elsewhere** - trust is per machine, by the file in /packages/developers.

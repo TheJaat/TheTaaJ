@@ -935,6 +935,31 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 # (repro-2) is given that one's key, since a key made here is new bytes.
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
 SIGNING_KEY    ?= $(BUILD_DIR)/signing
+# The release key (K106, pkg::release, docs/signatures.md's "The release
+# key"): a release build is given, from outside the tree, a release
+# line's intermediate key and the root's public key - never the root's
+# private key, which signs on its own machine and nowhere else:
+#   TAAJ_RELEASE_KEY=/path/NAME   NAME.seed, NAME.pub, and NAME.cert (the
+#                                 root's certificate for it, pkgtool certify)
+#   TAAJ_RELEASE_ROOT=/path/R.pub the root's public key
+# as variables of make or of the environment. Then everything this tree
+# signs is signed with NAME (it takes SIGNING_KEY's place), and a disk
+# trusts the root (packages/roots/release.pub) and the certificate
+# (packages/trusted/release.cert) - never build.pub. Without them, the
+# default: the tree's own key, made here, and build.pub on every disk.
+# Nothing of the release key is ever written into the tree or a log.
+TAAJ_RELEASE_KEY  ?=
+TAAJ_RELEASE_ROOT ?=
+ifneq ($(TAAJ_RELEASE_KEY)$(TAAJ_RELEASE_ROOT),)
+ifeq ($(TAAJ_RELEASE_KEY),)
+$(error TAAJ_RELEASE_ROOT is given without TAAJ_RELEASE_KEY, the intermediate key it certified)
+endif
+ifeq ($(TAAJ_RELEASE_ROOT),)
+$(error TAAJ_RELEASE_KEY is given without TAAJ_RELEASE_ROOT, the root's public key)
+endif
+$(foreach file,$(TAAJ_RELEASE_KEY).seed $(TAAJ_RELEASE_KEY).pub $(TAAJ_RELEASE_KEY).cert $(TAAJ_RELEASE_ROOT),$(if $(wildcard $(file)),,$(error the release key: there is no $(file))))
+SIGNING_KEY := $(TAAJ_RELEASE_KEY)
+endif
 PACKAGE_VERSION = 0.1.0
 # What `sysinfo` and the settings window's About page say they were
 # built from (K227): the commits of TheTaaJ and TheKernel, and the day.
@@ -1136,10 +1161,22 @@ $(call put-program,$(1),$(2),$(3)) && echo "$(3)" >> $(1).tosign
 endef
 define sign-run-disk
 	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) packages/trusted > /dev/null 2>&1; true
-	@$(TFSTOOL_RS) rm $(1) packages/trusted/build.pub > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null
+	$(call put-trust,$(1))
 	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $$(tac $(1).tosign | awk -F/ '!seen[$$NF]++') > /dev/null
 	@$(TFSTOOL_RS) rm $(1) bin/signed > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
-	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(SIGNING_KEY).pub"
+	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(if $(TAAJ_RELEASE_KEY),the release key,$(SIGNING_KEY).pub)"
+endef
+# put-trust DISK: the keys DISK trusts - this tree's build.pub, or with
+# the release key (TAAJ_RELEASE_KEY) its root and certificate, checked
+# first to certify the key that signs (pkgtool trusted --expect). Each
+# replaces the other's files, so a kept disk moved from one to the other
+# trusts one alone.
+define put-trust
+	@$(TFSTOOL_RS) rm $(1) packages/trusted/build.pub > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/trusted/release.cert > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/roots/release.pub > /dev/null 2>&1; true
+	$(if $(TAAJ_RELEASE_KEY),@$(PKGTOOL) trusted --root $(TAAJ_RELEASE_ROOT) --cert $(SIGNING_KEY).cert --expect $(SIGNING_KEY).pub --policy hybrid > /dev/null \
+	    && { $(TFSTOOL_RS) mkdir $(1) packages/roots > /dev/null 2>&1; true; } \
+	    && $(TFSTOOL_RS) put $(1) packages/roots/release.pub $(TAAJ_RELEASE_ROOT) > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) packages/trusted/release.cert $(SIGNING_KEY).cert > /dev/null,@$(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null)
 endef
 # sign-disk-for DISK NAME=FILE... (k106-rest-1): a test's own programs,
 # which it or its script puts in DISK's /bin as NAME after the disk is
@@ -4849,6 +4886,25 @@ devkeys64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(DEVKEYS64_LOG).disk)
 	@sh tools/devkeys-test.sh $(ISO64_IMG) $(DEVKEYS64_LOG).disk $(DEVKEYS64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "devkeys64-test passed"
+
+# The release key (K106's rest, pkg::release): a test disk made by a
+# build given TAAJ_RELEASE_KEY and TAAJ_RELEASE_ROOT, with a root and a
+# line key made for this test alone (never a real release's, and gone
+# when it passes); the shell's check through the root's certificate,
+# then with the line's key revoked (tools/release-test.sh: two boots).
+RELEASE64_LOG  = $(BUILD_DIR)/release64.log
+RELEASE64_KEYS = $(BUILD_DIR)/release64.keys
+.PHONY: release64-test release64-disk
+release64-test: iso64 cprogs64 tfstool-rs
+	@rm -rf $(RELEASE64_KEYS) && mkdir -p $(RELEASE64_KEYS)
+	@$(PKGTOOL) key $(RELEASE64_KEYS)/root > /dev/null && $(PKGTOOL) key $(RELEASE64_KEYS)/line > /dev/null
+	@$(PKGTOOL) certify $(RELEASE64_KEYS)/line.cert --key $(RELEASE64_KEYS)/root.seed --line test $(RELEASE64_KEYS)/line.pub > /dev/null
+	@$(MAKE) --no-print-directory release64-disk TAAJ_RELEASE_KEY=$(RELEASE64_KEYS)/line TAAJ_RELEASE_ROOT=$(RELEASE64_KEYS)/root.pub
+	@sh tools/release-test.sh $(ISO64_IMG) $(RELEASE64_LOG).disk $(RELEASE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(RELEASE64_KEYS)
+	@rm -rf $(RELEASE64_KEYS)
+	@echo "release64-test passed"
+release64-disk:
+	$(call make-test-disk,$(RELEASE64_LOG).disk)
 
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)

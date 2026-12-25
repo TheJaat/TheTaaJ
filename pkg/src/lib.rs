@@ -39,6 +39,7 @@ pub mod fetch;
 pub mod programs;
 pub mod repo;
 pub mod record;
+pub mod release;
 pub mod switch;
 pub mod signature;
 pub mod stream;

@@ -305,3 +305,55 @@ fn the_reproducible_mode_signs_the_same_bytes() {
     refused_in(&[("TAAJ_REPRODUCIBLE", "yes")], "1 for the reproducible mode");
     assert!(!dir.join("s3").exists());
 }
+
+#[test]
+fn a_release_root_certifies_an_intermediate_and_revokes_it() {
+    let dir = scratch("release");
+    ok(&dir, &["key", "root"]);
+    ok(&dir, &["key", "line"]);
+    ok(&dir, &["key", "other"]);
+    ok(&dir, &["key", "dev"]);
+    let said = ok(&dir, &["certify", "line.cert", "--key", "root.seed", "--line", "2027.1", "line.pub"]);
+    assert!(said.contains("certified for 2027.1"), "{said}");
+    refused(&dir, &["certify", "self.cert", "--key", "root.seed", "--line", "2027.1", "root.pub"], "does not certify itself");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.seed", "--line", "Not-A-Line", "line.pub"], "--line Not-A-Line");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.seed", "line.pub"], "--line is needed");
+    refused(&dir, &["certify", "bad.cert", "--key", "root.pub", "--line", "x", "line.pub"], "is not a private key");
+    assert!(!dir.join("bad.cert").exists() && !dir.join("self.cert").exists());
+
+    // The intermediate is trusted through the root; the root itself is not.
+    let id = |name: &str| {
+        let bytes = std::fs::read(dir.join(format!("{name}.pub"))).unwrap();
+        let key = pkg::PublicKey::from_bytes(&bytes).unwrap();
+        key.id::<crypto::Audited>().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--policy", "hybrid"]);
+    assert_eq!(said, format!("trusted {}\n", id("line")));
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--trust", "dev.pub"]);
+    assert_eq!(said, format!("trusted {}\ntrusted {}\n", id("dev"), id("line")));
+    refused(&dir, &["trusted", "--root", "other.pub", "--cert", "line.cert"], "line.cert not taken: signed by a key not trusted");
+    ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "line.pub"]);
+    refused(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "other.pub"], "other.pub is not one of the keys trusted");
+    refused(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--expect", "root.pub"], "root.pub is not one of the keys trusted");
+
+    // A package signed by the intermediate installs where the machine
+    // trusts the intermediate's key; one signed by the root does not.
+    std::fs::write(dir.join("hello"), "hello\n").unwrap();
+    ok(&dir, &["pack", "a.pkg", "--key", "line.seed", "--name", "alpha", "--version", "1.0.0", "--file", "bin/alpha=hello:755"]);
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "line.pub", "a.pkg"]);
+
+    // Revoked: the certificate is no longer taken, the development key stays.
+    let said = ok(&dir, &["revoke", "revoked", "--key", "root.seed", "line.pub"]);
+    assert!(said.contains("1 key revoked"), "{said}");
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "revoked", "--trust", "dev.pub"]);
+    assert_eq!(said, format!("line.cert not taken: its key is revoked\ntrusted {}\n", id("dev")));
+    // A list signed by the intermediate, not a root: no certified key at all.
+    ok(&dir, &["revoke", "by-line", "--key", "line.seed"]);
+    let said = ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "by-line", "--trust", "dev.pub"]);
+    assert!(said.starts_with("revoked list not taken (signed by a key not trusted)"), "{said}");
+    assert!(said.ends_with(&format!("trusted {}\n", id("dev"))), "{said}");
+    // An empty list by the root revokes nothing.
+    ok(&dir, &["revoke", "empty", "--key", "root.seed"]);
+    assert_eq!(ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "empty"]), format!("trusted {}\n", id("line")));
+}
