@@ -1255,7 +1255,10 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
     let no = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
         Some(Open::Output) if taaj::output_is_screen() => 0,
         Some(Open::Input) if taaj::input_is_keyboard() => 0,
-        Some(Open::Error | Open::Terminal) => 0,
+        // Standard error sent to a file at the keyboard (`2> FILE`,
+        // j82-shell-1) is not a terminal.
+        Some(Open::Error) if taaj::error_is_screen() => 0,
+        Some(Open::Terminal) => 0,
         Some(_) => ENOTTY,
         None => EBADF,
     });

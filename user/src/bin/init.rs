@@ -4179,7 +4179,8 @@ fn serve_request(launcher: Handle, requests: Handle) {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | u64::from(abi::init::SHELL)) == 0
+        // ERROR_ELSEWHERE (j82-shell-1): no handle, passed on as SCREEN is.
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | u64::from(abi::init::SHELL)) == 0
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize

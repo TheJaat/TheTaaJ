@@ -227,18 +227,32 @@ pub fn write(bytes: &[u8]) -> Result<u64, Error> {
 
 /// Writes raw bytes to standard error: where a program says what went
 /// wrong, apart from what it was asked to produce. `eprintln!` ends up
-/// here. For now that is always the screen (and the debug log, as for
-/// anything shown there) - so it is written as text for the display
-/// is written, and given up on if the display has stopped. A program started
-/// without one - a service, a test - has only the debug log.
+/// here. Usually that is the screen (and the debug log, as for anything
+/// shown there) - so it is written as text for the display is written,
+/// and given up on if the display has stopped. Sent to a file or another
+/// program (`2> FILE`, `startup::ERROR_ELSEWHERE`, j82-shell-1) it is
+/// written as any such output is: waited for, never dropped, and not
+/// copied to the log - a reader that has gone is said as an error, not
+/// an end of the program (its errors are not its result). A program
+/// started without one - a service, a test - has only the debug log.
 pub fn write_error(bytes: &[u8]) -> Result<u64, Error> {
-    if let Some(screen) = flagged_handle(abi::startup::STDERR) {
-        write_to_display(screen, bytes);
+    if let Some(channel) = flagged_handle(abi::startup::STDERR) {
+        if !error_is_screen() {
+            return write_to_stream(channel, bytes).map(|()| bytes.len() as u64);
+        }
+        write_to_display(channel, bytes);
         if LOG_IS_SCREEN {
             return Ok(bytes.len() as u64);
         }
     }
     debug_write(bytes)
+}
+
+/// Whether standard error is the screen, as it is unless its starter
+/// said otherwise (`startup::ERROR_ELSEWHERE`): libc asks, for the
+/// terminal (`isatty(2)`).
+pub fn error_is_screen() -> bool {
+    stderr().is_some() && STARTUP_ARGUMENT.load(Ordering::Relaxed) & abi::startup::ERROR_ELSEWHERE == 0
 }
 
 /// Whether standard output is the screen - someone is looking at it -

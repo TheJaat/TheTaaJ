@@ -486,7 +486,7 @@ Unix's answer from the 1970s is to give every program **two** outputs: descripto
 
 ### An analogy
 
-A shop has a counter where it hands out what customers bought, and a separate complaints desk. If the shop put complaint letters into the customers' shopping bags, the customer would take them home with the groceries. Two outlets, each with its own reader. Where it stops being accurate: a shop's complaints desk can be moved; on TheTaaJ, standard error is always the screen (`2>` redirection came later, in the shell's own language).
+A shop has a counter where it hands out what customers bought, and a separate complaints desk. If the shop put complaint letters into the customers' shopping bags, the customer would take them home with the groceries. Two outlets, each with its own reader. Where it stops being accurate: a shop's complaints desk can be moved; on TheTaaJ, standard error is the screen unless a `2>` moves it (in `sh` first, at the keyboard since j82-shell-1).
 
 ### How TheTaaJ does it
 

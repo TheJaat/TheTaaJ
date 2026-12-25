@@ -118,6 +118,7 @@ use taaj::files::{path, FileError, Files, Kind};
 use taaj::images::{ImageError, Images};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Buffer, Error, Handle};
+use lineedit::redirect::{Input, Step, Target};
 
 taaj::program!(main);
 
@@ -295,6 +296,8 @@ const HELP: &[(&str, &str)] = &[
     ("mem", "mem   the memory: in use, free, the kernel's\n"),
     ("ps", "ps   the processes\n"),
     ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
+    ("2> 2>> 2>&1 >&2", "COMMAND 2> FILE, 2>> FILE   its errors into FILE, added to it\nCOMMAND > FILE 2>&1   its errors with its output; >&2: its output with its errors\n  (left to right: 2>&1 > FILE leaves the errors on the screen)\n"),
+    ("<< <<-", "COMMAND << END   the lines typed after it, up to END, as its input -\n  $NAME and $(...) in them expanded, unless the word is quoted ('END');\n  <<- END takes the tabs at their starts off\n"),
     ("|", "A | B   what A prints is what B reads\n"),
     ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
     ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
@@ -471,13 +474,23 @@ fn read_whole(files: &Files, name: &str, most: u64) -> Option<String> {
 }
 
 /// One command of a pipeline, as this shell runs it: its words, and
-/// the file its input comes from and the one its output goes to, if it
-/// said so (`< FILE`; `> FILE`, or `>> FILE` - the true).
+/// where its standard input, output and error are, once its
+/// redirections are applied (`lineedit::redirect`, j82-shell-1).
 #[derive(Default)]
 struct Command {
     words: Vec<String>,
-    output: Option<(String, bool)>,
-    input: Option<String>,
+    /// `< FILE` or `<< END`, if it said: the first command's only.
+    input: Option<lineedit::redirect::Input>,
+    /// Where its output goes: `Place::Pipe` for every command but the
+    /// last, which may send it anywhere (`> FILE`, `>&2`).
+    output: Place,
+    /// Where its errors go: `2> FILE`, `2>&1`, or where they were going.
+    errors: Place,
+    /// The files its redirections name (as typed) and whether each is
+    /// added to: made, or emptied, before the line runs.
+    files: Vec<(String, bool)>,
+    /// Its redirections as typed, for `jobs` (`line_text`).
+    shown: String,
     /// A builtin, a function or a compound command (`{ ...; }`,
     /// `while ...`) in a pipeline: the language's copy of itself (J82).
     /// First in the pipeline it runs here, its output kept - as one of
@@ -498,10 +511,61 @@ struct Saved {
     previous: Redirection,
     /// The output file named, for a message if writing to it failed.
     output: Option<String>,
-    /// Whether the input, and the output, were the ones from before -
-    /// carried in, and so carried back out.
+    /// Whether the input, the output and the errors were the ones from
+    /// before - carried in, and so carried back out.
     input_carried: bool,
     output_carried: bool,
+    errors_carried: bool,
+}
+
+/// Where a command's standard output or error ends up (j82-shell-1):
+/// what `lineedit::redirect` resolved, made whole - the places the line
+/// was given put in for `Target::Output` and `Target::Errors`.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Place {
+    /// The user's screen.
+    #[default]
+    Screen,
+    /// The next command of the pipeline.
+    Pipe,
+    /// Added to this file: a whole path from the root.
+    File(String),
+    /// Kept in memory (`$(...)`, before a `|`): `Redirection::kept`.
+    Memory,
+}
+
+impl Place {
+    /// Where a line's output or errors go (None: the screen).
+    fn of(sink: &Option<Sink>) -> Place {
+        match sink {
+            None | Some(Sink::Screen) => Place::Screen,
+            Some(Sink::File(path)) => Place::File(path.clone()),
+            Some(Sink::Memory) => Place::Memory,
+        }
+    }
+
+    /// The same as a line's sink. A pipe is the next command's: kept in
+    /// memory when what writes it is the shell itself (`run_pipeline`).
+    fn sink(&self) -> Sink {
+        match self {
+            Place::Screen => Sink::Screen,
+            Place::File(path) => Sink::File(path.clone()),
+            Place::Pipe | Place::Memory => Sink::Memory,
+        }
+    }
+}
+
+/// A program's errors on their way to a file (`2> FILE`), or - inside
+/// `$(...)` - to the output kept there (`$( { a | b; } 2>&1 )`: a's
+/// errors, which do not go through b): the shell's end of the channel
+/// the program writes them to, as `Job::output` is for its output.
+struct Pumped {
+    channel: Handle,
+    /// The file (whole path), or None: where the line's output goes -
+    /// only for the foreground job, whose line is still being run.
+    sink: Option<String>,
+    /// The first thing that went wrong writing the file.
+    failed: Option<FileError>,
 }
 
 /// Programs the shell started and has not finished with: one program,
@@ -537,14 +601,36 @@ struct Job {
     feed: Option<Feed>,
     /// The first thing that went wrong writing `sink`.
     failed: Option<FileError>,
+    /// Its programs' errors that go to a file, or into the output kept
+    /// in memory (`2> FILE`, j82-shell-1): one for each such program.
+    errors: Vec<Pumped>,
+    /// Those whose file could not be written, kept to be told when the
+    /// job is over.
+    errors_failed: Vec<Pumped>,
 }
 
 impl Job {
     /// A job of `processes`, all running.
-    fn new(number: usize, text: String, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, sink: Option<String>, feed: Option<Feed>) -> Job {
+    #[allow(clippy::too_many_arguments)] // each one of its parts, given
+    fn new(
+        number: usize,
+        text: String,
+        names: Vec<String>,
+        processes: Vec<Handle>,
+        output: Option<Handle>,
+        sink: Option<String>,
+        feed: Option<Feed>,
+        errors: Vec<Pumped>,
+    ) -> Job {
         let codes = alloc::vec![None; processes.len()];
         let stopped = alloc::vec![None; processes.len()];
-        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None }
+        Job { number, text, names, processes, codes, stopped, told_stopped: false, output, sink, feed, failed: None, errors, errors_failed: Vec::new() }
+    }
+
+    /// The shell's ends of its channels - output, input, errors - let
+    /// go of: the job is given up.
+    fn channels(self) -> impl Iterator<Item = Handle> {
+        self.output.into_iter().chain(self.feed.map(|feed| feed.to)).chain(self.errors.into_iter().map(|pumped| pumped.channel))
     }
 
     /// Running, stopped or over: a pipeline is stopped only when every
@@ -612,7 +698,7 @@ impl Job {
     /// Whether there is nothing left to do for it: the programs have
     /// ended and their last output has been taken.
     fn over(&self) -> bool {
-        self.ended() && self.output.is_none() && self.feed.is_none()
+        self.ended() && self.output.is_none() && self.feed.is_none() && self.errors.is_empty()
     }
 
     /// How it ended, in a word or a few - the first program that did
@@ -679,6 +765,10 @@ enum Sink {
     /// Kept in memory (`Redirection::kept`), for the next command of a
     /// pipeline.
     Memory,
+    /// The user's screen, said (j82-shell-1): `>&2` inside a redirection
+    /// that sent the output elsewhere (`{ echo x >&2; } > f`). No sink
+    /// at all means the same, where nothing said otherwise.
+    Screen,
 }
 
 /// Where a program's input comes from, when the shell provides it.
@@ -696,6 +786,13 @@ enum Supply {
 #[derive(Default)]
 struct Redirection {
     output: Option<Sink>,
+    /// Where the errors go (j82-shell-1: `2> FILE`, `2>&1`): a builtin's
+    /// complaints, and every program's standard error. None: the screen.
+    errors: Option<Sink>,
+    /// The first thing that went wrong writing `errors`' file (a
+    /// builtin's; a program's is its job's): after it nothing more is
+    /// written there.
+    errors_failed: Option<FileError>,
     /// Taken by the first program the line starts.
     input: Option<Supply>,
     /// The first thing that went wrong writing the output. After it
@@ -821,7 +918,33 @@ impl Shell {
                 redirection.overflowed |= bytes.len() > room;
                 redirection.kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
             }
-            None => self.tell(bytes),
+            None | Some(Sink::Screen) => self.tell(bytes),
+        }
+    }
+
+    /// A builtin's complaint - its standard error - where the line sent
+    /// the errors (j82-shell-1): the screen, a file (`2> FILE`), or with
+    /// the output (`2>&1`). The shell's own messages ("unknown command")
+    /// are not a command's errors, and stay `tell`'s.
+    fn write_errors(&self, bytes: &[u8]) {
+        let errors = self.redirection.borrow().errors.clone();
+        match errors {
+            None | Some(Sink::Screen) => self.tell(bytes),
+            // Only ever with the output in memory too (`redirected` and
+            // `commands` refuse it otherwise): the same place.
+            Some(Sink::Memory) => self.write(bytes),
+            Some(Sink::File(path)) => {
+                if self.redirection.borrow().errors_failed.is_some() {
+                    return;
+                }
+                let written = match &self.files {
+                    Some(files) => files.append(&path, bytes).map(|_| ()),
+                    None => Err(FileError::Unreachable(Error::PeerClosed)),
+                };
+                if let Err(error) = written {
+                    self.redirection.borrow_mut().errors_failed = Some(error);
+                }
+            }
         }
     }
 
@@ -851,57 +974,82 @@ impl Shell {
         }
     }
 
-    /// Gets a command's output file and input file ready, before it
-    /// runs: the input from a file that is there, and the output file
-    /// made, or emptied. Why not, if either cannot be: then nothing is
-    /// to run, and nothing was changed.
+    /// Gets a command's input and output files ready, before it runs:
+    /// the input from a file that is there (or a here-document's text),
+    /// and each output file made, or emptied - in the order the
+    /// redirections name them (`files`: `> out 2> err`). Why not, if one
+    /// cannot be: then nothing is to run.
     ///
-    /// The output file is made, or emptied, here - before the command
+    /// The output files are made, or emptied, here - before the command
     /// starts, as in a Unix shell. So `ls > list` lists `list` itself,
     /// empty; and `cat < f > f` empties `f` before `cat` has read it.
     /// The input is looked at first, so that a line whose input is not
     /// there does not cost an output file its contents.
-    fn prepare(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<(Option<Supply>, Option<Sink>), String> {
+    fn prepare(&self, input: Option<&Input>, files: &[(String, bool)]) -> Result<Option<Supply>, String> {
         let here = self.directory.borrow().clone();
         let mut supply = None;
-        if let Some(name) = input {
-            let path = path::resolve(&here, name);
-            let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
-                return Err(alloc::format!("{name}: no file service"));
-            };
-            match files.stat(&path) {
-                Ok((Kind::File | Kind::Symlink, _)) => {}
-                Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
-                Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
+        match input {
+            Some(Input::File(name)) => {
+                let path = path::resolve(&here, name);
+                let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
+                    return Err(alloc::format!("{name}: no file service"));
+                };
+                match files.stat(&path) {
+                    Ok((Kind::File | Kind::Symlink, _)) => {}
+                    Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
+                    Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
+                }
+                supply = Some(Supply::File(path));
             }
-            supply = Some(Supply::File(path));
+            // A here-document (j82-shell-1): its text, expanded already by
+            // the language, is sent down the program's input channel as
+            // an own command's output is before a `|` - no file in /tmp,
+            // so nothing to clean up and nothing another program can see.
+            Some(Input::Text(text)) => supply = Some(Supply::Memory(Vec::from(text.as_bytes()))),
+            None => {}
         }
-        let mut sink = None;
-        if let Some((name, append)) = output {
+        for (name, append) in files {
             let path = path::resolve(&here, name);
-            let Some(files) = &self.files else {
+            let Some(service) = &self.files else {
                 return Err(alloc::format!("{name}: no file service"));
             };
             // Adding nothing makes the file if it is not there, and
             // leaves it alone if it is.
-            let made = if *append { files.append(&path, &[]) } else { files.write(&path, &[]) };
+            let made = if *append { service.append(&path, &[]) } else { service.write(&path, &[]) };
             if let Err(error) = made {
                 return Err(alloc::format!("{name}: {}", error.describe()));
             }
-            sink = Some(Sink::File(path));
         }
-        Ok((supply, sink))
+        Ok(supply)
     }
 
-    /// Changes where output goes and input comes from, for a command
-    /// (`prepare`), until `restore`. What it does not change is carried
-    /// in from before: `{ ls; echo x < f; } > list` puts both in list.
-    /// An input carried in is still taken by the first program that
-    /// reads it; one not taken goes back out.
-    fn redirected(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<Saved, String> {
-        let (supply, sink) = self.prepare(input, output)?;
+    /// Changes where output and errors go and input comes from, for a
+    /// command (`prepare`), until `restore`: `output` and `errors` are
+    /// None where they stay as they were. What it does not change is
+    /// carried in from before: `{ ls; echo x < f; } > list` puts both in
+    /// list. An input carried in is still taken by the first program
+    /// that reads it; one not taken goes back out.
+    fn redirected(&self, input: Option<&Input>, output: Option<Sink>, errors: Option<Sink>, files: &[(String, bool)]) -> Result<Saved, String> {
+        // Errors kept in memory go into the output's `kept` - which is
+        // this level's only if the output is kept too. `x=$(ls 2>&1 >
+        // f)` would have kept them where nothing reads them: refused.
+        {
+            let redirection = self.redirection.borrow();
+            let output_now = output.as_ref().or(redirection.output.as_ref());
+            let errors_now = errors.as_ref().or(redirection.errors.as_ref());
+            if matches!(errors_now, Some(Sink::Memory)) && !matches!(output_now, Some(Sink::Memory)) {
+                return Err(String::from(MEMORY_ERRORS));
+            }
+        }
+        let supply = self.prepare(input, files)?;
         let mut previous = self.redirection.take();
-        let (input_carried, output_carried) = (supply.is_none(), sink.is_none());
+        let (input_carried, output_carried, errors_carried) = (supply.is_none(), output.is_none(), errors.is_none());
+        // The output file by the name it was given, for a message if
+        // writing it fails (as before j82-shell-1): `>&2` names none.
+        let named = match &output {
+            Some(Sink::File(path)) => Some(self.named(path, files)),
+            _ => None,
+        };
         let mut next = Redirection {
             input: supply.or_else(|| previous.input.take()),
             background: previous.background,
@@ -916,16 +1064,32 @@ impl Shell {
             next.overflowed = core::mem::take(&mut previous.overflowed);
             next.failed = previous.failed.take();
         } else {
-            next.output = sink;
+            next.output = output;
+        }
+        if errors_carried {
+            next.errors = previous.errors.clone();
+            next.errors_failed = previous.errors_failed.take();
+        } else {
+            next.errors = errors;
         }
         *self.redirection.borrow_mut() = next;
-        Ok(Saved { previous, output: output.map(|(name, _)| name.clone()), input_carried, output_carried })
+        Ok(Saved { previous, output: named, input_carried, output_carried, errors_carried })
+    }
+
+    /// The name `path` was given in `files` (`2> err`: "err"), or the
+    /// whole path if none of them is it (`>&2`, carried from before).
+    fn named(&self, path: &str, files: &[(String, bool)]) -> String {
+        let here = self.directory.borrow().clone();
+        match files.iter().rev().find(|(name, _)| path::resolve(&here, name) == path) {
+            Some((name, _)) => name.clone(),
+            None => alloc::format!("{}", path::display(path)),
+        }
     }
 
     /// Puts back what `redirected` changed. False - said - if writing
-    /// the output file it opened failed on the way.
+    /// the output file, or the errors' file, it opened failed on the way.
     fn restore(&self, saved: Saved) -> bool {
-        let Saved { mut previous, output, input_carried, output_carried } = saved;
+        let Saved { mut previous, output, input_carried, output_carried, errors_carried } = saved;
         let done = self.redirection.take();
         if input_carried {
             previous.input = done.input;
@@ -937,6 +1101,12 @@ impl Shell {
             previous.failed = done.failed;
         } else if let (Some(name), Some(error)) = (output, done.failed) {
             tell!(self, "{name}: {}\n", error.describe());
+            written = false;
+        }
+        if errors_carried {
+            previous.errors_failed = done.errors_failed;
+        } else if let (Some(Sink::File(path)), Some(error)) = (&done.errors, done.errors_failed) {
+            tell!(self, "{}: {}\n", path::display(path), error.describe());
             written = false;
         }
         *self.redirection.borrow_mut() = previous;
@@ -1277,9 +1447,13 @@ impl Shell {
             // command, and then becomes the input of what follows.
             // And it is waited for, whatever the line ends in: the &
             // is put aside until the programs after it are started.
-            let (output, background) = {
+            // Its errors where its redirections said (j82-shell-1): `2>&1`
+            // into the pipe - kept in memory with its output - or a file,
+            // or where the line's were going.
+            let (output, errors, errors_failed, background) = {
                 let mut redirection = self.redirection.borrow_mut();
-                (redirection.output.replace(Sink::Memory), core::mem::take(&mut redirection.background))
+                let errors = redirection.errors.replace(commands[0].errors.sink());
+                (redirection.output.replace(Sink::Memory), errors, redirection.errors_failed.take(), core::mem::take(&mut redirection.background))
             };
             match &commands[0].here {
                 Some(copy) => {
@@ -1296,6 +1470,13 @@ impl Shell {
             let mut redirection = self.redirection.borrow_mut();
             redirection.output = output;
             redirection.background = background;
+            redirection.errors = errors;
+            let failed = core::mem::replace(&mut redirection.errors_failed, errors_failed);
+            if let (Place::File(path), Some(error)) = (&commands[0].errors, failed) {
+                drop(redirection);
+                tell!(self, "{}: {}\n", path::display(path), error.describe());
+                redirection = self.redirection.borrow_mut();
+            }
             let kept = core::mem::take(&mut redirection.kept);
             redirection.input = Some(Supply::Memory(kept));
             if core::mem::take(&mut redirection.overflowed) {
@@ -1308,6 +1489,7 @@ impl Shell {
         // Start them, first to last. `carried` is the receiving end of
         // the channel the previous program writes to: this one's input.
         let mut started: Vec<Handle> = Vec::new();
+        let mut pumped: Vec<Pumped> = Vec::new();
         let mut carried: Option<Handle> = None;
         let mut ours: (Option<Handle>, Option<Feed>) = (None, None);
         let mut images = images.into_iter();
@@ -1340,15 +1522,30 @@ impl Shell {
                     theirs
                 })
             };
-            let process = match (stdin, stdout) {
-                (Ok(stdin), Ok(stdout)) => self.start_with_environment(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }, &command.environment),
-                (stdin, stdout) => {
-                    tell!(self, "run: {name}: no channel for its output or input\n");
+            // Its errors (j82-shell-1): the screen, its output's channel
+            // (`2>&1`: the next program's input, or the line's output), or
+            // a channel of their own to a file.
+            let errors = match &stdout {
+                Ok(stdout) => self.errors_end(&command.errors, &command.output, stdout),
+                Err(error) => Err(*error),
+            };
+            let process = match (stdin, stdout, errors) {
+                (Ok(stdin), Ok(stdout), Ok((stderr, theirs))) => {
+                    let process = self.start_with_environment(name, arguments, image, Grant::Usual, stdout, Stdin { channel: stdin, keyboard }, stderr, &command.environment);
+                    match process {
+                        Some(_) => pumped.extend(theirs),
+                        None => close_all(theirs.map(|pumped| pumped.channel)),
+                    }
+                    process
+                }
+                (stdin, stdout, errors) => {
+                    tell!(self, "run: {name}: no channel for its output, input or errors\n");
                     let stdout = stdout.ok().and_then(|output| match output {
                         Output::Channel(handle) => Some(handle),
                         Output::Screen => None,
                     });
-                    close_all(stdin.ok().flatten().into_iter().chain(stdout).chain(image));
+                    let errors = errors.ok().into_iter().flat_map(|(stderr, theirs)| [stderr, theirs.map(|pumped| pumped.channel)]).flatten();
+                    close_all(stdin.ok().flatten().into_iter().chain(stdout).chain(image).chain(errors));
                     None
                 }
             };
@@ -1372,10 +1569,10 @@ impl Shell {
         let (output, feed) = ours;
         if !failed && self.redirection.borrow().background {
             let names = programs.iter().map(|command| String::from(name(command))).collect();
-            return self.background(names, started, output, feed);
+            return self.background(names, started, output, feed, pumped);
         }
         let names = programs.iter().map(|command| String::from(name(command))).collect();
-        let codes = match self.wait_for(names, &started, output, feed) {
+        let codes = match self.wait_for(names, &started, output, feed, pumped) {
             // Stopped (Ctrl+Z): a job now, which keeps the handles.
             Ok(Waited::Stopped(signal)) => return self.stopped_status(signal),
             Ok(Waited::Ended(codes)) => Ok(codes),
@@ -2721,7 +2918,9 @@ impl Shell {
     /// The program's end of a channel for its output, and ours - if
     /// the line sent the output anywhere but the screen.
     fn output_end(&self) -> Result<(Output, Option<Handle>), Error> {
-        if self.redirection.borrow().output.is_none() {
+        // The screen said (`>&2`, j82-shell-1) is the screen too: given
+        // as it, with no channel through the shell.
+        if matches!(self.redirection.borrow().output, None | Some(Sink::Screen)) {
             return Ok((Output::Screen, None));
         }
         let (ours, theirs) = taaj::channel_create()?;
@@ -2747,6 +2946,31 @@ impl Shell {
         let feed =
             Feed { to: ours, from, offset: 0, message: [0; abi::MESSAGE_MAX as usize], length: 0, last: false, wanted: false };
         Ok((Some(theirs), Some(feed)))
+    }
+
+    /// A program's standard error (j82-shell-1), where `errors` says,
+    /// with its output going to `output` through `stdout`: None for the
+    /// usual (the screen); a copy of its output's channel when both go
+    /// to one place (`2>&1`, `> f 2>&1`) - one channel keeps their
+    /// order; else a channel of its own, whose other end its job reads
+    /// and adds to the file (`Pumped`).
+    fn errors_end(&self, errors: &Place, output: &Place, stdout: &Output) -> Result<(Option<Handle>, Option<Pumped>), Error> {
+        if errors == output {
+            return match stdout {
+                Output::Channel(channel) => Self::delegate(Some(*channel)).map(|copy| (Some(copy), None)).ok_or(Error::InvalidArgument),
+                Output::Screen => Ok((None, None)),
+            };
+        }
+        let sink = match errors {
+            // A pipe is only ever the output's, and so equal to it.
+            Place::Screen | Place::Pipe => return Ok((None, None)),
+            Place::File(path) => Some(path.clone()),
+            // Into the line's output, kept in memory (`commands` and
+            // `redirected` make sure it is).
+            Place::Memory => None,
+        };
+        let (ours, theirs) = taaj::channel_create()?;
+        Ok((Some(theirs), Some(Pumped { channel: ours, sink, failed: None })))
     }
 
     /// Asks init to start `name`, then waits for it - a foreground job.
@@ -2788,14 +3012,32 @@ impl Shell {
             }
         };
         let keyboard = matches!(&feed, Some(Feed { from: Supply::Keyboard, .. }));
-        let Some(process) = self.start_with_environment(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }, environment) else {
-            self.failed.set(true);
-            return close_all(output.into_iter().chain(feed.map(|feed| feed.to)));
+        // Its standard error: where the line sends the errors (j82-shell-1).
+        let (output_place, errors_place) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
         };
+        let (stderr, pumped) = match self.errors_end(&errors_place, &output_place, &stdout) {
+            Ok(ends) => ends,
+            Err(_) => {
+                tell!(self, "run: {name}: no channel for its errors\n");
+                self.failed.set(true);
+                let stdout = match stdout {
+                    Output::Channel(theirs) => Some(theirs),
+                    Output::Screen => None,
+                };
+                return close_all(output.into_iter().chain(feed.map(|feed| feed.to)).chain(stdout).chain(stdin).chain(image));
+            }
+        };
+        let Some(process) = self.start_with_environment(name, arguments, image, grant, stdout, Stdin { channel: stdin, keyboard }, stderr, environment) else {
+            self.failed.set(true);
+            return close_all(output.into_iter().chain(feed.map(|feed| feed.to)).chain(pumped.map(|pumped| pumped.channel)));
+        };
+        let pumped: Vec<Pumped> = pumped.into_iter().collect();
         if self.redirection.borrow().background {
-            return self.background(alloc::vec![String::from(name)], alloc::vec![process], output, feed);
+            return self.background(alloc::vec![String::from(name)], alloc::vec![process], output, feed, pumped);
         }
-        let code = match self.wait_for(alloc::vec![String::from(name)], &[process], output, feed) {
+        let code = match self.wait_for(alloc::vec![String::from(name)], &[process], output, feed, pumped) {
             Ok(Waited::Stopped(signal)) => return self.stopped_status(signal),
             Ok(Waited::Ended(codes)) => Ok(codes[0]),
             Err(error) => Err(error),
@@ -2853,13 +3095,16 @@ impl Shell {
     /// happens: if the program cannot be started, this says why and
     /// closes them.
     fn start(&self, name: &str, arguments: &[String], image: Option<Handle>, grant: Grant, stdout: Output, stdin: Stdin) -> Option<Handle> {
-        self.start_with_environment(name, arguments, image, grant, stdout, stdin, &[])
+        self.start_with_environment(name, arguments, image, grant, stdout, stdin, None, &[])
     }
 
     /// `start`, the program given `environment` too - `NAME=value` words
     /// (shell-env-1): a command's exported and own variables. None is
     /// no environment, as `start` gives (a terminal, a pane's shell).
-    #[allow(clippy::too_many_arguments)] // `start`'s, and the one more it is for
+    /// And `errors`: its standard error, if a redirection gave it one
+    /// (j82-shell-1: `2> FILE`, `2>&1`) - None for the usual, below.
+    /// Given away here too, as the channel ends are.
+    #[allow(clippy::too_many_arguments)] // `start`'s, and the two more it is for
     fn start_with_environment(
         &self,
         name: &str,
@@ -2868,10 +3113,15 @@ impl Shell {
         grant: Grant,
         stdout: Output,
         stdin: Stdin,
+        errors: Option<Handle>,
         environment: &[String],
     ) -> Option<Handle> {
         let Stdin { channel: stdin, keyboard } = stdin;
         let on_screen = matches!(stdout, Output::Screen);
+        // Standard error given by a redirection is never the screen (that
+        // is given as None): a file's or a pipe's, which the program must
+        // write as a stream - waited for, never dropped (j82-shell-1).
+        let errors_elsewhere = errors.is_some();
         // Standard error is this shell's screen - except for a program
         // that gets a screen of its own: a pane's or another terminal's
         // shell writes its complaints to its own screen, and a terminal
@@ -2879,6 +3129,7 @@ impl Shell {
         // channel open after we ended, so `exit` in a pane whose shell
         // had opened other panes never closed it (term-5, term-4's bug 4).
         let stderr = match (&grant, &stdout) {
+            _ if errors.is_some() => errors,
             (Grant::Shell | Grant::Given, Output::Channel(own)) => Self::delegate(Some(*own)),
             (Grant::Terminal, _) => None,
             _ => Self::delegate(self.screen),
@@ -2891,7 +3142,7 @@ impl Shell {
         // so the program gets them divided as they are here.
         let mut encoded = [0u8; 2 * LINE_MAX];
         let Some(length) = abi::arguments::encode(arguments.iter().map(String::as_str), &mut encoded) else {
-            close_all([image, stdout, stdin].into_iter().flatten());
+            close_all([image, stdout, stdin, stderr].into_iter().flatten());
             tell!(self, "run: {name}: the arguments are too long\n");
             return None;
         };
@@ -2908,7 +3159,7 @@ impl Shell {
             let packed_length = abi::arguments::encode(environment.iter().map(String::as_str), &mut words)
                 .and_then(|words_length| abi::init::pack(&encoded[..length], &words[..words_length], &mut packed));
             let Some(packed_length) = packed_length else {
-                close_all([image, stdout, stdin].into_iter().flatten());
+                close_all([image, stdout, stdin, stderr].into_iter().flatten());
                 tell!(self, "run: {name}: the arguments and the environment are too long\n");
                 return None;
             };
@@ -3014,7 +3265,7 @@ impl Shell {
             }) {
                 Ok(channel) => channel,
                 Err(error) => {
-                    close_all([image, stdout, stdin].into_iter().flatten());
+                    close_all([image, stdout, stdin, stderr].into_iter().flatten());
                     tell!(self, "run: {name}: it cannot be given its services: {}\n", error.describe());
                     return None;
                 }
@@ -3047,6 +3298,9 @@ impl Shell {
         if keyboard && stdin.is_some() {
             flags |= abi::startup::KEYBOARD as u16;
         }
+        if errors_elsewhere && stderr.is_some() {
+            flags |= abi::startup::ERROR_ELSEWHERE as u16;
+        }
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
         let offered = [
@@ -3056,7 +3310,8 @@ impl Shell {
             (abi::startup::STDIN, stdin),
             // Standard error is the screen, wherever the output goes:
             // a complaint is for whoever is watching, not for the file
-            // or the next program.
+            // or the next program - unless the line said (`2> FILE`,
+            // `2>&1`: `errors`).
             (abi::startup::STDERR, stderr),
         ];
         for (flag, handle) in offered {
@@ -3152,10 +3407,10 @@ impl Shell {
     /// stopped (Ctrl+Z, K45): it is then a background job, which keeps
     /// them, and its stop has been told. `names` are the programs',
     /// for how they end.
-    fn wait_for(&self, names: Vec<String>, processes: &[Handle], output: Option<Handle>, feed: Option<Feed>) -> Result<Waited, Error> {
+    fn wait_for(&self, names: Vec<String>, processes: &[Handle], output: Option<Handle>, feed: Option<Feed>, errors: Vec<Pumped>) -> Result<Waited, Error> {
         // The line, for `jobs` and `fg` if it is stopped.
         let text = self.redirection.borrow().text.clone();
-        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed));
+        self.jobs.borrow_mut().push(Job::new(0, text, names, processes.to_vec(), output, None, feed, errors));
         let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
         // The terminal as it was, whatever the programs asked of it (a
         // raw mode, no echo): the shell's next line is typed as usual -
@@ -3168,8 +3423,7 @@ impl Shell {
                 // The wait itself failed: the job is given up.
                 let mut jobs = self.jobs.borrow_mut();
                 if let Some(at) = jobs.iter().position(|job| job.number == 0) {
-                    let job = jobs.remove(at);
-                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)));
+                    close_all(jobs.remove(at).channels());
                 }
                 Err(result.err().unwrap_or(Error::InvalidArgument))
             }
@@ -3179,7 +3433,7 @@ impl Shell {
     /// Makes what was just started a background job: says its number,
     /// and does not wait. From here on `attend` looks after it, and
     /// the job owns the process handles.
-    fn background(&self, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, feed: Option<Feed>) {
+    fn background(&self, names: Vec<String>, processes: Vec<Handle>, output: Option<Handle>, feed: Option<Feed>, errors: Vec<Pumped>) {
         let (text, sink) = {
             let redirection = self.redirection.borrow();
             let sink = match &redirection.output {
@@ -3193,7 +3447,7 @@ impl Shell {
         // another job while the user may still be thinking of the old.
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job::new(number, text, names, processes, output, sink, feed));
+        jobs.push(Job::new(number, text, names, processes, output, sink, feed, errors));
     }
 
     /// The foreground job (`jobs[at]`) has stopped (K45): it becomes a
@@ -3275,6 +3529,8 @@ impl Shell {
             Process(usize, usize),
             /// This job's output channel.
             Output(usize),
+            /// This job's errors channel (`Job::errors`), by its place.
+            Errors(usize, usize),
             /// This job's input channel, when its input is the
             /// keyboard: where the program says it wants a line.
             Asking(usize),
@@ -3328,7 +3584,9 @@ impl Shell {
                 if let Some(at) = jobs.iter().position(|job| job.number == 0 && job.over()) {
                     // `flatten` drops the Nones - there are none: it
                     // is over.
-                    return Ok(Attended::Ended(jobs.remove(at).codes.into_iter().flatten().collect()));
+                    let job = jobs.remove(at);
+                    self.tell_errors_failed(&job);
+                    return Ok(Attended::Ended(job.codes.into_iter().flatten().collect()));
                 }
                 if let Some(at) = jobs.iter().position(|job| job.number == 0 && job.is_stopped()) {
                     if let Some(signal) = self.stop_foreground(&mut jobs, at) {
@@ -3394,6 +3652,9 @@ impl Shell {
                 if let Some(output) = job.output {
                     watch(output, abi::wait::READY, Source::Output(at));
                 }
+                for (n, pumped) in job.errors.iter().enumerate() {
+                    watch(pumped.channel, abi::wait::READY, Source::Errors(at, n));
+                }
                 if let Some(Feed { to, from: Supply::Keyboard, .. }) = &job.feed {
                     watch(*to, abi::wait::READY, Source::Asking(at));
                 }
@@ -3450,6 +3711,19 @@ impl Shell {
                         if !self.take_output(channel, &job.sink, &mut job.failed) {
                             let _ = taaj::close(channel);
                             job.output = None;
+                        }
+                    }
+                }
+                Some(Source::Errors(at, n)) => {
+                    let job = &mut jobs[at];
+                    let pumped = &mut job.errors[n];
+                    if !self.take_output(pumped.channel, &pumped.sink, &mut pumped.failed) {
+                        let _ = taaj::close(pumped.channel);
+                        let gone = job.errors.remove(n);
+                        // Its failure, if writing failed, is told with the
+                        // job's end: kept until then.
+                        if gone.failed.is_some() {
+                            job.errors_failed.push(gone);
                         }
                     }
                 }
@@ -3623,6 +3897,30 @@ impl Shell {
         if let Some(feed) = job.feed.take() {
             let _ = taaj::close(feed.to);
         }
+        for mut pumped in core::mem::take(&mut job.errors) {
+            while let Ok(Some(_)) = taaj::poll(&[pumped.channel]) {
+                if !self.take_output(pumped.channel, &pumped.sink, &mut pumped.failed) {
+                    break;
+                }
+            }
+            let _ = taaj::close(pumped.channel);
+            if pumped.failed.is_some() {
+                job.errors_failed.push(pumped);
+            }
+        }
+    }
+
+    /// Says which of a job's errors files could not be written - or
+    /// not to the end (j82-shell-1): as for its output's file.
+    fn tell_errors_failed(&self, job: &Job) {
+        for pumped in &job.errors_failed {
+            if let (Some(path), Some(error)) = (&pumped.sink, pumped.failed) {
+                match job.number {
+                    0 => tell!(self, "{}: {}\n", path::display(path), error.describe()),
+                    number => tell!(self, "[{number}] {}: {}\n", path::display(path), error.describe()),
+                }
+            }
+        }
     }
 
     /// Gives the keyboard to a program that has asked for input: what
@@ -3692,6 +3990,7 @@ impl Shell {
             if let (Some(path), Some(error)) = (&job.sink, job.failed) {
                 tell!(self, "[{}] /{path}: {}\n", job.number, error.describe());
             }
+            self.tell_errors_failed(&job);
             close_all(job.processes);
         }
     }
@@ -3865,8 +4164,9 @@ impl Shell {
             result => {
                 let mut jobs = self.jobs.borrow_mut();
                 if let Some(at) = jobs.iter().position(|job| job.number == 0) {
-                    let job = jobs.remove(at);
-                    close_all(job.output.into_iter().chain(job.feed.map(|feed| feed.to)).chain(job.processes));
+                    let mut job = jobs.remove(at);
+                    let processes = core::mem::take(&mut job.processes);
+                    close_all(job.channels().chain(processes));
                 }
                 drop(jobs);
                 say!(self, "fg: the wait failed: {:?}\n", result.err().unwrap_or(Error::InvalidArgument));
@@ -3975,6 +4275,12 @@ impl Shell {
                     handles.push(output);
                     what.push((at, None));
                 }
+                // Errors to a file (j82-shell-1) are taken too, or a
+                // program with a full errors channel would not end.
+                for pumped in &job.errors {
+                    handles.push(pumped.channel);
+                    what.push((at, None));
+                }
             }
             if what.iter().all(|&(_, n)| n.is_none()) && terminals.is_empty() {
                 break;
@@ -3992,10 +4298,17 @@ impl Shell {
                     match program {
                         Some(n) => job.codes[n] = Some(taaj::wait_any(&[job.processes[n]]).map_or(-1, |(_, code)| code)),
                         None => {
-                            if let Some(channel) = job.output {
+                            let channel = handles[index];
+                            if job.output == Some(channel) {
                                 if !self.take_output(channel, &job.sink, &mut job.failed) {
                                     let _ = taaj::close(channel);
                                     job.output = None;
+                                }
+                            } else if let Some(n) = job.errors.iter().position(|pumped| pumped.channel == channel) {
+                                let pumped = &mut job.errors[n];
+                                if !self.take_output(channel, &pumped.sink, &mut pumped.failed) {
+                                    let _ = taaj::close(channel);
+                                    job.errors.remove(n);
                                 }
                             }
                         }
@@ -4242,8 +4555,10 @@ impl sh::System for Keyboard<'_> {
     }
 
     /// Standard output goes where the command's output goes; standard
-    /// error - a builtin's complaint, the language's own - is for the
-    /// user, wherever the output went, as the shell's own messages are.
+    /// error - a builtin's complaint, the language's own - where its
+    /// errors go: the user's screen, wherever the output went, unless a
+    /// redirection said otherwise (`cd nowhere 2> err`, `{ ...; } 2>&1`,
+    /// j82-shell-1), as in any shell.
     fn write(&mut self, fd: u32, text: &str) {
         self.write_bytes(fd, text.as_bytes());
     }
@@ -4253,7 +4568,7 @@ impl sh::System for Keyboard<'_> {
     /// gets what was asked for, as `write` gives bytes anyway.
     fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
         match fd {
-            2 => self.shell.tell(bytes),
+            2 => self.shell.write_errors(bytes),
             _ => self.shell.write(bytes),
         }
     }
@@ -4263,23 +4578,34 @@ impl sh::System for Keyboard<'_> {
     }
 
     /// A builtin's, a function's or a compound command's redirections:
-    /// `< FILE`, `> FILE`, `>> FILE` - those the shell has. Another one
-    /// (`2> FILE`, `N>&M`, `<< END`) is refused, said, and nothing runs:
-    /// half a redirection is worse than none. `exec > FILE` (not to be
-    /// put back) too: this shell's own output stays the screen.
+    /// `< FILE`, `<< END`, `> FILE`, `>> FILE`, `2> FILE`, `2>> FILE`,
+    /// `2>&1`, `>&2` (j82-shell-1), applied left to right
+    /// (`lineedit::redirect`). Another one (`3> FILE`, `2>&-`) is
+    /// refused, said, and nothing runs: half a redirection is worse than
+    /// none. `exec > FILE` (not to be put back) too: this shell's own
+    /// output stays the screen.
     fn redirect(&mut self, redirections: &[sh::Redirection], save: bool) -> Result<Saved, String> {
         if !save {
             return Err(String::from("at the keyboard the shell's own input and output stay the terminal's"));
         }
-        let (mut input, mut output) = (None, None);
-        for redirection in redirections {
-            match redirection {
-                sh::Redirection::In { fd: 0, path } => input = Some(path.clone()),
-                sh::Redirection::Out { fd: 1, path, append } => output = Some((path.clone(), *append)),
-                other => return Err(unsupported(other)),
-            }
-        }
-        self.shell.redirected(input.as_ref(), output.as_ref())
+        let resolved = lineedit::redirect::resolve(redirections.iter().map(step))?;
+        let shell = self.shell;
+        let (output_now, errors_now) = {
+            let redirection = shell.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let here = shell.directory.borrow().clone();
+        let place = |target: &Target| match target {
+            Target::Output => output_now.clone(),
+            Target::Errors => errors_now.clone(),
+            Target::File(name) => Place::File(path::resolve(&here, name)),
+        };
+        let (output, errors) = (place(&resolved.output), place(&resolved.errors));
+        // Only what changed is given: the rest is carried in, with what
+        // its output has kept so far.
+        let output = (output != output_now).then(|| output.sink());
+        let errors = (errors != errors_now).then(|| errors.sink());
+        shell.redirected(resolved.input.as_ref(), output, errors, &resolved.files)
     }
 
     fn restore(&mut self, saved: Saved) {
@@ -4580,27 +4906,38 @@ enum IntTrap {
     Ignore,
 }
 
-/// A redirection the keyboard's shell does not have yet, said.
-fn unsupported(redirection: &sh::Redirection) -> String {
-    let what = match redirection {
-        sh::Redirection::In { fd, .. } => alloc::format!("{fd}< FILE"),
-        sh::Redirection::Out { fd, append: false, .. } => alloc::format!("{fd}> FILE"),
-        sh::Redirection::Out { fd, append: true, .. } => alloc::format!("{fd}>> FILE"),
-        sh::Redirection::Copy { fd, to } => alloc::format!("{fd}>&{to}"),
-        sh::Redirection::Close { fd } => alloc::format!("{fd}>&-"),
-        sh::Redirection::ReadWrite { fd, .. } => alloc::format!("{fd}<> FILE"),
-        sh::Redirection::Here { .. } => String::from("<< (a here-document)"),
-    };
-    alloc::format!("{what}: not at the keyboard yet - < FILE, > FILE and >> FILE are (a script's shell, sh -c '...', has the rest)")
+/// A redirection as `lineedit::redirect` takes it (j82-shell-1).
+fn step(redirection: &sh::Redirection) -> Step<'_> {
+    match redirection {
+        sh::Redirection::In { fd, path } => Step::In { fd: *fd, path },
+        sh::Redirection::Out { fd, path, append } => Step::Out { fd: *fd, path, append: *append },
+        sh::Redirection::Copy { fd, to } => Step::Copy { fd: *fd, to: *to },
+        sh::Redirection::Close { fd } => Step::Close { fd: *fd },
+        sh::Redirection::ReadWrite { fd, path } => Step::ReadWrite { fd: *fd, path },
+        sh::Redirection::Here { fd, text } => Step::Here { fd: *fd, text },
+    }
 }
 
-/// `$?` for how a program ended (`report`'s `code`): 0 for success -
-/// and for a writer that stopped because its reader went (`yes |
-/// head`); 128 + N for one ended by signal N (137 for one the kernel
-/// killed, or `kill` stopped); its exit code otherwise, as a byte - 1 if
-/// that byte would say success when the code did not.
+/// A redirection as typed, near enough, for a job's line (`jobs`): a
+/// here-document by its mark alone - its text is not part of the line.
+fn shown(redirection: &sh::Redirection) -> String {
+    let fd = |fd: u32, usual: u32| if fd == usual { String::new() } else { alloc::format!("{fd}") };
+    match redirection {
+        sh::Redirection::In { fd: n, path } => alloc::format!(" {}< {path}", fd(*n, 0)),
+        sh::Redirection::Out { fd: n, path, append } => alloc::format!(" {}{} {path}", fd(*n, 1), if *append { ">>" } else { ">" }),
+        sh::Redirection::Copy { fd: n, to } => alloc::format!(" {}>&{to}", fd(*n, 1)),
+        sh::Redirection::Close { fd: n } => alloc::format!(" {}>&-", fd(*n, 1)),
+        sh::Redirection::ReadWrite { fd: n, path } => alloc::format!(" {}<> {path}", fd(*n, 0)),
+        sh::Redirection::Here { fd: n, .. } => alloc::format!(" {}<<", fd(*n, 0)),
+    }
+}
+
+/// Errors kept in memory while the output goes elsewhere: they would be
+/// kept where nothing reads them.
+const MEMORY_ERRORS: &str = "2>&1 inside $(...) or before a |, with the output then sent elsewhere: not at the keyboard - sh -c '...' has it";
+
 /// A pipeline as a line: each command's words, `|` between them, and
-/// its files (`< in`, `> out`, `>> out`).
+/// its redirections (`< in`, `> out`, `2> err`, `2>&1`).
 fn line_text(line: &[Command]) -> String {
     let mut text = String::new();
     for (n, command) in line.iter().enumerate() {
@@ -4608,18 +4945,16 @@ fn line_text(line: &[Command]) -> String {
             text.push_str(" | ");
         }
         text.push_str(&command.words.join(" "));
-        if let Some(input) = &command.input {
-            text.push_str(" < ");
-            text.push_str(input);
-        }
-        if let Some((output, adding)) = &command.output {
-            text.push_str(if *adding { " >> " } else { " > " });
-            text.push_str(output);
-        }
+        text.push_str(&command.shown);
     }
     text
 }
 
+/// `$?` for how a program ended (`report`'s `code`): 0 for success -
+/// and for a writer that stopped because its reader went (`yes |
+/// head`); 128 + N for one ended by signal N (137 for one the kernel
+/// killed, or `kill` stopped); its exit code otherwise, as a byte - 1 if
+/// that byte would say success when the code did not.
 fn status_of(code: Result<i64, Error>) -> i32 {
     match code {
         Ok(0) | Ok(abi::NO_READER) => 0,
@@ -4673,7 +5008,19 @@ impl Shell {
                 return 1;
             }
         }
-        let saved = match self.redirected(first.input.as_ref(), last.output.as_ref()) {
+        // The first command's input, the last's output and errors, as
+        // the line's; what did not change is carried in. Every file any
+        // of them names is made first, in order, as a Unix shell opens
+        // them before it starts the programs. (A command before the last
+        // has its errors to itself: `run_pipeline` gives them.)
+        let (output_now, errors_now) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let output = (last.output != output_now).then(|| last.output.sink());
+        let errors = (last.errors != errors_now).then(|| last.errors.sink());
+        let files: Vec<(String, bool)> = line.iter().flat_map(|command| command.files.iter().cloned()).collect();
+        let saved = match self.redirected(first.input.as_ref(), output, errors, &files) {
             Ok(saved) => saved,
             Err(why) => {
                 tell!(self, "{why}\n");
@@ -4725,12 +5072,22 @@ impl Shell {
 
     /// The language's commands as this shell runs them (`Command`).
     /// None - said - for what it cannot run: a redirection it does not
-    /// have, or an input file anywhere but first or an output file
-    /// anywhere but last. Each keeps its environment (`export`,
-    /// `NAME=value COMMAND`), which its program is given (shell-env-1;
-    /// until then such a line was refused, rather than run without).
+    /// have, or an input anywhere but first or an output file anywhere
+    /// but last. Each keeps its environment (`export`, `NAME=value
+    /// COMMAND`), which its program is given (shell-env-1; until then
+    /// such a line was refused, rather than run without).
+    ///
+    /// Each command's redirections are applied left to right
+    /// (`lineedit::redirect`, j82-shell-1), against where the line's
+    /// output and errors go now - before `run_commands` changes them:
+    /// `ls 2>&1 > f` sends the errors to the screen, `ls > f 2>&1` to f.
     fn commands(&self, commands: &[sh::Command], background: bool) -> Option<Vec<Command>> {
         let last = commands.len().saturating_sub(1);
+        let (output_now, errors_now) = {
+            let redirection = self.redirection.borrow();
+            (Place::of(&redirection.output), Place::of(&redirection.errors))
+        };
+        let here = self.directory.borrow().clone();
         let mut line = Vec::new();
         for (n, command) in commands.iter().enumerate() {
             let mut out = Command { environment: command.environment.clone(), ..Command::default() };
@@ -4750,25 +5107,42 @@ impl Shell {
                 }
                 None => out.words = command.words.clone(),
             }
-            for redirection in &command.redirections {
-                match redirection {
-                    sh::Redirection::In { fd: 0, path } if n == 0 => out.input = Some(path.clone()),
-                    sh::Redirection::In { fd: 0, .. } => {
-                        self.tell(b"only the first command of a pipeline can take its input from a file\n");
-                        return None;
-                    }
-                    sh::Redirection::Out { fd: 1, path, append } if n == last => out.output = Some((path.clone(), *append)),
-                    sh::Redirection::Out { fd: 1, .. } => {
-                        self.tell(b"only the last command of a pipeline can send its output to a file\n");
-                        return None;
-                    }
-                    other => {
-                        tell!(self, "{}\n", unsupported(other));
-                        return None;
-                    }
+            let resolved = match lineedit::redirect::resolve(command.redirections.iter().map(step)) {
+                Ok(resolved) => resolved,
+                Err(why) => {
+                    tell!(self, "{why}\n");
+                    return None;
                 }
+            };
+            if resolved.input.is_some() && n > 0 {
+                self.tell(b"only the first command of a pipeline can take its input from a file or a here-document\n");
+                return None;
             }
+            // Its own output, before its redirections: the next command,
+            // or - for the last - wherever the line's goes.
+            let own = if n == last { output_now.clone() } else { Place::Pipe };
+            let place = |target: &Target| match target {
+                Target::Output => own.clone(),
+                Target::Errors => errors_now.clone(),
+                Target::File(name) => Place::File(path::resolve(&here, name)),
+            };
+            out.output = place(&resolved.output);
+            out.errors = place(&resolved.errors);
+            if out.output != own && n != last {
+                self.tell(b"only the last command of a pipeline can send its output to a file, or to standard error\n");
+                return None;
+            }
+            out.input = resolved.input;
+            out.files = resolved.files;
+            out.shown = command.redirections.iter().map(shown).collect();
             line.push(out);
+        }
+        // Errors kept in memory go into the line's output - only if that
+        // is kept in memory too (`redirected` says the same).
+        let kept = line.last().is_some_and(|command| command.output == Place::Memory);
+        if !kept && line.iter().any(|command| command.errors == Place::Memory) {
+            tell!(self, "{MEMORY_ERRORS}\n");
+            return None;
         }
         Some(line)
     }
@@ -5090,7 +5464,7 @@ impl Shell {
         let mut jobs = self.jobs.borrow_mut();
         let number = jobs.iter().map(|job| job.number).max().unwrap_or(0) + 1;
         tell!(self, "[{number}] {text}\n");
-        jobs.push(Job { number, text, names: alloc::vec![String::from(program)], processes: alloc::vec![process], codes: alloc::vec![None], stopped: alloc::vec![None], told_stopped: false, output: None, sink: None, feed: None, failed: None });
+        jobs.push(Job::new(number, text, alloc::vec![String::from(program)], alloc::vec![process], None, None, None, Vec::new()));
     }
 
     /// The two clocks `time` reads: the ticks since boot, and the work
