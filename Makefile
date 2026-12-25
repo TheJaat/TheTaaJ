@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-s390x s390x-test user-ppc64le user-s390x user-mips64el user-sparc64
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3641,6 +3641,34 @@ ifeq ($(HAVE_LA64),yes)
 	$(KERNEL64_DIR)/scripts/loongarch64-test.sh $(KERNEL_LA64_ELF) $(BUILD_DIR)/loongarch64
 else
 	@echo "qemu-system-loongarch64 not found: the LoongArch kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
+endif
+
+# s390x (K172, k172-2): the sixth CPU's kernel, the first big-endian
+# one - the SCLP's console, interruptions through the lowcore, its own
+# five-level tables, the clock comparator, threads, on one CPU, and the
+# first programs (user-s390x's, built in, as RISC-V's); no devices yet.
+# Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
+# Rust ships no ready-built library for
+# s390x-unknown-none-softfloat, so core and alloc are built from the
+# pinned toolchain's rust-src (build-std; RUSTC_BOOTSTRAP=1, as user64's
+# hard-float target). QEMU's `-kernel` takes the ELF file itself
+# (hw/s390x/ipl.c). qemu-system-s390x is Ubuntu's qemu-system-s390x
+# package; QEMU_S390X names another binary.
+KERNEL_S390X_TARGET = s390x-unknown-none-softfloat
+KERNEL_S390X_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_S390X_TARGET)/release/kernel64
+QEMU_S390X         ?= qemu-system-s390x
+HAVE_S390X         := $(shell command -v $(QEMU_S390X) >/dev/null && echo yes)
+
+kernel-s390x: PATH := $(SYSTEM_PATH)
+kernel-s390x: user-s390x
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
+	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
+
+s390x-test: kernel-s390x
+ifeq ($(HAVE_S390X),yes)
+	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x
+else
+	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
 endif
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
