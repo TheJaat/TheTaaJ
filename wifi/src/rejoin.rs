@@ -303,8 +303,7 @@ impl Rejoin {
         let ssid = credentials.ssid.clone();
         let started = match &credentials.secret {
             Secret::Passphrase(passphrase) => station.join(&ssid, passphrase, now),
-            // (Open networks are joined from k218-wifi-2's next step.)
-            Secret::Open => Err(Failure::NotSupported),
+            Secret::Open => station.join_open(&ssid, now),
         };
         self.state = State::Joining;
         self.joining = Some(ssid.clone());

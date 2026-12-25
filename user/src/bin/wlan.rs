@@ -84,6 +84,10 @@ const REFUSED: u8 = 5;
 /// wlan started again is the same card to the network service.
 const CARD: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0x01];
 const AP: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa0];
+/// The third, open (k218-wifi-2): no encryption, 192.168.52.0/24.
+const AP_OPEN: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa1];
+const OPEN_SSID: &[u8] = b"TheTaaJ-open";
+const OPEN_CHANNEL: u8 = 1;
 /// The second, WPA3's (k218-wifi-1), its network 192.168.51.0/24.
 const AP3: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa3];
 const SIM3_SSID: &[u8] = b"TheTaaJ-sim3";
@@ -118,8 +122,8 @@ enum Waiting {
     Join,
 }
 
-/// A join to keep once it is joined (JoinKeep): the name and passphrase,
-/// wiped when dropped.
+/// A join to keep once it is joined (JoinKeep, JoinOpen's keep): the
+/// name and passphrase - empty for an open network - wiped when dropped.
 struct ToKeep {
     ssid: alloc::vec::Vec<u8>,
     passphrase: alloc::vec::Vec<u8>,
@@ -156,8 +160,21 @@ struct Wlan {
 
 /// The networks kept, as the rejoin round takes them.
 fn credentials(known: &[wifi::keep::Known]) -> alloc::vec::Vec<Credentials> {
-    known.iter().map(|known| Credentials { ssid: known.ssid.clone(), secret: Secret::Passphrase(known.passphrase.clone()) }).collect()
+    known.iter().map(|known| Credentials { ssid: known.ssid.clone(), secret: secret(&known.passphrase) }).collect()
 }
+
+/// A passphrase kept, or none: an open network's.
+fn secret(passphrase: &[u8]) -> Secret {
+    if passphrase.is_empty() {
+        Secret::Open
+    } else {
+        Secret::Passphrase(passphrase.to_vec())
+    }
+}
+
+/// What an open network's lines say, so that no one takes it for one
+/// that protects them (k218-wifi-2).
+const UNENCRYPTED: &str = "  NOT ENCRYPTED: anyone nearby can read what is sent";
 
 fn answer(to: Handle, status: u8, text: &str) {
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
@@ -170,7 +187,8 @@ fn answer(to: Handle, status: u8, text: &str) {
 }
 
 fn line(network: &Network) -> String {
-    format!("{:<32} {}  channel {:>2}  {:>4} dBm  {}\n", network.name(), Address(network.bssid), network.channel, network.signal, network.security())
+    let open = network.rsn.is_none() && !network.privacy;
+    format!("{:<32} {}  channel {:>2}  {:>4} dBm  {}{}\n", network.name(), Address(network.bssid), network.channel, network.signal, network.security(), if open { UNENCRYPTED } else { "" })
 }
 
 impl Wlan {
@@ -221,6 +239,10 @@ impl Wlan {
                     answer(reply, OK, "left\n");
                 }
                 Some(Request::Kept(_)) => answer(reply, OK, &self.kept()),
+                Some(Request::Simulate(protocols::wlan::Simulate { action })) => {
+                    let (status, text) = self.simulate(action);
+                    answer(reply, status, &text);
+                }
                 Some(Request::Forget(forget)) => {
                     let ssid = String::from_utf8_lossy(forget.ssid).into_owned();
                     if self.keeping.forget(forget.ssid) {
@@ -232,7 +254,7 @@ impl Wlan {
                 }
                 // A join asked while the rejoin round is at it: the round
                 // gives way (k218-wifi-2).
-                Some(Request::Join(_) | Request::JoinKeep(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
+                Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
                     self.rejoin.left();
                     self.station.leave();
                     self.pending = None;
@@ -246,6 +268,7 @@ impl Wlan {
                 },
                 Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
                 Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
+                Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
                 None => answer(reply, REFUSED, "not a request of this protocol"),
             }
         }
@@ -253,7 +276,8 @@ impl Wlan {
         crypto::ct::wipe(&mut message);
     }
 
-    /// A join asked (Join, JoinKeep): started, or refused at once.
+    /// A join asked (Join, JoinKeep; JoinOpen with no passphrase):
+    /// started, or refused at once.
     fn start_join(&mut self, ssid: &[u8], passphrase: &[u8], keep: bool, reply: Handle) {
         let name = String::from_utf8_lossy(ssid).into_owned();
         let started = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
@@ -261,16 +285,18 @@ impl Wlan {
         } else if taaj::random(&mut [0u8; 1]).is_err() {
             // (No random numbers: no join; said, not guessed.)
             Err(Failure::NotSupported)
+        } else if passphrase.is_empty() {
+            self.station.join_open(ssid, now())
         } else {
             self.station.join(ssid, passphrase, now())
         };
         match started {
             Ok(()) => {
-                println!("[wlan] joining {name}");
+                println!("[wlan] joining {name}{}", if passphrase.is_empty() { ", an open network" } else { "" });
                 self.joining = true;
                 self.auto_scan = false;
                 self.rejoin.left();
-                self.pending = Some(Credentials { ssid: ssid.to_vec(), secret: Secret::Passphrase(passphrase.to_vec()) });
+                self.pending = Some(Credentials { ssid: ssid.to_vec(), secret: secret(passphrase) });
                 self.to_keep = keep.then(|| ToKeep { ssid: ssid.to_vec(), passphrase: passphrase.to_vec() });
                 self.waiting = Some((Waiting::Join, reply));
             }
@@ -299,6 +325,9 @@ impl Wlan {
             Waiting::Join => match (self.station.network(), self.station.failure()) {
                 (Some(network), None) if self.station.is_connected() => {
                     let mut text = format!("connected: {}", line(network));
+                    if self.station.is_open() {
+                        text.push_str("an open network: nothing is encrypted - use only what protects itself (ssh, https)\n");
+                    }
                     if let Some(keep) = self.to_keep.take() {
                         self.keeping.add(&keep.ssid, &keep.passphrase);
                         println!("[wlan] {} kept, as asked", network.name());
@@ -313,6 +342,7 @@ impl Wlan {
                 }
                 (_, Some(Failure::NotFound)) => answer(reply, NOT_FOUND, &Failure::NotFound.describe()),
                 (_, Some(why @ (Failure::Handshake | Failure::Password))) => answer(reply, WRONG_KEY, &why.describe()),
+                (_, Some(why @ (Failure::Open | Failure::Encrypted))) => answer(reply, REFUSED, &why.describe()),
                 (_, Some(why)) => answer(reply, FAILED, &why.describe()),
                 _ => answer(reply, FAILED, "stopped"),
             },
@@ -353,6 +383,9 @@ impl Wlan {
         };
         for known in &networks {
             text.push_str(&wifi::station::printable(&known.ssid));
+            if known.is_open() {
+                text.push_str(" (open: not encrypted)");
+            }
             text.push('\n');
         }
         text
@@ -390,11 +423,13 @@ impl Wlan {
         // (Strongest first: the scan's order.)
         let chosen = self.station.networks().iter().find_map(|network| kept.iter().find(|known| known.ssid == network.ssid));
         match chosen {
-            Some(known) => match self.station.join(&known.ssid, &known.passphrase, now()) {
+            // (A network kept as open is joined only as open; one kept
+            // with a passphrase never so - k218-wifi-2.)
+            Some(known) => match if known.is_open() { self.station.join_open(&known.ssid, now()) } else { self.station.join(&known.ssid, &known.passphrase, now()) } {
                 Ok(()) => {
                     println!("[wlan] joining {}, a network kept", wifi::station::printable(&known.ssid));
                     self.joining = true;
-                    self.pending = Some(Credentials { ssid: known.ssid.clone(), secret: Secret::Passphrase(known.passphrase.clone()) });
+                    self.pending = Some(Credentials { ssid: known.ssid.clone(), secret: secret(&known.passphrase) });
                 }
                 Err(why) => println!("[wlan] {}, a network kept: {}", wifi::station::printable(&known.ssid), why.describe()),
             },
@@ -439,7 +474,42 @@ impl Wlan {
         match Request::decode(message) {
             Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
             Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
+            Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
             _ => answer(reply, REFUSED, "not a request of this protocol"),
+        }
+    }
+
+    /// The simulated radio's tests (Simulate, k218-wifi-2): an attacker's
+    /// forged deauthentication, an access point sending everyone away, or
+    /// one out of the air a while.
+    fn simulate(&mut self, action: &str) -> (u8, String) {
+        let words: alloc::vec::Vec<&str> = action.split_whitespace().collect();
+        let find = |radio: &SimRadio, name: &str| radio.access_points().iter().position(|ap| ap.ssid() == name.as_bytes());
+        let (what, name, seconds) = match words[..] {
+            [what @ ("forge-deauth" | "deauth-all"), name] => (what, name, 0),
+            ["drop", name, seconds] => match seconds.parse::<u64>() {
+                Ok(seconds) if (1..=600).contains(&seconds) => ("drop", name, seconds),
+                _ => return (REFUSED, String::from("drop NAME SECONDS: 1 to 600 seconds")),
+            },
+            _ => return (REFUSED, String::from("forge-deauth NAME | deauth-all NAME | drop NAME SECONDS")),
+        };
+        let Some(at) = find(&self.radio, name) else { return (NOT_FOUND, format!("no simulated access point {name}")) };
+        match what {
+            "forge-deauth" => {
+                self.radio.access_point_mut(at).forge_deauth(CARD, 7);
+                println!("[wlan] simulated: a deauthentication forged in {name}'s name");
+                (OK, format!("a deauthentication forged in {name}'s name, unprotected\n"))
+            }
+            "deauth-all" => {
+                self.radio.access_point_mut(at).deauthenticate_all(3);
+                println!("[wlan] simulated: {name} sends every station away");
+                (OK, format!("{name} sent every station away\n"))
+            }
+            _ => {
+                self.radio.silence(at, now() + seconds * 1000);
+                println!("[wlan] simulated: {name} out of the air for {seconds} s");
+                (OK, format!("{name} out of the air for {seconds} s\n"))
+            }
         }
     }
 
@@ -457,7 +527,9 @@ impl Wlan {
         if let Some(round) = self.rejoin.describe(now()) {
             text.push_str(&round);
         }
-        if self.station.is_connected() {
+        if self.station.is_open() && self.station.is_connected() {
+            text.push_str("an open network: nothing is encrypted\n");
+        } else if self.station.is_connected() {
             text.push_str(if self.station.is_protected() {
                 "management frames protected (802.11w): deauthentications are believed only sealed or under BIP\n"
             } else {
@@ -519,9 +591,14 @@ fn main() -> i64 {
     if requests.is_none() {
         println!("[wlan] started without \"wlan\": no scan or join can be asked");
     }
-    let made = AccessPoint::new(SIM_SSID, SIM_PASSPHRASE, SIM_CHANNEL, AP, random)
-        .and_then(|ap| Ok((ap, AccessPoint::with_security(SIM3_SSID, SIM_PASSPHRASE, Security::Wpa3, SIM3_CHANNEL, AP3, random)?.with_lan(Lan::on([192, 168, 51])))));
-    let (ap, ap3) = match made {
+    let made = AccessPoint::new(SIM_SSID, SIM_PASSPHRASE, SIM_CHANNEL, AP, random).and_then(|ap| {
+        Ok((
+            ap,
+            AccessPoint::with_security(SIM3_SSID, SIM_PASSPHRASE, Security::Wpa3, SIM3_CHANNEL, AP3, random)?.with_lan(Lan::on([192, 168, 51])),
+            AccessPoint::open(OPEN_SSID, OPEN_CHANNEL, AP_OPEN, random)?.with_lan(Lan::on([192, 168, 52])),
+        ))
+    });
+    let (ap, ap3, open) = match made {
         Ok(made) => made,
         Err(error) => {
             println!("[wlan] the simulated access points: {error:?}");
@@ -529,7 +606,7 @@ fn main() -> i64 {
         }
     };
     println!(
-        "[wlan] a simulated Wi-Fi card {} (wifisim): its access points \"{}\" {} on channel {}, {}, and \"{}\" {} on channel {}, {}",
+        "[wlan] a simulated Wi-Fi card {} (wifisim): its access points \"{}\" {} on channel {}, {}, and \"{}\" {} on channel {}, {}, 802.11w required; and \"{}\" {} on channel {}, {}",
         Address(CARD),
         wifi::station::printable(SIM_SSID),
         Address(AP),
@@ -538,10 +615,15 @@ fn main() -> i64 {
         wifi::station::printable(SIM3_SSID),
         Address(AP3),
         SIM3_CHANNEL,
-        ap3.security().name()
+        ap3.security().name(),
+        wifi::station::printable(OPEN_SSID),
+        Address(AP_OPEN),
+        OPEN_CHANNEL,
+        open.security().name()
     );
     let mut radio = SimRadio::new(CARD, ap, now);
     radio.add(ap3);
+    radio.add(open);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
     let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None };

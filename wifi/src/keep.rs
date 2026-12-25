@@ -54,7 +54,8 @@ pub const PASSPHRASE_MIN: usize = 8;
 pub const PASSPHRASE_MAX: usize = 63;
 /// The table: `TWN`, its version, the count, three zeros; then each
 /// network: its SSID's length and SSID, its passphrase's length and
-/// passphrase.
+/// passphrase - 0 and none for an open network (k218-wifi-2; version 1
+/// still: a table without one reads as before).
 const MAGIC: &[u8; 3] = b"TWN";
 pub const VERSION: u8 = 1;
 const HEADER: usize = 8;
@@ -76,6 +77,13 @@ impl Drop for Known {
     }
 }
 
+impl Known {
+    /// Kept as an open network: no passphrase (k218-wifi-2).
+    pub fn is_open(&self) -> bool {
+        self.passphrase.is_empty()
+    }
+}
+
 /// (The passphrase is never formatted.)
 impl fmt::Debug for Known {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -86,6 +94,13 @@ impl fmt::Debug for Known {
 /// Whether `passphrase` is one WPA allows.
 pub fn passphrase_allowed(passphrase: &[u8]) -> bool {
     (PASSPHRASE_MIN..=PASSPHRASE_MAX).contains(&passphrase.len()) && passphrase.iter().all(|&b| (0x20..0x7f).contains(&b))
+}
+
+/// What a table may keep for a network: a passphrase WPA allows, or
+/// nothing - an open network, kept as open (k218-wifi-2), joined only
+/// open and never with a passphrase.
+pub fn secret_allowed(passphrase: &[u8]) -> bool {
+    passphrase.is_empty() || passphrase_allowed(passphrase)
 }
 
 fn ssid_allowed(ssid: &[u8]) -> bool {
@@ -110,7 +125,7 @@ pub fn encode(networks: &[Known], out: &mut [u8; ENCODED_MAX]) -> Option<usize> 
     out[..HEADER].copy_from_slice(&[MAGIC[0], MAGIC[1], MAGIC[2], VERSION, networks.len() as u8, 0, 0, 0]);
     let mut at = HEADER;
     for known in networks {
-        if !ssid_allowed(&known.ssid) || !passphrase_allowed(&known.passphrase) {
+        if !ssid_allowed(&known.ssid) || !secret_allowed(&known.passphrase) {
             return None;
         }
         for field in [&known.ssid, &known.passphrase] {
@@ -148,7 +163,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Known>, Refused> {
         let ssid = field(&mut at)?;
         let passphrase = field(&mut at)?;
         let known = Known { ssid, passphrase };
-        if !ssid_allowed(&known.ssid) || !passphrase_allowed(&known.passphrase) || networks.iter().any(|k| k.ssid == known.ssid) {
+        if !ssid_allowed(&known.ssid) || !secret_allowed(&known.passphrase) || networks.iter().any(|k| k.ssid == known.ssid) {
             return Err(Refused::Damaged);
         }
         networks.push(known);
@@ -343,7 +358,7 @@ impl Keeper {
     /// if either is one WPA does not allow, or `NETWORKS_MAX` are kept
     /// already. The caller then stores.
     pub fn add(&mut self, ssid: &[u8], passphrase: &[u8]) -> bool {
-        if !ssid_allowed(ssid) || !passphrase_allowed(passphrase) {
+        if !ssid_allowed(ssid) || !secret_allowed(passphrase) {
             return false;
         }
         self.forgotten.retain(|name| name != ssid);

@@ -99,15 +99,18 @@ pub enum Security {
     /// Both, as most home access points offer while older stations
     /// remain: PSK or SAE, the station's choice.
     Transition,
+    /// None (k218-wifi-2): an open network - no RSN element, no
+    /// Privacy bit, open-system authentication, data in the clear.
+    Open,
 }
 
 impl Security {
     fn psk(self) -> bool {
-        self != Security::Wpa3
+        matches!(self, Security::Wpa2 | Security::Transition)
     }
 
     fn sae(self) -> bool {
-        self != Security::Wpa2
+        matches!(self, Security::Wpa3 | Security::Transition)
     }
 
     /// Its AKMs, in its RSN element.
@@ -116,6 +119,7 @@ impl Security {
             Security::Wpa2 => alloc::vec![element::AKM_PSK],
             Security::Wpa3 => alloc::vec![element::AKM_SAE],
             Security::Transition => alloc::vec![element::AKM_PSK, element::AKM_SAE],
+            Security::Open => Vec::new(),
         }
     }
 
@@ -124,6 +128,7 @@ impl Security {
             Security::Wpa2 => "WPA2-Personal",
             Security::Wpa3 => "WPA3-Personal",
             Security::Transition => "WPA2/WPA3-Personal",
+            Security::Open => "open (not encrypted)",
         }
     }
 }
@@ -260,7 +265,7 @@ impl AccessPoint {
         let pmf = match security {
             Security::Wpa3 => Pmf::Required,
             Security::Transition => Pmf::Capable,
-            Security::Wpa2 => Pmf::Off,
+            Security::Wpa2 | Security::Open => Pmf::Off,
         };
         let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0, igtk: (pmf != Pmf::Off).then(|| igtk.clone()) };
         let group_tx = Sender::new(&key[..16].try_into().map_err(|_| crate::Error::Length)?, 1);
@@ -289,8 +294,19 @@ impl AccessPoint {
         })
     }
 
+    /// An open network `ssid` on `channel` (k218-wifi-2): no passphrase,
+    /// nothing encrypted.
+    pub fn open(ssid: &[u8], channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        // (A passphrase only to make the unused keys from.)
+        AccessPoint::with_security(ssid, b"no passphrase: open", Security::Open, channel, bssid, random)
+    }
+
     /// Its RSN element: CCMP, its AKMs, and management frame protection.
+    /// None for an open network.
     fn element(security: Security, pmf: Pmf) -> Vec<u8> {
+        if security == Security::Open {
+            return Vec::new();
+        }
         let group_management = (pmf != Pmf::Off).then_some(element::CIPHER_BIP_CMAC);
         Rsn { akm: security.akms(), capabilities: pmf.capabilities(), group_management, ..Rsn::wpa2_psk() }.to_element()
     }
@@ -421,7 +437,8 @@ impl AccessPoint {
         let mut frame = Header::management(kind, to, self.bssid, self.bssid, sequence).to_bytes();
         frame.extend_from_slice(&(now * 1000).to_le_bytes());
         frame.extend_from_slice(&100u16.to_le_bytes());
-        frame.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+        let privacy = if self.security == Security::Open { 0 } else { frame::CAPABILITY_PRIVACY };
+        frame.extend_from_slice(&(frame::CAPABILITY_ESS | privacy).to_le_bytes());
         // (An SSID of up to 32 bytes and 8 rates: pushing cannot fail.)
         let _ = element::push(&mut frame, element::SSID, &self.ssid);
         let _ = element::push(&mut frame, element::RATES, &crate::station::RATES);
@@ -634,7 +651,7 @@ impl AccessPoint {
                 if auth.sequence != 1 {
                     return;
                 }
-                let status = if auth.algorithm != frame::AUTH_OPEN || !self.security.psk() {
+                let status = if auth.algorithm != frame::AUTH_OPEN || !(self.security.psk() || self.security == Security::Open) {
                     ALGORITHM_NOT_SUPPORTED
                 } else if !self.has_room(from) {
                     REFUSED
@@ -771,6 +788,24 @@ impl AccessPoint {
             // Not authenticated: told so (reason 6, class 2 frame).
             return self.deauthenticate(from, 6);
         };
+        // An open network: no RSN element, connected at once, no keys.
+        if self.security == Security::Open {
+            let ours = body.get(4..).and_then(|rest| element::Elements::new(rest).ok()).is_some_and(|elements| elements.ssid() == Some(self.ssid.as_slice()) && elements.rsn_bytes().is_none());
+            let aid = at as u16 + 1;
+            let mut answer = self.management(subtype::ASSOC_RESPONSE, from);
+            answer.extend_from_slice(&frame::CAPABILITY_ESS.to_le_bytes());
+            answer.extend_from_slice(&(if ours { 0 } else { INVALID_RSNE }).to_le_bytes());
+            answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
+            let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
+            self.air.push_back(answer);
+            if ours {
+                let client = &mut self.clients[at];
+                client.aid = aid;
+                client.phase = Phase::Connected;
+                self.counters.joined += 1;
+            }
+            return;
+        }
         // The AKM it may associate with: SAE's if it authenticated with
         // SAE, PSK's if with open system.
         let (akm, suite) = if self.clients[at].sae_pmk.is_some() { (Akm::Sae, element::AKM_SAE) } else { (Akm::Psk, element::AKM_PSK) };
@@ -841,8 +876,9 @@ impl AccessPoint {
         if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE {
             return self.eapol_in(at, &ethernet[llc::ETHERNET_HEADER..], now);
         }
-        // Data only from a connected station, and only sealed.
-        if self.clients[at].phase != Phase::Connected || !control.has(flag::PROTECTED) {
+        // Data only from a connected station, and only sealed - in the
+        // clear on an open network.
+        if self.clients[at].phase != Phase::Connected || control.has(flag::PROTECTED) == (self.security == Security::Open) {
             return;
         }
         for answer in self.lan.receive(&ethernet) {
@@ -909,10 +945,16 @@ impl AccessPoint {
             if !self.clients.iter().any(|client| client.phase == Phase::Connected) {
                 return;
             }
-            self.group_tx.seal(&plain)
+            if self.security == Security::Open {
+                Ok(plain)
+            } else {
+                self.group_tx.seal(&plain)
+            }
         } else {
+            let open = self.security == Security::Open;
             let Some(client) = self.clients.iter_mut().find(|client| client.mac == to) else { return };
             match client.tx.as_mut() {
+                None if open && client.phase == Phase::Connected => Ok(plain),
                 Some(tx) => tx.seal(&plain),
                 None if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE => Ok(plain),
                 None => return,

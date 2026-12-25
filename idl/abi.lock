@@ -798,3 +798,14 @@ wlan 2 Answer reply status:u8 text:text
 wlan 2 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
 wlan 2 Forget 6 ssid:bytes8 &answer
 wlan 2 Kept 7 &answer
+wlan 3 Version 0 version:u16 &answer
+wlan 3 Scan 1 &answer
+wlan 3 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 3 Leave 3 &answer
+wlan 3 Status 4 &answer
+wlan 3 Answer reply status:u8 text:text
+wlan 3 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
+wlan 3 Forget 6 ssid:bytes8 &answer
+wlan 3 Kept 7 &answer
+wlan 3 JoinOpen 8 ssid:bytes8 keep:u8 &answer
+wlan 3 Simulate 9 action:text &answer

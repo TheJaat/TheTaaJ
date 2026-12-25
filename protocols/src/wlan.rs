@@ -1,11 +1,11 @@
-//! The `wlan` protocol, version 2. Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked.
+//! The `wlan` protocol, version 3. Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says).
 //!
 //! Written by tools/idl from idl/wlan.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "wlan";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_SCAN: u8 = 1;
@@ -15,6 +15,8 @@ pub const OP_STATUS: u8 = 4;
 pub const OP_JOIN_KEEP: u8 = 5;
 pub const OP_FORGET: u8 = 6;
 pub const OP_KEPT: u8 = 7;
+pub const OP_JOIN_OPEN: u8 = 8;
+pub const OP_SIMULATE: u8 = 9;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -281,6 +283,71 @@ impl Kept {
     }
 }
 
+/// Since version 3 (k218-wifi-2): joins the open network `ssid` (1 to 32 bytes) - no passphrase, nothing encrypted: anyone near can read what is sent, and the answer says so. Only a network with no RSN element and no Privacy bit is joined so (an encrypted one of that name: FAILED); Join never joins an open network. `keep` 1: kept as open, joined again at the next start (only open). Answered Answer as Join.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinOpen<'a> {
+    pub ssid: &'a [u8],
+    pub keep: u8,
+}
+
+impl<'a> JoinOpen<'a> {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes8(out, &mut at, self.ssid)?;
+        put_u8(out, &mut at, self.keep)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let ssid = get_bytes8(message, &mut at)?;
+        let keep = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(JoinOpen { ssid, keep })
+    }
+}
+
+/// Since version 3: the simulated radio's tests (the kernel's `wifisim` only; REFUSED with a card's radio). `action`, words: `forge-deauth NAME` (a deauthentication in the access point NAME's name, unprotected, to this station - what anyone in range can send), `deauth-all NAME` (the access point sends every station away, under BIP if it has 802.11w), `drop NAME SECONDS` (the access point out of the air that long: the link lost). Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Simulate<'a> {
+    pub action: &'a str,
+}
+
+impl<'a> Simulate<'a> {
+    pub const OP: u8 = 9;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.action)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let action = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Simulate { action })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -292,6 +359,8 @@ pub enum Request<'a> {
     JoinKeep(JoinKeep<'a>),
     Forget(Forget<'a>),
     Kept(Kept),
+    JoinOpen(JoinOpen<'a>),
+    Simulate(Simulate<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -306,6 +375,8 @@ impl<'a> Request<'a> {
             JoinKeep::OP => JoinKeep::decode(message).map(Request::JoinKeep),
             Forget::OP => Forget::decode(message).map(Request::Forget),
             Kept::OP => Kept::decode(message).map(Request::Kept),
+            JoinOpen::OP => JoinOpen::decode(message).map(Request::JoinOpen),
+            Simulate::OP => Simulate::decode(message).map(Request::Simulate),
             _ => None,
         }
     }
@@ -359,5 +430,14 @@ mod written_tests {
         assert_eq!(Kept::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Kept(sent)));
         assert_eq!(Kept::decode(&out[..n + 1]), None);
+        let sent = JoinOpen { ssid: b"x", keep: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(JoinOpen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::JoinOpen(sent)));
+        assert_eq!(JoinOpen::decode(&out[..n + 1]), None);
+        let sent = Simulate { action: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Simulate::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Simulate(sent)));
     }
 }

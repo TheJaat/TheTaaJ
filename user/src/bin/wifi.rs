@@ -12,11 +12,19 @@
 //!                              is kept - its passphrase sealed by the
 //!                              keyring - and joined again at the next
 //!                              start (k218-wifi-1)
+//!   wifi join SSID open [keep] joins an open network - no passphrase,
+//!                              nothing encrypted (k218-wifi-2); keep:
+//!                              kept as open
 //!   wifi forget SSID           no longer kept
 //!   wifi kept                  the networks kept, by name
 //!   wifi leave                 leaves the network
-//!   wifi status                connected or not, and why the last join
-//!                              ended
+//!   wifi status                connected or not, why the last join
+//!                              ended, joining again after a lost link,
+//!                              and whether management frames are
+//!                              protected (802.11w)
+//!   wifi sim ACTION NAME [S]   the simulated radio's tests (wifisim):
+//!                              forge-deauth, deauth-all, drop NAME
+//!                              SECONDS (k218-wifi-2)
 //!
 //! The passphrase is never an argument: the shell writes each line it
 //! runs to the log (keyring's rule, keyring.rs). Typed at the keyboard
@@ -36,7 +44,7 @@
 
 extern crate alloc;
 
-use protocols::wlan::{Answer, Forget, Join, JoinKeep, Kept, Leave, Scan, Status};
+use protocols::wlan::{Answer, Forget, Join, JoinKeep, JoinOpen, Kept, Leave, Scan, Simulate, Status};
 use taaj::{eprintln, print, Handle};
 
 taaj::program!(main);
@@ -160,7 +168,12 @@ fn main() -> i64 {
         return 1;
     };
     let mut request = [0u8; 64];
+    let action = words.get(1..).map(|rest| rest.join(" ")).unwrap_or_default();
     let (encoded, wait) = match words[..] {
+        // An open network: no passphrase to read (k218-wifi-2).
+        ["join", ssid, "open"] if !ssid.is_empty() && ssid.len() <= 32 => (JoinOpen { ssid: ssid.as_bytes(), keep: 0 }.encode(&mut request), 30 * abi::TICKS_PER_SECOND),
+        ["join", ssid, "open", "keep"] if !ssid.is_empty() && ssid.len() <= 32 => (JoinOpen { ssid: ssid.as_bytes(), keep: 1 }.encode(&mut request), 30 * abi::TICKS_PER_SECOND),
+        ["sim", ..] if words.len() >= 3 => (Simulate { action: &action }.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
         ["scan"] => (Scan.encode(&mut request), 30 * abi::TICKS_PER_SECOND),
         ["status"] => (Status.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
         ["leave"] => (Leave.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
@@ -179,7 +192,7 @@ fn main() -> i64 {
         ["join", ssid, "keep"] => join(service, ssid, false, true),
         ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | forget SSID | kept | leave | status");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|deauth-all NAME | sim drop NAME SECONDS");
             2
         }
     }

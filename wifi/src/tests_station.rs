@@ -276,7 +276,9 @@ fn networks_it_cannot_join_are_refused_after_the_scan() {
         let mut station = Station::new(STA, nonces);
         station.join(SSID, PASSPHRASE, 0).unwrap();
         scan_hearing(&mut station, &[beacon(BSSID, SSID, rsn)], 0);
-        assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(Failure::NotSupported)), "{rsn:?}");
+        // (An open network, asked for with a passphrase: k218-wifi-2.)
+        let why = if rsn.is_none() { Failure::Open } else { Failure::NotSupported };
+        assert_eq!((station.phase(), station.failure()), (Phase::Idle, Some(why)), "{rsn:?}");
         // Nothing sent to it: only the scan's probes.
         assert!(sent(&mut station).iter().all(|frame| read(frame).0 == subtype::PROBE_REQUEST));
         assert!(station.network().is_none());

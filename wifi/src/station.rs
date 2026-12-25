@@ -21,7 +21,10 @@
 //! (k218-wifi-1: SAE's commit and confirm in the authentication frames,
 //! hash-to-element when the network's RSN Extension element says so,
 //! else hunting and pecking); a network offering both is joined with
-//! SAE. Not open networks: a passphrase is asked for.
+//! SAE. Open networks (no RSN element) only when asked for as open
+//! (`join_open`, k218-wifi-2): a join with a passphrase never ends on an
+//! open network of that name - someone else's, perhaps - and a join as
+//! open never on an encrypted one.
 
 use crate::bip;
 use crate::ccmp::{self, Receiver, Sender};
@@ -167,6 +170,11 @@ pub enum Failure {
     /// Connected, and the access point was not heard for
     /// `LINK_LOST_AFTER` (k218-wifi-2): out of range, or switched off.
     LinkLost,
+    /// Joined with a passphrase, and the network of that name is open:
+    /// not joined (k218-wifi-2). Only `join_open` joins an open network.
+    Open,
+    /// Joined as open, and the network of that name is encrypted.
+    Encrypted,
 }
 
 impl Failure {
@@ -182,6 +190,8 @@ impl Failure {
             Failure::Password => String::from("SAE's exchange failed: the password is probably wrong"),
             Failure::Deauthenticated(reason) => alloc::format!("the access point ended the connection (reason {reason})"),
             Failure::Downgrade => String::from("the access point's keys came with other security than its beacon's: left"),
+            Failure::Open => String::from("the network is open - not encrypted: joined only when asked for as open (wifi join SSID open)"),
+            Failure::Encrypted => String::from("the network is encrypted: a passphrase is needed"),
             Failure::LinkLost => alloc::format!("the access point was not heard for {} s: the link was lost", LINK_LOST_AFTER / 1000),
         }
     }
@@ -230,6 +240,8 @@ struct Wanted {
     /// The passphrase itself, for SAE (its PWE needs it, and the access
     /// point's address): kept until the scan has chosen, then wiped.
     password: Vec<u8>,
+    /// An open network asked for (`join_open`): no passphrase.
+    open: bool,
 }
 
 impl Drop for Wanted {
@@ -243,8 +255,11 @@ impl Drop for Wanted {
 struct Joined {
     network: Network,
     akm: Akm,
-    /// The RSN element sent in the association request.
+    /// The RSN element sent in the association request (none for an
+    /// open network).
     ours: Vec<u8>,
+    /// An open network (k218-wifi-2): no keys, nothing encrypted.
+    open: bool,
     /// The PSK; with SAE, SAE's PMK once its exchange is accepted.
     pmk: [u8; 32],
     /// SAE's exchange, while authenticating with it; and whether both
@@ -384,9 +399,29 @@ impl Station {
         let pmk = keys::psk(passphrase, ssid).map_err(|_| Failure::Passphrase)?;
         self.leave();
         self.failure = None;
-        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec() });
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec(), open: false });
         self.start_scan(now);
         Ok(())
+    }
+
+    /// Joins the open network named `ssid` (k218-wifi-2): no passphrase,
+    /// no keys - everything sent in the clear, for anyone near to read.
+    /// Only a network with no RSN element and no Privacy bit is joined
+    /// so; an encrypted one of that name ends the join (`Encrypted`).
+    pub fn join_open(&mut self, ssid: &[u8], now: u64) -> Result<(), Failure> {
+        if !(1..=crate::element::SSID_MAX).contains(&ssid.len()) {
+            return Err(Failure::NotFound);
+        }
+        self.leave();
+        self.failure = None;
+        self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk: [0; 32], password: Vec::new(), open: true });
+        self.start_scan(now);
+        Ok(())
+    }
+
+    /// Whether the network joined is open: nothing encrypted.
+    pub fn is_open(&self) -> bool {
+        self.joined.as_ref().is_some_and(|joined| joined.open)
     }
 
     /// Leaves the network (a Deauthentication, reason 3: leaving), or
@@ -553,6 +588,35 @@ impl Station {
         let Some(network) = self.networks.iter().find(|network| network.ssid == wanted.ssid).cloned() else {
             return self.fail(Failure::NotFound);
         };
+        // Open, or not: as asked (k218-wifi-2), never the other.
+        let open = network.rsn.is_none() && !network.privacy;
+        match (wanted.open, open) {
+            (true, false) => return self.fail(Failure::Encrypted),
+            (false, true) => return self.fail(Failure::Open),
+            (true, true) => {
+                self.out.push_back(Out::Tune(network.channel));
+                self.joined = Some(Joined {
+                    network,
+                    akm: Akm::Psk,
+                    ours: Vec::new(),
+                    open: true,
+                    pmk: [0; 32],
+                    sae: None,
+                    committed: false,
+                    supplicant: None,
+                    tx: None,
+                    rx: None,
+                    group: [None, None, None, None],
+                    pmf: false,
+                    igtk: [None, None],
+                    sa_query: None,
+                    heard: now,
+                    comebacks: 0,
+                });
+                return self.authenticate(1, now);
+            }
+            (false, false) => {}
+        }
         // (`choose` takes the strongest both have: SAE first.)
         let chosen = network.rsn.as_ref().and_then(|rsn| Rsn::parse(rsn.get(2..)?).ok()).and_then(|rsn| rsn.choose(&[AKM_SAE, AKM_PSK_SHA256, AKM_PSK]));
         let Some(chosen) = chosen else { return self.fail(Failure::NotSupported) };
@@ -578,6 +642,7 @@ impl Station {
             network,
             akm,
             ours: chosen.to_element(),
+            open: false,
             pmk: wanted.pmk,
             sae,
             committed: false,
@@ -777,6 +842,13 @@ impl Station {
                 }
                 let (mac, nonces) = (self.mac, self.nonces);
                 let Some(joined) = self.joined.as_mut() else { return };
+                // Open: connected now, with no keys (k218-wifi-2).
+                if joined.open {
+                    joined.heard = now;
+                    self.phase = Phase::Connected;
+                    self.failure = None;
+                    return;
+                }
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
                 joined.supplicant = Some(Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces));
                 // (The supplicant has its copy: this one is not needed.)
@@ -875,8 +947,10 @@ impl Station {
             return self.eapol(&ethernet[llc::ETHERNET_HEADER..]);
         }
         // Data only under the keys: unprotected data is not taken from a
-        // network that has them.
-        if !control.has(flag::PROTECTED) || self.phase != Phase::Connected {
+        // network that has them. An open network has none: its data comes
+        // in the clear (k218-wifi-2).
+        let open = self.joined.as_ref().is_some_and(|joined| joined.open);
+        if control.has(flag::PROTECTED) == open || self.phase != Phase::Connected {
             self.counters.dropped += 1;
             return;
         }

@@ -653,3 +653,66 @@ fn the_link_dropped_is_joined_again_with_backoff_then_another_network_kept() {
     let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other], 10_000);
     assert!(events.is_empty() && !station.is_connected(), "{events:?}");
 }
+
+// Open networks (k218-wifi-2): joined only when asked for as open.
+
+#[test]
+fn an_open_network_is_joined_only_as_open() {
+    let open = AccessPoint::open(b"TheTaaJ-open", 1, [2, 0x54, 0x61, 0x61, 0x4a, 0xa1], random).unwrap().with_lan(sim::Lan::on([192, 168, 52]));
+    let (mut station, mut radio) = (Station::new(STA, random), SimRadio::new(STA, open, clock));
+    let wpa2 = AccessPoint::new(SSID, PASSPHRASE, 6, BSSID, random).unwrap();
+    radio.add(wpa2);
+    station.scan(clock()).unwrap();
+    settle(&mut station, &mut radio, 10_000);
+    let found = station.networks().iter().find(|n| n.ssid == b"TheTaaJ-open").unwrap();
+    assert_eq!((found.security(), found.rsn.is_none(), found.privacy), ("open", true, false));
+    // With a passphrase: not joined - it is open.
+    station.join(b"TheTaaJ-open", PASSPHRASE, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert_eq!(station.failure(), Some(Failure::Open));
+    assert_eq!(radio.access_point().counters().joined, 0, "nothing sent to it");
+    // As open, an encrypted network of the name asked: not joined.
+    station.join_open(SSID, clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert_eq!(station.failure(), Some(Failure::Encrypted));
+    // As open: joined, no keys, data in the clear both ways (DHCP-less
+    // ping from the address the network would lease).
+    station.join_open(b"TheTaaJ-open", clock()).unwrap();
+    settle(&mut station, &mut radio, 20_000);
+    assert!(station.is_connected() && station.is_open() && !station.is_protected());
+    assert!(ping(&mut station, &mut radio, [192, 168, 52, 20], [192, 168, 52, 1]));
+    assert_eq!((station.counters().sealed, station.counters().opened), (0, 0));
+    // A sealed frame on an open network is not taken (no keys to open it,
+    // and none were agreed).
+    let dropped = station.counters().dropped;
+    let mut sealed = crate::ccmp::Sender::new(&[1; 16], 0).seal(&crate::llc::to_station(&frame(STA, 0x0800, b"x"), [2, 0x54, 0x61, 0x61, 0x4a, 0xa1], None, 1).unwrap()).unwrap();
+    sealed[1] |= crate::frame::flag::FROM_DS;
+    radio.inject(sealed);
+    run_for(&mut station, &mut radio, 20);
+    assert_eq!(station.counters().dropped, dropped + 1);
+    // An empty name is refused at once.
+    assert_eq!(station.join_open(b"", clock()), Err(Failure::NotFound));
+}
+
+#[test]
+fn a_network_kept_with_a_passphrase_is_never_joined_open_by_the_rejoin_round() {
+    use crate::rejoin::{Credentials, Event, Rejoin, Secret};
+    // Someone puts up an open network named as the one kept with a
+    // passphrase: the round does not join it; a network kept as open is.
+    let fake = AccessPoint::open(SSID, 1, [2, 0x54, 0x61, 0x61, 0x4a, 0xa1], random).unwrap();
+    let (mut station, mut radio) = (Station::new(STA, random), SimRadio::new(STA, fake, clock));
+    let library = AccessPoint::open(b"library", 3, [2, 0x54, 0x61, 0x61, 0x4a, 0xa2], random).unwrap();
+    radio.add(library);
+    let mut rejoin = Rejoin::new();
+    rejoin.connected(Credentials { ssid: SSID.to_vec(), secret: Secret::Passphrase(PASSPHRASE.to_vec()) });
+    // (As if the link had just dropped.)
+    rejoin.lost(clock());
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 30_000);
+    assert!(events.iter().all(|event| !matches!(event, Event::Joined(_))), "{events:?}");
+    assert!(events.contains(&Event::Failed(SSID.to_vec(), Some(Failure::Open))), "{events:?}");
+    assert!(!station.is_connected());
+    let kept = [Credentials { ssid: b"library".to_vec(), secret: Secret::Open }];
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &kept, 40_000);
+    assert_eq!(events.last(), Some(&Event::Joined(b"library".to_vec())), "{events:?}");
+    assert!(station.is_open());
+}

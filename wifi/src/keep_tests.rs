@@ -370,6 +370,16 @@ fn what_may_be_kept_and_what_is_said() {
     assert!(!keeper.add(b"one more", b"passphrase"), "full");
     assert!(keeper.add(b"a", b"replaced passphrase"), "a new passphrase for one kept fits");
     assert!(passphrase_allowed(b"12345678") && !passphrase_allowed(b"1234567") && !passphrase_allowed("caf\u{e9} au lait".as_bytes()));
+    // An open network is kept with no passphrase (k218-wifi-2), and
+    // round-trips so; a short one is still refused.
+    let mut keeper = Keeper::new();
+    assert!(keeper.add(b"library", b"") && keeper.networks()[0].is_open());
+    assert!(!known("home", "secret passphrase").is_open());
+    let networks = [known("library", ""), known("home", "secret passphrase")];
+    let mut out = [0u8; ENCODED_MAX];
+    let length = encode(&networks, &mut out).unwrap();
+    assert_eq!(decode(&out[..length]).unwrap(), networks);
+    assert!(secret_allowed(b"") && !secret_allowed(b"short"));
     // No passphrase in what is said or formatted.
     let shown = alloc::format!("{:?}", known("home", "secret passphrase"));
     assert_eq!(shown, "Known(home)");
