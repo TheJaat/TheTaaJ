@@ -52,4 +52,5 @@ Built for TheTaaJ as:
             --enable-parser=h264,vp9,mjpeg,aac,opus,vorbis
             --enable-bsf=vp9_superframe_split --enable-demuxer=mov,matroska,avi
             --enable-protocol=file --enable-pthreads --enable-pic
-            (and on x86_64 FFmpeg's SIMD assembly, with nasm)
+            (and FFmpeg's SIMD assembly: on x86_64 with nasm; on AArch64,
+            --enable-neon, its NEON assembled by clang - k236-video-3)

@@ -30,8 +30,9 @@
 #     the file protocol: no network, no devices, no filters, no swscale
 #     (vplay turns the frames into the window's pixels itself, and the
 #     sound into 16-bit samples);
-#   - threads (TheTaaJ's pthreads) and, on x86_64, FFmpeg's SIMD
-#     assembly (nasm), position-independent as TheTaaJ's programs are.
+#   - threads (TheTaaJ's pthreads) and FFmpeg's SIMD assembly - on
+#     x86_64 with nasm, on AArch64 its NEON (k236-video-3) - position-
+#     independent as TheTaaJ's programs are.
 # A new UPSTREAM, C library header or this script configures it again;
 # vplay.c is compiled and linked on every build.
 #
@@ -65,9 +66,11 @@ TARBALL=$ROOT/host-tools/ffmpeg-n$VERSION.tar.gz
 
 case $ARCH in
     x86_64) ASM="--enable-x86asm --x86asmexe=nasm" ;;
-    # AArch64's NEON is GNU assembler source, which clang's integrated
-    # assembler takes; it is left out until it is tried.
-    aarch64) ASM="--disable-asm" ;;
+    # AArch64's NEON (k236-video-3): FFmpeg's GNU assembler source,
+    # assembled by clang's integrated assembler through taaj-cc. NEON is
+    # in every AArch64 CPU; the later extensions FFmpeg has paths for
+    # (dotprod, i8mm) it turns on only where the CPU says it has them.
+    aarch64) ASM="--enable-asm --enable-neon" ;;
     *) echo "build-ffmpeg: no such machine: $ARCH (x86_64, aarch64)" >&2; exit 2 ;;
 esac
 
