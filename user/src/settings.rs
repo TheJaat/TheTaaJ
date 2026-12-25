@@ -21,6 +21,7 @@
 use alloc::string::String;
 pub use crate::settings_retry::Retry;
 
+use crate::message_buffer::MessageBuffer;
 use crate::Handle;
 
 /// The first look again after settingsd went: init has to start it.
@@ -152,10 +153,10 @@ impl Watched {
 
     /// What came on `handle`, one of `waits`'s.
     pub fn event(&mut self, handle: Handle) -> Event {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let mut message = MessageBuffer::zeroed();
         if self.answer == Some(handle) {
             self.answer = None;
-            let got = crate::receive(handle, &mut message, &mut []);
+            let got = crate::receive(handle, &mut message[..], &mut []);
             let _ = crate::close(handle);
             return match got {
                 Ok((n, _)) if n >= 1 && message[0] == abi::settings::OK => {
@@ -172,7 +173,7 @@ impl Watched {
             };
         }
         if self.changes == Some(handle) {
-            return match crate::receive(handle, &mut message, &mut []) {
+            return match crate::receive(handle, &mut message[..], &mut []) {
                 Ok((n, _)) => match protocols::settings::Changed::decode(&message[..n]) {
                     Some(changed) => Event::Changed(String::from(changed.text)),
                     None => Event::Nothing,

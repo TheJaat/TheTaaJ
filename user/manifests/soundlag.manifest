@@ -1,0 +1,2 @@
+# soundlag: the sound card (K239, k239-lead-1), and nothing else.
+uses audio

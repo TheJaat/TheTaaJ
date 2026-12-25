@@ -13,17 +13,25 @@ use ttf::Font;
 const REFERENCE: &str = include_str!("shaping.txt");
 
 fn reference(word: &str) -> String {
+    reference_in("NotoSansDevanagari-Regular.ttf", word)
+}
+
+fn reference_in(file: &str, word: &str) -> String {
     REFERENCE
         .lines()
         .filter(|l| !l.starts_with('#'))
         .map(|l| l.split('\t').collect::<Vec<_>>())
-        .find(|f| f[0] == "NotoSansDevanagari-Regular.ttf" && f[1] == word)
+        .find(|f| f[0] == file && f[1] == word)
         .map(|f| format!("{}\t{}", f[2], f[3]))
         .unwrap_or_else(|| panic!("{word} is not in the reference"))
 }
 
 fn typed(latin: &str) -> String {
-    let mut ime = Ime::new(Method::Devanagari);
+    typed_in(Method::Devanagari, latin)
+}
+
+fn typed_in(method: Method, latin: &str) -> String {
+    let mut ime = Ime::new(method);
     for c in latin.chars() {
         assert_eq!(ime.key(Key::Char(c)), Outcome::Shown);
     }
@@ -51,6 +59,27 @@ fn the_methods_words_shape_as_harfbuzz_shapes_them() {
     // The buffer the method writes into is as big as any commit.
     let mut out = [0u8; COMMIT_MAX];
     assert!(devanagari(&"kSh".repeat(8), &mut out) <= COMMIT_MAX);
+}
+
+/// The Gujarati method (k234-scripts-1): Devanagari's spelling, its
+/// letters moved to the Gujarati block. The words the shaping reference
+/// has for the disk's Noto Sans Gujarati, typed, must be those words and
+/// shape to HarfBuzz's glyphs - its reph (ધર્મ), its conjuncts (સ્ત્રી,
+/// ક્ષ, દ્રષ્ટિ), the i sign before its cluster.
+#[test]
+fn the_gujarati_methods_words_shape_as_harfbuzz_shapes_them() {
+    let data = std::fs::read(format!("{}/../fonts/disk/NotoSansGujarati-Regular.ttf", env!("CARGO_MANIFEST_DIR"))).expect("the disk's fonts");
+    let font = Font::parse(&data).unwrap();
+    let words = [("namaste", "નમસ્તે"), ("gujarAtI", "ગુજરાતી"), ("dharma", "ધર્મ"), ("strI", "સ્ત્રી"), ("shrI", "શ્રી"), ("draShTi", "દ્રષ્ટિ"), ("kSha", "ક્ષ")];
+    for (latin, word) in words {
+        let committed = typed_in(Method::Gujarati, latin);
+        assert_eq!(committed, word, "{latin}");
+        let chars: Vec<char> = committed.chars().collect();
+        let shaped = shape(&font, &chars);
+        let got = format!("{}\t{}", shaped.glyphs.iter().map(|g| format!("{}@{},{}", g.glyph, g.x, g.y)).collect::<Vec<_>>().join(" "), shaped.advance);
+        assert_eq!(got, reference_in("NotoSansGujarati-Regular.ttf", word), "{latin} ({word}) shaped");
+        assert!(shaped.glyphs.iter().all(|g| g.glyph != 0), "{word}: a missing glyph");
+    }
 }
 
 /// Korean typed on the two-set layout (ime-3): every syllable a common

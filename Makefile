@@ -569,16 +569,18 @@ CRASHED_DRIVER = kbd
 # and screen in one (aarch64-keys-test empties both). see: waits for the
 # new terminal, so that what is typed next goes to its window.
 # Since term-4 with a second tab open (Ctrl+Shift+T), whose text is kept
-# too: the restarted terminal asks for a new shell for it and puts its
-# text back; Ctrl+Shift+W then closes it.
+# too: the restarted terminal puts its text back; Ctrl+Shift+W then
+# closes it. Since k271-crash-1 its shell is kept too (left with init,
+# taken back): the line typed in it after the crash is the same shell
+# process's as the one before (check-boot.sh compares them).
 TERMINAL_KEYS   = ctrl-shift-t see:pane,1,opened e c h o spc k e p t spc i n spc a spc t a b ret ~ ctrl-pgup see:tab,1,of,2 \
                   d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: see:pane,1,put,back \
-                  ctrl-pgdn next:tab,2,of,2 ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
+                  ctrl-pgdn next:tab,2,of,2 e c h o spc s a m e spc s h e l l ret ~ ctrl-shift-w see:pane,1,closed e c h o spc a f t e r ret ~
 # `stty size` (K44): the terminal's rows and columns - term's on the PC
 # (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
 # on AArch64 (aarch64-keys-test).
 EXPECT_SIZE     = ^(31 81|33 102)\s*$$
-EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\);\[term\] window [0-9]+: pane 1 closed;^after\s*$$
+EXPECT_TERMINAL = \[shell\] line: .echo kept in a tab.;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;\[term\] 1 more panes were kept through the crash: 1 with their shells, a new shell asked for 0;\[term\] window [0-9]+: pane 1 put back, its text kept \([1-9][0-9]* bytes\), its shell kept;\[shell\] line: .echo same shell.;\[term\] window [0-9]+: pane 1 closed;^after\s*$$
 # The shell's language (J82, libc/src/sh.rs at the keyboard): $(...)
 # and variables, a for loop, $? of a command not there, a wildcard, an
 # if, and Ctrl+C stopping a loop of builtins - none of which starts the
@@ -777,7 +779,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots windows.sessions\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1010,6 +1012,8 @@ endef
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
+# The sound's delay (K239, k239-lead-1): the driver's lead and underruns.
+DISK_PROGRAMS += soundlag
 # The power events (K159): the lid, the source, the batteries, suspend.
 DISK_PROGRAMS += powerwatch
 # The CPU's temperature (K243), on a line of its own.
@@ -2993,6 +2997,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd rtl8168 && cargo test
 	cd hda && cargo test
 	cd vsound && cargo test
+	cd swapkeep && cargo test
 	cd usb && cargo test
 	cd bluetooth && cargo test
 	cd devices && cargo test
@@ -6607,7 +6612,7 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program.
 export LIBC_SO_LIBRARIES = tls latedep late latetls

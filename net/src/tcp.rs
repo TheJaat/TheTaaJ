@@ -597,6 +597,11 @@ impl Connection {
     /// The longest segment this side takes and sends (K36: less than
     /// MSS_OURS over IPv6). Before the first segment is sent; for one
     /// accepted, what the SYN said is cut to it.
+    pub fn mss_ours(&self) -> u16 {
+        self.mss_ours
+    }
+
+    /// Sets it (see `mss_ours`).
     pub fn set_mss_ours(&mut self, mss: u16) {
         self.mss_ours = mss.clamp(MSS_DEFAULT, MSS_OURS);
         if self.mss > usize::from(self.mss_ours) {

@@ -21,6 +21,20 @@ const RELEASE_MOST_MS: u32 = 3000;
 /// would otherwise hold `play` for the hour, in silence.
 pub const SILENCE_MOST_SECONDS: u64 = 60;
 
+/// Vibrato (k242-midi-3): the modulation wheel (CC1) or pressure at
+/// 127 bends the pitch this many cents either way, at `VIBRATO_MILLIHERTZ`.
+const VIBRATO_CENTS: i64 = 50;
+const VIBRATO_MILLIHERTZ: u64 = 5500;
+
+/// The longest a reverb's tail rings after the song's last voice has
+/// gone quiet, and how long it must be silent to be over.
+const TAIL_MOST_MS: u32 = 4000;
+const TAIL_QUIET_MS: u32 = 50;
+
+/// No RPN chosen (its number 127/127, the "null" RPN): data entry then
+/// changes nothing.
+const RPN_NULL: u16 = 0x3FFF;
+
 /// One period of a sine, 256 steps of 16 bits.
 const SINE: [i16; 256] = [
     0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
@@ -151,6 +165,8 @@ struct Voice {
     noise: u32,
     /// When it started, to take the oldest when all are busy.
     age: u64,
+    /// Its key's own pressure (polyphonic aftertouch): vibrato.
+    pressure: u8,
 }
 
 const QUIET: Voice = Voice {
@@ -172,6 +188,7 @@ const QUIET: Voice = Voice {
     loudness: 255,
     noise: 1,
     age: 0,
+    pressure: 0,
 };
 
 impl Voice {
@@ -211,11 +228,12 @@ impl Voice {
         }
     }
 
-    /// The wave at its place, -32767..=32767.
-    fn wave(&mut self) -> i32 {
+    /// The wave at its place, -32767..=32767; the place then moves on
+    /// by the step and `wobble` (vibrato's change to it).
+    fn wave(&mut self, wobble: i32) -> i32 {
         let at = |phase: u32| i32::from(SINE[(phase >> 24) as usize]);
         let phase = self.phase;
-        self.phase = phase.wrapping_add(self.step);
+        self.phase = phase.wrapping_add(self.step.wrapping_add_signed(wobble));
         match self.wave {
             Wave::Sine => at(phase),
             Wave::Piano => (at(phase) * 3 + at(phase.wrapping_mul(2))) / 4,
@@ -256,9 +274,108 @@ struct Channel {
     pan: u8,
     pedal: bool,
     bend: i16,
+    /// k242-midi-3: the RPN chosen (CC101 and CC100, 7 bits each), and
+    /// what three of them hold - the bend's range in cents (RPN 0: 200,
+    /// two semitones, until set), and the channel's tuning in cents
+    /// (RPN 1, fine, -100..+100; RPN 2, coarse, in semitones).
+    rpn: u16,
+    bend_range: i32,
+    fine: i32,
+    coarse: i32,
+    /// The modulation wheel (CC1) and the channel's pressure: vibrato,
+    /// the larger of them (with a key's own pressure).
+    modulation: u8,
+    pressure: u8,
+    /// The reverb send (CC91), 0 (none, until a song sets it) to 127.
+    reverb: u8,
 }
 
-const FRESH: Channel = Channel { program: 0, volume: 100, expression: 127, pan: 64, pedal: false, bend: 0 };
+const FRESH: Channel = Channel { program: 0, volume: 100, expression: 127, pan: 64, pedal: false, bend: 0, rpn: RPN_NULL, bend_range: 200, fine: 0, coarse: 0, modulation: 0, pressure: 0, reverb: 0 };
+
+impl Channel {
+    /// Cents from the key's own pitch: the bend at its range, the tuning.
+    fn cents(&self) -> i32 {
+        i32::from(self.bend) * self.bend_range / 8192 + self.fine + self.coarse * 100
+    }
+}
+
+/// A small reverb (k242-midi-3), Schroeder's: four comb filters side by
+/// side, their echoes dulled a little each time round (a one-pole low
+/// pass in the loop), then two all-pass filters to thicken them - the
+/// shape of Freeverb, mono in, the right side's all-passes a few frames
+/// longer than the left's so the two differ. Integer arithmetic, made
+/// only when a song first sends to it.
+struct Reverb {
+    combs: [Vec<i32>; 4],
+    lows: [i32; 4],
+    passes: [Vec<i32>; 4],
+    at: [usize; 8],
+    /// Frames rung since the song's last voice went quiet, and frames
+    /// of silence in a row.
+    tail: u32,
+    quiet: u32,
+}
+
+/// The combs' and all-passes' lengths at 44.1 kHz (Freeverb's).
+const COMBS: [u32; 4] = [1557, 1617, 1491, 1422];
+const PASSES: [u32; 2] = [556, 441];
+/// The right side's all-passes this much longer.
+const SPREAD: u32 = 23;
+/// The combs' feedback and damping, and the all-passes', of 32768.
+const FEEDBACK: i32 = 27525; // 0.84
+const DAMP: i32 = 6554; // 0.2
+const PASS: i32 = 16384; // 0.5
+
+/// `value * gain / 32768`, rounded toward 0: a shift would round
+/// toward minus infinity, and -1 times any gain would stay -1 - a
+/// feedback loop that never dies out.
+fn scale(value: i32, gain: i32) -> i32 {
+    (i64::from(value) * i64::from(gain) / 32768) as i32
+}
+
+impl Reverb {
+    fn new(rate: u32) -> Reverb {
+        let length = |at_44k: u32| {
+            let n = (u64::from(at_44k) * u64::from(rate) / 44100).max(1) as usize;
+            alloc::vec![0; n]
+        };
+        Reverb {
+            combs: [length(COMBS[0]), length(COMBS[1]), length(COMBS[2]), length(COMBS[3])],
+            lows: [0; 4],
+            passes: [length(PASSES[0]), length(PASSES[1]), length(PASSES[0] + SPREAD), length(PASSES[1] + SPREAD)],
+            at: [0; 8],
+            tail: 0,
+            quiet: 0,
+        }
+    }
+
+    /// One frame in (the sends, mono), one out (left, right).
+    fn run(&mut self, input: i32) -> (i32, i32) {
+        // Taken down first: four combs at 0.84 feedback ring to some 6x.
+        let input = input / 8;
+        let mut sum = 0;
+        for n in 0..4 {
+            let buffer = &mut self.combs[n];
+            let at = self.at[n];
+            let out = buffer[at];
+            self.lows[n] = out + scale(self.lows[n] - out, DAMP);
+            buffer[at] = input + scale(self.lows[n], FEEDBACK);
+            self.at[n] = if at + 1 == buffer.len() { 0 } else { at + 1 };
+            sum += out;
+        }
+        let mut side = [sum, sum];
+        for (n, value) in [4usize, 5, 6, 7].into_iter().zip([0usize, 0, 1, 1]) {
+            let buffer = &mut self.passes[n - 4];
+            let at = self.at[n];
+            let delayed = buffer[at];
+            let x = side[value];
+            buffer[at] = x + scale(delayed, PASS);
+            side[value] = delayed - x;
+            self.at[n] = if at + 1 == buffer.len() { 0 } else { at + 1 };
+        }
+        (side[0], side[1])
+    }
+}
 
 /// A song being played.
 pub struct Player {
@@ -291,6 +408,11 @@ pub struct Player {
     /// The frame every voice last went quiet at, while none sounds: the
     /// silence is counted from here, not from when `render` looks.
     quiet_since: Option<u64>,
+    /// Vibrato's place (a period 2^32) and step a frame.
+    lfo: u32,
+    lfo_step: u32,
+    /// The reverb, once a song has sent to it.
+    reverb: Option<Reverb>,
 }
 
 impl Player {
@@ -317,6 +439,9 @@ impl Player {
             silence: false,
             // Silent from the start, until a note.
             quiet_since: Some(0),
+            lfo: 0,
+            lfo_step: ((u128::from(VIBRATO_MILLIHERTZ) << 32) / (u128::from(rate.max(1)) * 1000)).min(u128::from(u32::MAX / 2)) as u32,
+            reverb: None,
         }
     }
 
@@ -387,11 +512,11 @@ impl Player {
         self.frame
     }
 
-    /// The pitch of `key` bent by `bend`, as a phase step at this rate.
-    fn step(&self, key: u8, bend: i16) -> u32 {
-        // Cents from A4 (key 69, 440 Hz); the bend is two semitones at
-        // most (the default range: RPN 0 is not read).
-        let cents = (i32::from(key) - 69) * 100 + i32::from(bend) * 200 / 8192;
+    /// The pitch of `key` moved by `offset` cents (the channel's bend
+    /// and tuning), as a phase step at this rate.
+    fn step(&self, key: u8, offset: i32) -> u32 {
+        // Cents from A4 (key 69, 440 Hz).
+        let cents = (i32::from(key) - 69) * 100 + offset;
         let octave = cents.div_euclid(1200);
         let within = cents.rem_euclid(1200) as usize;
         let (semitone, part) = (within / 100, within % 100);
@@ -409,6 +534,13 @@ impl Player {
         let step = (u128::from(millihertz) << 32) / (u128::from(self.rate) * 1000);
         // Above half the rate it would fold back: held just under.
         u32::try_from(step).unwrap_or(u32::MAX).min(u32::MAX / 2)
+    }
+
+    /// A reverb still ringing after the song: not yet `TAIL_QUIET_MS`
+    /// silent, and not past `TAIL_MOST_MS`.
+    fn ringing(&self) -> bool {
+        let (quiet, most) = (self.frames_of_ms(TAIL_QUIET_MS), self.frames_of_ms(TAIL_MOST_MS));
+        self.reverb.as_ref().is_some_and(|r| r.quiet < quiet && r.tail < most)
     }
 
     fn frames_of_ms(&self, ms: u32) -> u32 {
@@ -455,7 +587,7 @@ impl Player {
         } else {
             let sound = instrument(state.program);
             voice.wave = sound.wave;
-            voice.step = self.step(key, state.bend);
+            voice.step = self.step(key, state.cents());
             voice.stage = Stage::Attack;
             voice.attack_step = (LEVEL_MAX / self.frames_of_ms(sound.attack_ms)).max(1);
             voice.sustain_level = LEVEL_MAX / 255 * sound.sustain;
@@ -482,9 +614,41 @@ impl Player {
     fn control(&mut self, channel: u8, controller: u8, value: u8) {
         let state = &mut self.channels[channel as usize];
         match controller {
+            1 => state.modulation = value,
             7 => state.volume = value,
             10 => state.pan = value,
             11 => state.expression = value,
+            91 => {
+                state.reverb = value;
+                if value > 0 && self.reverb.is_none() {
+                    self.reverb = Some(Reverb::new(self.rate));
+                }
+            }
+            // An RPN chosen (101 its high 7 bits, 100 its low), or an
+            // NRPN (99, 98): data entry then goes to that, which this
+            // does not keep - so to none.
+            101 => state.rpn = (state.rpn & 0x7F) | u16::from(value) << 7,
+            100 => state.rpn = (state.rpn & 0x3F80) | u16::from(value),
+            98 | 99 => state.rpn = RPN_NULL,
+            // Data entry, its high (6) and low (38) 7 bits, to the RPN.
+            6 | 38 => {
+                let high = controller == 6;
+                match state.rpn {
+                    // The bend's range: semitones, then cents.
+                    0 if high => state.bend_range = i32::from(value) * 100 + state.bend_range % 100,
+                    0 => state.bend_range = state.bend_range / 100 * 100 + i32::from(value.min(99)),
+                    // Fine tuning, 14 bits about 8192, +-100 cents.
+                    1 => {
+                        let raw = (state.fine * 8192 / 100 + 8192).clamp(0, 0x3FFF);
+                        let raw = if high { (raw & 0x7F) | i32::from(value) << 7 } else { (raw & 0x3F80) | i32::from(value) };
+                        state.fine = (raw - 8192) * 100 / 8192;
+                    }
+                    // Coarse tuning: semitones about 64.
+                    2 if high => state.coarse = i32::from(value) - 64,
+                    _ => return,
+                }
+                self.retune(channel);
+            }
             64 => {
                 state.pedal = value >= 64;
                 if !state.pedal {
@@ -504,6 +668,12 @@ impl Player {
                 state.expression = 127;
                 state.pedal = false;
                 state.bend = 0;
+                state.modulation = 0;
+                state.pressure = 0;
+                state.rpn = RPN_NULL;
+                for voice in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                    voice.pressure = 0;
+                }
                 for voice in self.voices.iter_mut().filter(|v| v.channel == channel && v.held) {
                     voice.release();
                 }
@@ -527,10 +697,16 @@ impl Player {
 
     fn bend(&mut self, channel: u8, bend: i16) {
         self.channels[channel as usize].bend = bend;
+        self.retune(channel);
+    }
+
+    /// The channel's sounding voices to its bend and tuning now.
+    fn retune(&mut self, channel: u8) {
+        let cents = self.channels[channel as usize].cents();
         for n in 0..VOICES {
             let voice = self.voices[n];
             if voice.channel == channel && !voice.drum && voice.stage != Stage::Off {
-                self.voices[n].step = self.step(voice.key, bend);
+                self.voices[n].step = self.step(voice.key, cents);
             }
         }
     }
@@ -542,6 +718,12 @@ impl Player {
             Kind::Control(channel, controller, value) => self.control(channel, controller, value),
             Kind::Program(channel, program) => self.channels[channel as usize].program = program,
             Kind::Bend(channel, bend) => self.bend(channel, bend),
+            Kind::Pressure(channel, value) => self.channels[channel as usize].pressure = value,
+            Kind::KeyPressure(channel, key, value) => {
+                for voice in self.voices.iter_mut().filter(|v| v.channel == channel && v.key == key && v.stage != Stage::Off) {
+                    voice.pressure = value;
+                }
+            }
             Kind::Tempo(_) => {}
         }
     }
@@ -549,13 +731,21 @@ impl Player {
     /// One frame of every voice, mixed.
     fn mix(&mut self) -> (i16, i16) {
         let (mut left, mut right) = (0i64, 0i64);
+        let mut send = 0i64;
         let mut heard = false;
+        // Vibrato's sine now, -32767..=32767.
+        let lfo = i64::from(SINE[(self.lfo >> 24) as usize]);
+        self.lfo = self.lfo.wrapping_add(self.lfo_step);
         for voice in self.voices.iter_mut() {
             if voice.stage == Stage::Off {
                 continue;
             }
             let state = self.channels[voice.channel as usize];
-            let wave = i64::from(voice.wave());
+            // The step moved by up to VIBRATO_CENTS: a cent is a ratio
+            // of about 1 + 1/1731.
+            let depth = if voice.drum { 0 } else { state.modulation.max(state.pressure).max(voice.pressure) };
+            let wobble = if depth == 0 { 0 } else { (i64::from(voice.step) * VIBRATO_CENTS * i64::from(depth) * lfo / (127 * 32767 * 1731)) as i32 };
+            let wave = i64::from(voice.wave(wobble));
             // Loudness: the envelope (20 bits), the velocity, the
             // channel's volume and expression (7 bits each), a drum's
             // own (8 bits) - straight, not on a curve.
@@ -569,8 +759,18 @@ impl Player {
             let pan = i64::from(state.pan);
             left += sample * ((127 - pan) * 2).min(127) / 127;
             right += sample * (pan * 2).min(127) / 127;
+            send += sample * i64::from(state.reverb) / 127;
             voice.advance();
             heard |= voice.stage != Stage::Off;
+        }
+        if let Some(reverb) = self.reverb.as_mut() {
+            let (l, r) = reverb.run(send.clamp(-(1 << 24), 1 << 24) as i32);
+            left += i64::from(l);
+            right += i64::from(r);
+            reverb.quiet = if l.abs() <= 1 && r.abs() <= 1 { reverb.quiet.saturating_add(1) } else { 0 };
+            if self.ended && !heard {
+                reverb.tail = reverb.tail.saturating_add(1);
+            }
         }
         if !heard && self.quiet_since.is_none() {
             // The last voice went quiet in this frame: silence from the
@@ -616,7 +816,7 @@ impl Player {
             }
             let sounding = self.voices.iter().filter(|v| v.stage != Stage::Off).count();
             self.most = self.most.max(sounding);
-            if self.ended && sounding == 0 {
+            if self.ended && sounding == 0 && !self.ringing() {
                 break;
             }
             // Silent - every voice off: no note held, no release or
@@ -636,7 +836,11 @@ impl Player {
             }
             // Up to the next event, the limit or the room left.
             let until = self.events.get(self.next).map_or(u64::MAX, |e| self.frame_of(e.tick));
-            let run = (until - self.frame).min(self.limit - self.frame).min((room - written) as u64) as usize;
+            let mut run = (until - self.frame).min(self.limit - self.frame).min((room - written) as u64) as usize;
+            // A reverb's tail looked at often, to end close to its end.
+            if self.reverb.is_some() && self.ended {
+                run = run.min(256);
+            }
             for _ in 0..run.max(1) {
                 let (l, r) = self.mix();
                 out[2 * written] = l;

@@ -752,3 +752,6 @@ keyring 10 Fresh 37 h:bytes &answer
 keyring 10 SignMemory 38 length:u64 &answer &memory
 keyring 10 WaitUnlocked 24 name:text8 &answer
 keyring 10 Answer reply status:u8 data:bytes
+power 2 I2cHid 14 &answer
+power 2 I2cDevices reply devices:bytes
+window 1 SessionChooser reply kind:u8 &channel

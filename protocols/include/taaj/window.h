@@ -265,8 +265,17 @@ static inline size_t window_notify_encode(unsigned char *out, size_t room, uint8
     return at;
 }
 
-/* Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only. Handles: channel, channel, channel. Its length, or 0 if it does not fit. */
+/* Log-in to server, on "windows.sessions" - the display's session door, which only the log-in is given (K279, chooser-session-2; its own door since k279-door-1): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On the machine's "windows" (refused, 5), on a session's door (refused, 1), or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only. Handles: channel, channel, channel. Its length, or 0 if it does not fit. */
 static inline size_t window_session_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed. Handles: channel. Its length, or 0 if it does not fit. */
+static inline size_t window_session_chooser_encode(unsigned char *out, size_t room, uint8_t kind)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, kind))
@@ -285,7 +294,7 @@ static inline size_t window_session_registered_encode(unsigned char *out, size_t
     return at;
 }
 
-/* Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already. Handles: none. Its length, or 0 if it does not fit. */
+/* Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live, 5 it came on the machine's "windows", not the session door. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_session_refused_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t why)
 {
     size_t at = 0;

@@ -158,11 +158,38 @@ fn hold_suspends() -> Option<Handle> {
 /// low, the serve loop holds it down and gives the pages back
 /// (`discard_pages`).
 fn cache_blocks() -> usize {
-    const LEAST: usize = (1 << 20) / BLOCK_SIZE;
     const MOST: usize = (1 << 30) / BLOCK_SIZE;
     let share = taaj::memory_limit(0) / 4 / BLOCK_SIZE as u64;
-    usize::try_from(share).unwrap_or(MOST).clamp(LEAST, MOST)
+    usize::try_from(share).unwrap_or(MOST).clamp(CACHE_LEAST, MOST)
 }
+
+/// Whether the machine has room for the cache to grow
+/// (`Cache::with_room`, fs-mount-mem-1): not while memory is short - the
+/// signal the serve loop gives the cache back on (`CacheKeep`). Past
+/// the least it is given (1 MiB), the cache then takes a slot of its own
+/// for each new block instead of a new page. Without it, an fs started
+/// again under a program that was swapping filled its cache with
+/// swapd's first writes - about 400 blocks a MiB - in the few ticks
+/// before the serve loop heard memory was short, down to the kernel's
+/// reserve; then it waited for memory, swapd waited for it, and memd
+/// ended the program (r2-test-1's hole B). Room if there is no signal
+/// to look at.
+fn room() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    /// The pressure handle: 0 until first asked; NONE if there is none.
+    static PRESSURE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const NONE: u64 = u64::MAX;
+    let mut pressure = PRESSURE.load(Relaxed);
+    if pressure == 0 {
+        pressure = taaj::memory_pressure().unwrap_or(NONE);
+        PRESSURE.store(pressure, Relaxed);
+    }
+    pressure == NONE || !matches!(taaj::poll(&[pressure]), Ok(Some(_)))
+}
+
+/// The least the cache is held to while memory is short, in blocks: as
+/// `cache_blocks`'s least, and the serve loop's CACHE_FLOOR.
+const CACHE_LEAST: usize = (1 << 20) / BLOCK_SIZE;
 
 /// The cache's hook for blocks it let go (`Cache::with_discard`): their
 /// pages given back to the machine (MEMORY_DISCARD), zeros when next
@@ -307,7 +334,7 @@ fn mount(disk: Handle, say: bool) -> Result<Mounted, NoVolume> {
     if taajfs::seal::holds_user_slots(&mut region) {
         return Ok(Mounted::Locked(region, sectors, discards));
     }
-    match DiskStore::mount(Cache::new(region, cache_blocks()).with_discard(discard_pages)) {
+    match DiskStore::mount(Cache::new(region, cache_blocks()).with_discard(discard_pages).with_room(CACHE_LEAST, room)) {
         Ok(store) => ready(store, sectors, discards, say).map(Mounted::Plain),
         Err(error @ (VolumeError::Device(_) | VolumeError::Corrupt(_) | VolumeError::Checksum(_))) => {
             Err(NoVolume::Unknown(format!("cannot use the TaajFS volume on the disk ({error})")))
@@ -342,7 +369,7 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
 /// The encrypted system disk, opened (by a log-in, or by the key kept),
 /// mounted and made ready.
 fn mount_unlocked(sealed: Sealed<DiskDevice, TaajCrypto>, sectors: u64, discards: Option<(u32, u32)>) -> Result<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>, NoVolume> {
-    match DiskStore::mount(Cache::new(sealed, cache_blocks()).with_discard(discard_pages)) {
+    match DiskStore::mount(Cache::new(sealed, cache_blocks()).with_discard(discard_pages).with_room(CACHE_LEAST, room)) {
         Ok(store) => ready(store, sectors, discards, true),
         Err(error) => Err(NoVolume::Unknown(format!("cannot use the TaajFS volume the log-in unlocked ({error})"))),
     }

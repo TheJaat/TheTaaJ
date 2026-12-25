@@ -186,3 +186,21 @@ From a watcher that holds, to power, after Event kind 5 (about to suspend): done
 |---|---|---|
 | 0 | (what it is) | u8 = 11 |
 
+## I2cHid (request 14)
+
+From a program on "power.watch" (i2c-hid-1, K220), passed on by init as Watch is: which HID-over-I2C devices (touchpads, touchscreens) the firmware describes. Answered on `answer` with I2cDevices, and the channel closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+
+Handles, in order: answer.
+
+## I2cDevices (a reply)
+
+I2cHid's answer: devices::i2c_hid::encode's bytes - a count, then each device's controller (PCI device and function, 0xFF 0xFF off PCI), flags (bit 0 a GPIO pin, bit 1 SSCN, bit 2 FMCN), address, speed in Hz, HID descriptor register, GPIO pin, the controller's SSCN and FMCN counts, and its path. A count of 0 where there are none, or no ACPI.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | devices | bytes |
+

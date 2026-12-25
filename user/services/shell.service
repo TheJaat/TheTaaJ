@@ -21,4 +21,8 @@ uses registry.give
 # given it), and useradd, passwd and userdel keep each user's slot on
 # files.slots.
 uses files.unlock files.slots
+# The display's session door (K279, k279-door-1): the log-in registers
+# each user's session there. Never passed on: an administrator's session
+# (Grant::Shell) is given every name but this one.
+uses windows.sessions
 priority interactive

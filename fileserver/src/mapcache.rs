@@ -34,6 +34,71 @@ pub const CACHE_MAX: u64 = 16 << 20;
 /// Most copies kept at once.
 pub const ENTRIES_MAX: usize = 64;
 
+/// How much more than it held at the start the service may hold of
+/// copies for MAP - its own, and those it gave out that someone still
+/// has: every copy is counted against the service that made it while
+/// it lives, wherever its handles went. So a program holding on to
+/// copies cannot make the service take more than this; past it, MAP is
+/// answered Busy, and the program reads the file itself, its own memory
+/// counted against it as before.
+pub const MAP_BUDGET: u64 = 32 << 20;
+/// What the service keeps free below its limit for everything else it
+/// does, whatever copies are out.
+pub const MAP_HEADROOM: u64 = 16 << 20;
+/// How much more programs' images may take (k212-images-2, K212):
+/// asked for with protocol::MAP_PROGRAM, by spawners (taaj::images), and
+/// held for as long as a program started from one runs (its pages are
+/// the service's). A desktop's long-running programs, each its own file,
+/// would otherwise fill MAP_BUDGET on their own, and every later start
+/// would read its file itself. Only images may use this room; they may
+/// use MAP_BUDGET too, as before. mmaps get no room of their own: the
+/// service cannot tell which of its copies someone still holds (the
+/// kernel tells no object's holders), so it cannot say how much of its
+/// count is images. Not memory taken from the machine either: a spawner
+/// refused reads the file into memory of its own, as much again for
+/// every spawner; shared, it is one copy.
+pub const PROGRAM_BUDGET: u64 = 32 << 20;
+
+/// The ceilings a service's own count may reach by making a copy (the
+/// service's `Maps`): for any MAP, and for a program's image - for a
+/// service holding `used` bytes at its start, under a limit of `limit`.
+pub fn ceilings(used: u64, limit: u64) -> (u64, u64) {
+    let top = limit.saturating_sub(MAP_HEADROOM);
+    let ceiling = used.saturating_add(MAP_BUDGET).min(top);
+    (ceiling, ceiling.saturating_add(PROGRAM_BUDGET).min(top))
+}
+
+/// One MAP of a whole file asked for in pieces (`pieces`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    /// Where in the file, and how many bytes to ask for.
+    pub offset: u64,
+    pub length: u64,
+    /// How many of them the file has, if it is still `size` bytes.
+    pub file_bytes: u64,
+}
+
+/// How a client asks for the whole of a file of `size` bytes, and one
+/// byte more, in MAPs of at most `most` bytes each (a multiple of
+/// protocol::MAP_ALIGN; k212-images-2, a program's image past one MAP):
+/// the pieces in order, each at a multiple of `most`. The one byte more
+/// is how a file grown since its size was learned shows: the last piece
+/// then answers more of the file's bytes than its `file_bytes`. None past
+/// `pieces_max` pieces, for a `most` of 0, or for a size that overflows.
+/// The last piece may be that one byte alone (`file_bytes` 0), when the
+/// size is a multiple of `most`.
+pub fn pieces(size: u64, most: u64, pieces_max: u64) -> Option<impl Iterator<Item = Piece>> {
+    let asked = size.checked_add(1)?;
+    if most == 0 || asked.div_ceil(most) > pieces_max {
+        return None;
+    }
+    Some((0..asked.div_ceil(most)).map(move |at| {
+        let offset = at * most;
+        let length = most.min(asked - offset);
+        Piece { offset, length, file_bytes: length.min(size - offset) }
+    }))
+}
+
 /// Which bytes of which file a copy is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Key {
@@ -255,5 +320,41 @@ mod tests {
         assert!(!cacheable(&alloc::format!(".clones/c/{REMOVED}/3"), 1), "a clone's (j114-rest-1)");
         assert!(cacheable(&alloc::format!("d/{REMOVED}/3"), 1), "a REMOVED only at a tree's root");
         assert!(under("a/b", "") && under("a/b", "a") && under("a/b", "a/b") && !under("ab", "a") && !under("a", "a/b"));
+    }
+
+    #[test]
+    fn a_program_has_room_of_its_own_and_both_stay_under_the_headroom() {
+        const M: u64 = 1 << 20;
+        // No limit: the budgets from what the service held at its start.
+        assert_eq!(ceilings(10 * M, u64::MAX), (10 * M + MAP_BUDGET, 10 * M + MAP_BUDGET + PROGRAM_BUDGET));
+        // A limit: both under it less the headroom, the program's no lower.
+        let limit = 10 * M + MAP_BUDGET + MAP_HEADROOM + 8 * M;
+        assert_eq!(ceilings(10 * M, limit), (10 * M + MAP_BUDGET, 10 * M + MAP_BUDGET + 8 * M));
+        assert_eq!(ceilings(10 * M, 20 * M), (4 * M, 4 * M), "both cut to the limit less the headroom");
+        assert_eq!(ceilings(10 * M, 8 * M), (0, 0), "a limit under the headroom: no room at all");
+        // Nothing overflows.
+        assert_eq!(ceilings(u64::MAX - M, u64::MAX), (u64::MAX - MAP_HEADROOM, u64::MAX - MAP_HEADROOM));
+    }
+
+    #[test]
+    fn a_whole_file_and_one_byte_more_in_pieces() {
+        let all = |size, most, max| pieces(size, most, max).map(|pieces| pieces.collect::<Vec<_>>());
+        let piece = |offset, length, file_bytes| Piece { offset, length, file_bytes };
+        assert_eq!(all(0, 4096, 4), Some(vec![piece(0, 1, 0)]), "an empty file: the one byte alone");
+        assert_eq!(all(100, 4096, 4), Some(vec![piece(0, 101, 100)]));
+        assert_eq!(all(4095, 4096, 1), Some(vec![piece(0, 4096, 4095)]), "the one byte more fits in one");
+        assert_eq!(all(4096, 4096, 1), None, "a whole piece and the one byte: two");
+        assert_eq!(all(4096, 4096, 2), Some(vec![piece(0, 4096, 4096), piece(4096, 1, 0)]));
+        assert_eq!(all(10000, 4096, 3), Some(vec![piece(0, 4096, 4096), piece(4096, 4096, 4096), piece(8192, 1809, 1808)]));
+        assert_eq!(all(10000, 4096, 2), None, "past the most pieces");
+        assert_eq!(all(10, 0, 4), None);
+        assert_eq!(all(u64::MAX, 4096, u64::MAX), None, "the byte more overflows");
+        // Every byte of the file in exactly one piece, the pieces in order.
+        for size in [1, 4095, 4096, 4097, 3 * 4096 - 1, 3 * 4096, 3 * 4096 + 1] {
+            let list = all(size, 4096, 8).unwrap();
+            assert_eq!(list.iter().map(|piece| piece.file_bytes).sum::<u64>(), size);
+            assert_eq!(list.iter().map(|piece| piece.length).sum::<u64>(), size + 1);
+            assert!(list.windows(2).all(|pair| pair[0].offset + pair[0].length == pair[1].offset && pair[0].length == 4096));
+        }
     }
 }

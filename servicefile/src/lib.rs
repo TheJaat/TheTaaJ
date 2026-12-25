@@ -125,6 +125,9 @@ pub const FACTS: &[&str] = &[
     "card2",
     // Virtio keyboards or pointers.
     "inputs",
+    // An I2C controller a laptop's touchpad may be on: Intel's Serial IO
+    // (i2c-hid-1, K220).
+    "i2c",
     // A PS/2 keyboard (the PC).
     "ps2",
     // A way to switch the machine off.

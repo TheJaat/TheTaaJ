@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -44,6 +44,8 @@ const _: () = assert!(power::ROUTE == protocols::power::OP_ROUTE);
 // PCI_PATH says no more than the protocol's bytes8 holds.
 const _: () = assert!(power::ROUTE_PATH == protocols::power::OP_ROUTE_PATH);
 const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
+// i2c-hid-1's I2cHid, sent on power.watch as Watch is.
+const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
 
 extern crate alloc;
 
@@ -164,6 +166,8 @@ struct SpeedFan {
 /// the batteries and AC adapters (battery-1), and the source last told
 /// to the kernel.
 struct Firmware {
+    /// The HID-over-I2C devices (i2c-hid-1, K220), for I2C_HID.
+    touchpads: alloc::vec::Vec<i2c_hid::Touchpad>,
     aml: aml::Interpreter,
     zones: alloc::vec::Vec<ZoneWatch>,
     /// The zones' fans, each once however many zones list it, and which
@@ -183,6 +187,15 @@ struct Firmware {
     /// The speed cap `_TPC` asks for (energy-cap-1): the lowest share
     /// of the processors' limits, in percent - 100 none.
     tstates_cap: u64,
+    /// The T-states' table for the kernel (tstates-apply-1): None with
+    /// no `_TSS`, or why there is none to hand over; the one last
+    /// handed over (or decided on), so each change is told once; and
+    /// whether the kernel holds a table - then it modulates the clock
+    /// to `_TPC`'s state itself, and `_TPC` is no longer part of the
+    /// speed cap (`apply_cap`).
+    tstates_table: Option<KernelTable>,
+    tstates_told: Option<Option<KernelTable>>,
+    tstates_taken: bool,
     /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
     /// none - so a change is told and said once (`apply_cap`).
     cap_told: u64,
@@ -193,6 +206,12 @@ struct Firmware {
     on_battery: Option<bool>,
     /// The batteries as last logged, so that a change is logged once.
     seen: alloc::vec::Vec<acpi_battery::Battery>,
+    /// Each battery's `_BTP` trip as last set, in its own units, 0
+    /// cleared (battery-trip-1, K17): set again only when the charge's
+    /// next step moves. `trip_off`: no `_BTP`, or it failed (said once) -
+    /// not tried again; the battery is then read every LOOK_TICKS only.
+    trips: alloc::vec::Vec<Option<u64>>,
+    trip_off: alloc::vec::Vec<bool>,
     looked: bool,
     /// The interpreter's host: the EC, if one answers (ec-1).
     machine: Machine,
@@ -446,7 +465,21 @@ impl Firmware {
                 None => {}
             }
         }
+        // K220 (i2c-hid-1): the touchpads and touchscreens on I2C, which
+        // only the namespace describes - found once, told to their
+        // driver when it asks (I2C_HID).
+        let (touchpads, problems) = i2c_hid::find(&mut aml, &mut machine);
+        for t in &touchpads {
+            let controller = t.pci.map_or(alloc::string::String::from("a controller not on PCI"), |(d, f)| alloc::format!("PCI 00:{d:02x}.{f}"));
+            let pin = t.gpio.map_or(alloc::string::String::from("no GPIO interrupt"), |p| alloc::format!("GPIO pin {p:#x}"));
+            let counts = if t.fast.is_some() || t.standard.is_some() { "the firmware's SCL counts" } else { "SCL counts from the clock" };
+            println!("[power] I2C-HID: {} at {:#x}, {} kHz, on {controller}; HID descriptor at {:#x}; {pin}; {counts}", t.path, t.address, t.speed / 1000, t.descriptor_register);
+        }
+        for problem in &problems {
+            println!("[power] I2C-HID: {problem}");
+        }
         Some(Firmware {
+            touchpads,
             aml,
             zones,
             fans: alloc::vec::Vec::new(),
@@ -456,11 +489,16 @@ impl Firmware {
             tstates_read: None,
             tstates_due: None,
             tstates_cap: 100,
+            tstates_table: None,
+            tstates_told: None,
+            tstates_taken: false,
             cap_told: 100,
             batteries,
             adapters,
             on_battery: None,
             seen: alloc::vec::Vec::new(),
+            trips: alloc::vec::Vec::new(),
+            trip_off: alloc::vec::Vec::new(),
             looked: false,
             machine,
             ec,
@@ -795,9 +833,12 @@ impl Firmware {
     /// The saver profile is still held for passive cooling as before
     /// (THERMAL_SLOW); the cap is on top of it, a finer ceiling.
     fn apply_cap(&mut self, system: Option<Handle>) {
+        self.apply_throttle(system);
         let zones = self.zones.iter().filter_map(|z| z.cap_said);
         let passive = zones.min();
-        let cap = passive.unwrap_or(100).min(self.tstates_cap).clamp(1, 100);
+        // `_TPC`'s share, unless the kernel modulates the clock to it.
+        let tpc = if self.tstates_taken { 100 } else { self.tstates_cap };
+        let cap = passive.unwrap_or(100).min(tpc).clamp(1, 100);
         if cap == self.cap_told {
             return;
         }
@@ -817,7 +858,7 @@ impl Firmware {
                 } else {
                     // Why: whichever asks for this cap (at least one
                     // does, as it is under 100) - or both alike.
-                    let why = match (passive == Some(cap), self.tstates_cap == cap) {
+                    let why = match (passive == Some(cap), tpc == cap) {
                         (true, true) => "passive cooling and the firmware's throttling limit",
                         (true, false) => "passive cooling",
                         _ => "the firmware's throttling limit (_TPC)",
@@ -832,6 +873,52 @@ impl Firmware {
                 println!("[power] thermal: the kernel did not take the CPU's speed cap of {cap} % ({error:?})");
                 self.cap_told = cap;
             }
+        }
+    }
+
+    /// The T-states handed to the kernel (tstates-apply-1, K157): the
+    /// table and `_TPC` (THROTTLE_STATES), which every CPU then applies
+    /// to its IA32_CLOCK_MODULATION - once per change of what was read
+    /// (a Notify 0x82's new `_TPC` is handed over again). Where there is
+    /// no table to hand over, or the kernel refuses it (no clock
+    /// modulation, a virtual machine), `_TPC` stays a speed cap
+    /// (energy-cap-1), as before; a table the kernel held is taken back
+    /// (an empty one: the full clock).
+    fn apply_throttle(&mut self, system: Option<Handle>) {
+        if self.tstates_told.as_ref() == Some(&self.tstates_table) {
+            return;
+        }
+        let Some(system) = system else { return };
+        self.tstates_told = Some(self.tstates_table.clone());
+        let table = match &self.tstates_table {
+            None => None,
+            Some(Err(why)) => {
+                println!("[power] T-states: not handed to the kernel - {why}; _TPC kept as the CPU's speed cap");
+                None
+            }
+            Some(Ok(t)) => Some(t),
+        };
+        let Some((table, limit)) = table else {
+            if self.tstates_taken {
+                self.tstates_taken = false;
+                if let Err(error) = taaj::throttle_states(system, &[], 0) {
+                    println!("[power] T-states: the kernel did not take its table back ({error:?})");
+                }
+            }
+            return;
+        };
+        let was = self.tstates_taken;
+        self.tstates_taken = false;
+        match taaj::throttle_states(system, table, *limit) {
+            Ok(n) => {
+                self.tstates_taken = true;
+                if !was {
+                    println!("[power] T-states: the kernel took {n} states for every CPU (clock modulation), _TPC {limit} in force - no longer a speed cap");
+                }
+            }
+            Err(taaj::Error::NotFound) => println!("[power] T-states: not handed over - the kernel cannot modulate this CPU's clock (not Intel's clock modulation, or a virtual machine); _TPC kept as the CPU's speed cap"),
+            Err(taaj::Error::AccessDenied) => println!("[power] T-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
+            Err(error) => println!("[power] T-states: the kernel refused them ({error:?}); _TPC kept as the CPU's speed cap"),
         }
     }
 
@@ -936,6 +1023,7 @@ impl Firmware {
                 println!("[power] AC adapter {path}: {what}");
             }
         }
+        self.set_trips(&read);
         let now = acpi_battery::on_battery(&online, &read);
         self.seen = read;
         if now.is_some() && now != self.on_battery {
@@ -973,6 +1061,45 @@ impl Firmware {
         }
         self.act_on_charge(&summary);
         self.summary = Some(summary);
+    }
+
+    /// Each battery asked to tell its next step (battery-trip-1, K17):
+    /// `_BTP` set to the remaining capacity where power's reading of it
+    /// next changes (acpi_battery::trip) - the firmware then notifies
+    /// (0x80) when the charge passes it, and the battery is read at once
+    /// (thermal-notify-1) instead of at the next look. Set only when it
+    /// moves; cleared (0) when there is no next step. A battery without
+    /// `_BTP` (it is optional) is left to the looks, quietly.
+    fn set_trips(&mut self, read: &[acpi_battery::Battery]) {
+        self.trips.resize(read.len(), None);
+        self.trip_off.resize(read.len(), false);
+        for (n, b) in read.iter().enumerate() {
+            if self.trip_off[n] {
+                continue;
+            }
+            let next = acpi_battery::trip(b);
+            let level = next.map_or(0, |mwh| acpi_battery::in_own_units(b, mwh));
+            if self.trips[n] == Some(level) || (self.trips[n].is_none() && level == 0) {
+                continue;
+            }
+            match acpi_battery::set_trip(&mut self.aml, &b.path, level, &mut self.machine) {
+                None => self.trip_off[n] = true,
+                Some(false) => {
+                    self.trip_off[n] = true;
+                    println!("[power] battery {}: its trip (_BTP) failed - read every {} s only", b.path, LOOK_TICKS / abi::TICKS_PER_SECOND);
+                }
+                Some(true) => {
+                    self.trips[n] = Some(level);
+                    match (next, b.full) {
+                        (Some(mwh), Some(full)) if full > 0 => {
+                            let unit = if b.mah_voltage.is_some() { "mAh" } else { "mWh" };
+                            println!("[power] battery {}: the firmware asked to notify at {level} {unit} (_BTP: the next step, {}%)", b.path, mwh * 100 / full);
+                        }
+                        _ => println!("[power] battery {}: its trip cleared (_BTP 0: no next step)", b.path),
+                    }
+                }
+            }
+        }
     }
 
     /// What `critical` says on this machine: the action, and what it
@@ -2198,9 +2325,10 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
 /// changed says nothing. `why`, when given, goes before it (the
 /// Notify's line).
 fn say_tstates(f: &mut Firmware, why: Option<&str>) {
-    let (text, cap) = tstates_text(f);
+    let (text, cap, table) = tstates_text(f);
     // Kept whether or not the text changed: `apply_cap` hands it over.
     f.tstates_cap = cap;
+    f.tstates_table = table;
     f.tstates_read = Some(taaj::ticks());
     if f.tstates_said.as_deref() == Some(text.as_str()) {
         return;
@@ -2214,20 +2342,28 @@ fn say_tstates(f: &mut Firmware, why: Option<&str>) {
     f.tstates_said = Some(text);
 }
 
-/// What `say_tstates` says, as lines; and the speed cap `_TPC` asks
-/// for (energy-cap-1) - the lowest of the processors', 100 none.
-fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
+/// What `say_tstates` says, as lines; the speed cap `_TPC` asks for
+/// (energy-cap-1) - the lowest of the processors', 100 none; and the
+/// table for the kernel (tstates-apply-1): one for every CPU, so only
+/// where every processor with a `_TSS` has the same one, read whole,
+/// coordinated by the hardware (a software `_TSD` domain needs one
+/// request per domain - a later step, as `_PSD`'s).
+fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelTable>) {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut with = 0;
     let mut cap = 100;
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
+    let mut tables: alloc::vec::Vec<KernelTable> = alloc::vec::Vec::new();
+    let mut unread = false;
+    let mut software = false;
     for path in &cpus {
         match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
                 with += 1;
                 cap = cap.min(states.cap_percent());
+                tables.push(acpi_pstate::throttle_table(&states));
                 if !said.contains(&states) {
                     let _ = writeln!(out, "[power] T-states of {path}: {}", acpi_pstate::describe_tstates(&states));
                     said.push(states);
@@ -2236,15 +2372,18 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
                     None => {}
                     Some(Ok(d)) if d.per_cpu() => {}
                     Some(Ok(d)) => {
+                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
                     }
                     Some(Err(why)) => {
+                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: {why}");
                     }
                 }
             }
             Some(Err(why)) => {
                 with += 1;
+                unread = true;
                 let _ = writeln!(out, "[power] T-states of {path}: could not be read ({why})");
             }
             None => {}
@@ -2253,8 +2392,29 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64) {
     if with > 0 && with < cpus.len() {
         let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
-    (out, cap)
+    (out, cap, kernel_tstates(&tables, unread, software))
 }
+
+/// The one table for every CPU (tstates-apply-1), from the processors'
+/// own: None without any `_TSS`; why not, where one could not be read,
+/// two differ, a domain is coordinated by software, or the first is
+/// not the kernel's to write.
+fn kernel_tstates(tables: &[KernelTable], unread: bool, software: bool) -> Option<KernelTable> {
+    let first = tables.first()?;
+    Some(if unread {
+        Err(alloc::string::String::from("a processor's T-states could not be read"))
+    } else if tables.iter().any(|t| t != first) {
+        Err(alloc::string::String::from("the processors' _TSS differ (one table per CPU is a later step)"))
+    } else if software {
+        Err(alloc::string::String::from("software-coordinated domains (_TSD) - a later step"))
+    } else {
+        first.clone()
+    })
+}
+
+/// A table for the kernel (abi::throttle's entries and the state in
+/// force), or why there is none (tstates-apply-1).
+type KernelTable = Result<(alloc::vec::Vec<u8>, u64), alloc::string::String>;
 
 fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
@@ -2622,6 +2782,16 @@ fn main() -> i64 {
                 // Gone already: forgotten (its handle was closed by tell).
                 watchers.0.pop();
             }
+            continue;
+        }
+        // I2C_HID (i2c-hid-1, K220): the touchpads' driver asks, through
+        // power.watch, what the firmware says is on its controllers - the
+        // answer on its channel, which is then closed.
+        if n == 1 && message[0] == power::I2C_HID && count == 1 {
+            let answer = firmware.as_ref().map_or_else(|| i2c_hid::encode(&[]), |f| i2c_hid::encode(&f.touchpads));
+            let told = taaj::send(handles[0], &answer, &[]).is_ok();
+            println!("[power] I2C-HID: asked - {} device(s) told{}", answer[0], if told { "" } else { " (the asker had gone)" });
+            let _ = taaj::close(handles[0]);
             continue;
         }
         if count > 0 {

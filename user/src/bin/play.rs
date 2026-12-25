@@ -13,7 +13,9 @@
 //! or after the samples; at most `MOOV_MOST`), that is read alone, and
 //! its first audio track's samples are read from where they lie, a run
 //! of them at a time, and decoded one by one (`aac::mp4`) - however big
-//! the file, only `moov` and `RUN_MOST` bytes of it are held. The edit
+//! the file, only `moov` and `RUN_MOST` bytes of it are held. A
+//! fragmented file's (k238-fmp4-1) samples after `moov`'s are found a
+//! `moof` at a time, each read alone as `moov` is. The edit
 //! list's encoder delay and padding (else iTunSMPB's) are trimmed. MP3 (the `mp3` crate, k238-3): MPEG-1, 2 and 2.5 Layer III,
 //! known by its frame sync or an ID3v2 tag before it (stepped over, as
 //! a tag before FLAC is), LAME's gapless delay and padding trimmed; a
@@ -567,72 +569,166 @@ fn play_mp4(card: &Audio, files: &taaj::files::Files, name: &str) -> Result<Mp4P
     let config = aac::config::read(track.specific).map_err(|why| State::Failed(why.describe()))?;
     let channels = aac::channels(config.channels_config);
     let rate = aac::tables::RATES.get(usize::from(config.rate_index)).copied().ok_or(State::Failed("a reserved sampling rate index"))?;
-    if track.samples == 0 {
+    if track.samples == 0 && track.fragmented.is_none() {
         return Err(State::Failed("an MP4 audio track with no samples"));
     }
     let kept = start_ogg(card, rate, channels).map_err(State::CardFailed)?;
-    let order = aac_to_wave_order(channels);
     // The encoder's delay and padding, as frames at the decoded rate:
     // `skip` first, then at most `keep` (m4a-2).
     let trim = track.trim(rate);
-    let (mut skip, keep) = (trim.skip, trim.keep.unwrap_or(u64::MAX));
-    let mut stream = aac::Stream::new();
-    let (mut decoded, mut out) = (Vec::new(), Vec::new());
-    let mut played = Mp4Played { frames: 0, rate, channels, damaged: 0, cut: false };
-    let mut any = false;
+    let mut out = Mp4Out {
+        card,
+        config,
+        stream: aac::Stream::new(),
+        order: aac_to_wave_order(channels),
+        kept,
+        skip: trim.skip,
+        keep: trim.keep.unwrap_or(u64::MAX),
+        decoded: Vec::new(),
+        bytes: Vec::new(),
+        played: Mp4Played { frames: 0, rate, channels, damaged: 0, cut: false },
+        any: false,
+    };
+    let mut going = true;
     for sample in track.samples() {
-        if played.frames >= keep {
+        if !out.sample(&mut at, length, sample)? {
+            going = false;
             break;
         }
-        let Ok((offset, size)) = sample else {
-            played.cut = true;
-            break;
-        };
-        decoded.clear();
-        let bytes = if size > SAMPLE_MOST {
-            Err(aac::Error::Malformed("an MP4 sample bigger than an AAC block can be"))
-        } else {
-            match at.sample(offset, size, length).map_err(failed)? {
-                Some(bytes) => stream.decode_raw(&config, bytes, &mut decoded),
-                None => {
-                    played.cut = true;
+    }
+    // A fragmented file's further samples: a moof at a time after moov,
+    // each read alone (at most MOOV_MOST), its samples played. A moof
+    // that cannot be read or makes no sense ends the playing - refused
+    // if nothing played yet, else said as the file cut short.
+    if track.fragmented.is_some() {
+        let mut from = offset + size;
+        let mut index = Vec::new();
+        while going {
+            let mut read_failed = None;
+            let place = aac::mp4::locate_moof(length, from, |offset, buffer| match at.read(offset, buffer) {
+                Ok(n) => Some(n),
+                Err(why) => {
+                    read_failed = Some(why);
+                    None
+                }
+            });
+            if let Some(why) = read_failed {
+                return Err(failed(why));
+            }
+            let (start, body, size) = match place {
+                Ok(Some(place)) => place,
+                Ok(None) => break,
+                Err(why) if !out.any => return Err(State::Failed(why.describe())),
+                Err(_) => {
+                    out.played.cut = true;
+                    break;
+                }
+            };
+            if size > MOOV_MOST {
+                return Err(State::Failed("an MP4 fragment whose index (moof) is bigger than 8 MiB"));
+            }
+            index.clear();
+            index.try_reserve_exact(size as usize).map_err(|_| State::Failed("not enough memory to hold an MP4 fragment's index (moof)"))?;
+            index.resize(size as usize, 0);
+            if at.read(body, &mut index).map_err(failed)? < index.len() {
+                out.played.cut = true;
+                break;
+            }
+            let fragment = match track.fragment(&index, start) {
+                Ok(fragment) => fragment,
+                Err(why) if !out.any => return Err(State::Failed(why.describe())),
+                Err(_) => {
+                    out.played.cut = true;
+                    break;
+                }
+            };
+            for sample in fragment {
+                if !out.sample(&mut at, length, sample)? {
+                    going = false;
                     break;
                 }
             }
-        };
-        match bytes {
-            Ok(()) => any = true,
-            Err(aac::Error::Unsupported(what)) if !any => return Err(State::Failed(what)),
-            Err(_) => {
-                played.damaged += 1;
-                decoded.clear();
-                decoded.resize(1024 * channels, 0);
-            }
-        }
-        for frame in decoded.chunks(channels) {
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            if played.frames >= keep {
-                break;
-            }
-            for &from in &order[..kept] {
-                out.extend_from_slice(&frame[from].to_le_bytes());
-            }
-            played.frames += 1;
-        }
-        let whole = out.len() - out.len() % SAMPLES_MAX;
-        if whole > 0 {
-            card.samples(&out[..whole]).map_err(State::CardFailed)?;
-            out.drain(..whole);
+            from = body + size;
         }
     }
-    card.samples(&out).map_err(State::CardFailed)?;
-    if !any {
+    out.card.samples(&out.bytes).map_err(State::CardFailed)?;
+    if !out.any {
         return Err(State::Failed("no AAC sample in it that decodes"));
     }
-    Ok(played)
+    Ok(out.played)
+}
+
+/// An MP4 file's samples being decoded and sent: the decoder, the trim
+/// left to do, and what has played.
+struct Mp4Out<'c> {
+    card: &'c Audio,
+    config: aac::config::Config,
+    stream: aac::Stream,
+    order: &'static [usize],
+    kept: usize,
+    skip: u64,
+    keep: u64,
+    decoded: Vec<i16>,
+    /// What is decoded and not yet sent.
+    bytes: Vec<u8>,
+    played: Mp4Played,
+    any: bool,
+}
+
+impl Mp4Out<'_> {
+    /// Plays one sample, read from the file where the tables say; false
+    /// when the playing ends there (the trim's end, or the file's).
+    fn sample(&mut self, at: &mut At, length: u64, sample: Result<(u64, u32), aac::Error>) -> Result<bool, State> {
+        let failed = |why: taaj::files::FileError| State::Failed(why.describe());
+        if self.played.frames >= self.keep {
+            return Ok(false);
+        }
+        let Ok((offset, size)) = sample else {
+            self.played.cut = true;
+            return Ok(false);
+        };
+        let channels = self.played.channels;
+        self.decoded.clear();
+        let decoded = if size > SAMPLE_MOST {
+            Err(aac::Error::Malformed("an MP4 sample bigger than an AAC block can be"))
+        } else {
+            match at.sample(offset, size, length).map_err(failed)? {
+                Some(bytes) => self.stream.decode_raw(&self.config, bytes, &mut self.decoded),
+                None => {
+                    self.played.cut = true;
+                    return Ok(false);
+                }
+            }
+        };
+        match decoded {
+            Ok(()) => self.any = true,
+            Err(aac::Error::Unsupported(what)) if !self.any => return Err(State::Failed(what)),
+            Err(_) => {
+                self.played.damaged += 1;
+                self.decoded.clear();
+                self.decoded.resize(1024 * channels, 0);
+            }
+        }
+        for frame in self.decoded.chunks(channels) {
+            if self.skip > 0 {
+                self.skip -= 1;
+                continue;
+            }
+            if self.played.frames >= self.keep {
+                break;
+            }
+            for &from in &self.order[..self.kept] {
+                self.bytes.extend_from_slice(&frame[from].to_le_bytes());
+            }
+            self.played.frames += 1;
+        }
+        let whole = self.bytes.len() - self.bytes.len() % SAMPLES_MAX;
+        if whole > 0 {
+            self.card.samples(&self.bytes[..whole]).map_err(State::CardFailed)?;
+            self.bytes.drain(..whole);
+        }
+        Ok(true)
+    }
 }
 
 /// An Ogg Vorbis file being played (k238-3).
