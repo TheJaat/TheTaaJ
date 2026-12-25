@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timeb.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -885,6 +886,23 @@ char *asctime(const struct tm *t)
 char *ctime(const time_t *when)
 {
     return asctime(localtime(when));
+}
+
+
+/* ---- ftime (sys/timeb.h) ---- */
+
+/* The time of day to the millisecond, cut (not rounded) from
+ * clock_gettime's nanoseconds, so it never runs ahead of time(). No
+ * zone: glibc's gives 0 and 0 too - localtime is the way to it. */
+int ftime(struct timeb *tp)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    tp->time = now.tv_sec;
+    tp->millitm = (unsigned short)(now.tv_nsec / 1000000);
+    tp->timezone = 0;
+    tp->dstflag = 0;
+    return 0;
 }
 
 
