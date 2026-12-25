@@ -18,7 +18,9 @@
  * taaj_window_present, taaj_window_until_frame and
  * taaj_window_frame_stats (and _reset) beside taaj_window_event, which
  * counts each frame's answer in the same pacing state
- * (window-frames-2).
+ * (window-frames-2). The clipboard's calls are the same: answer a COPY,
+ * or read a PASTE, from the thread that took the event, or under that
+ * lock.
  *
  * Reviewed by MaK-WSL (mailbox 272/364) before it was written. */
 #ifndef _TAAJ_WINDOW_H
@@ -34,6 +36,7 @@ extern "C" {
 #define TAAJ_WINDOW_SIZE_MAX 2048 /* gui::protocol::SIZE_MAX, each side */
 #define TAAJ_WINDOW_TITLE_MAX 32  /* gui::protocol::TITLE_MAX, bytes */
 #define TAAJ_WINDOW_KEY_MAX 32    /* the most bytes one KEY event carries here */
+#define TAAJ_WINDOW_CLIPBOARD_MAX 65536 /* gui::protocol::CLIPBOARD_MAX, bytes of text */
 
 typedef struct taaj_window taaj_window;
 
@@ -129,9 +132,9 @@ void taaj_window_pace_by_tick(taaj_window *window, int on);
 /* Cut as taaj_window_open's title is. */
 void taaj_window_set_title(taaj_window *window, const char *title);
 
-/* What the display says (gui::protocol::Event). Kinds not listed - copy,
- * paste, the chooser's, the terminal's own - come as TAAJ_WINDOW_OTHER,
- * to be skipped: a later display may say more than this library knows. */
+/* What the display says (gui::protocol::Event). Kinds not listed - the
+ * chooser's, the terminal's own - come as TAAJ_WINDOW_OTHER, to be
+ * skipped: a later display may say more than this library knows. */
 enum taaj_window_kind {
     TAAJ_WINDOW_OTHER = 0,
     TAAJ_WINDOW_KEY,      /* u.key.bytes, u.key.length: what a terminal sends ("a", "\r", "\x1b[A") */
@@ -147,6 +150,14 @@ enum taaj_window_kind {
     TAAJ_WINDOW_READER,   /* u.on: the screen reader */
     TAAJ_WINDOW_SHOWN,    /* u.shown: a frame's answer (taaj_window_present) - already counted by the
                            * library's pacing; for a program that measures its own frames */
+    /* The clipboard (K120, clipboard-libc-1) - see "Copy and paste" below. */
+    TAAJ_WINDOW_COPY,     /* the user pressed Ctrl+Shift+C: answer with taaj_window_clipboard_offer,
+                           * or not at all if nothing is selected */
+    TAAJ_WINDOW_CUT,      /* Ctrl+Shift+X: as COPY, and the program takes what it offered out of its text */
+    TAAJ_WINDOW_PASTE,    /* u.paste.length: Ctrl+Shift+V (or text dropped on the window) - read it
+                           * with taaj_window_clipboard_read */
+    /* After the clipboard's three (13-15, clipboard-libc-1, whose numbers
+     * gui's libc backend writes out): k229-compose-1's, 16. */
     TAAJ_WINDOW_BUFFERED, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
 };
 
@@ -181,6 +192,8 @@ struct taaj_window_event {
          * flushed to the screen (or answered, if not shown) - halves, so
          * the event keeps its layout: TAAJ_WINDOW_SHOWN_NS(e) joins them. */
         struct { uint32_t serial, refresh_ns, time_low, time_high; uint8_t outcome; } shown;
+        /* length: the bytes of text pasted, 0 to TAAJ_WINDOW_CLIPBOARD_MAX. */
+        struct { uint32_t length; } paste;
     } u;
 };
 
@@ -204,6 +217,37 @@ int taaj_window_wait(taaj_window *window, int timeout_ms);
  * character's edge. Every byte of `u` is set, 0 where the kind does not
  * use it. */
 int taaj_window_event(taaj_window *window, struct taaj_window_event *event);
+
+/* Copy and paste (K120; clipboard-libc-1, for libtaajui): the display
+ * holds the clipboard, and text moves only on the user's keys. A
+ * program can neither fill it nor read it on its own: it is asked
+ * (TAAJ_WINDOW_COPY, TAAJ_WINDOW_CUT) for what is selected, and handed
+ * (TAAJ_WINDOW_PASTE) what was copied. The text travels in memory of
+ * its own, never in messages, so it may be as long as
+ * TAAJ_WINDOW_CLIPBOARD_MAX. It is bytes - UTF-8 text by agreement,
+ * not checked: the display has one kind, plain text. */
+
+/* The one kind of what is offered; NULL and "text/plain" mean it too. */
+#define TAAJ_WINDOW_TEXT "text/plain;charset=utf-8"
+
+/* Answers the last TAAJ_WINDOW_COPY or TAAJ_WINDOW_CUT: `data`, `size`
+ * bytes of `kind` (NULL, "text/plain" or TAAJ_WINDOW_TEXT), is what is
+ * selected - 0 bytes is an empty selection, which pastes as empty. Over
+ * TAAJ_WINDOW_CLIPBOARD_MAX it is cut to fit, at a character's edge.
+ * Once per event: the display keeps only an answer to the copy it just
+ * asked for. The bytes offered (0 to TAAJ_WINDOW_CLIPBOARD_MAX), or -1:
+ * EINVAL (no COPY or CUT taken since the last answer - nothing asked;
+ * another kind; `data` NULL with `size` over 0; a NULL window), ENOMEM,
+ * EPIPE, EIO. The data is copied: the caller may free it at once. */
+int taaj_window_clipboard_offer(taaj_window *window, const char *kind, const void *data, size_t size);
+
+/* The text of the last TAAJ_WINDOW_PASTE, into `out`: its first
+ * min(u.paste.length, size) bytes - no 0 added. Once: the memory it
+ * came in is freed (as it is by the next paste, or the window's close).
+ * The bytes copied, or -1: ENOENT (no paste taken, or read already),
+ * EINVAL (`out` NULL with `size` over 0, a NULL window). A paste that
+ * cannot be read gives 0 bytes, as Rust's Window::pasted does. */
+int taaj_window_clipboard_read(taaj_window *window, void *out, size_t size);
 
 #ifdef __cplusplus
 }

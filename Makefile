@@ -5098,6 +5098,23 @@ else
 	@echo "FAIL: cwindow needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# clipboard64-test (clipboard-libc-1): copy and paste from C - libc's
+# taaj/window.h through clipcheck (libc/programs/clipcheck.c, built for
+# this test alone): an empty clipboard pasted, an empty cut, 70000 bytes
+# cut to the clipboard's 65535 at a character's edge, text from one
+# window to another, then to the terminal's shell (clipboard-test.sh).
+CLIPBOARD64_LOG = $(BUILD_DIR)/clipboard64.log
+.PHONY: clipboard64-test
+clipboard64-test: iso64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/clipcheck.c -o $(C_BIN)/clipcheck.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/clipcheck.o $(LIBC_A) -o $(C_BIN)/clipcheck
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/clipboard-test.sh $(ISO64_IMG) $(CLIPBOARD64_LOG).disk $(CLIPBOARD64_LOG) $(C_BIN)/clipcheck
+	@echo "clipboard64-test passed"
+else
+	@echo "FAIL: clipcheck needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
 longnames64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -8534,6 +8551,7 @@ TEST64_PARTS = \
 	aarch64-git-ssh-test \
 	paths-check \
 	cwindow64-test \
+	clipboard64-test \
 	netsurf64-test \
 	netsurf-window64-test \
 	netsurf-web64-test \

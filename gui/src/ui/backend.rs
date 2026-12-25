@@ -37,7 +37,16 @@ pub enum RawEvent {
     Redraw,
     Contrast(bool),
     Light(bool),
-    /// Something this library does not use (copy, paste, the reader).
+    /// Ctrl+Shift+C (k275-capi-2): the display asks for what is
+    /// selected - answered with `Backend::offer`, once, or not at all.
+    Copy,
+    /// Ctrl+Shift+X: as Copy, and what was offered is taken out.
+    Cut,
+    /// Ctrl+Shift+V, or text dropped on the window: the text, read from
+    /// libc at once (its memory is freed by the read; a paste is read
+    /// once), at most CLIPBOARD_MAX bytes.
+    Paste(Vec<u8>),
+    /// Something this library does not use (the reader, frames' answers).
     Other,
     Gone,
 }
@@ -87,6 +96,12 @@ mod libc_windows {
         width: u32,
         height: u32,
     }
+    /// u.paste (clipboard-libc-1).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Paste {
+        length: u32,
+    }
     /// struct taaj_window_event's union (libc/include/taaj/window.h).
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -97,6 +112,7 @@ mod libc_windows {
         wheel: Wheel,
         resize: Size,
         on: c_int,
+        paste: Paste,
     }
     #[repr(C)]
     struct WindowEvent {
@@ -123,6 +139,13 @@ mod libc_windows {
     const _: () = assert!(core::mem::offset_of!(WindowEvent, u) == 4);
 
     const CLOCK_MONOTONIC: c_int = 1;
+    /// TAAJ_WINDOW_COPY, _CUT, _PASTE (clipboard-libc-1: after SHOWN, 12).
+    const KIND_COPY: c_int = 13;
+    const KIND_CUT: c_int = 14;
+    const KIND_PASTE: c_int = 15;
+    /// TAAJ_WINDOW_CLIPBOARD_MAX: a paste's length is never more (libc
+    /// says so); a bigger one is read only this far.
+    const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
 
     extern "C" {
         fn taaj_window_open(title: *const c_char, width: u32, height: u32) -> *mut c_void;
@@ -134,6 +157,8 @@ mod libc_windows {
         fn taaj_window_set_title(window: *mut c_void, title: *const c_char);
         fn taaj_window_wait(window: *mut c_void, timeout_ms: c_int) -> c_int;
         fn taaj_window_event(window: *mut c_void, event: *mut WindowEvent) -> c_int;
+        fn taaj_window_clipboard_offer(window: *mut c_void, kind: *const c_char, data: *const c_void, size: usize) -> c_int;
+        fn taaj_window_clipboard_read(window: *mut c_void, out: *mut c_void, size: usize) -> c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
     }
 
@@ -274,9 +299,35 @@ mod libc_windows {
                     8 => RawEvent::Redraw,
                     9 => RawEvent::Contrast(event.u.on != 0),
                     10 => RawEvent::Light(event.u.on != 0),
+                    KIND_COPY => RawEvent::Copy,
+                    KIND_CUT => RawEvent::Cut,
+                    KIND_PASTE => {
+                        let length = (event.u.paste.length as usize).min(CLIPBOARD_MAX);
+                        let mut text = alloc::vec![0u8; length];
+                        // Safety: a handle of ours and `length` bytes to fill.
+                        let read = taaj_window_clipboard_read(window, text.as_mut_ptr().cast(), length);
+                        // Unreadable (libc says ENOENT or EIO): an empty
+                        // paste, as Rust's Window::pasted gives.
+                        text.truncate(usize::try_from(read).unwrap_or(0));
+                        RawEvent::Paste(text)
+                    }
                     _ => RawEvent::Other,
                 }
             }
+        }
+
+        /// What is selected, to the display, answering the last Copy or
+        /// Cut: the bytes it took (cut at a character's edge to
+        /// CLIPBOARD_MAX by libc), or None if it did not.
+        pub fn offer(&mut self, id: usize, text: &[u8]) -> Option<usize> {
+            let window = self.window(id);
+            if window.is_null() {
+                return None;
+            }
+            // Safety: a handle of ours, `text.len()` bytes; NULL kind is
+            // plain text. libc copies them before it returns.
+            let offered = unsafe { taaj_window_clipboard_offer(window, core::ptr::null(), text.as_ptr().cast(), text.len()) };
+            usize::try_from(offered).ok()
         }
 
         pub fn now_ms(&self) -> u64 {
@@ -319,6 +370,10 @@ pub mod memory {
         pub refuse: bool,
         /// Waits that ran out, for the tests' sake.
         pub timeouts: usize,
+        /// What each window offered the clipboard, in order.
+        pub offers: Vec<(usize, Vec<u8>)>,
+        /// The display takes no offer (it has gone).
+        pub refuse_offers: bool,
     }
 
     impl Backend {
@@ -393,5 +448,21 @@ pub mod memory {
         pub fn now_ms(&self) -> u64 {
             self.now
         }
+
+        /// As libc: cut at a character's edge to CLIPBOARD_MAX.
+        pub fn offer(&mut self, id: usize, text: &[u8]) -> Option<usize> {
+            if self.refuse_offers || !self.windows.get(id).is_some_and(|w| w.open) {
+                return None;
+            }
+            let mut length = text.len().min(CLIPBOARD_MAX);
+            while length < text.len() && length > 0 && text[length] & 0xC0 == 0x80 {
+                length -= 1;
+            }
+            self.offers.push((id, text[..length].to_vec()));
+            Some(length)
+        }
     }
+
+    /// gui::protocol::CLIPBOARD_MAX, as libc's TAAJ_WINDOW_CLIPBOARD_MAX.
+    pub const CLIPBOARD_MAX: usize = crate::protocol::CLIPBOARD_MAX as usize;
 }

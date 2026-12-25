@@ -9,9 +9,17 @@
    moves to its text. Ctrl+S says every note's title; Escape or the close
    box ends it. A timer says, every two seconds, when the notes changed.
 
+   Copy and paste (k275-capi-2): in the title field and the text, the
+   widgets' own (Shift with the arrows or Ctrl+A to select, then
+   Ctrl+Shift+C, X or V). With the list's focus, Ctrl+Shift+C copies the
+   selected note's text, Ctrl+Shift+X cuts the note (copies it and deletes
+   it), and Ctrl+Shift+V makes a new note of what is pasted - through the
+   window's COPY, CUT and PASTE handlers.
+
    Everything it does is said as "[notes] ..." lines in the system log
-   (syslog), which the boot test reads. The notes live in memory: files are a later
-   step (the chooser, K279, is not in taaj/ui.h yet). */
+   (syslog), which the boot test reads. The notes live in memory: files
+   wait for the chooser in taaj/ui.h, which needs taaj/window.h to pass the
+   chooser's answer on (k275-capi-2's journal, "Not done"). */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -270,6 +278,49 @@ static void on_key(taaj_ui_widget *widget, const struct taaj_ui_event *event, vo
     }
 }
 
+/* Ctrl+Shift+C or X with the list's focus (the entry and the text answer
+   by themselves): the selected note's text, to the display. A cut then
+   deletes the note - only once the display has the text. */
+static void on_copy(taaj_ui_widget *widget, const struct taaj_ui_event *event, void *data) {
+    (void)data;
+    if (current < 0)
+        return; /* nothing selected: no answer */
+    int cut = event->signal == TAAJ_UI_SIGNAL_CUT;
+    int offered = taaj_ui_clipboard_offer_text(widget, notes[current].body);
+    if (offered < 0) {
+        say("could not copy note %d: %s", current + 1, taaj_ui_strerror(offered));
+        return;
+    }
+    say("%s note %d: %d bytes", cut ? "cut" : "copied", current + 1, offered);
+    if (cut)
+        on_delete(widget, event, NULL);
+}
+
+/* Ctrl+Shift+V with the list's focus: a new note of the text. */
+static void on_paste(taaj_ui_widget *widget, const struct taaj_ui_event *event, void *data) {
+    (void)event;
+    (void)data;
+    int length = taaj_ui_clipboard_paste_text(widget, NULL, 0);
+    must(length, "the paste's length");
+    char *body = malloc((size_t)length + 1);
+    if (body == NULL) {
+        syslog(LOG_ERR, "FAILED: out of memory");
+        exit(1);
+    }
+    must(taaj_ui_clipboard_paste_text(widget, body, (size_t)length + 1), "the paste");
+    char name[TITLE_MAX + 1];
+    snprintf(name, sizeof name, "Pasted %d", count + 1);
+    int row = add(name, body);
+    free(body);
+    if (row < 0) {
+        say("no room for the paste");
+        return;
+    }
+    must(taaj_ui_list_select(list, row), "the pasted row");
+    show(row);
+    say("pasted %d bytes as note %d", length, row + 1);
+}
+
 static int on_timer(void *data) {
     (void)data;
     if (changed) {
@@ -343,6 +394,9 @@ int main(void) {
     must(taaj_ui_signal_connect(sketch, TAAJ_UI_SIGNAL_POINTER, on_pointer, NULL), "pointer");
     must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_KEY, on_key, NULL), "key");
     must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_DESTROY, on_window_gone, NULL), "destroy");
+    must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_COPY, on_copy, NULL), "copy");
+    must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_CUT, on_copy, NULL), "cut");
+    must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_PASTE, on_paste, NULL), "paste");
     must(taaj_ui_timer_add(app, 2000, on_timer, NULL), "the timer");
 
     add("Welcome", "Notes, in C on libtaajui.\nType here.");

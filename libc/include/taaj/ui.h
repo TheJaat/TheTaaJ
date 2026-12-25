@@ -79,7 +79,7 @@ extern "C" {
  * is taken away or changed, MINOR when something is added. The library
  * says its own with taaj_ui_version(). */
 #define TAAJ_UI_VERSION_MAJOR 1
-#define TAAJ_UI_VERSION_MINOR 0
+#define TAAJ_UI_VERSION_MINOR 1 /* 1.1: copy and paste (k275-capi-2) */
 
 typedef struct taaj_ui_app taaj_ui_app;
 typedef struct taaj_ui_widget taaj_ui_widget;
@@ -92,6 +92,7 @@ typedef struct taaj_ui_canvas taaj_ui_canvas;
 #define TAAJ_UI_EBUSY (-4)     /* in a container already; an app already; a call in progress */
 #define TAAJ_UI_ENOWINDOW (-5) /* the display did not open the window (no "windows") */
 #define TAAJ_UI_ERANGE (-6)    /* an index past the end, or more than a limit */
+#define TAAJ_UI_ENONE (-7)     /* nothing to answer: no copy asked, or no paste being handled (1.1) */
 
 #define TAAJ_UI_TEXT_MAX 65536 /* bytes of one string given, the 0 not counted */
 #define TAAJ_UI_ITEMS_MAX 4096 /* rows of a list */
@@ -136,6 +137,10 @@ enum taaj_ui_signal {
     TAAJ_UI_SIGNAL_KEY = 8,      /* drawing area with the focus; a window: a key nothing took */
     TAAJ_UI_SIGNAL_CLOSE = 9,    /* window: the close box - the handler decides */
     TAAJ_UI_SIGNAL_DESTROY = 10, /* any: destroyed (the handle is already stale) - free user_data */
+    /* Window only, 1.1 - see "Copy and paste" below: */
+    TAAJ_UI_SIGNAL_COPY = 11,    /* Ctrl+Shift+C, no entry or text view focused: answer, or not */
+    TAAJ_UI_SIGNAL_CUT = 12,     /* Ctrl+Shift+X, the same; the program takes the text out itself */
+    TAAJ_UI_SIGNAL_PASTE = 13,   /* Ctrl+Shift+V or a drop, no entry or text view focused: read it */
 };
 
 /* Special keys, in event->key (else a Unicode character). */
@@ -264,10 +269,49 @@ int taaj_ui_list_select(taaj_ui_widget *list, int index);
 int taaj_ui_list_get(taaj_ui_widget *list, int index, char *buffer, size_t size);
 
 /* Lines of text to edit: the arrows, Home, End, Page Up and Down,
- * Enter, Backspace, Delete; the wheel scrolls. Tab moves the focus. */
+ * Enter, Backspace, Delete; the wheel scrolls. Tab moves the focus.
+ * Shift with a move selects, Ctrl+A selects everything (1.1); typing
+ * replaces the selection. An entry selects the same way. */
 taaj_ui_widget *taaj_ui_text_new(taaj_ui_app *app);
 int taaj_ui_text_set_text(taaj_ui_widget *text, const char *utf8);
 int taaj_ui_text_get_text(taaj_ui_widget *text, char *buffer, size_t size);
+
+/* ---- Copy and paste (1.1, k275-capi-2) ------------------------------------
+ *
+ * The display holds the clipboard, and text moves only on the user's
+ * keys (taaj/window.h's rule): a program can neither fill it nor read it
+ * when it likes. Ctrl+Shift+C, X and V go to the window with the focus:
+ *
+ * - An entry or a text view with the focus answers by itself: a copy
+ *   hands the display its selection (nothing selected: no answer, and
+ *   the paste after it gives what was copied before); a cut does the
+ *   same and takes the selection out (TAAJ_UI_SIGNAL_CHANGED); a paste
+ *   puts the text in at the cursor, over the selection (an entry takes
+ *   one line: a line end or a tab is a space, other control characters
+ *   are left out; the entry's max and TAAJ_UI_TEXT_MAX are kept).
+ * - Any other focus (a list, a button, a drawing area, none): the
+ *   window's TAAJ_UI_SIGNAL_COPY, _CUT or _PASTE handlers are called -
+ *   connect them to the window. A copy or cut is answered with
+ *   taaj_ui_clipboard_offer_text from inside a COPY or CUT handler,
+ *   once (or not at all: nothing selected); a paste is read with
+ *   taaj_ui_clipboard_paste_text from inside a PASTE handler, by every
+ *   handler of it. After the handlers both are over: an offer or a read
+ *   then is TAAJ_UI_ENONE - there is no "read the clipboard now". */
+
+/* Answers the copy or cut being handled with `utf8` (a string ended by
+ * 0, at most TAAJ_UI_TEXT_MAX bytes; the empty string is an empty
+ * selection). The bytes the display took - all of it, or cut at a
+ * character's edge to 65536 - or TAAJ_UI_ENONE (not in a COPY or CUT
+ * handler, or answered already), TAAJ_UI_ENOWINDOW (the display did not
+ * take it: it has gone - the ask stays open, so it may be tried again),
+ * TAAJ_UI_EKIND (not a window), TAAJ_UI_EINVAL, TAAJ_UI_ESTALE,
+ * TAAJ_UI_ERANGE. The text is copied: free it when the call returns. */
+int taaj_ui_clipboard_offer_text(taaj_ui_widget *window, const char *utf8);
+/* The paste being handled, snprintf's way (NULL and 0 ask its length):
+ * UTF-8 - a broken byte read as U+FFFD (three bytes: so a paste of 65536
+ * broken bytes reads longer), a 0 byte left out. TAAJ_UI_ENONE outside a
+ * PASTE handler. */
+int taaj_ui_clipboard_paste_text(taaj_ui_widget *window, char *buffer, size_t size);
 
 /* ---- A drawing area and its canvas ---------------------------------------- */
 

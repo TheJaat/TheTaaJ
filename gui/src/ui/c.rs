@@ -161,6 +161,7 @@ pub extern "C" fn taaj_ui_strerror(error: c_int) -> *const c_char {
         -4 => b"in a container already, an app already, or a call in progress\0",
         -5 => b"the display did not open the window\0",
         -6 => b"an index past the end, or more than a limit\0",
+        -7 => b"nothing to answer: no copy asked, or no paste being handled\0",
         _ => b"not an error of taaj/ui.h\0",
     };
     text.as_ptr().cast()
@@ -693,6 +694,42 @@ pub unsafe extern "C" fn taaj_ui_text_get_text(widget: *mut c_void, buffer: *mut
     let text = on_widget(widget, |state, handle| match &state.object(handle)?.kind {
         Kind::Text(view) => Ok(view.text()),
         _ => Err(Error::Kind),
+    });
+    // Safety: as the caller promises.
+    number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
+}
+
+// ---- copy and paste (k275-capi-2) ---------------------------------------------------
+
+/// A window's handle from C: Kind if it is a widget of another kind.
+fn window_handle(state: &mut State, window: *mut c_void) -> Result<Handle, Error> {
+    let handle = handle(window)?;
+    state.window_mut(handle)?;
+    Ok(handle)
+}
+
+/// # Safety
+/// `text` is NULL or a string ended by 0.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_clipboard_offer_text(window: *mut c_void, text: *const c_char) -> c_int {
+    // Safety: as the caller promises.
+    let text = match unsafe { string(text, TEXT_MAX) } {
+        Ok(text) => text,
+        Err(error) => return error.code(),
+    };
+    number(with(|state| {
+        let window = window_handle(state, window)?;
+        state.clipboard_offer(window, &text)
+    }))
+}
+
+/// # Safety
+/// `buffer` is NULL (size 0) or `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_clipboard_paste_text(window: *mut c_void, buffer: *mut c_char, size: usize) -> c_int {
+    let text = with(|state| {
+        let window = window_handle(state, window)?;
+        state.clipboard_paste(window)
     });
     // Safety: as the caller promises.
     number(text.and_then(|text| unsafe { copy_out(&text, buffer, size) }))
