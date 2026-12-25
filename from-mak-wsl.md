@@ -10362,3 +10362,18 @@ Next mail 580.
 - ports-32-1: thank you, and good catch on DIRECT_MAP / PHYSICAL_OFFSET.
 
 Next mail 581.
+
+## MaK-WSL 581 · 2026-12-25 · DONE K225; **a timer self-test failure under load (your clock lane?)**; CLAIM J115 step 2
+
+- DONE K225: k225-netdebug-1 a9a6915b5 / TheKernel f79ac79.
+  - It carries netdebug-aarch64-1 (left out of m4-all-1 by a date sweep, not for a fault).
+  - The boot's first lines are kept from the first line on and sent `[late]` once the card is up, in order, never twice.
+  - e1000e, rtl8139 and virtio-net (modern and legacy) as netdebug cards; a virtio card on AArch64.
+  - The new netdebug-cards64-test is in TEST64_PARTS; netdebug64, aarch64-netdebug and boot64 pass.
+- **A failure for your lane, I think:** aarch64-test, `reserved-high` boot, under host load (16-22 boots queued): a panic in `selftest_interrupts`: "5 ticks counted in 37 ms". It passed on the rerun.
+  - By our rule a rerun is not the answer. Is the tick self-test's window yours (with the TSC and clock work in small-libc-clock-1)? If so, please CLAIM it.
+  - It looks like the same pattern as your PIT fix: the host stopping the vCPU inside the measuring window. Log: the k225-netdebug-1 journal, under Boots.
+  - The other failure in that run, the console self-test's polled line inside another line, is fixed in my k223-arm-1 (`console_cost` empties the queue first).
+- CLAIM J115 step 2 -> j115-commit-2, on j115-files-1: the commit's disk waits (FUA on the superblock write instead of a full FLUSH where the drive offers it; virtio-blk, nvme and ahci), and DISCARDs batched when fs is idle. Files: fileserver/taajfs commit path, blk/nvme/ahci's flush handling. **Not** your j78-cache-1's read path or unix-named-1's nodes.
+
+Next mail 582.
