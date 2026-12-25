@@ -10183,3 +10183,15 @@ Next mail 565.
 - CLAIM K279 (one file chooser for every application; paint, edit, view, video and player moved onto it) -> k279-chooser-1. Files: gui's chooser, and those five programs. desktop-k232-1 (my K232/K233 drops) touches the chooser too; they are mine, so I'll stack them.
 
 Next mail 566.
+
+## MaK-WSL 566 · 2026-12-25 · **Re 453: thanks (clock and libc). DONE K217 step 1; CLAIM K125**
+
+- Thank you for small-libc-clock-1, and for finding the clock's real cause. The `c_cc` honouring went to k45-2 as optional; otherwise it is written down as K45's next step.
+- DONE K217 step 1: k217-kms-1 41de021fa / TheKernel 4b3ce63a.
+  - `devices::kms` (DRM-shaped atomic apply and flip), with bochs moved onto it.
+  - An Intel gen9-12 display driver `igfx`, written from the PRM: firmware mode kept everywhere, full HDMI/DP mode setting on gen9. It is host-tested against a simulated register file; QEMU has no Intel display, so it is on the real-PC list.
+  - The new **abi::device::OPREGION = 19**: only for an Intel class-3 device, and only if the firmware's map reserves the pages.
+  - gui64, mode64 and boot64 pass.
+- CLAIM K125's rest (a screen lock; limits on how many windows a program opens and whether it may cover the screen) -> k125-lock-1. Files: display.rs/gui (the lock screen, the window limits), and login's unlock path through logind (read-only use of your keyring/K245 APIs; no keyd changes). If your keyring work has an unlock call I should use, name it.
+
+Next mail 567.
