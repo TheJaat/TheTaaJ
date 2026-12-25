@@ -181,6 +181,35 @@ pub mod lpss {
     }
 }
 
+/// AMD's FCH I2C controllers (k220-k245-1): ACPI-only devices - their
+/// registers (the DesignWare ones from 0, nothing of Intel's private
+/// ones after them: no reset to let go of) and interrupt are in their
+/// `_CRS`, with no PCI function. Their input clock is the FCH's, as
+/// Linux's acpi_apd gives it.
+pub mod amd {
+    /// The controllers by ACPI ID, with the input clock in kHz where it
+    /// is known; else the firmware gives the counts (`FMCN`), or the
+    /// highest clock is assumed (lpss::CLOCK_UNKNOWN_KHZ) - the bus then
+    /// runs no faster than asked, only slower.
+    pub const DEVICES: &[(&str, Option<u32>)] = &[("AMD0010", Some(133_000)), ("AMDI0010", Some(150_000)), ("AMDI0510", None)];
+
+    /// A controller the PSP (AMD's security processor) drives too,
+    /// taking the bus by a semaphore asked through its mailbox (Linux's
+    /// i2c-designware-amdpsp): not driven here - both at once would
+    /// garble each other's transfers.
+    pub const SHARED_WITH_PSP: &[&str] = &["AMDI0019"];
+
+    /// Whether `hid` is one of them (not one shared with the PSP).
+    pub fn is_i2c(hid: &str) -> bool {
+        DEVICES.iter().any(|&(id, _)| id == hid)
+    }
+
+    /// Its input clock in kHz: the FCH's, or lpss::CLOCK_UNKNOWN_KHZ.
+    pub fn clock_khz(hid: &str) -> u32 {
+        DEVICES.iter().find(|&&(id, _)| id == hid).and_then(|&(_, clock)| clock).unwrap_or(super::lpss::CLOCK_UNKNOWN_KHZ)
+    }
+}
+
 /// A DesignWare controller, set up as master.
 pub struct Controller<R: Registers> {
     pub registers: R,

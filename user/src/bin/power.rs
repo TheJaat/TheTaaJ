@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_pins, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -468,7 +468,8 @@ impl Firmware {
         // K220 (i2c-hid-1): the touchpads and touchscreens on I2C, which
         // only the namespace describes - found once, told to their
         // driver when it asks (I2C_HID).
-        let (touchpads, problems) = i2c_hid::find(&mut aml, &mut machine);
+        let devices = aml.devices(&mut machine);
+        let (touchpads, problems) = i2c_hid::find_in(&mut aml, &mut machine, &devices);
         for t in &touchpads {
             let controller = t.pci.map_or(alloc::string::String::from("a controller not on PCI"), |(d, f)| alloc::format!("PCI 00:{d:02x}.{f}"));
             let pin = t.gpio.map_or(alloc::string::String::from("no GPIO interrupt"), |p| alloc::format!("GPIO pin {p:#x}"));
@@ -478,6 +479,20 @@ impl Firmware {
         for problem in &problems {
             println!("[power] I2C-HID: {problem}");
         }
+        // K220 (k220-k245-1): the controllers only the namespace describes
+        // - the GPIO controller a touchpad's interrupt is on, AMD's I2C
+        // controllers - and each touchpad's interrupt pin, said for a
+        // laptop's log. No driver can be given them yet: the kernel has
+        // no device handle for a memory range and a line only the
+        // firmware names (k220-k245-1's Not done).
+        let controllers = acpi_pins::controllers(&devices);
+        for c in &controllers {
+            println!("[power] ACPI-only: {} - no driver can be given it yet", acpi_pins::describe(c));
+        }
+        for pin in acpi_pins::pin_interrupts(&devices) {
+            println!("[power] I2C-HID: {}", acpi_pins::describe_pin(&pin, &controllers));
+        }
+        drop(devices);
         Some(Firmware {
             touchpads,
             aml,

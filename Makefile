@@ -2434,9 +2434,11 @@ hibernate64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
 	@echo "hibernate64-test passed"
 
-# K245's resume after log-in (k245-user-1): ann's session hibernated by
-# the power button, sealed with her own ring; at the next boot bob's
-# log-in resumes nothing, ann's resumes it (hibernate-user-test.sh).
+# K245's resume after log-in (k245-user-1): a session hibernated by the
+# power button, sealed with its user's own ring, resumed only at that
+# user's log-in; an administrator's too, the waiting session said on the
+# log-in's screen and never written over by another's (k220-k245-1)
+# (hibernate-user-test.sh).
 HIBERNATE_USER64_LOG = $(BUILD_DIR)/hibernate-user64.log
 .PHONY: hibernate-user64-test
 hibernate-user64-test: iso64 cprogs64 tfstool-rs

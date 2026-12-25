@@ -244,15 +244,31 @@ fn session_user(files: &taaj::files::Files) -> Result<Option<(alloc::string::Str
         return Ok(None);
     }
     let session = core::str::from_utf8(&text).ok().and_then(users::session::parse).ok_or("/var/session is not a session")?;
-    // An administrator's session has no ring of its own yet (users-4's
-    // Not done): no image, rather than the system ring's - which no
-    // log-in unlocks, and which would resume for anyone who did.
-    if session.admin {
-        return Err("an administrator is logged in, and an administrator's session has no ring of its own yet");
-    }
+    // An administrator's session as a user's (k220-k245-1): their own
+    // ring, unlocked at their log-in (k184-rest-3) and kept unlocked by
+    // the log-in through their session - never the system ring's, which
+    // no log-in unlocks, and which would resume for anyone who did.
     let name = session.home.strip_prefix("home/").unwrap_or("");
     let number = user_number(files, name).ok_or("the session's user is not in /etc/users")?;
     Ok(Some((alloc::string::String::from(name), number)))
+}
+
+/// Why no keyring image may be made now (k220-k245-1), if so: /var/
+/// hibernate holds another user's session, waiting for their log-in -
+/// written over, it would be lost, and with it whatever they had not
+/// saved. Their own (a resume that failed) may be written over by
+/// their newer session; so may a passphrase's or the system ring's
+/// image, as before. Asked before the snapshot, which stops everything.
+fn another_waits(files: &taaj::files::Files) -> Option<alloc::string::String> {
+    let mut first = alloc::vec::Vec::new();
+    files.read_from(FILE, 0, |piece| first.extend_from_slice(piece)).ok()?;
+    let waiting = hibernate::waits_for(&first)?;
+    let now = session_user(files).ok().flatten().map(|(_, number)| number);
+    if now == Some(waiting) {
+        return None;
+    }
+    let name = users_list(files).and_then(|list| list.into_iter().find(|user| user.number == waiting)).map_or_else(|| alloc::format!("user {waiting}"), |user| user.name);
+    Some(alloc::format!("/{FILE} holds {name}'s session, waiting for their log-in"))
 }
 
 /// `name`'s number in etc/users, or None.
@@ -273,6 +289,12 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
+    if matches!(secret, Secret::Keyring(_)) {
+        if let Some(why) = another_waits(files) {
+            eprintln!("hibernate: {why}: no image");
+            return 1;
+        }
+    }
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
         // A later boot restored the image this call made: this program,

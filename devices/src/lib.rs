@@ -39,6 +39,7 @@ pub mod acpi_ec;
 pub mod acpi_gpe;
 pub mod acpi_lid;
 pub mod i2c_hid;
+pub mod acpi_pins;
 pub mod acpi_power;
 pub mod acpi_sleep;
 pub mod acpi_thermal;
