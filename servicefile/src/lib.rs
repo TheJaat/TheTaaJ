@@ -235,7 +235,7 @@ pub fn instances(text: &str) -> Option<&str> {
 pub fn expand(text: &str, number: usize, most: impl Fn(&str) -> usize) -> Result<alloc::string::String, Error> {
     use alloc::string::String;
     let placed = instances(text).is_some();
-    let put = |line: &str, n: usize| line.replace("$.n", &if n <= 1 { String::new() } else { alloc::format!(".{n}") }).replace("$n", &suffix(n));
+    let put = |line: &str, n: usize| put_place(line, n);
     let mut out = String::new();
     for (index, line) in text.lines().enumerate() {
         let fail = |what| Error { line: index + 1, what };
@@ -249,6 +249,9 @@ pub fn expand(text: &str, number: usize, most: impl Fn(&str) -> usize) -> Result
                 out.push_str(&alloc::format!("place {kind} {number}"));
             }
             ["instances", _] => return Err(fail("instances of a kind init keeps no places for (KINDS)")),
+            // What `instances` becomes: written by hand, a plain file
+            // would claim a place - another place's names - unasked.
+            ["place", ..] => return Err(fail("place KIND NUMBER is expand's: a file of places says instances KIND")),
             ["instances", ..] => return Err(fail("instances KIND")),
             ["each", ..] if placed => return Err(fail("an each line in a file of places")),
             ["each", kind, from, _, ..] => {
@@ -275,6 +278,36 @@ pub fn expand(text: &str, number: usize, most: impl Fn(&str) -> usize) -> Result
         out.push('\n');
     }
     Ok(out)
+}
+
+/// `line` with place `n`'s `$n` (its suffix) and `$.n` (the same with a
+/// dot) put in - each only where it ends a name's part: followed by the
+/// end, a dot, a space or another `$`, never by a letter, digit, `_` or
+/// `-` (`$nic` is not `$n` and `ic`). One not put in is left as it was,
+/// and `service` refuses it.
+fn put_place(line: &str, n: usize) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let (token, value) = if after.starts_with("$.n") {
+            ("$.n", if n <= 1 { alloc::string::String::new() } else { alloc::format!(".{n}") })
+        } else if after.starts_with("$n") {
+            ("$n", suffix(n))
+        } else {
+            ("$", alloc::string::String::from("$"))
+        };
+        let ends = after[token.len()..].chars().next().is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        if token != "$" && ends {
+            out.push_str(&value);
+        } else {
+            out.push_str(token);
+        }
+        rest = &after[token.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A file's services (K76 step 2): its name and text as init reads them

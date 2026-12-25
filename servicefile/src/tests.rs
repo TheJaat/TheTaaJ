@@ -677,6 +677,20 @@ fn places_are_read_strictly() {
     assert_eq!(service("x", "place usb 0\n").unwrap_err().what, "place KIND NUMBER: a number from 1 to PLACES_MAX");
     assert_eq!(service("x", "place usb 1\nplace usb 2\n").unwrap_err().what, "place KIND NUMBER, once, of a kind in KINDS");
     assert_eq!(service("x", "place disk 1\n").unwrap_err().what, "place KIND NUMBER, once, of a kind in KINDS");
+    // review of k76-devmgr-2, bug 3: a plain file cannot claim a place
+    // by writing what `expand` leaves - only `instances KIND` gives one.
+    refused("place usb 2\ngrant a none\n", "place KIND NUMBER is expand's: a file of places says instances KIND");
+    refused("instances usb\nplace usb 2\n", "place KIND NUMBER is expand's: a file of places says instances KIND");
+    // ... and `$n` is a whole token's end, not any `$n` in a word:
+    // `$nic` is not `$n` then `ic` (it was put in as "2ic").
+    refused("instances usb\ngrant usb$nic.device none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    refused("each usb 2 grant usbhid.link$name none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    refused("instances usb\ngrant usb$.nx none\n", "a place's $n here: a file of places read without servicefile::expand, or $n in a plain file");
+    let put = expand("instances usb\ngrant usb$n.device none\ngrant usbhid.link$n none\nserves nic$.n usb$n.x send\n", 2, most).unwrap();
+    let read = service("x", &put).unwrap();
+    let handles: Vec<&str> = read.grants.iter().map(|g| g.handle).collect();
+    assert_eq!(handles, ["usb2.device", "usbhid.link2"]);
+    assert_eq!((read.serves[0].name, read.serves[0].handle), ("nic.2", "usb2.x"));
     // A place the table does not have.
     assert_eq!(expand("instances usb\n", 4, most).unwrap_err().what, "a place the kind does not have");
     assert_eq!(expand("instances usb\n", 0, most).unwrap_err().what, "a place the kind does not have");

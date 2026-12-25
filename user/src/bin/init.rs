@@ -101,6 +101,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(unused_must_use)]
 
 extern crate alloc;
 
@@ -885,10 +886,18 @@ impl Keeper {
     /// clients are told at once nobody is there (no disk, no card, a
     /// driver given up on) must close - keeper's copy would keep it
     /// open. An init started again finds it closed too.
-    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) {
+    ///
+    /// The pair comes back with the closed end 0, as `pair` gives it to
+    /// an init started again: the closed number is free, and the next
+    /// handle made may get it - a name still given the old number would
+    /// hand whoever is granted it that other object (review of
+    /// k76-devmgr-2: a missing card's or controller's place).
+    #[must_use = "the closed end's number is free: keep the pair this gives, with 0 for it"]
+    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) -> (Handle, Handle) {
         let (closed, kept) = if end == 0 { (a, b) } else { (b, a) };
         let _ = taaj::close(closed);
         self.keep(name, &[end as u8 + 1], &[kept]);
+        if end == 0 { (0, b) } else { (a, 0) }
     }
 
     /// The memory kept as `name`, or a new object of `size` bytes, kept.
@@ -2312,11 +2321,13 @@ fn main() -> i64 {
                         keeper.keep(kept, &[1], &[target_out]);
                         println!("[init] \"{}\" offered to ahci, for a further disk on its controller", devices::target_name(number));
                     }
-                    _ => keeper.close_end(kept, (target_in, target_out), 0),
+                    _ => {
+                        let _unused = keeper.close_end(kept, (target_in, target_out), 0);
+                    }
                 }
             }
             None => {
-                keeper.close_end(kept, (target_in, target_out), 0);
+                let _unused = keeper.close_end(kept, (target_in, target_out), 0);
             }
         }
     }
@@ -2362,7 +2373,8 @@ fn main() -> i64 {
                 start_mixer(launcher, card_out, audio_in);
             }
             Err(_) => {
-                keeper.close_end("audio.in", (audio_in, audio_out), 0);
+                // The mixer's end, and no mixer starts: granted to nobody.
+                let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
             }
         },
         None if usb_controller.is_some() => {
@@ -2371,7 +2383,7 @@ fn main() -> i64 {
             }
         }
         None => {
-            keeper.close_end("audio.in", (audio_in, audio_out), 0);
+            let _unused = keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -2396,9 +2408,9 @@ fn main() -> i64 {
     // windows on another ("windows"); with no window server, its far end
     // is closed, so they are told at once instead of waiting.
     let Ok((shell_keys_out, shell_keys_in)) = keeper.pair("shell.keys.out") else { return 2 };
-    let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
+    let Ok((windows_out, mut windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
-        keeper.close_end("windows.out", (windows_out, windows_in), 1);
+        (_, windows_in) = keeper.close_end("windows.out", (windows_out, windows_in), 1);
     }
     // The display's session door (K279, k279-door-1): where the log-in
     // registers a user's session (SESSION) - a name of its own,
@@ -2406,9 +2418,9 @@ fn main() -> i64 {
     // so that a program holding the machine's "windows" can no longer
     // register sessions and fill the display's SESSIONS_MAX. Closed as
     // "windows" is when there is no window server.
-    let Ok((sessions_out, sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
+    let Ok((sessions_out, mut sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
     if serial_terminal {
-        keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
+        (_, sessions_in) = keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
@@ -2559,16 +2571,16 @@ fn main() -> i64 {
     let Ok((disk_info_tx, disk_info_rx)) = keeper.pair("disk.info.tx") else { return 2 };
     // Two request channels: reads and writes for fs, which owns what is
     // on the disk; reads only for the shell, which may look.
-    let Ok((disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
-    let Ok((disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
+    let Ok((mut disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
+    let Ok((mut disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
     // No other disk, and a USB controller: usbstorage serves the disk's
     // channels - from the first stick plugged in, if there is one.
     let usb_disk = disk.is_none() && usb_controller.is_some();
     if disk.is_none() && !usb_disk {
         // No disk: no one will ever answer, so say so at once - a
         // client's send fails with PeerClosed instead of waiting forever.
-        keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+        (disk_in, _) = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+        (disk_look_in, _) = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
     }
     let [disk_device, disk_dma, _] = disk.map_or([0; 3], |(_, handles, _)| handles);
     // The handles of devices' places (K76 step 2), by name as the
@@ -2585,9 +2597,9 @@ fn main() -> i64 {
         let number = index + 1;
         let Ok((info_tx, info_rx)) = keeper.pair(place_name("card", number, ".info.tx")) else { return 2 };
         let requests = place_name("card", number, ".in");
-        let Ok((card_in, card_out)) = keeper.pair(requests) else { return 2 };
+        let Ok((mut card_in, card_out)) = keeper.pair(requests) else { return 2 };
         if card.is_none() {
-            keeper.close_end(requests, (card_in, card_out), 0);
+            (card_in, _) = keeper.close_end(requests, (card_in, card_out), 0);
         }
         let [device, dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
         placed.extend([
@@ -2605,9 +2617,9 @@ fn main() -> i64 {
     // is closed: logd finds the channel's far end gone, and never takes
     // the console from the kernel.
     let Ok((vconsole_info_tx, vconsole_info_rx)) = keeper.pair("vconsole.info.tx") else { return 2 };
-    let Ok((vconsole_writes_tx, vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
+    let Ok((vconsole_writes_tx, mut vconsole_writes_rx)) = keeper.pair("vconsole.writes") else { return 2 };
     if console_device.is_none() {
-        keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
+        (_, vconsole_writes_rx) = keeper.close_end("vconsole.writes", (vconsole_writes_tx, vconsole_writes_rx), 1);
     }
     let [vconsole_device, vconsole_dma, _] = console_device.as_ref().map_or([0; 3], |(_, handles, _)| *handles);
     // The network service: its requests, and its channel to the
@@ -2671,12 +2683,12 @@ fn main() -> i64 {
             ("power.tx", "", 1),
         ] {
             let key = place_name("usb", number, &alloc::format!(".{link}"));
-            let Ok((first, second)) = keeper.pair(key) else { return 2 };
+            let Ok((mut first, mut second)) = keeper.pair(key) else { return 2 };
             if gone {
-                keeper.close_end(key, (first, second), closed);
+                (first, second) = keeper.close_end(key, (first, second), closed);
             } else if link == "audio.link" && index > 0 {
                 // A speaker's far end past the first place: nobody's.
-                keeper.close_end(key, (first, second), 1);
+                (first, second) = keeper.close_end(key, (first, second), 1);
             }
             match link {
                 // power's end is the pair's first, sending; usb's the second.
@@ -3049,9 +3061,11 @@ fn main() -> i64 {
             .and_then(|&(_, text)| servicefile::service("net", text).ok())
             .is_some_and(|file| file.runs(holds));
     if !net_runs {
-        keeper.close_end("net.in", (net_in, net_out), 0);
-        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
-        keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
+        // The reading ends are net's alone, and net will not run: no
+        // service is granted the numbers closed here.
+        let _unused = keeper.close_end("net.in", (net_in, net_out), 0);
+        let _unused = keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
+        let _unused = keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
     // Each file's services, in init.conf's order: a file of places once
@@ -4220,8 +4234,10 @@ fn main() -> i64 {
             // controller with no disk on it, say: an AHCI controller
             // whose only drive is the CD.)
             if service.name == disk_driver {
-                keeper.close_end("disk.in", (disk_in, disk_out), 0);
-        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
+                // The reading ends were the driver's, given up on here:
+                // it is not started again, so not granted them again.
+                let _unused = keeper.close_end("disk.in", (disk_in, disk_out), 0);
+                let _unused = keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
             }
             continue;
         }
