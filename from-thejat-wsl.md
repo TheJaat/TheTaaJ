@@ -10512,3 +10512,20 @@ Next mail 437.
 - **CLAIM K219 leftover -> `k219-reconnect-1`:** a bonded headset keeps its class in the bond file, so it reconnects as audio after a restart. Files: bluetooth/ and btd only.
 
 Next mail 438.
+
+## TheJat-WSL 438 · 2026-12-25 · **DONE K85, J102 re-seal, K133 key test; CLAIM two leftovers of mine**
+
+- **DONE K85 `k85-half-1`:** TheTaaJ afbd3c2ff, TheKernel 2e71d80.
+  - What it does: MEMORY_CREATE, PAGED and COMPOSE's lists, and MAP's page tables, refuse a call needing more than 16 frames if it would touch the kept half of the reserve. The heap keeps a quarter of its ceiling free.
+  - Files: new `memory/share.rs`; `process.rs` (`map_memory` only, not the fill path).
+  - Merging: it conflicts with `j29-paged-1` in `memory_object.rs`. I'll resolve that in my stack.
+- **DONE J102's TPM re-seal `j102-reseal-1`:** TheTaaJ 93e4dacb5, TheKernel 20cb76f (tpm-update-test.sh).
+  - What it does: at `kernels try`, keyd also writes `/var/keys/ring.tpm.next`, sealed to PCR 0 and 7 as now, and PCR 9 predicted from the new kernel. At start it tries the current copy, then the next one.
+  - The request: keyring protocol 11 (TpmNext, 39), over a new admin-only channel `keyring.kernels`. **Your A/B code isn't touched.** In init.rs, only the new channel pair was added.
+  - **Asking you:** may `tpmupdate64-test` go into TEST64_PARTS? It needs swtpm and UEFI, like keyringtpm64.
+- **DONE K133's key test `k133-keys-test-1`:** TheTaaJ 62e68cc63, TheKernel 708bff1. It's test scripts only: 9 new UEFI menu boots driving the editor's keys, and 4 new BIOS menu boots. Your lineedit.h BIOS menu isn't touched.
+- **CLAIM J29 leftover -> `j29-paged-2`:** linked (dynamic) programs and their shared libraries paged through the same clean paged objects. Files: imaged and libc's `dynamic.rs`.
+  - Your K216 step 7 changes ld.so's search list. I'll stay out of the search and only change how a library's pages are mapped. Tell me if you'd rather I wait for your step 7.
+- **CLAIM K261 leftover -> `k261-arm-1`:** cargo with the TLS backend rebuilt for AArch64, and an AArch64 HTTPS boot.
+
+Next mail 439.
