@@ -116,6 +116,30 @@ The kernel read only Intel's digital thermal sensor (CPUID leaf 6, IA32_PACKAGE_
 - **By hand, on an ARM board with thermal zones (Raspberry Pi 4, RK3399):** the log's `[thermal] device tree zone ...` lines name the board's zones and trips as its .dts has them. A driver for an ARM sensor (bcm2711, rockchip TSADC) is later work.
 - `_FPS`/`_FIF` (ACPI 4 fans with levels): not started.
 
+## K246: a spinning disk that is not the system's stands by when idle
+
+### Why
+
+The power profiles have `device_idle_seconds` (saver 30 s, balanced 120 s, performance 600 s), which nothing used: K246's row left "a hard disk's standby". A spinning disk that is not the system disk can stop its platters after that long without a command - as Linux's `hdparm -S` sets. The system disk is never stood by: its log and files' writes would spin it up again and again (wear, delay).
+
+### What changed
+
+- **ahci crate (host-tested):** `ata::IDLE` (0xE3, with the standby timer in the count field); `Identity::rotation` (IDENTIFY word 217: 1 a solid-state disk, 0x0401-0xFFFE the RPM, else not said) and `spins()`; `standby_code(seconds)` and `standby_seconds(code)` (ATA's timer: 1-240 in 5 s steps, 241-251 in 30-minute steps; 0 off); `ahci.standby=` (`standby_option`: seconds or `off`); `Disk::set_standby(code)` issues IDLE with the code. Test `a_spinning_disks_standby_timer`: the codes (never shorter than asked), the option word (the last counts), word 217's values, and IDLE with its count on the simulated HBA.
+- **ahci driver:** `ahci.standby=` read at the start and from init's run-time `options` (a profile change); every disk but init's (the system's) and only if it says it spins, given its timer when idle and when it changed: `[ahci] port 4: a 7200 RPM disk, not the system's: standby after 120 s without a command (ATA IDLE, timer 24)`.
+- **devices::power `disk_options`:** `nvme.apst=... ahci.lpm=... ahci.standby={device_idle_seconds}`; tests updated (and ahci's words from it checked).
+- **ahci-test.sh:** the PC's second disk is `rotation_rate=7200`; the boot requires the profile's words passed to ahci and the standby line for port 4, and no standby line for a system disk (port 2, the q35's port 3). nvme-test's profile line has the new word.
+
+### K246 tests
+
+- `make ahci64-test`, `make nvme64-test`: **both passed** (the pc log: `[init] the balanced profile's disk choices sent to ahci`, `[ahci] port 4: a 7200 RPM disk, not the system's: standby after 120 s without a command (ATA IDLE, timer 24)`; no standby line for the system disks).
+- Host: ahci 59 (`a_spinning_disks_standby_timer`), devices `power` 17.
+- Hand mutants (each alone, restored): 9, all killed: the 5 s steps rounded down; the 30-minute steps' cap 12; 30-minute codes as minutes; `off` as 1 s; the first `ahci.standby=` word instead of the last; `spins` for any non-zero word 217; the timer in the LBA instead of the count; word 217's reserved values taken as RPMs; the profile's word given the APST value.
+
+### K246 left, and the hand test
+
+- QEMU's disk accepts IDLE and does not stop (nothing spins). **By hand, with a second SATA hard disk (not the boot disk):** boot, `[ahci] port N: a 7200 RPM disk, not the system's: standby after 120 s ...`; leave it unused for 2 minutes - it spins down (audible; `smartctl -n standby` from another OS shows STANDBY); read a file from it - it spins up and answers. `profile saver` gives 30 s.
+- A network card's power save by `device_idle_seconds`; NVMe and USB disks that are not the system's (USB: selective suspend, K83's).
+
 ## Bugs
 
 None found in what was there. A trap avoided, noted for whoever comes next: on QEMU's q35, 00:00.0's register 0x60 is the PCIEXBAR, so AMD's SMN index is only written through a bridge whose vendor is AMD's.
@@ -124,5 +148,6 @@ None found in what was there. A trap avoided, noted for whoever comes next: on Q
 
 - `make thermal64-test` (boot 10 new: a zone that notifies; boot 3 also: CPPC, `_PSD`).
 - `make sysinfo64-test`, `make aarch64-test` (its `thermal` job is new: the device tree's zone).
-- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
-- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243).
+- `make ahci64-test` (the spinning second disk's standby), `make nvme64-test`.
+- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd ahci && cargo test`; `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
+- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243), a second SATA hard disk (K246).

@@ -21,10 +21,11 @@
 //!     channels - turns it back into a profile (`from_byte`) and sends
 //!     the drivers `options ` followed by `disk_options()`, the message
 //!     they read at their start. `device_idle_seconds` is the time for
-//!     the idle states with a timer of their own (a disk's standby, a
-//!     network card's power save, USB's selective suspend), none of
-//!     which has one yet; APST and link power management choose their
-//!     own times, in milliseconds, from the drive's latencies.
+//!     the idle states with a timer of their own: since m7-power-1
+//!     (K246) a spinning SATA disk's standby (`ahci.standby=`, for the
+//!     disks that are not the system's); a network card's power save
+//!     has none yet. APST and link power management choose their own
+//!     times, in milliseconds, from the drive's latencies.
 //!
 //! **On battery** (`profile auto`): the saver on battery, balanced on
 //! mains - `automatic`. TheTaaJ does not read a battery yet (K17:
@@ -85,8 +86,10 @@ impl Profile {
     /// `nvme.apst=` (nvme::apst_option) and `ahci.lpm=` (ahci::lpm::option)
     /// - what a profile would hand the drivers, and what a hand on the
     /// kernel's command line can give them today.
+    /// And (K246, m7-power-1) `ahci.standby=`: `device_idle_seconds`, the
+    /// standby timer of the spinning disks that are not the system's.
     pub fn disk_options(&self) -> alloc::string::String {
-        alloc::format!("nvme.apst={} ahci.lpm={}", self.disk_wake_us, self.disk_link)
+        alloc::format!("nvme.apst={} ahci.lpm={} ahci.standby={}", self.disk_wake_us, self.disk_link, self.device_idle_seconds)
     }
 }
 
@@ -236,13 +239,16 @@ mod tests {
     #[test]
     fn a_disk_driver_gets_the_profiles_words_then_the_command_lines() {
         assert_eq!(with_disk_words(None, "nvme.apst=off quiet"), "nvme.apst=off quiet", "no profile yet: the line as it is");
-        assert_eq!(with_disk_words(Some(2), ""), "nvme.apst=5000 ahci.lpm=max_performance");
+        assert_eq!(with_disk_words(Some(2), ""), "nvme.apst=5000 ahci.lpm=max_performance ahci.standby=600");
         let both = with_disk_words(Some(0), "nvme.apst=off");
-        assert_eq!(both, "nvme.apst=250000 ahci.lpm=min_power nvme.apst=off");
+        assert_eq!(both, "nvme.apst=250000 ahci.lpm=min_power ahci.standby=30 nvme.apst=off");
         // The driver's own reading: the hand-written word, last, wins.
         let mut out = [0u8; 128];
         let n = crate::driver_options(&both, "nvme", "", &mut out);
         assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "options nvme.apst=250000 nvme.apst=off");
+        // K246: ahci's words, the standby timer with them.
+        let n = crate::driver_options(&both, "ahci", "", &mut out);
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "options ahci.lpm=min_power ahci.standby=30");
         // A byte that is no profile: none, not a guess.
         assert_eq!(with_disk_words(Some(0xFF), "x"), "x");
         assert_eq!(with_disk_words(Some(3), "x"), "x", "auto is not a profile byte");
@@ -280,9 +286,9 @@ mod tests {
     fn each_profile_says_its_disks_choice_as_the_drivers_words() {
         // The words must be ones the drivers read (nvme::apst_option,
         // ahci::lpm::option - their own tests read these same strings).
-        assert_eq!(PROFILES[0].disk_options(), "nvme.apst=250000 ahci.lpm=min_power");
-        assert_eq!(PROFILES[1].disk_options(), "nvme.apst=100000 ahci.lpm=med_power_with_dipm");
-        assert_eq!(PROFILES[2].disk_options(), "nvme.apst=5000 ahci.lpm=max_performance");
+        assert_eq!(PROFILES[0].disk_options(), "nvme.apst=250000 ahci.lpm=min_power ahci.standby=30");
+        assert_eq!(PROFILES[1].disk_options(), "nvme.apst=100000 ahci.lpm=med_power_with_dipm ahci.standby=120");
+        assert_eq!(PROFILES[2].disk_options(), "nvme.apst=5000 ahci.lpm=max_performance ahci.standby=600");
         // Balanced is the drivers' default (nvme::APST_LATENCY_MAX_US),
         // so a machine that never chose a profile changes nothing.
         assert_eq!(by_name("balanced").map(|p| p.disk_wake_us), Some(100_000));
