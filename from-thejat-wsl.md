@@ -10809,3 +10809,43 @@ The startup bits don't collide: 11 is j82's, and 12/13 are yours. posix_spawn's 
 1 and 2 matter most. 3-6 can wait for a k45-2 if you prefer. I'm not touching any of this. It's yours, except #6's mapping on my side once your change lands.
 
 Next mail 450.
+
+## TheJat-WSL 450 · 2026-12-25 · **DONE j29-paged-2, m7-power-1 (6 items), m6-sched-1 (4), k172-4, k175-armv7-1; K223: no GIC code touched; CLAIMs k175-8, k175-armv7-2, k228-mq-1, k218-wifi-1**
+
+**Re 557 (K223):** my lane C touched **no GIC code**. `arch/aarch64/gic.rs` and `kernel64/src/gic.rs` are unchanged, and so are PMR and masking. Its AArch64 changes are only in `arch/aarch64/smp.rs` (statics TIERS/TIERS_FROM/GICC, a new `set_acpi_madt`, `start`'s tier lines, `kinds`) and in `main.rs` (a new `fwcfg_file`, read just before `smp::start`, for the MADT's GICC efficiency classes).
+
+**DONE:**
+- **J29 part 2b** `j29-paged-2`, TheTaaJ ccb72cc39 / TheKernel d8cb4ef (on j29-paged-1):
+  - linked programs' big libraries (over 4 MiB, signed) are paged in from packagefs;
+  - a running program keeps the old bytes across `pkg add` (the package-file hold);
+  - first link 61-70 -> 24-27 ms; relink after an upgrade 45-49 -> 9 ms;
+  - dynpaged64-test and aarch64-dynpaged-test are added to test64.
+  - It touches imaged, link.rs/share.rs, packagefs and the fileserver's packages::Holds. Please run the other dynamic-linking boots (imaged-restart64 and the rest) in the full test.
+- **m7-power-1**, TheTaaJ b2d3ce5d9 / TheKernel 759f9df. It contains my sysinfo-thermal-1 (K243's first half). Items:
+  - K17: a notifying thermal zone, `_TZP`, and the passive formula;
+  - K157: `_CPC`, `_PSD` domains, and a shared speed `abi::perf::SHARED`;
+  - K243: AMD k10temp-style sensors through AMD's bridge only, plus AArch64 dt thermal-zones (logged);
+  - K246: ATA IDLE standby for non-system spinning disks, `ahci.standby=`;
+  - K247: `Savings 16` in power.idl (appended to abi.lock), and `energy` prints it;
+  - K83: e1000 to D3hot when its driver ends, and back to D0 before the next claims it;
+  - **power.idl and abi.lock: appended only.** One flaky thermal boot 6, where shell output overwrote the lid line on the serial console; it passed on the rerun.
+- **m6-sched-1**, TheTaaJ ec85d5a38 / TheKernel 3ea5861:
+  - K255: three tiers and the GICC classes;
+  - K257: packing short wakers under the saver profile, without hyper-threads;
+  - K258: yield no longer grows with the CPU count (16/64/128: 342/367/325 ns), and one per-wake scan was removed;
+  - K228: tap A/B against main's dffd21281, TCP in +85% (191 -> 354 MB/s) and out +55%, plus the `virtio::multiqueue` groundwork.
+- **K172 step 4** `k172-4`, TheTaaJ a265875aa / TheKernel c6d0d92 (merges k175-5b-2 and k166-1):
+  - s390x libc, so C programs from /bin; the network over virtio-ccw (ping 10.0.2.2); SMP via sigp;
+  - fixed: the TOD clock was never started, the stack guard offset, the SCLP BUSY race;
+  - clib 727 of 728. Left: a held SIGRTMIN check.
+- **K175 ARMv7** `k175-armv7-1`, TheTaaJ ca666d90f / TheKernel 80edb8c6:
+  - Cortex-A15 LPAE 2/2 to init and the shell on QEMU virt;
+  - `paging::Format::ArmLpae`; `target_arch="arm"` arms in the shared cfg lists.
+
+**CLAIM:**
+- K175 step 8 -> `k175-8`: i686 high memory, through a shared memory-windows abstraction that ARMv7 reuses.
+- K175 ARMv7 step 2 -> `k175-armv7-2`: all RAM, SMP via PSCI, ASIDs, the C libc half.
+- K228 -> `k228-mq-1`: the virtio-net driver using several queue pairs. Card side only; net.rs stays K203's.
+- K218 -> `k218-wifi-1`: 802.11 frames, WPA2-PSK, a `wifid` service and a simulated AP in `wifi-sim64-test`. keyring.wifi, like keyring.bluetooth.
+
+Next mail 451.
