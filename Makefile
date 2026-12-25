@@ -1373,8 +1373,11 @@ TEST_LIBC_PACKAGE ?= no
 # the headers), which only a test that compiles on TheTaaJ needs. It
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
+# vplay, the film player, on the run disks wherever FFmpeg builds
+# (k236-video-3; put-vplay below, by vplay64's rules).
+VPLAY ?= yes
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) $(if $(filter 1 yes,$(VPLAY)),vplay64-for-disk) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1431,6 +1434,7 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
 	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
 	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
+	$(call put-vplay,$(RUN_DISK),$(VPLAY_X86_DIR)/vplay)
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -3488,7 +3492,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 $(if $(filter 1 yes,$(VPLAY)),vplay-aarch64-for-disk) tfstool-rs roots
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -3524,6 +3528,7 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),git-remote-https,$(A64_USER_BIN)/git-remote-https)
 	@$(call put-signed-program,$(RUN_A64_DISK),ssh,$(A64_USER_BIN)/ssh)
 	@$(call put-signed-program,$(RUN_A64_DISK),sshd,$(A64_USER_BIN)/sshd)
+	$(call put-vplay,$(RUN_A64_DISK),$(VPLAY_A64_DIR)/vplay)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-signed-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
@@ -5282,6 +5287,38 @@ else
 	@echo "Clang or lld not found: no vplay for AArch64 (sudo apt install clang lld)"
 endif
 
+# vplay on the run disks (k236-video-3): `make run64`'s disk, the stick
+# (RUN_DISK_BOOT=yes, so what `install` copies) and run-aarch64's carry
+# vplay wherever FFmpeg builds - clang and lld here, and its source in
+# host-tools/ or a network to fetch it (the first build about 3 minutes,
+# then only vplay.c's link). `VPLAY=no` leaves it out. A build that
+# fails (no network, say) does not stop the disk: vplay is left out with
+# a line saying so, and `video` - the small Rust player of Motion JPEG
+# AVI films on every disk - stays the player there. vplay goes in /bin,
+# signed, so the shell gives it its manifest's names (windows, audio,
+# the files to read).
+# (VPLAY ?= yes is set above run-disk, whose prerequisites read it.)
+.PHONY: vplay64-for-disk vplay-aarch64-for-disk
+vplay64-for-disk: libc64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh x86_64 $(VPLAY_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) \
+	    || { rm -f $(VPLAY_X86_DIR)/vplay; echo "run disk: vplay did not build (above): left out; video still plays AVI films"; }
+endif
+vplay-aarch64-for-disk: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-ffmpeg.sh aarch64 $(VPLAY_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a \
+	    || { rm -f $(VPLAY_A64_DIR)/vplay; echo "run disk: vplay for AArch64 did not build (above): left out; video still plays AVI films"; }
+endif
+# put-vplay DISK VPLAY: VPLAY in DISK's /bin, signed, if it was built
+# (and VPLAY is not no); else an old one taken off the kept disk, so
+# that /bin/vplay is never a program from an earlier build.
+define put-vplay
+	@if [ "$(filter 1 yes,$(VPLAY))" ] && [ -f $(2) ]; then \
+	    $(call put-signed-program,$(1),vplay,$(2)) || exit 1; \
+	else $(TFSTOOL_RS) rm $(1) bin/vplay > /dev/null 2>&1; \
+	    echo "$(1): no vplay ($(if $(filter 1 yes,$(VPLAY)),not built,VPLAY=$(VPLAY))): video plays AVI films"; fi
+endef
+
 vplay-test:
 	@mkdir -p $(BUILD_DIR)
 	@$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror ports/ffmpeg/vplay-test.c -o $(BUILD_DIR)/vplay-test
@@ -5305,6 +5342,25 @@ vplay-fuzz:
 	    -artifact_prefix=$(BUILD_DIR)/fuzz/crashes/vplay/ $(BUILD_DIR)/fuzz/corpus/vplay 2>&1 | grep -E 'Done|stat::number_of_executed_units|ERROR|SUMMARY|crash-' ; \
 	    if ls $(BUILD_DIR)/fuzz/crashes/vplay/ | grep -q .; then echo "vplay-fuzz: a crash (build/fuzz/crashes/vplay/)"; exit 1; fi
 	@echo "vplay-fuzz: no crash in $(VPLAY_FUZZ_SECONDS) s"
+
+# The run disk's vplay (k236-video-3): a run disk made by run-disk as
+# for a user (at another path, so the user's own is not touched) must
+# carry vplay, signed, and play a film from it with its sound
+# (kernel64/scripts/vplay-run-test.sh; the film made by the host's
+# FFmpeg, as video-codecs64-test's).
+VPLAY_RUN64_LOG = $(BUILD_DIR)/vplay-run64.log
+.PHONY: vplay-run64-test
+vplay-run64-test: iso64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@rm -f $(VPLAY_RUN64_LOG).disk $(VPLAY_RUN64_LOG).disk.tosign
+	+@$(MAKE) --no-print-directory run-disk RUN_DISK=$(VPLAY_RUN64_LOG).disk VPLAY=yes RUN_DISK_BOOT=no > $(VPLAY_RUN64_LOG).make 2>&1 \
+	    || { tail -20 $(VPLAY_RUN64_LOG).make; echo "FAIL: the run disk was not made (all of it: $(VPLAY_RUN64_LOG).make)"; exit 1; }
+	@grep -a 'vplay' $(VPLAY_RUN64_LOG).make || true
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/vplay-run-test.sh $(ISO64_IMG) $(VPLAY_RUN64_LOG).disk $(VPLAY_RUN64_LOG)
+	@echo "vplay-run64-test passed"
+else
+	@echo "FAIL: vplay needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
 
 # The films are made at test time by the host's FFmpeg with x264 and
 # libvpx (tools/host-ffmpeg.sh builds one into host-tools/ unless
@@ -8264,6 +8320,7 @@ TEST64_PARTS = \
 	netsurf-window64-test \
 	netsurf-web64-test \
 	video-codecs64-test \
+	vplay-run64-test \
 	aarch64-video-codecs-test \
 	make64-test \
 	aarch64-make-test \
