@@ -40,6 +40,7 @@ pub mod choosers;
 pub mod desktop;
 pub mod drag;
 pub mod escape;
+pub mod frames;
 pub mod gesture;
 pub mod glyphs;
 pub mod launcher;

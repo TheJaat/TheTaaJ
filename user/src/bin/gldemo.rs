@@ -150,21 +150,28 @@ fn main() -> i64 {
         if let Some(image) = Image::new(&pixels, WIDTH, HEIGHT, WIDTH as usize) {
             window.surface().copy(&image, whole, 0, 0);
         }
-        window.damage(whole);
+        // Damaged, and the display asked to say when it is shown
+        // (window-frames-1): the next frame waits for that, below.
+        window.present(whole);
         spent += taaj::monotonic_ns() - start;
         frame += 1;
         if frame % REPORT == 0 || Some(frame) == frames {
             let n = if frame % REPORT == 0 { REPORT } else { frame % REPORT };
             let wall = taaj::monotonic_ns() - started;
             let stats = context.stats;
+            // What the display said of the frames (window-frames-1): how
+            // many it showed, and their time from present to screen.
+            let shown = window.frame_stats();
             log!(
-                "{name}{frame} frames, {WIDTH}x{HEIGHT}: {} us a frame drawn, {} frames a second shown; {} triangles, {} culled, {} pixels written, {} discarded",
+                "{name}{frame} frames, {WIDTH}x{HEIGHT}: {} us a frame drawn, {} frames a second shown; {} triangles, {} culled, {} pixels written, {} discarded; the display: {} shown, {} us present to screen",
                 spent / 1000 / n,
                 n * 1_000_000_000 / wall.max(1),
                 stats.triangles,
                 stats.culled,
                 stats.written,
-                stats.discarded
+                stats.discarded,
+                shown.shown,
+                shown.mean_latency_ns() / 1000
             );
             (spent, started) = (0, taaj::monotonic_ns());
             context.stats = Default::default();
@@ -173,8 +180,10 @@ fn main() -> i64 {
             log!("done");
             return 0;
         }
-        // The events waiting, then the next frame - a tick at most later.
-        while window.event_by(taaj::ticks() + 1) {
+        // The events waiting, then the next frame: once the display has
+        // shown this one (window-frames-1) - or a tick later, if it does
+        // not answer.
+        while window.event_before_frame() {
             match window.event(&mut buffer) {
                 Ok(Event::Close) => {
                     log!("closed");

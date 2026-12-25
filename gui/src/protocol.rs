@@ -261,6 +261,7 @@ const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
+const SHOWN: u8 = 22;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -376,6 +377,12 @@ pub enum Event<'a> {
     /// open to read (an open) or to write (a save) - nothing more.
     /// Window event 21.
     Chosen { status: crate::chooser::Status, name: &'a str },
+    /// The answer to `Request::Frame` (window-frames-1): what became of
+    /// the frame asked about by `serial` (`frames::Outcome`); `time`, the
+    /// monotonic clock's nanoseconds when it was flushed to the screen
+    /// (or answered, if not shown); `refresh`, nanoseconds from one of
+    /// the display's frames to the next. Window event 22.
+    Shown { serial: u32, outcome: crate::frames::Outcome, time: u64, refresh: u32 },
 }
 
 impl<'a> Event<'a> {
@@ -474,6 +481,13 @@ impl<'a> Event<'a> {
                 writer.byte(CHOSEN)?;
                 writer.bytes(&bytes[1..n])?;
             }
+            Event::Shown { serial, outcome, time, refresh } => {
+                writer.byte(SHOWN)?;
+                writer.bytes(&serial.to_le_bytes())?;
+                writer.byte(outcome as u8)?;
+                writer.bytes(&time.to_le_bytes())?;
+                writer.bytes(&refresh.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -514,6 +528,12 @@ impl<'a> Event<'a> {
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
+            (SHOWN, 17) => Some(Event::Shown {
+                serial: u32::from_le_bytes(rest[0..4].try_into().ok()?),
+                outcome: crate::frames::Outcome::from_byte(rest[4])?,
+                time: u64::from_le_bytes(rest[5..13].try_into().ok()?),
+                refresh: u32::from_le_bytes(rest[13..17].try_into().ok()?),
+            }),
             (CHOSEN, 1..) => {
                 // The same checks as the chooser's own message's: a name,
                 // plain, only with a pick.
@@ -552,6 +572,7 @@ const DRAG: u8 = 14;
 const OPACITY: u8 = 15;
 pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
+const FRAME: u8 = 18;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -645,6 +666,12 @@ pub enum Request<'a> {
     /// A save's file is written (true) or given up (false): the chooser
     /// then puts it in place, or removes it. Window request 17.
     Done(bool),
+    /// Tell me when what this window has damaged so far is on the
+    /// screen (window-frames-1, `frames`): answered once by
+    /// `Event::Shown` with this serial. Send it after the frame's
+    /// damage. One waits a window; a second answers the first at once,
+    /// discarded. Window request 18.
+    Frame(u32),
 }
 
 /// A `Request::Choose` the display passes on: a title of at most
@@ -763,6 +790,10 @@ impl<'a> Request<'a> {
                 writer.byte(DONE)?;
                 writer.byte(u8::from(kept))?;
             }
+            Request::Frame(serial) => {
+                writer.byte(FRAME)?;
+                writer.bytes(&serial.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -809,6 +840,7 @@ impl<'a> Request<'a> {
                 (save <= 1 && choose_valid(save == 1, title, name)).then_some(Request::Choose { save: save == 1, title, name })
             }
             (DONE, 1) if rest[0] <= 1 => Some(Request::Done(rest[0] == 1)),
+            (FRAME, 4) => Some(Request::Frame(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             _ => None,
         }
     }
@@ -944,6 +976,9 @@ mod tests {
             Event::SpeakAfter(b"after"),
             Event::Chosen { status: crate::chooser::Status::Picked, name: "pic.png" },
             Event::Chosen { status: crate::chooser::Status::Refused, name: "" },
+            Event::Shown { serial: 0x1234_5678, outcome: crate::frames::Outcome::Shown, time: 0x0102_0304_0506_0708, refresh: 10_000_000 },
+            Event::Shown { serial: u32::MAX, outcome: crate::frames::Outcome::Discarded, time: u64::MAX, refresh: 0 },
+            Event::Shown { serial: 1, outcome: crate::frames::Outcome::Throttled, time: 0, refresh: 1 },
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -980,6 +1015,9 @@ mod tests {
             b"\x15\x00",                         // CHOSEN: picked, with no name
             b"\x15\x00a/b",                      // CHOSEN: a path
             b"\x15\x01x",                        // CHOSEN: cancelled, with a name
+            b"\x16\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98", // SHOWN cut short
+            b"\x16\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98\x00", // SHOWN: no such outcome
+            b"\x16\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x80\x96\x98\x00\x00", // SHOWN with something after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -988,7 +1026,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -1005,6 +1043,11 @@ mod tests {
         assert_eq!(Request::decode(&[CHOOSE, 2, 0]), None);
         assert_eq!(Request::decode(&[CHOOSE, 0, 5, b'a']), None);
         assert_eq!(Request::decode(&[DONE, 2]), None);
+        // A frame's serial is four bytes, no more, no less.
+        assert_eq!(Request::decode(&[FRAME, 1, 0, 0]), None);
+        assert_eq!(Request::decode(&[FRAME, 1, 0, 0, 0, 0]), None);
+        let n = Request::Frame(0x0403_0201).encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[FRAME, 1, 2, 3, 4]);
         assert_eq!(Request::decode(&[MOTION]), None);
         // A wallpaper is both sides or neither, each at most SIZE_MAX.
         assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);

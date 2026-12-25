@@ -14,23 +14,12 @@
  * 10-bit channels - gets a buffer of the library's, converted at each
  * present. */
 
-/* clock_gettime under -std=c11. */
-#define _POSIX_C_SOURCE 200809L
-
 #include "glwindow.h"
 
 #include <GL/gl.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-
-/* The display composes a window's damage at most once a tick (user's
- * display.rs, display-frame-1) and the system's tick is 100 a second
- * (abi::TICKS_PER_SECOND): a second frame presented within one tick of
- * the first would be drawn for nothing. libc has no name for the tick,
- * so it is said here. */
-#define FRAME_NS 10000000LL
 
 struct taaj_glwindow {
     taaj_window *window;
@@ -43,20 +32,9 @@ struct taaj_glwindow {
     uint32_t width, height;
     size_t stride;   /* the window's, in pixels */
     uint32_t *own;   /* width * height, when not direct */
-    /* Monotonic ns at which the next frame should start: a frame clock,
-     * one tick from one frame's start to the next (0 before the first
-     * present). */
-    long long due;
     /* A resize left no pixels the context could draw in (taaj_glwindow_event). */
     int broken;
 };
-
-static long long now_ns(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
-}
 
 /* The layout OSMesa can write straight into pixels of `f`, or 0. */
 static GLenum layout_for(const struct taaj_window_format *f)
@@ -221,30 +199,20 @@ int taaj_glwindow_present(taaj_glwindow *gw)
     glFinish();
     if (!gw->direct)
         convert(gw);
-    taaj_window_damage(gw->window, 0, 0, gw->width, gw->height);
-    /* The next frame starts a tick after this one was due to - not a
-     * tick after this present, which would make each frame's period its
-     * drawing time and a tick (mesa-3's Bugs, 1: 70 frames a second
-     * shown where 100 could be). A frame that took longer than a tick
-     * makes the next one due at once, and the clock starts again from
-     * now: no burst of frames to catch up. */
-    long long now = now_ns();
-    gw->due = gw->due == 0 ? now + FRAME_NS : gw->due + FRAME_NS;
-    if (gw->due < now)
-        gw->due = now;
+    /* The whole window damaged, and the display asked to say when it is
+     * on the screen (window-frames-1): taaj_glwindow_until_frame waits
+     * for that answer. mesa-3 paced by a frame clock of one tick
+     * instead, guessing the display's pace; libc keeps that clock for a
+     * display that does not answer. */
+    taaj_window_present(gw->window, 0, 0, gw->width, gw->height);
     return 0;
 }
 
 int taaj_glwindow_until_frame(const taaj_glwindow *gw)
 {
-    if (gw == NULL || gw->due == 0)
+    if (gw == NULL)
         return 0;
-    long long left = gw->due - now_ns();
-    if (left <= 0)
-        return 0;
-    /* Up, to the millisecond: a wait that ends early draws a frame the
-     * display holds for its next tick anyway. */
-    return (int)((left + 999999) / 1000000);
+    return taaj_window_until_frame(gw->window);
 }
 
 int taaj_glwindow_event(taaj_glwindow *gw, struct taaj_window_event *event, int timeout_ms)

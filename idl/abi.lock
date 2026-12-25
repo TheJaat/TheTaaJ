@@ -755,3 +755,5 @@ keyring 10 Answer reply status:u8 data:bytes
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
+window 1 Frame 18 serial:u32
+window 1 Shown reply kind:u8 serial:u32 shown:u8 time:u64 refresh:u32

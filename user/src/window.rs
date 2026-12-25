@@ -25,6 +25,7 @@
 use abi::rights::{DUPLICATE, READ, TRANSFER};
 use core::cell::Cell;
 use gfx::{Format, Rect, Surface};
+use gui::frames::{Pacer, Stats};
 use gui::protocol::{Event, Open, Request};
 
 use crate::{Error, Handle};
@@ -83,6 +84,10 @@ pub struct Window {
     /// The file that came with the last `Event::Chosen` (K279), until
     /// `chosen` takes it.
     chosen: Cell<Option<Handle>>,
+    /// Frame pacing (window-frames-1): `present` asks the server when a
+    /// frame is shown, and `until_frame` waits for the answer - which
+    /// every event read passes to it (`receive`).
+    pacer: Cell<Pacer>,
 }
 
 /// A notification (K126): `text` shown by the window server for a while,
@@ -136,7 +141,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None) };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -283,6 +288,74 @@ impl Window {
         if let Some(n) = Request::Damage(rect).encode(&mut message) {
             let _ = crate::send(self.channel, &message[..n], &[]);
         }
+    }
+
+    /// A frame drawn: `rect` damaged, and the server asked to say when
+    /// it is on the screen (window-frames-1, `Request::Frame`). Then wait
+    /// for events until `until_frame` - the answer - before drawing the
+    /// next: a frame drawn sooner would be drawn over before it is seen.
+    /// A server that does not answer is paced by the tick.
+    pub fn present(&self, rect: Rect) {
+        self.damage(rect);
+        let mut pacer = self.pacer.get();
+        let serial = pacer.presented(crate::monotonic_ns());
+        let mut message = [0u8; 8];
+        let sent = Request::Frame(serial).encode(&mut message).is_some_and(|n| crate::send(self.channel, &message[..n], &[]).is_ok());
+        if !sent {
+            // The server's queue full: no answer is coming for this one.
+            pacer.unasked();
+        }
+        self.pacer.set(pacer);
+    }
+
+    /// Nanoseconds until the next frame should be drawn - 0: now. While
+    /// the last frame's answer is awaited, until it comes (at most
+    /// `gui::frames::GIVE_UP_NS`), then until the time to start it so
+    /// that it is presented just before the server's next composition
+    /// (`gui::frames::Pacer`); before the server has answered once, a
+    /// tick after the last frame was due.
+    pub fn until_frame(&self) -> u64 {
+        self.pacer.get().until(crate::monotonic_ns())
+    }
+
+    /// Whether an event comes before the next frame is due
+    /// (`until_frame`): waits until one does, or until then - to the
+    /// nanosecond, not a whole tick (`event_by`'s): the pacer aims a
+    /// frame at a few milliseconds before the server's next composition,
+    /// and a wait rounded up to the tick would start it after that
+    /// composition (window-frames-1's Bugs 3).
+    pub fn event_before_frame(&self) -> bool {
+        let deadline = crate::monotonic_ns().saturating_add(self.until_frame());
+        loop {
+            match crate::object_wait_for_or_signal_ns(&[[self.channel, abi::wait::READY]], Some(deadline)) {
+                Ok(Some(_)) => return true,
+                Err(Error::Interrupted) => continue,
+                _ => return false,
+            }
+        }
+    }
+
+    /// What the server said of the frames presented: shown, throttled,
+    /// discarded, and the time from present to screen.
+    pub fn frame_stats(&self) -> Stats {
+        self.pacer.get().stats
+    }
+
+    /// The counts and times started again from 0: for a program timing
+    /// a stretch of frames, whose longest must be of that stretch only.
+    pub fn frame_stats_reset(&self) {
+        let mut pacer = self.pacer.get();
+        pacer.stats = Stats::default();
+        self.pacer.set(pacer);
+    }
+
+    /// Paced by the tick even when the server answers - the pacing
+    /// before window-frames-1, kept to measure the two against each
+    /// other (glspin --tick).
+    pub fn pace_by_tick(&self, on: bool) {
+        let mut pacer = self.pacer.get();
+        pacer.tick_only = on;
+        self.pacer.set(pacer);
     }
 
     /// Tells the server the next damage shows `count` new characters of
@@ -558,6 +631,22 @@ impl Window {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = crate::receive(self.channel, buffer, &mut handles)?;
         let mut handles = &handles[..count];
+        // A frame's answer, or a server started again whose answer to a
+        // frame asked of the one before will not come (window-frames-1):
+        // the pacer told, whoever reads the event.
+        match Event::decode(&buffer[..n]) {
+            Some(Event::Shown { serial, outcome, time, .. }) => {
+                let mut pacer = self.pacer.get();
+                pacer.answered(serial, outcome, time);
+                self.pacer.set(pacer);
+            }
+            Some(Event::Redraw) => {
+                let mut pacer = self.pacer.get();
+                pacer.forget();
+                self.pacer.set(pacer);
+            }
+            _ => {}
+        }
         if let (Some(Event::Paste(_)), [memory, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
             if let Some(old) = self.paste.replace(Some(*memory)) {
                 let _ = crate::close(old);
