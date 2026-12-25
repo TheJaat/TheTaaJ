@@ -23,6 +23,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("dev", include_str!("dev.service")),
     ("disk", include_str!("disk.service")),
     ("display", include_str!("display.service")),
+    ("efi", include_str!("efi.service")),
     ("fs", include_str!("fs.service")),
     ("hid", include_str!("hid.service")),
     ("i2chid", include_str!("i2chid.service")),

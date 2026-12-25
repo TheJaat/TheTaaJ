@@ -25,4 +25,9 @@ uses files.unlock files.slots
 # each user's session there. Never passed on: an administrator's session
 # (Grant::Shell) is given every name but this one.
 uses windows.sessions
+# efi and efi.look (j67-taajfs-1): the system disk's EFI system partition
+# at /efi, to hand on to kernels (to change) and ls and cat (to read), and
+# for the machine's own lines (`cd /efi`, `> /efi/kernel/menu.cfg`). In
+# no user's session: logind's lists do not name them.
+uses efi efi.look
 priority interactive

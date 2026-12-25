@@ -10764,6 +10764,108 @@ mod tests {
         assert_eq!(read(&mut look, "big"), big);
     }
 
+    /// A second disk written (j67-taajfs-1): its own commits keep the
+    /// guard's superblocks the medium's, so it writes on and on, and the
+    /// result mounts again, everything there.
+    #[test]
+    fn a_guarded_volume_writes_while_nobody_else_does() {
+        use crate::device::{Guard, WATCHED_BYTES};
+        let mut v = checked();
+        v.put("old", b"kept").unwrap();
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let (guard, watched) = Guard::new(device).unwrap();
+        let mut g = Volume::mount(guard).unwrap();
+        for n in 0..20 {
+            g.put(&format!("f{n}"), &pattern(3 * BLOCK_SIZE + n, n as u8)).unwrap();
+        }
+        g.write_at("old", 4, b" too").unwrap();
+        g.delete("f3").unwrap();
+        assert!(!watched.replaced());
+        let medium = |g: &Volume<Guard<MemDevice>>| {
+            let mut now = [[0u8; WATCHED_BYTES]; 2];
+            for (slot, first) in now.iter_mut().enumerate() {
+                first.copy_from_slice(&g.device.device.blocks[slot][..WATCHED_BYTES]);
+            }
+            now
+        };
+        assert!(watched.still(&medium(&g)), "its own commits were taken for someone else's");
+        let mut again = Volume::mount(MemDevice { blocks: g.device.device.blocks.clone(), writes_left: None }).unwrap();
+        assert_eq!(read(&mut again, "old"), b"kept too");
+        assert_eq!(read(&mut again, "f7"), pattern(3 * BLOCK_SIZE + 7, 7));
+        assert!(again.lookup("f3").is_err());
+    }
+
+    /// The disk written by another (the installer, mkvol) while mounted:
+    /// the next commit is refused, and every one after, and the other's
+    /// volume is left as it wrote it.
+    #[test]
+    fn a_guarded_volume_stops_once_another_wrote_the_disk() {
+        use crate::device::Guard;
+        let mut v = checked();
+        v.put("old", b"kept").unwrap();
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let (guard, watched) = Guard::new(device).unwrap();
+        let mut g = Volume::mount(guard).unwrap();
+        g.put("mine", b"before").unwrap();
+        // Installed over: a new volume, with superblocks of its own.
+        let mut other = fresh();
+        other.put("theirs", b"installed").unwrap();
+        let theirs = other.device.blocks.clone();
+        g.device.device.blocks[..theirs.len()].copy_from_slice(&theirs);
+        let installed = g.device.device.blocks.clone();
+        assert!(g.put("after", b"lost").is_err(), "a commit landed on the volume put there since");
+        assert!(g.write_at("mine", 0, b"x").is_err());
+        assert!(g.device.device.blocks == installed, "the other volume was written");
+
+        // Only the superblocks another's (its first commit, say): this
+        // side's blocks still read, so its commit gets to the disk - and
+        // is refused there, for good.
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let (guard, watched) = Guard::new(device).unwrap();
+        let mut g = Volume::mount(guard).unwrap();
+        g.put("mine", b"before").unwrap();
+        g.device.device.blocks[0] = theirs[0];
+        g.device.device.blocks[1] = theirs[1];
+        let then = g.device.device.blocks.clone();
+        assert!(g.put("after", b"lost").is_err());
+        assert!(watched.replaced());
+        // Refused at the commit's first write: not a block of it landed.
+        assert!(g.device.device.blocks == then, "the commit wrote blocks before it was refused");
+        assert!(g.put("again", b"lost").is_err());
+        assert!(g.device.device.blocks == then);
+    }
+
+    /// Mounted, then a commit begun, then the disk taken by another
+    /// before its superblock: refused at the superblock, the one that
+    /// counts (the check made only at a commit's first write misses it).
+    #[test]
+    fn a_guarded_volume_looks_again_before_its_superblock() {
+        use crate::device::{Guard, WATCHED_BYTES};
+        let mut v = checked();
+        v.put("old", b"kept").unwrap();
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let (mut guard, watched) = Guard::new(device).unwrap();
+        // A data block written (the commit's first): looked at, fine.
+        let block = [7u8; BLOCK_SIZE];
+        guard.write_block(40, &block).unwrap();
+        // Then another writes superblock B.
+        guard.device.blocks[1][..WATCHED_BYTES].fill(0x55);
+        let superblock = guard.device.blocks[0];
+        assert!(guard.write_block(0, &superblock).is_err(), "the superblock was written over another's");
+        assert!(watched.replaced());
+        // Nothing more, even a data block.
+        assert!(guard.write_block(41, &block).is_err());
+
+        // The same for superblock B, written in a run of blocks.
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let (mut guard, watched) = Guard::new(device).unwrap();
+        guard.write_block(40, &block).unwrap();
+        guard.device.blocks[0][..WATCHED_BYTES].fill(0x66);
+        let superblock = guard.device.blocks[1];
+        assert!(guard.write_runs(&[(1, &superblock[..])]).is_err(), "superblock B was written over another's");
+        assert!(watched.replaced());
+    }
+
     #[test]
     fn a_volume_raised_to_8_reads_back_exactly() {
         let mut v = checked();

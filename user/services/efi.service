@@ -1,0 +1,22 @@
+# /efi (j67-taajfs-1): the system disk's EFI system partition - the
+# kernels, their signatures, boot.state and menu.cfg (K132, K133, K134) -
+# by the mnt program, which finds it is this service by its one name, the
+# system disk. The one writer of the partition while the system runs:
+# `kernels` writes through it. Given to change to kernels and the
+# machine's shell only, to read to ls and cat; never to a user's session.
+program mnt
+grant efi.in receive
+grant efi.look.in receive
+grant names send
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
+# The system disk, for its EFI system partition only (as `kernels` had
+# it before): the sectors from the partition table's EFI entry.
+uses boot.disk
+serves efi efi.out send delegable
+serves efi.look efi.look.out send delegable
+# Watched (K145), as fs and mnt are: "what does this channel allow?"
+watch efi.look.out files-access 200

@@ -25,7 +25,10 @@ use crate::{println, Handle};
 ///   sshd and the machine's shell (for keycheck) have it; a user with it
 ///   could make sshd's proof for any host it pretends to be (TheJat-WSL's
 ///   keycheck-host-1, the condition of mail 490).
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host"];
+/// - `efi` (j67-taajfs-1): changes the system disk's EFI system
+///   partition - its kernels, boot.state, menu.cfg: what the machine
+///   starts.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

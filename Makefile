@@ -766,7 +766,8 @@ TEST_TYPED   = Hi there
 # space.)
 EXPECT_SHELL = \[logind\] ready: logging in over SSH;unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
 # (12 directories since users-system-1: /system, the packages in use, which ls is given - m4-all-1's first test64.)
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  system/;^ +dir  tmp/;^ +dir  var/;^12 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+# (13 since j67-taajfs-1: /efi, the EFI system partition, which ls is given to read - empty on a disk without one.)
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  efi/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  system/;^ +dir  tmp/;^ +dir  var/;^13 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
@@ -779,7 +780,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots windows.sessions\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged files.unlock files.slots windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -809,7 +810,7 @@ EXPECT_PTY   = ^ptytest: [0-9]+ checks, all passed
 # given with files and with readonly - /system's packages too, for a
 # compiler there (libc-dev-1, users-system-1) - and "swap" with them
 # (swap-default-1: its heap in swap), the whole list, to the end.
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look efi=efi.look dev proc packages swap\s*$$;\[registry\] shell gave write: files tmp mnt dev proc swap\s*$$;\[registry\] shell gave given: files tmp dev proc packages swap\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc packages swap\s*$$;^given: it may ask for: files tmp dev proc packages swap\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -2061,6 +2062,23 @@ endif
 	    MBR=$(MBR_BIN) DISKBOOT=$(DISKBOOT_BIN) STAGE2=$(STAGE2_BIN) \
 	    $(KERNEL64_DIR)/scripts/ab-test.sh $(AB64_LOG).disk $(AB64_LOG)
 	@echo "ab64-test passed"
+
+# The system disk's EFI system partition at /efi (J67, j67-taajfs-1,
+# tools/efi-test.sh): an installed disk started by UEFI, its partition
+# served by the efi service - read by ls and cat, written by the shell,
+# kernels through it, and out of reach of a program not given it; then
+# mtools reads what was written, and fsck.fat finds it clean.
+EFI64_LOG = $(BUILD_DIR)/efi64.log
+.PHONY: efi64-test
+efi64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(EFI64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
+	$(call put-boot,$(EFI64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	    sh tools/efi-test.sh $(EFI64_LOG).disk $(EFI64_LOG) $(KERNEL64_DIR)/scripts
+	@echo "efi64-test passed"
 
 # The sound card (K47): a PC with QEMU's Intel HD Audio controller and
 # output codec, recording to a WAV file; `beep` plays two tones through
@@ -4429,6 +4447,9 @@ endif
 # and not written.
 # Then NTFS (J119, tools/mnt-ntfs-test.sh): a volume mkntfs makes and
 # ntfs-3g fills, in a partition of type 0x07, read and not written.
+# Then TaajFS (J67, j67-taajfs-1, tools/mnt-taajfs-test.sh): a disk of
+# files tfstool makes, at /mnt/disk, written, then read and checked by
+# tfstool's fsck; with a hibernation image on it, only read.
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 EXFATMAKE = fat/target/release/examples/exfatmake
 FATTOOL = fat/target/release/examples/fattool
@@ -4438,6 +4459,7 @@ mnt64-test: iso64 cprogs64 tfstool-rs exfatmake
 	@sh tools/mnt-exfat-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@sh tools/mnt-ext4-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ext4 $(KERNEL64_DIR)/scripts
 	@sh tools/mnt-ntfs-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).ntfs $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-taajfs-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG).taajfs $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "mnt64-test passed"
 
 exfatmake:
@@ -4464,6 +4486,7 @@ ifeq ($(HAVE_A64),yes)
 	@sh tools/mnt-exfat-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).exfat $(EXFATMAKE) $(KERNEL64_DIR)/scripts $(FATTOOL)
 	@sh tools/mnt-ext4-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ext4 $(KERNEL64_DIR)/scripts
 	@sh tools/mnt-ntfs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).ntfs $(KERNEL64_DIR)/scripts
+	@sh tools/mnt-taajfs-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG).taajfs $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "aarch64-mnt-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
