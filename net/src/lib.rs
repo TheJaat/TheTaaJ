@@ -36,6 +36,12 @@ pub mod ntp;
 pub mod ports;
 pub mod http;
 pub mod stack;
+// K203 step 1 (k203-split-1): the stack before its split, and the test
+// that the split one does the same. For this step only.
+#[cfg(test)]
+mod split_check;
+#[cfg(test)]
+mod stack_before;
 pub mod tcp;
 
 pub mod wire;
