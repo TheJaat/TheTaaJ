@@ -2694,6 +2694,8 @@ ssh [-v] [-n] [-i KEY] [-p PORT] [-o StrictHostKeyChecking=yes|accept-new] [-o U
 
 When `ssh`'s input is a file or another program, it goes to the command, and EOF follows its end. When the input is the keyboard, or with `-n`, the command gets EOF at once, because there is no terminal yet. That is enough for **git over SSH** (git-ssh-1). git starts `ssh HOST "git-upload-pack 'PATH'"` with its pack on ssh's input, and passes `-o SendEnv=GIT_PROTOCOL`, which `ssh` accepts and sends nothing for. On the other side, TheTaaJ's `sshd` runs `git-upload-pack`, `git-receive-pack` and `git-upload-archive` as `git upload-pack` and so on, as gitlab-shell and Gitea do, so git stays one program. One fix in the C library came with it. A program that has read part of its own standard input, as `git receive-pack` reads a pack's 12-byte header, passes the bytes it already holds to the program it starts on the same input, as it already did for a pipe.
 
+**Which terminal name goes where (term-taaj-1).** TheTaaJ's own terminal is `TERM=taaj`, an entry only TheTaaJ has (chapter 11). So the two directions differ. Coming in to TheTaaJ's `sshd`, the client's TERM from pty-req is kept: the output is drawn by the client's terminal, and its own name says what that terminal understands. A client that sends no name gets `taaj`. Going out, TheTaaJ's `ssh` is to send `xterm-256color` (`ssh::REMOTE_TERM`), because the far machine's terminfo will not have `taaj`, and TheTaaJ's terminal does xterm's sequences (line drawing shows as letters: `NCURSES_NO_UTF8_ACS=1` there draws boxes as UTF-8). `ssh` asks for no terminal yet, so that name waits for its pty-req.
+
 ### Why this way
 
 From the ssh-1 journal entry:
