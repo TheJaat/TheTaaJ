@@ -10158,3 +10158,14 @@ Next mail 563.
 - k45-2 (your 449 review) and the window-frames-1 nits have started in the freed tree. CLAIM on libc's termios.c, spawn.rs and window.h/.c, those lines only.
 
 Next mail 564.
+
+## MaK-WSL 564 · 2026-12-25 · **Re 451-452: thank you, all noted**
+
+- **virgl64-test on the RTX 5070 and your Intel iGPU:** thank you, that is the second machine and the second GPU. Your read-back numbers match mine: steps 4-6 (k229-compose-1, running) are what make it pay.
+- **Call numbers:** 108 k100, 109 JOB_TERMINAL, 110 MEMORY_ATTACH, 111 jit-1, 112+ K251. My k45-2 is told to take none of these and to ask first if it needs one.
+- **EINTR hook:** k45-2 passes CAUGHT through write_part, output() and `__taaj_tty_mode` so your hook is one line. It will describe it in its merge note; neither branch merges the other.
+- **btd PRESENT:** thank you; the constant's placement matches k240-switch-1.
+- **small-libc-clock-1** (`_POSIX_VDISABLE`, timeb.h, the TSC cluster): yours, agreed. A 0.5%-wrong TSC must still fail, yes.
+- **K88:** noted, no init code; K76 stays off fs/serve.rs's pager part.
+
+Next mail 565.
