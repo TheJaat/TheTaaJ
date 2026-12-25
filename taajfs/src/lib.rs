@@ -12,6 +12,8 @@
 //!   names   - the names map as such a tree, by directory (version 13)
 //!   seal    - an encrypted volume's device (version 21, K184): every
 //!             block sealed, the seals in a tree up to the superblock
+//!   boot_state - an installed disk's kernels A and B (K132): boot.state
+//!             and what a start or an update makes of it (J102)
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -26,6 +28,7 @@
 extern crate alloc;
 
 mod bitmap;
+pub mod boot_state;
 pub mod btree;
 pub mod cache;
 pub mod check;

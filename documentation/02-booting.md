@@ -1963,16 +1963,51 @@ The UEFI loader takes the try off first:
 
 **Marking a kernel good** is the running system's job, in `user/src/bin/kernels.rs`:
 
-`user/src/bin/kernels.rs:1-21`
+`user/src/bin/kernels.rs:1-42`
 ```rust
 //! `kernels`: the system disk's two kernels, A and B (K132), on its EFI
 //! system partition (K134).
 //!
 //! ```text
 //!   kernels              which kernels there are, which is good, which is being tried
-//!   kernels try FILE     FILE becomes the other kernel, tried once at the next start
+//!   kernels try [--sealed] FILE
+//!                        FILE becomes the other kernel, tried once at the next start
+//!                        (and the keyring's TPM copy is sealed for it, j102-reseal-1)
+//!   kernels back [--sealed]
+//!                        the kernel before, still in the other slot, tried once
+//!                        again at the next start (j102-kernel-1)
 //!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
 //! ```
+//!
+//! An update's kernel (J102, j102-kernel-1), in this order: the file is
+//! copied to the slot that is not good and the partition flushed; it is
+//! read back from the partition and measured - SHA-256 of the bytes the
+//! loader will hash, refused if they are not FILE's; keyd is asked to
+//! seal the keyring's TPM copy for that measurement (keyring.kernels'
+//! TpmNext) and the PCR 9 it sealed to is checked against the one
+//! computed here (`tpm2::sealed_for_kernel`) - a copy sealed for another
+//! value is refused, as `--sealed` refuses a copy that could not be
+//! sealed (an unattended update must not wait for a passphrase); only
+//! then are `\kernel\tried` and boot.state written, the switch. A
+//! refusal leaves boot.state trying nothing: the good kernel boots.
+//! `\kernel\tried` names the slot put up until a start of it comes up
+//! (taajfs::boot_state): a start the loader fell back in, which
+//! boot.state cannot tell, has the TPM copy sealed for the failed kernel
+//! let go.
+//!
+//! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
+//! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
+//! read and written by the UEFI loader too (the bootloader's
+//! `src/boot/uefi/ab.h`, which says what each field means). The loader
+//! takes a try off before it boots the kernel being tried, and gives up
+//! on it - back to the good one - when none are left. So a new kernel
+//! that does not come up costs one failed start, and nothing more.
+//!
+//! "Came up" is init's to say: once it has started the shell, it starts
+//! this program with `good` and the slot the loader named on the
+//! command line ("slot=b"). Not in a recovery start: that is not the
+//! system working.
+```
 //!
 //! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
 //! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
@@ -1988,7 +2023,7 @@ The UEFI loader takes the try off first:
 //! system working.
 ```
 
-`kernels try FILE` checks that FILE is an x86_64 ELF64, writes it as `\kernel\new.elf` and then renames it into the slot. A full partition or a failing disk leaves the old kernel and a state that still names the good one. `install` writes `good=a try=- left=0`, so A/B is on from the first boot.
+`kernels try FILE` checks that FILE is an x86_64 ELF64, writes it as `\kernel\new.elf` and then renames it into the slot. A full partition or a failing disk leaves the old kernel and a state that still names the good one. Since j102-kernel-1 (J102) the copy is flushed, read back from the partition and hashed before anything else: those are the bytes the loader will measure into PCR 9. keyd seals the keyring's TPM copy for that measurement, and `kernels` checks the PCR 9 keyd sealed to against its own `tpm2::loader_pcr9` before it writes `\kernel\tried` and `boot.state`. `kernels back` puts the kernel before, still in the other slot, up to be tried the same way. `\kernel\tried` exists because a loader that gives up on a try writes `try=-`: at that start `kernels good` would otherwise not know a try failed, and could not have keyd let go of the copy sealed for the kernel that never came up (`taajfs::boot_state`). `install` writes `good=a try=- left=0`, so A/B is on from the first boot.
 
 **Installed disks by BIOS** (entry 316, K132/K134's BIOS half). An installed disk has no ISO 9660, so the CD's stage 1 cannot find stage 2 on it. The layout entry 316 gives:
 

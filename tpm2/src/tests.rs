@@ -298,3 +298,25 @@ fn the_next_kernels_pcr_9_is_predicted_as_the_loader_measures() {
     almost[31] = 1;
     assert_eq!(next_kernel_pcr(&almost, &kernel), measured, "one bit set is a measured start");
 }
+
+#[test]
+fn kernels_checks_keyds_seal_against_the_bytes_on_the_partition() {
+    // j102-kernel-1: `kernels try` computes the PCR 9 the loader will
+    // measure from the file it wrote, and puts the kernel up only if keyd
+    // sealed the next start's copy to that value.
+    let kernel = crypto::sha2::sha256(b"an update's kernel");
+    let mut joined = [0u8; 64];
+    joined[32..].copy_from_slice(&kernel);
+    let measured = crypto::sha2::sha256(&joined);
+    assert_eq!(loader_pcr9(&kernel), measured);
+    assert!(sealed_for_kernel(&measured, &kernel));
+    // keyd sealing to another kernel's measurement, or to the hash itself
+    // (an extend forgotten), or to the PCR as it is: refused.
+    let other = crypto::sha2::sha256(b"another kernel");
+    assert!(!sealed_for_kernel(&loader_pcr9(&other), &kernel));
+    assert!(!sealed_for_kernel(&kernel, &kernel));
+    assert!(!sealed_for_kernel(&[0; 32], &kernel));
+    let mut off_by_one = measured;
+    off_by_one[0] ^= 1;
+    assert!(!sealed_for_kernel(&off_by_one, &kernel));
+}

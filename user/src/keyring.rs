@@ -22,6 +22,15 @@ pub enum KeyError {
     Unreachable(Error),
 }
 
+/// TpmNext's answer (j102-reseal-1, j102-kernel-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextStart {
+    /// A copy sealed for the next start, to this PCR 9.
+    Sealed([u8; 32]),
+    /// The next start's PCRs are this one's: no copy of its own needed.
+    Same,
+}
+
 /// The statuses of idl/keyring.idl.
 pub const OK: u8 = 0;
 pub const REFUSED: u8 = 1;
@@ -294,13 +303,21 @@ impl Keyring {
     /// keyring.admin's and keyring.kernels's (j102-reseal-1): the TPM's
     /// copy sealed again for this start, and a second one for the next,
     /// whose kernel - put in place to be tried - has SHA-256 `kernel`.
-    /// True if a copy for the next start was sealed; false if the next
-    /// start's PCRs are this one's (PCR 9 not measured). NO_SUCH if no
-    /// TPM copy is kept, LOCKED while the ring is.
-    pub fn tpm_next(&self, kernel: &[u8; 32]) -> Result<bool, KeyError> {
+    /// Sealed with the PCR 9 the copy for the next start is sealed to
+    /// (j102-kernel-1: the caller checks it against the bytes it put in
+    /// place); Same if the next start's PCRs are this one's - PCR 9 not
+    /// measured, or `kernel` the one running - an older copy for the next
+    /// start then let go. NO_SUCH if no TPM copy is kept, LOCKED while
+    /// the ring is (unless the PCRs are the same: letting go needs no key).
+    pub fn tpm_next(&self, kernel: &[u8; 32]) -> Result<NextStart, KeyError> {
         let mut message = [0u8; 48];
         let length = protocol::TpmNext { kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
-        ask(self.channel, &message[..length], None).map(|(_, data)| data == b"next")
+        let (_, data) = ask(self.channel, &message[..length], None)?;
+        match &data[..] {
+            b"same" => Ok(NextStart::Same),
+            [b'n', b'e', b'x', b't', pcr9 @ ..] if pcr9.len() == 32 => Ok(NextStart::Sealed(pcr9.try_into().unwrap_or([0; 32]))),
+            _ => Err(KeyError::Refused(DAMAGED, String::from("keyd's answer to TpmNext is not one this program reads"))),
+        }
     }
 
     /// keyring.admin's (k182-3): the TPM's copy removed (NO_SUCH if none).

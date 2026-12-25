@@ -303,8 +303,24 @@ pub fn next_kernel_pcr(now: &[u8; 32], kernel: &[u8; 32]) -> [u8; 32] {
     if *now == [0; 32] {
         [0; 32]
     } else {
-        extended(&[0; 32], kernel)
+        loader_pcr9(kernel)
     }
+}
+
+/// PCR 9 once TheTaaJBoot has measured a kernel whose file's SHA-256 is
+/// `kernel` (boot-4: one extend from zeros). What `kernels try` computes
+/// itself from the bytes on the EFI system partition, to check the PCR 9
+/// keyd sealed the next start's copy to (j102-kernel-1, J102).
+pub fn loader_pcr9(kernel: &[u8; 32]) -> [u8; 32] {
+    extended(&[0; 32], kernel)
+}
+
+/// Whether keyd's copy for the next start, sealed to PCR 9 `sealed_to`,
+/// is the one a start of the kernel `kernel` (its file's SHA-256) will
+/// unseal (j102-kernel-1): if not, the update's first start would ask
+/// for the passphrase, and `kernels try` does not put it up.
+pub fn sealed_for_kernel(sealed_to: &[u8; 32], kernel: &[u8; 32]) -> bool {
+    *sealed_to == loader_pcr9(kernel)
 }
 
 /// A secret sealed: the object's private part (encrypted by the TPM

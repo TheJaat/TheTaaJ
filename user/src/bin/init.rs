@@ -1162,7 +1162,8 @@ static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
-/// namespace - the system disk, "boot.disk", only.
+/// namespace - the system disk, "boot.disk", and keyd's narrow
+/// "keyring.kernels" (j102-kernel-1), only.
 fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
@@ -3049,7 +3050,10 @@ fn main() -> i64 {
             namespaces.push((service.file.name, rx, names));
         }
     }
-    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
+    // keyring.kernels too (j102-kernel-1, J102): at a start that fell
+    // back from an update's kernel, `kernels good` has keyd let go of the
+    // TPM copy sealed for the kernel that never came up.
+    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk", "keyring.kernels"]));
     namespaces.push(("pkgboot", pkg_boot_names_rx, alloc::vec!["files"]));
     namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that

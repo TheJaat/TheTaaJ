@@ -3,10 +3,30 @@
 //!
 //! ```text
 //!   kernels              which kernels there are, which is good, which is being tried
-//!   kernels try FILE     FILE becomes the other kernel, tried once at the next start
+//!   kernels try [--sealed] FILE
+//!                        FILE becomes the other kernel, tried once at the next start
 //!                        (and the keyring's TPM copy is sealed for it, j102-reseal-1)
+//!   kernels back [--sealed]
+//!                        the kernel before, still in the other slot, tried once
+//!                        again at the next start (j102-kernel-1)
 //!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
 //! ```
+//!
+//! An update's kernel (J102, j102-kernel-1), in this order: the file is
+//! copied to the slot that is not good and the partition flushed; it is
+//! read back from the partition and measured - SHA-256 of the bytes the
+//! loader will hash, refused if they are not FILE's; keyd is asked to
+//! seal the keyring's TPM copy for that measurement (keyring.kernels'
+//! TpmNext) and the PCR 9 it sealed to is checked against the one
+//! computed here (`tpm2::sealed_for_kernel`) - a copy sealed for another
+//! value is refused, as `--sealed` refuses a copy that could not be
+//! sealed (an unattended update must not wait for a passphrase); only
+//! then are `\kernel\tried` and boot.state written, the switch. A
+//! refusal leaves boot.state trying nothing: the good kernel boots.
+//! `\kernel\tried` names the slot put up until a start of it comes up
+//! (taajfs::boot_state): a start the loader fell back in, which
+//! boot.state cannot tell, has the TPM copy sealed for the failed kernel
+//! let go.
 //!
 //! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
 //! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
@@ -39,44 +59,10 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-const STATE: &str = "kernel/boot.state";
-const STATE_SIZE: usize = 32;
-
-fn slot_path(slot: u8) -> &'static str {
-    if slot == b'b' { "kernel/kernel-b.elf" } else { "kernel/kernel.elf" }
-}
+use taajfs::boot_state::{self, slot_path, Start, State, STATE, STATE_SIZE, TRIED};
 
 fn slot_name(slot: u8) -> char {
     (slot - b'a' + b'A') as char
-}
-
-/// boot.state, as ab.h reads it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct State {
-    good: u8,
-    trying: u8,
-    left: u8,
-}
-
-impl State {
-    fn parse(text: &[u8]) -> Option<State> {
-        let field = |key: &[u8]| {
-            (0..text.len().saturating_sub(key.len()))
-                .find(|&at| text[at..].starts_with(key) && (at == 0 || text[at - 1] == b' '))
-                .map(|at| text[at + key.len()])
-        };
-        let (good, trying, left) = (field(b"good=")?, field(b"try=")?, field(b"left=")?);
-        (matches!(good, b'a' | b'b') && matches!(trying, b'a' | b'b' | b'-') && left.is_ascii_digit())
-            .then_some(State { good, trying, left: left - b'0' })
-    }
-
-    fn text(&self) -> [u8; STATE_SIZE] {
-        let mut out = [b' '; STATE_SIZE];
-        let line = format!("good={} try={} left={}", self.good as char, self.trying as char, self.left);
-        out[..line.len()].copy_from_slice(line.as_bytes());
-        out[STATE_SIZE - 1] = b'\n';
-        out
-    }
 }
 
 type Esp = fat::Volume<Region>;
@@ -137,7 +123,140 @@ fn show() -> Result<(), String> {
     Ok(())
 }
 
-fn try_kernel(file: &str) -> Result<(), String> {
+/// SHA-256 of the file at `path` on the partition, read back as the
+/// loader will read it (j102-kernel-1): what PCR 9 measures, and what the
+/// keyring's copy for the next start is sealed for. A piece at a time.
+fn measure(esp: &mut Esp, path: &str) -> Result<[u8; 32], String> {
+    let size = esp.find(path).map_err(|e| format!("\\{}: {e}", path.replace('/', "\\")))?.size;
+    let mut piece = alloc::vec![0u8; 1 << 20];
+    let mut hash = crypto::sha2::Sha256::new();
+    let mut at = 0u64;
+    while at < u64::from(size) {
+        let n = esp.read(path, at, &mut piece).map_err(|e| format!("reading \\{} back: {e}", path.replace('/', "\\")))?;
+        if n == 0 {
+            return Err(format!("\\{} ended before its size", path.replace('/', "\\")));
+        }
+        hash.update(&piece[..n]);
+        at += n as u64;
+    }
+    Ok(hash.finish())
+}
+
+/// `\kernel\tried`: the slot put up to be tried, if any.
+fn read_tried(esp: &mut Esp) -> Option<u8> {
+    let mut text = [0u8; 4];
+    let n = esp.read(TRIED, 0, &mut text).ok()?;
+    boot_state::parse_tried(&text[..n])
+}
+
+fn write_tried(esp: &mut Esp, slot: u8) -> Result<(), String> {
+    let _ = esp.remove(TRIED);
+    esp.write(TRIED, 0, &boot_state::tried_text(slot)).map_err(|e| format!("writing \\kernel\\tried: {e}"))?;
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What keyd did with the keyring's TPM copy for a kernel put up.
+enum Sealed {
+    /// A copy for the next start, sealed to this PCR 9.
+    For([u8; 32]),
+    /// The next start's PCRs are this start's (PCR 9 not measured).
+    Same,
+    /// No TPM copy is kept: nothing to seal, nothing to say.
+    NotKept,
+    /// The ring is locked.
+    Locked,
+    /// No keyd, no TPM, or another failure: why.
+    Failed(String),
+}
+
+/// The keyring's TPM copy sealed for the kernel measured `kernel`
+/// (j102-reseal-1, J102): keyd (keyring.kernels' TpmNext) seals it again
+/// to the PCRs as they are, and a second copy to those the new kernel's
+/// first start will have - its PCR 9 is the new kernel's measurement -
+/// so that start unlocks the ring without the passphrase, and a start
+/// that falls back to this kernel does too.
+fn seal_for(kernel: &[u8; 32]) -> Sealed {
+    use taaj::keyring::{KeyError, Keyring, NextStart, LOCKED, NO_SUCH};
+    let Some(keyring) = Keyring::kernels() else { return Sealed::Failed(String::from("not allowed keyring.kernels")) };
+    match keyring.tpm_next(kernel) {
+        Ok(NextStart::Sealed(pcr9)) => Sealed::For(pcr9),
+        Ok(NextStart::Same) => Sealed::Same,
+        Err(KeyError::Refused(NO_SUCH, _)) => Sealed::NotKept,
+        Err(KeyError::Refused(LOCKED, _)) => Sealed::Locked,
+        Err(error) => Sealed::Failed(String::from(error.describe())),
+    }
+}
+
+/// Whether the kernel measured `kernel` may be put up after `sealed`
+/// (j102-kernel-1), and the line to say if so. A copy sealed to a PCR 9
+/// that is not the one computed here from the partition's bytes is
+/// refused always: its first start would ask for the passphrase, and the
+/// copy names a kernel that is not the one in place. A copy not sealed
+/// at all is refused with `--sealed`, said without.
+fn judge(sealed: &Sealed, kernel: &[u8; 32], sealed_only: bool) -> Result<Option<String>, String> {
+    let unsealed = |why: &str| {
+        if sealed_only {
+            Err(format!("{why}, so the keyring's TPM copy was not sealed for the new kernel: with --sealed it is not put up to be tried (the good kernel stays)"))
+        } else {
+            Ok(Some(format!("kernels: {why}, so the keyring's TPM copy was not sealed for the new kernel: its first start asks for the passphrase once")))
+        }
+    };
+    match sealed {
+        Sealed::For(pcr9) if !tpm2::sealed_for_kernel(pcr9, kernel) => Err(format!(
+            "keyd sealed the keyring's TPM copy for PCR 9 {}, but the loader will measure {} for the bytes on the EFI system partition: not put up to be tried (the good kernel stays)",
+            hex(pcr9),
+            hex(&tpm2::loader_pcr9(kernel))
+        )),
+        Sealed::For(pcr9) => Ok(Some(format!(
+            "kernels: the keyring's TPM copy sealed for it too (PCR 9 {}, as computed here from the bytes on the EFI system partition): its first start unlocks the ring without the passphrase",
+            hex(pcr9)
+        ))),
+        Sealed::Same => Ok(Some(String::from("kernels: the keyring's TPM copy unlocks its first start as it is (this start's PCR 9 is not measured)"))),
+        Sealed::NotKept => Ok(None),
+        Sealed::Locked => unsealed("the keyring is locked"),
+        Sealed::Failed(why) => unsealed(why),
+    }
+}
+
+/// The slot `other`, its file in place, measured from the partition and
+/// the keyring sealed for it; then put up to be tried at the next start:
+/// `\kernel\tried`, then boot.state `next`. A refusal flushes what was
+/// written and leaves boot.state as it is. The line keyd's answer gave.
+fn put_up(mut esp: Esp, other: u8, next: State, wanted: Option<&[u8; 32]>, sealed_only: bool) -> Result<Option<String>, String> {
+    let measured = match measure(&mut esp, slot_path(other)) {
+        Ok(measured) => measured,
+        Err(why) => {
+            finish(esp)?;
+            return Err(why);
+        }
+    };
+    if let Some(wanted) = wanted.filter(|wanted| **wanted != measured) {
+        finish(esp)?;
+        return Err(format!(
+            "kernel {} read back from the EFI system partition is not the file's bytes (SHA-256 {}, not {}): not put up to be tried (the good kernel stays)",
+            slot_name(other),
+            hex(&measured),
+            hex(wanted)
+        ));
+    }
+    let said = match judge(&seal_for(&measured), &measured, sealed_only) {
+        Ok(said) => said,
+        Err(why) => {
+            finish(esp)?;
+            return Err(why);
+        }
+    };
+    write_tried(&mut esp, other)?;
+    write_state(&mut esp, next)?;
+    finish(esp)?;
+    Ok(said)
+}
+
+fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     let files = taaj::file_service().ok_or("started without the files")?;
     let mut data = Vec::new();
     files.read(file, |piece| data.extend_from_slice(piece)).map_err(|e| format!("{file}: {}", e.describe()))?;
@@ -147,9 +266,10 @@ fn try_kernel(file: &str) -> Result<(), String> {
     if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || u16::from_le_bytes([data[18], data[19]]) != 62 {
         return Err(format!("{file} is not an x86_64 ELF64 file"));
     }
+    let wanted = crypto::sha2::sha256(&data);
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
-    let other = if state.good == b'a' { b'b' } else { b'a' };
+    let other = state.other();
     // The slot being replaced goes first, and the state stops trying it:
     // the partition then needs room for two kernels, not three. With the
     // old one kept until the rename, three kernels of 10.7 MiB did not
@@ -157,7 +277,7 @@ fn try_kernel(file: &str) -> Result<(), String> {
     // install's partition is that size too. The good kernel is never
     // touched; a write that fails leaves it, and the state says it.
     if state.trying == other {
-        write_state(&mut esp, State { good: state.good, trying: b'-', left: 0 })?;
+        write_state(&mut esp, state.untried())?;
     }
     let _ = esp.remove(slot_path(other));
     // Written to a new file first, then put in the slot's place: a
@@ -166,6 +286,8 @@ fn try_kernel(file: &str) -> Result<(), String> {
     let new = "kernel/new.elf";
     let _ = esp.remove(new);
     esp.write(new, 0, &data).map_err(|e| format!("copying {file} to the EFI system partition: {e}"))?;
+    let size = data.len();
+    drop(data);
     // Its signature (K107), FILE.sig, goes with it - or the slot's old
     // one goes: it is the old kernel's, and the loader would find it
     // does not match. Without one, a Secure Boot machine does not boot
@@ -182,55 +304,100 @@ fn try_kernel(file: &str) -> Result<(), String> {
     }
     let _ = esp.remove(slot_path(other));
     esp.rename(new, slot_path(other)).map_err(|e| format!("naming the new kernel: {e}"))?;
-    write_state(&mut esp, State { good: state.good, trying: other, left: 1 })?;
+    // On the disk before it is read back (j102-kernel-1): the bytes
+    // measured are the partition's, not this program's cache of them.
     finish(esp)?;
+    let said = put_up(crate::esp()?, other, State { good: state.good, trying: other, left: 1 }, Some(&wanted), sealed_only)?;
     println!(
         "kernels: kernel {} is now {file} ({} KiB, {}): the next start tries it once, and kernel {} comes back if it does not come up",
         slot_name(other),
-        data.len() / 1024,
+        size / 1024,
         if signed { "signed" } else { "not signed: under Secure Boot it will not start" },
         slot_name(state.good)
     );
-    seal_for(&data);
+    if let Some(said) = said {
+        println!("{said}");
+    }
     Ok(())
 }
 
-/// The keyring's TPM copy sealed for the kernel just put in place
-/// (j102-reseal-1, J102): keyd (keyring.kernels' TpmNext) seals it again
-/// to the PCRs as they are, and a second copy to those the new kernel's
-/// first start will have - its PCR 9 is the new kernel's measurement -
-/// so that start unlocks the ring without the passphrase, and a start
-/// that falls back to this kernel does too. Said only where it matters:
-/// a machine whose ring is not kept by the TPM hears nothing.
-fn seal_for(kernel: &[u8]) {
-    use taaj::keyring::{KeyError, Keyring, LOCKED, NO_SUCH};
+/// `kernels back` (J102, j102-kernel-1): the kernel before - an update's
+/// kernel came up and was marked good, and the one it replaced is still
+/// in the other slot - tried once again at the next start, the keyring's
+/// TPM copy sealed for it as for a new one. Marked good when it comes up;
+/// if it does not, the good one comes back, as for any try.
+fn back(sealed_only: bool) -> Result<(), String> {
+    let mut esp = esp()?;
+    let state = read_state(&mut esp)?;
+    let other = state.other();
+    let next = state.back().map_err(|_| format!("kernel {} is being tried at the next start already", slot_name(other)))?;
+    let size = esp
+        .find(slot_path(other))
+        .map_err(|_| format!("kernel {}: none - there is no kernel before kernel {} to go back to", slot_name(other), slot_name(state.good)))?
+        .size;
+    let said = put_up(esp, other, next, None, sealed_only)?;
+    println!(
+        "kernels: kernel {} ({} KiB), the kernel before kernel {}, is tried again at the next start, and kernel {} comes back if it does not come up",
+        slot_name(other),
+        size / 1024,
+        slot_name(state.good),
+        slot_name(state.good)
+    );
+    if let Some(said) = said {
+        println!("{said}");
+    }
+    Ok(())
+}
+
+/// A start that fell back from kernel `tried` (j102-kernel-1): the
+/// keyring's copy sealed for its start is let go - keyd is told the next
+/// start is this kernel's (`running`, its measurement), and a copy for
+/// another kernel's start then goes. A kernel that never came up no
+/// longer unlocks the ring.
+fn let_go(tried: u8, running: &[u8; 32]) {
+    use taaj::keyring::{KeyError, Keyring, NextStart, NO_SUCH};
     let Some(keyring) = Keyring::kernels() else { return };
-    match keyring.tpm_next(&crypto::sha2::sha256(kernel)) {
-        Ok(true) => println!("kernels: the keyring's TPM copy sealed for it too: its first start unlocks the ring without the passphrase"),
-        Ok(false) => println!("kernels: the keyring's TPM copy unlocks its first start as it is (this start's PCR 9 is not measured)"),
-        Err(KeyError::Refused(NO_SUCH, _)) => {}
-        Err(KeyError::Refused(LOCKED, _)) => {
-            println!("kernels: the keyring is locked, so its TPM copy was not sealed for the new kernel: its first start asks for the passphrase once")
-        }
-        Err(error) => println!(
-            "kernels: the keyring's TPM copy was not sealed for the new kernel ({}): its first start asks for the passphrase once",
-            error.describe()
+    match keyring.tpm_next(running) {
+        Ok(NextStart::Same) => println!("[kernels] the keyring keeps no TPM copy for kernel {}'s start: it does not unlock the ring", slot_name(tried)),
+        Ok(NextStart::Sealed(_)) => println!(
+            "[kernels] the keyring's TPM copy for kernel {}'s start replaced by one for this kernel's measurement (this start's PCR 9 is not the loader's for it)",
+            slot_name(tried)
         ),
+        Err(KeyError::Refused(NO_SUCH, _)) => {}
+        Err(error) => println!("[kernels] the keyring's TPM copy for kernel {}'s start was not let go ({})", slot_name(tried), error.describe()),
     }
 }
 
 fn mark_good(slot: u8) -> Result<(), String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
-    if state.trying == slot {
-        write_state(&mut esp, State { good: slot, trying: b'-', left: 0 })?;
-        finish(esp)?;
-        println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot));
-    } else if state.good == slot {
-        println!("[kernels] kernel {}: good", slot_name(slot));
-    } else {
+    let tried = read_tried(&mut esp);
+    match state.at_start(slot, tried) {
+        Start::CameUp(next) => {
+            write_state(&mut esp, next)?;
+            let _ = esp.remove(TRIED);
+            finish(esp)?;
+            println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot));
+        }
+        Start::FellBack(failed) => {
+            let running = measure(&mut esp, slot_path(slot));
+            let _ = esp.remove(TRIED);
+            finish(esp)?;
+            println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
+            match running {
+                Ok(running) => let_go(failed, &running),
+                Err(why) => println!("[kernels] the keyring's TPM copy for kernel {}'s start was not let go: {why}", slot_name(failed)),
+            }
+        }
+        Start::Good { stale } => {
+            if stale {
+                let _ = esp.remove(TRIED);
+                finish(esp)?;
+            }
+            println!("[kernels] kernel {}: good", slot_name(slot));
+        }
         // Booted by its file name from the menu: not a try.
-        println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot));
+        Start::Neither => println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot)),
     }
     Ok(())
 }
@@ -240,11 +407,14 @@ fn main() -> i64 {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match words[..] {
         [] => show(),
-        ["try", file] => try_kernel(file),
+        ["try", file] => try_kernel(file, false),
+        ["try", "--sealed", file] => try_kernel(file, true),
+        ["back"] => back(false),
+        ["back", "--sealed"] => back(true),
         ["good", "a"] => mark_good(b'a'),
         ["good", "b"] => mark_good(b'b'),
         _ => {
-            eprintln!("usage: kernels [try FILE | good a|b]");
+            eprintln!("usage: kernels [try [--sealed] FILE | back [--sealed] | good a|b]");
             return 2;
         }
     };
