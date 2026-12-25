@@ -1,0 +1,447 @@
+//! The panel menu's entries (K275, k275-menu-1): what the menu lists,
+//! read from files, so that a program installed later - a package put
+//! in use with `pkg add` - is in the menu without the display being
+//! built again.
+//!
+//! An entry is a small text file, `NAME.entry`, in the manifests' and
+//! service files' style - one `key value` a line, `#` for a comment:
+//!
+//! ```text
+//!   # greet: the app guide's example (docs/app-guide.md)
+//!   name greet           what the menu shows, and what its search
+//!                        matches: 1 to NAME_MAX printable ASCII
+//!                        characters; the program's name if left out
+//!   program greet        the program started: what the panel's LAUNCH
+//!                        carries (abi::stream::launched) - letters,
+//!                        digits and '-', at most PROGRAM_MAX
+//! ```
+//!
+//! Where they are: the system's own (`BUILTIN`, the files in `gui/apps/`,
+//! built into the display - it starts from a CD with no disk, no
+//! /system, and the menu must still start a terminal), then every
+//! `/system/apps/*.entry` - the files of the packages in use, which the
+//! packages service shows read-only, each package signed by a key the
+//! machine trusts. A package carries its entry as any other file
+//! (`pkgtool pack ... --dir apps --file apps/NAME.entry=...`); pkgtool's
+//! one-owner rule keeps two packages from carrying one path.
+//!
+//! What an entry can do: name a program, nothing more. The display sends
+//! that name the way it always has (`Event::Launch`): the terminal's
+//! shell checks it again (`abi::stream::launched`) and starts it as it
+//! starts a typed name, with its own manifest's grants and its own
+//! signature check. An entry carries no command line, no arguments, no
+//! path: there is nothing in one for the shell's language to read.
+//!
+//! Reading is strict on what it knows and lenient on what it does not:
+//! a known key twice, a bad name or program, or no program refuses the
+//! entry (it is skipped, and the display's log says why); a key it does
+//! not know - `icon` or `category`, say, written for a later display -
+//! is passed over, so that an entry written for a newer display still
+//! shows in an older one.
+//!
+//! The list (`menu`): the system's entries first, in their order - the
+//! order the menu has always had, which people and the boot tests know
+//! by row - then the packages', sorted by name (case ignored), so that
+//! where one lands does not hang on its file's name. An entry whose
+//! name or program is already listed is a duplicate, skipped: a package
+//! cannot put a second "terminal" in the menu, nor take the system's
+//! place. At most ENTRIES_MAX in all; the menu shows MENU_MAX rows of
+//! them, and its search reaches the rest.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// Where the packages' entries are, under /system (the packages
+/// service's root).
+pub const DIRECTORY: &str = "apps";
+/// An entry file's name ends so.
+pub const SUFFIX: &str = ".entry";
+/// The biggest entry file read: an entry is a few lines.
+pub const FILE_MAX: usize = 1024;
+/// The most entries the menu holds, the system's included.
+pub const ENTRIES_MAX: usize = 64;
+/// The longest name: as long as the longest program, which is the name
+/// when an entry gives none. A row shows what fits (`draw_menu_entry`);
+/// the search matches the whole name.
+pub const NAME_MAX: usize = PROGRAM_MAX;
+/// The longest program: abi::stream::LAUNCH_NAME_MAX (gui does not
+/// depend on abi; `program_is_what_launch_carries` holds them together).
+pub const PROGRAM_MAX: usize = 32;
+
+/// The system's own entries: each file of `gui/apps/`, its name and its
+/// text, in the menu's order. A test (`the_builtin_list_is_the_directory`)
+/// fails on a file there that is not listed, or a line with no file.
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("terminal.entry", include_str!("../apps/terminal.entry")),
+    ("counter.entry", include_str!("../apps/counter.entry")),
+    ("calc.entry", include_str!("../apps/calc.entry")),
+    ("fileman.entry", include_str!("../apps/fileman.entry")),
+    ("settings.entry", include_str!("../apps/settings.entry")),
+];
+
+/// One entry of the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// What the menu shows and its search matches.
+    pub name: String,
+    /// The program started.
+    pub program: String,
+}
+
+/// The menu's search matches an entry by its name.
+impl AsRef<str> for Entry {
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Why an entry file is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Longer than FILE_MAX.
+    TooBig,
+    /// Not UTF-8, or a line with a control character in it.
+    NotText,
+    /// A line with a key and no value.
+    NoValue,
+    /// `name` or `program` given twice.
+    Twice(&'static str),
+    /// No `program` line.
+    NoProgram,
+    /// The name is empty, too long, or not printable ASCII.
+    BadName,
+    /// The program is not what LAUNCH carries.
+    BadProgram,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::TooBig => write!(f, "longer than {FILE_MAX} bytes"),
+            Refused::NotText => write!(f, "not text"),
+            Refused::NoValue => write!(f, "a key with no value"),
+            Refused::Twice(key) => write!(f, "`{key}` given twice"),
+            Refused::NoProgram => write!(f, "no `program` line"),
+            Refused::BadName => write!(f, "a name not of 1 to {NAME_MAX} printable characters"),
+            Refused::BadProgram => write!(f, "a program not of 1 to {PROGRAM_MAX} letters, digits or '-'"),
+        }
+    }
+}
+
+/// Whether `program` is a name the panel's LAUNCH carries: letters,
+/// digits and '-', 1 to PROGRAM_MAX of them - abi::stream::launched's
+/// rule, so the shell never refuses what the menu shows.
+pub fn program_is_valid(program: &str) -> bool {
+    !program.is_empty() && program.len() <= PROGRAM_MAX && program.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `name` can be shown: 1 to NAME_MAX printable ASCII
+/// characters (the menu's rows draw ASCII), not starting or ending with
+/// a space.
+pub fn name_is_valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= NAME_MAX && name.bytes().all(|b| b.is_ascii_graphic() || b == b' ') && !name.starts_with(' ') && !name.ends_with(' ')
+}
+
+/// Whether a file listed in /system/apps is an entry: `NAME.entry`,
+/// NAME not empty and not hidden.
+pub fn is_entry_file(file: &str) -> bool {
+    file.strip_suffix(SUFFIX).is_some_and(|stem| !stem.is_empty() && !stem.starts_with('.') && !stem.contains('/'))
+}
+
+/// An entry file's text, read.
+pub fn parse(text: &[u8]) -> Result<Entry, Refused> {
+    if text.len() > FILE_MAX {
+        return Err(Refused::TooBig);
+    }
+    let text = core::str::from_utf8(text).map_err(|_| Refused::NotText)?;
+    let mut name = None;
+    let mut program = None;
+    for line in text.lines() {
+        // A control character - an escape, say - is never shown, and
+        // never let into the log through a value.
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(Refused::NotText);
+        }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match line.split_once([' ', '\t']) {
+            Some((key, value)) => (key, value.trim()),
+            None => (line, ""),
+        };
+        let slot = match key {
+            "name" => &mut name,
+            "program" => &mut program,
+            // A key for a later display: passed over (see the top).
+            _ => continue,
+        };
+        if value.is_empty() {
+            return Err(Refused::NoValue);
+        }
+        if slot.is_some() {
+            return Err(Refused::Twice(if key == "name" { "name" } else { "program" }));
+        }
+        *slot = Some(value);
+    }
+    let program = program.ok_or(Refused::NoProgram)?;
+    if !program_is_valid(program) {
+        return Err(Refused::BadProgram);
+    }
+    let name = name.unwrap_or(program);
+    if !name_is_valid(name) {
+        return Err(Refused::BadName);
+    }
+    Ok(Entry { name: String::from(name), program: String::from(program) })
+}
+
+/// The menu as built: its entries, and a line for the log for each
+/// entry left out and why.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Menu {
+    pub entries: Vec<Entry>,
+    pub skipped: Vec<String>,
+}
+
+impl Menu {
+    /// How many entries it has.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// The menu: `builtin`'s entries (each `(file, text)`), in their order,
+/// then `packaged`'s (each `(file, text)` as read from /system/apps),
+/// sorted by name with case ignored - then by name, then by file, so
+/// the order never hangs on how the directory was listed. An entry that
+/// does not parse, or whose name (case ignored) or program is already
+/// in the menu, is skipped with a line saying why; so is every one past
+/// ENTRIES_MAX.
+pub fn menu(builtin: &[(&str, &str)], packaged: &[(&str, &[u8])]) -> Menu {
+    let mut built = Menu::default();
+    let add = |built: &mut Menu, place: String, entry: Entry| {
+        let clash = built.entries.iter().find(|e| e.program == entry.program || e.name.eq_ignore_ascii_case(&entry.name));
+        if let Some(earlier) = clash {
+            built.skipped.push(format!("{place}: \"{}\" ({}) is listed already, as \"{}\" ({})", entry.name, entry.program, earlier.name, earlier.program));
+        } else if built.entries.len() == ENTRIES_MAX {
+            built.skipped.push(format!("{place}: past the {ENTRIES_MAX} entries the menu holds"));
+        } else {
+            built.entries.push(entry);
+        }
+    };
+    for &(file, text) in builtin {
+        match parse(text.as_bytes()) {
+            Ok(entry) => add(&mut built, format!("the system's {file}"), entry),
+            Err(why) => built.skipped.push(format!("the system's {file}: {why}")),
+        }
+    }
+    let mut read: Vec<(&str, Entry)> = Vec::new();
+    for &(file, text) in packaged {
+        match parse(text) {
+            Ok(entry) => read.push((file, entry)),
+            Err(why) => built.skipped.push(format!("/system/{DIRECTORY}/{file}: {why}")),
+        }
+    }
+    read.sort_by(|(a_file, a), (b_file, b)| {
+        let lower = |s: &str| s.to_ascii_lowercase();
+        lower(&a.name).cmp(&lower(&b.name)).then_with(|| a.name.cmp(&b.name)).then_with(|| a_file.cmp(b_file))
+    });
+    for (file, entry) in read {
+        add(&mut built, format!("/system/{DIRECTORY}/{file}"), entry);
+    }
+    built
+}
+
+/// The system's entries alone: the menu before /system is read, or
+/// with no /system to read.
+pub fn builtin() -> Menu {
+    menu(BUILTIN, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, program: &str) -> Entry {
+        Entry { name: String::from(name), program: String::from(program) }
+    }
+
+    fn names(menu: &Menu) -> Vec<&str> {
+        menu.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_entry_is_read() {
+        let text = b"# greet: the app guide's example\nname Greeter\nprogram greet\n";
+        assert_eq!(parse(text), Ok(entry("Greeter", "greet")));
+        // Tabs and blanks around, no last newline.
+        assert_eq!(parse(b"  program\tgreet  \n\tname   Say hello"), Ok(entry("Say hello", "greet")));
+        // No name: the program's.
+        assert_eq!(parse(b"program greet"), Ok(entry("greet", "greet")));
+        // A key for a later display is passed over.
+        assert_eq!(parse(b"program greet\nicon greet.png\ncategory Accessories\n"), Ok(entry("greet", "greet")));
+    }
+
+    #[test]
+    fn a_bad_entry_is_refused() {
+        assert_eq!(parse(b""), Err(Refused::NoProgram));
+        assert_eq!(parse(b"name greet\n"), Err(Refused::NoProgram));
+        assert_eq!(parse(b"program\n"), Err(Refused::NoValue));
+        assert_eq!(parse(b"program greet\nname\n"), Err(Refused::NoValue));
+        assert_eq!(parse(b"program greet\nprogram calc\n"), Err(Refused::Twice("program")));
+        assert_eq!(parse(b"program greet\nname a\nname b\n"), Err(Refused::Twice("name")));
+        assert_eq!(parse(b"program \xff\n"), Err(Refused::NotText));
+        assert_eq!(parse(b"program greet\nname a\x1b[2Jb\n"), Err(Refused::NotText));
+        assert_eq!(parse(&[b'#'; FILE_MAX + 1]), Err(Refused::TooBig));
+        let mut just = alloc::vec![b'#'; FILE_MAX - 14];
+        just.extend_from_slice(b"\nprogram greet");
+        assert_eq!(just.len(), FILE_MAX);
+        assert_eq!(parse(&just), Ok(entry("greet", "greet")));
+    }
+
+    #[test]
+    fn a_program_is_only_a_name_the_shell_starts() {
+        // Nothing the shell's language would read: no blank, no ';', no
+        // '&', no '$', no path, no argument.
+        for bad in ["greet; rm -r /", "greet &", "$(x)", "/bin/greet", "../greet", "greet --all", "a_b", "a.b", "naïve"] {
+            assert_eq!(parse(format!("program {bad}\n").as_bytes()), Err(Refused::BadProgram), "{bad}");
+        }
+        assert_eq!(parse(format!("program {}\n", "a".repeat(PROGRAM_MAX)).as_bytes()).map(|e| e.program.len()), Ok(PROGRAM_MAX));
+        assert_eq!(parse(format!("program {}\n", "a".repeat(PROGRAM_MAX + 1)).as_bytes()), Err(Refused::BadProgram));
+        assert!(program_is_valid("git-remote-http") && program_is_valid("x2"));
+    }
+
+    #[test]
+    fn program_is_what_launch_carries() {
+        // abi::stream::LAUNCH_NAME_MAX and its rule, written here too
+        // (kernel/abi/src/lib.rs, `launched`): change both together.
+        assert_eq!(PROGRAM_MAX, 32);
+        for b in 0u8..=255 {
+            let s = [b];
+            let one = core::str::from_utf8(&s).unwrap_or("");
+            if !one.is_empty() {
+                assert_eq!(program_is_valid(one), b.is_ascii_alphanumeric() || b == b'-', "{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_shown_as_it_is() {
+        assert!(name_is_valid("File manager") && name_is_valid("C++ IDE"));
+        assert!(!name_is_valid(" padded") && !name_is_valid("padded ") && !name_is_valid(""));
+        assert!(!name_is_valid(&"n".repeat(NAME_MAX + 1)) && name_is_valid(&"n".repeat(NAME_MAX)));
+        assert_eq!(parse("program x\nname Café\n".as_bytes()), Err(Refused::BadName));
+    }
+
+    #[test]
+    fn entry_files_are_named_so() {
+        assert!(is_entry_file("greet.entry"));
+        assert!(!is_entry_file(".entry") && !is_entry_file(".hidden.entry") && !is_entry_file("greet.entry~") && !is_entry_file("greet"));
+        assert!(!is_entry_file("a/b.entry"));
+    }
+
+    #[test]
+    fn the_system_s_entries_are_the_menu_it_always_had() {
+        let menu = builtin();
+        assert!(menu.skipped.is_empty(), "{:?}", menu.skipped);
+        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings"]);
+        assert!(menu.entries.iter().all(|e| e.name == e.program));
+    }
+
+    #[test]
+    fn the_builtin_list_is_the_directory() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/apps");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        on_disk.sort();
+        let mut listed: Vec<String> = BUILTIN.iter().map(|(file, _)| String::from(*file)).collect();
+        listed.sort();
+        assert_eq!(on_disk, listed, "gui/apps/ and BUILTIN differ");
+        for (file, text) in BUILTIN {
+            assert_eq!(std::fs::read_to_string(format!("{dir}/{file}")).unwrap(), *text);
+            assert!(is_entry_file(file));
+        }
+    }
+
+    #[test]
+    fn packages_come_after_sorted_by_name() {
+        let packaged: [(&str, &[u8]); 4] = [
+            ("zed.entry", b"program zed\n"),
+            ("b.entry", b"name paint\nprogram paint\n"),
+            ("a.entry", b"name Browse\nprogram browse\n"),
+            ("m.entry", b"name clock\nprogram clock\n"),
+        ];
+        let menu = menu(BUILTIN, &packaged);
+        assert!(menu.skipped.is_empty(), "{:?}", menu.skipped);
+        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings", "Browse", "clock", "paint", "zed"]);
+        // However the directory listed them.
+        let mut reversed = packaged;
+        reversed.reverse();
+        assert_eq!(super::menu(BUILTIN, &reversed), menu);
+    }
+
+    #[test]
+    fn duplicates_are_skipped_and_said() {
+        let packaged: [(&str, &[u8]); 4] = [
+            // The system's terminal, by program: a package cannot take it.
+            ("myterm.entry", b"name My terminal\nprogram terminal\n"),
+            // The system's name, case ignored, another program.
+            ("calc2.entry", b"name Calc\nprogram evilcalc\n"),
+            ("greet.entry", b"program greet\n"),
+            ("greet2.entry", b"name Greeter\nprogram greet\n"),
+        ];
+        let menu = menu(BUILTIN, &packaged);
+        assert_eq!(names(&menu), ["terminal", "counter", "calc", "fileman", "settings", "greet"]);
+        assert_eq!(menu.skipped.len(), 3, "{:?}", menu.skipped);
+        assert!(menu.skipped.iter().any(|s| s.starts_with("/system/apps/myterm.entry: ") && s.contains("listed already")));
+        assert!(menu.skipped.iter().any(|s| s.starts_with("/system/apps/calc2.entry: ")));
+        assert!(menu.skipped.iter().any(|s| s.starts_with("/system/apps/greet2.entry: ")));
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_with_a_line_and_the_rest_kept() {
+        let packaged: [(&str, &[u8]); 3] = [("bad.entry", b"program greet; reboot\n"), ("empty.entry", b""), ("good.entry", b"program greet\n")];
+        let menu = menu(BUILTIN, &packaged);
+        assert_eq!(names(&menu).last(), Some(&"greet"));
+        assert_eq!(menu.len(), 6);
+        assert_eq!(
+            menu.skipped,
+            [
+                format!("/system/apps/bad.entry: {}", Refused::BadProgram),
+                format!("/system/apps/empty.entry: {}", Refused::NoProgram),
+            ]
+        );
+        // A bad system entry too (never shipped: the test above).
+        let menu = super::menu(&[("broken.entry", "name x\n"), ("t.entry", "program terminal\n")], &[]);
+        assert_eq!(names(&menu), ["terminal"]);
+        assert_eq!(menu.skipped, [format!("the system's broken.entry: {}", Refused::NoProgram)]);
+    }
+
+    #[test]
+    fn the_menu_holds_at_most_entries_max() {
+        let texts: Vec<(String, String)> = (0..ENTRIES_MAX + 3).map(|n| (format!("p{n:03}.entry"), format!("program p{n:03}\n"))).collect();
+        let packaged: Vec<(&str, &[u8])> = texts.iter().map(|(f, t)| (f.as_str(), t.as_bytes())).collect();
+        let menu = menu(BUILTIN, &packaged);
+        assert_eq!(menu.len(), ENTRIES_MAX);
+        assert_eq!(menu.entries[5].program, "p000");
+        assert_eq!(menu.skipped.len(), BUILTIN.len() + 3);
+        assert!(menu.skipped.iter().all(|s| s.contains("past the")));
+    }
+
+    #[test]
+    fn the_search_finds_entries_by_name() {
+        let menu = menu(BUILTIN, &[("g.entry", b"name Greeter\nprogram greet\n")]);
+        let mut search = crate::launcher::Search::new();
+        for b in b"gre" {
+            search.type_char(*b);
+        }
+        let found = search.results(&menu.entries);
+        assert_eq!(found.iter().map(|&n| menu.entries[n].program.as_str()).collect::<Vec<_>>(), ["greet"]);
+        assert_eq!(search.program(&menu.entries, 0), Some(5));
+    }
+}

@@ -45,8 +45,31 @@ Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet
 
 1. **Its manifest**: `user/manifests/greet.manifest` says what the program may ask for, one `uses SERVICE` a line. A windowed application needs `uses windows`; one that reads or writes files `uses files` (and `tmp`, `mnt`, ... for those trees). A program without one gets an empty manifest (`pkgtool programs`): write one.
 2. **The disk's list**: add a line `APP_PROGRAMS += NAME` in the `Makefile` (an application goes on the run disks, and on the test disks of the tests that use it - `make-test-disk`'s third argument - not on every test disk: each app carries the toolkit and the text shaper, ~0.5 MB). The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
-3. **Run it**: `make run64`, then `greet &` in the terminal. The panel's menu lists only the programs the display names (`LAUNCHERS` in `user/src/bin/display.rs`) - a list you can ask to have yours added to.
+3. **Run it**: `make run64`, then `greet &` in the terminal.
 4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357).
+
+## Its entry in the panel's menu
+
+The panel's menu (top left, Super or Ctrl+Escape) is read from files (K275, `k275-menu-1`), so an application installed later is in it without the system being built again. An entry is a small text file, one `key value` a line, `#` for a comment:
+
+```text
+# greet: the app guide's example
+name Greeter
+program greet
+```
+
+- `program` (needed): the program started - letters, digits and `-`, at most 32. It is all the menu sends: the terminal's shell starts it as it starts a typed name, with its manifest's grants and its signature checked as for any program. There are no arguments, no paths and no command line in an entry.
+- `name`: what the menu shows and its search matches - printable ASCII, at most 32 characters (a row shows what fits). The program's name if left out.
+- Any other key is passed over, so an entry written for a later display (an `icon`, a `category`) still shows in this one.
+
+Where entries come from:
+
+- **A package**: the file `apps/NAME.entry` in it, which the packages service shows as `/system/apps/NAME.entry`. With `pkgtool`: `--dir apps --file apps/greet.entry=greet.entry`. A path has one owner among the packages in use, so name it after your program. The menu reads `/system/apps` each time it opens: `pkg add` and the next opening shows it, `pkg remove` and it is gone.
+- **The system's own** (terminal, counter, calc, fileman, settings): `gui/apps/*.entry`, built into the display and listed in `gui::apps::BUILTIN` - a CD boot has no /system, and its menu must still start a terminal. A host test fails on a file there that the list does not name.
+
+The menu lists the system's entries first, in their order, then the packages', sorted by name. An entry whose name (case ignored) or program is already listed is left out - a package cannot add a second `terminal` or take the system's place - and so is one that does not parse. Each is said once in the log: `[display] menu: an entry left out - /system/apps/NAME.entry: WHY`. The menu shows nine rows, chosen by digit, and its search reaches the rest (64 entries at most).
+
+Note: the shell finds programs in `/` and `/bin`. A program a package carries in `/system/bin` is not yet started by name (J99's open part, the shell's view of /system), so until then an entry is for a program the shell can start.
 
 ## Testing it
 
@@ -88,5 +111,5 @@ Writing the lock refuses a version that does not fit the change.
 ## Later
 
 - GTK or Qt on the display (K275's last part, after K216 and K230).
-- An application's own entry in the panel's menu from its manifest, rather than the display's list.
+- An entry's icon and category, shown in the menu (the format passes them over today).
 - A C interface to the toolkit, for applications not written in Rust.

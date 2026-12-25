@@ -1296,6 +1296,17 @@ struct Server {
     /// closes, because the window manager closes it before it says which
     /// row was chosen (`Decision::Launch`), and the row is read here.
     search: gui::launcher::Search,
+    /// The panel's menu (K119): the programs it starts, in its order -
+    /// the first terminal's shell starts them (`Event::Launch`). The
+    /// system's own entries, then each package's in /system/apps (K275,
+    /// `gui::apps`), read again as the menu opens (`read_menu`).
+    menu: Vec<gui::apps::Entry>,
+    /// Until when /system's entries are not asked for (MENU_RETRY): a
+    /// packages service that was too slow, or not there.
+    menu_rest_until: u64,
+    /// The entries last left out, each with why (`gui::apps::Menu`):
+    /// said in the log when they change.
+    menu_skipped: Vec<String>,
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
@@ -1404,9 +1415,24 @@ fn door_read(bytes: &[u8]) -> Option<Door> {
     }
 }
 
-/// The panel's menu (K119): the programs it starts, in its order - the
-/// first terminal's shell starts them (`Event::Launch`).
-const LAUNCHERS: [&str; 5] = ["terminal", "counter", "calc", "fileman", "settings"];
+/// A menu built (K275): its entries, and each one left out said in the
+/// log - a package's entry that is wrong, or one that would put a
+/// second program under a name already listed.
+fn menu_built(menu: gui::apps::Menu) -> Vec<gui::apps::Entry> {
+    for why in &menu.skipped {
+        println!("[display] menu: an entry left out - {why}");
+    }
+    menu.entries
+}
+
+/// How long the menu waits for each answer from /system as it opens
+/// (K275): its entries are a few small files, answered in well under a
+/// millisecond; a packages service that has not answered by then is
+/// not waited for - the menu opens with what it had.
+const MENU_PATIENCE: u64 = abi::TICKS_PER_SECOND / 5;
+/// After /system did not answer, or answered badly: not asked again for
+/// this long, so that a menu opened often never waits each time.
+const MENU_RETRY: u64 = 30 * abi::TICKS_PER_SECOND;
 
 /// A notification shows this many ticks (K126), at most NOTICES at once.
 const NOTICE_TICKS: u64 = 500;
@@ -1994,7 +2020,7 @@ impl Server {
         // the system's keys still (Ctrl+Escape, Alt+Tab). A digit first,
         // Escape and the rest go on as before.
         if self.desktop.menu_open() && down && self.modifiers & (CONTROL | ALT) == 0 {
-            let count = self.search.results(&LAUNCHERS).len();
+            let count = self.search.results(&self.menu).len();
             let changed = match code {
                 KEY_UP => self.search.step(-1, count),
                 KEY_DOWN => self.search.step(1, count),
@@ -2991,7 +3017,7 @@ impl Server {
     /// The panel's menu chose entry `entry` (K119): its program, started
     /// by the first terminal's shell.
     fn launch(&mut self, entry: u8) {
-        let Some(&name) = LAUNCHERS.get(usize::from(entry)) else { return };
+        let Some(name) = self.menu.get(usize::from(entry)).map(|entry| entry.program.clone()) else { return };
         match self.terminal.and_then(|id| self.client(id)) {
             Some(terminal) => {
                 terminal.send(Event::Launch(name.as_bytes()));
@@ -2999,6 +3025,115 @@ impl Server {
             }
             None => println!("[display] menu: start {name} - but there is no terminal to ask"),
         }
+    }
+
+    /// The menu's rows the window manager knows of: as many entries as
+    /// the menu shows, MENU_MAX at most (the search reaches the rest).
+    fn menu_rows(&self) -> u8 {
+        self.menu.len().min(gui::desktop::MENU_MAX) as u8
+    }
+
+    /// The menu's entries read again as it opens (K275): the system's,
+    /// then each package's in /system/apps - so a package put in use
+    /// since is in it, and one removed is not. If /system could not be
+    /// asked, the menu stays as it was. The window manager is told a new
+    /// count of rows, which decides what a click or a digit chooses.
+    fn read_menu(&mut self) {
+        let Some(packaged) = self.system_entries() else { return };
+        let files: Vec<(&str, &[u8])> = packaged.iter().map(|(name, text)| (name.as_str(), text.as_slice())).collect();
+        let built = gui::apps::menu(gui::apps::BUILTIN, &files);
+        // What was left out, said once - not at every opening.
+        if built.skipped != self.menu_skipped {
+            for why in &built.skipped {
+                println!("[display] menu: an entry left out - {why}");
+            }
+            self.menu_skipped = built.skipped;
+        }
+        if built.entries == self.menu {
+            return;
+        }
+        let rows = self.menu_rows();
+        self.menu = built.entries;
+        // The system's own come first, all of them (a host test).
+        let from_system = self.menu.len().saturating_sub(gui::apps::BUILTIN.len());
+        println!("[display] menu: {} entries, {from_system} from /system/{}", self.menu.len(), gui::apps::DIRECTORY);
+        if self.menu_rows() != rows {
+            self.damage.add(self.desktop.menu_area());
+            self.desktop.set_menu_entries(self.menu.len());
+            self.tell_wm(WmReport::MenuEntries { count: self.menu_rows() });
+        }
+    }
+
+    /// The entry files in /system/apps (K275), each its name and its
+    /// bytes - one longer than `gui::apps::FILE_MAX` as that many and one
+    /// more, unread, which the parser refuses as too big. None when
+    /// /system could not be asked (no packages service, or one that did
+    /// not answer in MENU_PATIENCE: then not asked again for MENU_RETRY);
+    /// an empty list when no package has an entry. Read only, through
+    /// the packages service, which shows signed packages alone.
+    fn system_entries(&mut self) -> Option<Vec<(String, Vec<u8>)>> {
+        let now = taaj::ticks();
+        if now < self.menu_rest_until {
+            return None;
+        }
+        let names = taaj::startup_handle(10).filter(|&names| taaj::memory_size(names).is_err())?;
+        let packages = match taaj::services::Services::new(names).lookup("packages") {
+            Ok(packages) => packages,
+            Err(why) => {
+                println!("[display] menu: no /system to read entries from ({}): the system's own alone", why.describe());
+                self.menu_rest_until = now + MENU_RETRY;
+                return None;
+            }
+        };
+        let files = taaj::files::Files::with_patience(packages, MENU_PATIENCE);
+        let mut listed: Vec<(String, u64)> = Vec::new();
+        let read = files.list(gui::apps::DIRECTORY, |name, kind, size| {
+            if kind == taaj::files::Kind::File && gui::apps::is_entry_file(name) {
+                listed.push((String::from(name), size));
+            }
+        });
+        let found = match read {
+            // No package has an entry (or none is in use).
+            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => Some(Vec::new()),
+            Err(why) => {
+                println!("[display] menu: /system/{} not read ({}): the menu as it was", gui::apps::DIRECTORY, why.describe());
+                self.menu_rest_until = now + MENU_RETRY;
+                None
+            }
+            Ok(_) => {
+                let mut found = Vec::new();
+                let mut cut = false;
+                // At most as many as the menu holds: a package with
+                // thousands of entries costs no more than that.
+                for (name, size) in listed.into_iter().take(gui::apps::ENTRIES_MAX) {
+                    if size > gui::apps::FILE_MAX as u64 {
+                        found.push((name, alloc::vec![0; gui::apps::FILE_MAX + 1]));
+                        continue;
+                    }
+                    // Kept to FILE_MAX and one more however long the file
+                    // has grown since it was listed: enough to refuse it.
+                    let mut text = Vec::new();
+                    let keep = |text: &mut Vec<u8>, piece: &[u8]| {
+                        let room = (gui::apps::FILE_MAX + 1).saturating_sub(text.len());
+                        text.extend_from_slice(&piece[..piece.len().min(room)]);
+                    };
+                    match files.read(&format!("{}/{name}", gui::apps::DIRECTORY), |piece| keep(&mut text, piece)) {
+                        Ok(_) => found.push((name, text)),
+                        Err(taaj::files::FileError::Unreachable(why)) => {
+                            println!("[display] menu: /system/{}/{name} not read ({why:?}): the menu as it was", gui::apps::DIRECTORY);
+                            self.menu_rest_until = now + MENU_RETRY;
+                            cut = true;
+                            break;
+                        }
+                        // Gone since it was listed, say: left out.
+                        Err(why) => println!("[display] menu: /system/{}/{name} not read: {}", gui::apps::DIRECTORY, why.describe()),
+                    }
+                }
+                (!cut).then_some(found)
+            }
+        };
+        let _ = taaj::close(packages);
+        found
     }
 
     /// The menu's search changed (K233): its rows and the search line
@@ -3059,10 +3194,10 @@ impl Server {
     fn menu_searched(&mut self) {
         self.damage.add(self.desktop.menu_area());
         self.damage.add(self.desktop.menu_button());
-        let found = self.search.results(&LAUNCHERS);
+        let found = self.search.results(&self.menu);
         let query = core::str::from_utf8(self.search.query()).unwrap_or("");
-        let names: Vec<&str> = found.iter().map(|&n| LAUNCHERS[n]).collect();
-        let chosen = found.get(self.search.selected(found.len())).map(|&n| LAUNCHERS[n]);
+        let names: Vec<&str> = found.iter().map(|&n| self.menu[n].name.as_str()).collect();
+        let chosen = found.get(self.search.selected(found.len())).map(|&n| self.menu[n].name.as_str());
         println!("[display] menu search \"{query}\": {} - chosen {}", if names.is_empty() { String::from("nothing") } else { names.join(", ") }, chosen.unwrap_or("none"));
         let said = match chosen {
             Some(name) => format!("{name}, {} of {}", self.search.selected(found.len()) + 1, found.len()),
@@ -4540,7 +4675,7 @@ impl Server {
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
                 let screen = self.desktop.screen();
-                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8, desk: self.desktop.desk() });
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: self.menu_rows(), desk: self.desktop.desk() });
                 let mut windows = [None; WINDOWS_MAX];
                 for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
                     let frame = window.frame();
@@ -4614,10 +4749,14 @@ impl Server {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
                 if open {
                     self.search.clear();
-                    // Its entries with the digit that starts each.
+                    // What is installed now (K275): a package put in use
+                    // since the last time is in it.
+                    self.read_menu();
+                    // Its entries with the digit that starts each - the
+                    // rows shown; the search reaches the rest.
                     let mut said = String::from("Menu.");
-                    for (n, name) in LAUNCHERS.iter().enumerate() {
-                        said.push_str(&format!(" {}, {name}.", n + 1));
+                    for (n, entry) in self.menu.iter().take(gui::desktop::MENU_MAX).enumerate() {
+                        said.push_str(&format!(" {}, {}.", n + 1, entry.name));
                     }
                     self.say(&said);
                 } else {
@@ -4628,7 +4767,7 @@ impl Server {
             // A row of the menu: the program it shows, which the search
             // may have changed (K233) - a row that shows nothing, nothing.
             Decision::Launch { entry } => {
-                match self.search.program(&LAUNCHERS, usize::from(entry)) {
+                match self.search.program(&self.menu, usize::from(entry)) {
                     Some(program) => self.launch(program as u8),
                     None => println!("[display] menu: row {} shows no program", entry + 1),
                 }
@@ -4987,7 +5126,7 @@ impl Server {
         // when the chosen one is not US (`Keyboard::shown_layout`).
         let shown_layout = self.keyboard.shown_layout();
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, menu, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -5082,7 +5221,7 @@ impl Server {
                     // in order when nothing is typed; the chosen row
                     // outlined, a row that shows nothing left empty.
                     if desktop.menu_open() {
-                        let found = search.results(&LAUNCHERS);
+                        let found = search.results(menu);
                         let chosen = search.selected(found.len());
                         for (n, entry) in desktop.menu() {
                             if entry.clip(&area).is_empty() {
@@ -5090,7 +5229,7 @@ impl Server {
                             }
                             match found.get(n) {
                                 Some(&program) => {
-                                    draw_menu_entry(&mut region, entry, n, LAUNCHERS[program].as_bytes(), theme, -area.x, -area.y);
+                                    draw_menu_entry(&mut region, entry, n, menu[program].name.as_bytes(), theme, -area.x, -area.y);
                                     if n == chosen {
                                         let r = entry.offset(-area.x, -area.y);
                                         for edge in [Rect::new(r.x, r.y, r.width, 2), Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), Rect::new(r.x, r.y, 2, r.height), Rect::new(r.x + r.width as i32 - 2, r.y, 2, r.height)] {
@@ -5451,6 +5590,12 @@ fn main() -> i64 {
         settings: Vec::new(),
         hover: None,
         search: gui::launcher::Search::new(),
+        // The system's entries until the menu first opens (K275): the
+        // window manager is told their count now, the packages' when it
+        // opens - /system may not be there yet.
+        menu: menu_built(gui::apps::builtin()),
+        menu_rest_until: 0,
+        menu_skipped: Vec::new(),
         reader: false,
         acceleration: Acceleration::DEFAULT,
         ime: None,
@@ -5468,14 +5613,14 @@ fn main() -> i64 {
         trusted_last: ("", 0),
         hold: taaj::hold::Hold::find(),
     };
-    server.desktop.set_menu_entries(LAUNCHERS.len());
+    server.desktop.set_menu_entries(server.menu.len());
     server.compose(server.desktop.screen());
     println!("[display] the screen goes off after {} minutes without a key or the pointer", gui::idle::DEFAULT_MINUTES);
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
     // The display's own state, as the one before it left it (desktop-19).
     let session = server.restore_session();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: server.desktop.desk() });
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: server.menu_rows(), desk: server.desktop.desk() });
     // The windows the display before this one kept (K204).
     server.restore_sessions();
     server.restore_windows();

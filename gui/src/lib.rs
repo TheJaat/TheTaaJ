@@ -2,6 +2,8 @@
 //!
 //! - `protocol`: what a program and the window server say to each other,
 //!   as bytes - opening a window, damage, keys, clicks, focus, closing.
+//! - `apps`: the panel menu's entries, from files (K275): the system's
+//!   own and each package's in /system/apps.
 //! - `calc`: the calculator's arithmetic (K121).
 //! - `canvas`: the drawing program's picture - a round brush along the
 //!   pointer's path, and a bounded undo history (paint-1, K236).
@@ -33,6 +35,7 @@
 extern crate alloc;
 
 pub mod animation;
+pub mod apps;
 pub mod calc;
 pub mod canvas;
 pub mod chooser;
