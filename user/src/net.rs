@@ -405,6 +405,38 @@ impl Net {
         }
     }
 
+    /// As `tcp_connect`, without waiting (k203-threads-2): the request
+    /// sent, and the connection's making followed by the returned
+    /// `Connecting` - on its `answer_channel`, which has a message once
+    /// the connection is made or known not to be (the service answers
+    /// TCP_CONNECT then; nothing new is asked of it). What a
+    /// non-blocking connect is made of (EINPROGRESS), and a connect that
+    /// a signal ends (EINTR) while the connection goes on being made, as
+    /// POSIX has it. Dropped before it is answered: both channels
+    /// closed, and the service closes the connection once made (its
+    /// channel gone), or gives it up.
+    pub fn tcp_connect_start(&self, to: impl Into<Ip>, port: u16) -> Result<Connecting, NetError> {
+        let to = to.into();
+        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+        let (answer, answer_theirs) = match crate::channel_create() {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = (crate::close(ours), crate::close(theirs));
+                return Err(NetError::Unreachable(error));
+            }
+        };
+        let request = match to {
+            Ip::V4(v4) => net::connect_encode(v4.0, port).to_vec(),
+            Ip::V6(v6) => net::connect6_encode(v6.0, port).to_vec(),
+        };
+        if let Err(error) = crate::send(self.requests, &request, &[answer_theirs, theirs]) {
+            // Not sent: all four still ours.
+            let _ = (crate::close(ours), crate::close(theirs), crate::close(answer), crate::close(answer_theirs));
+            return Err(NetError::Unreachable(error));
+        }
+        Ok(Connecting { answer, ours, to, port })
+    }
+
     /// Listens on `port` of this machine - or, for port 0, on a free
     /// one of the service's choosing (`TcpListener::port`).
     pub fn tcp_listen(&self, port: u16) -> Result<TcpListener, NetError> {
@@ -837,6 +869,57 @@ impl TcpListener {
 impl Drop for TcpListener {
     fn drop(&mut self) {
         let _ = crate::close(self.channel);
+    }
+}
+
+/// A connection being made (`Net::tcp_connect_start`): asked for, and
+/// not yet known to be made or not.
+pub struct Connecting {
+    /// Where the service answers TCP_CONNECT.
+    answer: Handle,
+    /// The connection's channel, once it is made.
+    ours: Handle,
+    to: Ip,
+    port: u16,
+}
+
+impl Connecting {
+    /// The channel that has a message (or its end) once the connection
+    /// is made or known not to be: to wait on, with others (READY).
+    pub fn answer_channel(&self) -> Handle {
+        self.answer
+    }
+
+    /// Whether the service has answered: then `finish` does not wait.
+    pub fn answered(&self) -> bool {
+        matches!(crate::poll(&[self.answer]), Ok(Some(_)))
+    }
+
+    /// The connection, or why there is none, once the service has
+    /// answered - Err(self), still being made, if it has not.
+    pub fn finish(self) -> Result<Result<TcpStream, NetError>, Connecting> {
+        let mut reply = [0u8; REPLY_MAX];
+        let received = match crate::receive_until(self.answer, &mut reply, &mut [], 0) {
+            Err(Error::TimedOut) => return Err(self),
+            received => received,
+        };
+        // The handles are taken from here on: no drop to close them.
+        let this = core::mem::ManuallyDrop::new(self);
+        let _ = crate::close(this.answer);
+        let outcome = match received {
+            Ok((3, _)) if reply[0] == net::OK => return Ok(Ok(TcpStream::new(this.ours, u16::from_le_bytes([reply[1], reply[2]]), this.to, this.port))),
+            Ok((n, _)) if n > 0 && reply[0] != net::OK => NetError::Refused(reply[0]),
+            Ok(_) => NetError::Refused(net::BAD_REQUEST),
+            Err(error) => NetError::Unreachable(error),
+        };
+        let _ = crate::close(this.ours);
+        Ok(Err(outcome))
+    }
+}
+
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        let _ = (crate::close(self.answer), crate::close(self.ours));
     }
 }
 

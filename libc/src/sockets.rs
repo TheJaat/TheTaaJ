@@ -19,8 +19,16 @@
 //! and recv. A socket may be non-blocking (K33: SOCK_NONBLOCK, fcntl's
 //! O_NONBLOCK, or MSG_DONTWAIT for one call): what would wait fails with
 //! EAGAIN instead - a read with nothing come, a write with no room, an
-//! accept with nobody waiting. (connect still waits: EINPROGRESS is not
-//! here.) poll asks each socket whether it is ready (K49, `ready`).
+//! accept with nobody waiting. poll asks each socket whether it is ready
+//! (K49, `ready`).
+//!
+//! connect (k203-threads-2) asks the service for the connection and
+//! follows its making (`taaj::net::Connecting`): a non-blocking socket
+//! says EINPROGRESS at once, poll says it writable once the connection
+//! is made or known not to be, and SO_ERROR (or the next connect) says
+//! which; a blocking one waits, and a handler without SA_RESTART ends
+//! the wait with EINTR - the connection goes on being made, as POSIX
+//! has it (connect again: EALREADY while it is; then 0, or why not).
 //!
 //! AF_INET6 (K36): the same, with a struct sockaddr_in6 for an address;
 //! an IPv6 socket reaches IPv4 machines too, as ::ffff:a.b.c.d (Linux's
@@ -52,7 +60,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 use alloc::sync::Arc;
 
-use taaj::net::{Arrival, Ip, Ipv4, Ipv6, NetError, TcpListener, TcpStream, UdpSocket};
+use taaj::net::{Arrival, Connecting, Ip, Ipv4, Ipv6, NetError, TcpListener, TcpStream, UdpSocket};
 use taaj::{Error, Handle};
 
 use crate::descriptors::{fail, shared, with, Open, Shared, State};
@@ -123,11 +131,17 @@ pub struct Socket {
     /// grow as a connection needs) and is not told. Programs and
     /// CPython's tests set them and stop on ENOPROTOOPT.
     buffers: [c_int; 2],
+    /// Why a connection made without waiting was not (k203-threads-2):
+    /// what SO_ERROR says once, or the next connect; 0 for nothing.
+    error: c_int,
 }
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Is {
     Fresh { port: u16, datagram: bool },
+    /// A connection being made (k203-threads-2): a non-blocking
+    /// connect's, or a blocking one's that a signal ended.
+    Connecting(Connecting),
     Connected { stream: TcpStream, shut: bool },
     Listening(TcpListener),
     /// A stream socket bound, not yet listening (k264-5): the service's
@@ -181,7 +195,7 @@ pub struct Readiness {
 
 impl Socket {
     fn new(is: Is, nonblocking: bool, six: bool) -> Socket {
-        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2] }
+        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2], error: 0 }
     }
 
     /// `read` on this socket.
@@ -224,6 +238,11 @@ impl Socket {
     /// `receive` that does not wait: EAGAIN if nothing is there.
     fn receive_now(&mut self, out: &mut [u8]) -> Result<(usize, Option<(Ip, u16)>), c_int> {
         let deadline = 0;
+        // A connection being made has nothing yet (`receive` waits on
+        // it); one that failed says why, once (k203-threads-2).
+        if let Some(code) = self.unmade() {
+            return Err(code);
+        }
         match &mut self.is {
             Is::Connected { stream, .. } => match stream.read_until(out, deadline) {
                 Ok(Some(count)) => Ok((count, None)),
@@ -265,6 +284,23 @@ impl Socket {
     /// Bytes out: to `to` for a datagram socket (or its peer), on the
     /// connection for a stream. How many went.
     fn send(&mut self, bytes: &[u8], dont_wait: bool, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
+        // A connection being made: sent to once made, as on Linux - at
+        // once EAGAIN without waiting, else after the wait (a handler
+        // without SA_RESTART ends it: EINTR). One that failed says why,
+        // once (k203-threads-2).
+        let unless = crate::interrupt::Unless::restartable();
+        loop {
+            match self.unmade() {
+                Some(EAGAIN) if !dont_wait => {
+                    let Is::Connecting(connecting) = &self.is else { continue };
+                    if unless.wait_ready(connecting.answer_channel()) == Err(Error::Interrupted) {
+                        return Err(EINTR);
+                    }
+                }
+                Some(code) => return Err(code),
+                None => break,
+            }
+        }
         if let Is::Fresh { port, datagram: true } = self.is {
             // A datagram socket's first send: bound now, to a free port
             // if bind did not name one.
@@ -307,10 +343,48 @@ impl Socket {
         }
     }
 
+    /// For a read or a write (k203-threads-2): EAGAIN while the
+    /// connection is being made, why it was not once it failed (taken:
+    /// said once), else None - go on.
+    fn unmade(&mut self) -> Option<c_int> {
+        self.settle();
+        match self.is {
+            Is::Connecting(_) => Some(EAGAIN),
+            Is::Fresh { datagram: false, .. } if self.error != 0 => Some(core::mem::take(&mut self.error)),
+            _ => None,
+        }
+    }
+
+    /// A connection being made whose answer has come (k203-threads-2):
+    /// Connected, or a fresh socket again with why not kept in `error`.
+    /// Anything else, or no answer yet: as it was.
+    fn settle(&mut self) {
+        let Is::Connecting(connecting) = &self.is else { return };
+        if !connecting.answered() {
+            return;
+        }
+        let Is::Connecting(connecting) = core::mem::replace(&mut self.is, Is::Fresh { port: 0, datagram: false }) else { return };
+        match connecting.finish() {
+            Ok(Ok(stream)) => self.is = Is::Connected { stream, shut: false },
+            Ok(Err(error)) => self.error = reason(error),
+            // (Answered, so never; as it was, if it were.)
+            Err(connecting) => self.is = Is::Connecting(connecting),
+        }
+    }
+
     /// Whether a read or a write would wait (K49), and what to wait on.
     pub fn ready(&mut self) -> Readiness {
         let none = Readiness { readable: false, writable: false, hung_up: false, wait_on: None, look_again: false };
+        // A connection being made: writable once it is (or is known not
+        // to be: then hung up too, and SO_ERROR says why), as on Linux.
+        self.settle();
+        if let Is::Fresh { datagram: false, .. } = self.is {
+            if self.error != 0 {
+                return Readiness { writable: true, hung_up: true, ..none };
+            }
+        }
         match &mut self.is {
+            Is::Connecting(connecting) => Readiness { wait_on: Some([connecting.answer_channel(), abi::wait::READY]), ..none },
             Is::Connected { stream, shut } => {
                 let readable = stream.readable();
                 let writable = !*shut && stream.writable();
@@ -675,11 +749,11 @@ fn unnamed(kind: c_int, protocol: c_int) -> c_int {
 /// `address` must be null or point to `length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    let socket = match socket_of(fd) {
+    let shared_socket = match socket_of(fd) {
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    let mut socket = socket.lock();
+    let mut socket = shared_socket.lock();
     if let Is::Unnamed { .. } = socket.is {
         return fail(EOPNOTSUPP);
     }
@@ -688,6 +762,23 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         Ok((to, port)) => (this_machine(to), port),
         Err(code) => return fail(code),
     };
+    // A connection made without waiting, answered since (k203-threads-2).
+    socket.settle();
+    // One that failed: why, once (as Linux's connect says the socket's
+    // error), and then a fresh socket.
+    if matches!(socket.is, Is::Fresh { port: 0, datagram: false }) && socket.error != 0 {
+        return fail(core::mem::take(&mut socket.error));
+    }
+    // Still being made: EALREADY, without waiting - or waited for again
+    // (a blocking connect a signal ended, asked again).
+    if let Is::Connecting(connecting) = &socket.is {
+        if socket.nonblocking {
+            return fail(EALREADY);
+        }
+        let answer = connecting.answer_channel();
+        drop(socket);
+        return connect_wait(&shared_socket, answer);
+    }
     match &mut socket.is {
         Is::Fresh { port: bound, datagram: true } => {
             let udp = match udp_bind(*bound, socket.six) {
@@ -710,18 +801,47 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
         // the service can make yet.)
         Is::Fresh { .. } | Is::Bound { .. } => return fail(EOPNOTSUPP),
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
+        // (Looked at above.)
+        Is::Connecting(_) => return fail(EALREADY),
         Is::Listening(_) | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     }
     if port == 0 {
         return fail(EINVAL);
     }
-    let stream = match net().map(|net| net.tcp_connect(to, port)) {
-        Ok(Ok(stream)) => stream,
+    let connecting = match net().map(|net| net.tcp_connect_start(to, port)) {
+        Ok(Ok(connecting)) => connecting,
         Ok(Err(error)) => return fail(reason(error)),
         Err(code) => return fail(code),
     };
-    socket.is = Is::Connected { stream, shut: false };
-    0
+    let answer = connecting.answer_channel();
+    socket.is = Is::Connecting(connecting);
+    if socket.nonblocking {
+        return fail(EINPROGRESS);
+    }
+    // The wait with the socket's lock let go: another thread may poll
+    // it, or ask its name, meanwhile.
+    drop(socket);
+    connect_wait(&shared_socket, answer)
+}
+
+/// A blocking connect's wait (k203-threads-2): until the service answers
+/// on `answer` - then 0, or why not - or a handler without SA_RESTART has
+/// run: EINTR, and the connection goes on being made (connect again, or
+/// poll and SO_ERROR, say how it went).
+fn connect_wait(socket: &Shared<Socket>, answer: Handle) -> c_int {
+    let unless = crate::interrupt::Unless::restartable();
+    if unless.wait_ready(answer) == Err(Error::Interrupted) {
+        return fail(EINTR);
+    }
+    let mut socket = socket.lock();
+    socket.settle();
+    match &socket.is {
+        Is::Connected { .. } => 0,
+        Is::Fresh { .. } if socket.error != 0 => fail(core::mem::take(&mut socket.error)),
+        // Closed meanwhile by another thread, or something else now.
+        Is::Connecting(_) => fail(EALREADY),
+        _ => fail(EBADF),
+    }
 }
 
 /// `bind(fd, address, length)`: the port the socket is to listen on, or
@@ -808,6 +928,7 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
         }
         Is::Listening(_) => return 0,
         Is::Connected { .. } | Is::Pair { .. } => return fail(EISCONN),
+        Is::Connecting(_) => return fail(EINVAL),
         Is::Fresh { .. } | Is::Datagram { .. } | Is::Unnamed { .. } => return fail(EOPNOTSUPP),
     };
     let six = socket.six;
@@ -1107,8 +1228,9 @@ fn is_datagram(socket: &Socket) -> bool {
 }
 
 /// `getsockopt(fd, level, option, value, length)`: an option's value, an
-/// int, as setsockopt leaves it here: SO_ERROR 0 (each call says its own
-/// failure, none is kept for later), SO_TYPE, SO_REUSEADDR as set (k264-5;
+/// int, as setsockopt leaves it here: SO_ERROR why a connection made
+/// without waiting was not (k203-threads-2), else 0 (each other call says
+/// its own failure), SO_TYPE, SO_REUSEADDR as set (k264-5;
 /// a port is free again at once here either way), SO_SNDBUF and
 /// SO_RCVBUF as set (k264-5: 16 KiB before, 2 KiB the least; a hint),
 /// TCP_NODELAY 1 (never delayed), IPV6_V6ONLY 0 (every IPv6 socket
@@ -1128,10 +1250,15 @@ pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, valu
         Err(code) => return fail(code),
     };
     let answer = {
-        let socket = socket.lock();
+        let mut socket = socket.lock();
         let datagram = is_datagram(&socket);
         match (level, option) {
-            (SOL_SOCKET, SO_ERROR) => 0,
+            // Why a connection made without waiting was not, once
+            // (k203-threads-2); 0 while it is being made, or was made.
+            (SOL_SOCKET, SO_ERROR) => {
+                socket.settle();
+                core::mem::take(&mut socket.error)
+            }
             (SOL_SOCKET, SO_TYPE) => {
                 if datagram {
                     SOCK_DGRAM
@@ -1184,6 +1311,8 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
         // SAFETY: the caller's promise.
         Is::Pair { .. } | Is::Unnamed { .. } => return unsafe { unnamed_to(address, length) },
         Is::Fresh { port, .. } => (None, *port),
+        // (Its port here is the service's to choose, and not said yet.)
+        Is::Connecting(_) => (None, 0),
         // A connection to this machine's loopback address is from it
         // too (k264-5); any other's address here is not asked.
         Is::Connected { stream, .. } => (Some(stream.peer().0).filter(|peer| is_loopback(*peer)), stream.local_port()),
@@ -1225,7 +1354,7 @@ pub unsafe extern "C" fn getpeername(fd: c_int, address: *mut c_void, length: *m
         Is::Datagram { peer: Some(peer), .. } => *peer,
         // SAFETY: the caller's promise.
         Is::Pair { .. } => return unsafe { unnamed_to(address, length) },
-        Is::Fresh { .. } | Is::Listening(_) | Is::Bound { .. } | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
+        Is::Fresh { .. } | Is::Connecting(_) | Is::Listening(_) | Is::Bound { .. } | Is::Datagram { peer: None, .. } | Is::Unnamed { .. } => return fail(ENOTCONN),
     };
     // SAFETY: the caller's promise.
     unsafe { address_to(address, length, ip, port, socket.six) };
