@@ -175,6 +175,8 @@ struct Wlan {
     /// 802.11w's counters as last said (k218-wifi-2).
     forged_seen: u64,
     queries_seen: u64,
+    /// Beacon protection's count as last said (k218-wifi-3).
+    beacons_seen: u64,
     /// Roaming's policy, and whether a roam of its is under way
     /// (k218-wifi-3).
     roamer: Roamer,
@@ -548,6 +550,12 @@ impl Wlan {
             self.queries_seen = counters.sa_queries;
             println!("[wlan] an unprotected deauthentication: the access point asked under the keys (SA Query) whether the connection stands");
         }
+        // Beacon protection (k218-wifi-3).
+        if counters.beacons_forged > self.beacons_seen {
+            let new = counters.beacons_forged - self.beacons_seen;
+            self.beacons_seen = counters.beacons_forged;
+            println!("[wlan] {new} beacon{} in the access point's name ignored: it did not check under the BIGTK (beacon protection)", if new == 1 { "" } else { "s" });
+        }
         if counters.forged > self.forged_seen {
             let new = counters.forged - self.forged_seen;
             self.forged_seen = counters.forged;
@@ -575,7 +583,7 @@ impl Wlan {
         // access points of one network).
         let find = |radio: &SimRadio, name: &str| radio.access_points().iter().position(|ap| ap.ssid() == name.as_bytes() || mac(name) == Some(ap.bssid()));
         let (what, name, seconds) = match words[..] {
-            [what @ ("forge-deauth" | "deauth-all"), name] => (what, name, 0),
+            [what @ ("forge-deauth" | "deauth-all" | "forge-beacon"), name] => (what, name, 0),
             ["drop", name, seconds] => match seconds.parse::<u64>() {
                 Ok(seconds) if (1..=600).contains(&seconds) => ("drop", name, seconds),
                 _ => return (REFUSED, String::from("drop NAME SECONDS: 1 to 600 seconds")),
@@ -602,7 +610,7 @@ impl Wlan {
                     }
                 };
             }
-            _ => return (REFUSED, String::from("forge-deauth NAME | deauth-all NAME | drop NAME SECONDS | signal NAME|ADDRESS DBM|off")),
+            _ => return (REFUSED, String::from("forge-deauth NAME | forge-beacon NAME | deauth-all NAME | drop NAME SECONDS | signal NAME|ADDRESS DBM|off")),
         };
         let Some(at) = find(&self.radio, name) else { return (NOT_FOUND, format!("no simulated access point {name}")) };
         match what {
@@ -610,6 +618,11 @@ impl Wlan {
                 self.radio.access_point_mut(at).forge_deauth(CARD, 7);
                 println!("[wlan] simulated: a deauthentication forged in {name}'s name");
                 (OK, format!("a deauthentication forged in {name}'s name, unprotected\n"))
+            }
+            "forge-beacon" => {
+                self.radio.access_point_mut(at).forge_beacon(now(), false);
+                println!("[wlan] simulated: a beacon forged in {name}'s name, its MIC under a key the forger made up");
+                (OK, format!("a beacon forged in {name}'s name\n"))
             }
             "deauth-all" => {
                 self.radio.access_point_mut(at).deauthenticate_all(3);
@@ -649,9 +662,15 @@ impl Wlan {
             } else {
                 "management frames not protected: the network does not offer 802.11w\n"
             });
+            if self.station.checks_beacons() {
+                text.push_str("beacons protected (BIGTK): the access point's beacons are believed only under its key\n");
+            }
         }
         text.push_str(&format!("frames: {} sent and {} received under CCMP, {} dropped\n", counters.sealed, counters.opened, counters.dropped));
         text.push_str(&format!("management frames: {} forged or replayed dropped, {} SA queries\n", counters.forged, counters.sa_queries));
+        if counters.beacons_forged > 0 || self.station.checks_beacons() {
+            text.push_str(&format!("beacons: {} forged or replayed dropped\n", counters.beacons_forged));
+        }
         text
     }
 }
@@ -751,6 +770,6 @@ fn main() -> i64 {
     radio.set_signal(AP3B_INDEX, None);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
-    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, roamer: Roamer::new(), roaming: false };
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, beacons_seen: 0, roamer: Roamer::new(), roaming: false };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }

@@ -37,6 +37,10 @@ pub struct GroupKey {
     /// agreed (k218-wifi-2): group-addressed robust management frames
     /// are checked with it (`bip::Receiver`).
     pub igtk: Option<Igtk>,
+    /// Beacon protection's key (k218-wifi-3), beside the IGTK when both
+    /// sides said Beacon Protection Enabled: the access point's beacons
+    /// are checked with it.
+    pub bigtk: Option<Igtk>,
 }
 
 impl Drop for GroupKey {
@@ -113,14 +117,20 @@ pub struct Supplicant {
     /// when the network offered it): then every message carrying the
     /// group key must carry the IGTK too (k218-wifi-2).
     pmf: bool,
-    /// The IGTK installed, compared as the GTK is.
-    igtk: Option<[u8; 16]>,
+    /// The group management cipher agreed (CMAC-128 unless the element
+    /// names another, k218-wifi-3), and whether beacon protection was:
+    /// then the BIGTK comes with the IGTK, and must.
+    cipher: crate::bip::Cipher,
+    beacons: bool,
+    /// The IGTK and BIGTK installed, compared as the GTK is.
+    igtk: Option<Vec<u8>>,
+    bigtk: Option<Vec<u8>>,
 }
 
 impl Drop for Supplicant {
     fn drop(&mut self) {
-        if let Some(igtk) = self.igtk.as_mut() {
-            crypto::ct::wipe(igtk);
+        for key in [self.igtk.as_mut(), self.bigtk.as_mut()].into_iter().flatten() {
+            crypto::ct::wipe(key);
         }
         crypto::ct::wipe(&mut self.pmk);
         crypto::ct::wipe(&mut self.gtk);
@@ -150,8 +160,20 @@ impl Supplicant {
             ptk: None,
             gtk: Vec::new(),
             igtk: None,
+            bigtk: None,
             pmf: ours.get(2..).and_then(|body| Rsn::parse(body).ok()).is_some_and(|rsn| rsn.capabilities & MFP_CAPABLE != 0 && rsn.group_management.is_some()),
+            cipher: ours.get(2..).and_then(|body| Rsn::parse(body).ok()).and_then(|rsn| rsn.group_management).and_then(crate::bip::Cipher::from_suite).unwrap_or(crate::bip::Cipher::Cmac128),
+            beacons: false,
         }
+    }
+
+    /// Beacon protection agreed (k218-wifi-3: the station said Beacon
+    /// Protection Enabled in its association request, to an access point
+    /// whose beacons said it): the BIGTK must then come with the IGTK.
+    /// Only with management frame protection.
+    pub fn with_beacon_protection(mut self) -> Supplicant {
+        self.beacons = self.pmf;
+        self
     }
 
     /// Whether the pairwise keys are installed.
@@ -238,7 +260,7 @@ impl Supplicant {
         if rsn != self.theirs.get(2..) {
             return Err(Error::Downgrade);
         }
-        let group = group_key(&found, key, self.pmf)?;
+        let group = group_key(&found, key, self.pmf.then_some(self.cipher), self.beacons)?;
         self.replay = Some(key.replay);
         let reply = Key {
             version: key.version,
@@ -261,7 +283,8 @@ impl Supplicant {
         self.ptk = self.temporary.take();
         self.state = State::Done;
         self.gtk = group.key.clone();
-        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key);
+        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key.clone());
+        self.bigtk = group.bigtk.as_ref().map(|bigtk| bigtk.key.clone());
         Ok(Step::Install(reply, Keys { tk: ptk.tk, group }))
     }
 
@@ -274,7 +297,7 @@ impl Supplicant {
             return Err(Error::Mic);
         }
         let data = unwrap(&ptk.kek, &key.data)?;
-        let group = group_key(&eapol::kdes(&data)?, key, self.pmf)?;
+        let group = group_key(&eapol::kdes(&data)?, key, self.pmf.then_some(self.cipher), self.beacons)?;
         self.replay = Some(key.replay);
         let reply = Key {
             version: key.version,
@@ -291,16 +314,17 @@ impl Supplicant {
         // The keys in use, sent again: not installed again, which would
         // reset their replay counters (KRACK's group key form) - the
         // IGTK's IPN as the GTK's PN.
-        let same_igtk = match (&group.igtk, &self.igtk) {
+        let same = |new: &Option<Igtk>, old: &Option<Vec<u8>>| match (new, old) {
             (Some(new), Some(old)) => crypto::ct::equal(&new.key, old),
             (None, _) => true,
             (Some(_), None) => false,
         };
-        if crypto::ct::equal(&group.key, &self.gtk) && same_igtk {
+        if crypto::ct::equal(&group.key, &self.gtk) && same(&group.igtk, &self.igtk) && same(&group.bigtk, &self.bigtk) {
             return Ok(Step::Send(reply));
         }
         self.gtk = group.key.clone();
-        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key);
+        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key.clone());
+        self.bigtk = group.bigtk.as_ref().map(|bigtk| bigtk.key.clone());
         Ok(Step::Group(reply, group))
     }
 
@@ -316,7 +340,11 @@ impl Supplicant {
 /// must be there with management frame protection (`pmf`) - a message
 /// without it would leave broadcast deauthentications unchecked - and
 /// is ignored without (k218-wifi-2).
-fn group_key(found: &[Kde], key: &Key, pmf: bool) -> Result<GroupKey, Error> {
+///
+/// With beacon protection (`beacons`, k218-wifi-3) the BIGTK KDE must be
+/// there too, key ID 6 or 7. Each key is its cipher's length (`pmf`: the
+/// group management cipher agreed).
+fn group_key(found: &[Kde], key: &Key, pmf: Option<crate::bip::Cipher>, beacons: bool) -> Result<GroupKey, Error> {
     let (gtk, id) = found
         .iter()
         .find_map(|kde| match kde {
@@ -326,17 +354,23 @@ fn group_key(found: &[Kde], key: &Key, pmf: bool) -> Result<GroupKey, Error> {
         .ok_or(Error::Malformed)?;
     let mut rsc = [0u8; 8];
     rsc[..6].copy_from_slice(&key.rsc[..6]);
-    let igtk = if pmf {
-        let igtk = found.iter().find_map(|kde| match kde {
-            // BIP-CMAC-128's key: 16 bytes; key IDs 4 and 5 (12.7.2).
-            Kde::Igtk { id, pn, key } if matches!(id, 4 | 5) => <[u8; 16]>::try_from(*key).ok().map(|key| Igtk { key, id: *id, ipn: bip::ipn(*pn) }),
-            _ => None,
-        });
-        Some(igtk.ok_or(Error::Malformed)?)
-    } else {
-        None
+    let (igtk, bigtk) = match pmf {
+        Some(cipher) => {
+            // The cipher's key length (16 bytes for CMAC-128); key IDs 4
+            // and 5 for the IGTK, 6 and 7 for the BIGTK (12.7.2).
+            let igtk = found.iter().find_map(|kde| match kde {
+                Kde::Igtk { id, pn, key } if matches!(id, 4 | 5) && key.len() == cipher.key_length() => Some(Igtk { key: key.to_vec(), id: *id, ipn: bip::ipn(*pn), cipher }),
+                _ => None,
+            });
+            let bigtk = found.iter().find_map(|kde| match kde {
+                Kde::Bigtk { id, pn, key } if matches!(id, 6 | 7) && key.len() == cipher.key_length() => Some(Igtk { key: key.to_vec(), id: *id, ipn: bip::ipn(*pn), cipher }),
+                _ => None,
+            });
+            (Some(igtk.ok_or(Error::Malformed)?), if beacons { Some(bigtk.ok_or(Error::Malformed)?) } else { None })
+        }
+        None => (None, None),
     };
-    Ok(GroupKey { key: gtk, id, rsc: u64::from_le_bytes(rsc), igtk })
+    Ok(GroupKey { key: gtk, id, rsc: u64::from_le_bytes(rsc), igtk, bigtk })
 }
 
 /// Key data, unwrapped with the KEK.

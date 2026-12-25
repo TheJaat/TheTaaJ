@@ -316,3 +316,96 @@ fn the_time_away_scanning_is_not_counted_as_the_access_point_unheard() {
     run_until(&mut station, &mut radio, 3000, |station| !station.is_connected());
     assert_eq!(station.failure(), Some(Failure::LinkLost));
 }
+
+/// A WPA3 access point (beacon protection on, as the sim's WPA3 ones
+/// are) and the station joined to it.
+fn wpa3_joined(cipher: Option<crate::bip::Cipher>, beacons: bool) -> (Station, SimRadio) {
+    let mut ap = AccessPoint::with_security(SSID, PASSPHRASE, Security::Wpa3, 6, A, random).unwrap().with_beacon_protection(beacons);
+    if let Some(cipher) = cipher {
+        ap = ap.with_management_cipher(cipher).unwrap();
+    }
+    let mut radio = SimRadio::new(STA, ap, clock);
+    let mut station = Station::new(STA, random);
+    station.join(SSID, PASSPHRASE, clock()).unwrap();
+    run_until(&mut station, &mut radio, 20_000, |station| station.is_settled());
+    assert!(station.is_connected() && station.is_protected(), "{:?}", station.failure());
+    (station, radio)
+}
+
+#[test]
+fn forged_unprotected_and_replayed_beacons_are_counted_and_ignored() {
+    let (mut station, mut radio) = wpa3_joined(None, true);
+    assert!(station.checks_beacons());
+    assert!(station.network().is_some_and(|network| network.beacon_protection));
+    // Its real beacons check: a second of them, nothing counted.
+    radio.record = true;
+    let end = clock() + 1000;
+    run_until(&mut station, &mut radio, 1000, |_| clock() >= end);
+    assert_eq!(station.counters().beacons_forged, 0);
+    let real = radio.recorded.iter().find(|frame| frame[0] == 0x80).cloned().expect("a beacon heard");
+    radio.record = false;
+    // A beacon under a made-up key, one with no MME, a real one again.
+    radio.access_point_mut(0).forge_beacon(clock(), false);
+    radio.access_point_mut(0).forge_beacon(clock(), true);
+    radio.inject(real);
+    station.run(&mut radio, clock());
+    assert_eq!(station.counters().beacons_forged, 3);
+    assert!(station.is_connected());
+    // The access point gone and a forger sending beacons in its name: the
+    // link is still lost - forged beacons keep nothing alive.
+    radio.silence(0, clock() + 10_000);
+    for _ in 0..300 {
+        if !station.is_connected() {
+            break;
+        }
+        // A beacon under a made-up key, and a probe response in its name
+        // (probe responses are never protected: they count for nothing
+        // under beacon protection).
+        let mut forged = AccessPoint::with_security(SSID, PASSPHRASE, Security::Wpa3, 6, A, random).unwrap();
+        forged.forge_beacon(clock(), false);
+        forged.forge_beacon(clock(), true);
+        let beacon = forged.take_air().unwrap();
+        let mut probe_response = forged.take_air().unwrap();
+        probe_response[0] = 0x50;
+        probe_response[4..10].copy_from_slice(&STA);
+        radio.inject(beacon);
+        radio.inject(probe_response);
+        station.run(&mut radio, clock());
+        tick(10);
+    }
+    assert_eq!(station.failure(), Some(Failure::LinkLost));
+    assert!(station.counters().beacons_forged > 100);
+}
+
+#[test]
+fn an_access_point_without_beacon_protection_is_not_checked() {
+    let (mut station, mut radio) = wpa3_joined(None, false);
+    assert!(!station.checks_beacons());
+    radio.access_point_mut(0).forge_beacon(clock(), true);
+    station.run(&mut radio, clock());
+    assert_eq!(station.counters().beacons_forged, 0);
+}
+
+#[test]
+fn each_bip_cipher_protects_deauthentications_and_beacons() {
+    for cipher in [crate::bip::Cipher::Cmac128, crate::bip::Cipher::Cmac256, crate::bip::Cipher::Gmac128, crate::bip::Cipher::Gmac256] {
+        let (mut station, mut radio) = wpa3_joined(Some(cipher), true);
+        assert!(station.checks_beacons(), "{cipher:?}");
+        // Beacons a second, checked; a forged one counted.
+        let end = clock() + 1000;
+        run_until(&mut station, &mut radio, 1000, |_| clock() >= end);
+        radio.access_point_mut(0).forge_beacon(clock(), false);
+        station.run(&mut radio, clock());
+        assert_eq!(station.counters().beacons_forged, 1, "{cipher:?}");
+        // A forged deauthentication: ignored (SA Query answered).
+        radio.access_point_mut(0).forge_deauth(STA, 7);
+        let end = clock() + 1500;
+        run_until(&mut station, &mut radio, 1500, |_| clock() >= end);
+        assert!(station.is_connected(), "{cipher:?}");
+        // The access point's own broadcast deauthentication under BIP with
+        // this cipher: obeyed.
+        radio.access_point_mut(0).deauthenticate_all(3);
+        station.run(&mut radio, clock());
+        assert_eq!(station.failure(), Some(Failure::Deauthenticated(3)), "{cipher:?}");
+    }
+}

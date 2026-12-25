@@ -160,7 +160,7 @@ fn connected() -> (Station, Authenticator, [u8; 16], u64) {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let pmk = keys::psk(PASSPHRASE, SSID).unwrap();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None, bigtk: None };
     let mut ap = Authenticator::new(Akm::Psk, pmk, BSSID, STA, &rsn, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -183,7 +183,7 @@ fn from_network(to: Mac, from: Mac, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn security_names_and_failures_in_words() {
-    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false };
+    let network = |rsn: Option<Vec<u8>>, privacy| Network { bssid: BSSID, ssid: b"caf\xc3\xa9\n".to_vec(), channel: 6, signal: -50, rsn, privacy, h2e: false, beacon_protection: false };
     let with = |akm: &[[u8; 4]]| Some(Rsn { akm: akm.to_vec(), ..Rsn::wpa2_psk() }.to_element());
     assert_eq!(network(with(&[AKM_SAE, AKM_PSK]), true).security(), "WPA2/WPA3-Personal");
     assert_eq!(network(with(&[AKM_SAE]), true).security(), "WPA3-Personal");
@@ -394,7 +394,7 @@ fn a_message_3_with_other_security_than_the_beacon_leaves_at_once() {
     let (mut station, now) = associating(&rsn);
     station.receive(&assoc_answer(0), RX, now);
     let downgraded = Rsn { pairwise: alloc::vec![CIPHER_TKIP, CIPHER_CCMP], ..Rsn::wpa2_psk() }.to_element();
-    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None };
+    let group = GroupKey { key: alloc::vec![0x11; 16], id: 1, rsc: 0, igtk: None, bigtk: None };
     let mut ap = Authenticator::new(Akm::Psk, keys::psk(PASSPHRASE, SSID).unwrap(), BSSID, STA, &downgraded, &rsn, [0x77; 32], &group);
     station.receive(&eapol_frame(&ap.message1().unwrap()), RX, now);
     let message2 = eapol_sent(&mut station, None);
@@ -414,7 +414,7 @@ fn a_new_group_key_is_taken_under_the_pairwise_key() {
     let (mut station, mut ap, tk, now) = connected();
     let (mut to_station, mut from_station) = (Sender::new(&tk, 0), Receiver::new(&tk));
     // The group handshake: its message sealed, the answer sealed too.
-    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0, igtk: None };
+    let new = GroupKey { key: alloc::vec![0x22; 16], id: 2, rsc: 0, igtk: None, bigtk: None };
     let message = ap.group_message(&new).unwrap();
     station.receive(&to_station.seal(&eapol_frame(&message)).unwrap(), RX, now);
     let answer = eapol_sent(&mut station, Some(&mut from_station));

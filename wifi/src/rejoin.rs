@@ -348,7 +348,7 @@ mod tests {
 
     fn network(ssid: &[u8], signal: i8, open: bool) -> Network {
         let rsn = (!open).then(|| crate::element::Rsn::wpa2_psk().to_element());
-        Network { bssid: [2, 0, 0, 0, 0, signal as u8], ssid: ssid.to_vec(), channel: 6, signal, rsn, privacy: !open, h2e: false }
+        Network { bssid: [2, 0, 0, 0, 0, signal as u8], ssid: ssid.to_vec(), channel: 6, signal, rsn, privacy: !open, h2e: false, beacon_protection: false }
     }
 
     #[test]

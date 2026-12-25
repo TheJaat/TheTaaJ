@@ -82,6 +82,8 @@ pub struct Authenticator {
     /// protection (MFPC, and a group management cipher): then the IGTK
     /// goes with the group key (k218-wifi-2).
     pmf: bool,
+    /// Beacon protection agreed (k218-wifi-3): the BIGTK goes with the IGTK.
+    beacons: bool,
 }
 
 impl Drop for Authenticator {
@@ -100,7 +102,7 @@ impl Authenticator {
             .get(2..)
             .and_then(|body| crate::element::Rsn::parse(body).ok())
             .is_some_and(|rsn| rsn.capabilities & crate::element::MFP_CAPABLE != 0 && rsn.group_management.is_some());
-        Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1, pmf }
+        Authenticator { akm, pmk, aa, spa, ours: ours.to_vec(), theirs: theirs.to_vec(), anonce, replay: 0, ptk: None, group: group.clone(), state: State::Sent1, pmf, beacons: false }
     }
 
     /// Whether management frame protection was agreed with the station.
@@ -122,8 +124,28 @@ impl Authenticator {
         let mut out = eapol::gtk_kde(group.id, &group.key);
         if let (true, Some(igtk)) = (self.pmf, group.igtk.as_ref()) {
             out.extend_from_slice(&eapol::igtk_kde(igtk.id, igtk.ipn, &igtk.key));
+            // The BIGTK with it, to a station that asked for beacon
+            // protection (k218-wifi-3).
+            if let (true, Some(bigtk)) = (self.beacons, group.bigtk.as_ref()) {
+                out.extend_from_slice(&eapol::bigtk_kde(bigtk.id, bigtk.ipn, &bigtk.key));
+            }
         }
         out
+    }
+
+    /// The station said Beacon Protection Enabled in its association
+    /// request (k218-wifi-3): the BIGTK goes with the IGTK.
+    pub fn with_beacon_protection(mut self) -> Authenticator {
+        self.beacons = self.pmf;
+        self
+    }
+
+    /// The BIGTK's last BIPN, as the access point has used it (its last
+    /// protected beacon's).
+    pub fn bigtk_ipn(&mut self, ipn: u64) {
+        if let Some(bigtk) = self.group.bigtk.as_mut() {
+            bigtk.ipn = ipn;
+        }
     }
 
     pub fn state(&self) -> State {
@@ -279,7 +301,7 @@ mod tests {
     const STA: Mac = [2, 0, 0, 0, 0, 9];
 
     fn group() -> GroupKey {
-        GroupKey { key: alloc::vec![0x5a; 16], id: 1, rsc: 7, igtk: None }
+        GroupKey { key: alloc::vec![0x5a; 16], id: 1, rsc: 7, igtk: None, bigtk: None }
     }
 
     fn pair(akm: Akm, station_pass: &[u8]) -> (Authenticator, Supplicant) {
@@ -312,7 +334,7 @@ mod tests {
             assert_eq!(tk, keys.tk);
             assert!(ap.is_done() && sta.is_done());
             // A new group key.
-            let next = GroupKey { key: alloc::vec![0x6b; 16], id: 2, rsc: 0, igtk: None };
+            let next = GroupKey { key: alloc::vec![0x6b; 16], id: 2, rsc: 0, igtk: None, bigtk: None };
             let Station::Group(answer, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("no group key") };
             assert_eq!((got.key.as_slice(), got.id), (&[0x6b; 16][..], 2));
             assert_eq!(ap.receive(&answer), Ok(Step::GroupDone));
@@ -327,7 +349,7 @@ mod tests {
         // with the IPN the access point last used; one that does not, does
         // not; and a protected station refuses a message 3 without it.
         let protected = Rsn { capabilities: crate::element::MFP_CAPABLE, group_management: Some(crate::element::CIPHER_BIP_CMAC), ..Rsn::wpa2_psk() }.to_element();
-        let igtk = crate::bip::Igtk { key: [0x3c; 16], id: 4, ipn: 41 };
+        let igtk = crate::bip::Igtk { key: alloc::vec![0x3c; 16], id: 4, ipn: 41, cipher: crate::bip::Cipher::Cmac128 };
         let mut with_igtk = group();
         with_igtk.igtk = Some(igtk.clone());
         let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
@@ -339,11 +361,11 @@ mod tests {
         let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
         let Station::Install(m4, keys) = sta.receive(&m3).unwrap() else { panic!("not installed") };
         let got = keys.group.igtk.as_ref().expect("the IGTK");
-        assert_eq!((got.key, got.id, got.ipn), ([0x3c; 16], 4, 57));
+        assert_eq!((got.key.clone(), got.id, got.ipn), (alloc::vec![0x3c; 16], 4, 57));
         assert!(matches!(ap.receive(&m4), Ok(Step::Install(_))));
         // A rekey of the IGTK alone (the GTK the same): installed.
         let mut next = with_igtk.clone();
-        next.igtk = Some(crate::bip::Igtk { key: [0x4d; 16], id: 5, ipn: 0 });
+        next.igtk = Some(crate::bip::Igtk { key: alloc::vec![0x4d; 16], id: 5, ipn: 0, cipher: crate::bip::Cipher::Cmac128 });
         let Station::Group(_, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("the new IGTK not installed") };
         assert_eq!(got.igtk.as_ref().map(|igtk| igtk.id), Some(5));
         // The same keys again: answered, not installed (KRACK).
@@ -362,6 +384,64 @@ mod tests {
         let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
         assert_eq!(sta.receive(&m3).err(), Some(Error::Malformed));
         assert!(!sta.is_done());
+    }
+
+    #[test]
+    fn the_bigtk_goes_with_the_igtk_when_beacon_protection_is_agreed() {
+        // k218-wifi-3: with both sides agreeing beacon protection, the
+        // BIGTK (key ID 6) comes in message 3 with its BIPN; required by
+        // the station then; never installed twice; and with BIP-GMAC-256
+        // both are 32-byte keys.
+        for cipher in [crate::bip::Cipher::Cmac128, crate::bip::Cipher::Gmac256] {
+            let protected = Rsn { capabilities: crate::element::MFP_CAPABLE, group_management: Some(cipher.suite()), ..Rsn::wpa2_psk() }.to_element();
+            let key = |byte: u8| alloc::vec![byte; cipher.key_length()];
+            let mut keys = group();
+            keys.igtk = Some(crate::bip::Igtk { key: key(0x3c), id: 4, ipn: 0, cipher });
+            keys.bigtk = Some(crate::bip::Igtk { key: key(0x5e), id: 6, ipn: 0, cipher });
+            let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
+            let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &keys).with_beacon_protection();
+            ap.bigtk_ipn(300);
+            let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]).with_beacon_protection();
+            let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+            let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+            let Station::Install(m4, got) = sta.receive(&m3).unwrap() else { panic!("not installed") };
+            assert!(matches!(ap.receive(&m4), Ok(Step::Install(_))));
+            let bigtk = got.group.bigtk.as_ref().expect("the BIGTK");
+            assert_eq!((bigtk.key.clone(), bigtk.id, bigtk.ipn, bigtk.cipher), (key(0x5e), 6, 300, cipher));
+            assert_eq!(got.group.igtk.as_ref().map(|igtk| igtk.cipher), Some(cipher));
+            // A new BIGTK alone in a group message: installed; again: not.
+            let mut next = keys.clone();
+            next.bigtk = Some(crate::bip::Igtk { key: key(0x6f), id: 7, ipn: 0, cipher });
+            let Station::Group(_, got) = sta.receive(&ap.group_message(&next).unwrap()).unwrap() else { panic!("the new BIGTK not installed") };
+            assert_eq!(got.bigtk.as_ref().map(|bigtk| bigtk.id), Some(7));
+            assert!(matches!(sta.receive(&ap.group_message(&next).unwrap()).unwrap(), Station::Send(_)));
+            // The station asked, the access point did not send it: refused.
+            let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &keys);
+            let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]).with_beacon_protection();
+            let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+            let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+            assert_eq!(sta.receive(&m3).err(), Some(Error::Malformed));
+            // A key of the wrong length for the cipher agreed: refused too.
+            let mut wrong = keys.clone();
+            wrong.igtk = Some(crate::bip::Igtk { key: alloc::vec![1; 48 - cipher.key_length()], id: 4, ipn: 0, cipher });
+            let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &wrong);
+            let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]);
+            let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+            let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+            assert_eq!(sta.receive(&m3).err(), Some(Error::Malformed), "{cipher:?}");
+        }
+        // Not asked for by the station: not sent, not wanted.
+        let protected = Rsn { capabilities: crate::element::MFP_CAPABLE, group_management: Some(crate::element::CIPHER_BIP_CMAC), ..Rsn::wpa2_psk() }.to_element();
+        let mut keys = group();
+        keys.igtk = Some(crate::bip::Igtk { key: alloc::vec![0x3c; 16], id: 4, ipn: 0, cipher: crate::bip::Cipher::Cmac128 });
+        keys.bigtk = Some(crate::bip::Igtk { key: alloc::vec![0x5e; 16], id: 6, ipn: 0, cipher: crate::bip::Cipher::Cmac128 });
+        let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
+        let mut ap = Authenticator::new(Akm::Psk, pmk, AP, STA, &protected, &protected, [0x42; 32], &keys);
+        let mut sta = Supplicant::new(Akm::Psk, pmk, STA, AP, &protected, &protected, || [7; 32]);
+        let m2 = sent(sta.receive(&ap.message1().unwrap()).unwrap());
+        let Step::Send(m3) = ap.receive(&m2).unwrap() else { panic!() };
+        let Station::Install(_, got) = sta.receive(&m3).unwrap() else { panic!() };
+        assert!(got.group.bigtk.is_none() && got.group.igtk.is_some());
     }
 
     #[test]

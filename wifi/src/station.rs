@@ -128,6 +128,9 @@ pub struct Network {
     pub privacy: bool,
     /// Whether its RSN Extension element says SAE hash-to-element.
     pub h2e: bool,
+    /// Whether its Extended Capabilities say Beacon Protection Enabled
+    /// (k218-wifi-3): its beacons come under a BIGTK.
+    pub beacon_protection: bool,
 }
 
 impl Network {
@@ -252,6 +255,10 @@ pub struct Counters {
     /// Roams within the network (k218-wifi-3): reassociations to another
     /// access point of it that ended connected.
     pub roams: u64,
+    /// Beacon protection (k218-wifi-3): beacons in the access point's name
+    /// that did not check under the BIGTK - no MME, a bad MIC, a replay -
+    /// and were ignored (no beacon loss reset, no signal taken).
+    pub beacons_forged: u64,
 }
 
 /// A join asked for, waiting for its scan to end.
@@ -313,11 +320,17 @@ struct Joined {
     /// its PMKID in the reassociation's RSN element.
     roamed_from: Option<Mac>,
     pmkid: Option<[u8; 16]>,
+    /// Beacon protection agreed (k218-wifi-3: the network's beacons said
+    /// it, and management frame protection), and the BIGTKs by key ID (6
+    /// and 7).
+    beacons: bool,
+    bigtk: [Option<bip::Receiver>; 2],
 }
 
 impl Joined {
     fn new(network: Network, akm: Akm, ours: Vec<u8>, open: bool, pmk: [u8; 32], sae: Option<Sae>, pmf: bool, now: u64) -> Joined {
         let signal = i16::from(network.signal);
+        let beacons = pmf && network.beacon_protection;
         Joined {
             network,
             akm,
@@ -339,7 +352,14 @@ impl Joined {
             password: Vec::new(),
             roamed_from: None,
             pmkid: None,
+            beacons,
+            bigtk: [None, None],
         }
+    }
+
+    /// Whether its beacons are checked now: agreed, and a BIGTK installed.
+    fn checks_beacons(&self) -> bool {
+        self.beacons && self.bigtk.iter().any(Option::is_some)
     }
 }
 
@@ -834,6 +854,12 @@ impl Station {
         }
     }
 
+    /// Whether the access point's beacons are checked under a BIGTK now
+    /// (k218-wifi-3: beacon protection).
+    pub fn checks_beacons(&self) -> bool {
+        self.phase == Phase::Connected && self.joined.as_ref().is_some_and(Joined::checks_beacons)
+    }
+
     /// Whether robust management frames are protected now: agreed, and
     /// the keys installed.
     pub fn is_protected(&self) -> bool {
@@ -983,14 +1009,18 @@ impl Station {
     }
 
     fn associate(&mut self, tries: u8, now: u64) {
-        let Some((bssid, ssid, ours, from)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone(), joined.roamed_from)) else { return };
+        let Some((bssid, ssid, ours, from, beacons)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone(), joined.roamed_from, joined.beacons)) else { return };
         let sequence = self.next_sequence();
         // Roaming, a Reassociation Request naming the access point left.
         let request = match from {
             Some(from) => frame::reassoc_request(self.mac, bssid, from, &ssid, &RATES, &ours, sequence),
             None => frame::assoc_request(self.mac, bssid, &ssid, &RATES, &ours, sequence),
         };
-        if let Ok(request) = request {
+        if let Ok(mut request) = request {
+            // Beacon protection asked for (k218-wifi-3).
+            if beacons {
+                request.extend_from_slice(&crate::element::beacon_protection_element());
+            }
             self.out.push_back(Out::Send(request));
         }
         self.phase = Phase::Associating { tries, until: now + ANSWER_WAIT };
@@ -1016,6 +1046,19 @@ impl Station {
         let subtype = header.control.subtype();
         if matches!(subtype, subtype::BEACON | subtype::PROBE_RESPONSE) {
             if self.phase == Phase::Connected && self.bssid() == Some(header.addr2) {
+                // Beacon protection (k218-wifi-3): a beacon is the access
+                // point's only if it checks under the BIGTK; a probe
+                // response is not protected, so it does not count either.
+                // Anything else in its name is counted and ignored.
+                if let Some(joined) = self.joined.as_mut().filter(|joined| joined.checks_beacons()) {
+                    let checked = subtype == subtype::BEACON && joined.bigtk.iter_mut().flatten().any(|bigtk| bigtk.check(frame).is_ok());
+                    if !checked {
+                        if subtype == subtype::BEACON {
+                            self.counters.beacons_forged += 1;
+                        }
+                        return;
+                    }
+                }
                 self.heard(now);
                 // Its signal, averaged: a quarter of each new beacon's.
                 if let Some(joined) = self.joined.as_mut() {
@@ -1137,7 +1180,8 @@ impl Station {
                     return;
                 }
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
-                joined.supplicant = Some(Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces));
+                let supplicant = Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces);
+                joined.supplicant = Some(if joined.beacons { supplicant.with_beacon_protection() } else { supplicant });
                 // (The supplicant has its copy; this one stays for PSK's
                 // roaming - the same PMK at every access point - and is
                 // wiped with the connection. SAE's goes: the PMKSA cache
@@ -1187,6 +1231,7 @@ impl Station {
             rsn: beacon.elements.rsn_bytes().map(<[u8]>::to_vec),
             privacy: beacon.capability & frame::CAPABILITY_PRIVACY != 0,
             h2e: beacon.elements.sae_h2e(),
+            beacon_protection: beacon.elements.beacon_protection(),
         };
         // (Heard on a neighbouring channel: listed with its own.)
         match self.networks.iter().position(|known| known.bssid == network.bssid) {
@@ -1272,7 +1317,10 @@ impl Station {
                     joined.group[usize::from(keys.group.id & 3)] = Some(Receiver::with_start(&gtk, keys.group.rsc));
                 }
                 if let Some(igtk) = keys.group.igtk.as_ref() {
-                    joined.igtk[usize::from(igtk.id & 1)] = Some(bip::Receiver::new(igtk));
+                    joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
+                }
+                if let Some(bigtk) = keys.group.bigtk.as_ref() {
+                    joined.bigtk[usize::from(bigtk.id & 1)] = bip::Receiver::new(bigtk).ok();
                 }
                 joined.heard = self.clock_hint;
                 // (Message 3 again on a rekey installs again: a roam is
@@ -1290,7 +1338,10 @@ impl Station {
                     joined.group[usize::from(group.id & 3)] = Some(Receiver::with_start(&gtk, group.rsc));
                 }
                 if let Some(igtk) = group.igtk.as_ref() {
-                    joined.igtk[usize::from(igtk.id & 1)] = Some(bip::Receiver::new(igtk));
+                    joined.igtk[usize::from(igtk.id & 1)] = bip::Receiver::new(igtk).ok();
+                }
+                if let Some(bigtk) = group.bigtk.as_ref() {
+                    joined.bigtk[usize::from(bigtk.id & 1)] = bip::Receiver::new(bigtk).ok();
                 }
             }
             Err(Error::Downgrade) => {

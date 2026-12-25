@@ -259,6 +259,11 @@ pub struct AccessPoint {
     /// Management frame protection, and the IGTK's sender (k218-wifi-2).
     pmf: Pmf,
     bip_tx: bip::Sender,
+    /// BIP's cipher (CMAC-128 unless `with_management_cipher`), and beacon
+    /// protection: its beacons under the BIGTK, said in them (k218-wifi-3).
+    cipher: bip::Cipher,
+    beacon_protection: bool,
+    bigtk_tx: bip::Sender,
     random: fn() -> [u8; 32],
     sequence: u16,
     next_beacon: u64,
@@ -293,10 +298,9 @@ impl AccessPoint {
         let pt = security.sae().then(|| Pt::derive(ssid, passphrase, None));
         let mut key = random();
         // The IGTK: the other half of the same random bytes, key ID 4.
-        let mut half = [0u8; 16];
-        half.copy_from_slice(&key[16..]);
-        let igtk = Igtk { key: half, id: 4, ipn: 0 };
-        crypto::ct::wipe(&mut half);
+        let igtk = Igtk { key: key[16..].to_vec(), id: 4, ipn: 0, cipher: bip::Cipher::Cmac128 };
+        // The BIGTK (k218-wifi-3), key ID 6: random bytes of its own.
+        let bigtk = management_key(random, bip::Cipher::Cmac128, 6);
         // WPA3 requires management frame protection, a transition network
         // offers it (WPA3 asks that of one); WPA2 does not
         // offer it unless asked (`with_pmf`).
@@ -305,7 +309,9 @@ impl AccessPoint {
             Security::Transition => Pmf::Capable,
             Security::Wpa2 | Security::Open => Pmf::Off,
         };
-        let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0, igtk: (pmf != Pmf::Off).then(|| igtk.clone()) };
+        // WPA3's access points protect their beacons too (k218-wifi-3).
+        let beacon_protection = security == Security::Wpa3;
+        let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0, igtk: (pmf != Pmf::Off).then(|| igtk.clone()), bigtk: (pmf != Pmf::Off).then(|| bigtk.clone()) };
         let group_tx = Sender::new(&key[..16].try_into().map_err(|_| crate::Error::Length)?, 1);
         crypto::ct::wipe(&mut key);
         Ok(AccessPoint {
@@ -321,7 +327,10 @@ impl AccessPoint {
             group,
             group_tx,
             pmf,
-            bip_tx: bip::Sender::new(&igtk),
+            bip_tx: bip::Sender::new(&igtk)?,
+            cipher: bip::Cipher::Cmac128,
+            beacon_protection,
+            bigtk_tx: bip::Sender::new(&bigtk)?,
             random,
             sequence: 0,
             next_beacon: 0,
@@ -346,26 +355,81 @@ impl AccessPoint {
         if security == Security::Open {
             return Vec::new();
         }
-        let group_management = (pmf != Pmf::Off).then_some(element::CIPHER_BIP_CMAC);
+        AccessPoint::element_with(security, pmf, bip::Cipher::Cmac128)
+    }
+
+    fn element_with(security: Security, pmf: Pmf, cipher: bip::Cipher) -> Vec<u8> {
+        if security == Security::Open {
+            return Vec::new();
+        }
+        let group_management = (pmf != Pmf::Off).then_some(cipher.suite());
         Rsn { akm: security.akms(), capabilities: pmf.capabilities(), group_management, ..Rsn::wpa2_psk() }.to_element()
+    }
+
+    /// BIP with `cipher` (k218-wifi-3: CMAC-256, GMAC-128 or GMAC-256):
+    /// named in its RSN element, new IGTK and BIGTK of its key length.
+    /// Before any station has joined, and with management frame
+    /// protection on.
+    pub fn with_management_cipher(mut self, cipher: bip::Cipher) -> Result<AccessPoint, crate::Error> {
+        self.cipher = cipher;
+        self.rsn = AccessPoint::element_with(self.security, self.pmf, cipher);
+        let igtk = management_key(self.random, cipher, 4);
+        let bigtk = management_key(self.random, cipher, 6);
+        self.bip_tx = bip::Sender::new(&igtk)?;
+        self.bigtk_tx = bip::Sender::new(&bigtk)?;
+        if self.pmf != Pmf::Off {
+            self.group.igtk = Some(igtk);
+            self.group.bigtk = Some(bigtk);
+        }
+        Ok(self)
+    }
+
+    /// Its beacons protected (under the BIGTK, said in them) or not
+    /// (k218-wifi-3): only with management frame protection.
+    pub fn with_beacon_protection(mut self, on: bool) -> AccessPoint {
+        self.beacon_protection = on;
+        self
+    }
+
+    /// Whether its beacons are protected.
+    pub fn protects_beacons(&self) -> bool {
+        self.beacon_protection && self.pmf != Pmf::Off
+    }
+
+    /// The tests' attacker (k218-wifi-3): a beacon in this access point's
+    /// name with an MME whose MIC is made under a key the attacker chose -
+    /// a beacon protection station must not believe it. `unprotected`:
+    /// with no MME at all.
+    pub fn forge_beacon(&mut self, now: u64, unprotected: bool) {
+        let sequence = self.next_sequence();
+        let beacon = self.advertisement(subtype::BEACON, [0xff; 6], sequence, now);
+        if unprotected {
+            self.air.push_back(beacon);
+            return;
+        }
+        let made_up = Igtk { key: alloc::vec![0x66; self.cipher.key_length()], id: 6, ipn: self.bigtk_tx.ipn() + 1000, cipher: self.cipher };
+        if let Ok(forged) = bip::Sender::new(&made_up).and_then(|mut sender| sender.protect(&beacon)) {
+            self.air.push_back(forged);
+        }
     }
 
     /// Management frame protection offered as `pmf` (k218-wifi-2): before
     /// any station has joined.
     pub fn with_pmf(mut self, pmf: Pmf) -> AccessPoint {
         self.pmf = pmf;
-        self.rsn = AccessPoint::element(self.security, pmf);
+        self.rsn = AccessPoint::element_with(self.security, pmf, self.cipher);
         if pmf == Pmf::Off {
             self.group.igtk = None;
+            self.group.bigtk = None;
         } else if self.group.igtk.is_none() {
-            let mut key = (self.random)();
-            let mut half = [0u8; 16];
-            half.copy_from_slice(&key[16..]);
-            let igtk = Igtk { key: half, id: 4, ipn: 0 };
-            crypto::ct::wipe(&mut key);
-            crypto::ct::wipe(&mut half);
-            self.bip_tx = bip::Sender::new(&igtk);
-            self.group.igtk = Some(igtk);
+            let igtk = management_key(self.random, self.cipher, 4);
+            let bigtk = management_key(self.random, self.cipher, 6);
+            if let (Ok(bip_tx), Ok(bigtk_tx)) = (bip::Sender::new(&igtk), bip::Sender::new(&bigtk)) {
+                self.bip_tx = bip_tx;
+                self.bigtk_tx = bigtk_tx;
+                self.group.igtk = Some(igtk);
+                self.group.bigtk = Some(bigtk);
+            }
         }
         self
     }
@@ -501,6 +565,10 @@ impl AccessPoint {
         if self.h2e {
             let _ = element::push(&mut frame, element::RSNX, &[element::RSNX_SAE_H2E]);
         }
+        // Beacon protection, said (k218-wifi-3).
+        if self.protects_beacons() {
+            frame.extend_from_slice(&element::beacon_protection_element());
+        }
         frame
     }
 
@@ -509,7 +577,14 @@ impl AccessPoint {
         if now >= self.next_beacon {
             self.next_beacon = now + BEACON_EVERY;
             let sequence = self.next_sequence();
-            let beacon = self.advertisement(subtype::BEACON, [0xff; 6], sequence, now);
+            let mut beacon = self.advertisement(subtype::BEACON, [0xff; 6], sequence, now);
+            // Under the BIGTK, its MME last (k218-wifi-3).
+            if self.protects_beacons() {
+                match self.bigtk_tx.protect(&beacon) {
+                    Ok(protected) => beacon = protected,
+                    Err(_) => return,
+                }
+            }
             self.air.push_back(beacon);
         }
         self.sa_queries(now);
@@ -523,9 +598,10 @@ impl AccessPoint {
                 given_up.push(self.clients[at].mac);
                 continue;
             }
-            let ipn = self.bip_tx.ipn();
+            let (ipn, bipn) = (self.bip_tx.ipn(), self.bigtk_tx.ipn());
             let Some(authenticator) = self.clients[at].authenticator.as_mut() else { continue };
             authenticator.igtk_ipn(ipn);
+            authenticator.bigtk_ipn(bipn);
             let again = match authenticator.state() {
                 ap::State::Sent1 => authenticator.message1(),
                 ap::State::Sent3 => authenticator.message3(),
@@ -875,6 +951,7 @@ impl AccessPoint {
         // Capability, listen interval (the current access point's address
         // when reassociating), then elements.
         let elements = frame::request_elements(body, reassociation).ok();
+        let asked_beacons = elements.is_some_and(|elements| elements.beacon_protection());
         let parsed = elements.and_then(|elements| Some((elements.rsn_bytes()?.to_vec(), elements.ssid()? == self.ssid.as_slice())));
         let parsed = parsed.and_then(|(rsn, ours)| Some((Rsn::parse(rsn.get(2..)?).ok()?, rsn, ours)));
         // The AKM it may associate with, and its PMK: SAE's if it
@@ -901,7 +978,7 @@ impl AccessPoint {
             (None, None) => (Akm::Psk, element::AKM_PSK, self.pmk),
         };
         let from_cache = self.clients[at].sae_pmk.is_none() && akm == Akm::Sae;
-        let theirs = parsed.and_then(|(parsed, rsn, ours)| (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite]).then_some((rsn, parsed.pmf())));
+        let theirs = parsed.and_then(|(parsed, rsn, ours)| (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite] && (!parsed.pmf() || parsed.group_management == Some(self.cipher.suite()))).then_some((rsn, parsed.pmf())));
         // Management frame protection (k218-wifi-2): required here and
         // not offered, or asked for and not offered here - refused (31).
         // WPA3's SAE without it is refused the same way.
@@ -929,7 +1006,14 @@ impl AccessPoint {
         if let Some(igtk) = self.group.igtk.as_mut() {
             igtk.ipn = self.bip_tx.ipn();
         }
+        if let Some(bigtk) = self.group.bigtk.as_mut() {
+            bigtk.ipn = self.bigtk_tx.ipn();
+        }
         let mut authenticator = Authenticator::new(akm, pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
+        // The BIGTK to a station that asked for beacon protection.
+        if asked_beacons && self.protects_beacons() {
+            authenticator = authenticator.with_beacon_protection();
+        }
         let message1 = authenticator.message1();
         let client = &mut self.clients[at];
         client.aid = aid;
@@ -989,9 +1073,10 @@ impl AccessPoint {
 
     fn eapol_in(&mut self, at: usize, body: &[u8], now: u64) {
         let mac = self.clients[at].mac;
-        let ipn = self.bip_tx.ipn();
+        let (ipn, bipn) = (self.bip_tx.ipn(), self.bigtk_tx.ipn());
         let Some(authenticator) = self.clients[at].authenticator.as_mut() else { return };
         authenticator.igtk_ipn(ipn);
+        authenticator.bigtk_ipn(bipn);
         match authenticator.receive(body) {
             Ok(ap::Step::Send(message3)) => {
                 // Its receive key from now on: a message 4 sent again
@@ -1598,4 +1683,12 @@ impl Radio for SimRadio {
             pass(&frame, rx);
         }
     }
+}
+
+/// A BIP key of `cipher`'s length from `random`, key ID `id`, IPN 0.
+fn management_key(random: fn() -> [u8; 32], cipher: bip::Cipher, id: u16) -> Igtk {
+    let mut bytes = random();
+    let key = bytes[..cipher.key_length()].to_vec();
+    crypto::ct::wipe(&mut bytes);
+    Igtk { key, id, ipn: 0, cipher }
 }

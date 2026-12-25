@@ -24,7 +24,8 @@
 //!                              protected (802.11w)
 //!   wifi sim ACTION NAME [S]   the simulated radio's tests (wifisim):
 //!                              forge-deauth, deauth-all, drop NAME
-//!                              SECONDS (k218-wifi-2); signal
+//!                              SECONDS (k218-wifi-2); forge-beacon
+//!                              (a beacon under a made-up key); signal
 //!                              NAME|ADDRESS DBM|off - an access point
 //!                              heard so, or out of range (roaming,
 //!                              k218-wifi-3)
@@ -198,7 +199,7 @@ fn main() -> i64 {
         ["join", ssid, "keep"] => join(service, ssid, false, true),
         ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|forge-beacon|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
             2
         }
     }

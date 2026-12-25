@@ -103,7 +103,7 @@ mod tests {
     use super::*;
 
     fn network(last: u8, ssid: &[u8], signal: i8, rsn: Option<&[u8]>) -> Network {
-        Network { bssid: [2, 0, 0, 0, 0, last], ssid: ssid.to_vec(), channel: last, signal, rsn: rsn.map(<[u8]>::to_vec), privacy: rsn.is_some(), h2e: false }
+        Network { bssid: [2, 0, 0, 0, 0, last], ssid: ssid.to_vec(), channel: last, signal, rsn: rsn.map(<[u8]>::to_vec), privacy: rsn.is_some(), h2e: false, beacon_protection: false }
     }
 
     #[test]
