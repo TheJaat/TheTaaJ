@@ -1613,6 +1613,23 @@ pub fn sched_group_create(parent: Option<Handle>) -> Result<Handle, Error> {
     abi::decode(syscall(call::SCHED_GROUP_CREATE, parent.unwrap_or(0), 0, 0))
 }
 
+/// Sets the weight of the group `group` names (K100, k100-weight-1):
+/// abi::sched::WEIGHT_MIN to WEIGHT_MAX, the default 100 - groups in one
+/// parent share it in proportion to their weights. Needs WRITE on the
+/// handle, which only the maker of a group inside a group it holds has.
+/// Returns the weight it had.
+pub fn sched_group_set_weight(group: Handle, weight: u64) -> Result<u64, Error> {
+    if weight == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, weight, 0))
+}
+
+/// The weight of the group `group` names (K100, k100-weight-1).
+pub fn sched_group_weight(group: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::SCHED_GROUP_WEIGHT, group, 0, 0))
+}
+
 /// The calling thread runs on `context` from now on (K97): at its
 /// priority, and within its budget.
 pub fn sched_context_bind(context: Handle) -> Result<(), Error> {

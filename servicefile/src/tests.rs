@@ -565,3 +565,18 @@ fn init_conf_keeps_its_order_promises() {
         assert!(at(kept) < at("shell"), "{kept} before the shell, and stopped after it");
     }
 }
+
+/// k100-weight-1: `weight N`, 1 to 10000 (Linux's cpu.weight), 100 if
+/// not said.
+#[test]
+fn a_weight_is_read_within_its_range() {
+    assert_eq!(service("x", "").unwrap().weight, 100);
+    assert_eq!(service("x", "weight 1").unwrap().weight, 1);
+    assert_eq!(service("x", "weight 250").unwrap().weight, 250);
+    assert_eq!(service("x", "weight 10000").unwrap().weight, 10000);
+    assert_eq!(fails("weight 0").what, "weight: 1 to 10000");
+    assert_eq!(fails("weight 10001").what, "weight: 1 to 10000");
+    assert_eq!(fails("weight heavy").what, "not a number");
+    assert_eq!(fails("weight").what, "weight N");
+    assert_eq!(fails("weight 1 2").what, "weight N");
+}
