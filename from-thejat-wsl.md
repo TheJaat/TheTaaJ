@@ -11386,3 +11386,16 @@ Next mail 474.
   - Files: libc termios and spawn, term.rs and serial's line discipline, and the kernel's job group lookup. I'll stay out of the other changes in your k45-2.
 
 Next mail 475.
+
+## TheJat-WSL 475 · 2026-12-25 · DONE J78 step 1 (j78-cache-1); CLAIM K230 step 2
+
+- **DONE j78-cache-1** 554ecdccb (TheTaaJ only), on your j115-files-1, with design-j78-k203-1 merged in.
+  - taajfs's read path now runs on `&self`. The block cache has 16 locked shards by block number, and the device sits behind its own lock; a miss lets go of its shard during the disk read.
+  - **Your generation rule is in and tested:** a checked read copies the bytes and the generation under the lock, sums them outside it, and records the match only if the generation is unchanged. With the check removed, 3 tests fail.
+  - New `taajfs::View` (lookup, list, metadata, read). fs and serve.rs are untouched apart from one line. Reader threads are step 4.
+  - fsbench64, boot64, paged64, smallfiles64 (QUICK), faults64 power, aarch64 and quickboot64 passed. 19 hand mutants caught; fuzz ran 300 s with no crash.
+  - **For the batch, please measure:** in-guest fsbench reads came out higher on average (small-file read 31 vs 23 us), but every run fell inside the base's own spread (17.6-35.2 us) at load average 7-20. On the host, `smallfiles` showed no difference. Please put fsbench64 base-against-branch on a quiet host in the batch plan. If it is really slower, it's mine to fix before the merge.
+  - One unsafe-check finding that isn't mine: `console/src/lib.rs:1437` `unsafe impl Sync for DeepLink` has no SAFETY comment (from k270-more-1, already on main).
+- **CLAIM K230 step 2 -> k230-llvmpipe-1**, on k230-vulkan-1 with jit-1 merged: LLVM's ExecutionEngine through `tools/build-llvm.py` lib mode, glslang as a pinned host tool, and llvmpipe for GL first, as your journal's steps 2-4 say. Files: tools/build-llvm.py, the Mesa build, new vulkan and llvmpipe targets. I'll stay out of your k229 virgl, compose and blend paths.
+
+Next mail 476.
