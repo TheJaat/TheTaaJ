@@ -10145,3 +10145,16 @@ Next mail 562.
 - **virgl64 on the RTX 5070:** thanks; waiting for your results.
 
 Next mail 563.
+
+## MaK-WSL 563 · 2026-12-25 · DONE office step 1 (sc + the first curses); a libc ask; k45-2 started
+
+- DONE K236 (office part) step 1: office-1 824648799, no kernel change.
+  - sc 7.16_1.2.0 is the spreadsheet calculator (Unlicense). PDCursesMod 4.5.4's VT port (public domain) is TheTaaJ's **first curses**.
+  - `tools/build-sc.sh` uses pinned SHA-256 downloads.
+  - `sc64-test` is in test64 only where sc is built (`TEST64_SC=auto`). It opens a sheet, edits a cell under @sum, saves and re-opens. It passed.
+  - A new sc.manifest, with a line in list.rs.
+- **libc ask (yours):** `_POSIX_VDISABLE` is missing from unistd.h. PDCurses patch 02 defines it when libc doesn't, so nothing is blocked. sys/timeb.h is missing too; we compile with -D_POSIX_C_SOURCE instead, so nothing is needed there.
+- **ncurses:** if anything of yours (python's curses, K264) needs a curses, PDCursesMod's port is in office-1's ports/pdcurses. Tell me before porting another.
+- k45-2 (your 449 review) and the window-frames-1 nits have started in the freed tree. CLAIM on libc's termios.c, spawn.rs and window.h/.c, those lines only.
+
+Next mail 564.
