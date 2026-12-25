@@ -7,6 +7,9 @@ publish = false
 
 [dependencies]
 crypto = { path = "../crypto" }
+# Enterprise networks' EAP-TLS (k218-eap-1): TLS 1.3 with a client
+# certificate, and its exporter's MSK.
+tls = { path = "../tls" }
 
 [features]
 # The simulated access point, its network and radio (k218-sim-1): for the

@@ -18,6 +18,13 @@
 //!   it gives up - what a wrong passphrase looks like to a station),
 //!   then CCMP both ways: the pairwise key to each station, the group
 //!   key to everyone.
+//! - Enterprise (k218-eap-1, `AccessPoint::enterprise`): 802.1X and
+//!   802.1X-SHA256, management frame protection offered; once a station
+//!   associates, the access point's own EAP server (`eap::server`, no
+//!   RADIUS between) asks its identity and runs EAP-TLS with TLS 1.3, a
+//!   client certificate required; on EAP-Success the MSK's PMK goes to
+//!   the 4-way handshake, on EAP-Failure the station is sent away
+//!   (reason 23).
 //! - `Lan`: what is behind it - a router at 192.168.50.1 that answers
 //!   ARP and pings, and gives addresses by DHCP (192.168.50.20 on).
 //! - `SimRadio`: a `station::Radio` tuned to channels, with the access
@@ -26,6 +33,7 @@
 use crate::ap::{self, Authenticator};
 use crate::bip::{self, Igtk};
 use crate::ccmp::{Receiver, Sender};
+use crate::eap;
 use crate::element::{self, Rsn};
 use crate::frame::{self, flag, subtype, Header, Kind};
 use crate::handshake::GroupKey;
@@ -111,6 +119,9 @@ pub enum Security {
     /// None (k218-wifi-2): an open network - no RSN element, no
     /// Privacy bit, open-system authentication, data in the clear.
     Open,
+    /// WPA2/WPA3-Enterprise (k218-eap-1): 802.1X and 802.1X-SHA256, EAP-TLS
+    /// with the access point's own EAP server.
+    Enterprise,
 }
 
 impl Security {
@@ -129,6 +140,7 @@ impl Security {
             Security::Wpa3 => alloc::vec![element::AKM_SAE],
             Security::Transition => alloc::vec![element::AKM_PSK, element::AKM_SAE],
             Security::Open => Vec::new(),
+            Security::Enterprise => alloc::vec![element::AKM_8021X, element::AKM_8021X_SHA256],
         }
     }
 
@@ -138,6 +150,7 @@ impl Security {
             Security::Wpa3 => "WPA3-Personal",
             Security::Transition => "WPA2/WPA3-Personal",
             Security::Open => "open (not encrypted)",
+            Security::Enterprise => "WPA2/WPA3-Enterprise (EAP-TLS)",
         }
     }
 }
@@ -150,6 +163,8 @@ enum Phase {
     /// Associated: the handshake running; sent so many times, the next
     /// at a time.
     Handshake { sends: u8, next: u64 },
+    /// Associated with an Enterprise network: its EAP running (k218-eap-1).
+    Eap,
     Connected,
 }
 
@@ -176,11 +191,15 @@ struct Client {
     /// its frames are kept, sealed, until it says it is awake.
     dozing: bool,
     kept: VecDeque<Vec<u8>>,
+    /// Enterprise (k218-eap-1): its EAP server's exchange, and the AKM and
+    /// RSN element it associated with, for the 4-way handshake after.
+    eap: Option<eap::server::Server>,
+    eap_akm: Option<(Akm, Vec<u8>)>,
 }
 
 impl Client {
     fn new(mac: Mac, phase: Phase, sae: Option<Sae>) -> Client {
-        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new() }
+        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None, dozing: false, kept: VecDeque::new(), eap: None, eap_akm: None }
     }
 }
 
@@ -237,6 +256,11 @@ pub struct Counters {
     pub pmksa_used: u64,
     pub pmkid_refused: u64,
     pub kept_while_dozing: u64,
+    /// Enterprise (k218-eap-1): EAP exchanges that succeeded, and failed;
+    /// EAPOL-Starts heard.
+    pub eap_succeeded: u64,
+    pub eap_failed: u64,
+    pub eap_starts: u64,
 }
 
 pub struct AccessPoint {
@@ -274,6 +298,11 @@ pub struct AccessPoint {
     lan: Rc<RefCell<Lan>>,
     pmksa: Vec<Pmksa>,
     counters: Counters,
+    /// Enterprise (k218-eap-1): its EAP server's certificates and whom it
+    /// trusts for stations'.
+    eap: Option<eap::server::Config>,
+    /// The identity and certificate of the last station EAP let in.
+    last_eap: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Drop for AccessPoint {
@@ -308,6 +337,7 @@ impl AccessPoint {
             Security::Wpa3 => Pmf::Required,
             Security::Transition => Pmf::Capable,
             Security::Wpa2 | Security::Open => Pmf::Off,
+            Security::Enterprise => Pmf::Capable,
         };
         // WPA3's access points protect their beacons too (k218-wifi-3).
         let beacon_protection = security == Security::Wpa3;
@@ -339,7 +369,31 @@ impl AccessPoint {
             lan: Rc::new(RefCell::new(Lan::new())),
             pmksa: Vec::new(),
             counters: Counters::default(),
+            eap: None,
+            last_eap: None,
         })
+    }
+
+    /// An Enterprise network `ssid` on `channel` (k218-eap-1): 802.1X and
+    /// 802.1X-SHA256, management frame protection offered, its EAP server
+    /// as `config` says.
+    pub fn enterprise(ssid: &[u8], config: eap::server::Config, channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        // (A passphrase only to make the unused PSK from.)
+        let mut ap = AccessPoint::with_security(ssid, b"no passphrase: 802.1X", Security::Enterprise, channel, bssid, random)?;
+        ap.eap = Some(config);
+        Ok(ap)
+    }
+
+    /// Its EAP server gone (the tests' network that never starts EAP).
+    pub fn without_eap(mut self) -> AccessPoint {
+        self.eap = None;
+        self
+    }
+
+    /// The identity and certificate (DER) of the last station its EAP
+    /// server let in.
+    pub fn last_eap(&self) -> Option<&(Vec<u8>, Vec<u8>)> {
+        self.last_eap.as_ref()
     }
 
     /// An open network `ssid` on `channel` (k218-wifi-2): no passphrase,
@@ -962,7 +1016,7 @@ impl AccessPoint {
             (Some((rsn, ..)), None) if rsn.akm == [element::AKM_SAE] => Some(self.pmksa.iter().find(|cached| cached.station == from && rsn.pmkids.contains(&cached.pmkid)).map(|cached| cached.pmk)),
             _ => None,
         };
-        if cached == Some(None) || cached.is_none() && self.clients[at].sae_pmk.is_none() && !self.security.psk() {
+        if cached == Some(None) || cached.is_none() && self.clients[at].sae_pmk.is_none() && !self.security.psk() && self.security != Security::Enterprise {
             // SAE's AKM with a PMKID not cached (or none), or open system on
             // a network without PSK: SAE first (53).
             self.counters.pmkid_refused += 1;
@@ -973,9 +1027,19 @@ impl AccessPoint {
             self.air.push_back(answer);
             return;
         }
-        let (akm, suite, pmk) = match (self.clients[at].sae_pmk, cached.flatten()) {
-            (Some(pmk), _) | (None, Some(pmk)) => (Akm::Sae, element::AKM_SAE, pmk),
-            (None, None) => (Akm::Psk, element::AKM_PSK, self.pmk),
+        // Enterprise (k218-eap-1): either of its AKMs, the PMK from EAP
+        // after association.
+        let enterprise_akm = parsed.as_ref().and_then(|(rsn, ..)| match rsn.akm[..] {
+            [element::AKM_8021X] => Some((Akm::Ieee8021x, element::AKM_8021X)),
+            [element::AKM_8021X_SHA256] => Some((Akm::Ieee8021xSha256, element::AKM_8021X_SHA256)),
+            _ => None,
+        });
+        let (akm, suite, pmk) = match (self.security, enterprise_akm, self.clients[at].sae_pmk, cached.flatten()) {
+            (Security::Enterprise, Some((akm, suite)), ..) => (akm, suite, [0; 32]),
+            // (An AKM it does not offer: refused below.)
+            (Security::Enterprise, None, ..) => (Akm::Ieee8021x, element::AKM_8021X, [0; 32]),
+            (_, _, Some(pmk), _) | (_, _, None, Some(pmk)) => (Akm::Sae, element::AKM_SAE, pmk),
+            (_, _, None, None) => (Akm::Psk, element::AKM_PSK, self.pmk),
         };
         let from_cache = self.clients[at].sae_pmk.is_none() && akm == Akm::Sae;
         let theirs = parsed.and_then(|(parsed, rsn, ours)| (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite] && (!parsed.pmf() || parsed.group_management == Some(self.cipher.suite()))).then_some((rsn, parsed.pmf())));
@@ -1001,6 +1065,24 @@ impl AccessPoint {
         self.air.push_back(answer);
         let Some((theirs, pmf)) = theirs else { return };
         self.counters.reassociations += u64::from(reassociation);
+        // Enterprise: its EAP first - Request/Identity at once (k218-eap-1).
+        // (With no EAP server - the tests' silent network - nothing.)
+        if self.security == Security::Enterprise {
+            let server = self.eap.clone().map(|config| eap::server::Server::new(config, self.random));
+            let client = &mut self.clients[at];
+            client.aid = aid;
+            client.pmf = pmf;
+            client.tx = None;
+            client.rx = None;
+            client.authenticator = None;
+            client.eap = server;
+            client.eap_akm = Some((akm, theirs));
+            client.phase = Phase::Eap;
+            if let Some(eap::server::Step::Send(frame)) = client.eap.as_mut().map(eap::server::Server::start) {
+                self.send_eapol(from, &frame);
+            }
+            return;
+        }
         self.counters.pmksa_used += u64::from(from_cache);
         let anonce = (self.random)();
         if let Some(igtk) = self.group.igtk.as_mut() {
@@ -1073,6 +1155,9 @@ impl AccessPoint {
 
     fn eapol_in(&mut self, at: usize, body: &[u8], now: u64) {
         let mac = self.clients[at].mac;
+        if self.clients[at].phase == Phase::Eap {
+            return self.eap_in(at, body, now);
+        }
         let (ipn, bipn) = (self.bip_tx.ipn(), self.bigtk_tx.ipn());
         let Some(authenticator) = self.clients[at].authenticator.as_mut() else { return };
         authenticator.igtk_ipn(ipn);
@@ -1106,6 +1191,56 @@ impl AccessPoint {
             // Another RSN element than it associated with: someone in
             // between (12.7.6.3: deauthenticate).
             Err(crate::Error::Downgrade) => self.deauthenticate(mac, 17),
+            Err(_) => {}
+        }
+    }
+
+    /// An EAPOL frame from a station whose EAP is running (k218-eap-1): its
+    /// EAP server's answer; on success the 4-way handshake with the MSK's
+    /// PMK, on failure the station sent away.
+    fn eap_in(&mut self, at: usize, body: &[u8], now: u64) {
+        let mac = self.clients[at].mac;
+        if matches!(eap::parse_eapol(body), Ok((eap::EAPOL_START, _))) {
+            self.counters.eap_starts += 1;
+        }
+        let Some(server) = self.clients[at].eap.as_mut() else { return };
+        match server.receive(body) {
+            Ok(eap::server::Step::Send(frame)) => self.send_eapol(mac, &frame),
+            Ok(eap::server::Step::Success(msk, frame)) => {
+                self.counters.eap_succeeded += 1;
+                let identity = server.identity.clone();
+                let certificate = server.client_certificate.clone().unwrap_or_default();
+                self.last_eap = Some((identity, certificate));
+                self.send_eapol(mac, &frame);
+                let Some((akm, theirs)) = self.clients[at].eap_akm.take() else { return };
+                let mut pmk = msk.pmk();
+                drop(msk);
+                if let Some(igtk) = self.group.igtk.as_mut() {
+                    igtk.ipn = self.bip_tx.ipn();
+                }
+                if let Some(bigtk) = self.group.bigtk.as_mut() {
+                    bigtk.ipn = self.bigtk_tx.ipn();
+                }
+                let anonce = (self.random)();
+                let authenticator = Authenticator::new(akm, pmk, self.bssid, mac, &self.rsn, &theirs, anonce, &self.group);
+                crypto::ct::wipe(&mut pmk);
+                let message1 = {
+                    let client = &mut self.clients[at];
+                    client.eap = None;
+                    client.authenticator = Some(authenticator);
+                    client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                    client.authenticator.as_mut().map(Authenticator::message1)
+                };
+                if let Some(Ok(message1)) = message1 {
+                    self.send_eapol(mac, &message1);
+                }
+            }
+            Ok(eap::server::Step::Failure(frame)) => {
+                self.counters.eap_failed += 1;
+                self.send_eapol(mac, &frame);
+                // Reason 23: IEEE 802.1X authentication failed.
+                self.deauthenticate(mac, 23);
+            }
             Err(_) => {}
         }
     }
@@ -1167,6 +1302,31 @@ impl AccessPoint {
             }
             self.air.push_back(frame);
         }
+    }
+}
+
+/// The simulated Enterprise network's certificates (k218-eap-1): the
+/// `tls` crate's test certificates (tls/tests/certs, made by its
+/// make-certs.sh) - test keys, guarding nothing. The server is
+/// `taaj.test` under the Ed25519 intermediate and root; a station's
+/// certificate must chain to the same root.
+pub mod eap_test {
+    use super::*;
+
+    pub const CA: &[u8] = include_bytes!("../../tls/tests/certs/root.der");
+    pub const INTERMEDIATE: &[u8] = include_bytes!("../../tls/tests/certs/intermediate.der");
+    pub const SERVER: &[u8] = include_bytes!("../../tls/tests/certs/leaf.der");
+    /// The server's Ed25519 seed: a test key's.
+    pub const SERVER_SEED: &[u8; 32] = include_bytes!("../../tls/tests/certs/leaf.seed");
+    pub const SERVER_NAME: &str = "taaj.test";
+    /// Another CA, which did not sign the server: a station that pins it
+    /// must refuse the network.
+    pub const OTHER_CA: &[u8] = include_bytes!("../../tls/tests/certs/ec-root.der");
+
+    /// The EAP server's settings at `now` (seconds since 1970), a client
+    /// certificate required.
+    pub fn server(now: i64) -> eap::server::Config {
+        eap::server::Config { chain: alloc::vec![SERVER.to_vec(), INTERMEDIATE.to_vec()], key: tls::ServerKey::Ed25519(*SERVER_SEED), client_ca: alloc::vec![CA.to_vec()], now, required: true }
     }
 }
 
