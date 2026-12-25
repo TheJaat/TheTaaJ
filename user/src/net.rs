@@ -898,6 +898,16 @@ impl Connecting {
     /// The connection, or why there is none, once the service has
     /// answered - Err(self), still being made, if it has not.
     pub fn finish(self) -> Result<Result<TcpStream, NetError>, Connecting> {
+        self.finish_keeping_answer().map(|(outcome, _answered)| outcome)
+    }
+
+    /// As `finish`, but the answer's channel is not closed here: it is
+    /// handed back, closed when that is dropped (k203-threads-2's
+    /// review). A program whose other thread may be waiting on
+    /// `answer_channel` now (poll, say) keeps it until that thread can
+    /// no longer be: closed at once, its number could name the next
+    /// handle made, and the wait would be on that.
+    pub fn finish_keeping_answer(self) -> Result<(Result<TcpStream, NetError>, Answered), Connecting> {
         let mut reply = [0u8; REPLY_MAX];
         let received = match crate::receive_until(self.answer, &mut reply, &mut [], 0) {
             Err(Error::TimedOut) => return Err(self),
@@ -905,15 +915,25 @@ impl Connecting {
         };
         // The handles are taken from here on: no drop to close them.
         let this = core::mem::ManuallyDrop::new(self);
-        let _ = crate::close(this.answer);
+        let answered = Answered(this.answer);
         let outcome = match received {
-            Ok((3, _)) if reply[0] == net::OK => return Ok(Ok(TcpStream::new(this.ours, u16::from_le_bytes([reply[1], reply[2]]), this.to, this.port))),
+            Ok((3, _)) if reply[0] == net::OK => return Ok((Ok(TcpStream::new(this.ours, u16::from_le_bytes([reply[1], reply[2]]), this.to, this.port)), answered)),
             Ok((n, _)) if n > 0 && reply[0] != net::OK => NetError::Refused(reply[0]),
             Ok(_) => NetError::Refused(net::BAD_REQUEST),
             Err(error) => NetError::Unreachable(error),
         };
         let _ = crate::close(this.ours);
-        Ok(Err(outcome))
+        Ok((Err(outcome), answered))
+    }
+}
+
+/// A connect's answer channel once its answer is taken
+/// (`Connecting::finish_keeping_answer`): closed when dropped.
+pub struct Answered(Handle);
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        let _ = crate::close(self.0);
     }
 }
 

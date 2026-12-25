@@ -170,6 +170,11 @@ pub struct Socket {
     /// Why a connection made without waiting was not (k203-threads-2):
     /// what SO_ERROR says once, or the next connect; 0 for nothing.
     error: c_int,
+    /// The answer channel of the connect `settle` finished, kept open
+    /// until the socket goes (k203-threads-2's review): another thread
+    /// may be waiting on it (poll, a blocking connect or send), and a
+    /// handle closed under a wait may come back as another's number.
+    answered: Option<taaj::net::Answered>,
     /// An AF_UNIX socket's names and peer (unix-named-1).
     unix: Unix,
 }
@@ -253,7 +258,7 @@ pub struct Readiness {
 
 impl Socket {
     fn new(is: Is, nonblocking: bool, six: bool) -> Socket {
-        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2], error: 0, unix: Unix::default() }
+        Socket { is, nonblocking, six, at: None, reuse: false, buffers: [BUFFER_FIRST; 2], error: 0, answered: None, unix: Unix::default() }
     }
 
     /// `read` on this socket.
@@ -424,9 +429,14 @@ impl Socket {
             return;
         }
         let Is::Connecting(connecting) = core::mem::replace(&mut self.is, Is::Fresh { port: 0, datagram: false }) else { return };
-        match connecting.finish() {
-            Ok(Ok(stream)) => self.is = Is::Connected { stream, shut: false },
-            Ok(Err(error)) => self.error = reason(error),
+        match connecting.finish_keeping_answer() {
+            Ok((outcome, answered)) => {
+                self.answered = Some(answered);
+                match outcome {
+                    Ok(stream) => self.is = Is::Connected { stream, shut: false },
+                    Err(error) => self.error = reason(error),
+                }
+            }
             // (Answered, so never; as it was, if it were.)
             Err(connecting) => self.is = Is::Connecting(connecting),
         }
