@@ -26,6 +26,9 @@ pub const OP_OPACITY: u8 = 15;
 pub const OP_CHOOSE: u8 = 16;
 pub const OP_DONE: u8 = 17;
 pub const OP_FRAME: u8 = 18;
+pub const OP_SCALED: u8 = 19;
+pub const OP_DRAG_FILE: u8 = 20;
+pub const OP_DROPS: u8 = 21;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -607,6 +610,98 @@ impl Frame {
         }
         let serial = get_u32(message, &mut at)?;
         (at == message.len()).then_some(Frame { serial })
+    }
+}
+
+/// Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scaled {
+    pub scale: u8,
+}
+
+impl Scaled {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scaled { scale })
+    }
+}
+
+/// Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragFile<'a> {
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> DragFile<'a> {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(DragFile { writable, name })
+    }
+}
+
+/// Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drops {
+    pub on: u8,
+}
+
+impl Drops {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Drops { on })
     }
 }
 
@@ -1391,6 +1486,65 @@ impl Shown {
     }
 }
 
+/// Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale {
+    pub kind: u8,
+    pub scale: u8,
+}
+
+impl Scale {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let scale = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Scale { kind, scale })
+    }
+}
+
+/// Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`.
+///
+/// Its handles, in order: file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped<'a> {
+    pub kind: u8,
+    pub writable: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Dropped<'a> {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.writable)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let writable = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Dropped { kind, writable, name })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1413,6 +1567,9 @@ pub enum Request<'a> {
     Choose(Choose<'a>),
     Done(Done),
     Frame(Frame),
+    Scaled(Scaled),
+    DragFile(DragFile<'a>),
+    Drops(Drops),
 }
 
 impl<'a> Request<'a> {
@@ -1438,6 +1595,9 @@ impl<'a> Request<'a> {
             Choose::OP => Choose::decode(message).map(Request::Choose),
             Done::OP => Done::decode(message).map(Request::Done),
             Frame::OP => Frame::decode(message).map(Request::Frame),
+            Scaled::OP => Scaled::decode(message).map(Request::Scaled),
+            DragFile::OP => DragFile::decode(message).map(Request::DragFile),
+            Drops::OP => Drops::decode(message).map(Request::Drops),
             _ => None,
         }
     }
@@ -1541,6 +1701,20 @@ mod written_tests {
         assert_eq!(Frame::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Frame(sent)));
         assert_eq!(Frame::decode(&out[..n + 1]), None);
+        let sent = Scaled { scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scaled::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Scaled(sent)));
+        assert_eq!(Scaled::decode(&out[..n + 1]), None);
+        let sent = DragFile { writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(DragFile::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::DragFile(sent)));
+        let sent = Drops { on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Drops::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Drops(sent)));
+        assert_eq!(Drops::decode(&out[..n + 1]), None);
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -1641,5 +1815,12 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Shown::decode(&out[..n]), Some(sent));
         assert_eq!(Shown::decode(&out[..n + 1]), None);
+        let sent = Scale { kind: 7, scale: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Scale::decode(&out[..n]), Some(sent));
+        assert_eq!(Scale::decode(&out[..n + 1]), None);
+        let sent = Dropped { kind: 7, writable: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Dropped::decode(&out[..n]), Some(sent));
     }
 }

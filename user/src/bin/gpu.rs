@@ -149,6 +149,14 @@ const MONITOR_MODES: usize = 64;
 /// gone wrong, and how often after (virtio-reset-2): a second.
 const GONE_WRONG_AFTER: u64 = abi::TICKS_PER_SECOND;
 
+/// How often the device's configuration is looked at for a DISPLAY
+/// event (desktop-k232-1): a second - a monitor plugged in shows within
+/// one. On MSI-X the configuration has no vector here, and on the pin
+/// its interrupt comes only while a command is waited for, so an idle
+/// driver would never see it otherwise. One read of the device a
+/// second.
+const CONFIG_EVERY: u64 = abi::TICKS_PER_SECOND;
+
 struct Gpu {
     queue: Queue,
     notify: *mut u16,
@@ -185,7 +193,14 @@ struct Gpu {
     cursor: Option<Plane>,
     /// Where the display's Hello is answered (k229-1): kept while this
     /// driver runs - its closing tells the display the plane is gone.
+    /// Its outputs are told there too (desktop-k232-1, `tell_outputs`).
     answer: Option<Handle>,
+    /// Its device configuration (virtio-gpu's events_read, events_clear,
+    /// num_scanouts): looked at for a DISPLAY event (desktop-k232-1).
+    config: Option<Mapped>,
+    /// The configuration's interrupt was seen on its pin while a command
+    /// was waited for: the events looked at after it.
+    config_seen: bool,
 }
 
 /// The cursor plane (k229-1): the cursor queue and what it shows.
@@ -366,10 +381,12 @@ impl Gpu {
                         // the wait, and goes up again only when a device
                         // on it asks. Ours: the look finds the answer.
                         if cause.config {
-                            // The display changed (a new size): said,
-                            // not acted on yet - as on MSI-X, where it
-                            // is not even seen (no config vector).
-                            println!("[gpu] the display's configuration changed (not acted on yet)");
+                            // The display changed (a monitor plugged in,
+                            // taken out or resized): looked at once this
+                            // command is done (desktop-k232-1). On MSI-X
+                            // there is no config vector: the flushes'
+                            // loop looks every CONFIG_EVERY instead.
+                            self.config_seen = true;
                         }
                     }
                 }
@@ -455,6 +472,55 @@ impl Gpu {
 }
 
 impl Gpu {
+    /// Whether the device says its display changed (desktop-k232-1:
+    /// virtio-gpu's VIRTIO_GPU_EVENT_DISPLAY in events_read - a monitor
+    /// plugged in or taken out, a host window resized); the event
+    /// cleared, so the next change is seen as new.
+    fn display_changed(&mut self) -> bool {
+        self.config_seen = false;
+        let Some(config) = self.config.as_mut() else { return false };
+        let events = config.read32(0);
+        if events & gpu::EVENT_DISPLAY == 0 {
+            return false;
+        }
+        config.write32(4, gpu::EVENT_DISPLAY);
+        true
+    }
+
+    /// Each output's monitor now (GET_DISPLAY_INFO), said in the log and
+    /// told the display on the channel its Hello gave (desktop-k232-1,
+    /// idl/gpu.idl's Outputs): the display lays the desktop out again on
+    /// those enabled, and sends a Layout, which `relayout` shows.
+    fn tell_outputs(&mut self) {
+        let Some(all) = gpu::get_display_info(self.page()).and_then(|n| {
+            let _ = self.command(n, gpu::DISPLAY_INFO_SIZE)?;
+            // SAFETY: the answer, in the command page.
+            let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT), gpu::DISPLAY_INFO_SIZE) };
+            gpu::displays(answer)
+        }) else {
+            println!("[gpu] the display's configuration changed, but GET_DISPLAY_INFO did not answer");
+            return;
+        };
+        let mut outputs = [(false, 0u32, 0u32); gui::screen::OUTPUTS_MAX];
+        let count = (self.outputs as usize).min(gui::screen::OUTPUTS_MAX);
+        print!("[gpu] the display's configuration changed:");
+        for (n, slot) in outputs.iter_mut().enumerate().take(count) {
+            *slot = all[n].map_or((false, 0, 0), |r| (true, r.width, r.height));
+            match all[n] {
+                Some(r) => print!(" output {n} {}x{}", r.width, r.height),
+                None => print!(" output {n} none"),
+            }
+        }
+        println!();
+        let mut message = [0u8; 2 + 9 * gui::screen::OUTPUTS_MAX];
+        let length = gui::screen::outputs_to_bytes(&outputs[..count], &mut message);
+        match self.answer {
+            Some(answer) if taaj::send(answer, &message[..length], &[]).is_ok() => {}
+            Some(_) => println!("[gpu] the display took no word of its outputs"),
+            None => println!("[gpu] no display has said hello: its outputs not told"),
+        }
+    }
+
     /// The display's Hello (k229-1): `answer` kept (an older one let
     /// go - a display started again asks anew), the cursor hidden until
     /// the display says where it is, and 1 answered if there is a
@@ -614,7 +680,8 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     };
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
     // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
-    let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
+    let mut config = structures.device.and_then(region);
+    let outputs = config.as_mut().map_or(1, |config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
     // No MSI-X: its ISR, as its own capability says - read on its pin,
     // now or once routed. None: the pin would stay up, so it is let go
     // (or never asked for), and the GPU polls.
@@ -712,7 +779,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands = unsafe { memory.add(commands_at as usize) };
     let edid = accepted & gpu::FEATURE_EDID != 0;
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
-    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, config, config_seen: false }, memory))
 }
 
 fn main() -> i64 {
@@ -1163,6 +1230,8 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
     // Big enough for a cursor's picture (k229-1, Shape), the biggest
     // message the display sends.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    // When the display's configuration is next looked at (desktop-k232-1).
+    let mut config_due = taaj::ticks() + CONFIG_EVERY;
     loop {
         let mut batch = Batch::default();
         let mut report = None;
@@ -1172,12 +1241,24 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             if report.is_some() || (!batch.is_empty() && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
             }
+            // The display's configuration (desktop-k232-1): looked at
+            // when its interrupt was seen, and at least every
+            // CONFIG_EVERY - on MSI-X nothing else says it changed.
+            let now = taaj::ticks();
+            if gpu.config_seen || now >= config_due {
+                config_due = now + CONFIG_EVERY;
+                if gpu.display_changed() {
+                    gpu.tell_outputs();
+                }
+            }
             // While the pin is still to be asked for, the first wait
-            // ends at the next ask.
-            if batch.is_empty() && retry.waiting() {
-                if matches!(taaj::object_wait_until(&[flushes], retry.wake(u64::MAX)), Ok(None)) {
+            // ends at the next ask; and at the next look at the
+            // configuration.
+            if batch.is_empty() {
+                let wake = if retry.waiting() { retry.wake(u64::MAX).min(config_due) } else { config_due };
+                if matches!(taaj::object_wait_until(&[flushes], wake), Ok(None)) {
                     let now = taaj::ticks();
-                    if retry.due(now) {
+                    if retry.waiting() && retry.due(now) {
                         if gpu.take_pin(device) {
                             retry.done();
                             on_pin_flushed = false;

@@ -757,3 +757,10 @@ power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
 window 1 Frame 18 serial:u32
 window 1 Shown reply kind:u8 serial:u32 shown:u8 time:u64 refresh:u32
+window 1 Scaled 19 scale:u8
+window 1 DragFile 20 writable:u8 name:text &file
+window 1 Drops 21 on:u8
+window 1 Scale reply kind:u8 scale:u8
+window 1 Dropped reply kind:u8 writable:u8 name:text &file
+display 1 Scale 32 output:u8 scale:u8
+gpu 1 Outputs reply kind:u8 outputs:bytes

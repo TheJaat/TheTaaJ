@@ -96,3 +96,12 @@ Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 eac
 | 12 | unused | u32 |
 | 16 | pixels | bytes |
 
+## Outputs (a reply)
+
+Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now and their sizes, sent when the device says its display changed (virtio-gpu's DISPLAY event). `kind` is 2 (gui::screen::OUTPUTS: the plane's answer is one byte, 0 or 1); `outputs` a count, then nine bytes each - 1 enabled or 0, width and height as u32s (gui::screen::outputs_to_bytes). The display lays the desktop out again on the enabled ones, in order, with a Layout.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | outputs | bytes |
+

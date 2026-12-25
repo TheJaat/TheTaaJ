@@ -12,6 +12,19 @@
 //! doubled - 2560x1600 laptops, 4K (3840x2160) and 5K monitors, with a
 //! desktop of 1280x720 to 2560x1440 - and three times 1920x1080 and
 //! more (8K) tripled.
+//!
+//! Per monitor (desktop-k232-1): each output's scale may be chosen by
+//! hand (`Layout::with_scales`); a window that says it can draws at the
+//! scale of the monitor holding most of it (`Layout::window_scale`, its
+//! pixels `buffer_for`), and the display copies those pixels to that
+//! monitor as they are (`uncovered`) - sharp - and shrinks them
+//! (`shrink`) where it composes in the desktop's pixels. New windows open
+//! on the pointer's monitor (`Layout::place`); a monitor removed sends
+//! its windows to another (`rehome`).
+
+use alloc::vec::Vec;
+
+use gfx::Rect;
 
 /// The largest scale (`gfx::SCALE_MAX`: the arrow is drawn that big).
 pub const MAX: u32 = 3;
@@ -35,6 +48,10 @@ pub fn desktop(width: u32, height: u32) -> (u32, u32) {
 /// The most monitors one desktop spans (K232).
 pub const MONITORS_MAX: usize = 4;
 
+/// A monitor's scale not chosen by hand: the one its size calls for
+/// (desktop-k232-1).
+pub const AUTOMATIC: u32 = 0;
+
 /// A monitor: a rectangle of the framebuffer one screen shows (in the
 /// framebuffer's pixels), the scale its size calls for, and where its
 /// part of the desktop is (in the desktop's pixels).
@@ -49,6 +66,11 @@ pub struct Monitor {
     /// `height / scale` (the top row of the desktop is every monitor's
     /// top row).
     pub desk_x: u32,
+    /// Which output it is (desktop-k232-1): its place in the list the
+    /// layout was made from - the GPU's scanout order. What a monitor
+    /// is known by when the layout changes (`rehome`), and what a scale
+    /// chosen by hand is kept for (`Layout::with_scales`).
+    pub output: u8,
 }
 
 impl Monitor {
@@ -79,15 +101,48 @@ impl Layout {
     /// framebuffer; empty or zero-sized ones skipped, at most
     /// MONITORS_MAX. None if none is left.
     pub fn new(screens: &[(u32, u32, u32, u32)]) -> Option<Layout> {
+        Layout::with_scales(screens, &[AUTOMATIC; MONITORS_MAX])
+    }
+
+    /// As `new`, each output's scale chosen by hand (desktop-k232-1,
+    /// `display scale N OUTPUT`): `chosen[n]` for output n, AUTOMATIC
+    /// (0) for the one its size calls for (`scale`), else 1 to MAX -
+    /// a 27-inch 2560x1440 monitor on a desk that wants 1, a 1920x1080
+    /// laptop panel that wants 2. Out of range: automatic.
+    pub fn with_scales(screens: &[(u32, u32, u32, u32)], chosen: &[u32; MONITORS_MAX]) -> Option<Layout> {
         let mut layout = Layout { monitors: [Monitor::default(); MONITORS_MAX], count: 0 };
         let mut desk_x = 0;
-        for &(x, y, width, height) in screens.iter().filter(|s| s.2 > 0 && s.3 > 0).take(MONITORS_MAX) {
-            let scale = scale(width, height);
-            layout.monitors[layout.count] = Monitor { x, y, width, height, scale, desk_x };
+        for (output, &(x, y, width, height)) in screens.iter().enumerate().take(MONITORS_MAX) {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let scale = match chosen[output] {
+                s @ 1..=MAX => s,
+                _ => scale(width, height),
+            };
+            layout.monitors[layout.count] = Monitor { x, y, width, height, scale, desk_x, output: output as u8 };
             desk_x += width / scale;
             layout.count += 1;
         }
         (layout.count > 0).then_some(layout)
+    }
+
+    /// The same monitors, each output's scale chosen again (`chosen` as
+    /// `with_scales` takes it).
+    pub fn rescaled(&self, chosen: &[u32; MONITORS_MAX]) -> Option<Layout> {
+        let mut screens = [(0, 0, 0, 0); MONITORS_MAX];
+        let mut count = 0;
+        for m in self.monitors() {
+            let n = usize::from(m.output);
+            screens[n] = (m.x, m.y, m.width, m.height);
+            count = count.max(n + 1);
+        }
+        Layout::with_scales(&screens[..count], chosen)
+    }
+
+    /// The monitor showing output `output`, if one does.
+    pub fn output(&self, output: u8) -> Option<&Monitor> {
+        self.monitors().iter().find(|m| m.output == output)
     }
 
     /// One monitor, the whole framebuffer: as before K232.
@@ -163,6 +218,248 @@ impl Layout {
             (left < right && top < bottom).then(|| (m, (left, top, (right - left) as u32, (bottom - top) as u32)))
         })
     }
+
+    /// The monitor the desktop's column `x` is on, by its output.
+    pub fn output_at(&self, x: i32) -> u8 {
+        self.at(x).output
+    }
+
+    /// The scale a window whose frame is `frame` (x, y, width, height,
+    /// in the desktop's pixels) draws at (desktop-k232-1): that of the
+    /// monitors holding most of it - two of one scale counted together.
+    /// It changes from `now` only when that scale holds SWITCH_SHARE of
+    /// what shows of the window, or `now`'s holds none of it: a window
+    /// dragged across a seam is not told a new scale at every pixel,
+    /// and redraws once, well past the middle (Windows and macOS do the
+    /// same). A window wholly off every monitor takes the nearest's.
+    pub fn window_scale(&self, frame: (i32, i32, u32, u32), now: u32) -> u32 {
+        let mut by_scale = [0u64; MAX as usize + 1];
+        for (m, (_, _, w, h)) in self.parts(frame) {
+            by_scale[m.scale as usize] += u64::from(w) * u64::from(h);
+        }
+        let total: u64 = by_scale.iter().sum();
+        if total == 0 {
+            return self.at(frame.0 + frame.2 as i32 / 2).scale;
+        }
+        // The first of the biggest: the lower scale wins a tie.
+        let best = (1..=MAX as usize).fold(1, |best, s| if by_scale[s] > by_scale[best] { s } else { best }) as u32;
+        let held_now = by_scale.get(now as usize).copied().unwrap_or(0);
+        if best == now || held_now == 0 || by_scale[best as usize] * 100 >= total * SWITCH_SHARE {
+            best
+        } else {
+            now
+        }
+    }
+
+    /// Where a new window's frame of `size` (width, height) goes when
+    /// the pointer is at the desktop's column `pointer_x`
+    /// (desktop-k232-1): on that monitor, the `nth` step of a cascade
+    /// begun at `start` from the monitor's own corner (the desktop's
+    /// cascade, `gui::desktop::CASCADE`, moved onto it) - kept on that
+    /// monitor where it fits, and never above `top` (the panel's foot).
+    pub fn place(&self, pointer_x: i32, size: (u32, u32), top: u32, start: (i32, i32), step: i32, nth: u32) -> (i32, i32) {
+        let m = self.at(pointer_x);
+        let (desk_w, desk_h) = m.desk_size();
+        let offset = (nth % 8) as i32 * step;
+        let (left, right) = (m.desk_x as i32, m.desk_x as i32 + desk_w as i32);
+        let x = (left + start.0 + offset).min(right - size.0 as i32).max(left);
+        let y = (start.1 + offset).min(desk_h as i32 - size.1 as i32).max(top as i32);
+        (x, y)
+    }
+}
+
+/// A window takes a monitor's other scale only once that monitor holds
+/// this much of it, in percent (`Layout::window_scale`): the design's
+/// margin (docs/design/k232-screens.md, 3 (a)).
+pub const SWITCH_SHARE: u64 = 60;
+
+/// Where a window whose frame is `frame` goes when the monitors change
+/// from `old` to `new` (desktop-k232-1, hot-plug or Ctrl+Alt+P): on the
+/// output that held most of it, if that output is still there - moved
+/// with it, as far as its part of the desktop moved; else (its monitor
+/// removed) onto the new layout's first, at the same share of the way
+/// across and down as it was on the old one, and inside it. Its size is
+/// not changed: a window is as big in the desktop's pixels on any
+/// monitor, its program asked for no new size. None: it stays where it
+/// is.
+pub fn rehome(frame: (i32, i32, u32, u32), old: &Layout, new: &Layout) -> Option<(i32, i32)> {
+    let (x, y, width, height) = frame;
+    // The old output holding most of it (the nearest, if none shows any).
+    let mut most = (old.at(x + width as i32 / 2).output, 0u64);
+    for (m, (_, _, w, h)) in old.parts(frame) {
+        let area = u64::from(w) * u64::from(h);
+        if area > most.1 {
+            most = (m.output, area);
+        }
+    }
+    let from = old.output(most.0)?;
+    let (to_x, to_y) = match new.output(most.0) {
+        Some(to) => (x + to.desk_x as i32 - from.desk_x as i32, y),
+        None => {
+            let to = new.monitors().first()?;
+            let (from_w, from_h) = from.desk_size();
+            let (to_w, to_h) = to.desk_size();
+            // The share of the room it had to move in, kept.
+            let share = |at: i32, room: u32, to_room: u32, size: u32| -> i32 {
+                let room = room.saturating_sub(size).max(1);
+                let to_room = to_room.saturating_sub(size);
+                (i64::from(at.clamp(0, room as i32)) * i64::from(to_room) / i64::from(room)) as i32
+            };
+            (to.desk_x as i32 + share(x - from.desk_x as i32, from_w, to_w, width), share(y, from_h, to_h, height))
+        }
+    };
+    // Inside the monitor it is now on, as far as it fits there.
+    let to = new.at(to_x + width as i32 / 2);
+    let (desk_w, desk_h) = to.desk_size();
+    let (left, right) = (to.desk_x as i32, to.desk_x as i32 + desk_w as i32);
+    let to_x = to_x.min(right - width as i32).max(left);
+    let to_y = to_y.min(desk_h as i32 - height as i32).max(0);
+    ((to_x, to_y) != (x, y)).then_some((to_x, to_y))
+}
+
+/// The pixels a window of `logical` size (in the desktop's pixels) is
+/// drawn in at `scale` (desktop-k232-1): `scale` times each side - or,
+/// if that is past `size_max` (the window protocol's SIZE_MAX), the
+/// biggest scale below it that fits, down to 1. The scale and the size.
+pub fn buffer_for(logical: (u32, u32), scale: u32, size_max: u32) -> (u32, (u32, u32)) {
+    let mut s = scale.clamp(1, MAX);
+    while s > 1 && (logical.0 * s > size_max || logical.1 * s > size_max) {
+        s -= 1;
+    }
+    (s, (logical.0 * s, logical.1 * s))
+}
+
+/// A window's size in the desktop's pixels when its program draws
+/// `buffer` pixels at `scale` (desktop-k232-1): each side divided, at
+/// least 1. A side that is not a whole number of squares loses its last
+/// pixels: the program drew more than the window shows.
+pub fn logical_of(buffer: (u32, u32), scale: u32) -> (u32, u32) {
+    let s = scale.max(1);
+    ((buffer.0 / s).max(1), (buffer.1 / s).max(1))
+}
+
+/// The GPU's driver to the display, on the channel it answers Hello on
+/// (desktop-k232-1, idl/gpu.idl's Outputs): which outputs have a monitor
+/// now, and their sizes - sent when virtio-gpu says its display changed
+/// (hot-plug). The message's first byte; the cursor plane's answer is
+/// one byte, 0 or 1.
+pub const OUTPUTS: u8 = 2;
+/// The most outputs told (virtio-gpu's VIRTIO_GPU_MAX_SCANOUTS).
+pub const OUTPUTS_MAX: usize = 16;
+
+/// The Outputs message for `outputs` (enabled, width, height): OUTPUTS,
+/// a count, then nine bytes each - 1 or 0, and the size as u32s. Its
+/// length; at most OUTPUTS_MAX of them.
+pub fn outputs_to_bytes(outputs: &[(bool, u32, u32)], out: &mut [u8; 2 + 9 * OUTPUTS_MAX]) -> usize {
+    let count = outputs.len().min(OUTPUTS_MAX);
+    out[0] = OUTPUTS;
+    out[1] = count as u8;
+    for (n, &(on, w, h)) in outputs[..count].iter().enumerate() {
+        let at = 2 + 9 * n;
+        out[at] = u8::from(on);
+        out[at + 1..at + 5].copy_from_slice(&w.to_le_bytes());
+        out[at + 5..at + 9].copy_from_slice(&h.to_le_bytes());
+    }
+    2 + 9 * count
+}
+
+/// The outputs an Outputs message says; None if it is not one - its
+/// length not its count's, an enabled flag not 0 or 1, more than
+/// OUTPUTS_MAX, or none.
+pub fn outputs_from_bytes(bytes: &[u8]) -> Option<Vec<(bool, u32, u32)>> {
+    let (&[OUTPUTS, count], rest) = bytes.split_first_chunk::<2>()? else { return None };
+    let count = usize::from(count);
+    if count == 0 || count > OUTPUTS_MAX || rest.len() != 9 * count {
+        return None;
+    }
+    rest.chunks_exact(9)
+        .map(|one| {
+            let field = |at: usize| u32::from_le_bytes([one[at], one[at + 1], one[at + 2], one[at + 3]]);
+            (one[0] <= 1).then(|| (one[0] == 1, field(1), field(5)))
+        })
+        .collect()
+}
+
+/// What of `rect` no rectangle of `covers` lies over (desktop-k232-1):
+/// the parts of a sharp window the display may copy straight to the
+/// screen, those under another window, a menu or a notice left to the
+/// enlarged composition. In `out`, at most `max`; false (and `out` as
+/// far as it got) if more pieces would be needed - the caller then
+/// draws that window enlarged, as before, rather than a wrong picture.
+pub fn uncovered(rect: Rect, covers: &[Rect], max: usize, out: &mut Vec<Rect>) -> bool {
+    out.clear();
+    if rect.is_empty() {
+        return true;
+    }
+    out.push(rect);
+    for cover in covers.iter().filter(|c| !c.is_empty()) {
+        let mut n = 0;
+        while n < out.len() {
+            let piece = out[n];
+            let over = piece.clip(cover);
+            if over.is_empty() {
+                n += 1;
+                continue;
+            }
+            out.swap_remove(n);
+            // Up to four bands round what lies over it: above, below,
+            // then left and right of it in its rows.
+            let (top, bottom) = (piece.y, piece.y + piece.height as i32);
+            let (over_bottom, over_right) = (over.y + over.height as i32, over.x + over.width as i32);
+            let bands = [
+                Rect::new(piece.x, top, piece.width, (over.y - top) as u32),
+                Rect::new(piece.x, over_bottom, piece.width, (bottom - over_bottom) as u32),
+                Rect::new(piece.x, over.y, (over.x - piece.x) as u32, over.height),
+                Rect::new(over_right, over.y, (piece.x + piece.width as i32 - over_right) as u32, over.height),
+            ];
+            for band in bands.into_iter().filter(|b| !b.is_empty()) {
+                if out.len() == max {
+                    return false;
+                }
+                out.push(band);
+            }
+            // The bands are pushed at the end, where this cover has not
+            // looked yet - each is outside it, so they are skipped.
+        }
+    }
+    true
+}
+
+/// A window drawn at `scale` shrunk to the desktop's pixels
+/// (desktop-k232-1): what the composition, in the desktop's pixels,
+/// shows of it where it cannot be copied sharp (under another window,
+/// on a monitor of another scale, in the magnifier). Each pixel of
+/// `rect` (in `to`'s pixels, `to` `to_stride` wide) the mean of its
+/// `scale` x `scale` square of `from` (`from_stride` wide), each byte
+/// of the pixel on its own - so any 8-bit-a-channel format. Pixels of
+/// `rect` whose square is not all in `from` (`from_rows` rows) are left.
+pub fn shrink(from: &[u32], from_stride: usize, from_rows: usize, scale: u32, to: &mut [u32], to_stride: usize, rect: (u32, u32, u32, u32)) {
+    let s = scale.max(1) as usize;
+    let (x0, y0, w, h) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+    let count = (s * s) as u32;
+    for y in y0..y0 + h {
+        if (y + 1) * s > from_rows {
+            break;
+        }
+        for x in x0..x0 + w {
+            if (x + 1) * s > from_stride {
+                break;
+            }
+            let mut sums = [0u32; 4];
+            for row in from[y * s * from_stride..].chunks(from_stride).take(s) {
+                for &pixel in &row[x * s..x * s + s] {
+                    for (lane, sum) in sums.iter_mut().enumerate() {
+                        *sum += (pixel >> (8 * lane)) & 0xFF;
+                    }
+                }
+            }
+            // Rounded to the nearest: a square of one colour stays it.
+            let mean = sums.iter().enumerate().fold(0u32, |mean, (lane, sum)| mean | ((sum + count / 2) / count) << (8 * lane));
+            if let Some(out) = to.get_mut(y * to_stride + x) {
+                *out = mean;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +516,216 @@ mod tests {
         assert_eq!(Layout::from_bytes(&bytes[..n - 1]), None, "cut short");
         assert_eq!(Layout::from_bytes(&[0]), None, "no monitor");
         assert_eq!(Layout::new(&[(0, 0, 0, 768)]), None, "only an empty one");
+    }
+
+    // desktop-k232-1's.
+
+    /// A doubled 2560x1440 monitor (desktop 1280x720) beside a 1024x768
+    /// one at 1: screen-test's two monitors.
+    fn two() -> Layout {
+        Layout::new(&[(0, 0, 2560, 1440), (2560, 0, 1024, 768)]).unwrap()
+    }
+
+    #[test]
+    fn a_scale_chosen_by_hand_per_output() {
+        let mut chosen = [AUTOMATIC; MONITORS_MAX];
+        chosen[0] = 1;
+        let layout = Layout::with_scales(&[(0, 0, 2560, 1440), (2560, 0, 1024, 768)], &chosen).unwrap();
+        assert_eq!((layout.monitors()[0].scale, layout.monitors()[1].scale), (1, 1));
+        assert_eq!(layout.desktop(), (2560 + 1024, 1440), "the first's part as wide as its pixels");
+        assert_eq!(layout.monitors()[1].desk_x, 2560);
+        // The second doubled by hand; out of range is automatic.
+        chosen = [AUTOMATIC, 2, 0, 0];
+        let layout = two().rescaled(&chosen).unwrap();
+        assert_eq!((layout.monitors()[0].scale, layout.monitors()[1].scale), (2, 2));
+        assert_eq!(layout.desktop(), (1280 + 512, 720));
+        assert_eq!(two().rescaled(&[9, 0, 0, 0]), Some(two()));
+        assert_eq!(two().rescaled(&[AUTOMATIC; MONITORS_MAX]), Some(two()));
+        // Outputs keep their numbers past an empty one.
+        let gap = Layout::new(&[(0, 0, 0, 0), (0, 0, 800, 600)]).unwrap();
+        assert_eq!(gap.monitors()[0].output, 1);
+        assert_eq!(gap.output(1).map(|m| m.width), Some(800));
+        assert!(gap.output(0).is_none());
+    }
+
+    #[test]
+    fn a_window_takes_the_scale_of_the_monitor_holding_most_of_it() {
+        let layout = two();
+        // Wholly on the doubled monitor, wholly on the other.
+        assert_eq!(layout.window_scale((100, 100, 300, 200), 1), 2);
+        assert_eq!(layout.window_scale((1400, 100, 300, 200), 2), 1);
+        // Across the seam at 1280: past half, but not past SWITCH_SHARE,
+        // keeps what it had - either way.
+        let half_over = (1280 - 140, 100, 300, 200); // 160 of 300 on the second: 53 %
+        assert_eq!(layout.window_scale(half_over, 2), 2);
+        assert_eq!(layout.window_scale((1280 - 160, 100, 300, 200), 1), 1);
+        // Past the share: the other's.
+        let most_over = (1280 - 100, 100, 300, 200); // 200 of 300: 66 %
+        assert_eq!(layout.window_scale(most_over, 2), 1);
+        assert_eq!(layout.window_scale((1280 - 200, 100, 300, 200), 1), 2);
+        // Exactly the share switches.
+        assert_eq!(layout.window_scale((1280 - 120, 100, 300, 200), 2), 1);
+        // A scale no monitor has (its monitor removed): the most's.
+        assert_eq!(layout.window_scale((1280 - 140, 100, 300, 200), 3), 1);
+        // Exactly half on each, and its own scale on neither: the lower.
+        assert_eq!(layout.window_scale((1280 - 150, 100, 300, 200), 3), 1);
+        // Below the shorter (doubled: 720 rows) monitor only the
+        // second's part counts - however little of the window it is.
+        assert_eq!(layout.window_scale((1000, 730, 300, 30), 2), 1);
+        // Off everything: the nearest's.
+        assert_eq!(layout.window_scale((-900, 50, 100, 100), 1), 2);
+        assert_eq!(layout.window_scale((9000, 50, 100, 100), 2), 1);
+    }
+
+    #[test]
+    fn new_windows_open_on_the_pointers_monitor() {
+        let layout = two();
+        // Pointer on the second: the cascade's corner moved onto it.
+        assert_eq!(layout.place(1500, (300, 200), 30, (200, 150), 32, 0), (1280 + 200, 150));
+        assert_eq!(layout.place(1500, (300, 200), 30, (200, 150), 32, 1), (1280 + 232, 182));
+        // The eighth wraps round, as the desktop's cascade does.
+        assert_eq!(layout.place(1500, (300, 200), 30, (200, 150), 32, 8), (1280 + 200, 150));
+        // Pointer on the first: as the desktop's own cascade.
+        assert_eq!(layout.place(10, (300, 200), 30, (200, 150), 32, 0), (200, 150));
+        // Too big for the step: pushed back onto its monitor.
+        assert_eq!(layout.place(1500, (900, 700), 30, (200, 150), 32, 3), (1280 + 1024 - 900, 768 - 700));
+        // Bigger than the monitor: its left edge, below the panel.
+        assert_eq!(layout.place(1500, (2000, 900), 30, (200, 150), 32, 0), (1280, 30));
+    }
+
+    #[test]
+    fn a_removed_monitors_windows_go_to_the_one_left() {
+        let old = two();
+        let one = Layout::new(&[(0, 0, 2560, 1440)]).unwrap();
+        // On the second (1024x768 at desk 1280): at (1280+362, 284) with
+        // 724 of room across, 568 down; on the first (1280x720) the same
+        // shares of 980 and 520 - half way across, half way down.
+        assert_eq!(rehome((1280 + 362, 284, 300, 200), &old, &one), Some((490, 260)));
+        // Its size is kept: not this function's to change.
+        // One mostly on the first stays put.
+        assert_eq!(rehome((100, 100, 300, 200), &old, &one), None);
+        // Across the seam, mostly on the second: moved.
+        assert!(rehome((1280 - 50, 100, 300, 200), &old, &one).is_some());
+        // Bigger than what is left: its corner at the monitor's.
+        assert_eq!(rehome((1280 + 10, 10, 1400, 760), &old, &one), Some((0, 0)));
+        // An output that stays but moves on the desktop (the first's
+        // scale changed by hand): its windows move with it.
+        let wider = old.rescaled(&[1, 0, 0, 0]).unwrap();
+        assert_eq!(rehome((1280 + 10, 50, 300, 200), &old, &wider), Some((2560 + 10, 50)));
+        assert_eq!(rehome((10, 50, 300, 200), &old, &wider), None);
+        // An output added: nothing moves.
+        assert_eq!(rehome((300, 300, 300, 200), &one, &old), None);
+        // Moved with its output, it is kept inside it: one hanging past
+        // the second's right edge (2304) comes in to its new one (3584).
+        assert_eq!(rehome((2200, 50, 300, 200), &old, &wider), Some((3584 - 300, 50)));
+        // The middle of three removed: onto the first, not the last.
+        let three = Layout::new(&[(0, 0, 2560, 1440), (2560, 0, 1024, 768), (3584, 0, 1024, 768)]).unwrap();
+        let ends = Layout::new(&[(0, 0, 2560, 1440), (0, 0, 0, 0), (3584, 0, 1024, 768)]).unwrap();
+        let (x, _) = rehome((1280 + 100, 100, 300, 200), &three, &ends).unwrap();
+        assert!((0..1280 - 300).contains(&x), "onto the first: {x}");
+        // The last stays the last: moved left with it.
+        assert_eq!(rehome((2304 + 100, 100, 300, 200), &three, &ends), Some((1280 + 100, 100)));
+    }
+
+    #[test]
+    fn a_windows_pixels_at_its_scale() {
+        assert_eq!(buffer_for((400, 300), 2, 2048), (2, (800, 600)));
+        assert_eq!(buffer_for((400, 300), 1, 2048), (1, (400, 300)));
+        assert_eq!(buffer_for((400, 300), 0, 2048), (1, (400, 300)), "never below 1");
+        // Past SIZE_MAX doubled: tripled is not tried, doubled is not
+        // either - it stays at 1, enlarged as before.
+        assert_eq!(buffer_for((1100, 300), 2, 2048), (1, (1100, 300)));
+        assert_eq!(buffer_for((800, 300), 3, 2048), (2, (1600, 600)));
+        assert_eq!(logical_of((800, 600), 2), (400, 300));
+        assert_eq!(logical_of((801, 601), 2), (400, 300), "a last odd pixel not shown");
+        assert_eq!(logical_of((1, 1), 3), (1, 1));
+        assert_eq!(logical_of((640, 480), 0), (640, 480));
+    }
+
+    #[test]
+    fn what_lies_over_a_window_is_cut_out() {
+        let mut out = Vec::new();
+        let r = Rect::new(0, 0, 100, 100);
+        assert!(uncovered(r, &[], 8, &mut out));
+        assert_eq!(out, [r]);
+        // A window over its middle: four bands, covering the rest exactly.
+        assert!(uncovered(r, &[Rect::new(40, 30, 20, 10)], 8, &mut out));
+        let area: u32 = out.iter().map(|p| p.width * p.height).sum();
+        assert_eq!(area, 100 * 100 - 20 * 10);
+        for p in &out {
+            assert!(p.clip(&Rect::new(40, 30, 20, 10)).is_empty(), "{p:?} under the cover");
+            assert_eq!(p.clip(&r), *p, "{p:?} outside");
+        }
+        for (i, a) in out.iter().enumerate() {
+            for b in &out[i + 1..] {
+                assert!(a.clip(b).is_empty(), "{a:?} and {b:?} overlap");
+            }
+        }
+        // Covered whole: nothing; covers outside: all of it.
+        assert!(uncovered(r, &[Rect::new(-5, -5, 200, 200)], 8, &mut out));
+        assert!(out.is_empty());
+        assert!(uncovered(r, &[Rect::new(100, 0, 10, 10), Rect::new(0, 0, 0, 50)], 8, &mut out));
+        assert_eq!(out, [r]);
+        // Many covers: every pixel checked, against a count of each.
+        let covers = [Rect::new(10, 10, 30, 30), Rect::new(30, 20, 50, 10), Rect::new(0, 90, 100, 10), Rect::new(70, 0, 5, 100)];
+        assert!(uncovered(r, &covers, 64, &mut out));
+        for y in 0..100 {
+            for x in 0..100 {
+                let covered = covers.iter().any(|c| c.contains(x, y));
+                let pieces = out.iter().filter(|p| p.contains(x, y)).count();
+                assert_eq!(pieces, usize::from(!covered), "({x}, {y})");
+            }
+        }
+        // Past the most pieces: refused.
+        assert!(!uncovered(r, &covers, 3, &mut out));
+        assert!(uncovered(Rect::new(0, 0, 0, 0), &covers, 1, &mut out) && out.is_empty());
+    }
+
+    #[test]
+    fn a_doubled_window_shrinks_to_the_mean_of_each_square() {
+        // 4x2 doubled pixels: 2x1 in the desktop's.
+        let from = [
+            0x00_10_20_30, 0x00_30_40_50, 0xFF_FF_FF_FF, 0xFF_FF_FF_FF, //
+            0x00_10_20_30, 0x00_30_40_50, 0xFF_FF_FF_FF, 0xFF_FF_FF_F9,
+        ];
+        let mut to = [0u32; 2];
+        shrink(&from, 4, 2, 2, &mut to, 2, (0, 0, 2, 1));
+        assert_eq!(to, [0x00_20_30_40, 0xFF_FF_FF_FE]);
+        // A part only: the other pixel left; at scale 1 a copy.
+        let mut to = [7u32; 2];
+        shrink(&from, 4, 2, 2, &mut to, 2, (1, 0, 1, 1));
+        assert_eq!(to, [7, 0xFF_FF_FF_FE]);
+        let mut same = [0u32; 8];
+        shrink(&from, 4, 2, 1, &mut same, 4, (0, 0, 4, 2));
+        assert_eq!(same, from);
+        // A square past the pixels there are: left alone, nothing read.
+        let mut to = [7u32; 4];
+        shrink(&from, 4, 2, 2, &mut to, 2, (0, 0, 2, 2));
+        assert_eq!(to[2..], [7, 7]);
+        // Tripled, one colour: that colour exactly.
+        let from = [0x0A_0B_0C_0Du32; 9];
+        let mut to = [0u32; 1];
+        shrink(&from, 3, 3, 3, &mut to, 1, (0, 0, 1, 1));
+        assert_eq!(to, [0x0A_0B_0C_0D]);
+    }
+
+    #[test]
+    fn the_drivers_outputs_travel_as_bytes() {
+        let mut out = [0u8; 2 + 9 * OUTPUTS_MAX];
+        let outputs = [(true, 2560, 1440), (false, 0, 0), (true, 1024, 768)];
+        let n = outputs_to_bytes(&outputs, &mut out);
+        assert_eq!(n, 2 + 27);
+        assert_eq!(outputs_from_bytes(&out[..n]).as_deref(), Some(&outputs[..]));
+        assert_eq!(outputs_from_bytes(&out[..n - 1]), None, "cut short");
+        assert_eq!(outputs_from_bytes(&[OUTPUTS, 0]), None, "none");
+        assert_eq!(outputs_from_bytes(&[1]), None, "the plane's answer");
+        let mut bad = out;
+        bad[2] = 2;
+        assert_eq!(outputs_from_bytes(&bad[..n]), None, "enabled neither 1 nor 0");
+        // More than there can be: cut to the most.
+        let many = [(true, 1, 1); OUTPUTS_MAX + 3];
+        let n = outputs_to_bytes(&many, &mut out);
+        assert_eq!(outputs_from_bytes(&out[..n]).map(|o| o.len()), Some(OUTPUTS_MAX));
     }
 
     #[test]

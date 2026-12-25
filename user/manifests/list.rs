@@ -110,6 +110,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("settings", include_str!("settings.manifest")),
     ("settingsescape", include_str!("settingsescape.manifest")),
     ("sh", include_str!("sh.manifest")),
+    ("sharp", include_str!("sharp.manifest")),
     ("shrinkfs", include_str!("shrinkfs.manifest")),
     ("signcheck", include_str!("signcheck.manifest")),
     ("snap", include_str!("snap.manifest")),

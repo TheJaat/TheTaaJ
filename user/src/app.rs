@@ -312,7 +312,7 @@ impl App {
             }
             // A frame's answer (window-frames-1): the window's pacer has it
             // already; the toolkit's applications draw on events, not frames.
-            Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Scale(_) | Event::Dropped { .. } => {}
         }
         None
     }

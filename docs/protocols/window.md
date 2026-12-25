@@ -195,6 +195,36 @@ Program to server (window-frames-1): tell me when what this window has damaged s
 | 0 | (what it is) | u8 = 18 |
 | 1 | serial | u32 |
 
+## Scaled (request 19)
+
+Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 19 |
+| 1 | scale | u8 |
+
+## DragFile (request 20)
+
+Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 20 |
+| 1 | writable | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
+
+## Drops (request 21)
+
+Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+| 1 | on | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -461,4 +491,25 @@ Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its 
 | 5 | shown | u8 |
 | 6 | time | u64 |
 | 14 | refresh | u32 |
+
+## Scale (a reply)
+
+Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | scale | u8 |
+
+## Dropped (a reply)
+
+Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | writable | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
 

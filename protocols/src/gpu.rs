@@ -273,6 +273,33 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now and their sizes, sent when the device says its display changed (virtio-gpu's DISPLAY event). `kind` is 2 (gui::screen::OUTPUTS: the plane's answer is one byte, 0 or 1); `outputs` a count, then nine bytes each - 1 enabled or 0, width and height as u32s (gui::screen::outputs_to_bytes). The display lays the desktop out again on the enabled ones, in order, with a Layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outputs<'a> {
+    pub kind: u8,
+    pub outputs: &'a [u8],
+}
+
+impl<'a> Outputs<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.outputs)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let outputs = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Outputs { kind, outputs })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -328,5 +355,8 @@ mod written_tests {
         let sent = Shape { mark: 0x1234_5678, width: 0x1234, height: 0x1234, hot_x: 0x1234, hot_y: 0x1234, unused: 0x1234_5678, pixels: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Shape::decode(&out[..n]), Some(sent));
+        let sent = Outputs { kind: 7, outputs: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Outputs::decode(&out[..n]), Some(sent));
     }
 }

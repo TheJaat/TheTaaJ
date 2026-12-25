@@ -124,4 +124,15 @@ static inline size_t gpu_shape_encode(unsigned char *out, size_t room, uint32_t 
     return at;
 }
 
+/* Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now and their sizes, sent when the device says its display changed (virtio-gpu's DISPLAY event). `kind` is 2 (gui::screen::OUTPUTS: the plane's answer is one byte, 0 or 1); `outputs` a count, then nine bytes each - 1 enabled or 0, width and height as u32s (gui::screen::outputs_to_bytes). The display lays the desktop out again on the enabled ones, in order, with a Layout. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_outputs_encode(unsigned char *out, size_t room, uint8_t kind, const void *outputs, size_t outputs_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, outputs, outputs_length))
+        return 0;
+    return at;
+}
+
 #endif

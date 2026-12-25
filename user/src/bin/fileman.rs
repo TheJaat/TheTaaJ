@@ -6,7 +6,10 @@
 //! selected, asked first in a dialog. The right button opens a menu
 //! (Open, Remove) where it is pressed. A row dragged with the left
 //! button (K233) drags its file's full path: let go over a terminal or
-//! an editor, the path is typed there. Each entry has an icon (K122): a
+//! an editor, the path is typed there. A file's row drags the file too
+//! (desktop-k232-1): let go over a window that takes dropped files, that
+//! window is given the file itself, opened here read-only - never its
+//! path, nor anything else on the disk. Each entry has an icon (K122): a
 //! folder, a picture (a .png or .jpg), a file - PNGs built in, from
 //! `user/icons` (made by `tools/make-icons.py`).
 
@@ -24,7 +27,7 @@ use gui::text::Key;
 use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Menu, Size, Widget};
 use image::{Limits, Picture};
 use taaj::app::{draw_picture, icon, App, AppEvent};
-use taaj::files::{path, Files, Kind};
+use taaj::files::{open, path, File, Files, Kind};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
@@ -90,6 +93,9 @@ struct FileMan {
     /// A drag of a row's path is under way: the moves are the display's
     /// until the release.
     dragging: bool,
+    /// The file dragged with it (desktop-k232-1), opened read-only: held
+    /// until the release - the display has a copy of its channel.
+    dragged_file: Option<File>,
 }
 
 impl FileMan {
@@ -101,6 +107,7 @@ impl FileMan {
         if buttons & 1 == 0 {
             self.press = None;
             self.dragging = false;
+            self.dragged_file = None;
             return self.form.pointer(x, y, buttons);
         }
         if self.dragging {
@@ -130,6 +137,24 @@ impl FileMan {
                             self.dragging = true;
                         }
                         Err(error) => log!("{path} not dragged: {error:?}"),
+                    }
+                    // A file, not a directory: the file itself with it
+                    // (desktop-k232-1), for a window that takes files.
+                    // Read-only: a drop never lets the window it lands on
+                    // change the file (the file service refuses).
+                    let is_file = row.and_then(|at| self.entries.get(at)).is_some_and(|(_, dir, _)| !dir);
+                    if self.dragging && is_file && gui::chooser::plain_name(name) {
+                        let shared = self.files.open(&path, open::READ).ok().and_then(|file| file.share().ok().map(|copy| (file, copy)));
+                        match shared {
+                            Some((file, copy)) => match self.app.window.drag_file(copy, false, name) {
+                                Ok(()) => {
+                                    log!("dragging the file {name}, read-only");
+                                    self.dragged_file = Some(file);
+                                }
+                                Err(error) => log!("the file {name} not dragged: {error:?}"),
+                            },
+                            None => log!("the file {name} could not be opened to drag"),
+                        }
                     }
                 }
             }
@@ -311,7 +336,7 @@ fn main() -> i64 {
         Widget::List(list),
         Widget::Label { rect: right[0], text: String::new() },
     ]);
-    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None, press: None, dragging: false };
+    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None, press: None, dragging: false, dragged_file: None };
     man.icons = [icon("folder", FOLDER_PNG), icon("picture", PICTURE_PNG), icon("file", FILE_PNG)];
     let sizes: Vec<String> = man.icons.iter().flatten().map(|p| alloc::format!("{}x{}", p.width, p.height)).collect();
     log!("icons from PNGs: {} decoded ({})", sizes.len(), sizes.join(", "));

@@ -286,6 +286,9 @@ struct Screen {
     plane_at: Option<(u32, u32)>,
     /// A Cursor record for the next flush, after its rectangles.
     plane_record: Option<[u8; virtio::gpu::RECORD]>,
+    /// What the driver last said of its outputs (desktop-k232-1,
+    /// hot-plug), for the server to lay the desktop out on.
+    outputs: Option<Vec<(bool, u32, u32)>>,
 }
 
 /// The GPU's cursor plane (k229-1): the channel the driver answers on
@@ -298,6 +301,9 @@ enum Plane {
     /// Asked; drawn into the screen until the answer.
     Asked(Handle),
     On(Handle),
+    /// Answered 0 - no plane, the arrow drawn into the screen - but the
+    /// channel kept (desktop-k232-1): the driver tells its outputs on it.
+    Without(Handle),
 }
 
 impl Screen {
@@ -359,7 +365,7 @@ impl Screen {
     /// The channel the GPU's driver answers on, while there is one.
     fn plane_channel(&self) -> Option<Handle> {
         match self.plane {
-            Plane::Asked(channel) | Plane::On(channel) => Some(channel),
+            Plane::Asked(channel) | Plane::On(channel) | Plane::Without(channel) => Some(channel),
             Plane::None => None,
         }
     }
@@ -392,8 +398,23 @@ impl Screen {
     /// asked. False if the channel waited on changed.
     fn plane_event(&mut self, arrow: &mut Pointer, x: i32, y: i32) -> bool {
         let Some(channel) = self.plane_channel() else { return false };
-        let mut answer = [0u8; 1];
-        match taaj::receive(channel, &mut answer, &mut []) {
+        let mut answer = [0u8; 2 + 9 * gui::screen::OUTPUTS_MAX];
+        let mut stray = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let received = taaj::receive(channel, &mut answer, &mut stray);
+        if let Ok((_, count)) = received {
+            for &handle in &stray[..count] {
+                let _ = taaj::close(handle);
+            }
+        }
+        match received {
+            // Its outputs (desktop-k232-1): for the server, after this.
+            Ok((n, _)) if n > 1 => {
+                match gui::screen::outputs_from_bytes(&answer[..n]) {
+                    Some(outputs) => self.outputs = Some(outputs),
+                    None => println!("[display] the GPU's driver sent {n} bytes that are not its outputs: ignored"),
+                }
+                true
+            }
             Ok((1, _)) if answer[0] == 1 && self.plane == Plane::Asked(channel) => {
                 let drawn = arrow.shown().is_some();
                 self.hide_arrow(arrow);
@@ -406,10 +427,11 @@ impl Screen {
                 true
             }
             Ok((1, _)) if answer[0] == 0 => {
-                let _ = taaj::close(channel);
-                self.plane = Plane::None;
+                // The channel kept: the driver tells its outputs on it
+                // (desktop-k232-1). Still waited on, the same handle.
+                self.plane = Plane::Without(channel);
                 println!("[display] the GPU's driver has no cursor plane: the arrow drawn into the screen");
-                false
+                true
             }
             // Nothing else is ever sent: a second answer is ignored.
             Ok(_) => true,
@@ -706,6 +728,25 @@ struct Client {
     /// `gui::frames`): one at most - a second answers the first,
     /// discarded.
     frame: Option<frames::Asked>,
+    /// Its program draws at any scale it is told (desktop-k232-1,
+    /// `Request::Scaled`): told the scale of the monitor holding most
+    /// of it (`Event::Scale`). Never set, it is drawn at 1 and enlarged,
+    /// as every window was.
+    scales: bool,
+    /// The scale its pixels now are (`width` x `height` of them for
+    /// `width / scale` x `height / scale` of the desktop's), the scale
+    /// the next `Resized` is drawn at (the program's last `Scaled`), and
+    /// the scale it was last told (`Event::Scale`).
+    scale: u32,
+    scale_next: u32,
+    scale_told: u32,
+    /// Its pixels shrunk to the desktop's (`gui::screen::shrink`), while
+    /// `scale` is above 1: what the composition, in the desktop's pixels,
+    /// draws of it; the screen then gets its own pixels where nothing
+    /// lies over it (`Server::present_sharp`).
+    shrunk: Option<Pixels>,
+    /// Files may be dropped on it (desktop-k232-1, `Request::Drops`).
+    drops: bool,
 }
 
 /// A request for a file (K279) passed to the chooser: the window that
@@ -799,6 +840,48 @@ impl Client {
         !held.is_empty()
     }
 
+    /// Where the desktop's point (x, y) of its content is in its pixels
+    /// (desktop-k232-1): the top-left of its square at its scale.
+    fn to_pixels(&self, x: i32, y: i32) -> (i32, i32) {
+        (x.saturating_mul(self.scale as i32), y.saturating_mul(self.scale as i32))
+    }
+
+    /// What the composition draws of it: its pixels, or - drawn at a
+    /// scale above 1 - those shrunk to the desktop's (desktop-k232-1).
+    fn shown(&self) -> Image<'_> {
+        match &self.shrunk {
+            Some(shrunk) => shrunk.image(),
+            None => self.image(),
+        }
+    }
+
+    /// `rect` of its pixels shrunk again into `shrunk` (desktop-k232-1),
+    /// and the part of the desktop's pixels of its content that changed.
+    fn shrink(&mut self, rect: Rect) -> Rect {
+        let s = self.scale.max(1);
+        let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
+        if s == 1 || rect.is_empty() {
+            return rect;
+        }
+        // The squares it touches, whole.
+        let (left, top) = (rect.x as u32 / s, rect.y as u32 / s);
+        let right = (rect.x as u32 + rect.width).div_ceil(s);
+        let bottom = (rect.y as u32 + rect.height).div_ceil(s);
+        let area = Rect::new(left as i32, top as i32, right - left, bottom - top);
+        let (width, height) = (self.width as usize, self.height as usize);
+        // SAFETY: as in `image`: mapped, width x height pixels.
+        let from = unsafe { core::slice::from_raw_parts(self.pixels, width * height) };
+        if let Some(shrunk) = self.shrunk.as_mut() {
+            let area = area.clip(&Rect::new(0, 0, shrunk.width, shrunk.height));
+            let stride = shrunk.width as usize;
+            // SAFETY: as in `Pixels::surface`, this process's alone.
+            let to = unsafe { core::slice::from_raw_parts_mut(shrunk.base, stride * shrunk.height as usize) };
+            gui::screen::shrink(from, width, height, s, to, stride, (area.x as u32, area.y as u32, area.width, area.height));
+            return area;
+        }
+        area
+    }
+
     fn image(&self) -> Image<'_> {
         // SAFETY: mapped read-only in `open`, at least width x height
         // pixels (its size was checked), until `close` unmaps it. The
@@ -840,9 +923,33 @@ struct Clipboard {
 /// shown by the pointer. Dropped as a paste where the press is let go.
 struct Dragged {
     from: Id,
-    memory: Handle,
+    /// The text, if the drag has one: none for a file alone.
+    memory: Option<Handle>,
     length: u32,
     label: Vec<u8>,
+    /// A file with it (desktop-k232-1, `Request::DragFile`): given only
+    /// to a window that takes drops.
+    file: Option<DraggedFile>,
+}
+
+/// A file being dragged (desktop-k232-1): its channel, as the source
+/// opened it, its plain name, and whether the source lets it be written.
+struct DraggedFile {
+    handle: Handle,
+    name: String,
+    writable: bool,
+}
+
+impl Dragged {
+    /// Everything it holds let go: nothing dropped.
+    fn let_go(self) {
+        if let Some(memory) = self.memory {
+            let _ = taaj::close(memory);
+        }
+        if let Some(file) = self.file {
+            let _ = taaj::close(file.handle);
+        }
+    }
 }
 
 /// A send's result, as `Held` wants it.
@@ -989,6 +1096,10 @@ struct Server {
     /// start a drag (K233) - the user's own press, never a program's.
     pressed: Option<Id>,
     drag: Option<Dragged>,
+    /// Each output's scale chosen by hand (desktop-k232-1, `display
+    /// scale`): 1 to 3, or `gui::screen::AUTOMATIC` - by the GPU's
+    /// output number, so kept as monitors come and go.
+    scales_chosen: [u32; gui::screen::MONITORS_MAX],
     /// The windows' animations (K231): opening, minimising, restoring -
     /// drawing only, the windows where they will be and taking input
     /// from the first moment. `animated_at` is the time the frame being
@@ -1181,6 +1292,12 @@ struct Server {
 }
 
 /// The name a window is kept under.
+/// Where a window's scale is kept in the hold (desktop-k232-1): one
+/// byte, for a window whose program draws at any scale.
+fn scale_name(id: Id) -> String {
+    format!("scaled.{id}")
+}
+
 fn kept_name(id: Id) -> String {
     format!("window.{id}")
 }
@@ -1303,6 +1420,8 @@ impl Server {
     fn send_hover(&mut self) {
         if let Some((id, x, y)) = self.hover.take() {
             if let Some(client) = self.client(id) {
+                // In its own pixels (desktop-k232-1).
+                let (x, y) = client.to_pixels(x, y);
                 client.send(Event::Pointer { x, y, buttons: 0 });
             }
         }
@@ -1327,6 +1446,8 @@ impl Server {
         if let Some((id, x, y, buttons)) = response.deliver {
             self.send_hover();
             if let Some(client) = self.client(id) {
+                // In its own pixels (desktop-k232-1).
+                let (x, y) = client.to_pixels(x, y);
                 client.send(Event::Pointer { x, y, buttons });
             }
             // The press held, or let go: a drag under way is dropped where
@@ -2644,7 +2765,7 @@ impl Server {
     /// memory; here the framebuffer, the desktop and the pixels behind
     /// it take the new size, the window manager is told it again, and
     /// everything is drawn.
-    fn set_monitors(&mut self, count: usize, mouse: &mut Mouse) {
+    fn set_monitors(&mut self, count: usize, sizes: Option<&[(u32, u32)]>, mouse: &mut Mouse) {
         /// An output's size with no monitor's own to go by.
         const ADDED: (u32, u32) = (1024, 768);
         let Some(gpu) = self.screen.gpu else {
@@ -2655,13 +2776,16 @@ impl Server {
         let mut screens = [(0u32, 0u32, 0u32, 0u32); gui::screen::MONITORS_MAX];
         let (mut width, mut height) = (0u32, 0u32);
         for (n, screen) in screens.iter_mut().enumerate().take(count) {
-            let (w, h) = now.monitors().get(n).map_or(ADDED, |m| (m.width, m.height));
+            // The driver's sizes, when it told them (desktop-k232-1:
+            // a monitor plugged in or changed), else as they are now.
+            let told = sizes.and_then(|sizes| sizes.get(n).copied());
+            let (w, h) = told.unwrap_or_else(|| now.monitors().get(n).map_or(ADDED, |m| (m.width, m.height)));
             *screen = (width, 0, w, h);
             width += w;
             height = height.max(h);
         }
         let bytes = u64::from(width) * u64::from(height) * 4;
-        let layout = match Monitors::new(&screens[..count]) {
+        let layout = match Monitors::with_scales(&screens[..count], &self.scales_chosen) {
             Some(layout) if bytes <= self.screen.bytes => layout,
             _ => {
                 println!("[display] monitors: {count} side by side ({width}x{height}) do not fit in the screen's {} KiB", self.screen.bytes / 1024);
@@ -2701,6 +2825,29 @@ impl Server {
         self.screen.fb.width = width;
         self.screen.fb.height = height;
         self.screen.fb.pitch = width * 4;
+        self.use_layout(layout, back, mouse);
+    }
+
+    /// The desktop on `layout` (K232): monitors turned on or off, or a
+    /// monitor's scale changed (desktop-k232-1) - the pixels behind it
+    /// (`back`, already its size), the window manager told the screen
+    /// again, everything drawn. A window that was mostly on a monitor
+    /// now gone goes to the first that is left, at the same share of
+    /// the way across, as big as it was (`gui::screen::rehome`); one on
+    /// a monitor that stays moves with that monitor's part of the
+    /// desktop. Each window that draws at its monitor's scale is told
+    /// the scale it is on now.
+    fn use_layout(&mut self, layout: Monitors, back: Pixels, mouse: &mut Mouse) {
+        let old = self.screen.layout;
+        let moves: Vec<(Id, (i32, i32))> = self
+            .desktop
+            .stack()
+            .filter_map(|w| {
+                let f = w.frame();
+                gui::screen::rehome((f.x, f.y, f.width, f.height), &old, &layout).map(|to| (w.id, to))
+            })
+            .collect();
+        let (desk_width, desk_height) = layout.desktop();
         self.screen.layout = layout;
         self.back = back;
         self.desktop.set_screen(desk_width, desk_height);
@@ -2710,19 +2857,215 @@ impl Server {
         mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
         mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
         self.pointer_at = (mouse.x, mouse.y);
+        for (id, (x, y)) in moves {
+            let moved = self.desktop.place(id, x, y);
+            self.apply(moved);
+            self.keep_window(id);
+            if let Some(window) = self.desktop.window(id) {
+                let frame = window.frame();
+                let output = layout.output_at(frame.x + frame.width as i32 / 2);
+                println!("[display] window {id} moved to output {output} at ({}, {}), still {}x{}", frame.x, frame.y, window.content.width, window.content.height);
+            }
+        }
         // The manager told the screen as if it were new to it.
         self.decided(Decision::Hello);
-        print!("[display] {count} monitor(s):");
+        print!("[display] {} monitor(s):", layout.monitors().len());
         for m in layout.monitors() {
             print!(" {}x{} at {} (scale {}),", m.width, m.height, m.x, m.scale);
         }
         println!(" one desktop {desk_width}x{desk_height}");
         // Black first, so no old picture shows where nothing is drawn
         // (below a shorter monitor), then everything.
+        let (width, height) = (self.screen.fb.width, self.screen.fb.height);
         self.screen.surface().fill(Rect::new(0, 0, width, height), 0);
         self.screen.touch(Rect::new(0, 0, width, height));
         let screen = self.desktop.screen();
         self.damage.add(screen);
+        self.rescale_all();
+    }
+
+    /// `display scale N OUTPUT` (desktop-k232-1): an output's scale
+    /// chosen by hand (1 to 3), or automatic again (0). The framebuffer
+    /// is as it was - only the desktop's size on that monitor changes.
+    fn set_scale(&mut self, output: u8, scale: u8, mouse: &mut Mouse) {
+        let Some(chosen) = self.scales_chosen.get_mut(usize::from(output)) else { return };
+        *chosen = u32::from(scale);
+        let said = if scale == 0 { String::from("automatic") } else { format!("{scale}") };
+        let Some(layout) = self.screen.layout.rescaled(&self.scales_chosen).filter(|layout| *layout != self.screen.layout) else {
+            println!("[display] output {output}: scale {said}, nothing to change now");
+            return;
+        };
+        let (desk_width, desk_height) = layout.desktop();
+        let Some(back) = Pixels::new(desk_width, desk_height) else {
+            println!("[display] output {output}: no memory for a {desk_width}x{desk_height} desktop");
+            return;
+        };
+        println!("[display] output {output}: scale {said}");
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.plane_at = None;
+        self.use_layout(layout, back, mouse);
+    }
+
+    /// The GPU's driver says which outputs have a monitor now
+    /// (desktop-k232-1, hot-plug: virtio-gpu's DISPLAY event): the
+    /// desktop on those, at their sizes. The driver lays out on its
+    /// first `count` scanouts, so the enabled ones are taken in order.
+    fn outputs_told(&mut self, outputs: &[(bool, u32, u32)], mouse: &mut Mouse) {
+        let mut sizes = [(0u32, 0u32); gui::screen::MONITORS_MAX];
+        let mut count = 0;
+        for &(_, w, h) in outputs.iter().filter(|o| o.0 && o.1 > 0 && o.2 > 0).take(gui::screen::MONITORS_MAX) {
+            sizes[count] = (w, h);
+            count += 1;
+        }
+        let now: Vec<(u32, u32)> = self.screen.layout.monitors().iter().map(|m| (m.width, m.height)).collect();
+        print!("[display] the GPU's outputs changed:");
+        for (n, &(on, w, h)) in outputs.iter().enumerate() {
+            print!(" {n} {}", if on { format!("{w}x{h}") } else { String::from("none") });
+        }
+        println!();
+        if count == 0 {
+            println!("[display] no output has a monitor: the desktop stays as it is");
+            return;
+        }
+        if sizes[..count] == now[..] {
+            return;
+        }
+        self.set_monitors(count, Some(&sizes[..count]), mouse);
+    }
+
+    /// Where a new window goes (desktop-k232-1): with several monitors,
+    /// on the one the pointer is on - the desktop's cascade moved onto it
+    /// (`gui::screen::Layout::place`); with one, None: the cascade, as
+    /// before.
+    fn place_new(&self, width: u32, height: u32) -> Option<(i32, i32)> {
+        let layout = &self.screen.layout;
+        if layout.monitors().len() < 2 {
+            return None;
+        }
+        let frame = (width + 2 * gui::desktop::BORDER, height + gui::desktop::TITLE_HEIGHT + 2 * gui::desktop::BORDER);
+        let output = layout.output_at(self.pointer_at.0);
+        let on_it = self.desktop.stack().filter(|w| !w.hidden() && layout.output_at(w.frame().x) == output).count();
+        Some(layout.place(self.pointer_at.0, frame, self.desktop.panel_foot(), gui::desktop::CASCADE, gui::desktop::CASCADE_STEP, on_it as u32))
+    }
+
+    /// Asks window `id`'s program to draw at `logical` (the desktop's
+    /// pixels) at `wanted` scale (desktop-k232-1): a program that said it
+    /// can is told the scale first if it changed, then its size at it
+    /// (`gui::screen::buffer_for`: lower if that is past SIZE_MAX); any
+    /// other, the size as it is.
+    fn ask_size(&mut self, id: Id, logical: (u32, u32), wanted: u32) {
+        let Some(client) = self.clients.iter_mut().flatten().find(|client| client.id == id) else { return };
+        let (scale, (width, height)) = if client.scales { gui::screen::buffer_for(logical, wanted, gui::protocol::SIZE_MAX) } else { (1, logical) };
+        if client.scales && scale != client.scale_told {
+            client.scale_told = scale;
+            client.send(Event::Scale(scale as u8));
+            println!("[display] window {id}: told to draw at scale {scale}");
+        }
+        client.resize_asked = true;
+        client.send(Event::Resize { width, height });
+        println!("[display] window {id}: its program is asked to draw at {width}x{height}");
+    }
+
+    /// Window `id`, if its program draws at any scale, told the scale of
+    /// the monitor holding most of it (desktop-k232-1,
+    /// `Layout::window_scale`), and asked for its size at it - if that
+    /// changed; `first`, told even if not (its program just said it can).
+    fn rescale(&mut self, id: Id, first: bool) {
+        let Some(window) = self.desktop.window(id) else { return };
+        let (frame, logical) = (window.frame(), (window.content.width, window.content.height));
+        let Some(told) = self.client(id).filter(|client| client.scales).map(|client| client.scale_told) else { return };
+        let layout = self.screen.layout;
+        let target = layout.window_scale((frame.x, frame.y, frame.width, frame.height), told);
+        let (scale, _) = gui::screen::buffer_for(logical, target, gui::protocol::SIZE_MAX);
+        if scale != told {
+            let output = layout.output_at(frame.x + frame.width as i32 / 2);
+            println!("[display] window {id} on output {output}: its scale {told} -> {scale}");
+            self.ask_size(id, logical, scale);
+        } else if first {
+            if let Some(client) = self.client(id) {
+                client.send(Event::Scale(scale as u8));
+            }
+            println!("[display] window {id}: told to draw at scale {scale}");
+        }
+    }
+
+    /// Every window's scale looked at again (desktop-k232-1).
+    fn rescale_all(&mut self) {
+        let ids: Vec<Id> = self.clients.iter().flatten().filter(|c| c.scales).map(|c| c.id).collect();
+        for id in ids {
+            self.rescale(id, false);
+        }
+    }
+
+    /// A window's scale kept in the hold (desktop-k232-1): a display
+    /// started again reads its pixels at it (`restore_windows`). Only
+    /// for a program that said it draws at any scale.
+    fn keep_scale(&self, id: Id) {
+        let (Some(hold), Some(client)) = (&self.hold, self.client(id)) else { return };
+        if client.scales && self.terminal != Some(id) && !client.chooser {
+            hold.keep(&scale_name(id), &[client.scale as u8], &[]);
+        }
+    }
+
+    /// The sharp windows' pixels to the screen (desktop-k232-1): after
+    /// `area` of the desktop was composed and presented - each pixel of
+    /// it a square - each window drawn at a scale above 1 has its own
+    /// pixels copied over its squares, on each monitor of that scale,
+    /// where nothing lies over it: no window above it, its shadow or
+    /// frame; no menu, task list, notice, drag label or animation's
+    /// outline; not translucent, not fading. Elsewhere - and on a monitor
+    /// of another scale - it shows as composed, shrunk and enlarged.
+    fn present_sharp(&mut self, area: Rect) {
+        /// The most pieces a window is cut into round what lies over it
+        /// (`gui::screen::uncovered`); past it, it is shown enlarged.
+        const PIECES: usize = 64;
+        if !self.clients.iter().flatten().any(|client| client.scale > 1) {
+            return;
+        }
+        let now = self.animated_at;
+        let mut over: Vec<Rect> = self.animations.outlines(now).collect();
+        if self.desktop.menu_open() {
+            over.push(self.desktop.menu_area());
+        }
+        if self.desktop.task_list_open() {
+            over.push(self.desktop.task_list_area());
+        }
+        if !self.notices.is_empty() {
+            over.push(self.notice_area());
+        }
+        if let Some(drag) = &self.drag {
+            over.push(self.drag_rect(drag.label.len(), self.pointer_at));
+        }
+        let Server { screen, clients, desktop, animations, contrast, .. } = self;
+        let windows: Vec<&gui::desktop::Window> = desktop.stack().filter(|w| !w.hidden()).collect();
+        let layout = screen.layout;
+        let mut pieces = Vec::new();
+        for (n, window) in windows.iter().enumerate() {
+            let Some(client) = clients.iter().flatten().find(|c| c.id == window.id && c.scale > 1) else { continue };
+            let solid = window.opacity == 255 || *contrast;
+            if !solid || animations.frame(window.id, now).is_some_and(|frame| frame.fade.is_some()) {
+                continue;
+            }
+            let part = window.content.clip(&area);
+            let mut covers = over.clone();
+            covers.extend(windows[n + 1..].iter().map(|above| above.outer()));
+            covers.extend(window.grip());
+            if part.is_empty() || !gui::screen::uncovered(part, &covers, PIECES, &mut pieces) {
+                continue;
+            }
+            let (image, s) = (client.image(), client.scale);
+            for piece in &pieces {
+                for (m, (x, y, w, h)) in layout.parts((piece.x, piece.y, piece.width, piece.height)) {
+                    if m.scale != s {
+                        continue;
+                    }
+                    let from = Rect::new((x - window.content.x) * s as i32, (y - window.content.y) * s as i32, w * s, h * s);
+                    let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
+                    screen.surface().copy(&image, from, to_x, to_y);
+                    screen.touch(Rect::new(to_x, to_y, w * s, h * s));
+                }
+            }
+        }
     }
 
     /// Ctrl+Space (K234): the input method on or off. On, the keys meant
@@ -2774,8 +3117,10 @@ impl Server {
         let (Some(ime), Some(target)) = (self.ime, self.ime_target) else { return };
         let (Some(window), Some(frame)) = (self.desktop.window(target), self.desktop.window(ime).map(|w| w.frame())) else { return };
         let content = window.content;
-        let (x, y) = match self.client(target).and_then(|c| c.caret) {
-            Some((x, y, height)) => (content.x + i32::from(x), content.y + i32::from(y) + i32::from(height) + 4),
+        // The caret is in the window's own pixels (desktop-k232-1: at
+        // its scale), the place in the desktop's.
+        let (x, y) = match self.client(target).and_then(|c| c.caret.map(|caret| (caret, c.scale.max(1) as i32))) {
+            Some(((x, y, height), s)) => (content.x + i32::from(x) / s, content.y + (i32::from(y) + i32::from(height)) / s + 4),
             None => (content.x, content.y + 8),
         };
         let screen = self.desktop.screen();
@@ -2983,7 +3328,8 @@ impl Server {
         if let Some((id, Part::Content)) = self.desktop.at(x, y) {
             let content = self.desktop.window(id).map(|window| window.content);
             if let (Some(client), Some(content)) = (self.client(id), content) {
-                client.send(Event::Wheel { x: x - content.x, y: y - content.y, clicks });
+                let (x, y) = client.to_pixels(x - content.x, y - content.y);
+                client.send(Event::Wheel { x, y, clicks });
             }
         }
     }
@@ -3023,7 +3369,8 @@ impl Server {
         };
         // The terminal's window goes where the terminal goes, and has no
         // close box: it is closed by its program ending, not by a click.
-        let at = terminal.then_some(self.terminal_at);
+        // With several monitors, on the pointer's (desktop-k232-1).
+        let at = if terminal { Some(self.terminal_at) } else { self.place_new(request.width, request.height) };
         let (id, mut response) = match self.desktop.open(request.title, request.width, request.height, !terminal, at) {
             Ok(opened) => opened,
             Err(refusal) => {
@@ -3031,7 +3378,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, scales: false, scale: 1, scale_next: 1, scale_told: 1, shrunk: None, drops: false };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -3100,6 +3447,9 @@ impl Server {
             frame.x,
             frame.y
         );
+        if !terminal && self.screen.layout.monitors().len() > 1 {
+            println!("[display] window {id} opened on output {}, the pointer's", self.screen.layout.output_at(frame.x));
+        }
         self.apply(response);
     }
 
@@ -3135,6 +3485,11 @@ impl Server {
                 self.dragged(id, length, handles);
                 return true;
             }
+            // A file to drag (desktop-k232-1, K233): its one handle.
+            Some(Request::DragFile { writable, name }) => {
+                self.drag_file(id, writable, name, handles);
+                return true;
+            }
             _ => {}
         }
         for &handle in handles {
@@ -3144,6 +3499,13 @@ impl Server {
         let content = window.content;
         match Request::decode(&message[..n]) {
             Some(Request::Damage(rect)) => {
+                // In its own pixels: at a scale above 1, shrunk into what
+                // the composition draws, and the desktop's part of it
+                // damaged (desktop-k232-1).
+                let rect = match self.clients[slot].as_mut() {
+                    Some(client) => client.shrink(rect),
+                    None => rect,
+                };
                 let rect = rect.clip(&Rect::new(0, 0, content.width, content.height));
                 self.damage.add(rect.offset(content.x, content.y));
                 if self.terminal == Some(id) {
@@ -3155,7 +3517,27 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_)) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_) | Request::DragFile { .. }) => {} // above
+            // The scale its next pixels are drawn at (desktop-k232-1).
+            // The first says it can draw at any: told its monitor's now.
+            Some(Request::Scaled(scale)) => {
+                let first = self.clients[slot].as_mut().map(|client| {
+                    client.scale_next = u32::from(scale);
+                    !core::mem::replace(&mut client.scales, true)
+                });
+                if first == Some(true) {
+                    println!("[display] window {id} draws at any scale");
+                    self.rescale(id, true);
+                    self.keep_scale(id);
+                }
+            }
+            // Files may be dropped on it, or not (desktop-k232-1).
+            Some(Request::Drops(on)) => {
+                if let Some(client) = self.clients[slot].as_mut() {
+                    client.drops = on;
+                }
+                println!("[display] window {id} {} dropped files", if on { "takes" } else { "no longer takes" });
+            }
             // A file asked for (K279): passed to the chooser.
             Some(Request::Choose { save, title, name }) => self.choose(id, save, title, name),
             Some(Request::Done(kept)) => self.choice_done(id, kept),
@@ -3308,7 +3690,13 @@ impl Server {
         };
         let screen = self.desktop.screen();
         let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= width as u64 * height as u64 * 4);
-        let pixels = (big_enough && width <= screen.width && height <= screen.height).then(|| taaj::memory_map(memory, false).ok()).flatten();
+        // Drawn at the scale its program last said (desktop-k232-1): the
+        // window that big in the desktop's pixels.
+        let scale = client.scale_next;
+        let (logical_width, logical_height) = gui::screen::logical_of((width, height), scale);
+        let shrunk = if scale > 1 { Pixels::new(logical_width, logical_height) } else { None };
+        let room = scale == 1 || shrunk.is_some();
+        let pixels = (big_enough && room && logical_width <= screen.width && logical_height <= screen.height).then(|| taaj::memory_map(memory, false).ok()).flatten();
         let Some(pixels) = pixels else {
             let _ = taaj::close(memory);
             println!("[display] window {id}: its new pixels cannot be used");
@@ -3320,9 +3708,20 @@ impl Server {
         client.memory = memory;
         (client.width, client.height) = (width, height);
         client.resize_asked = false;
+        client.scale = scale;
+        client.shrunk = shrunk;
+        client.shrink(Rect::new(0, 0, width, height));
+        let (width, height) = (logical_width, logical_height);
         let response = self.desktop.set_size(id, width, height);
         self.tell_wm(WmReport::Sized { id, width, height });
-        println!("[display] window {id} resized to {width}x{height}");
+        if scale > 1 {
+            println!("[display] window {id} resized to {width}x{height}, its pixels {}x{} at scale {scale}", width * scale, height * scale);
+        } else {
+            println!("[display] window {id} resized to {width}x{height}");
+        }
+        // Its scale kept with it (a display started again reads its
+        // pixels at it).
+        self.keep_scale(id);
         self.apply(response);
         // Its new pixels, kept in place of the old (K204).
         self.keep_window(id);
@@ -3358,7 +3757,7 @@ impl Server {
                 let shown = String::from_utf8_lossy(&label).into_owned();
                 println!("[display] window {id} drags {length} bytes: \"{shown}\"");
                 self.say(&format!("dragging {shown}"));
-                self.drag = Some(Dragged { from: id, memory, length, label });
+                self.drag = Some(Dragged { from: id, memory: Some(memory), length, label, file: None });
                 return;
             }
             [_] if self.pressed != Some(id) => "no press of the user's is held in it",
@@ -3383,30 +3782,97 @@ impl Server {
         self.damage.add(rect);
         let (x, y) = self.pointer_at;
         let from = drag.from;
-        match self.desktop.at(x, y) {
-            Some((to, Part::Content)) if to != from && self.client(to).is_some_and(|c| c.chooser) => {
-                let _ = taaj::close(drag.memory);
+        // Where it goes: gui::drag::landing, tested on the host.
+        let at = self.desktop.at(x, y);
+        let over = match at {
+            Some((to, Part::Content)) => self.client(to).map(|c| (to, gui::drag::Target { chooser: c.chooser, drops: c.drops })),
+            _ => None,
+        };
+        let landing = gui::drag::landing(from, over, drag.memory.is_some(), drag.file.is_some());
+        match (landing, over) {
+            (gui::drag::Landing::Nothing, Some((to, target))) if to != from && target.chooser => {
+                drag.let_go();
                 println!("[display] drag from window {from}: nothing is dropped on the file chooser's window");
                 self.say("nothing dropped");
             }
-            Some((to, Part::Content)) if to != from && self.client(to).is_some() => {
-                // Exactly a paste's message (`gui::drag::as_paste`), so the
-                // window takes it as it takes Ctrl+Shift+V.
+            // A file, on a window that takes them (desktop-k232-1): that
+            // file, as the source opened it - not a path - and its text
+            // to no one.
+            (gui::drag::Landing::File, Some((to, _))) => {
+                let Dragged { memory, file, .. } = drag;
+                if let Some(memory) = memory {
+                    let _ = taaj::close(memory);
+                }
+                let Some(file) = file else { return };
                 if let Some(client) = self.client(to) {
-                    client.send_with(gui::drag::as_paste(drag.length), drag.memory);
+                    client.send_with(Event::Dropped { writable: file.writable, name: &file.name }, file.handle);
                 }
                 let title = self.title(to);
                 let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
-                println!("[display] dropped {} bytes from window {from} on window {to} \"{title}\"", drag.length);
+                println!("[display] dropped the file \"{}\" ({}) from window {from} on window {to} \"{title}\"", file.name, if file.writable { "writable" } else { "read-only" });
+                self.say(&format!("dropped {} on {title}", file.name));
+            }
+            (gui::drag::Landing::Text, Some((to, _))) => {
+                let Dragged { memory, length, file, .. } = drag;
+                // A file with it goes to no one: this window takes none.
+                if let Some(file) = file {
+                    let _ = taaj::close(file.handle);
+                    println!("[display] window {to} takes no dropped files: the drag's text pasted, its file given to no one");
+                }
+                // Exactly a paste's message (`gui::drag::as_paste`), so the
+                // window takes it as it takes Ctrl+Shift+V.
+                if let (Some(client), Some(memory)) = (self.client(to), memory) {
+                    client.send_with(gui::drag::as_paste(length), memory);
+                }
+                let title = self.title(to);
+                let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
+                println!("[display] dropped {length} bytes from window {from} on window {to} \"{title}\"");
                 self.say(&format!("dropped on {title}"));
             }
-            over => {
-                let _ = taaj::close(drag.memory);
-                let place = if over.is_some_and(|(to, _)| to == from) { "its own window" } else { "no other window's content" };
+            // A file alone, on a window that takes no files: refused.
+            (gui::drag::Landing::Nothing, Some((to, _))) if to != from => {
+                drag.let_go();
+                println!("[display] drag from window {from}: window {to} takes no dropped files, nothing dropped");
+                self.say("nothing dropped");
+            }
+            _ => {
+                drag.let_go();
+                let place = if at.is_some_and(|(to, _)| to == from) { "its own window" } else { "no other window's content" };
                 println!("[display] drag from window {from}: let go over {place}, nothing dropped");
                 self.say("nothing dropped");
             }
         }
+    }
+
+    /// A program adds a file to its drag, or starts one with it
+    /// (desktop-k232-1, K233): taken only from the window the user's held
+    /// press goes to - as a drag's text is - with its one handle, at most
+    /// one file a drag. Else the handle is closed, and why logged.
+    fn drag_file(&mut self, id: Id, writable: bool, name: &str, handles: &[Handle]) {
+        let allowed = gui::drag::file_taken(id, self.pressed, self.drag.as_ref().map(|drag| (drag.from, drag.file.is_some())));
+        let why = match (handles, allowed) {
+            ([handle], Ok(())) => {
+                let file = DraggedFile { handle: *handle, name: String::from(name), writable };
+                match self.drag.as_mut() {
+                    Some(drag) => drag.file = Some(file),
+                    None => {
+                        let label = gui::drag::label(name.as_bytes());
+                        let rect = self.drag_rect(label.len(), self.pointer_at);
+                        self.damage.add(rect);
+                        self.say(&format!("dragging {name}"));
+                        self.drag = Some(Dragged { from: id, memory: None, length: 0, label, file: Some(file) });
+                    }
+                }
+                println!("[display] window {id} drags the file \"{name}\" ({})", if writable { "writable" } else { "read-only" });
+                return;
+            }
+            ([_], Err(why)) => why,
+            _ => "it brought no file",
+        };
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        println!("[display] window {id}: a file's drag refused - {why}");
     }
 
     /// Escape while dragging (K233): nothing is dropped.
@@ -3414,8 +3880,8 @@ impl Server {
         let Some(drag) = self.drag.take() else { return };
         let rect = self.drag_rect(drag.label.len(), self.pointer_at);
         self.damage.add(rect);
-        let _ = taaj::close(drag.memory);
         println!("[display] drag from window {}: cancelled by Escape", drag.from);
+        drag.let_go();
         self.say("drag cancelled");
     }
 
@@ -3674,7 +4140,28 @@ impl Server {
                 give_up(hold, &handles);
                 continue;
             };
-            if !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) {
+            // Its scale, if its program draws at any (desktop-k232-1):
+            // its pixels are that many times the window's size.
+            let scale = hold
+                .take(&scale_name(id))
+                .and_then(|(data, handles)| {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    data.first().map(|&s| u32::from(s)).filter(|s| (1..=gui::screen::MAX).contains(s))
+                });
+            let (pixels_width, pixels_height) = (width * scale.unwrap_or(1), height * scale.unwrap_or(1));
+            let shrunk = match scale {
+                Some(2..) => match Pixels::new(width, height) {
+                    Some(shrunk) => Some(shrunk),
+                    None => {
+                        give_up(hold, &handles);
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            if !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(pixels_width) * u64::from(pixels_height) * 4) {
                 give_up(hold, &handles);
                 continue;
             }
@@ -3697,7 +4184,9 @@ impl Server {
             }
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
+            let s = scale.unwrap_or(1);
+            let mut client = Client { id, channel, memory, pixels, width: pixels_width, height: pixels_height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, scales: scale.is_some(), scale: s, scale_next: s, scale_told: s, shrunk, drops: false };
+            client.shrink(Rect::new(0, 0, pixels_width, pixels_height));
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
             // it on with the old display, and this one's may differ if
@@ -4131,12 +4620,13 @@ impl Server {
         if let Some(drag) = self.drag.take_if(|drag| drag.from == client.id) {
             let rect = self.drag_rect(drag.label.len(), self.pointer_at);
             self.damage.add(rect);
-            let _ = taaj::close(drag.memory);
             println!("[display] drag from window {}: its window closed, nothing dropped", drag.from);
+            drag.let_go();
         }
         if let Some(hold) = &self.hold {
             hold.forget(&kept_name(client.id));
             hold.forget(&door_name(client.id));
+            hold.forget(&scale_name(client.id));
         }
         if self.terminal == Some(client.id) {
             self.terminal = None;
@@ -4216,6 +4706,10 @@ impl Server {
             Decision::Place { id, x, y } => {
                 let response = self.desktop.place(id, x, y);
                 self.keep_window(id);
+                // On another monitor, maybe (desktop-k232-1): its scale.
+                // Not at every step across a seam - `window_scale`'s
+                // margin - so it is redrawn once, well past it.
+                self.rescale(id, false);
                 response
             }
             Decision::Raise { id } => self.desktop.bring_to_top(id),
@@ -4298,10 +4792,11 @@ impl Server {
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
             Decision::Resize { id, width, height } => {
-                if let Some(client) = self.clients.iter_mut().flatten().find(|client| client.id == id) {
-                    client.resize_asked = true;
-                    client.send(Event::Resize { width, height });
-                    println!("[display] window {id}: its program is asked to draw at {width}x{height}");
+                // At its scale (desktop-k232-1): the manager's size is
+                // the desktop's.
+                let told = self.clients.iter().flatten().find(|client| client.id == id).map(|client| client.scale_told);
+                if let Some(scale) = told {
+                    self.ask_size(id, (width, height), scale);
                 }
                 return;
             }
@@ -4804,6 +5299,9 @@ impl Server {
         // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
         self.screen.present(&back, area);
+        // Then the windows drawn at their monitor's scale, sharp
+        // (desktop-k232-1).
+        self.present_sharp(area);
     }
 }
 
@@ -4906,7 +5404,9 @@ fn salt() -> [u8; 16] {
 
 /// The pixels of window `id`: its program's (the terminal's too).
 fn content(clients: &[Option<Client>], id: Id) -> Option<Image<'_>> {
-    clients.iter().flatten().find(|client| client.id == id).map(Client::image)
+    // In the desktop's pixels: a window drawn at a scale above 1, shrunk
+    // (desktop-k232-1).
+    clients.iter().flatten().find(|client| client.id == id).map(Client::shown)
 }
 
 fn main() -> i64 {
@@ -5031,7 +5531,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, outputs: None },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -5045,6 +5545,7 @@ fn main() -> i64 {
         clipboard: None,
         pressed: None,
         drag: None,
+        scales_chosen: [gui::screen::AUTOMATIC; gui::screen::MONITORS_MAX],
         animations: Animations::default(),
         animated_at: 0,
         drawn_tick: u64::MAX,
@@ -5443,7 +5944,12 @@ fn main() -> i64 {
                 From::AccessSetting => server.access_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
-                    if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
+                    let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);
+                    // Its outputs changed (desktop-k232-1, hot-plug).
+                    if let Some(outputs) = server.screen.outputs.take() {
+                        server.outputs_told(&outputs, &mut mouse);
+                    }
+                    if !same {
                         // Its channel changed: wait again with the new one.
                         break;
                     }
@@ -5884,7 +6390,9 @@ impl Server {
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1, true),
             [abi::display::REDUCE_MOTION, on] if on <= 1 => self.set_reduce_motion(on == 1, true),
-            [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
+            [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), None, mouse),
+            // A monitor's scale (desktop-k232-1): `display scale N OUTPUT`.
+            [abi::display::SCALE, output, scale] if usize::from(output) < gui::screen::MONITORS_MAX && scale <= gui::screen::MAX as u8 => self.set_scale(output, scale, mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             // Kept for the next boot (K127, k127-settings-1).
             [abi::display::STICKY_KEYS, on] if on <= 1 => {
