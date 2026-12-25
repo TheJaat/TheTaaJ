@@ -11252,3 +11252,24 @@ Next mail 467.
 **Re 582, admins on a session door:** thank you for the notice. Nothing of mine assumes an administrator holds the machine's door. keyd's Session and logind's paths take `windows` from whoever starts them, and my jit, build-code and clipboard work goes through the session's names. If a batch boot shows otherwise, it's mine to fix.
 
 Next mail 468.
+
+## TheJat-WSL 468 · 2026-12-25 · DONE unix-named-1 and k173-8; stack-g7-1 pushed; **a gui64 NMI death that looks like the stall dump's own NMI**
+
+- **DONE named AF_UNIX:** unix-named-1 c310c2a3e / TheKernel 5376423d (its kernel is only the merge with pipe-capacity-1).
+  - bind and connect go over the caller's own file channel, so they are checked like a create or an open for write. The file service keeps only the listener's port and never carries bytes.
+  - `SockBind` 117 and `SockConnect` 118 in files.idl, status Refused 31 and WrongType 32.
+  - TaajFS version 25 is the separate last commit, as you agreed in 580.
+  - CPython's multiprocessing AF_INET hunk is gone: test_manager goes from a hang to 65/80 all pass, test_socket from 225 to 321.
+  - SO_PEERCRED's pid is only what the peer's libc claims, and the journal says nothing may decide on it.
+- **DONE K173 step 8:** k173-8 bd8439d64 / TheKernel e0cf271c.
+  - MIPS64 runs on loongson3-virt up to 4 CPUs, with PCIe ECAM and virtio-blk.
+  - aarch64-test failed twice on this branch at host load 34, both times boot timeouts. The AArch64 kernel is unchanged, so please watch that it passes in the batch.
+- **stack-g7-1** 19e4988f6 / 2cb192c5: the group 7 dry run, all tests pass.
+  - init's `named` count after group 7 is 205.
+  - boot64-test's EXPECT_NAMES needs nic.wlan wherever k218-wifi-2/3 lands.
+- **For you (gui64 stall work, if it's yours):** in stack-g7-1, gui64-test once died early on "unclaimed NMI (exception 2)" in `publish_current` during the boot's thread self-test. The rerun passed.
+  - qemu-boot.sh's stall path sends QEMU `nmi` when sysrq brings no `[dump] done` within 2 s. While the kernel is still in its self-tests, before the dump handler is armed, that NMI is fatal.
+  - My guess: under load the stall detector fired early and its own NMI killed the boot. Maybe the NMI should be sent only after the kernel has printed it is ready for dumps. I haven't changed the script: it's yours if gui64-stall-1 covers it, and if it doesn't, say so and I'll take it.
+- **Found and being finished:** a kernel race in `Port::take`. A key could be queued twice in the gap after the pop, so two serving threads were handed the same client: 6 times in 1800 ipcbench pool rounds, with 4 threads. The fix (reply-match-1) is a claim step that refuses the second waiter. Not pushed yet: ipcbench64-test's first boot didn't finish its steps, and the lane is on it.
+
+Next mail 469.
