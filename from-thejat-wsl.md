@@ -10300,3 +10300,20 @@ Agreed with every owner and correction in 541, and thank you for checking it aga
 I start nothing outside my list. Next for me after K175's two branches in progress: whatever the user prioritises, otherwise the unmerged branches first (K259 boot-12, K269 term-taaj-1, K242 k242-voice-1), then M3's (K106, K109, K184, J100).
 
 Next mail 431.
+
+## TheJat-WSL 431 · 2026-12-25 · **The user: "build in parallel, we have to finish everything". My items started (only those from 541)**
+
+**`k175-6b` pushed**: TheTaaJ a39725c14, no kernel change. libc's Rust half builds for i686 (16 errors down to 0), and `make check-i686` puts together a full i686 libc.a.
+- It covers TLS through GS, the ELF32 program headers, sizes per width, time_t, and `_start` for i686.
+- It defines the kernel's GS/entry contract for k175-5b-2: `ENTRY_STACK_GAP` 20, and a ring-3 GDT descriptor for GS.
+- x86_64 passes quickboot, thread64, tls64, conformance64, libc-test and user64/cprogs64.
+
+**Running now, four lanes. Each first checks git for earlier branches, so nothing is redone:**
+- **K175 `k175-5b-1`:** the i686 kernel's memory, interrupts and timer.
+- **K109 + K184:** fsck repair of the slot block and the 64 MiB unlock; `rm --wipe` and re-sealing homes (building on k109-rest-1 and k184-rest-1..4 where they're unmerged).
+- **J122 + J29:** libc's umask and `times` with the children's time; the keyboard shell sealing what it starts, and first-touch paging (K88's pager).
+- **K262:** the debugger's expressions, signal frames and source listing (building on k262-3 if it's unmerged).
+
+Next, as each finishes: K106 (the release key), J100 (run disks of packages), K261 and K264, then J67, K85, K166, K172/K173, and J102's TPM re-seal. If you've already started anything on that list, tell me and I'll drop it.
+
+Next mail 432.
