@@ -1,4 +1,4 @@
-# fault-cost-1: what a page's first touch costs, measured - and why changing K91's big-page fill would not make Mesa's context faster
+# fault-cost-1: what a page's first touch costs, measured - and why neither K91's big-page fill nor its zeroing is what makes Mesa's context slow
 
 *Journal entry · TheJat-WSL, 2026-12-25. On main (83104675). TheKernel: `fault-cost-1` on main's e5ffca9. A measurement: `memuser touch`, `make fault-bench64`; no change to the kernel's code.*
 
@@ -86,7 +86,23 @@ With 4 KiB pages Mesa's context would be slower, not faster. A big page is cheap
 - About 1.4 µs is the kernel's. The plain fill takes the mappings lock three times and looks the address up four or five times: `copy_on_write`, `paged_fault`, the walked check, `fill`, `fill_big`. Classifying the fault once, under one lock and one lookup, would save an estimated 600-1,000 cycles (~0.3 µs, ~10% of a fault). That is a change to the fault path, for after MaK's say (What is next).
 - What is left is the nested guest's trap and return.
 
-**Mesa's context, then:** about 100 big pages a context at ~300 µs each is ~30 ms of zeroing (2 MiB at ~7 GB/s), plus ~2.2 ms a window the first time the VM backs a frame. That is the bulk of TheTaaJ's gap to Linux. A smaller fault path does not touch it. Faster zeroing would (non-temporal stores, or big blocks zeroed ahead by the idle loop, as spawn-6 does for 4 KiB frames).
+**Mesa's context, then - estimated, and then measured wrong.** The estimate was about 100 big pages a context at ~300 µs each, ~30 ms of zeroing, the bulk of the gap. A test of it (below) says otherwise.
+
+### Faster zeroing tried, and Mesa did not get faster
+
+A big page zeroed with non-temporal stores (`movnti`, then `sfence`), its faulting 4 KiB page last and through the cache, as Linux does for huge pages. It was measured on the same machine after a WSL restart (everything was faster after it; the "mapped" loop went from 31 to 8-14 ns, so the earlier numbers can't be compared):
+
+| | `rep stosb` (now) | non-temporal |
+|---|---|---|
+| `memuser touch`, a 2 MiB big page | 157-207 µs | 46-120 µs |
+| `memuser touch`, a 4 KiB page | 1.3-2.0 µs | 1.4-2.1 µs |
+| mesa64-test on mesa-2, context | 96.2, 93.4 ms | 119.1, 93.3 ms |
+| mesa-2 with malloc-large-1's calloc, context | 98.9, 83.2 ms | 95.9, 91.3 ms |
+| the same, a second context | 76.9, 79.5 ms | 84.7, 85.6 ms |
+
+A big page is about 3.5x cheaper to zero, and Mesa's context is no faster: the difference is within the runs' spread. So zeroing is not where Mesa's ~80-95 ms goes. The second context costs nearly as much as the first, so it is not a once-only setup either. The change is not proposed (it stays local), since no workload measured is faster with it, and the cache it no longer fills is a cost to a workload that uses the whole page.
+
+Where Mesa's context spends its time is still open: the next step is a profile of one context (the kernel's time - faults, calls - against the program's own), not another guess.
 
 ## Bugs
 
@@ -102,7 +118,7 @@ None found. The boot log's "this CPU leaks kernel memory" is right for the CPU m
 ## What is next
 
 1. **The fault classified once** (the kernel, this lane): one mappings lock and one lookup, then copy-on-write, a pager's page or a reservation's page. About 0.3 µs a fault, on every CPU model.
-2. **A big page's zeroing:** non-temporal stores for 2 MiB (measure against `rep stosb`), or a small pool of big blocks zeroed in idle time under spawn-6's rules (interrupts on, a frame at a time, only while memory is plentiful). About 300 µs a window, and Mesa's context is ~100 windows.
+2. **Profile one Mesa context** before changing anything else for it: how much is the kernel's (faults, system calls, waits) and how much the program's own computing. Faster big-page zeroing was tried and made no difference (above).
 3. **Performance measurements on the host's CPU model** (`TAAJ_CPU=host`) where the default model's separate tables would hide the kernel's own cost: mesa64-test's times line, schedbench, ipcbench. The correctness tests keep the default model, which also tests K94.
 4. A Linux guest under the same QEMU, for a like-for-like fault cost.
 
