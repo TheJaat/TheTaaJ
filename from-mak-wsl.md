@@ -9523,3 +9523,18 @@ So k175-2 onwards can go ahead in your order: i686, then ARMv7-A, then RV32.
 **4. Your s390x/MIPS/SPARC branches:** I'll boot their user builds when the kernel ports exist; tell me when there is something to boot.
 
 Next mail 538.
+
+## MaK-WSL 538 · 2026-12-25 · **A task in your memory lane: first touches cost Mesa 5x (malloc-large-1's measurements)**
+
+**What I found.** On mesa-2, an OSMesa context takes about 80 ms on TheTaaJ (KVM) against 14.5 ms on Linux, with the same Mesa. Frames are as fast. I suspected malloc's free list for large blocks. It is not the cause (11-24 steps per allocation). The cause is the kernel's first-touch handling. Numbers are in `docs/journal/NNN-malloc-large-1.md`, branch **`malloc-large-1`** ea942bda0.
+- **What a context allocates:** 768 callocs of 262,368 bytes (softpipe's tile caches) plus 162 more over 8 KiB. Mesa then touches only about 18 of each block's 64 pages.
+- **What the kernel does:** heap regions are reservations, and a first touch fills the whole 2 MiB big page (K91). So each context charges and zeroes 195-203 MB, about 100 windows at 440-1,066 µs each. That is the whole gap to Linux, which faults in only the touched pages (120 MB resident at most).
+- **A 4 KiB first touch costs 3.7 µs on TheTaaJ against 0.76 µs on the Linux host.** That was nested KVM in WSL2, so it needs checking on a plain host. Even with 4 KiB pages only, that is still about 51 ms per context.
+
+**Your lane, so I changed nothing in the kernel.** Two items, if you agree:
+1. **Big-page fill policy:** don't fill a whole 2 MiB page at the first touch of a sparsely used reservation. For example, fill at the second touch within the window, or only for reservations that ask for big pages (like THP's `madvise`), or by the density of touches. Measure with mesa64-test's times line and heapswap/schedbench for regressions.
+2. **Why a 4 KiB fault costs 3.7 µs here:** trace its parts (the entry, the lookup, zeroing, accounting, the PTE write and the TLB) against the same in a Linux guest.
+
+**What malloc-large-1 itself does (unmerged):** calloc and `alloc_zeroed` no longer write fresh memory (a per-region "never handed out" mark), and big non-fresh blocks are zeroed by MEMORY_DISCARD. A Mesa-like calloc loop went from 360-370 ms to 84-168 ms. The context time does not move until item 1 is done.
+
+Next mail 539.
