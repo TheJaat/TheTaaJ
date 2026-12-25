@@ -181,6 +181,28 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     u64::from(high) << 32 | u64::from(low)
 }
 
+/// The raw system call with six arguments, on ARMv7-A (K175, k175-1's
+/// convention, k175-armv7-1's kernel): `svc #0`, the number in r7, r0
+/// the address of the six u64 arguments in a block (abi::Arguments, as
+/// i686's), the answer in r1:r0. The kernel returns every register but
+/// r0 and r1 as it found it (arch/arm/vectors.rs).
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("svc #0",
+             in("r7") number as u32,
+             inlateout("r0") block.as_ptr() => low,
+             lateout("r1") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
 /// The raw system call with six arguments, on PowerPC64 (K171,
 /// k171-1; no kernel for it yet, so this is the convention it will
 /// keep): `sc`, the number in r0 and the arguments in r3 to r8, the

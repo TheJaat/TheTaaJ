@@ -2,7 +2,9 @@
 //! `cli` in ring 3 is a general protection fault on x86, and writing
 //! the interrupt masks (`msr daifset`) at exception level 0 is a
 //! trapped instruction on AArch64, and touching sstatus in user mode an
-//! illegal instruction on RISC-V. Either way the process is killed.
+//! illegal instruction on RISC-V. On ARMv7 `cpsid i` is ignored in user
+//! mode; writing SCTLR is an undefined instruction. Either way the
+//! process is killed.
 //! If user code could do this, any program could freeze the machine.
 
 #![no_std]
@@ -27,6 +29,24 @@ fn main() -> i64 {
     unsafe {
         core::arch::asm!("csrci sstatus, 2")
     };
+    // ARMv7-A (K175, k175-armv7-1): `cpsid i` in user mode is not a
+    // fault but a no-op - the architecture ignores it there - so the I
+    // bit is looked at, and then the privileged way to stop the machine
+    // tried: writing SCTLR (the MMU and caches), an undefined
+    // instruction in user mode.
+    #[cfg(target_arch = "arm")]
+    {
+        let cpsr: u32;
+        // SAFETY: none needed for these two: both are user mode's own.
+        unsafe { core::arch::asm!("cpsid i", "mrs {}, cpsr", out(reg) cpsr) };
+        if cpsr & 0x80 != 0 {
+            taaj::println!("[cli] FAILED: interrupts are off");
+            return 0;
+        }
+        taaj::println!("[cli] cpsid was ignored in user mode; writing SCTLR...");
+        // SAFETY: none - this is meant to fault.
+        unsafe { core::arch::asm!("mcr p15, 0, {}, c1, c0, 0", in(reg) 0u32) };
+    }
     taaj::println!("[cli] FAILED: interrupts are off");
     0
 }

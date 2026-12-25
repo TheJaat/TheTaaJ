@@ -90,6 +90,24 @@ rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/i686", "
 [target.i686-unknown-none-hardfloat.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
+# ARMv7-A (K175, k175-armv7-1), asked for by name (`make user-armv7`):
+# Rust's armv7a-none-eabihf, hard float with a VFPv3-D16 (the kernel
+# keeps d0-d31 and FPSCR for every program thread: arch/arm/context.rs),
+# core and alloc from rust-src as on the others. -pie and
+# --no-dynamic-linker as AArch64's: this target links a static
+# executable otherwise; R_ARM_RELATIVE in .rel.dyn (user.ld's rodata
+# takes it, as i686's).
+[target.armv7a-none-eabihf]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/armv7", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for ARMv7 (k175-armv7-2,
+# read from its run/stdout for 1.100.0's library, in user/'s build and
+# libc's: the same lines). As x86_64's above, with target_abi_eabihf -
+# the script's own cfg for a hard-float EABI - and without
+# mem_unaligned, which it does not say for this target.
+[target.armv7a-none-eabihf.compiler-rt]
+rustc-cfg = ["target_abi_eabihf", "intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none --bin hello ...
 # Hard float (hardfloat-1): Rust's aarch64-unknown-none is, ready-built

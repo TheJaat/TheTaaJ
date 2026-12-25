@@ -121,6 +121,9 @@ DIVIDE(__divxc3, long double, l)
 #elif defined(__aarch64__) || defined(__riscv)
 MULTIPLY(__multc3, long double, l)
 DIVIDE(__divtc3, long double, l)
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+/* ARMv7 (k175-armv7-2): long double is double, and the compiler calls
+ * __muldc3 and __divdc3 for it, above. */
 #else
 #error "complex_ops.c: which long double? (docs/port-contract.md)"
 #endif

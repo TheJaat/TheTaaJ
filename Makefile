@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test user-armv7 cprogs-armv7 kernel-armv7 run-armv7 armv7-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -256,7 +256,19 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # built by it; libc++ 23's headers need a clang of 21 or later, and the
 # byte-for-byte checks the same release on both sides.
 HOST_LLVM_VERSION = 23.1.5
-HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# Which build of it (K166): llvm-23.1.5, X86 and AArch64 only, the one
+# every tree has; or llvm-23.1.5-all, every Tier 1-3 CPU of
+# docs/port-contract.md (X86, AArch64, ARM, RISCV, LoongArch, PowerPC,
+# SystemZ, Mips, Sparc), built beside it by `make host-llvm-all` and
+# switched to by HOST_LLVM_NAME=llvm-23.1.5-all - not yet the default:
+# the RISC-V and LoongArch builds still take the system's clang
+# (SYSTEM_PATH, below) and would move to 23 with it, which wants a full
+# test first. The port (llvm64, llvm-aarch64) is configured with the
+# same list (LLVM_PORT_TARGETS).
+HOST_LLVM_NAME = llvm-$(HOST_LLVM_VERSION)
+HOST_LLVM := $(CURDIR)/host-tools/$(HOST_LLVM_NAME)
+LLVM_ALL_TARGETS = X86;AArch64;ARM;RISCV;LoongArch;PowerPC;SystemZ;Mips;Sparc
+LLVM_PORT_TARGETS = $(if $(filter %-all,$(HOST_LLVM_NAME)),$(LLVM_ALL_TARGETS),X86;AArch64)
 # The kernel on an image keeps its symbols and loses its debug lines
 # (image-strip-1): by LLVM 23.1.5's llvm-objcopy, the release TheTaaJ
 # runs itself (llvm64), not the host's GNU strip - a self-build on
@@ -3796,6 +3808,95 @@ else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
 endif
 
+# ARMv7-A (K175, k175-armv7-1): the 32-bit Arm kernel for QEMU's `virt`
+# with a Cortex-A15 - LPAE, the 2/2 split, the GICv2 and the generic
+# timer. Its programs: user/ for Rust's armv7a-none-eabihf (hard float,
+# VFPv3), core and alloc from rust-src; crypto's audited C by the
+# system's clang (LLVM 23 here is built without Arm), as RISC-V's. The
+# kernel: armv7a-none-eabi (soft float), from rust-src too. QEMU loads
+# the ELF file itself (-kernel): no image to make.
+USER_ARMV7_TARGET   = armv7a-none-eabihf
+USER_ARMV7_BINS    := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
+KERNEL_ARMV7_TARGET = armv7a-none-eabi
+KERNEL_ARMV7_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_ARMV7_TARGET)/release/kernel64
+ARMV7_QEMU          = qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 1G -nographic -no-reboot
+
+user-armv7 kernel-armv7: PATH := $(SYSTEM_PATH)
+user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET) $(addprefix --bin ,$(USER_ARMV7_BINS))
+
+# ARMv7-A's C library and C programs (k175-armv7-2): libc's Rust half
+# for armv7a-none-eabihf and its C half - LIBC_C_X86's files, since
+# ARM's long double is a double and musl's long double functions say
+# so (LDBL_MANT_DIG 53) - put together as libc64's, in build/c-armv7.
+# Hard float with a VFPv3-D16, A32 code, as the Rust programs' target.
+# Then every C program compiled and linked against it (cprogs-armv7
+# says how many link), and ctls again with its thread-local template 32
+# bytes past a multiple of 64, as RISC-V's and i686's: the kernel embeds
+# it, and the user check runs it - its thread-locals through TPIDRURO,
+# which clang reads with `mrc p15, 0, rN, c13, c0, 3` for ARMv7.
+C_ARMV7_BIN       = $(BUILD_DIR)/c-armv7
+LIBC_ARMV7_RUST   = $(LIBC_DIR)/target/$(USER_ARMV7_TARGET)/release/libc.a
+LIBC_C_ARMV7      = $(LIBC_C_X86)
+TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm \
+                    -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_ARMV7_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+# clang 23 has no strict floating-point exceptions for 32-bit Arm: it
+# says so for LIBC_PART_FLAGS' -ffp-exception-behavior=strict and for
+# musl's `#pragma STDC FENV_ACCESS ON` (fma.c), and compiles as without
+# them. Said once here, not in every file's errors.
+LIBC_ARMV7_FLAGS  = -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas
+cprogs-armv7: PATH := $(SYSTEM_PATH)
+cprogs-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET)
+	@mkdir -p $(C_ARMV7_BIN)/lib/libm $(C_ARMV7_BIN)/lib/musl
+	@if $(call libc-stale,$(C_ARMV7_BIN)/libc.a,$(LIBC_ARMV7_RUST)); then \
+	    for part in $(LIBC_C_ARMV7); do \
+	        clang $(TAAJ_ARMV7_CFLAGS) $(LIBC_PART_FLAGS) $(LIBC_ARMV7_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_ARMV7_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_ARMV7_RUST) $(C_ARMV7_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_ARMV7_BIN)/libc.a.new && \
+	    ar rs $(C_ARMV7_BIN)/libc.a.new $(addprefix $(C_ARMV7_BIN)/lib/,$(addsuffix .o,$(LIBC_C_ARMV7))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_ARMV7_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_ARMV7_BIN)/libc.a); }; \
+	else echo "  libc.a (ARMv7) is up to date"; fi
+	@linked=0; for program in $(C_PROGRAMS); do \
+	    clang $(TAAJ_ARMV7_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_ARMV7_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_ARMV7_LDFLAGS) $(C_ARMV7_BIN)/$$program.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/$$program || exit 1; \
+	    linked=$$((linked + 1)); \
+	done; echo "cprogs-armv7: libc's C half ($(words $(LIBC_C_ARMV7)) files) and $$linked C programs built for ARMv7 in $(C_ARMV7_BIN)"
+	sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_ARMV7_BIN)/ctls.ld
+	@grep -q 'ALIGN(64) + 32' $(C_ARMV7_BIN)/ctls.ld
+	clang $(TAAJ_ARMV7_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_ARMV7_BIN)/ctls.o
+	@ld.lld $(filter-out -T user/user.ld,$(TAAJ_ARMV7_LDFLAGS)) -T $(C_ARMV7_BIN)/ctls.ld $(C_ARMV7_BIN)/ctls.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/ctls 2>&1 \
+	    | grep -v "is not a multiple of alignment" || true
+	@test $(C_ARMV7_BIN)/ctls -nt $(C_ARMV7_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }
+else
+	@echo "Clang or lld not found: no C programs for ARMv7 (sudo apt install clang lld)"; exit 1
+endif
+
+kernel-armv7: user-armv7 cprogs-armv7
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem --target $(KERNEL_ARMV7_TARGET)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_ARMV7_ELF)
+
+run-armv7: kernel-armv7
+	$(ARMV7_QEMU) -kernel $(KERNEL_ARMV7_ELF)
+
+# The ARMv7 kernel's boots, as i686-test's: one with `noinit` - the
+# kernel's checks and the programs' (user mode, IPC, files, kill) - then
+# switched off. scripts/armv7-test.sh says what it must print.
+HAVE_ARM := $(shell command -v qemu-system-arm >/dev/null && echo yes)
+armv7-test: kernel-armv7
+ifeq ($(HAVE_ARM),yes)
+	$(KERNEL64_DIR)/scripts/armv7-test.sh $(KERNEL_ARMV7_ELF) $(BUILD_DIR)/armv7
+else
+	@echo "qemu-system-arm not found: the ARMv7 kernel was built, its boots are not run (sudo apt install qemu-system-arm)"
+endif
+
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
 # for a fifth CPU, built and not run - no kernel boots on it yet.
 # Rust has no bare-metal PowerPC64 target ready-built (and none is
@@ -3853,6 +3954,37 @@ SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
 user-sparc64: PATH := $(SYSTEM_PATH)
 user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+
+# K166: libc's per-CPU files for every Tier 1-3 CPU. percpu-test builds
+# setjmp.c and fenv.c with tools/percpu-test.c for each CPU and runs it
+# on QEMU as a bare machine where qemu-system-* is installed for it
+# (AArch64, ARMv7-A, RISC-V 64 and 32, LoongArch64 here: setjmp and
+# longjmp keep every callee-saved register, the four rounding modes
+# round, the flags are raised, tested and cleared, fegetenv/fesetenv);
+# the others are built (every instruction assembled for its CPU). About
+# ten seconds. libc-percpu-check builds libc's Rust half - the thread
+# pointer (threads.rs) - for the CPUs whose taaj library builds: the
+# PowerPC64s, s390x, MIPS64 and SPARC64. LoongArch64, ARMv7-A and
+# RISC-V 32 wait for their system call (taaj::syscall6: K170, K175) and
+# RISC-V 32 for 64-bit atomics in abi (K175). The system's clang, as
+# the other new CPUs' (its LLVM has every target), until
+# HOST_LLVM_NAME=llvm-23.1.5-all is the default.
+PERCPU_CPUS = x86_64 aarch64 riscv64 i686 riscv32 loongarch64 armv7 ppc64le ppc64 s390x mips64el sparc64
+LIBC_PERCPU_TARGETS = powerpc64le-unknown-none:ppc64le powerpc64-unknown-none:ppc64 s390x-unknown-none:s390x \
+                      mips64el-unknown-none:mips64el sparc64-unknown-none:sparc64
+percpu-test libc-percpu-check: PATH := $(SYSTEM_PATH)
+percpu-test:
+	@for cpu in $(PERCPU_CPUS); do sh tools/percpu-test.sh $$cpu $(BUILD_DIR)/percpu/$$cpu || exit 1; done
+	@echo "percpu-test passed"
+
+libc-percpu-check: $(foreach t,$(LIBC_PERCPU_TARGETS),$(CRYPTO_C_DIR)/$(lastword $(subst :, ,$(t)))/libtaaj_audited.a)
+	@for pair in $(LIBC_PERCPU_TARGETS); do \
+	    target=$$(echo $$pair | cut -d: -f1); \
+	    echo "  CARGO   libc's Rust half for $$target"; \
+	    (cd $(LIBC_DIR) && $(USER_CARGO) build --release --offline -q -Zjson-target-spec \
+	        --target ../targets/$$target.json --target-dir $(abspath $(BUILD_DIR)/libc-percpu-check)) || exit 1; \
+	done
+	@echo "libc-percpu-check: libc's Rust half built for $(foreach t,$(LIBC_PERCPU_TARGETS),$(lastword $(subst :, ,$(t))))"
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for
@@ -8170,12 +8302,17 @@ TAAJ_A64_LLVM_CFLAGS   = --target=aarch64-unknown-none-elf -std=c11 -O2 -fno-sta
                          -nostdlibinc -isystem $(LIBC_DIR)/include -w
 
 # The host's LLVM, if it is not built yet (an hour or two, once).
+# host-llvm-all (K166): the build with every Tier 1-3 target, beside the
+# one in use (host-tools/llvm-23.1.5-all; 22 minutes and 490 MB on
+# TheJat-WSL, the build directory deleted after) - built, not switched to.
 host-llvm:
-	@sh tools/build-host-llvm.sh
+	@HOST_LLVM_NAME=$(HOST_LLVM_NAME) sh tools/build-host-llvm.sh
+host-llvm-all:
+	@HOST_LLVM_NAME=llvm-$(HOST_LLVM_VERSION)-all sh tools/build-host-llvm.sh
 
 llvm64: cxx64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) LLVM_TARGETS="$(LLVM_PORT_TARGETS)" \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_CXX_LDFLAGS) {objects} $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o {output}" \
 	    python3 tools/build-llvm.py x86_64 $(LLVM_X86_DIR) "$(TAAJ_LLVM_CXXFLAGS)" "$(TAAJ_LLVM_CFLAGS)" $(LLVM_TOOLS)
 else
@@ -8184,7 +8321,7 @@ endif
 
 llvm-aarch64: cxx-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) LLVM_TARGETS="$(LLVM_PORT_TARGETS)" \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_A64_CXX_LDFLAGS) {objects} $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a -o {output}" \
 	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS)
 else

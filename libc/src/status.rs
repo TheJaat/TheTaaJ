@@ -59,8 +59,10 @@ pub struct Stat {
 // blocks (8 each), three timespecs. On the 64-bit machines a hole of 4
 // after gid puts rdev at 40 and a timespec is 16; on i686 (ILP32) a
 // 64-bit field is 4-aligned in a structure, so there is no hole, and a
-// timespec is 12 (a 64-bit time_t and a 32-bit long).
-#[cfg(target_pointer_width = "64")]
+// timespec is 12 (a 64-bit time_t and a 32-bit long). ARMv7's EABI
+// (k175-armv7-2) aligns a 64-bit field to 8, as the 64-bit machines:
+// their offsets, and a timespec of 16.
+#[cfg(any(target_pointer_width = "64", target_arch = "arm"))]
 const _: () = assert!(
     core::mem::offset_of!(Stat, st_mode) == 24
         && core::mem::offset_of!(Stat, st_rdev) == 40
@@ -69,7 +71,7 @@ const _: () = assert!(
         && core::mem::offset_of!(Stat, st_mtim) == 88
         && core::mem::size_of::<Stat>() == 120
 );
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
 const _: () = assert!(
     core::mem::offset_of!(Stat, st_mode) == 24
         && core::mem::offset_of!(Stat, st_rdev) == 36

@@ -96,6 +96,9 @@
 //! programs use (user/user.ld), into the same kind of ELF file.
 
 #![no_std]
+// MIPS64 and SPARC64 (K166): the thread pointer is read by inline
+// assembly (threads.rs), not yet stable on those two (as user's syscalls).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 // TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
@@ -344,6 +347,30 @@ core::arch::global_asm!(
     "push dword ptr [eax + 4]",
     "call __taaj_c_start",
     "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
+// ARMv7-A (K175, k175-armv7-1): the kernel starts the program with the
+// two u64 arguments in r0:r1 and r2:r3 (AAPCS), so the third - the
+// stack pointer at entry - goes on the stack. The frame chain ends with
+// fp (r11) and lr zero; the stack is 8-aligned at the call, as AAPCS
+// asks (the kernel's ENTRY_STACK_GAP leaves it 16-aligned).
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "mov r4, sp",
+    "mov r11, #0",
+    "mov lr, #0",
+    "bic sp, sp, #7",
+    "sub sp, sp, #8",
+    "str r4, [sp]",
+    "bl __taaj_c_start",
+    "udf #0",
     ".cfi_endproc",
     ".size _start, . - _start",
 );

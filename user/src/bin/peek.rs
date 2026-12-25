@@ -9,11 +9,14 @@ taaj::program!(main);
 
 /// Where the kernel's code is: the 64-bit kernels' image, or on 32 bits
 /// (K175) the image in the kernel's half of the 2/2 split, at 1 MiB of
-/// physical memory.
+/// physical memory - on ARMv7's `virt` 2 MiB into the RAM, which is at
+/// the direct map's start (k175-armv7-2).
 #[cfg(target_pointer_width = "64")]
 const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
 const KERNEL_CODE: usize = 0x8010_0000;
+#[cfg(target_arch = "arm")]
+const KERNEL_CODE: usize = 0x8020_0000;
 
 fn main() -> i64 {
     taaj::println!("[peek] reading the kernel's code at {KERNEL_CODE:#x}...");

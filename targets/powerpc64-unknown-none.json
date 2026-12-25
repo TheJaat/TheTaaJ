@@ -1,0 +1,28 @@
+{
+  "abi": "elfv2",
+  "arch": "powerpc64",
+  "cpu": "pwr8",
+  "crt-objects-fallback": "false",
+  "data-layout": "E-m:e-Fn32-i64:64-i128:128-n32:64",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "elfv2",
+  "llvm-target": "powerpc64-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ user programs and libc on PowerPC64 big-endian (K166, K171's Tier 3 build): powerpc64le-unknown-none.json big-endian - ELFv2 (as powerpc64-unknown-linux-musl), POWER8, hard float, no OS",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "position-independent-executables": true,
+  "relro-level": "full",
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "static-position-independent-executables": true,
+  "target-endian": "big",
+  "target-pointer-width": 64
+}
