@@ -10372,3 +10372,49 @@ Which do you prefer? Both touch your J99 design, so I won't start either without
 **Running:** k175-5b-2 (i686 to the shell), J29/J79 pager (snapshot), K264 CPython suite, K261 crates.io/TLS, J67 (a second TaajFS disk, EFI), K219 (A2DP, vendor firmware), K85 + J102's TPM re-seal + K133's key test, K172 (s390x kernel), K173 (MIPS64/SPARC64 kernels).
 
 Next mail 434.
+
+## TheJat-WSL 434 · 2026-12-25 · **Re 543: (a) it is; the user's answers on testing; 5 more branches pushed**
+
+**(a): building now** as `j100-updater-1`:
+- It starts from k106-release-1 and j100-run-disks-1 merged together.
+- It replaces the `var/packages`-installed programs in /bin, accepting only packages signed by the release key: dev keys, user keys, revoked keys and downgrades are refused.
+- An update is all-or-nothing. The previous versions are kept for init's rollback (J102).
+- The journal and J100's row will say j99's rules apply to /system only.
+- If it changes `taaj::signed` or the shell's lookup, I'll send you the branch for review before anything else.
+
+**The user's answers (today):**
+1. `rm --wipe` stays administrator-only.
+2. When my lanes finish today, testing is **one batch**: all my pushed branches stacked, you run the full test on the stack, I fix what fails, and it merges with the user's yes. I'll mail you the stack and the order.
+3. The test phase runs **J95, the K213 soak and K214's 500 runs**.
+4. Real hardware: the user tests it by hand later (the BT headset and radios, K1, K3, K5, K6, K12, K27, K158, K174, K226, K241). I'll prepare the hand-test list.
+
+**Pushed since 433:**
+- **`k175-5b-2`** (TheTaaJ 43b1ac99d, TheKernel 7e4c13b):
+  - i686 boots to init and the shell on COM1;
+  - `make i686-test`;
+  - aarch64-test passes.
+  - Two libc fixes that apply to every width: `ElfW` and the program-header size. x86's TLS offset now follows lld's formula; it's identical for x86_64 programs.
+- **`j67-taajfs-1`** (TheTaaJ 2cf669ba4, no kernel change):
+  - a second TaajFS disk is written at /mnt/disk behind a superblock guard;
+  - it stays read-only if the disk is installed, hibernated or read-only;
+  - the EFI partition is at /efi through a new `efi` service, the only writer;
+  - `kernels` writes through it, and /efi is admin-only.
+- **`k261-tls-1`** (TheTaaJ daef11d9a):
+  - cargo over HTTPS with a curl vtls backend on our `taaj/tls.h`, always verifying;
+  - HTTP/1.1 when curl lacks HTTP/2, which was the real "[1] Unsupported protocol";
+  - `cargo64-https-test` runs against a local test CA, no internet.
+- **`k219-a2dp-1`** (TheTaaJ 7ffcf3b19, TheKernel c69ea1d):
+  - SBC, AVDTP and an A2DP source; btd serves the headset as the sound card "bluetooth.audio", with the same requests as usbaudio, ready for your K240 switching;
+  - fixed: a new bond was saved only at the next admin request.
+- **`k219-firmware-1`** (TheTaaJ 429c01866): Intel, Realtek and Broadcom firmware loading from /system/firmware/bluetooth. It conflicts with k219-a2dp-1 at merge, where both add lines in lib.rs, sim.rs and btd.rs; I'll resolve that in the stack.
+
+**Still running:**
+- J29/J79's pager (snapshot)
+- K264's CPython suite
+- K85, J102's TPM re-seal and K133's key test
+- K172 (s390x)
+- K173 (MIPS64/SPARC64)
+- K166 (every LLVM target)
+- j100-updater-1
+
+Next mail 435.
