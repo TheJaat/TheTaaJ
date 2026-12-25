@@ -1431,6 +1431,16 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
 	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
 	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
+	@# sc (K236's office part, office-1): the spreadsheet calculator in
+	@# a terminal, psc to make a CSV into its file, and its tutorial in
+	@# /share/sc. Only if built already (make sc64), as NetSurf.
+	@if [ -f $(SC_X86_DIR)/sc ] && [ -f $(SC_X86_DIR)/psc ]; then \
+	    $(call put-signed-program,$(RUN_DISK),sc,$(SC_X86_DIR)/sc) && \
+	    $(call put-signed-program,$(RUN_DISK),psc,$(SC_X86_DIR)/psc) && \
+	    { $(TFSTOOL_RS) mkdir $(RUN_DISK) share > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(RUN_DISK) share/sc > /dev/null 2>&1; \
+	      $(TFSTOOL_RS) rm $(RUN_DISK) share/sc/tutorial.sc > /dev/null 2>&1; \
+	      $(TFSTOOL_RS) put $(RUN_DISK) share/sc/tutorial.sc $(SC_X86_DIR)/tutorial.sc > /dev/null; } || exit 1; \
+	else echo "run-disk: sc not built (make sc64): left out"; fi
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -5257,6 +5267,52 @@ else
 	@echo "FAIL: NetSurf needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# sc 7.16_1.2.0 (ports/sc, K236's office part, office-1): the spreadsheet
+# calculator, a terminal program, and psc, which makes a table of words
+# and numbers (a CSV) into its file; drawn by PDCursesMod 4.5.4's VT
+# port (ports/pdcurses), the curses TheTaaJ has. Both downloaded once
+# into host-tools/, checked by their SHA-256 and changed by their ports'
+# patches; built by tools/build-sc.sh (their own builds want a host to
+# configure on). sc-host builds the same for this machine: sc64-test
+# compares what TheTaaJ's sc saved with what the host's reads from it.
+# sc and psc go on the run disk (with the tutorial in /share/sc) only if
+# built (make sc64), as NetSurf and Mesa.
+.PHONY: sc64 sc-aarch64 sc-host sc64-test
+SC_X86_DIR  = $(BUILD_DIR)/sc/x86_64
+SC_A64_DIR  = $(BUILD_DIR)/sc/aarch64
+SC_HOST_DIR = $(BUILD_DIR)/sc/host
+SC64_LOG    = $(BUILD_DIR)/sc64.log
+sc64: libc64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-sc.sh x86_64 $(SC_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A)
+else
+	@echo "Clang or lld not found: no sc (sudo apt install clang lld)"
+endif
+
+sc-aarch64: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-sc.sh aarch64 $(SC_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no sc for AArch64 (sudo apt install clang lld)"
+endif
+
+sc-host:
+	@tools/build-sc.sh host $(SC_HOST_DIR)
+
+# sc in a boot (ports/sc/sc-test.sh): a spreadsheet opened in the
+# terminal, a formula typed and a cell changed through PDCurses' screen
+# and keys, saved, quit and opened again; a CSV made into a sheet by
+# psc; and the saved file, read back off the disk, shows the host's sc
+# the same total. Not in test64 by default (TEST64_SC below): run where
+# sc is built already, as Mesa's boots.
+sc64-test: iso64 sc64 sc-host tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/sc/sc-test.sh $(ISO64_IMG) $(SC64_LOG).disk $(SC64_LOG) $(SC_X86_DIR)/sc $(SC_X86_DIR)/psc $(SC_HOST_DIR)/sc
+	@echo "sc64-test passed"
+else
+	@echo "FAIL: sc needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 # mail64-test (K236): `mail` lists and reads an INBOX over IMAP and sends
 # over SMTP, both TLS from the first byte, to the host's mail-host.py;
 # the message sent comes back and is read again (scripts/mail-test.sh).
@@ -8188,6 +8244,7 @@ TEST64_PARTS = \
 	netsurf64-test \
 	netsurf-window64-test \
 	netsurf-web64-test \
+	$(TEST64_SC_PARTS) \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
@@ -8372,6 +8429,7 @@ TEST64_PARTS = \
 test64:
 	@$(if $(TEST64_A64_LLVM),,echo "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
+	@$(if $(TEST64_SC_X86),,echo "test64: sc64-test skipped: sc is not built (make sc64, or TEST64_SC=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
 
 test64-again:
@@ -8410,6 +8468,13 @@ TEST64_A64_TOOLS ?= auto
 TEST64_A64_LLVM = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(LLVM_A64_DIR)/bin/clang),yes)))
 TEST64_A64_RUSTC = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(RUSTC_TAAJ_A64)),yes)))
 TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-test) $(if $(TEST64_A64_RUSTC),aarch64-rustc-test)
+# sc's boot (office-1), the same way: run where sc is built already
+# (make sc64: it downloads sc's and PDCursesMod's releases), and said
+# where not. Its build is seconds, so TEST64_SC=yes builds and runs it
+# anyway; =no leaves it out.
+TEST64_SC ?= auto
+TEST64_SC_X86 = $(if $(filter yes,$(TEST64_SC)),yes,$(if $(filter auto,$(TEST64_SC)),$(if $(wildcard $(SC_X86_DIR)/sc),yes)))
+TEST64_SC_PARTS = $(if $(TEST64_SC_X86),sc64-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
 TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk

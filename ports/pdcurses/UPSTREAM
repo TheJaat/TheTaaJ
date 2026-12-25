@@ -1,0 +1,36 @@
+PDCursesMod 4.5.4 - Public Domain Curses (Modified), Bill Gray's fork
+of PDCurses: X/Open curses for many platforms. Used here: its portable
+core (pdcurses/) and its VT port (vt/), which draws with xterm's, VT100's
+and ANSI's control sequences, reads keys through termios and select, and
+needs no terminfo - TheTaaJ has none (docs/terminal.md). The first curses
+on TheTaaJ (office-1), built for sc (ports/sc) by tools/build-sc.sh.
+
+The core, vt/ and the headers are in the public domain (their README.md
+files' "Distribution Status"); common/'s files built in (pdccolor.c,
+mouse.c, acs_defs.h) carry no licence of their own and belong to the
+same package. Nothing under another licence is built (config.guess and
+config.sub, GPL, are not used).
+
+  from     https://github.com/Bill-Gray/PDCursesMod/archive/refs/tags/v4.5.4.tar.gz
+           sha256 d5efc7f2b7107abe382bdf8bac0a9bfd8e716facbca2bb9cf12dfeb8e1122c4b
+           (tag v4.5.4, commit 993542b44f5d3e5a13ddbd223880960aa755344e,
+           2026-01-07: the latest release)
+
+Built narrow (8-bit characters) with CHTYPE_32: 32-bit chtypes, so that
+every attribute fits in an int (sc keeps them in one: office-1's Bugs, 1).
+
+The patches (patches/, in order):
+
+  01-no-size.patch       vt/pdcscrn.c: a terminal that gives no size (a
+                         pty never sized, TIOCGWINSZ refused) made
+                         initscr spin for ever on one CPU; now LINES and
+                         COLUMNS, else 24 x 80 (office-1's Bugs, 2)
+  02-posix-vdisable.patch  vt/pdcscrn.c: _POSIX_VDISABLE (0, Linux's)
+                         when unistd.h has none - TheTaaJ's libc has none
+                         yet (written down for libc's owner)
+
+Not changed, but to know: TheTaaJ's terminal sends Enter as "\n" in every
+mode (no ICRNL to turn off: libc/include/termios.h), where a Unix one in
+curses' raw mode, after nonl(), sends "\r". sc takes either as Enter (its
+main loop turns ctl('j') into ctl('m')), so nothing is done here; a later
+curses program that waits for "\r" alone would need it (office-1).

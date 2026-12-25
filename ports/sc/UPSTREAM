@@ -1,0 +1,31 @@
+sc 7.16_1.2.0, the spreadsheet calculator - a curses spreadsheet with
+vi's keys: cells of numbers, strings and formulas (@sum, @avg, @lookup,
+dates, finance...), ranges, sorting, plain-text and LaTeX/tbl output.
+Written by James Gosling (1982) and many after; 7.16 (2002) was the
+last release of the original, and this is Carsten Kunze's maintained
+fork of it (n-t-roff/sc): its bugs fixed, made ASan and UBSan clean,
+every sprintf and strcpy bounded. Its LICENSE: the Unlicense (public
+domain); sc's configure script is under an ISC-style licence (not
+used here).
+
+  from     https://github.com/n-t-roff/sc/archive/refs/tags/7.16_1.2.0.tar.gz
+           sha256 c53285a6a6f30d37e0bab21563e3e2c5c01ee62da63efeb2219029cde1c01ace
+           (tag 7.16_1.2.0, commit 40d091b02868a41d69469ba390f089ef8f783c7e,
+           2026-04-22, "Update version.c": the latest release)
+
+Here: compat.h (what sc's ./configure writes on a POSIX system with
+PDCurses), budget.sc and sc-test.sh (the boot test, make sc64-test).
+No patches to sc itself: what TheTaaJ needed was the curses under it
+(ports/pdcurses). tools/build-sc.sh downloads the release into
+host-tools/, checks it and builds it, with the definitions sc's own
+configure and Makefile would choose (written out there).
+
+Not built: xsc (a shell script for an X terminal), scqref (the quick
+reference, printed for troff), the manual pages (troff; sc's help is
+built in: `?`). Installed: sc, psc (a table of words and numbers, a
+CSV with -d, made into sc's file) and the tutorial, /share/sc/tutorial.sc.
+
+What sc does not do on TheTaaJ yet: its `|` commands (a range piped to
+sort, a printer, a pager) start a shell, which its manifest does not
+give it (user/manifests/sc.manifest); crypt (no crypt program); the
+mouse (`set mouse` needs ncurses' mouse, not PDCurses's).
