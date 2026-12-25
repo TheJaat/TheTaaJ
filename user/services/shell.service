@@ -4,7 +4,7 @@ grant names send
 # Everything else uses "net".)
 uses keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc
 uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
-uses settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged
+uses settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged
 # keyring.host (keyhost-1): for keycheck's checks of it. The shell holds
 # keyring.admin, which opens every kept key, so it gains no power; it is
 # in taaj::session::ADMIN_ONLY, so no user's or SSH session is given it.

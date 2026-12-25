@@ -253,6 +253,12 @@ fn the_files_init_is_built_with_are_right() {
     let keyd = service("keyd", &texts[keyd]).unwrap();
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.bluetooth"), "keyd does not serve keyring.bluetooth");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.bluetooth.in"), Some(7), "keyd looks for keyring.bluetooth at handle 7");
+    // btd serves bluetooth.audio (k219-a2dp-1), its headsets' sound card,
+    // from its 8th grant (startup handle 7).
+    let btd = names.iter().position(|name| name == "btd").expect("btd.service");
+    let btd = service("btd", &texts[btd]).unwrap();
+    assert!(btd.serves.iter().any(|serve| serve.name == "bluetooth.audio" && serve.handle == "bluetooth.audio.out"), "btd does not serve bluetooth.audio");
+    assert_eq!(btd.grants.iter().position(|grant| grant.handle == "bluetooth.audio.in"), Some(7), "btd looks for bluetooth.audio at handle 7");
     for serve in &conf.serves {
         all_names.push(serve.name);
     }

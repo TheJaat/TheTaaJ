@@ -15,6 +15,9 @@
 //! which types the passkey the host shows and then its line over the HID
 //! profile, and 00:54:61:61:4A:04, Just Works only, which opens its own
 //! interrupt channel to the host and types (and must be refused).
+//! And a headset (k219-a2dp-1), 00:54:61:61:4A:05, Just Works, its class
+//! audio: an A2DP sink that says what it heard (`[btsim] headset ...:
+//! heard N SBC frames ..., level L`).
 //! What a keyboard does is said on the log: `[btsim] passkey NNNNNN` is
 //! the six digits it "shows", for the test to type at `bt pair`'s prompt.
 //! The lines it types are not said: the test looks for the shell's.
@@ -30,10 +33,12 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use bluetooth::link::{self, Kind};
 use bluetooth::sim::{self, Note, Out, Radio};
 use bluetooth::smp;
+use core::fmt::Write;
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
@@ -173,38 +178,49 @@ impl Said<'_> {
     }
 }
 
-/// A classic keyboard's note, said (bt-classic-hid-1).
+/// A classic device's note, said (bt-classic-hid-1): "classic keyboard
+/// ADDRESS", or "headset ADDRESS" for the headset (k219-a2dp-1).
 fn classic_note(note: Note) {
-    let device = |d: usize| sim::CLASSIC_ALL[d].address;
+    let device = |d: usize| {
+        let device = &sim::CLASSIC_ALL[d];
+        let mut text = String::new();
+        let _ = write!(text, "{} {}", if device.audio { "headset" } else { "classic keyboard" }, device.address);
+        text
+    };
     match note {
-        Note::ClassicConnected { device: d, handle } => println!("[btsim] classic keyboard {}: connected, link {handle:#x}", device(d)),
-        Note::ClassicPasskey { device: d, value } => println!("[btsim] classic keyboard {}: types the passkey {value:06} the host shows", device(d)),
+        Note::ClassicConnected { device: d, handle } => println!("[btsim] {}: connected, link {handle:#x}", device(d)),
+        Note::ClassicPasskey { device: d, value } => println!("[btsim] {}: types the passkey {value:06} the host shows", device(d)),
         Note::ClassicPaired { device: d, authenticated } => println!(
-            "[btsim] classic keyboard {}: paired ({}), bonded",
+            "[btsim] {}: paired ({}), bonded",
             device(d),
             if authenticated { "passkey entry, key type 8" } else { "Just Works, key type 7" }
         ),
-        Note::ClassicPairingFailed { device: d, reason } => println!("[btsim] classic keyboard {}: its pairing failed ({reason:#04x})", device(d)),
-        Note::ClassicWrongKey { device: d } => println!("[btsim] classic keyboard {}: given a key it does not have: refused", device(d)),
-        Note::ClassicEncrypted { device: d } => println!("[btsim] classic keyboard {}: encrypted (AES-CCM, 16 bytes)", device(d)),
-        Note::ClassicChannel { device: d, psm, result: 0 } => println!("[btsim] classic keyboard {}: the host asked for PSM {psm:#06x}: granted", device(d)),
-        Note::ClassicChannel { device: d, psm, result } => println!("[btsim] classic keyboard {}: the host asked for PSM {psm:#06x}: refused ({result})", device(d)),
-        Note::ClassicOpen { device: d, psm } => println!("[btsim] classic keyboard {}: channel to PSM {psm:#06x} open", device(d)),
-        Note::ClassicClosed { device: d, psm } => println!("[btsim] classic keyboard {}: channel to PSM {psm:#06x} closed by the host", device(d)),
+        Note::ClassicPairingFailed { device: d, reason } => println!("[btsim] {}: its pairing failed ({reason:#04x})", device(d)),
+        Note::ClassicWrongKey { device: d } => println!("[btsim] {}: given a key it does not have: refused", device(d)),
+        Note::ClassicEncrypted { device: d } => println!("[btsim] {}: encrypted (AES-CCM, 16 bytes)", device(d)),
+        Note::ClassicChannel { device: d, psm, result: 0 } => println!("[btsim] {}: the host asked for PSM {psm:#06x}: granted", device(d)),
+        Note::ClassicChannel { device: d, psm, result } => println!("[btsim] {}: the host asked for PSM {psm:#06x}: refused ({result})", device(d)),
+        Note::ClassicOpen { device: d, psm } => println!("[btsim] {}: channel to PSM {psm:#06x} open", device(d)),
+        Note::ClassicClosed { device: d, psm } => println!("[btsim] {}: channel to PSM {psm:#06x} closed by the host", device(d)),
         Note::ClassicRefused { device: d, psm, result } => {
-            println!("[btsim] classic keyboard {}: its own channel to PSM {psm:#06x} refused by the host ({result})", device(d))
+            println!("[btsim] {}: its own channel to PSM {psm:#06x} refused by the host ({result})", device(d))
         }
-        Note::ClassicSdp { device: d, offset } => println!("[btsim] classic keyboard {}: its SDP record sent from byte {offset}", device(d)),
-        Note::ClassicProtocol { device: d, boot } => println!("[btsim] classic keyboard {}: the {} protocol set", device(d), if boot { "boot" } else { "report" }),
-        Note::ClassicTyping { device: d } => println!("[btsim] classic keyboard {}: typing its line", device(d)),
-        Note::ClassicTyped { device: d, reports } => println!("[btsim] classic keyboard {}: typed ({reports} reports)", device(d)),
-        Note::ClassicDisconnected { device: d, reason } => println!("[btsim] classic keyboard {}: the host closed the link ({reason:#04x})", device(d)),
-        Note::ClassicGoesAway { device: d, handle } => println!("[btsim] classic keyboard {}: goes away (link {handle:#x} dropped, 0x13); pages the host in {} ms", device(d), sim::CLASSIC_PAGE_MS),
-        Note::ClassicPages { device: d, scanning: true } => println!("[btsim] classic keyboard {}: pages the host", device(d)),
-        Note::ClassicPages { device: d, scanning: false } => println!("[btsim] classic keyboard {}: pages the host, which does not page scan: not heard", device(d)),
-        Note::ClassicRejected { device: d, reason } => println!("[btsim] classic keyboard {}: its connection rejected by the host ({reason:#04x})", device(d)),
-        Note::ClassicBack { device: d, handle } => println!("[btsim] classic keyboard {}: back on link {handle:#x}, authenticated with its bond's key, encrypted (AES-CCM, 16 bytes)", device(d)),
-        Note::ClassicAsks { device: d, psm } => println!("[btsim] classic keyboard {}: asks the host for PSM {psm:#06x}", device(d)),
+        Note::ClassicSdp { device: d, offset } => println!("[btsim] {}: its SDP record sent from byte {offset}", device(d)),
+        Note::ClassicProtocol { device: d, boot } => println!("[btsim] {}: the {} protocol set", device(d), if boot { "boot" } else { "report" }),
+        Note::ClassicTyping { device: d } => println!("[btsim] {}: typing its line", device(d)),
+        Note::ClassicTyped { device: d, reports } => println!("[btsim] {}: typed ({reports} reports)", device(d)),
+        Note::ClassicDisconnected { device: d, reason } => println!("[btsim] {}: the host closed the link ({reason:#04x})", device(d)),
+        Note::ClassicGoesAway { device: d, handle } => println!("[btsim] {}: goes away (link {handle:#x} dropped, 0x13); pages the host in {} ms", device(d), sim::CLASSIC_PAGE_MS),
+        Note::ClassicPages { device: d, scanning: true } => println!("[btsim] {}: pages the host", device(d)),
+        Note::ClassicPages { device: d, scanning: false } => println!("[btsim] {}: pages the host, which does not page scan: not heard", device(d)),
+        Note::ClassicRejected { device: d, reason } => println!("[btsim] {}: its connection rejected by the host ({reason:#04x})", device(d)),
+        Note::ClassicBack { device: d, handle } => println!("[btsim] {}: back on link {handle:#x}, authenticated with its bond's key, encrypted (AES-CCM, 16 bytes)", device(d)),
+        Note::ClassicAsks { device: d, psm } => println!("[btsim] {}: asks the host for PSM {psm:#06x}", device(d)),
+        // The headset (k219-a2dp-1).
+        Note::Audio { device: d, event } => println!("[btsim] {}: AVDTP {event:?}", device(d)),
+        Note::Heard { device: d, frames, lost, bad, level } => {
+            println!("[btsim] {}: heard {frames} SBC frames ({lost} packets lost, {bad} not read), level {level}", device(d))
+        }
         _ => {}
     }
 }

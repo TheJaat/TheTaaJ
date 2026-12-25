@@ -10,8 +10,14 @@
 //! The classic keyboards' path too (bt-classic-hid-1): `classic::Pairer`
 //! pairing with Secure Simple Pairing, then `hidp::Client` on the link's
 //! channels, as btd's `act_classic`, `classic_out` and `Keyboards`.
+//!
+//! And the headset's (k219-a2dp-1): a device whose class says audio
+//! paired with Just Works, then `a2dp::Source` on its AVDTP channels and
+//! a tone sent through `a2dp::Streamer`, as btd's `Speakers`; the
+//! headset decodes what it hears.
 
 use super::*;
+use crate::a2dp;
 use crate::classic::{self, Pairer};
 use crate::hidp;
 use crate::hogp;
@@ -158,8 +164,9 @@ enum ClassicSaid {
     Compare(u32),
     Connected(u16, crate::Address),
     Back(u16, crate::Address),
-    Paired(u16, crate::Address, bool),
-    Secured(u16, crate::Address, bool),
+    /// The link, the device, authenticated, its class of device.
+    Paired(u16, crate::Address, bool, u32),
+    Secured(u16, crate::Address, bool, u32),
     Failed(crate::Address, classic::Why),
 }
 
@@ -172,8 +179,8 @@ fn classic_owned(d: classic::Do) -> ClassicSaid {
         classic::Do::Compare(v) => ClassicSaid::Compare(v),
         classic::Do::Connected { handle, peer } => ClassicSaid::Connected(handle, peer),
         classic::Do::Back { handle, peer } => ClassicSaid::Back(handle, peer),
-        classic::Do::Paired { handle, peer, authenticated } => ClassicSaid::Paired(handle, peer, authenticated),
-        classic::Do::Secured { handle, peer, authenticated } => ClassicSaid::Secured(handle, peer, authenticated),
+        classic::Do::Paired { handle, peer, authenticated, class } => ClassicSaid::Paired(handle, peer, authenticated, class),
+        classic::Do::Secured { handle, peer, authenticated, class } => ClassicSaid::Secured(handle, peer, authenticated, class),
         classic::Do::Failed { peer, why } => ClassicSaid::Failed(peer, why),
     }
 }
@@ -305,6 +312,20 @@ struct Host {
     back: Option<u16>,
     descriptors: Vec<(crate::Address, Vec<u8>)>,
     page_scan: bool,
+    /// Classic devices whose class a search said is audio (btd reads it
+    /// from what it found), and the headsets driven (k219-a2dp-1).
+    audio: Vec<crate::Address>,
+    speakers: Vec<Speaker>,
+}
+
+/// A headset on a link: its source, and once it is ready, the tone's
+/// streamer and how far into the tone it is.
+struct Speaker {
+    handle: u16,
+    source: a2dp::Source,
+    streamer: Option<a2dp::Streamer>,
+    sent: usize,
+    said: Vec<String>,
 }
 
 impl Host {
@@ -317,7 +338,35 @@ impl Host {
     }
 
     fn with_classic(devices: [Device; DEVICES], classic: [ClassicDevice; CLASSIC_DEVICES]) -> Host {
-        let mut controller = Controller::start(Air::new(Radio::with_classic(devices, classic))).expect("the simulated radio starts");
+        Host::on(Air::new(Radio::with_classic(devices, classic)))
+    }
+
+    /// btd started again (k219-reconnect-1): a new host on this one's
+    /// radio, which it resets, with the classic bonds this one had, as
+    /// btd's file gives them back (bonds.rs's table, encoded and
+    /// decoded); no search since.
+    fn restarted(mut self) -> Host {
+        let classic: Vec<classic::Bond> = self.classic.bonds().copied().collect();
+        let mut blob = [0u8; crate::bonds::ENCODED_MAX];
+        let n = crate::bonds::encode(&[], &classic, &mut blob).unwrap();
+        let air = core::mem::replace(self.air(), Air::new(Radio::default()));
+        Host::with_bonds(air, &blob[..n])
+    }
+
+    /// A new host on `air` with the classic bonds of bond table `blob`.
+    fn with_bonds(air: Air, blob: &[u8]) -> Host {
+        let mut le_table = [None; le::BONDS];
+        let mut classic_table = [None; classic::BONDS];
+        crate::bonds::decode(blob, &mut le_table, &mut classic_table).expect("btd's table read back");
+        let mut host = Host::on(air);
+        for bond in classic_table.iter().flatten() {
+            assert!(host.classic.add_bond(*bond));
+        }
+        host
+    }
+
+    fn on(air: Air) -> Host {
+        let mut controller = Controller::start(air).expect("the simulated radio starts");
         policy::start(&mut controller).expect("its defaults are taken");
         let info = controller.info;
         let central = Central::new(Address { bytes: info.address.0, random: false }, Central::host_config());
@@ -346,6 +395,8 @@ impl Host {
             back: None,
             descriptors: Vec::new(),
             page_scan: false,
+            audio: Vec::new(),
+            speakers: Vec::new(),
         };
         // btd: bonded devices reconnected when they advertise.
         let mut said = Vec::new();
@@ -415,7 +466,9 @@ impl Host {
         }
         let now = self.now();
         let mut said = Vec::new();
-        let result = self.classic.connect(peer, now, &mut |d| said.push(classic_owned(d)));
+        // btd's: the class a search found, given to the pairer.
+        let class = if self.audio.contains(&peer) { CLASS_HEADSET } else { 0 };
+        let result = self.classic.connect_with_class(peer, class, now, &mut |d| said.push(classic_owned(d)));
         if result.is_ok() {
             self.pairing = true;
         }
@@ -450,7 +503,7 @@ impl Host {
                 self.back = Some(handle);
                 self.log.push(format!("link {handle:#x} to {peer} (classic): a bonded device is back; securing it with its bond"));
             }
-            ClassicSaid::Paired(handle, peer, authenticated) | ClassicSaid::Secured(handle, peer, authenticated) => {
+            ClassicSaid::Paired(handle, peer, authenticated, class) | ClassicSaid::Secured(handle, peer, authenticated, class) => {
                 let paired = matches!(said, ClassicSaid::Paired(..));
                 self.log.push(format!("link {handle:#x}: {} {peer} classic (authenticated {authenticated})", if paired { "paired with" } else { "secured" }));
                 if self.pairing {
@@ -458,6 +511,11 @@ impl Host {
                 }
                 self.pairing = false;
                 let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
+                // btd's: the class the pairer says (a search's given at
+                // connect, the device's page's, or its bond's).
+                if a2dp::is_audio_class(class) {
+                    return self.start_speaker(handle);
+                }
                 self.start_classic(handle, peer, security);
             }
             ClassicSaid::Failed(peer, why) => {
@@ -468,6 +526,82 @@ impl Host {
                 }
                 self.pairing = false;
             }
+        }
+    }
+
+    /// btd's `Speakers::start`: a headset's source started (k219-a2dp-1).
+    fn start_speaker(&mut self, handle: u16) {
+        if self.speakers.iter().any(|s| s.handle == handle) {
+            return;
+        }
+        self.speakers.push(Speaker { handle, source: a2dp::Source::new(), streamer: None, sent: 0, said: Vec::new() });
+        let now = self.now();
+        self.speaker(handle, &mut |s, o| s.start(now, o));
+    }
+
+    /// btd's `Speakers::call`: the source called, what it says done.
+    fn speaker(&mut self, handle: u16, call: &mut dyn FnMut(&mut a2dp::Source, &mut dyn FnMut(a2dp::Out))) {
+        let now = self.now();
+        let info = self.info;
+        let Some(speaker) = self.speakers.iter_mut().find(|s| s.handle == handle) else { return };
+        let mut refused = Vec::new();
+        let mut close = false;
+        let mut ready = None;
+        let (engine, queue) = (&mut self.engine, &mut self.queue);
+        call(&mut speaker.source, &mut |o| match o {
+            a2dp::Out::Connect(psm) => {
+                if engine.connect(handle, psm, now / 10, &mut |o| Self::put(queue, &info, o)).is_err() {
+                    refused.push(psm);
+                }
+            }
+            a2dp::Out::Send { cid, payload } => engine.send(handle, cid, payload, &mut |o| Self::put(queue, &info, o)).unwrap(),
+            a2dp::Out::Disconnect(cid) => engine.disconnect(handle, cid, now / 10, &mut |o| Self::put(queue, &info, o)),
+            a2dp::Out::Ready(r) => ready = Some(r),
+            a2dp::Out::Started => speaker.said.push(String::from("started")),
+            a2dp::Out::Suspended => speaker.said.push(String::from("suspended")),
+            a2dp::Out::Closed => {
+                speaker.said.push(String::from("closed"));
+                close = true;
+            }
+            a2dp::Out::Failed(why) => {
+                speaker.said.push(format!("failed: {why:?}"));
+                close = true;
+            }
+        });
+        if let Some(r) = ready {
+            speaker.said.push(format!("ready: {} Hz, bitpool {}, MTU {}", r.config.rate, r.config.bitpool, r.mtu));
+        }
+        for psm in refused {
+            self.speaker(handle, &mut |s, o| s.closed(0, psm, now, o));
+        }
+        if close {
+            self.speakers.retain(|s| s.handle != handle);
+            self.disconnect(handle, classic::TERMINATED);
+        }
+    }
+
+    /// The tone sent to each streaming headset (btd's card's samples).
+    fn play_tone(&mut self) {
+        let now = self.now();
+        let info = self.info;
+        for speaker in self.speakers.iter_mut() {
+            if speaker.streamer.is_none() {
+                if let Some((cid, ready)) = speaker.source.stream() {
+                    speaker.streamer = a2dp::Streamer::new(cid, ready);
+                }
+            }
+            let (Some(streamer), true) = (speaker.streamer.as_mut(), speaker.source.is_streaming()) else { continue };
+            let rate = streamer.config().rate as f64;
+            let (engine, queue, sent, handle) = (&mut self.engine, &mut self.queue, &mut speaker.sent, speaker.handle);
+            streamer.pump(now, false, &mut |pcm| {
+                for frame in pcm.chunks_exact_mut(2) {
+                    let v = ((*sent as f64) * 2.0 * std::f64::consts::PI * 440.0 / rate).sin() * 8000.0;
+                    frame[0] = v as i16;
+                    frame[1] = v as i16;
+                    *sent += 1;
+                }
+                128
+            }, &mut |_| true, &mut |cid, packet| engine.send(handle, cid, packet, &mut |o| Self::put(queue, &info, o)).is_ok());
         }
     }
 
@@ -586,7 +720,10 @@ impl Host {
 
     fn channel(&mut self, note: ChannelNote) {
         let now = self.now();
+        let speaker = |h: &u16| self.speakers.iter().any(|s| s.handle == *h);
         match note {
+            ChannelNote::Opened { handle, cid, psm, mtu } if speaker(&handle) => self.speaker(handle, &mut |s, o| s.opened(cid, psm, mtu, now, o)),
+            ChannelNote::Closed { handle, cid, psm } if speaker(&handle) => self.speaker(handle, &mut |s, o| s.closed(cid, psm, now, o)),
             // A channel the device opened on a link without a keyboard:
             // closed (btd).
             ChannelNote::Opened { handle, cid, .. } if !self.classic_boards.iter().any(|b| b.handle == handle) => {
@@ -827,6 +964,7 @@ impl Host {
                 Act::LinkDown { handle, reason } => {
                     self.end(handle);
                     self.end_classic(handle);
+                    self.speakers.retain(|s| s.handle != handle);
                     self.classic_links.retain(|&h| h != handle);
                     let (queue, info) = (&mut self.queue, self.info);
                     self.engine.link_down(handle, &mut |o| Self::put(queue, &info, o));
@@ -874,7 +1012,11 @@ impl Host {
                 self.channel(note);
             }
             if let Some((handle, cid, payload)) = data {
-                self.hid(handle, |c, o| c.data(cid, &payload, now, o));
+                if self.speakers.iter().any(|s| s.handle == handle) {
+                    self.speaker(handle, &mut |s, o| s.data(cid, &payload, now, o));
+                } else {
+                    self.hid(handle, |c, o| c.data(cid, &payload, now, o));
+                }
             }
             match mine {
                 Some((handle, CID_SMP, pdu)) => {
@@ -905,6 +1047,10 @@ impl Host {
         for handle in self.classic_boards.iter().map(|b| b.handle).collect::<Vec<_>>() {
             self.hid(handle, |c, o| c.tick(now, o));
         }
+        for handle in self.speakers.iter().map(|s| s.handle).collect::<Vec<_>>() {
+            self.speaker(handle, &mut |s, o| s.tick(now, o));
+        }
+        self.play_tone();
         if now >= self.next_tick {
             let mut said = Vec::new();
             let mut classic_said = Vec::new();
@@ -989,12 +1135,12 @@ fn the_radio_starts_as_a_controller_and_finds_its_keyboards() {
     assert_eq!((host.info.hci_version, host.info.manufacturer), (HCI_VERSION, MANUFACTURER));
     // A search: both keyboards, named, connectable, keyboards.
     host.controller.scan(1).unwrap();
-    let mut found = [None; 4];
+    let mut found = [None; 5];
     while host.controller.next_found(&mut found).is_some() {}
     let mut names: Vec<_> =
         found.iter().flatten().map(|f| (f.address.0, f.random, f.connectable, f.kind(), String::from_utf8_lossy(f.name()).into_owned())).collect();
     names.sort();
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.len(), 5, "{names:?}");
     assert_eq!(names[0].0, PASSKEY_KEYBOARD.address.bytes);
     assert_eq!(names[0].4, "TaaJ sim keyboard");
     assert_eq!(names[1].4, "TaaJ JW keyboard");
@@ -1004,8 +1150,11 @@ fn the_radio_starts_as_a_controller_and_finds_its_keyboards() {
     assert_eq!(names[2].0, CLASSIC_KEYBOARD.address.0);
     assert_eq!(names[2].4, "TaaJ classic keyboard");
     assert_eq!(names[3].4, "TaaJ classic JW keyboard");
-    assert!(names[2..].iter().all(|n| !n.1 && n.3 == Some("keyboard")), "{names:?}");
-    assert!(found.iter().flatten().filter(|f| !f.le).all(|f| f.class == Some(CLASS_KEYBOARD)));
+    assert!(names[2..4].iter().all(|n| !n.1 && n.3 == Some("keyboard")), "{names:?}");
+    // And the headset (k219-a2dp-1): its class an audio device's.
+    assert_eq!((names[4].0, names[4].3, names[4].4.as_str()), (CLASSIC_HEADSET.address.0, Some("headset"), "TaaJ headset"));
+    assert!(found.iter().flatten().filter(|f| !f.le).all(|f| f.class == Some(if f.address == CLASSIC_HEADSET.address { CLASS_HEADSET } else { CLASS_KEYBOARD })));
+    assert!(found.iter().flatten().filter(|f| !f.le).all(|f| a2dp::is_audio_class(f.class.unwrap()) == (f.address == CLASSIC_HEADSET.address)));
     host.controller.stop_scan().unwrap();
 }
 
@@ -1298,11 +1447,11 @@ const CJW: usize = 1;
 fn the_classic_keyboard_pairs_with_the_passkey_shown_and_types_in_the_report_protocol() {
     // One that stays (does not go away and come back).
     let stays = ClassicDevice { again: None, ..CLASSIC_KEYBOARD };
-    let mut host = Host::with_classic(ALL, [stays, CLASSIC_JUST_WORKS]);
+    let mut host = Host::with_classic(ALL, [stays, CLASSIC_JUST_WORKS, CLASSIC_HEADSET]);
     host.pair_classic(CLASSIC_KEYBOARD.address).unwrap();
     assert!(host.run_until(10_000, |h| h.said("paired with")), "{:?}", host.log);
     // The host showed six digits; the keyboard's user typed them.
-    let [ClassicSaid::Show(shown), ClassicSaid::Paired(_, peer, true)] = host.classic_answers[..] else { panic!("{:?}", host.classic_answers) };
+    let [ClassicSaid::Show(shown), ClassicSaid::Paired(_, peer, true, _)] = host.classic_answers[..] else { panic!("{:?}", host.classic_answers) };
     assert_eq!(peer, CLASSIC_KEYBOARD.address);
     assert!(host.noted(|n| matches!(n, Note::ClassicPasskey { device: C, value } if *value == shown)));
     assert!(host.noted(|n| matches!(n, Note::ClassicPaired { device: C, authenticated: true })));
@@ -1333,7 +1482,7 @@ fn the_classic_keyboard_pairs_with_the_passkey_shown_and_types_in_the_report_pro
 #[test]
 fn a_classic_keyboard_without_sdp_types_in_the_boot_protocol() {
     let mute = ClassicDevice { sdp: false, ..CLASSIC_KEYBOARD };
-    let mut host = Host::with_classic(ALL, [mute, CLASSIC_JUST_WORKS]);
+    let mut host = Host::with_classic(ALL, [mute, CLASSIC_JUST_WORKS, CLASSIC_HEADSET]);
     host.pair_classic(mute.address).unwrap();
     assert!(host.run_until(15_000, |h| h.screen.ends_with(b"\n")), "{:?}", host.log);
     host.run(2 * REPORT_GAP_MS);
@@ -1348,7 +1497,7 @@ fn the_classic_just_works_keyboard_is_closed_its_bond_forgotten_and_its_own_chan
     let mut host = Host::new();
     host.pair_classic(CLASSIC_JUST_WORKS.address).unwrap();
     assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")), "{:?}", host.log);
-    assert!(matches!(host.classic_answers[..], [ClassicSaid::Paired(_, _, false)]), "nothing shown or asked: {:?}", host.classic_answers);
+    assert!(matches!(host.classic_answers[..], [ClassicSaid::Paired(_, _, false, _)]), "nothing shown or asked: {:?}", host.classic_answers);
     assert!(host.said("its Just Works bond forgotten"), "{:?}", host.log);
     assert_eq!(host.classic.bonds().count(), 0);
     assert!(host.run_until(5_000, |h| h.noted(|n| matches!(n, Note::ClassicDisconnected { device: CJW, reason: classic::AUTHENTICATION_FAILURE }))));
@@ -1445,7 +1594,7 @@ fn an_unbonded_classic_keyboard_paging_is_rejected_at_once_and_nothing_is_kept()
     // The host forgets it (the keyboard keeps its key); another bond
     // keeps the page scan on.
     assert!(host.classic.forget(&CLASSIC_KEYBOARD.address));
-    assert!(host.classic.add_bond(classic::Bond { peer: crate::Address([7; 6]), key: crate::smp::Secret([1; 16]), authenticated: true }));
+    assert!(host.classic.add_bond(classic::Bond { peer: crate::Address([7; 6]), key: crate::smp::Secret([1; 16]), authenticated: true, class: 0 }));
     assert!(host.run_until(20_000, |h| h.notes.iter().filter(|n| matches!(n, Note::ClassicRejected { device: C, .. })).count() >= 3), "{:?}", host.notes);
     assert!(host.noted(|n| matches!(n, Note::ClassicRejected { device: C, reason: policy::REJECT_REASON })));
     assert!(!host.noted(|n| matches!(n, Note::ClassicRejected { device: C, reason: r } if *r != policy::REJECT_REASON)));
@@ -1475,7 +1624,7 @@ fn a_classic_keyboard_back_with_the_wrong_key_is_refused_and_waits_longer_each_t
     assert!(host.run_until(15_000, |h| h.screen.ends_with(b"echo bt-classic-ok\n")), "{:?}", host.log);
     // The host's bond now has another key: the keyboard's is not it.
     assert!(host.classic.forget(&CLASSIC_KEYBOARD.address));
-    assert!(host.classic.add_bond(classic::Bond { peer: CLASSIC_KEYBOARD.address, key: crate::smp::Secret([0xEE; 16]), authenticated: true }));
+    assert!(host.classic.add_bond(classic::Bond { peer: CLASSIC_KEYBOARD.address, key: crate::smp::Secret([0xEE; 16]), authenticated: true, class: 0 }));
     assert!(host.run_until(20_000, |h| h.noted(|n| matches!(n, Note::ClassicPairingFailed { device: C, reason: 0x18 }))), "{:?} {:?}", host.log, host.notes);
     assert!(host.said("failed: Pairing(24)"), "{:?}", host.log);
     let (failures, _) = host.classic.wait_of(&CLASSIC_KEYBOARD.address).unwrap();
@@ -1488,4 +1637,177 @@ fn a_classic_keyboard_back_with_the_wrong_key_is_refused_and_waits_longer_each_t
     assert_eq!(host.notes.iter().filter(|n| matches!(n, Note::ClassicPasskey { .. })).count(), 1, "never paired again");
     assert!(!host.noted(|n| matches!(n, Note::ClassicBack { .. })));
     assert_eq!(String::from_utf8_lossy(&host.screen), "echo bt-classic-ok\n");
+}
+
+const HS: usize = 2;
+
+#[test]
+fn the_headset_pairs_with_just_works_and_hears_a_tone() {
+    let mut host = Host::new();
+    host.audio.push(CLASSIC_HEADSET.address);
+    host.pair_classic(CLASSIC_HEADSET.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.speakers.first().is_some_and(|s| s.source.is_ready())), "{:?} {:?}", host.log, host.notes);
+    // Just Works, a type 7 key: encrypted, which AVDTP needs; the bond
+    // kept (a headset is no keyboard: nothing typed through it).
+    assert!(matches!(host.classic_answers[..], [ClassicSaid::Paired(_, _, false, CLASS_HEADSET)]), "{:?}", host.classic_answers);
+    assert_eq!(host.classic.bonds().next().map(|b| b.class), Some(CLASS_HEADSET), "its class kept with its bond");
+    assert_eq!(host.classic.bonds().count(), 1);
+    assert_eq!(host.speakers[0].said, ["ready: 48000 Hz, bitpool 53, MTU 672"]);
+    assert!(host.noted(|n| matches!(n, Note::Audio { device: HS, event: crate::avdtp::Event::Configured(c) } if *c == crate::sbc::Config::high_quality(48_000))));
+    assert!(host.noted(|n| matches!(n, Note::Audio { device: HS, event: crate::avdtp::Event::Opened })));
+    // Played: two seconds of a 440 Hz tone, heard whole, at its level.
+    let handle = host.speakers[0].handle;
+    let now = host.now();
+    host.speaker(handle, &mut |s, o| assert!(s.play(now, o)));
+    assert!(host.run_until(3_000, |h| h.noted(|n| matches!(n, Note::Heard { device: HS, frames, .. } if *frames >= 2 * HEARD_EVERY))), "{:?}", host.notes);
+    let heard: Vec<_> = host.notes.iter().filter_map(|n| match n { Note::Heard { frames, lost, bad, level, .. } => Some((*frames, *lost, *bad, *level)), _ => None }).collect();
+    assert_eq!(heard[0].0, 1, "its first frame said");
+    for &(frames, lost, bad, level) in &heard[1..] {
+        assert_eq!((lost, bad), (0, 0), "{heard:?}");
+        // A sine of amplitude 8000: an RMS of 5657.
+        assert!((5400..5900).contains(&level), "{frames}: level {level}");
+    }
+    assert_eq!(host.speakers[0].said[1], "started");
+    // Its pace: about the clock's, a lead ahead.
+    let sent = host.speakers[0].streamer.as_ref().unwrap().frames;
+    assert!((2 * HEARD_EVERY..2 * HEARD_EVERY + 60).contains(&sent), "{sent}");
+    // Paused, then closed: both channels gone, the link kept (closed by
+    // btd after).
+    let now = host.now();
+    host.speaker(handle, &mut |s, o| s.pause(now, o));
+    host.run(200);
+    assert!(host.noted(|n| matches!(n, Note::Audio { device: HS, event: crate::avdtp::Event::Suspended })));
+    let now = host.now();
+    host.speaker(handle, &mut |s, o| s.stop(now, o));
+    assert!(host.run_until(2_000, |h| h.noted(|n| matches!(n, Note::ClassicDisconnected { device: HS, .. }))), "{:?}", host.notes);
+    assert!(host.noted(|n| matches!(n, Note::Audio { device: HS, event: crate::avdtp::Event::Closed })));
+    let air = host.air();
+    assert_eq!(air.completed, air.sent);
+}
+
+#[test]
+fn a_headset_not_known_as_audio_is_taken_for_a_keyboard_and_closed() {
+    // Without its class (no search), btd takes it for a keyboard: Just
+    // Works, closed, its bond forgotten - as before A2DP.
+    let mut host = Host::new();
+    host.pair_classic(CLASSIC_HEADSET.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.said("a keyboard must be paired with a passkey")), "{:?}", host.log);
+    assert!(host.speakers.is_empty());
+    assert!(!host.noted(|n| matches!(n, Note::ClassicChannel { psm: l2cap::PSM_AVDTP, .. })));
+}
+
+#[test]
+fn the_keyboards_refuse_avdtp_and_the_headset_hid() {
+    let (mut radio, handle) = connected_classic(C);
+    let refused = ask_channel(&mut radio, handle, l2cap::PSM_AVDTP);
+    assert_eq!(refused, 2, "PSM not supported");
+    let (mut radio, handle) = connected_classic(HS);
+    assert_eq!(ask_channel(&mut radio, handle, l2cap::PSM_AVDTP), 3, "not before encryption");
+    assert_eq!(ask_channel(&mut radio, handle, l2cap::PSM_HID_CONTROL), 3);
+}
+
+/// A classic device's link, not paired.
+fn connected_classic(device: usize) -> (Radio, u16) {
+    let mut radio = Radio::default();
+    let mut command = vec![0x05, 0x04, 13];
+    command.extend_from_slice(&CLASSIC_ALL[device].address.0);
+    command.extend_from_slice(&[0; 7]);
+    let mut handle = None;
+    radio.command(&command, 0, &mut |_| {}, &mut |o| {
+        if let Out::Note(Note::ClassicConnected { handle: h, .. }) = o {
+            handle = Some(h);
+        }
+    });
+    (radio, handle.expect("connected"))
+}
+
+/// The result of a channel asked of the radio's device on `handle`.
+fn ask_channel(radio: &mut Radio, handle: u16, psm: u16) -> u16 {
+    let mut signal = [0u8; 8];
+    let n = l2cap::Signal::write(l2cap::code::CONNECTION_REQUEST, 1, &l2cap::connection_request(psm, 0x40), &mut signal);
+    let mut frame = Vec::from(l2cap::header(n as u16, l2cap::CID_SIGNALLING));
+    frame.extend_from_slice(&signal[..n]);
+    let mut packet = Vec::from(crate::acl_header(handle, 2, frame.len() as u16));
+    packet.extend_from_slice(&frame);
+    let mut result = None;
+    radio.acl(&packet, 0, &mut |_| {}, &mut |o| {
+        if let Out::Note(Note::ClassicChannel { result: r, .. }) = o {
+            result = Some(r);
+        }
+    });
+    result.expect("answered")
+}
+
+/// The headset paired, its stream ready (k219-a2dp-1's first steps).
+fn headset_paired() -> Host {
+    let mut host = Host::new();
+    host.audio.push(CLASSIC_HEADSET.address);
+    host.pair_classic(CLASSIC_HEADSET.address).unwrap();
+    assert!(host.run_until(10_000, |h| h.speakers.first().is_some_and(|s| s.source.is_ready())), "{:?} {:?}", host.log, host.notes);
+    host
+}
+
+/// The headset's stream ready on `host`, a tone played, and heard.
+fn headset_plays(host: &mut Host) {
+    assert!(host.run_until(10_000, |h| h.speakers.first().is_some_and(|s| s.source.is_ready())), "{:?} {:?}", host.log, host.notes);
+    assert!(host.classic_boards.is_empty(), "never taken for a keyboard");
+    assert!(!host.said("a keyboard must be paired with a passkey"));
+    let handle = host.speakers[0].handle;
+    let before = host.notes.iter().filter(|n| matches!(n, Note::Heard { frames, .. } if *frames == HEARD_EVERY)).count();
+    let now = host.now();
+    host.speaker(handle, &mut |s, o| assert!(s.play(now, o)));
+    assert!(
+        host.run_until(3_000, |h| h.notes.iter().filter(|n| matches!(n, Note::Heard { frames, lost: 0, bad: 0, .. } if *frames == HEARD_EVERY)).count() > before),
+        "{:?}",
+        host.notes
+    );
+}
+
+#[test]
+fn a_bonded_headset_paging_a_restarted_host_is_a_headset_with_no_search() {
+    // k219-reconnect-1: before, btd knew a headset only from a search;
+    // started again, it took the headset back for a keyboard (closed,
+    // its Just Works bond forgotten).
+    let host = headset_paired();
+    let mut host = host.restarted();
+    assert!(host.audio.is_empty(), "no search since");
+    // The headset pages the host (a reset took its link), its class
+    // audio: taken, secured with its bond, A2DP's source on it.
+    headset_plays(&mut host);
+    assert!(host.noted(|n| matches!(n, Note::ClassicPages { device: HS, scanning: true })));
+    assert!(host.noted(|n| matches!(n, Note::ClassicBack { device: HS, .. })));
+    assert!(host.classic_answers.is_empty(), "nobody asked: it came back by itself");
+    assert_eq!(host.passkeys(), 0);
+    assert_eq!(host.classic.bonds().map(|b| (b.peer, b.class)).collect::<Vec<_>>(), [(CLASSIC_HEADSET.address, CLASS_HEADSET)]);
+    // Its own channels: none (the host's source opened AVDTP's).
+    assert!(!host.noted(|n| matches!(n, Note::ClassicAsks { device: HS, .. })));
+}
+
+#[test]
+fn a_bonded_headset_connected_to_by_a_restarted_host_is_a_headset_with_no_search() {
+    // `bt pair` (a bond's link) at once, before the headset pages: the
+    // class kept with its bond says audio.
+    let mut host = headset_paired().restarted();
+    host.pair_classic(CLASSIC_HEADSET.address).unwrap();
+    headset_plays(&mut host);
+    assert!(matches!(host.classic_answers[..], [ClassicSaid::Secured(_, _, false, CLASS_HEADSET)]), "{:?}", host.classic_answers);
+    assert!(!host.noted(|n| matches!(n, Note::ClassicBack { device: HS, .. })), "connected to, not back");
+}
+
+#[test]
+fn a_headsets_bond_of_format_2_is_learnt_audio_from_its_page() {
+    // A bond read from a version 2 file (every btd's before): no class.
+    let host = headset_paired();
+    let bond = *host.classic.bonds().next().unwrap();
+    let mut old = std::vec![b'T', b'B', b'B', 2, 0, 1, 0, 0];
+    old.extend_from_slice(&bond.peer.0);
+    old.extend_from_slice(&[u8::from(bond.authenticated), 0]);
+    old.extend_from_slice(&bond.key.0);
+    let mut host = host;
+    let air = core::mem::replace(host.air(), Air::new(Radio::default()));
+    let mut host = Host::with_bonds(air, &old);
+    assert_eq!(host.classic.bonds().next().map(|b| b.class), Some(0));
+    // Its page carries its class: a headset, and its bond learns it.
+    headset_plays(&mut host);
+    assert_eq!(host.classic.bonds().next().map(|b| b.class), Some(CLASS_HEADSET));
 }
