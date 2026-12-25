@@ -15,6 +15,7 @@ use core::ptr;
 use taaj::files::{Kind, Metadata};
 
 use crate::at::AT_FDCWD;
+use crate::system::TimeT;
 use crate::descriptors::{fail, reason, text, with, Open};
 use crate::errno::*;
 
@@ -25,11 +26,12 @@ const S_IFCHR: c_uint = 0o020000;
 const S_IFIFO: c_uint = 0o010000;
 const S_IFLNK: c_uint = 0o120000;
 
-/// sys/stat.h's `struct timespec` fields: seconds and nanoseconds.
+/// sys/stat.h's `struct timespec` fields: seconds (a time_t, 64 bits
+/// on every machine) and nanoseconds (a long).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Time {
-    seconds: c_long,
+    seconds: TimeT,
     nanoseconds: c_long,
 }
 
@@ -51,6 +53,31 @@ pub struct Stat {
     st_mtim: Time,
     st_ctim: Time,
 }
+
+// The layout sys/stat.h gives (clang's for each target, k175-6b): dev,
+// ino, nlink (8 each), mode, uid, gid (4 each), rdev, size, blksize,
+// blocks (8 each), three timespecs. On the 64-bit machines a hole of 4
+// after gid puts rdev at 40 and a timespec is 16; on i686 (ILP32) a
+// 64-bit field is 4-aligned in a structure, so there is no hole, and a
+// timespec is 12 (a 64-bit time_t and a 32-bit long).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 40
+        && core::mem::offset_of!(Stat, st_size) == 48
+        && core::mem::offset_of!(Stat, st_atim) == 72
+        && core::mem::offset_of!(Stat, st_mtim) == 88
+        && core::mem::size_of::<Stat>() == 120
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    core::mem::offset_of!(Stat, st_mode) == 24
+        && core::mem::offset_of!(Stat, st_rdev) == 36
+        && core::mem::offset_of!(Stat, st_size) == 44
+        && core::mem::offset_of!(Stat, st_atim) == 68
+        && core::mem::offset_of!(Stat, st_mtim) == 80
+        && core::mem::size_of::<Stat>() == 104
+);
 
 /// A number for the file at `path` (from the root, every symbolic link
 /// on the way followed): FNV-1a of the path, 63 bits of it. For a file
@@ -115,10 +142,10 @@ pub fn device(mount: Option<&str>) -> u64 {
 /// change an older time.
 fn time_of(stamp: u64, time: u64) -> Time {
     if time != 0 {
-        let seconds = c_long::try_from(time / 1_000_000_000).unwrap_or(c_long::MAX);
+        let seconds = TimeT::try_from(time / 1_000_000_000).unwrap_or(TimeT::MAX);
         return Time { seconds, nanoseconds: (time % 1_000_000_000) as c_long };
     }
-    Time { seconds: c_long::try_from(stamp.max(1)).unwrap_or(c_long::MAX), nanoseconds: 0 }
+    Time { seconds: TimeT::try_from(stamp.max(1)).unwrap_or(TimeT::MAX), nanoseconds: 0 }
 }
 
 /// What STAT said of the file found at `path` (J76: its owner, mode and
@@ -803,10 +830,11 @@ pub unsafe extern "C" fn utime(path: *const c_char, times: *const core::ffi::c_v
             Err(code) => fail(code),
         };
     }
-    // struct utimbuf: the time read, the time changed, whole seconds.
+    // struct utimbuf: the time read, the time changed, whole seconds,
+    // each a time_t.
     // SAFETY: the caller's promise.
-    let (read, changed) = unsafe { (*times.cast::<c_long>(), *times.cast::<c_long>().add(1)) };
-    let seconds = |s: c_long| Time { seconds: s, nanoseconds: 0 };
+    let (read, changed) = unsafe { (*times.cast::<TimeT>(), *times.cast::<TimeT>().add(1)) };
+    let seconds = |s: TimeT| Time { seconds: s, nanoseconds: 0 };
     let both = [seconds(read), seconds(changed)];
     // SAFETY: `both` is two times.
     unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
@@ -824,12 +852,12 @@ pub unsafe extern "C" fn utimes(path: *const c_char, times: *const core::ffi::c_
         // SAFETY: the caller's promise, passed on.
         return unsafe { utime(path, times) };
     }
-    let words = times.cast::<c_long>();
+    let pair = times.cast::<crate::system::Timeval>();
     // SAFETY: the caller's promise: two (seconds, microseconds) pairs.
     let both = unsafe {
         [
-            Time { seconds: *words, nanoseconds: *words.add(1) * 1000 },
-            Time { seconds: *words.add(2), nanoseconds: *words.add(3) * 1000 },
+            Time { seconds: (*pair).tv_sec, nanoseconds: (*pair).tv_usec * 1000 },
+            Time { seconds: (*pair.add(1)).tv_sec, nanoseconds: (*pair.add(1)).tv_usec * 1000 },
         ]
     };
     // SAFETY: `both` is two times.

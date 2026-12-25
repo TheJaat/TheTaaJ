@@ -113,10 +113,15 @@ pub unsafe extern "C" fn __taaj_parse_float(text: *const c_char, end: *mut *mut 
     }
 }
 
-/// `struct timeval`, as sys/time.h declares it.
+/// time.h's `time_t`: 64 bits on every machine - `long` on the 64-bit
+/// ones, `long long` on i686 (K175), so 2038 is no limit there either.
+pub type TimeT = i64;
+
+/// `struct timeval`, as sys/time.h declares it: a time_t and a long
+/// (12 bytes on i686, the time_t 4-aligned as i386 aligns it).
 #[repr(C)]
 pub struct Timeval {
-    pub(crate) tv_sec: c_long,
+    pub(crate) tv_sec: TimeT,
     pub(crate) tv_usec: c_long,
 }
 
@@ -134,8 +139,8 @@ fn since_epoch() -> (u64, u64) {
 /// # Safety
 /// `t` must be null or valid for writing.
 #[no_mangle]
-pub unsafe extern "C" fn time(t: *mut c_long) -> c_long {
-    let seconds = since_epoch().0 as c_long;
+pub unsafe extern "C" fn time(t: *mut TimeT) -> TimeT {
+    let seconds = since_epoch().0 as TimeT;
     if !t.is_null() {
         // SAFETY: the caller's promise.
         unsafe { t.write(seconds) };
@@ -154,15 +159,16 @@ pub unsafe extern "C" fn gettimeofday(tv: *mut Timeval, _tz: *mut u8) -> c_int {
     let (seconds, microseconds) = since_epoch();
     if !tv.is_null() {
         // SAFETY: the caller's promise.
-        unsafe { tv.write(Timeval { tv_sec: seconds as c_long, tv_usec: microseconds as c_long }) };
+        unsafe { tv.write(Timeval { tv_sec: seconds as TimeT, tv_usec: microseconds as c_long }) };
     }
     0
 }
 
-/// `struct timespec`, as time.h declares it.
+/// `struct timespec`, as time.h declares it: a time_t and a long - 16
+/// bytes on the 64-bit machines, 12 on i686.
 #[repr(C)]
 pub struct Timespec {
-    pub(crate) tv_sec: c_long,
+    pub(crate) tv_sec: TimeT,
     pub(crate) tv_nsec: c_long,
 }
 
@@ -176,7 +182,7 @@ const TIME_UTC: c_int = 1;
 
 /// Nanoseconds as a timespec.
 pub(crate) fn timespec(nanoseconds: u64) -> Timespec {
-    Timespec { tv_sec: (nanoseconds / 1_000_000_000) as c_long, tv_nsec: (nanoseconds % 1_000_000_000) as c_long }
+    Timespec { tv_sec: (nanoseconds / 1_000_000_000) as TimeT, tv_nsec: (nanoseconds % 1_000_000_000) as c_long }
 }
 
 /// `clock_gettime(clock, t)`: the time on CLOCK_REALTIME (since 1970),
@@ -258,10 +264,28 @@ pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
 /// then fourteen counts.
 #[repr(C)]
 pub struct Rusage {
-    ru_utime: [c_long; 2],
-    ru_stime: [c_long; 2],
+    ru_utime: Timeval,
+    ru_stime: Timeval,
     counts: [c_long; 14],
 }
+
+// The sizes time.h, sys/time.h and sys/resource.h give (clang's for
+// each target, k175-6b): a timespec and a timeval are a 64-bit time_t
+// and a long - 16 bytes on the 64-bit machines, 12 on i686, where the
+// time_t is 4-aligned; struct rusage is two of them and 14 longs.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 16
+        && core::mem::size_of::<Timeval>() == 16
+        && core::mem::size_of::<Rusage>() == 144
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 12
+        && core::mem::offset_of!(Timespec, tv_nsec) == 8
+        && core::mem::size_of::<Timeval>() == 12
+        && core::mem::size_of::<Rusage>() == 80
+);
 
 const RUSAGE_SELF: c_int = 0;
 const RUSAGE_CHILDREN: c_int = -1;
@@ -289,9 +313,10 @@ pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut Rusage) -> c_int {
         }
     };
     let micros = used / 1000;
-    let utime = [(micros / 1_000_000) as c_long, (micros % 1_000_000) as c_long];
+    let utime = Timeval { tv_sec: (micros / 1_000_000) as TimeT, tv_usec: (micros % 1_000_000) as c_long };
+    let stime = Timeval { tv_sec: 0, tv_usec: 0 };
     // SAFETY: the caller's promise.
-    unsafe { usage.write(Rusage { ru_utime: utime, ru_stime: [0, 0], counts: [0; 14] }) };
+    unsafe { usage.write(Rusage { ru_utime: utime, ru_stime: stime, counts: [0; 14] }) };
     0
 }
 
@@ -612,7 +637,9 @@ pub struct Utsname {
 const MACHINE: &[u8] = b"aarch64";
 #[cfg(target_arch = "riscv64")]
 const MACHINE: &[u8] = b"riscv64";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(target_arch = "x86")]
+const MACHINE: &[u8] = b"i686";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it
@@ -720,7 +747,7 @@ pub unsafe extern "C" fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_i
 #[no_mangle]
 pub extern "C" fn usleep(microseconds: u32) -> c_int {
     let wanted = Timespec {
-        tv_sec: (microseconds / 1_000_000) as c_long,
+        tv_sec: (microseconds / 1_000_000) as TimeT,
         tv_nsec: ((microseconds % 1_000_000) * 1000) as c_long,
     };
     // SAFETY: `wanted` is readable, and no time is left to be told.
