@@ -2672,7 +2672,9 @@ impl Shell {
                 let _ = taaj::close(handle);
             }
         }
-        let path = alloc::format!("/{}", self.program_path(name));
+        // As posix_spawn names it: the file service's name, no leading
+        // "/" (imaged writes one before it in its log).
+        let path = self.program_path(name);
         let mut reason = [0u8; REASON_MAX];
         let start = decide(&mut Imaged { file: image, services: &self.services }, bytes, &path, &mut reason);
         let _ = taaj::memory_unmap(address);
