@@ -239,6 +239,27 @@ pub trait BlockDevice {
         let mut block = empty_block();
         self.read_block(total - 1, &mut block)
     }
+
+    /// The user slot block the device keeps (K109) to be written again by
+    /// the next commits, at both its places (`Volume::rewrite_user_slots`:
+    /// `tfstool fsck --repair`). Whether the device keeps one; false, the
+    /// default.
+    fn rewrite_own_slots(&mut self) -> bool {
+        false
+    }
+
+    /// Whether the user slot block still waits for a commit to be written
+    /// (`seal::Sealed::user_slots_pending`). False, the default.
+    fn own_slots_pending(&self) -> bool {
+        false
+    }
+
+    /// The user slot block checked as it is on the disk, each copy's MAC
+    /// too (`seal::Sealed::check_user_slots`). None, the default: the
+    /// device keeps none, or cannot check it.
+    fn check_own_slots(&mut self) -> Option<crate::seal::SlotsReport> {
+        None
+    }
 }
 
 /// What MemDevice leaves in a block it is told to discard: bytes no

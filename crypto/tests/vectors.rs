@@ -469,6 +469,12 @@ fn refusals<S: Suite>() {
     assert_eq!(S::hkdf_sha256(&[], b"ikm", &[], &mut too_long), Err(Error::Length), "{who}");
     let small = Params { passes: 1, memory: 7, lanes: 1 };
     assert_eq!(S::argon2id(small, b"pw", b"saltsalt", &[], &[], &mut [0; 32]), Err(Error::Parameters), "{who}");
+    // 4 TiB, more than any machine running the tests has: refused as
+    // Memory, never an abort (k109-repair-1), and nothing in the tag.
+    let huge = Params { passes: 1, memory: u32::MAX, lanes: 1 };
+    let mut tag = [7u8; 32];
+    assert_eq!(S::argon2id(huge, b"pw", b"saltsalt", &[], &[], &mut tag), Err(Error::Memory), "{who}");
+    assert_eq!(tag, [7u8; 32], "{who}");
     // A forged tag leaves the data as it came, in both AEADs.
     let mut data = *b"secret";
     let tag = S::chacha20poly1305_seal(&[1; 32], &[2; 12], b"", &mut data);

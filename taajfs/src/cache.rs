@@ -818,6 +818,20 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.shrinks_to()
     }
 
+    /// The slot block is the device's own, written past the volume's
+    /// blocks: nothing of it is cached here.
+    fn rewrite_own_slots(&mut self) -> bool {
+        self.device.rewrite_own_slots()
+    }
+
+    fn own_slots_pending(&self) -> bool {
+        self.device.own_slots_pending()
+    }
+
+    fn check_own_slots(&mut self) -> Option<crate::seal::SlotsReport> {
+        self.device.check_own_slots()
+    }
+
     /// What lies past the new end forgotten first (cache-data-1): those
     /// blocks are no longer the volume's, and a volume grown again later
     /// must read its new blocks from the device, not old copies kept

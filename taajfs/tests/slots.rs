@@ -1086,3 +1086,162 @@ fn a_slot_block_that_cannot_be_read_is_a_disk_error_not_damage() {
     // Readable again: the key opens.
     assert!(reopen(d, &kept).is_ok());
 }
+
+// ---- fsck's repair of the slot block (k109-repair-1) ------------------
+
+/// A disk of three users, a file, and both superblocks naming two copies.
+fn three_users() -> MemDevice {
+    let mut v = made(1024, "ann", "a");
+    v.put("note", b"kept through the repair").unwrap();
+    set(&mut v, "bob", "b", 2);
+    set(&mut v, "cat", "c", 3);
+    disk(v)
+}
+
+/// What a repaired disk must be: its slot block clean with no key and
+/// with it, both copies sound, three slots, each password opening it,
+/// the volume clean and its file whole.
+fn repaired_whole(d: &MemDevice, what: &str) {
+    let report = check_user_slots(&mut d.clone_blocks(), &mut Test::new()).unwrap();
+    assert!(report.is_clean(), "{what}: {:?}", report.problems);
+    assert!(report.bindings.iter().all(Option::is_some), "{what}: both superblocks name a copy");
+    for (name, password) in [("ann", "a"), ("bob", "b"), ("cat", "c")] {
+        let mut sealed = unlock(d.clone_blocks(), name, password, &Derive::default()).unwrap_or_else(|e| panic!("{what}: {name}: {e:?}"));
+        let opened = sealed.check_user_slots().unwrap();
+        assert!(opened.macs_checked && opened.is_clean(), "{what}: {opened:?}");
+        assert_eq!(opened.slots, 3, "{what}");
+        let report = taajfs::check::check(&mut sealed).unwrap();
+        assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+    }
+    let mut v = mounted(d.clone_blocks(), "cat", "c");
+    let file = v.lookup("note").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"kept through the repair", "{what}");
+}
+
+/// `d` opened by bob, its slot block written again; the commits it took.
+fn rewrite(d: &MemDevice) -> (MemDevice, u32) {
+    let mut v = mounted(d.clone_blocks(), "bob", "b");
+    let before = v.device().generation();
+    assert_eq!(v.rewrite_user_slots().unwrap(), true);
+    assert!(!v.device().user_slots_pending());
+    let after = v.device().generation();
+    (disk(v), after - before)
+}
+
+#[test]
+fn fsck_repair_writes_the_slot_block_again_from_each_damage_a_password_still_opens() {
+    let d = three_users();
+    let (n, _) = newest(&d);
+    let n = n as usize;
+    let older_place = usize::try_from(binding_of(&d, 1 - n).place()).unwrap();
+    // Sound already: written again all the same. The older superblock
+    // names the older copy, so the first commit catches it up and the
+    // second writes the new copy where neither then names one.
+    let (sound, commits) = rewrite(&d);
+    repaired_whole(&sound, "sound");
+    assert_eq!(commits, 2);
+    // Both superblocks naming one copy (just after a catch-up): one commit.
+    let mut v = mounted(d.clone_blocks(), "bob", "b");
+    v.commit_superblock().unwrap();
+    let caught_up = disk(v);
+    assert_eq!(binding_of(&caught_up, 0), binding_of(&caught_up, 1));
+    let (once, commits) = rewrite(&caught_up);
+    repaired_whole(&once, "caught up");
+    assert_eq!(commits, 1);
+
+    let older = SlotBlock::parse(&d.blocks[older_place]).unwrap();
+    let damages: Vec<(&str, Box<dyn Fn(&mut MemDevice)>)> = vec![
+        ("the older copy's byte changed", Box::new(move |bad: &mut MemDevice| bad.blocks[older_place][100] ^= 1)),
+        ("the older copy under another key, its hash forged", Box::new(move |bad: &mut MemDevice| forge_copy(bad, 1 - n, &older.to_block(&mut Test::new(), &[1; 32])))),
+        ("the older superblock's binding unreadable", Box::new(move |bad: &mut MemDevice| forge(bad, 1 - n, |b| b[184 + 64 + 71] = 1))),
+        (
+            "the older superblock naming a newer copy",
+            Box::new(move |bad: &mut MemDevice| {
+                let mut ahead = binding_of(bad, 1 - n);
+                ahead.generation = binding_of(bad, n).generation + 1;
+                forge_binding(bad, 1 - n, &ahead);
+            }),
+        ),
+        ("the older copy zeroed", Box::new(move |bad: &mut MemDevice| bad.blocks[older_place] = [0; 4096])),
+    ];
+    for (what, damage) in damages {
+        let mut bad = d.clone_blocks();
+        damage(&mut bad);
+        let mut opened = unlock(bad.clone_blocks(), "bob", "b", &Derive::default()).unwrap();
+        assert!(!opened.check_user_slots().unwrap().is_clean(), "{what}: the damage is found before the repair");
+        let (fixed, commits) = rewrite(&bad);
+        assert!((1..=2).contains(&commits), "{what}: {commits} commits");
+        repaired_whole(&fixed, what);
+        // Written by this open: the newest copy is a new generation.
+        let (m, _) = newest(&fixed);
+        assert!(binding_of(&fixed, m as usize).generation > binding_of(&d, n).generation, "{what}");
+    }
+}
+
+#[test]
+fn a_repair_of_a_disk_with_no_slot_block_writes_nothing() {
+    let mut keyed = Sealed::create(MemDevice::new(512), Test::new(), 512, &[7; 32], ID, "key-file", &[1; 72]).unwrap();
+    let total = keyed.blocks();
+    format_encrypted(&mut keyed, total, ID).unwrap();
+    let mut v = Volume::mount(keyed).unwrap();
+    let before = disk_ref(&v);
+    assert_eq!(v.rewrite_user_slots().unwrap(), false);
+    assert_eq!(disk_ref(&v).blocks, before.blocks, "nothing written");
+    let mut plain = MemDevice::new(256);
+    taajfs::format_volume(&mut plain, 256).unwrap();
+    let mut v = Volume::mount(plain).unwrap();
+    assert_eq!(v.rewrite_user_slots().unwrap(), false);
+}
+
+#[test]
+fn a_repair_through_the_block_cache_reaches_the_slot_block() {
+    // The file service's stack: the cache over the sealed disk.
+    let d = three_users();
+    let (n, _) = newest(&d);
+    let older_place = usize::try_from(binding_of(&d, 1 - n as usize).place()).unwrap();
+    let mut bad = d.clone_blocks();
+    bad.blocks[older_place][7] ^= 1;
+    let sealed = unlock(bad, "ann", "a", &Derive::default()).unwrap();
+    let mut v = Volume::mount(taajfs::Cache::new(sealed, 64)).unwrap();
+    assert_eq!(v.rewrite_user_slots().unwrap(), true);
+    let mut cache = v.into_device();
+    let after = taajfs::BlockDevice::check_own_slots(&mut cache).expect("the cache passes the check on");
+    assert!(after.is_clean() && after.macs_checked, "{after:?}");
+    repaired_whole(&cache.into_device().into_inner(), "through the cache");
+}
+
+#[test]
+fn a_cut_at_any_write_of_a_slot_repair_leaves_a_disk_every_password_opens() {
+    let d = three_users();
+    let (n, _) = newest(&d);
+    let older_place = usize::try_from(binding_of(&d, 1 - n as usize).place()).unwrap();
+    let mut bad = d.clone_blocks();
+    bad.blocks[older_place][100] ^= 1;
+    // How many writes the repair takes.
+    let mut whole = bad.clone_blocks();
+    whole.writes_left = Some(usize::MAX);
+    let mut v = mounted(whole, "bob", "b");
+    v.rewrite_user_slots().unwrap();
+    let mut done = disk(v);
+    let total = usize::MAX - done.writes_left.take().unwrap();
+    assert!(total >= 3, "two superblocks and a copy at least: {total}");
+    let mut repaired = 0;
+    for allowed in 0..=total {
+        let mut cut = bad.clone_blocks();
+        cut.writes_left = Some(allowed);
+        let mut v = mounted(cut, "bob", "b");
+        let _ = v.rewrite_user_slots();
+        let mut cut = disk(v);
+        cut.writes_left = None;
+        for (name, password) in [("ann", "a"), ("bob", "b"), ("cat", "c")] {
+            let mut sealed = unlock(cut.clone_blocks(), name, password, &Derive::default()).unwrap_or_else(|e| panic!("cut after {allowed} of {total}: {name}: {e:?}"));
+            let report = taajfs::check::check(&mut sealed).unwrap();
+            assert!(report.problems.is_empty(), "cut after {allowed}: {:?}", report.problems);
+        }
+        if check_user_slots(&mut cut.clone_blocks(), &mut Test::new()).unwrap().is_clean() {
+            repaired += 1;
+            repaired_whole(&cut, &format!("cut after {allowed}"));
+        }
+    }
+    assert!(repaired >= 1, "the whole repair leaves it clean");
+}
