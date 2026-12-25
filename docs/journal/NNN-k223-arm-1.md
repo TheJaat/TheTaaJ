@@ -117,6 +117,9 @@ Every place on AArch64 that masks or unmasks interrupts, and every way into and 
     - `wake_v3` opens PMR (0xFF), then `setup_here` sets BPR1 and PMR_OFF.
     - The idle loop's first `enable_interrupts` opens both.
     - A CPU switched off and on again (K256) goes through the same path; its NMI timer is set again at its first tick.
+    - **Before `gic::init_here`** (added by k223-arm-2, from TheJat-WSL's review): a started CPU's ICC_SRE_EL1.SRE may still be clear on real hardware, and there an access to PMR is UNDEFINED or traps to EL2. QEMU and KVM set SRE from the start, so no boot here can show it.
+      - A CPU that loses the STARTING race (the boot CPU gave up on it) stops by `halt_unready`: `daifset #0xf` and `wfi`, never PMR. It was `halt_forever`, whose `disable_interrupts` writes PMR.
+      - A CPU that wins it sets SRE first (`pnmi::system_registers_here`), before its vectors and before anything that can mask by priority (a panic's console lock, a fault's report, `halt_forever`).
 11. **Before `decide`** (the boot CPU, from its first instruction to `gic::init`): PSTATE.I, with `pnmi::on()` false. `decide` runs with PSTATE.I set, so turning the scheme on changes nothing until the first `enable_interrupts`.
 12. **The NMI handlers themselves:**
     - The stop: EOI, then `halt_forever`.
