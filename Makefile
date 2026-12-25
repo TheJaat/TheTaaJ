@@ -5593,6 +5593,29 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake boot is not run"
 endif
 
+# Mesa 25.0.7 (ports/mesa, K230, mesa-1): OpenGL by Mesa's software
+# renderer, softpipe, behind OSMesa (drawing into a program's memory),
+# built static by Mesa's own Meson build with a cross file for TheTaaJ
+# - downloaded once into host-tools/ with Meson and Mako, each checked by
+# its SHA-256, and changed by ports/mesa/patches. Makes libOSMesa.a and
+# Mesa's libraries under it, and the first program, osmesa-test (a
+# triangle drawn and checked). mesa-host builds the same for this
+# machine and runs osmesa-test there: the picture TheTaaJ's must equal.
+# tools/build-mesa.sh says how. Not in run-disk or a boot test yet
+# (mesa-1's journal entry: what boot test it needs).
+.PHONY: mesa64 mesa-host
+MESA_X86_DIR  = $(BUILD_DIR)/mesa/x86_64
+MESA_HOST_DIR = $(BUILD_DIR)/mesa/host
+mesa64: cxx64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
+else
+	@echo "Clang or lld not found: no Mesa (sudo apt install clang lld)"
+endif
+
+mesa-host: host-llvm
+	@tools/build-mesa.sh host $(MESA_HOST_DIR)
+
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
 # (cmake-3): cmake finds and identifies clang++ by itself
 # (Platform/TheTaaJ-Clang-CXX.cmake), ninja - and then make, with CMake's

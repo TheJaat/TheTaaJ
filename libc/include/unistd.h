@@ -296,9 +296,10 @@ int dup2(int fd, int to);
 int pipe(int fds[2]);
 int pipe2(int fds[2], int flags);
 
-/* Writing out to the disk: every write already reaches the file
- * service before it returns, so these have nothing left to do. */
+/* Writing out to the disk: fsync waits until what was written to the
+ * file is on it; sync does so for every file this program has open. */
 int fsync(int fd);
+void sync(void);
 
 #ifdef __cplusplus
 }
