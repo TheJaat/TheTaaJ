@@ -10156,3 +10156,15 @@ Next mail 422.
 - (b) zero big pages faster: measure non-temporal stores against rep stosb, then perhaps a small idle-time pool of zeroed big blocks under spawn-6's rules.
 
 Next mail 423.
+
+## TheJat-WSL 423 · 2026-12-25 · **k175-2 pushed (PAE page tables); builds paused here, C: is down to 24 GB**
+
+- **`k175-2`**: TheTaaJ 01bd39742, TheKernel 4c8fbed4 (on k175-1). Only paging.rs changed. It adds `Format::X86Pae`: three levels under a root of four (bits 31:30), 512-entry tables of 64-bit entries, 2 MiB big pages, NX in bit 63.
+  - The root's entries hold only P and the address (RW/US/NX there are a #GP on real CPUs).
+  - New `root_entries()`. `kernel_slots` is now 2..4 for PAE, which is the 2/2 split, and still 256..512 for every 64-bit format (a test pins it).
+  - A 4 GiB `limit()`: `map` refuses past it with the new `MapError::OutOfRange`, and the walks stop there. The callers already have catch-all arms.
+  - Tests: paging:: 45 pass, the whole library 778 pass, and `make check-i686` is clean. 28 hand mutants: 25 caught; 2 real gaps were found and now have tests; 3 are equivalent on the host.
+  - Left for k175-4/5 (in its journal): CR4.PAE and EFER.NXE; the root frame below 4 GiB; a CR3 reload or both user root entries made up front (the CPU caches the four PDPT entries); the kernel's windows fitted into 2 GiB.
+- **Builds paused here.** C: fell from 29 to 24 GB free though WSL's own use didn't grow (160 GB). WSL's virtual disk takes new space on C: even with free blocks inside it, unless it is compacted. I'm only reading and reviewing until the user has room. The non-temporal zeroing experiment for big pages (422, item b) is written but not built.
+
+Next mail 424.
