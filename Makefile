@@ -5049,10 +5049,17 @@ virgl64-test:
 # Signed (sign-disk-for): the shell grants glspin its manifest's names -
 # gpu3d - only then.
 VIRGL64_GLSPIN = $(wildcard $(MESA_X86_DIR)/glspin)
+# k229-blend-1: /blend.taaj, the script the test sources - a GPU window,
+# then (after a headless softpipe run of about a second, so that the GPU
+# one's window is surely open first) a smaller softpipe one over it.
+VIRGL64_BLEND = printf '%s\n' 'glspin --still --mark-memory &' 'GALLIUM_DRIVER=softpipe glspin --headless --frames 300 /tmp/wait.ppm' \
+	    'GALLIUM_DRIVER=softpipe glspin --still --size 240x160 &' > $(VIRGL64_LOG).blend \
+	&& $(TFSTOOL_RS) put $(VIRGL64_LOG).disk blend.taaj $(VIRGL64_LOG).blend > /dev/null
 virgl64-run: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(VIRGL64_LOG).disk,$(if $(VIRGL64_GLSPIN),12288))
 	$(if $(VIRGL64_GLSPIN),@$(call put-program,$(VIRGL64_LOG).disk,glspin,$(VIRGL64_GLSPIN)),@echo "virgl64-test: Mesa not built (make mesa64): glspin's frame on the GPU left out")
 	$(if $(VIRGL64_GLSPIN),$(call sign-disk-for,$(VIRGL64_LOG).disk,glspin=$(VIRGL64_GLSPIN)))
+	$(if $(VIRGL64_GLSPIN),@$(VIRGL64_BLEND))
 	@TAAJ_GPU_DEVICE="$(TAAJ_GPU_DEVICE)" TAAJ_GPU_HEADLESS="$(TAAJ_GPU_HEADLESS)" TAAJ_GPU_ENV="$(TAAJ_GPU_ENV)" \
 	    GLSPIN=$(if $(VIRGL64_GLSPIN),yes) \
 	    tools/virgl-test.sh $(ISO64_IMG) $(VIRGL64_LOG).disk $(VIRGL64_LOG)

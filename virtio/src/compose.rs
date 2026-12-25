@@ -30,6 +30,7 @@
 //!   inside the screen (`place` clips both).
 
 use crate::gpu::{Rect, RECORD};
+use crate::blend::{Shade, SHADES_MAX};
 use crate::virgl::ccmd;
 
 /// The most shares the driver keeps at once: a window's worth for each
@@ -188,6 +189,11 @@ pub struct Boxes {
     pub src: [i32; 4],
 }
 
+/// The biggest scale a Blit is drawn at: a monitor's (gfx::SCALE_MAX, 3)
+/// times the magnifier's (gui's ZOOM_MAX, 3) - k229-blend-1 blits GPU
+/// windows into the magnifier's view too. (8 before.)
+pub const SCALE_LIMIT: u32 = 9;
+
 /// The most a side may be: what virgl's boxes and the display's
 /// coordinates both hold (gui's SIZE_MAX and the screens are far less).
 pub const SIDE_MAX: u32 = 1 << 15;
@@ -195,9 +201,14 @@ pub const SIDE_MAX: u32 = 1 << 15;
 /// Where a Blit record reads and writes: its source cut to the shared
 /// resource (`resource`, width and height), its destination to the
 /// screen (`screen`), each cut carried over to the other at the scale.
-/// The source rows reversed: a GL render target's first row is the
-/// picture's bottom (OpenGL's window coordinates), the screen's its top
-/// - so the box reads from the source's `height - src_y` upwards.
+/// The source box's y is the row the piece ENDS at, counted from the
+/// picture's top, and its height negative: it reads the picture's rows
+/// `src_y .. src_y + height`, upright on the screen. (compose-1 counted
+/// that y from the picture's bottom, `height - src_y`: the same row for
+/// a whole window, the only blit its test looked at, and for any other
+/// piece the rows `height - src_y - h ..` - a strip of the window
+/// redrawn under a printing terminal showed rows 28 too high:
+/// k229-blend-1's Bugs 5, measured on the screen.)
 ///
 /// And the destination's y counted from the screen's bottom: QEMU makes
 /// the screen's resource Y_0_TOP, and virglrenderer takes a BLIT's
@@ -208,7 +219,7 @@ pub const SIDE_MAX: u32 = 1 << 15;
 /// record is out of every range.
 pub fn place(p: &Place, resource: (u32, u32), screen: (u32, u32)) -> Option<Boxes> {
     let s = p.scale;
-    if !(1..=8).contains(&s) || [p.x, p.y, p.src_x, p.src_y, p.width, p.height].iter().any(|&v| v >= SIDE_MAX) {
+    if !(1..=SCALE_LIMIT).contains(&s) || [p.x, p.y, p.src_x, p.src_y, p.width, p.height].iter().any(|&v| v >= SIDE_MAX) {
         return None;
     }
     let (rw, rh) = resource;
@@ -225,7 +236,8 @@ pub fn place(p: &Place, resource: (u32, u32), screen: (u32, u32)) -> Option<Boxe
     }
     // (y + height * s <= sh: the cut above.)
     let dst = [p.x as i32, (sh - p.y - height * s) as i32, (width * s) as i32, (height * s) as i32];
-    let src = [p.src_x as i32, (rh - p.src_y) as i32, width as i32, -(height as i32)];
+    // (src_y + height <= rh: the cut above.)
+    let src = [p.src_x as i32, (p.src_y + height) as i32, width as i32, -(height as i32)];
     Some(Boxes { dst, src })
 }
 
@@ -309,15 +321,81 @@ pub struct Extra {
     pub present: Option<u32>,
     /// Records dropped for want of room.
     pub dropped: u32,
+    /// What is drawn over the blitted windows (k229-blend-1): shadows
+    /// and grips, drawn after every blit of the batch.
+    shades: [Shade; SHADES_MAX],
+    shade_count: usize,
+    /// Shades dropped for want of room.
+    pub shades_dropped: u32,
 }
 
 impl Default for Extra {
     fn default() -> Extra {
-        Extra { blits: [Place::default(); BLITS_MAX], blit_count: 0, shown: [Rect::default(); SHOWN_MAX], shown_count: 0, present: None, dropped: 0 }
+        Extra {
+            blits: [Place::default(); BLITS_MAX],
+            blit_count: 0,
+            shown: [Rect::default(); SHOWN_MAX],
+            shown_count: 0,
+            present: None,
+            dropped: 0,
+            shades: [Shade::default(); SHADES_MAX],
+            shade_count: 0,
+            shades_dropped: 0,
+        }
     }
 }
 
 impl Extra {
+    /// A shade (k229-blend-1), already cut to the screen.
+    pub fn shade(&mut self, shade: Shade) {
+        if self.shade_count == SHADES_MAX {
+            self.shades_dropped += 1;
+            return;
+        }
+        self.shades[self.shade_count] = shade;
+        self.shade_count += 1;
+    }
+
+    pub fn shades(&self) -> &[Shade] {
+        &self.shades[..self.shade_count]
+    }
+
+    /// Whether a message with `copies` rectangles of the CPU's picture
+    /// and `blits` Blits may join this batch (k229-blend-1). A batch
+    /// draws in three passes - every copy, then every blit, then every
+    /// shade - so a later message joined to an earlier one is drawn out
+    /// of its order:
+    /// - its copies under the earlier blits and shades: a GPU window's
+    ///   frame from before the system's lock screen drawn over the lock,
+    ///   whose whole-screen copy came in the next message;
+    /// - its blits under the earlier shades: a shadow drawn twice over
+    ///   the same place (two frames of a window under it in one batch).
+    ///
+    /// So such a message does not join; it starts the next batch.
+    pub fn joins(&self, copies: usize, blits: usize) -> bool {
+        (copies == 0 || (self.blit_count == 0 && self.shade_count == 0)) && (blits == 0 || self.shade_count == 0)
+    }
+
+    /// `other`, a later message's, joined to this batch (after `joins`
+    /// said it may): its blits, shown rectangles, shades and serial.
+    pub fn absorb(&mut self, other: &Extra) {
+        for &place in other.blits() {
+            self.blit(place);
+        }
+        for &r in other.shown() {
+            self.show(r);
+        }
+        for &shade in other.shades() {
+            self.shade(shade);
+        }
+        if let Some(serial) = other.present {
+            self.ask(serial);
+        }
+        self.dropped += other.dropped;
+        self.shades_dropped += other.shades_dropped;
+    }
+
+
     pub fn blit(&mut self, place: Place) {
         if self.blit_count == BLITS_MAX {
             self.dropped += 1;
@@ -366,7 +444,7 @@ impl Extra {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.blit_count == 0 && self.shown_count == 0 && self.present.is_none()
+        self.blit_count == 0 && self.shown_count == 0 && self.shade_count == 0 && self.present.is_none()
     }
 }
 
@@ -517,26 +595,35 @@ mod tests {
     #[test]
     fn a_place_is_cut_to_the_resource_and_the_screen_and_read_upwards() {
         // A 640x480 window's whole picture at (100, 50) of a 1024x768
-        // screen: its row 0 (the top) is the resource's row 479, and the
-        // box's y is counted from the screen's bottom (768 - 50 - 480).
+        // screen: the source box ends at its row 480, and the
+        // destination's y is counted from the screen's bottom
+        // (768 - 50 - 480).
         let p = Place { window: 1, x: 100, y: 50, src_x: 0, src_y: 0, width: 640, height: 480, scale: 1 };
         assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [100, 768 - 50 - 480, 640, 480], src: [0, 480, 640, -480] }));
-        // A piece: rows 10-19 of the window, columns 20-49.
+        // A piece: rows 10-19 of the window, columns 20-49 - the box
+        // ends at row 20 (Bugs 5 of k229-blend-1: not 480 - 10).
         let p = Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 1 };
-        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [120, 768 - 60 - 10, 30, 10], src: [20, 470, 30, -10] }));
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [120, 768 - 60 - 10, 30, 10], src: [20, 20, 30, -10] }));
+        // Two pieces of one window, one under the other: the rows each
+        // reads are its own, as many as it has, and meet.
+        let rows = |b: Boxes| (b.src[1] + b.src[3], b.src[1]);
+        let upper = place(&Place { src_y: 214, height: 40, ..p }, (640, 480), (1024, 768)).unwrap();
+        let lower = place(&Place { src_y: 254, height: 20, ..p }, (640, 480), (1024, 768)).unwrap();
+        assert_eq!((rows(upper), rows(lower)), ((214, 254), (254, 274)));
         // Past the resource (a window larger than its picture): cut.
         let p = Place { window: 1, x: 0, y: 0, src_x: 600, src_y: 400, width: 100, height: 100, scale: 1 };
-        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [0, 768 - 80, 40, 80], src: [600, 80, 40, -80] }));
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [0, 768 - 80, 40, 80], src: [600, 480, 40, -80] }));
         // Past the screen: cut, in whole source pixels at a scale.
         let p = Place { window: 1, x: 1000, y: 760, src_x: 0, src_y: 0, width: 100, height: 100, scale: 2 };
-        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [1000, 0, 24, 8], src: [0, 480, 12, -4] }));
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [1000, 0, 24, 8], src: [0, 4, 12, -4] }));
         // Nothing left, or out of range.
         assert_eq!(place(&Place { src_x: 640, ..p }, (640, 480), (1024, 768)), None);
         assert_eq!(place(&Place { x: 1024, scale: 1, ..p }, (640, 480), (1024, 768)), None);
         assert_eq!(place(&Place { scale: 0, ..p }, (640, 480), (1024, 768)), None);
-        // (At (0, 0), where nine times would fit: refused for the scale.)
-        assert!(place(&Place { scale: 8, x: 0, y: 0, ..p }, (640, 480), (1024, 768)).is_some());
-        assert_eq!(place(&Place { scale: 9, x: 0, y: 0, ..p }, (640, 480), (1024, 768)), None);
+        // (At (0, 0), where ten times would fit: refused for the scale.
+        // Nine is the most: a monitor's 3 times the magnifier's 3.)
+        assert!(place(&Place { scale: 9, x: 0, y: 0, ..p }, (640, 480), (1024, 768)).is_some());
+        assert_eq!(place(&Place { scale: 10, x: 0, y: 0, ..p }, (640, 480), (1024, 768)), None);
         assert_eq!(place(&Place { width: SIDE_MAX, ..p }, (640, 480), (1024, 768)), None);
         assert_eq!(place(&Place { src_y: u32::MAX, ..p }, (640, 480), (1024, 768)), None);
         assert_eq!(place(&p, (SIDE_MAX + 1, 480), (1024, 768)), None);
@@ -559,8 +646,10 @@ mod tests {
                                 let [dx, dy, dw, dh] = b.dst;
                                 assert!(dx >= 0 && dy >= 0 && dw > 0 && dh > 0 && dx + dw <= sw as i32 && dy + dh <= sh as i32, "{p:?} -> {b:?}");
                                 let [ax, ay, aw, ah] = b.src;
-                                // Read upwards: rows ay + ah .. ay.
+                                // The rows ay + ah .. ay: the record's
+                                // own, from its src_y.
                                 assert!(ah < 0 && ax >= 0 && aw > 0 && ax + aw <= rw as i32 && ay + ah >= 0 && ay <= rh as i32, "{p:?} -> {b:?}");
+                                assert_eq!(ay + ah, sy as i32, "{p:?} -> {b:?}");
                                 assert_eq!((dw, dh), (aw * scale as i32, -ah * scale as i32));
                                 // Counted from the bottom: the place's
                                 // top row is the box's last.
@@ -642,5 +731,44 @@ mod tests {
             let r = Rect { x: n * 100, y: 0, width: 10, height: 10 };
             assert!(extra.shown().iter().any(|s| s.covers(&r)), "rectangle {n} still shown");
         }
+    }
+
+    #[test]
+    fn shades_fit_and_copies_never_join_after_blits() {
+        let mut extra = Extra::default();
+        assert!(extra.joins(0, 0) && extra.joins(3, 2), "an empty batch takes anything");
+        extra.show(Rect { x: 0, y: 0, width: 1, height: 1 });
+        extra.ask(4);
+        assert!(extra.joins(3, 1), "shown rectangles and a serial do not draw over copies");
+        let mut blitted = Extra::default();
+        blitted.blit(Place::default());
+        assert!(!blitted.joins(1, 0), "a later copy would go under the blit");
+        assert!(blitted.joins(0, 5), "later blits after earlier ones: in order");
+        let shade = Shade { x: 1, y: 2, width: 3, height: 4, colour: 0x60000000 };
+        let mut only = Extra::default();
+        only.shade(shade);
+        assert!(!only.is_empty(), "a batch of shades alone is not empty");
+        extra.shade(shade);
+        assert!(!extra.joins(1, 0), "shades are drawn after the copies: a later copy may not join");
+        assert!(!extra.joins(0, 1), "nor a later blit: the earlier shade would be drawn over it");
+        assert!(extra.joins(0, 0), "a later message of shown rectangles or a serial joins");
+        for _ in 0..SHADES_MAX + 2 {
+            extra.shade(shade);
+        }
+        assert_eq!((extra.shades().len(), extra.shades_dropped), (SHADES_MAX, 3));
+        assert!(extra.shades().iter().all(|s| *s == shade));
+        // Joining keeps everything, the newer serial, the counts.
+        let mut later = Extra::default();
+        later.blit(Place { window: 9, ..Place::default() });
+        later.shade(Shade { colour: 1, ..shade });
+        later.ask(7);
+        blitted.absorb(&later);
+        assert_eq!(blitted.blits().len(), 2);
+        assert_eq!(blitted.blits()[1].window, 9);
+        assert_eq!(blitted.shades(), &[Shade { colour: 1, ..shade }]);
+        assert_eq!(blitted.present, Some(7));
+        let mut full = Extra::default();
+        full.absorb(&extra);
+        assert_eq!((full.shades().len(), full.shades_dropped), (SHADES_MAX, 3));
     }
 }

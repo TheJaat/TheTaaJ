@@ -102,6 +102,7 @@ mod three;
 use abi::{FramebufferInfo, PciDeviceInfo};
 use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
+use virtio::blend;
 use virtio::compose::{self, Extra};
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
@@ -1348,17 +1349,21 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     // What the first wait of a batch waits on (k229-virgl-1).
     let mut waiting: alloc::vec::Vec<Handle> = alloc::vec::Vec::new();
+    // A message that could not join the batch before it (k229-blend-1,
+    // `Extra::joins`): the start of the next.
+    let mut carried: Option<(Batch, alloc::boxed::Box<Extra>)> = None;
     loop {
-        let mut batch = Batch::default();
+        let (mut batch, mut extra) = carried.take().unwrap_or_default();
         // The GPU's part of the batch (k229-compose-1): blits, shown
-        // rectangles, the serial to answer.
-        let mut extra = Extra::default();
+        // rectangles, the serial to answer; and (k229-blend-1) the
+        // shades over the blits.
         let mut report = None;
         loop {
             let gathered = !batch.is_empty() || !extra.is_empty();
             // The first waited for; the rest only if already there - and
-            // none after a report, which closes what came before it.
-            if report.is_some() || (gathered && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
+            // none after a report, which closes what came before it, nor
+            // after a message that starts the next batch.
+            if report.is_some() || carried.is_some() || (gathered && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
             }
             // Programs' 3D requests (k229-virgl-1), between batches: the
@@ -1439,6 +1444,11 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                     }
                 }
                 Ok((n, got)) => {
+                    // This message's copies and GPU part, joined to the
+                    // batch after it is read - or, drawn out of order if
+                    // joined, carried to the next (k229-blend-1).
+                    let mut incoming = Batch::default();
+                    let mut more = alloc::boxed::Box::<Extra>::default();
                     // Only a Hello brings a handle (k229-1).
                     let mut handle = (got == 1).then_some(handles[0]);
                     let mut rects = message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE);
@@ -1495,7 +1505,7 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                             let second = rects.next().and_then(compose::fields);
                             if let (Some(first), Some(second)) = (compose::fields(one), second) {
                                 if let Some(place) = compose::blit_of(first, second) {
-                                    extra.blit(place);
+                                    more.blit(place);
                                 }
                             }
                             continue;
@@ -1505,12 +1515,20 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                 // Cut to the screen, as a Flush's.
                                 let (x, y) = (r.x.min(width), r.y.min(height));
                                 let (right, bottom) = (x.saturating_add(r.width).min(width), y.saturating_add(r.height).min(height));
-                                extra.show(Rect { x, y, width: right - x, height: bottom - y });
+                                more.show(Rect { x, y, width: right - x, height: bottom - y });
                             }
                             continue;
                         }
                         if field(0) == compose::MARK_PRESENT {
-                            extra.ask(field(1));
+                            more.ask(field(1));
+                            continue;
+                        }
+                        // What is laid over the blits (k229-blend-1): cut
+                        // to the screen.
+                        if field(0) == blend::MARK_SHADE {
+                            if let Some(shade) = compose::fields(one).and_then(blend::shade_of).and_then(|s| blend::cut(&s, (width, height))) {
+                                more.shade(shade);
+                            }
                             continue;
                         }
                         if field(0) == gpu::MARK_SHAPE {
@@ -1536,7 +1554,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                                 *monitor = Rect { x: f(0), y: f(1), width: f(2), height: f(3) };
                             }
                             batch = Batch::default();
-                            extra = Extra::default();
+                            *extra = Extra::default();
+                            incoming = Batch::default();
+                            *more = Extra::default();
                             match pieces.and_then(|(runs, room)| relayout(&mut gpu, runs, room, &monitors[..count])) {
                                 Some((w, h)) => {
                                     (width, height, stride) = (w, h, w * 4);
@@ -1560,10 +1580,18 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
                         }
                         let (x, y) = (field(0).min(width), field(1).min(height));
                         let (right, bottom) = (x.saturating_add(field(2)).min(width), y.saturating_add(field(3)).min(height));
-                        batch.add(Rect { x, y, width: right - x, height: bottom - y });
+                        incoming.add(Rect { x, y, width: right - x, height: bottom - y });
                     }
                     if let Some(stray) = handle {
                         let _ = taaj::close(stray);
+                    }
+                    if extra.joins(incoming.rects().len(), more.blits().len()) {
+                        for r in incoming.rects() {
+                            batch.add(*r);
+                        }
+                        extra.absorb(&more);
+                    } else {
+                        carried = Some((incoming, more));
                     }
                 }
                 Err(_) => {
@@ -1580,6 +1608,9 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             gpu.tell(extra.present.filter(|_| shown));
             if extra.dropped > 0 {
                 println!("[gpu] 3D: {} blits of a batch dropped (more than {})", extra.dropped, compose::BLITS_MAX);
+            }
+            if extra.shades_dropped > 0 {
+                println!("[gpu] 3D: {} shades of a batch dropped (more than {})", extra.shades_dropped, blend::SHADES_MAX);
             }
             if !shown {
                 println!("[gpu] a flush failed");

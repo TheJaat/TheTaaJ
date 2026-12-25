@@ -81,7 +81,7 @@ use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::animation::{self, Animations, Kind};
-use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::frames::{self, Outcome};
 use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
@@ -294,6 +294,11 @@ struct Screen {
     shows: Vec<virtio::gpu::Rect>,
     present: bool,
     serial: u32,
+    /// What is laid over the blitted pieces (k229-blend-1): the shadows
+    /// of the windows above and the grips, in the screen's pixels - and
+    /// how many a full message left out (said, not drawn).
+    shades: Vec<virtio::blend::Shade>,
+    shades_dropped: u64,
     /// The driver's records on the Hello's channel, for the server to
     /// read (Bound, Unbound, Presented), and whether the driver ended
     /// since the server last looked.
@@ -305,6 +310,15 @@ struct Screen {
     /// blits must cover again (k229-compose-1).
     arrow_at: Option<Rect>,
     arrow_touched: Vec<Rect>,
+}
+
+/// Where a part of the desktop is shown on the screen (k229-blend-1): the
+/// desktop's `desk` rectangle from `screen`'s corner on, each pixel a
+/// `scale` square - a monitor, or the magnifier's view.
+struct View {
+    desk: Rect,
+    screen: (i32, i32),
+    scale: u32,
 }
 
 /// The GPU's cursor plane (k229-1): the channel the driver answers on
@@ -357,10 +371,23 @@ impl Screen {
     fn flush(&mut self) -> Option<u32> {
         let gpu = self.gpu?;
         if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() {
+            self.shades.clear();
             return None;
         }
         let records = self.changed.rects().len() + 1 + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
-        let mut message = Vec::with_capacity(virtio::gpu::RECORD * records);
+        // The shades after them (k229-blend-1), as many as the message
+        // and the driver's batch hold: past that a shadow or a grip is
+        // missing over a GPU window for this frame - never the window's
+        // memory shown.
+        let room = (abi::MESSAGE_MAX as usize / virtio::gpu::RECORD).saturating_sub(records).min(virtio::blend::SHADES_MAX);
+        let shades = core::mem::take(&mut self.shades);
+        if shades.len() > room {
+            if self.shades_dropped == 0 {
+                println!("[display] {} shades over GPU windows in one frame: {} left out (no room)", shades.len(), shades.len() - room);
+            }
+            self.shades_dropped += (shades.len() - room) as u64;
+        }
+        let mut message = Vec::with_capacity(virtio::gpu::RECORD * (records + shades.len().min(room)));
         for r in self.changed.rects() {
             for field in [r.x, r.y, r.width, r.height] {
                 message.extend_from_slice(&field.to_le_bytes());
@@ -374,6 +401,11 @@ impl Screen {
         }
         for r in &self.shows {
             if let Some(record) = virtio::compose::show_record(*r) {
+                message.extend_from_slice(&record);
+            }
+        }
+        for shade in shades.iter().take(room) {
+            if let Some(record) = virtio::blend::shade_record(shade) {
                 message.extend_from_slice(&record);
             }
         }
@@ -427,18 +459,47 @@ impl Screen {
     /// The desktop's `piece` of window `window`, whose content's corner
     /// is at (`content_x`, `content_y`), drawn by the GPU: a Blit for
     /// each monitor that shows part of it, at that monitor's scale (as
-    /// `present` copies).
-    fn gpu_blit(&mut self, window: u32, content_x: i32, content_y: i32, piece: Rect) {
+    /// `present` copies) - and over it `over`, the shades of what lies
+    /// on that piece (k229-blend-1: its grip, the shadows of the windows
+    /// above it), in the desktop's pixels, cut to the piece.
+    fn gpu_blit(&mut self, window: u32, content_x: i32, content_y: i32, piece: Rect, over: &[gui::compose::Shade]) {
         let layout = self.layout;
-        for (m, (x, y, width, height)) in layout.parts((piece.x, piece.y, piece.width, piece.height)) {
-            let s = m.scale;
-            let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
-            let (src_x, src_y) = (x - content_x, y - content_y);
-            if to_x < 0 || to_y < 0 || src_x < 0 || src_y < 0 || width > 0xFFFF || height > 0xFFFF {
+        for m in layout.monitors() {
+            let (w, h) = m.desk_size();
+            let view = View { desk: Rect::new(m.desk_x as i32, 0, w, h), screen: (m.x as i32, m.y as i32), scale: m.scale };
+            self.gpu_place(window, (content_x, content_y), piece, over, &view);
+        }
+    }
+
+    /// `piece` of a window's content (its corner at `content`) and the
+    /// shades over it, drawn by the GPU where `view` shows that part of
+    /// the desktop: a monitor (`gpu_blit`), or the magnifier's view
+    /// (k229-blend-1).
+    fn gpu_place(&mut self, window: u32, content: (i32, i32), piece: Rect, over: &[gui::compose::Shade], view: &View) {
+        let part = piece.clip(&view.desk);
+        if part.is_empty() {
+            return;
+        }
+        let s = view.scale;
+        let to = |x: i32, y: i32| (view.screen.0 + (x - view.desk.x) * s as i32, view.screen.1 + (y - view.desk.y) * s as i32);
+        let (to_x, to_y) = to(part.x, part.y);
+        let (src_x, src_y) = (part.x - content.0, part.y - content.1);
+        if to_x < 0 || to_y < 0 || src_x < 0 || src_y < 0 || part.width > 0xFFFF || part.height > 0xFFFF {
+            return;
+        }
+        self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width: part.width, height: part.height, scale: s });
+        self.present = true;
+        let screen = Rect::new(0, 0, self.fb.width, self.fb.height);
+        for shade in over {
+            let on = shade.rect.clip(&part);
+            if on.is_empty() {
                 continue;
             }
-            self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width, height, scale: s });
-            self.present = true;
+            let (x, y) = to(on.x, on.y);
+            let r = Rect::new(x, y, on.width * s, on.height * s).clip(&screen);
+            if !r.is_empty() {
+                self.shades.push(virtio::blend::Shade { x: r.x as u32, y: r.y as u32, width: r.width, height: r.height, colour: shade.colour });
+            }
         }
     }
 
@@ -531,6 +592,7 @@ impl Screen {
                 // Its windows' GPU pixels went with it (k229-compose-1).
                 self.driver_ended = true;
                 (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
+                self.shades.clear();
                 let shown = self.plane() && self.plane_at.is_some();
                 self.plane = Plane::None;
                 (self.plane_shape, self.plane_at, self.plane_record) = (None, None, None);
@@ -2965,20 +3027,28 @@ impl Server {
     /// The magnifier's view (K127): the part of the desktop round the
     /// pointer, `zoom` times bigger, the whole screen - and the arrow on
     /// it.
-    fn present_zoomed(&mut self, mouse: &mut Mouse) {
-        // On the first monitor, from the desktop round the pointer
-        // (several monitors: K232).
-        let m = self.screen.layout.monitors()[0];
+    /// The magnifier's view (K127): on the first monitor (several
+    /// monitors: K232), the desktop round the pointer, each pixel the
+    /// monitor's scale times the zoom. None without a monitor.
+    fn zoom_view(&self) -> Option<View> {
+        let m = *self.screen.layout.monitors().first()?;
         let (desk_width, desk_height) = self.screen.desktop();
-        let zoom = self.zoom as i32;
+        let zoom = self.zoom.max(1) as i32;
         let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
         let (x, y) = self.pointer_at;
-        let left = (x - width / 2).clamp(0, desk_width as i32 - width);
-        let top = (y - height / 2).clamp(0, desk_height as i32 - height);
-        let scale = m.scale * self.zoom;
+        let left = (x - width / 2).clamp(0, (desk_width as i32 - width).max(0));
+        let top = (y - height / 2).clamp(0, (desk_height as i32 - height).max(0));
+        Some(View { desk: Rect::new(left, top, width as u32, height as u32), screen: (m.x as i32, m.y as i32), scale: m.scale * self.zoom.max(1) })
+    }
+
+    fn present_zoomed(&mut self, mouse: &mut Mouse) {
+        let Some(view) = self.zoom_view() else { return };
+        let (x, y) = self.pointer_at;
+        let (left, top) = (view.desk.x, view.desk.y);
+        let scale = view.scale;
         let back = self.back.image();
-        let (to_x, to_y) = (m.x as i32, m.y as i32);
-        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, to_x, to_y);
+        let (to_x, to_y) = view.screen;
+        self.screen.surface().copy_scaled_at(&back, view.desk, scale, to_x, to_y);
         let s = scale as i32;
         // The magnifier draws its own arrow, as big as the view: the
         // cursor plane's hidden meanwhile (k229-1).
@@ -3583,17 +3653,25 @@ impl Server {
     }
 
     /// The parts of window `id`'s content inside `area` the GPU draws
-    /// (k229-compose-1): none unless it is composed on the GPU, seen,
-    /// and the screen is drawn the ordinary way (not the magnifier, not
-    /// the system's own trusted screens, which no program's pixels may
-    /// reach); then its content less whatever is drawn over it - the
-    /// frames of the windows above, the menus, the notices,
-    /// the drag's label, the animations' outlines, and the arrow when
-    /// it is drawn into the screen (`gui::compose::visible`). None also
+    /// (k229-compose-1), each with what is laid over it (k229-blend-1):
+    /// none unless it is composed on the GPU, seen, and the screen shows
+    /// windows (not the system's own trusted screens - the lock among
+    /// them - which no program's pixels may reach, nor a screen gone
+    /// dark); the magnifier's view only when `magnified` asks
+    /// (`gpu_magnified`). Then its content less whatever is drawn over
+    /// it - the frames of the windows above, the menus, the notices,
+    /// the drag's label, the animations' outlines, and the arrow when it
+    /// is drawn into the screen (`gui::compose::visible`). None also
     /// when too many pieces would be needed: the CPU's picture stays
     /// there.
-    fn gpu_pieces(&self, id: Id, area: Rect) -> Option<Vec<Rect>> {
-        if self.zoom > 1 || self.trusted.active() || self.blanker.blank() || !self.screen.gpu_composes() {
+    ///
+    /// Over each piece (k229-blend-1): the window's own grip (K40) and
+    /// the shadows of the windows above it (K231; none in high
+    /// contrast, as the CPU draws none) - `gui::compose::shades`, laid
+    /// over the GPU's picture by the driver with blending. Before this
+    /// step the GPU's picture covered both.
+    fn gpu_pieces(&self, id: Id, area: Rect, magnified: bool) -> Option<Vec<(Rect, Vec<gui::compose::Shade>)>> {
+        if (self.zoom > 1) != magnified || self.trusted.active() || self.blanker.blank() || !self.screen.gpu_composes() {
             return None;
         }
         let client = self.clients.iter().flatten().find(|c| c.id == id)?;
@@ -3605,12 +3683,8 @@ impl Server {
         if inside.is_empty() {
             return Some(Vec::new());
         }
-        // Not its grip (K40): the grip's lines are drawn over the
-        // content, and left out the 12x12 corner would show the window's
-        // memory - stale once its frames stay on the GPU. The GPU's
-        // picture goes over the grip instead (the corner still resizes);
-        // drawing it over on the GPU is k229-blend-1's, with shadows.
-        let mut above: Vec<Rect> = self.desktop.stack().skip_while(|w| w.id != id).skip(1).filter(|w| !w.hidden()).map(|w| w.frame()).collect();
+        let higher = || self.desktop.stack().skip_while(|w| w.id != id).skip(1).filter(|w| !w.hidden());
+        let mut above: Vec<Rect> = higher().map(|w| w.frame()).collect();
         if self.desktop.menu_open() {
             above.push(self.desktop.menu_area());
         }
@@ -3627,22 +3701,66 @@ impl Server {
         if let Some(arrow) = self.screen.arrow_rect() {
             above.push(arrow);
         }
-        gui::compose::visible(inside, &above)
+        // The magnifier draws its own arrow into the screen, as big as
+        // its view makes it (`present_zoomed`): left out, as generously
+        // as the drawn arrow above.
+        if magnified {
+            let (x, y) = self.pointer_at;
+            above.push(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * gfx::SCALE_MAX, gfx::POINTER_HEIGHT as u32 * gfx::SCALE_MAX));
+        }
+        let pieces = gui::compose::visible(inside, &above)?;
+        let theme = &self.theme;
+        let colour = |x: i32, y: i32| gui::toolkit::grip_colour(theme, gui::desktop::GRIP as i32, x, y);
+        let shadows: Vec<Rect> = if self.contrast { Vec::new() } else { higher().map(|w| w.frame()).collect() };
+        let over = gui::compose::Over { grip: window.grip().map(|grip| (grip, &colour as &dyn Fn(i32, i32) -> Option<u32>)), shadows: &shadows };
+        Some(
+            pieces
+                .into_iter()
+                .map(|piece| {
+                    let mut shades = Vec::new();
+                    gui::compose::shades(piece, &over, &mut shades);
+                    (piece, shades)
+                })
+                .collect(),
+        )
     }
 
     /// The windows composed on the GPU in `area`, bottom to top, and the
-    /// parts of each the GPU draws.
-    fn gpu_windows(&self, area: Rect) -> Vec<(Id, Rect, Vec<Rect>)> {
+    /// parts of each the GPU draws, with their shades.
+    fn gpu_windows(&self, area: Rect) -> Vec<(Id, Rect, Vec<(Rect, Vec<gui::compose::Shade>)>)> {
+        self.gpu_windows_in(area, false)
+    }
+
+    fn gpu_windows_in(&self, area: Rect, magnified: bool) -> Vec<(Id, Rect, Vec<(Rect, Vec<gui::compose::Shade>)>)> {
         let mut out = Vec::new();
         if !self.screen.gpu_composes() || !self.clients.iter().flatten().any(|c| matches!(c.gpu, OnGpu::Yes { .. })) {
             return out;
         }
         for window in self.desktop.stack() {
-            if let Some(pieces) = self.gpu_pieces(window.id, area).filter(|p| !p.is_empty()) {
+            if let Some(pieces) = self.gpu_pieces(window.id, area, magnified).filter(|p| !p.is_empty()) {
                 out.push((window.id, window.content, pieces));
             }
         }
         out
+    }
+
+    /// The magnifier's view (K127) with the windows composed on the GPU
+    /// in it drawn by the GPU (k229-blend-1): `present_zoomed` copies the
+    /// CPU's picture of the desktop round the pointer, each pixel a
+    /// square - where a GPU window is, that is its stale memory - and
+    /// each visible piece of such a window in the view is then blitted at
+    /// the view's scale, its shades over it. The windows drawn, for their
+    /// frame answers.
+    fn gpu_magnified(&mut self) -> Vec<Id> {
+        let mut drawn = Vec::new();
+        let Some(view) = self.zoom_view() else { return drawn };
+        for (id, content, pieces) in self.gpu_windows_in(view.desk, true) {
+            for (piece, shades) in pieces {
+                self.screen.gpu_place(id, (content.x, content.y), piece, &shades, &view);
+            }
+            drawn.push(id);
+        }
+        drawn
     }
 
     /// A program's answer to `Event::Resize` (K40): its window is now
@@ -5182,47 +5300,26 @@ fn summary(took: &mut [u64]) -> String {
     format!("least {} us, median {} us, p99 {} us ({} frames)", at(0) / 1000, at(50) / 1000, at(99) / 1000, took.len())
 }
 
-/// How dark a shadow is where it is darkest, of 255 (K231): a hint of
-/// depth on dark and light themes alike, never hiding what is under it.
-const SHADOW_DARKEST: u32 = 96;
-/// How far the shadow's core sits right of and below the frame; it then
-/// fades over the rest of `SHADOW` - light from above left, as the
-/// title bar's highlight and the buttons' edges already assume.
-const SHADOW_OFFSET: i32 = 3;
-
 /// Draws a window's shadow (K231) - the display's own, not the
-/// toolkit's: programs draw no frames, so none draws a shadow: the frame's shape moved right and
-/// down by `SHADOW_OFFSET`, its edge fading to nothing at `SHADOW` from
-/// the frame - only outside the frame, which is drawn over it next. A
-/// mix towards black, each pixel by its distance from the core (the
-/// square of it, so no square root: the fade is a little faster than a
-/// blur's, and as smooth to the eye). Within `desktop::with_shadow`
-/// (the desktop damages that much on every change to the frame).
+/// toolkit's: programs draw no frames, so none draws a shadow. Its shape
+/// is `gui::compose::shadow_alpha`'s (the frame moved right and down,
+/// fading out at `SHADOW`), shared with the GPU's shades over a window
+/// composed there (k229-blend-1): a mix towards black, each pixel of
+/// its two bands by that. Within `desktop::with_shadow` (the desktop
+/// damages that much on every change to the frame).
 fn draw_shadow(surface: &mut Surface, frame: Rect, format: &Format, dx: i32, dy: i32) {
     let f = frame.offset(dx, dy);
-    let s = SHADOW as i32;
-    let fade = s - SHADOW_OFFSET;
-    let (right, bottom) = (f.x + f.width as i32, f.y + f.height as i32);
     let black = format.pixel(0, 0, 0);
-    // The core: the frame moved; its distance in x and in y.
-    let (core_x, core_y) = (f.x + SHADOW_OFFSET, f.y + SHADOW_OFFSET);
-    let away = |at: i32, start: i32, end: i32| if at < start { start - at } else if at >= end { at - end + 1 } else { 0 };
-    // Two bands, no pixel twice: right of the frame (the corner too),
-    // and under it.
-    let bands = [Rect::new(right, f.y, SHADOW, f.height + SHADOW), Rect::new(f.x, bottom, f.width, SHADOW)];
-    for band in bands {
+    for band in gui::compose::shadow_bands(f) {
         let band = band.clip(&surface.bounds());
         for y in band.y..band.y + band.height as i32 {
-            let ay = away(y, core_y, bottom + SHADOW_OFFSET);
             for x in band.x..band.x + band.width as i32 {
-                let ax = away(x, core_x, right + SHADOW_OFFSET);
-                let d2 = ax * ax + ay * ay;
-                if d2 >= fade * fade {
+                let alpha = gui::compose::shadow_alpha(f, x, y);
+                if alpha == 0 {
                     continue;
                 }
-                let alpha = SHADOW_DARKEST * (fade * fade - d2) as u32 / (fade * fade) as u32;
                 if let Some(under) = surface.get(x, y) {
-                    surface.put(x, y, format.mix(under, black, alpha as u8));
+                    surface.put(x, y, format.mix(under, black, alpha));
                 }
             }
         }
@@ -5393,7 +5490,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -5961,10 +6058,10 @@ fn main() -> i64 {
             for rect in damage.rects() {
                 let area = rect.clip(&server.desktop.screen());
                 let on_gpu = server.gpu_windows(area);
-                if on_gpu.iter().any(|(_, _, pieces)| pieces.as_slice() == [area]) {
+                if on_gpu.iter().any(|(_, _, pieces)| pieces.len() == 1 && pieces[0].0 == area) {
                     for (id, content, pieces) in on_gpu {
-                        for piece in pieces {
-                            server.screen.gpu_blit(id, content.x, content.y, piece);
+                        for (piece, over) in pieces {
+                            server.screen.gpu_blit(id, content.x, content.y, piece, &over);
                         }
                         blitted.push(id);
                     }
@@ -5978,6 +6075,9 @@ fn main() -> i64 {
                 // The magnifier (K127): the whole view again, as the
                 // pointer moves it.
                 server.present_zoomed(&mut mouse);
+                // Its GPU windows drawn by the GPU, at the view's scale
+                // (k229-blend-1): not their stale memory.
+                blitted.extend(server.gpu_magnified());
             } else if drawn || batch.moved {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
@@ -5987,8 +6087,8 @@ fn main() -> i64 {
             composed.extend(core::mem::take(&mut server.screen.arrow_touched));
             for area in composed {
                 for (id, content, pieces) in server.gpu_windows(area) {
-                    for piece in pieces {
-                        server.screen.gpu_blit(id, content.x, content.y, piece);
+                    for (piece, over) in pieces {
+                        server.screen.gpu_blit(id, content.x, content.y, piece, &over);
                     }
                     blitted.push(id);
                 }

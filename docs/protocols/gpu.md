@@ -122,7 +122,7 @@ Display to driver (k229-compose-1): window `window` shows no share any more (it 
 
 ## Blit (a reply)
 
-Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 9: a monitor's scale times the magnifier's, k229-blend-1) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -156,6 +156,17 @@ Display to driver (k229-compose-1, K229 step 6): when this batch is on the scree
 | 4 | serial | u32 |
 | 8 | unused | u32 |
 | 12 | unused2 | u32 |
+
+## Shade (a reply)
+
+Display to driver (k229-blend-1): lay one premultiplied colour `colour` (0xAARRGGBB: its red, green and blue already times its alpha - a shadow black with its alpha, a grip's line opaque) over the rectangle at (`place`'s low 16 bits, high 16 bits) of the screen's resource, `size` as Blit's: the screen's pixel becomes colour + pixel * (1 - alpha). Drawn in the compositor's context after every Blit of the batch - the shadows of windows above a GPU window and its grip, over its blitted picture - cut to the screen. At most 512 a batch. mark is 0xFFFFFFF5.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | mark | u32 |
+| 4 | place | u32 |
+| 8 | size | u32 |
+| 12 | colour | u32 |
 
 ## Bound (a reply)
 

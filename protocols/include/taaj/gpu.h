@@ -154,7 +154,7 @@ static inline size_t gpu_unbind_encode(unsigned char *out, size_t room, uint32_t
     return at;
 }
 
-/* Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing. Handles: none. Its length, or 0 if it does not fit. */
+/* Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 9: a monitor's scale times the magnifier's, k229-blend-1) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t gpu_blit_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t window, uint32_t x, uint32_t y, uint32_t src_x, uint32_t src_y, uint32_t size, uint32_t scale)
 {
     size_t at = 0;
@@ -203,6 +203,21 @@ static inline size_t gpu_present_encode(unsigned char *out, size_t room, uint32_
     if (!taaj_put_u32(out, room, &at, unused))
         return 0;
     if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-blend-1): lay one premultiplied colour `colour` (0xAARRGGBB: its red, green and blue already times its alpha - a shadow black with its alpha, a grip's line opaque) over the rectangle at (`place`'s low 16 bits, high 16 bits) of the screen's resource, `size` as Blit's: the screen's pixel becomes colour + pixel * (1 - alpha). Drawn in the compositor's context after every Blit of the batch - the shadows of windows above a GPU window and its grip, over its blitted picture - cut to the screen. At most 512 a batch. mark is 0xFFFFFFF5. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_shade_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t place, uint32_t size, uint32_t colour)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, place))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, size))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, colour))
         return 0;
     return at;
 }

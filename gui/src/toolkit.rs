@@ -221,13 +221,21 @@ pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32,
     let size = grip.width as i32;
     for y in 0..size {
         for x in 0..size {
-            let colour = match x + y - size {
-                9 | 5 | 1 => theme.title_unfocused,
-                8 | 4 | 0 => theme.border,
-                _ => continue,
-            };
-            surface.put(grip.x + x, grip.y + y, colour);
+            if let Some(colour) = grip_colour(theme, size, x, y) {
+                surface.put(grip.x + x, grip.y + y, colour);
+            }
         }
+    }
+}
+
+/// The colour of the grip's pixel (x, y) of a `size` square (K40), or
+/// None where it draws nothing: three pairs of diagonal lines. Also how
+/// the GPU draws it over a window composed there (k229-blend-1).
+pub fn grip_colour(theme: &Theme, size: i32, x: i32, y: i32) -> Option<u32> {
+    match x + y - size {
+        9 | 5 | 1 => Some(theme.title_unfocused),
+        8 | 4 | 0 => Some(theme.border),
+        _ => None,
     }
 }
 

@@ -153,6 +153,17 @@ pub struct Three {
     compositor: Option<u32>,
     screen_attached: Option<u32>,
     pub tell: Vec<Tell>,
+    /// What draws the shades over the blits (k229-blend-1,
+    /// virtio::blend): the compositor's vertex buffer (a resource of the
+    /// driver's own, attached to that context only), whether its
+    /// pipeline's objects are made, the screen's resource its surface
+    /// was made of, and whether shading is off for good (the buffer
+    /// could not be made).
+    vertices: Option<u32>,
+    pipeline_made: bool,
+    surface_of: Option<u32>,
+    surface_made: bool,
+    shading_off: bool,
 }
 
 /// How the driver sends one 3D command: `length` bytes at `command`
@@ -168,7 +179,7 @@ impl Three {
     /// device took the feature; then its 3D area is asked for (`device`'s
     /// DMA), and without it every Open is answered NO_3D.
     pub fn new(server: Handle, device: Handle, virgl: bool, capsets: u32) -> Three {
-        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new() };
+        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new(), vertices: None, pipeline_made: false, surface_of: None, surface_made: false, shading_off: false };
         if virgl {
             let pages = (AREA as u64).div_ceil(taaj::page_size());
             match taaj::device::dma(device, pages).and_then(|(memory, physical)| taaj::memory_map(memory, true).map(|at| (at, physical))) {
@@ -738,6 +749,9 @@ impl Three {
     /// at the next blit.
     pub fn screen_changed(&mut self) {
         self.screen_attached = None;
+        // Its surface too (k229-blend-1), even if the new resource has
+        // the old one's number: the old surface is of the old resource.
+        self.surface_of = None;
     }
 
     /// Whether any window is composed on the GPU now.
@@ -748,8 +762,10 @@ impl Three {
     /// The batch's blits (`extra`) into the screen's resource `screen`,
     /// `size` big in `format`: one stream in the compositor's context,
     /// each BLIT from a bound window's resource. A Blit for a window with
-    /// no share bound draws nothing. The number of blits sent; None if
-    /// the device refused the stream.
+    /// no share bound draws nothing. Then, in the same stream - so after
+    /// the blits, in the GL's order - the shades over them
+    /// (k229-blend-1: shadows and grips, `shade_words`). The number of
+    /// blits sent; None if the device refused the stream.
     pub fn compose(&mut self, device: &mut impl Device, extra: &Extra, screen: u32, size: (u32, u32), format: u32) -> Option<usize> {
         if extra.blits().is_empty() || !self.composing() {
             return Some(0);
@@ -770,10 +786,69 @@ impl Three {
         if count == 0 {
             return Some(0);
         }
+        if !extra.shades().is_empty() {
+            words += self.shade_words(device, compositor, words, screen, size, extra.shades()).unwrap_or(0);
+        }
         virgl::submit_3d(self.area(0, virgl::SUBMIT_HEADER), compositor, (words * 4) as u32, None)?;
         match self.send(device, 0, virgl::SUBMIT_HEADER + words * 4, virtio::gpu::HEADER) {
             Some(virtio::gpu::OK_NODATA) => Some(count),
             _ => None,
         }
+    }
+
+    /// The shades' words (k229-blend-1), written into the stream after
+    /// its first `from` words: the pipeline's objects the first time,
+    /// the screen's surface when the screen is new, then the draw
+    /// (`virtio::blend`). The vertex buffer is made the first time - a
+    /// 3D buffer of the driver's own, no guest memory behind it (the
+    /// vertices go in inline), attached to the compositor's context
+    /// alone. None (nothing written) if it cannot be: the shades are then
+    /// left out for good, said once - the windows are still blitted.
+    fn shade_words(&mut self, device: &mut impl Device, compositor: u32, from: usize, screen: u32, size: (u32, u32), shades: &[virtio::blend::Shade]) -> Option<usize> {
+        use virtio::blend;
+        if self.shading_off {
+            return None;
+        }
+        let vertices = match self.vertices {
+            Some(made) => made,
+            None => {
+                let id = self.next_resource;
+                let r = Resource3d { target: blend::TARGET_BUFFER, format: blend::FORMAT_R8, bind: blend::BIND_VERTEX_BUFFER, width: blend::VERTICES_SIZE, height: 1, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, flags: 0 };
+                if !self.ok(device, |out| virgl::create_3d(out, id, &r)) {
+                    println!("[gpu] 3D: the compositor's vertex buffer was refused: no shadows or grips over GPU windows");
+                    self.shading_off = true;
+                    return None;
+                }
+                self.next_resource += 1;
+                if !self.ok(device, |out| virgl::ctx_resource(out, true, compositor, id)) {
+                    let _ = self.ok(device, |out| virtio::gpu::unref(out, id));
+                    println!("[gpu] 3D: the compositor's vertex buffer could not be attached: no shadows or grips over GPU windows");
+                    self.shading_off = true;
+                    return None;
+                }
+                self.vertices = Some(id);
+                println!("[gpu] 3D: the compositor's vertex buffer made ({} bytes, resource {id:#x}): shadows and grips drawn over GPU windows", blend::VERTICES_SIZE);
+                id
+            }
+        };
+        let at = virgl::SUBMIT_HEADER + from * 4;
+        let room = (virgl::SUBMIT_MAX / 4).saturating_sub(from);
+        // SAFETY: the stream's part of the 3D area, past the blits'
+        // words, up to SUBMIT_MAX; 4-aligned as `submit`'s.
+        let out = unsafe { core::slice::from_raw_parts_mut(self.area.add(at).cast::<u32>(), room) };
+        let mut words = 0;
+        if !self.pipeline_made {
+            words += blend::pipeline(&mut out[words..])?;
+        }
+        if self.surface_of != Some(screen) {
+            words += blend::surface(&mut out[words..], screen, self.surface_made)?;
+        }
+        words += blend::draw(&mut out[words..], vertices, size, shades)?;
+        // Made once the stream goes (a refused stream leaves the context
+        // in error, and nothing more would draw anyway).
+        self.pipeline_made = true;
+        self.surface_of = Some(screen);
+        self.surface_made = true;
+        Some(words)
     }
 }

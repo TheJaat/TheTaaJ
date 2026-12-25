@@ -184,6 +184,11 @@ GLSL, every GL version to 4.5, the C API programs call.
   driver blits the texture into the screen on the host. glspin's frame
   went from about 6 ms (drawn, then copied back) to under 1 ms.
   `TAAJ_GLWINDOW_READBACK=1` keeps the copy, to compare.
+- **Built (k229-blend-1, journal NNN-k229-blend-1):** such a window
+  looks as one in memory does: the shadows of the windows above it and
+  its resize grip are drawn over it on the GPU (blended rectangles in
+  the driver's own context), the magnifier shows it at its scale, and
+  the system's screens (the lock's) cover it whole.
 - **venus** (Vulkan over virtio-gpu): the same, for Vulkan; newer, and
   what QEMU's and crosvm's GPU sharing is moving to.
 - **Real GPUs** (Intel, AMD): a driver per family, each the size of a
