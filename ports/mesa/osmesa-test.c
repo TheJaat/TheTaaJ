@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SIZE 64
 
@@ -64,6 +65,34 @@ static int fail(const char *what)
     return 1;
 }
 
+/* Microseconds on the monotonic clock: the timing line (mesa-2). */
+static long long now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* The frame: cleared, the triangle drawn, finished. */
+static void draw(void)
+{
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    /* GL's y is up: (8, 8) is near the picture's bottom left. */
+    glBegin(GL_TRIANGLES);
+    glColor3f(1.0f, 0.0f, 0.0f);
+    glVertex2f(8.0f, 8.0f);
+    glColor3f(0.0f, 1.0f, 0.0f);
+    glVertex2f(56.0f, 8.0f);
+    glColor3f(0.0f, 0.0f, 1.0f);
+    glVertex2f(32.0f, 56.0f);
+    glEnd();
+    glFinish();
+}
+
+/* Frames drawn again after the checks, to time one (the first frame
+ * also compiles the fixed function's shaders). */
+#define TIMED_FRAMES 50
+
 static int near(const unsigned char *p, int r, int g, int b)
 {
     return abs(p[0] - r) <= 24 && abs(p[1] - g) <= 24 && abs(p[2] - b) <= 24;
@@ -72,9 +101,11 @@ static int near(const unsigned char *p, int r, int g, int b)
 int main(int argc, char **argv)
 {
     static unsigned char picture[SIZE * SIZE * 4];
+    long long started = now_us();
     OSMesaContext context = OSMesaCreateContextExt(OSMESA_RGBA, 16, 0, 0, NULL);
     if (context == NULL)
         return fail("OSMesaCreateContextExt gave no context");
+    long long created = now_us();
     if (!OSMesaMakeCurrent(context, picture, GL_UNSIGNED_BYTE, SIZE, SIZE))
         return fail("OSMesaMakeCurrent refused the buffer");
     /* Rows from the top, as a picture file has them. */
@@ -87,25 +118,17 @@ int main(int argc, char **argv)
     if (strstr(renderer, "softpipe") == NULL)
         return fail("GL_RENDERER is not softpipe");
 
+    long long context_made = now_us();
     glViewport(0, 0, SIZE, SIZE);
     glClearColor(0.0f, 0.0f, 0.25f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     glOrtho(0.0, SIZE, 0.0, SIZE, -1.0, 1.0);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     glShadeModel(GL_SMOOTH);
-    /* GL's y is up: (8, 8) is near the picture's bottom left. */
-    glBegin(GL_TRIANGLES);
-    glColor3f(1.0f, 0.0f, 0.0f);
-    glVertex2f(8.0f, 8.0f);
-    glColor3f(0.0f, 1.0f, 0.0f);
-    glVertex2f(56.0f, 8.0f);
-    glColor3f(0.0f, 0.0f, 1.0f);
-    glVertex2f(32.0f, 56.0f);
-    glEnd();
-    glFinish();
+    draw();
+    long long first_drawn = now_us();
     if (glGetError() != GL_NO_ERROR)
         return fail("glGetError says an error");
 
@@ -142,9 +165,30 @@ int main(int argc, char **argv)
     uint64_t hash = fnv1a(picture, sizeof picture);
     printf("[osmesa-test] %s, %s: %dx%d, %d pixels of the triangle, hash %016llx\n", renderer, version, SIZE,
            SIZE, drawn, (unsigned long long)hash);
-    OSMesaDestroyContext(context);
     if (hash != EXPECTED_HASH)
         return fail("the picture differs from Mesa's on the host");
+    /* How long it took, to compare with the same Mesa on Linux: not
+     * checked (a slow machine is not a failure), only said. */
+    long long timed = now_us();
+    for (int i = 0; i < TIMED_FRAMES; i++)
+        draw();
+    long long done = now_us();
+    if (fnv1a(picture, sizeof picture) != hash)
+        return fail("a frame drawn again differs from the first");
+    /* A second context: the first paid for what happens once in a
+     * process (its pages touched for the first time, Mesa's one-time
+     * set-up); this one is what a context itself costs. */
+    long long second_started = now_us();
+    OSMesaContext second = OSMesaCreateContextExt(OSMESA_RGBA, 16, 0, 0, NULL);
+    if (second == NULL)
+        return fail("a second OSMesaCreateContextExt gave no context");
+    long long second_made = now_us();
+    OSMesaDestroyContext(second);
+    printf("[osmesa-test] times: context %lld us (created %lld, a second created %lld), first frame %lld us, a frame %lld us "
+           "(%d drawn)\n",
+           context_made - started, created - started, second_made - second_started, first_drawn - context_made,
+           (done - timed) / TIMED_FRAMES, TIMED_FRAMES);
+    OSMesaDestroyContext(context);
     printf("[osmesa-test] ok\n");
     return 0;
 }

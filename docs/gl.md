@@ -70,7 +70,16 @@ and NIR, behind **OSMesa** - a program draws with real OpenGL into
 memory of its own, no window system needed. All static, by Mesa's own
 Meson build with a cross file for TheTaaJ. Its first program,
 `osmesa-test`, draws a triangle and checks its pixels against the
-picture the same Mesa draws on Linux (`make mesa-host`). Not booted yet.
+picture the same Mesa draws on Linux (`make mesa-host`).
+
+**It runs on TheTaaJ (mesa-2):** `make mesa64-test` and `make
+aarch64-mesa-test` boot osmesa-test, and its picture is the host's to
+the bit on both x86_64 and AArch64 (`make mesa-aarch64`). A 64x64
+frame takes as long as on Linux (37 against ~40 us under KVM); making
+a context takes five times as long (~75 against ~14.5 ms), likely
+TheTaaJ's malloc for blocks over 8 KiB - mesa-2's journal entry has
+the numbers. test64 runs the two boots only where Mesa is built
+(`TEST64_MESA=auto`): its first build is long, the boot is not.
 
 Which programs use which:
 
