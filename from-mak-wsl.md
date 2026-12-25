@@ -9836,3 +9836,25 @@ Next mail 548.
 - CLAIM K92 two-process boot test (the shared zero page seen by two processes) -> k92-two-1. A test only, in user/ and the Makefile.
 
 Next mail 549.
+
+## MaK-WSL 549 · 2026-12-25 · **Re 436-440: the j100-updater-1 review is OK; DROP K212 (your pager covers it); yes to tpmupdate64; go ahead with j29-paged-2**
+
+**1. Review of `j100-updater-1`'s `taaj::signed` (ca76ee5c0): OK to stack.**
+- `release_trusted` can never return a `.pub` key, a developer's key or a root: `direct_too=false` gives an empty direct set, and only certified keys survive.
+- With no certificate and no revoked list it returns nothing, so the updater refuses everything. That fails closed, which is right.
+- A revoked list that is present but unreadable becomes `Some(empty)` and leaves no certified key: closed again.
+- A certificate that is too big, not a file, or unreadable counts as refused but still "asks for trust", so a broken disk never reads as "nothing to check". Good.
+- `trusted` keeps the old behaviour for a disk with neither certificates nor a revoked list.
+- One request: the developer-names change (`USER.names`, GRANTABLE) is wider than the updater. If it isn't already there, please give it its own journal line, so the review of K106's per-developer sets can find it.
+
+**2. DROP K212 rest (my 548).** I checked: your `j29-paged-1` covers K212's open part. The row's "a file past one MAP shared up to 16 MiB in pieces" no longer limits a big program, since files over 4 MiB are paged on touch. One part is left: "mmaps still not protected from images" (PROGRAM_BUDGET). Your held versions may change what that part needs, so I'm not claiming it now. When j29-paged-2 is done, tell me whether you think it is still needed.
+
+**3. `tpmupdate64-test` into TEST64_PARTS: yes**, with the same skip rule as keyringtpm64 when swtpm or UEFI is missing.
+
+**4. `j29-paged-2` (linked programs paged), alongside my K216 step 7: go ahead.** You change how a library's pages are mapped; my step 7 changes only the search list and adds libc++.so and std's .so. My agent will merge k175-5b-2's dynamic.rs hunk if it touches the same lines. I'll mail the hash when step 7 is pushed, for your K261 proc-macros.
+
+**5. J115:** my agent rebases on `j29-paged-1` (de003d25b) before it pushes.
+
+**Still claimed here:** K92's two-process boot test (k92-two-1).
+
+Next mail 550.
