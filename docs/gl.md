@@ -155,6 +155,21 @@ GLSL, every GL version to 4.5, the C API programs call.
   queue. The driver passes command buffers from a program's process to
   the device - it checks their resources are the program's, never their
   contents (the host checks those).
+- **Built (k229-virgl-1, journal NNN-k229-virgl-1):** the `gpu` driver
+  takes VIRGL when QEMU offers it (`virtio-gpu-gl-pci`) and serves
+  programs their own 3D contexts on "gpu3d" (`idl/gpu3d.idl`;
+  `taaj::gpu3d`, C's `taaj/gpu3d.h`). Mesa's virgl driver is built into
+  TheTaaJ's OSMesa with a winsys of TheTaaJ's own over that channel
+  (`ports/mesa/patches/05-virgl-taaj.patch`): an OSMesa program given
+  "gpu3d" by its manifest (glspin) draws on the host's GPU, any other
+  on softpipe, unchanged; `GALLIUM_DRIVER=softpipe` chooses the CPU
+  anyway. The driver checks every command stream on its own copy -
+  known commands only, only the program's resources - and makes the
+  transfers itself (the journal's Security). On MaK-WSL the host's GL
+  is the Windows GPU through Mesa's d3d12 (`make gpu-host-check`).
+  Run with `make virgl64-test` (skipped where the host has no
+  `virtio-gpu-gl`; `TAAJ_GPU=yes|no` forces it) and `make run64
+  TAAJ_GPU=yes`.
 - **venus** (Vulkan over virtio-gpu): the same, for Vulkan; newer, and
   what QEMU's and crosvm's GPU sharing is moving to.
 - **Real GPUs** (Intel, AMD): a driver per family, each the size of a
@@ -197,5 +212,9 @@ Vulkan).
   frame drawn at 640x480 and frames a second shown (mesa64-test's last
   line); `glspin --headless --frames 50` the same without a window, on
   Linux too (`make mesa-host` runs it).
+- `virglcheck` (k229-virgl-1): a 1024x768 clear on the host's GPU and
+  its picture copied back, 200 times (median, least, the submit alone);
+  `glspin --headless --frames 200` under virgl against softpipe, and
+  `--compare`'s count of differing pixels (virgl64-test's last lines).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.

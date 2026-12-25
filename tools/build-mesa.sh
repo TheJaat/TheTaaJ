@@ -281,9 +281,20 @@ fi
 # is the next step), no Vulkan, no LLVM (llvmpipe needs it at run time;
 # it waits for the LLVM port's JIT), no shader cache on disk, no zlib
 # or zstd (the cache's compression), no expat (drirc files).
+# virgl too on TheTaaJ (K229, k229-virgl-1): Mesa's driver for the
+# host's GPU through virtio-gpu, over the GPU driver's gpu3d channel
+# (ports/mesa/patches/05-virgl-taaj.patch, its winsys). osmesa_target.c
+# chooses it at run time when the machine's GPU offers 3D, softpipe
+# otherwise. Not on the host: its build is the reference picture's,
+# softpipe's alone.
+if [ "$ARCH" = host ]; then
+    DRIVERS=softpipe
+else
+    DRIVERS=softpipe,virgl
+fi
 OPTIONS="$MACHINE --buildtype=release --default-library=static
     -Db_staticpic=false -Db_ndebug=true
-    -Dplatforms= -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dosmesa=true
+    -Dplatforms= -Dgallium-drivers=$DRIVERS -Dvulkan-drivers= -Dosmesa=true
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dglvnd=disabled
     -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Dshared-glapi=disabled
     -Dllvm=disabled -Dshader-cache=disabled -Dzlib=disabled -Dzstd=disabled

@@ -52,8 +52,10 @@ pub const OK_EDID: u32 = 0x1104;
 /// VIRTIO_GPU_F_EDID: the device answers GET_EDID.
 pub const FEATURE_EDID: u64 = 1 << 1;
 /// The features the driver asks for (`modern::start`'s `wanted`): the
-/// EDID only. VIRGL (bit 0) and the rest are 3D and blobs, not used.
-pub const WANTED: u64 = FEATURE_EDID;
+/// EDID, and VIRGL (bit 0, k229-virgl-1: programs' 3D contexts, the
+/// `virgl` module) - each taken only where offered. Blobs and context
+/// types (venus) are not used.
+pub const WANTED: u64 = FEATURE_EDID | crate::virgl::FEATURE_VIRGL;
 
 /// The most an EDID answer holds, and the answer's size: the header,
 /// the blob's size (u32), padding (u32), then 1024 bytes.

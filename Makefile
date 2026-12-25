@@ -1043,6 +1043,8 @@ DISK_PROGRAMS += heapswap
 DISK_PROGRAMS += keyring keycheck keyescape settingsescape holdcheck mkvol
 # The window step of the escape fuzzer (K248, displayescape-1).
 DISK_PROGRAMS += displayescape
+# The GPU's 3D contexts checked from a program (K229, k229-virgl-1).
+DISK_PROGRAMS += virglcheck
 # K248's race step (raceescape-1): a wait's list and a dying thread's robust list rewritten while the kernel reads them.
 DISK_PROGRAMS += raceescape
 # K106: signed programs, checked from a program.
@@ -1533,7 +1535,11 @@ crypto-c-host: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 # would refuse stops the build, not the boot (user/build.rs did this
 # until buildrs-1).
 .PHONY: user-files-check
+# build/ made first (k229-virgl-1): on a tree whose build/ was deleted,
+# `make -j4 user64 iso64 cxx64` ran this before anything had made it, and
+# the shell could not open the log ("Directory nonexistent").
 user-files-check:
+	@mkdir -p $(BUILD_DIR)
 	@cd servicefile && cargo test --release -q --test user_files > /dev/null 2> $(CURDIR)/$(BUILD_DIR)/user-files-check.log \
 	    || { cat $(CURDIR)/$(BUILD_DIR)/user-files-check.log; cd servicefile && cargo test --release -q --test user_files; exit 1; }
 
@@ -1786,8 +1792,52 @@ RUN_MEMORY ?= 512M
 # and read by the test scripts) sets it too.
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
+# The host's GPU for the guest (K229, k229-virgl-1, step 0): virtio-gpu's
+# 3D device (virtio-gpu-gl-pci), whose commands QEMU's virglrenderer
+# runs on the host's OpenGL. QEMU needs a display that has OpenGL for
+# it: egl-headless (the tests: no window) renders through a DRM render
+# node, /dev/dri/renderD*; gtk,gl=on (make run64) through the desktop's.
+#   TAAJ_GPU=auto  (the default) the GPU boots (virgl64-test) run where
+#                  a render node can be opened and QEMU has the device;
+#                  elsewhere they are skipped, and say so. make run64
+#                  stays as it was: its window has no OpenGL to ask for.
+#   TAAJ_GPU=yes   they run, and fail if the host cannot; make run64
+#                  gives the guest the 3D device, in a window with GL.
+#   TAAJ_GPU=no    never.
+# Which GL draws on the host: on WSL2 (/dev/dxg), Mesa's d3d12 driver -
+# the Windows GPU - not llvmpipe, Mesa's choice for a render node that
+# belongs to no GPU driver (WSL2's is vgem's, a dummy: `sudo modprobe
+# vgem` once a boot makes it). TAAJ_GPU_DRIVER=llvmpipe draws on the
+# CPU anyway. TAAJ_GPU_ADAPTER picks the Windows GPU by a piece of its
+# name (`make virgl64-test TAAJ_GPU_ADAPTER=NVIDIA`): d3d12 takes
+# Windows' first, often the integrated one. The journal of k229-virgl-1
+# measured both (docs/gl.md).
+TAAJ_GPU ?= auto
+TAAJ_GPU_NODE = $(shell for node in /dev/dri/renderD*; do [ -r "$$node" ] && [ -w "$$node" ] && { echo "$$node"; break; }; done)
+TAAJ_GPU_QEMU = $(shell qemu-system-x86_64 -device help 2>/dev/null | grep -q '"virtio-gpu-gl-pci"' && echo yes)
+TAAJ_GPU_ON = $(if $(filter yes,$(TAAJ_GPU)),yes,$(if $(filter auto,$(TAAJ_GPU)),$(if $(TAAJ_GPU_NODE),$(TAAJ_GPU_QEMU))))
+TAAJ_GPU_DRIVER ?= $(if $(wildcard /dev/dxg),d3d12)
+TAAJ_GPU_ADAPTER ?=
+TAAJ_GPU_ENV = $(if $(TAAJ_GPU_DRIVER),GALLIUM_DRIVER=$(TAAJ_GPU_DRIVER)) $(if $(TAAJ_GPU_ADAPTER),MESA_D3D12_DEFAULT_ADAPTER_NAME=$(TAAJ_GPU_ADAPTER))
+# The device alone (-vga none: the guest's screen is the GPU's, as in
+# screen-test's virtio boot), and the tests' display.
+TAAJ_GPU_DEVICE = -vga none -device virtio-gpu-gl-pci
+TAAJ_GPU_HEADLESS = -display egl-headless$(if $(TAAJ_GPU_NODE),$(screen_comma)rendernode=$(TAAJ_GPU_NODE))
+# make run64 TAAJ_GPU=yes: the window QEMU draws the guest's screen in
+# with GL (WSLg's d3d12 here). RUN_GPU_DISPLAY=egl-headless for none.
+RUN_GPU_DISPLAY ?= gtk,gl=on
+RUN_GPU_ARGS = $(if $(filter yes,$(TAAJ_GPU)),$(TAAJ_GPU_DEVICE) -display $(RUN_GPU_DISPLAY))
+RUN_GPU_ENV = $(if $(filter yes,$(TAAJ_GPU)),$(TAAJ_GPU_ENV))
+
 run64: run-iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
+	$(RUN_GPU_ENV) qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(RUN64_CD) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(RUN_GPU_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
+
+# What the host gives TAAJ_GPU, without a guest (k229-virgl-1, step 0):
+# QEMU started with the 3D device and egl-headless, and which GL it
+# loaded - d3d12 with the Windows GPU's driver, or llvmpipe.
+.PHONY: gpu-host-check
+gpu-host-check:
+	@TAAJ_GPU_NODE="$(TAAJ_GPU_NODE)" TAAJ_GPU_QEMU="$(TAAJ_GPU_QEMU)" TAAJ_GPU_ENV="$(TAAJ_GPU_ENV)" sh tools/gpu-host-check.sh
 
 run64-uefi: run-iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)
@@ -4981,6 +5031,32 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(DESKBENCH64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/deskbench-test.sh $(ISO64_IMG) $(DESKBENCH64_LOG).disk $(DESKBENCH64_LOG)
 	@echo "deskbench64-test passed"
+
+# Programs' 3D contexts on the host's GPU (K229, k229-virgl-1):
+# virglcheck on a virtio GPU with VIRGL (tools/virgl-test.sh). Only with
+# TAAJ_GPU (above): where the host cannot give the device - no render
+# node, a QEMU without it, TAAJ_GPU=no - it is skipped and says so, and
+# passes; TAAJ_GPU=yes makes it run, and fail if the host cannot.
+VIRGL64_LOG = $(BUILD_DIR)/virgl64.log
+.PHONY: virgl64-test virgl64-run
+# (Decided when it runs, not when the Makefile is read: TAAJ_GPU_ON asks
+# QEMU, and every other make would pay for it.)
+virgl64-test:
+	@$(if $(TAAJ_GPU_ON),$(MAKE) --no-print-directory virgl64-run,echo "virgl64-test skipped: the host gives no virtio-gpu-gl (TAAJ_GPU=$(TAAJ_GPU); render node: $(or $(TAAJ_GPU_NODE),none); QEMU's device: $(or $(TAAJ_GPU_QEMU),no)) - make gpu-host-check says why")
+# Mesa's virgl (glspin's frame on the GPU against softpipe's) only when
+# Mesa is built already (make mesa64), as run-disk: its first build is
+# long. Then a 48 MiB disk, glspin being 13 MB.
+# Signed (sign-disk-for): the shell grants glspin its manifest's names -
+# gpu3d - only then.
+VIRGL64_GLSPIN = $(wildcard $(MESA_X86_DIR)/glspin)
+virgl64-run: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(VIRGL64_LOG).disk,$(if $(VIRGL64_GLSPIN),12288))
+	$(if $(VIRGL64_GLSPIN),@$(call put-program,$(VIRGL64_LOG).disk,glspin,$(VIRGL64_GLSPIN)),@echo "virgl64-test: Mesa not built (make mesa64): glspin's frame on the GPU left out")
+	$(if $(VIRGL64_GLSPIN),$(call sign-disk-for,$(VIRGL64_LOG).disk,glspin=$(VIRGL64_GLSPIN)))
+	@TAAJ_GPU_DEVICE="$(TAAJ_GPU_DEVICE)" TAAJ_GPU_HEADLESS="$(TAAJ_GPU_HEADLESS)" TAAJ_GPU_ENV="$(TAAJ_GPU_ENV)" \
+	    GLSPIN=$(if $(VIRGL64_GLSPIN),yes) \
+	    tools/virgl-test.sh $(ISO64_IMG) $(VIRGL64_LOG).disk $(VIRGL64_LOG)
+	@echo "virgl64-test passed"
 
 # The composition benchmark (k229-measure-1, K229's step 2): the display
 # composes at 1024x768, 1920x1080 and 2560x1440 on QEMU's VGA

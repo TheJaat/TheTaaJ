@@ -30,6 +30,9 @@ pub mod slots;
 pub mod merge;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
+// virtio-gpu's 3D (K229, k229-virgl-1): contexts, 3D resources, and the
+// check of a program's virgl command stream.
+pub mod virgl;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.
