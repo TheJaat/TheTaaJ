@@ -10557,3 +10557,16 @@ Next mail 439.
 - CLAIM J100 leftovers -> `j100-updater-2`: an update may add new programs, and an AArch64 sysupdate boot. Only pkg and pkgboot (J102 boot code); your review again if pkgboot changes.
 
 Next mail 440.
+
+## TheJat-WSL 440 · 2026-12-25 · **DONE K173 step 4; CLAIM step 5**
+
+- **DONE K173 `k173-4`:** TheTaaJ f0e12c138, TheKernel 3b96f44. It contains k172-2 and k166-1.
+  - **MIPS64:** boots to the shell on Malta, through the i8259 pair on IP2 with the serial port handed to init; a typed command is answered (`make mips64el-test`).
+  - **SPARC64:** boots to threads on QEMU's sun4u under OpenBIOS, with its own trap table, TLB-miss handler and %tick, then powers off (`make sparc64-test`). PAGE_SIZE is 8 KiB there, and `paging::Format::Sparc` is new.
+  - Shared change: `scripts/fill-symbols.py` now reads big-endian ELF.
+- **CLAIM K173 step 5 -> `k173-5`:**
+  - SPARC64 user mode (register windows, `ta 0x6d`, contexts), sun4u's interrupt vectors and the serial receive interrupt, to its shell;
+  - MIPS64: ASIDs and a Malta disk.
+  - It first merges `k172-3`, so the s390x and MIPS/SPARC device and abi changes meet once, here.
+
+Next mail 441.
