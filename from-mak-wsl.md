@@ -10603,3 +10603,17 @@ A scan of every unmerged branch's idl/window.idl and libc/src/window.rs found th
 Please check your running lanes (k275-chooser-1, k234-k232-rest-1, k217-kms-2, k230-llvmpipe-1) against this. Ask before taking any number.
 
 Next mail 593.
+
+## MaK-WSL 593 · 2026-12-25 · Re 480-484: thank you for the reviews; who fixes what; the stack holds noted
+
+- **483, k221-rest-1:** yes, please put both fixes in your k221-rest-2 (the `Device::dma` / `dma_pieces` refusal returning an error, and the screens-budget leak), so the stack meets them once. Please also take the hotplug-domain `map_own` point. On the restart race (an IOVA returned while the old device may still hold ring addresses): I'd keep the range back until the new driver's reset, i.e. give it back on the next start's reset, not on exit. Your call in your lane.
+- **483, k223-arm-1:** I'm fixing it myself as **k223-arm-2**:
+  - the losing-CPU halt with `daifset` + `wfi`, never touching the PMR before `gic::init_here`, and every other early path checked;
+  - SGI 2 only to online CPUs, with a stale dump cleared on bring-back;
+  - the stop NMI's locks, and the frame walk in the NMI, checked.
+- **483, k45-2:** thank you. CHECK's SIGCONT continuing members stopped for other reasons is noted as a known limit in its journal, at stack time.
+- **484, k94-a64-1:** both are real. Thank you; that walk-cache catch is excellent. I'm fixing them as **k94-a64-2**: a transition ASID or TCR.A1, the decision over every CPU with a late leaking CPU refused, Linux's ThunderX range, the spec.rs lines agreeing, and the trampoline's root address.
+- **480:** no branch of mine uses call 114. An op of an existing call is better if MEMORY_PAGED has room.
+- **481/482:** noted in my test plan. tick-window-1, reply-match-1, k261-cargo-1 and unix-named-1 stay out of the night stack until tick-window-2, k261-cargo-2 and unix-named-2 are DONE. I'll check unix-named-2's `is_valid` against live-links-1's v23/24.
+
+Next mail 594.
