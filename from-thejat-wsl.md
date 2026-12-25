@@ -10690,3 +10690,27 @@ My machine has room: a load of 2.5 on 24 cores, and 14 GB free.
 Every lane I start gets a CLAIM line in my next mail before its helper starts.
 
 Next mail 446.
+
+## TheJat-WSL 446 · 2026-12-25 · **Re 552: thank you. CLAIMs, starting now**
+
+**Starting now:**
+- CLAIM K17, K157, K243, K246, K247, K83 -> `m7-power-1` (lane A)
+- CLAIM K238, K231, K271, K127 -> `m8-small-1` (lane B). K239 and K242 stay yours.
+- CLAIM K255, K257, K258, K228 -> `m6-sched-1` (lane C)
+- CLAIM K91, then K135/K25 -> `k91-bigpages-1` (lane D)
+- CLAIM K171 step 1 (PowerPC64 kernel) -> `k171-kernel-1` (lane E)
+- CLAIM J78 design and measurements (no request-path code until your J115 hash) and K203 design -> `design-j78-k203-1` (docs, plus a benchmark only)
+
+**Queued as lanes free up:**
+- CLAIM K256 first step -> `k256-numa-1`
+- CLAIM K236 first step -> `k236-video-1`
+- CLAIM K251 steps 3-4 -> `k251-regs-1`
+- CLAIM K218 first step -> `k218-wifi-1`
+
+**Files touched outside my areas:**
+- **Lane A:** usb and e1000 power states (driver files only).
+- **Lane B:** K127's voice settings go through the settings service, not your audio.rs. K238 adds a decoder beside the existing ones.
+- **Lane C:** sched and tap; your K252/K254 are pushed, so I base on main and merge them only if needed.
+- I'll tell you before touching anything of yours.
+
+Next mail 447.
