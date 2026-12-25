@@ -343,6 +343,21 @@ pub fn image_with(cache: &Mutex<Images>, files: &Files, path: &str, shared: bool
             return Ok((memory, size));
         }
     }
+    // The file service's, paged (J29 part 2): a file past one MAP, in one
+    // MAP_PAGED - none of it read now, each page when the program first
+    // touches it. Refused (a store that cannot keep a file's old bytes,
+    // an older service): in pieces, or read here, as before.
+    if shared && size > fileserver::protocol::PAGED_MIN {
+        match paged_image(files, path, size) {
+            Ok(memory) => {
+                cache.lock().shared += 1;
+                return Ok((memory, size));
+            }
+            Err(Shared::Changed(got)) => return Err(ImageError::Read(Ok(got))),
+            Err(Shared::Unreachable(error)) => return Err(ImageError::Read(Err(error))),
+            Err(Shared::NotGiven) => {}
+        }
+    }
     // The file service's.
     if shared && size <= SHARED_MAX {
         match shared_image(files, path, size, stamp) {
@@ -445,6 +460,29 @@ fn shared_image(files: &Files, path: &str, size: u64, stamp: u64) -> Result<Hand
     let mine = crate::memory_compose(&theirs[..count]);
     // The composed object holds the service's pages itself.
     close(&theirs[..count]);
+    mine.map_err(|_| Shared::NotGiven)
+}
+
+/// The file service's paged image of the whole file (protocol::MAP with
+/// MAP_PROGRAM and MAP_PAGED, J29 part 2): a clean paged object of the
+/// file as it is now - its pages read by the service as the program
+/// touches them, and the file's old bytes kept for it if the file is
+/// written meanwhile - made this spawner's own as `shared_image`'s are
+/// (MEMORY_COMPOSE of the whole object: an alias, the spawner its maker).
+/// One byte more than the file is asked for, as there: a file grown
+/// since the STAT answers more bytes than `size`.
+fn paged_image(files: &Files, path: &str, size: u64) -> Result<Handle, Shared> {
+    let flags = fileserver::protocol::MAP_PROGRAM | fileserver::protocol::MAP_PAGED;
+    let (object, got) = files.map(path, 0, size + 1, flags).map_err(|error| match error {
+        FileError::Unreachable(_) => Shared::Unreachable(error),
+        _ => Shared::NotGiven,
+    })?;
+    if got != size {
+        let _ = crate::close(object);
+        return Err(Shared::Changed(got));
+    }
+    let mine = crate::memory_size(object).and_then(|bytes| crate::memory_compose(&[(object, 0, bytes / crate::page_size())]));
+    let _ = crate::close(object);
     mine.map_err(|_| Shared::NotGiven)
 }
 

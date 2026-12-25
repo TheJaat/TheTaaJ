@@ -518,6 +518,9 @@ C_PROGRAMS  += df
 # A C program's heap made of swap with TAAJ_HEAP=swap (K208): heapswapc,
 # for heapswap64-test.
 C_PROGRAMS  += heapswapc
+# mmap of a big file through the file service's paged objects (J79, J29
+# part 2): mmappaged, for paged64-test.
+C_PROGRAMS  += mmappaged
 # termios (J85): ctty finds the terminal as its shell left it, makes it
 # raw, and reads three keys - Ctrl+C among them, a key there and not a
 # signal - once it says it is raw (see:), and puts the mode back.
@@ -1037,6 +1040,9 @@ DISK_PROGRAMS += mode
 DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
+# Programs paged in from their files (J29 part 2): the test, and the big
+# program it starts.
+DISK_PROGRAMS += pagedcheck pagedprog
 # A heap made of swap (K208).
 DISK_PROGRAMS += heapswap
 # The keyring (K182): the program, and its boot test's.
@@ -2281,6 +2287,22 @@ heapswap64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(HEAPSWAP64_LOG).disk,$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh x86_64 $(ISO64_IMG) $(HEAPSWAP64_LOG).disk $(HEAPSWAP64_LOG)
 	@echo "heapswap64-test passed"
+
+# Programs paged in from their files (J29 part 2): a big program started
+# from a file, the file written over while it runs - it keeps the old
+# bytes, the next start has the new - each paged object's pages asked
+# for fewer than it has; mmap through the same objects
+# (scripts/paged-test.sh), on both CPUs.
+PAGED64_LOG = $(BUILD_DIR)/paged64.log
+# 128 MiB, sparse: the 6 MiB program twice, 8 MiB written and removed
+# while the old bytes are held, and a 6 MiB copy to map.
+PAGED_TEST_DISK_BLOCKS = 32768
+PAGED_A64_LOG = $(BUILD_DIR)/aarch64/paged.log
+.PHONY: paged64-test aarch64-paged-test
+paged64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	@$(KERNEL64_DIR)/scripts/paged-test.sh x86_64 $(ISO64_IMG) $(PAGED64_LOG).disk $(PAGED64_LOG)
+	@echo "paged64-test passed"
 
 # No memory left (K86, memory-manager-1): memd ends the program that took
 # it, and no service (scripts/memory-manager-test.sh), on both CPUs.
@@ -4281,6 +4303,16 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(HEAPSWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(SWAP_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/heapswap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HEAPSWAP_A64_LOG).disk $(HEAPSWAP_A64_LOG)
 	@echo "aarch64-heapswap-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+aarch64-paged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS))
+	@$(KERNEL64_DIR)/scripts/paged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PAGED_A64_LOG).disk $(PAGED_A64_LOG)
+	@echo "aarch64-paged-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -8258,6 +8290,8 @@ TEST64_PARTS = \
 	swap64-test \
 	heapswap64-test \
 	memmanager64-test \
+	paged64-test \
+	aarch64-paged-test \
 	keyring64-test \
 	aarch64-keyring-test \
 	tpm64-test \
