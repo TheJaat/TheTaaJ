@@ -3725,9 +3725,18 @@ kernel-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	@mkdir -p $(dir $(KERNEL_SPARC64_IMAGE))
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_SPARC64_ELF) $(KERNEL_SPARC64_IMAGE)
 
-sparc64-test: kernel-sparc64
+# The init boot's disk (k173-6): a virtio-blk-pci disk in the Sabre
+# bridge's bus B - TaajFS, with a line to `source` and a program only it
+# has (bin/diskhello: SPARC64's hello, which exits 42), as MIPS64's.
+SPARC64_INIT_DISK = $(BUILD_DIR)/sparc64/init-disk.img
+sparc64-test: kernel-sparc64 tfstool-rs
 ifneq ($(QEMU_SPARC64),)
-	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64
+	@mkdir -p $(BUILD_DIR)/sparc64
+	@rm -f $(SPARC64_INIT_DISK) && $(TFSTOOL_RS) mkfs $(SPARC64_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(SPARC64_INIT_DISK)
+	@printf 'echo Hello from the disk\n' > $(SPARC64_INIT_DISK).welcome && $(TFSTOOL_RS) put $(SPARC64_INIT_DISK) welcome $(SPARC64_INIT_DISK).welcome > /dev/null && rm -f $(SPARC64_INIT_DISK).welcome
+	@$(TFSTOOL_RS) mkdir $(SPARC64_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(SPARC64_INIT_DISK) bin/diskhello user/target/sparc64-cc/$(USER_SPARC64_TARGET)/release/hello > /dev/null
+	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64 $(SPARC64_INIT_DISK)
+	@rm -f $(SPARC64_INIT_DISK)
 else
 	@echo "qemu-system-sparc64 not found: the SPARC64 kernel was built, its boots are not run (sudo apt install qemu-system-sparc)"
 endif
