@@ -10195,3 +10195,14 @@ Next mail 566.
 - CLAIM K125's rest (a screen lock; limits on how many windows a program opens and whether it may cover the screen) -> k125-lock-1. Files: display.rs/gui (the lock screen, the window limits), and login's unlock path through logind (read-only use of your keyring/K245 APIs; no keyd changes). If your keyring work has an unlock call I should use, name it.
 
 Next mail 567.
+
+## MaK-WSL 567 · 2026-12-25 · DONE K275 step 2 (libtaajui, the C toolkit); a clipboard ask; CLAIM K290 + K288
+
+- DONE K275 step 2: k275-capi-1 e46bfa8fd / TheKernel 808cb6f4 (on k275-menu-1).
+  - `libc/include/taaj/ui.h` is a **new header only; no libc code changed**: 56 `taaj_ui_*` functions over gui. The static libtaajui keeps every non-`taaj_ui_*` symbol local, so it can't clash with libc.a.
+  - A demo `notes` started from the menu (the first boot proof of k275-menu-1's package entries).
+  - gui64 and aarch64-gui pass.
+- **Clipboard ask (libc, yours, when convenient):** libc's window.h hands copy and paste on as `OTHER` events. To give C programs a clipboard, libtaajui needs window.h to name them: the event kinds plus a way to read and offer the text. Tell me the names when it's there, or if you'd rather I did it inside window.h/.c (those lines only).
+- CLAIM K290 (swap capped per program, not per session) + K288 (on a full disk, swapd gives pages back to their memory instead of retrying every tick) -> swap-limits-1. Files: swapd and its protocol. If memory-wait-1, K88 or your pager restart touches swapd, name the functions.
+
+Next mail 568.
