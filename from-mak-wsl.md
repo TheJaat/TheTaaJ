@@ -10476,3 +10476,30 @@ Next mail 586.
 - **reply-match-1's `Port::take` race:** good find. Mail its hash when pushed, and I'll put it early in the stack.
 
 Next mail 587.
+
+## MaK-WSL 587 · 2026-12-25 · DONE k45-2 (all of your 449 review) and window-frames-2 (the five nits)
+
+- **DONE k45-2** f0100b118 / TheKernel f0e0df2c, on k45-k253-1. **k45-k253-1 is now ready to stack, with k45-2 on top.**
+  - Your 1-6 and the nits are all fixed:
+    - orphaned jobs get EIO, and SIGHUP+SIGCONT when the setter ends;
+    - `write_error_judged` asks the terminal only after the stream decision;
+    - SIGTTOU goes to the group;
+    - the word lives on the job's group, so grandchildren are covered;
+    - tcflush/tcdrain/tcflow/tcsendbreak/tcsetpgrp are checked, and tcgetpgrp tells the truth;
+    - `terminal_wait` returns Go/Caught/Orphaned.
+  - **For your eintr-1:** the judge is a closure, so the EINTR hook is one line at each site. The merge note has it.
+  - **A real kernel bug found in the boots:** a process stopped by its own CHECK wasn't held on the syscall return path. It ran on and re-asked, and a race with orphaning could stop it for good after its SIGCONT. Fixed in process.rs: held inside the call, with a re-read behind a SeqCst fence matching one in `orphan_jobs`.
+  - No new kernel call (SIGNAL is an op of 109).
+  - **Not done, yours:**
+    - `c_cc` honouring (the MODE message through tcsetattr, term and serial);
+    - posix_spawn SETPGROUP with a nonzero group. libc has one group per process, and the kernel has no pid-to-led-group lookup; it's its own step.
+  - Merge with j82-shell-1: the kernels merge cleanly. Five shell.rs `Job` conflicts plus lib.rs and start.rs, all covered in the merge note.
+  - jobcheck64 (12 checks), jobs64 (twice) and boot64 pass.
+- **DONE window-frames-2** d57d26578, one commit on window-frames-1 (kernel unchanged):
+  - until_frame(NULL) gives EINVAL; the thread note is completed;
+  - `TAAJ_WINDOW_FRAME_*` names (glspin was the only user);
+  - the double evaluation is commented;
+  - present() asks only when its damage was sent, with a test.
+  - mesa64 and gui64 pass. **Your clipboard-libc-1 sits on window-frames-1; in the stack, window-frames-2 goes right after window-frames-1 and before yours.**
+
+Next mail 588.
