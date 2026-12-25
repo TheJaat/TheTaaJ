@@ -106,7 +106,11 @@ The kernel read only Intel's digital thermal sensor (CPUID leaf 6, IA32_PACKAGE_
 ### K243 tests
 
 - `make sysinfo64-test` passed (BIOS and UEFI); `make thermal64-test` passed (sysinfo's zone lines in boots 1 and 4).
-- `make aarch64-test`: run at the end of the lane - its result is in the K83 commit's journal.
+- `make aarch64-test`: **all passed** (run at the end of the lane, so written here in the K83 commit). The plain boot: `[thermal] the device tree has no thermal zones`; the new `thermal` job:
+
+```text
+[thermal] device tree zone cpu-thermal: sensor thermal-sensor (taaj,fake-thermal, channel 0), read every 1000 ms (250 ms cooling); trips 80.0 °C passive, 90.0 °C critical; cpu-alert cools with fan - no driver reads its sensor yet
+```
 - Host: kernel64 `thermal` 6, `dtthermal` 2; devices `power` 17.
 - Hand mutants (each alone, restored): 14. Killed: TJ_SEL's -49 °C range left to bit 19 alone; -49 x 8 made -49; Tctl from bit 20; the offset table for every family before 17h too; AMD's limit 95 °C from family 18h; the extended model bits dropped; the device tree's disabled zones kept; `#cooling-cells`' default 2 made 0; the sensor's channel dropped; the passive polling said when equal; `degrees` truncating instead of flooring; millidegrees divided by 10. Survived and killed by a test added: family 15h's model range ending before 7Fh. Equivalent: `amd_celsius`'s floor made truncation (clamped at 0 either way).
 
@@ -154,7 +158,7 @@ K247's row left "what each power item saved". `energy` showed the counters (RAPL
 
 ### K247 tests
 
-- `make top64-test`: **passed**. `make thermal64-test`: boot 3 **passed** with the savings lines below; in that run boot 6 failed on a line split by the serial console (`[proce[power] lid \_SB_.LID0: closed ...` - a shell line and power's written at once), not this item's; the run again is in the K83 commit's journal.
+- `make top64-test`: **passed**. `make thermal64-test`: boot 3 **passed** with the savings lines below; in that run boot 6 failed on a line split by the serial console (`[proce[power] lid \_SB_.LID0: closed ...` - a shell line and power's written at once), not this item's. Run again on the same build (written here in the K83 commit): **all 10 boots passed**.
 
 ```text
 savings (the power service's):
@@ -171,9 +175,36 @@ savings (the power service's):
 - Time at each P-state (the kernel does not count it), so the cap's and the governor's savings; devices' D-state time.
 - **By hand, on a laptop on battery with `_CST` mwait states (most Intel laptops):** `energy` - `idle states: C2 ... s at ... mW, C3 ... - about N J saved against C1's ... mW`, N growing between two runs; `drawn: N mW from the battery now`.
 
+## K83: e1000 put in D3hot when its driver ends, woken by the next
+
+### Why
+
+K83's row left USB classes, e1000, runtime D-states (`_S0W`), `_PSC`/`_DSW`, D1/D2. Across S3 every endpoint already goes to D3hot and back (devpower-1). The e1000 driver left the card running when it was stopped (`service stop`, shutdown) - receiving into rings nobody reads, with its interrupt on - and a driver started later found it however the old one left it.
+
+### What changed
+
+- **e1000 crate:** `Card::quiesce` - every interrupt masked, receive and transmit off (the other bits kept), read back; host test `a_card_quiesced_takes_no_frame_and_raises_nothing`.
+- **nic_service:** a card may sleep at its end (`Card::sleeps_at_end`, `Card::sleep`; off by default, so virtio's `nic` and the USB cards are unchanged): the service then catches SIGTERM (`stop::catch`), its waits end on it, and on SIGTERM or when no clients are left the card is put to sleep before it returns.
+- **e1000 driver:** `sleep` quiesces and asks D3hot (`device::power`): `[e1000] stopping (SIGTERM): the card quiet, in D3hot`; a card without PCI power management (QEMU's 82540EM) stays in D0, said. At its start, before the BAR and interrupt are claimed (the kernel puts back the configuration the card had going to sleep, which would undo a new MSI setup), the card is asked for D0: `[e1000] the card was in D3hot - back in D0 (K83)`.
+- **net-test.sh:** the second boot (x86, e1000 and e1000e) types `service restart e1000`: the 82574L to D3hot and back (the driver's lines and the kernel's `D0 -> D3`/`D3 -> D0`), the 82540EM's "no power state" line, and the card set up again, link up.
+
+### K83 tests
+
+- `make e1000-64-82574l-test`, `make e1000-64-82540em-test`: **both passed**. The 82574L's second boot: `[pci] 00:04.0: D0 -> D3, for its driver`, `[e1000] stopping (SIGTERM): the card quiet, in D3hot`, `[pci] 00:04.0: D3 -> D0, for its driver`, `[e1000] the card was in D3hot - back in D0 (K83)`, then `Intel 82574L ... link up ... MSI-X interrupts`. The 82540EM: `[e1000] stopping (SIGTERM): the card quiet; it has no power state to go to (NotFound) - left in D0`, set up again, link up.
+- Host: e1000 (`a_card_quiesced_...`).
+- Hand mutants (each alone, restored): 4, all killed: only the link's interrupt masked; RCTL's other bits cleared; transmit left on; receive left on. (nic_service's SIGTERM path and the driver's D-state calls run in the boot, not on the host.)
+
+### K83 left
+
+- **Runtime D3 while the link is down** (Linux's e1000e runtime PM): it needs wake-on-link-change (WUC/WUFC LNKC) and the PME raised to the OS - the kernel has no PME delivery yet (a PCIe root port's PME interrupt, or ACPI `_PRW` GPEs for it). Then the same `sleep`/`awake` pair serves it.
+- USB classes (HID, storage, serial idle suspend), `_S0W`, `_PSC`/`_DSW`, D1/D2 - as the row says.
+- **By hand, on a PC with an Intel NIC (82574L, I217/I219):** `service stop e1000` - the log says D3hot; the NIC's link LEDs go off (or the switch shows the port down); `service start e1000` - back in D0, link up, `ping` works.
+
 ## Bugs
 
-None found in what was there. A trap avoided, noted for whoever comes next: on QEMU's q35, 00:00.0's register 0x60 is the PCIEXBAR, so AMD's SMN index is only written through a bridge whose vendor is AMD's.
+None found in what was there. Two traps avoided, noted for whoever comes next: on QEMU's q35, 00:00.0's register 0x60 is the PCIEXBAR, so AMD's SMN index is only written through a bridge whose vendor is AMD's; and a device woken from D3hot gets back the configuration it had going to sleep, so a driver must wake it before it claims its BAR and interrupt (e1000's `awake`).
+
+Seen once, not fixed (not this lane's): thermal-test boot 6 can miss `[power] lid \_SB_.LID0: closed` when the shell's `[process ...]` line is written over it on the serial console (`[proce[power] lid ...`); its check is anchored at the line's start. It passed on the next run.
 
 ## Testing note
 
@@ -181,6 +212,7 @@ None found in what was there. A trap avoided, noted for whoever comes next: on Q
 - `make sysinfo64-test`, `make aarch64-test` (its `thermal` job is new: the device tree's zone).
 - `make ahci64-test` (the spinning second disk's standby), `make nvme64-test`.
 - `make top64-test` (energy's savings line).
-- `make idl-check`.
-- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, acpi_cstate, power, savings); `cd ahci && cargo test`; `cd protocols && cargo test`; `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
-- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243), a second SATA hard disk (K246), a laptop on battery with mwait C-states (K247).
+- `make e1000-64-82574l-test`, `make e1000-64-82540em-test` (`service restart e1000`: D3hot and back).
+- `make quickboot64-test` (passed: the shell in 3.5 s under KVM), `make idl-check` (passed).
+- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, acpi_cstate, power, savings); `cd ahci && cargo test`; `cd e1000 && cargo test`; `cd protocols && cargo test`; `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
+- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243), a second SATA hard disk (K246), a laptop on battery with mwait C-states (K247), an Intel NIC (K83).

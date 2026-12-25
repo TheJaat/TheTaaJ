@@ -104,6 +104,18 @@ pub trait Card {
     fn gone_wrong(&mut self) -> Option<&'static str> {
         None
     }
+    /// Whether the card is put to sleep when its service ends (K83,
+    /// m7-power-1): then the service catches SIGTERM (`service stop`,
+    /// shutdown) and, at that or when no clients are left, calls
+    /// `sleep` before it returns.
+    fn sleeps_at_end(&self) -> bool {
+        false
+    }
+    /// The card made quiet and put in a low-power state, as the service
+    /// ends: what was done, for the log.
+    fn sleep(&mut self) -> alloc::string::String {
+        alloc::string::String::new()
+    }
 }
 
 /// How long the card must have had no room to send before it is asked
@@ -444,6 +456,15 @@ fn die_mid_send(name: &str) -> ! {
     unreachable!("address 0 was read")
 }
 
+/// A stop-aware wait's answer as a plain wait's: SIGTERM as nothing
+/// ready (the loop then sees `stop::asked`).
+fn stopped(waited: Result<crate::stop::Waited, Error>) -> Result<Option<usize>, Error> {
+    match waited? {
+        crate::stop::Waited::Ready(n) => Ok(Some(n)),
+        crate::stop::Waited::TimedOut | crate::stop::Waited::Stop => Ok(None),
+    }
+}
+
 /// An Ethernet address, written the usual way.
 pub struct Address(pub [u8; nic::ADDRESS]);
 
@@ -497,6 +518,9 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
     // When to ask whether a card with no room to send has gone wrong
     // (virtio-reset-1).
     let mut stuck = virtio::Stuck::new(GONE_WRONG_AFTER);
+    // K83 (m7-power-1): a card that sleeps at its end hears SIGTERM - its
+    // waits below end with Stop then, and the card is put to sleep.
+    let sleeps = card.sleeps_at_end() && crate::stop::catch() && crate::stop::serve_here();
     loop {
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
@@ -529,15 +553,22 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
             // At most GONE_WRONG_AFTER: then the card is asked whether
             // it has gone wrong, above (virtio-reset-1) - a card that
             // stopped its queue raises nothing, and this waited for ever.
+            [_, ..] if full && sleeps => stopped(crate::stop::wait_until(lines, crate::ticks() + GONE_WRONG_AFTER)),
             [_, ..] if full => crate::object_wait_until(lines, crate::ticks() + GONE_WRONG_AFTER),
+            [_, ..] if sleeps => stopped(crate::stop::wait(both)),
             [_, ..] => crate::object_wait(both).map(Some),
             [] if full => {
                 crate::sleep(1);
                 Ok(None)
             }
+            [] if sleeps => stopped(crate::stop::wait_until(&[requests, requests], crate::ticks() + 1)),
             [] => crate::object_wait_until(&[requests, requests], crate::ticks() + 1),
         };
         service.rings_awake();
+        if sleeps && crate::stop::asked() {
+            println!("[{name}] stopping (SIGTERM): {}", card.sleep());
+            return 0;
+        }
         match ready {
             Ok(Some(n)) if n < lines.len() => {
                 // Taken, so that the next one can come; answered, so
@@ -557,7 +588,13 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = match crate::receive(requests, &mut message, &mut handles) {
             Ok(received) => received,
-            Err(Error::PeerClosed) => return 0, // no clients left, and none can come
+            Err(Error::PeerClosed) => {
+                // No clients left, and none can come.
+                if sleeps {
+                    println!("[{name}] no clients left: {}", card.sleep());
+                }
+                return 0;
+            }
             Err(error) => {
                 println!("[{name}] cannot receive: {error:?}");
                 return 6;
