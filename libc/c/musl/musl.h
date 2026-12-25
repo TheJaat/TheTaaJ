@@ -28,6 +28,10 @@
  * barrier alone - and on MIPS64 and SPARC64 (K173): MIPS's `yield` is
  * the MT extension's, a reserved instruction on the cores here. */
 #define _taaj_spin_hint() __asm__ volatile("" ::: "memory")
+#elif defined(__powerpc64__)
+/* PowerPC64 (K171, k171-2): Linux's cpu_relax - this thread's priority
+ * low, then back to medium. */
+#define _taaj_spin_hint() __asm__ volatile("or 1,1,1\n\tor 2,2,2" ::: "memory")
 #else
 #define _taaj_spin_hint() __asm__ volatile("yield")
 #endif

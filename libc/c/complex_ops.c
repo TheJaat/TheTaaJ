@@ -121,6 +121,9 @@ DIVIDE(__divxc3, long double, l)
 #elif defined(__aarch64__) || defined(__riscv) || defined(__s390x__) || defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
 MULTIPLY(__multc3, long double, l)
 DIVIDE(__divtc3, long double, l)
+#elif __LDBL_MANT_DIG__ == 53
+/* PowerPC64 (k171-2): long double is double - its complex numbers are
+ * double's, multiplied and divided by __muldc3 and __divdc3 above. */
 #else
 #error "complex_ops.c: which long double? (docs/port-contract.md)"
 #endif

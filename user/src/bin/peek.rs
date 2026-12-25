@@ -10,8 +10,13 @@ taaj::program!(main);
 /// Where the kernel's code is: the 64-bit kernels' image, or on 32 bits
 /// (K175) the image in the kernel's half of the 2/2 split, at 1 MiB of
 /// physical memory.
-#[cfg(target_pointer_width = "64")]
+/// PowerPC64 (K171): radix's quadrant 3, where the image is in the
+/// direct map at its physical address (4 MiB) - an address a program can
+/// name, whose pages are the kernel's alone (privileged).
+#[cfg(all(target_pointer_width = "64", not(target_arch = "powerpc64")))]
 const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
+#[cfg(target_arch = "powerpc64")]
+const KERNEL_CODE: usize = 0xC000_0000_0040_0000;
 #[cfg(target_pointer_width = "32")]
 const KERNEL_CODE: usize = 0x8010_0000;
 

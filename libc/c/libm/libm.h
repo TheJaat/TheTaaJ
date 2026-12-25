@@ -135,6 +135,9 @@ union ldshape {
         uint64_t hi;
     } i2;
 };
+#elif LDBL_MANT_DIG == 53 && LDBL_MAX_EXP == 1024
+/* PowerPC64 (k171-2): long double is double, and musl's long double
+ * functions take their double paths - no shape of their own. */
 #else
 #error "libm.h: no long double layout for this CPU (docs/port-contract.md)"
 #endif

@@ -434,13 +434,45 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// PowerPC64 little-endian (K171, k171-2): ELFv2. The kernel enters with
+// r12 the entry's address, as a caller of a function's global entry
+// must give it, so `_start` makes the TOC pointer (r2) from it, as every
+// ELFv2 function's global entry does; r13 is already the thread pointer
+// (THREAD_POINTER) and r3 and r4 the startup handles and the argument,
+// passed through untouched, r5 the stack pointer. The kernel leaves the
+// 32 bytes of a frame header at the stack pointer (ENTRY_STACK_GAP),
+// where `__taaj_c_start` stores its return address, as into a caller's
+// frame; its back-chain word is zeroed (the end of the frame chain) and
+// LR is 0. `trap` after the call: the function never returns.
+#[cfg(target_arch = "powerpc64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined lr",
+    "addis 2, 12, .TOC.-_start@ha",
+    "addi 2, 2, .TOC.-_start@l",
+    ".localentry _start, .-_start",
+    "mr 5, 1",
+    "li 0, 0",
+    "std 0, 0(1)",
+    "mtlr 0",
+    "bl __taaj_c_start",
+    "nop",
+    "trap",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the
 /// others but i686, where it is the return address's 4 and the two
 /// arguments' 16 (see i686's `_start`), and s390x, where it is the
-/// register save area's 160, and SPARC64, where it is a minimal frame's
-/// 192 (the window's save area and the arguments').
+/// register save area's 160, SPARC64, where it is a minimal frame's
+/// 192 (the window's save area and the arguments'), and PowerPC64,
+/// where it is ELFv2's frame header's 32.
 #[cfg(target_arch = "x86_64")]
 const ENTRY_GAP: usize = 8;
 #[cfg(target_arch = "x86")]
@@ -449,7 +481,9 @@ const ENTRY_GAP: usize = 20;
 const ENTRY_GAP: usize = 160;
 #[cfg(target_arch = "sparc64")]
 const ENTRY_GAP: usize = 192;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
+#[cfg(target_arch = "powerpc64")]
+const ENTRY_GAP: usize = 32;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64", target_arch = "powerpc64")))]
 const ENTRY_GAP: usize = 16;
 
 /// What C calls crt0, "C runtime, part zero": the code that runs before
