@@ -15,7 +15,12 @@
  *   - the exception flags: raised by arithmetic (1/0, 0/0, 1/3) and by
  *     feraiseexcept, tested, cleared; fesetround refuses a bad mode;
  *   - fegetenv and fesetenv (with FE_DFL_ENV too) put back the mode and
- *     the flags.
+ *     the flags;
+ *   - on MIPS64 and SPARC64 (K173, k173-7), long double: IEEE's 128 bits
+ *     in software (libc/c/fp128.c, linked in for them) - the four
+ *     operations, every comparison with a NaN and without, and the
+ *     conversions to and from the other types; on SPARC64 through the
+ *     V9 ABI's _Qp_* functions, which clang calls there.
  * The last line is "percpu-test: passed" or "percpu-test: FAILED (n)". */
 
 #include <fenv.h>
@@ -32,6 +37,15 @@
 #define SIFIVE_TEST 0x100000UL
 #elif defined(__loongarch64)
 #define UART_16550 0x1fe001e0UL /* QEMU's virt */
+#elif defined(__mips64)
+/* Malta's 16550 (k173-7): ISA port 0x3f8, physical 0x180003f8, seen
+ * uncached through kseg1. */
+#define UART_16550 0xffffffffb80003f8UL
+#define MALTA_SOFTRES 0xffffffffbf000500UL
+#elif defined(__sparc__) && defined(__arch64__)
+/* sun4u's 16550 on the EBus (k173-7), at physical 0x1fe020003f8: reached
+ * by stores with the physical, uncached ASI (0x15), no TLB. */
+#define UART_SUN4U 0x1fe020003f8UL
 #endif
 
 static void put(char c)
@@ -46,6 +60,12 @@ static void put(char c)
     while (!(uart[5] & 0x20)) /* LSR.THRE */
         ;
     uart[0] = (unsigned char)c;
+#elif defined(UART_SUN4U)
+    unsigned char lsr;
+    do
+        __asm__ volatile("lduba [%1] 0x15, %0" : "=r"(lsr) : "r"(UART_SUN4U + 5) : "memory");
+    while (!(lsr & 0x20)); /* LSR.THRE */
+    __asm__ volatile("stba %0, [%1] 0x15" : : "r"(c), "r"(UART_SUN4U) : "memory");
 #else
     (void)c; /* a CPU with no QEMU here: built, not run */
 #endif
@@ -94,6 +114,10 @@ static void stop(int failed)
 #endif
 #elif defined(__riscv)
     *(volatile unsigned int *)SIFIVE_TEST = failed ? (((unsigned int)failed << 16) | 0x3333) : 0x5555;
+#elif defined(__mips64)
+    /* Malta's software reset; with -no-reboot QEMU ends there. */
+    (void)failed;
+    *(volatile unsigned int *)MALTA_SOFTRES = 0x42;
 #else
     (void)failed;
 #endif
@@ -295,6 +319,64 @@ static void check_environment(void)
     fesetenv(FE_DFL_ENV);
 }
 
+#if defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
+/* long double (k173-7): IEEE's 128 bits, done in software. Every value
+ * passes through a volatile, so nothing is folded at compile time. */
+static void check_long_double(void)
+{
+    volatile long double a = 1.5L, b = 2.25L, zero = 0.0L, tiny = 1e-30L, one = 1.0L;
+    volatile long double r;
+    r = a + b;
+    check(r == 3.75L, "long double: 1.5 + 2.25 is 3.75");
+    r = b - a;
+    check(r == 0.75L, "long double: 2.25 - 1.5 is 0.75");
+    r = a * b;
+    check(r == 3.375L, "long double: 1.5 * 2.25 is 3.375");
+    r = b / a;
+    check(r == 1.5L, "long double: 2.25 / 1.5 is 1.5");
+    r = one + tiny;
+    check(r != one, "long double: 1 + 1e-30 is not 1 (113 bits, not a double's 53)");
+    r = -b;
+    check(r == -2.25L, "long double: -2.25");
+    /* Each comparison, both ways round, and with a NaN: false but for !=. */
+    check(a < b && !(b < a) && !(a < a), "long double: <");
+    check(a <= b && !(b <= a) && a <= a, "long double: <=");
+    check(b > a && !(a > b) && !(a > a), "long double: >");
+    check(b >= a && !(a >= b) && a >= a, "long double: >=");
+    check(a == a && !(a == b), "long double: ==");
+    check(a != b && !(a != a), "long double: !=");
+    volatile long double nan = zero / zero;
+    check(!(nan == nan) && nan != nan, "long double: a NaN is not itself");
+    check(!(nan < a) && !(nan <= a) && !(nan > a) && !(nan >= a), "long double: a NaN is unordered");
+    check(!(a < nan) && !(a <= nan) && !(a > nan) && !(a >= nan), "long double: unordered the other way");
+    check(__builtin_isunordered(nan, a) && !__builtin_isunordered(a, b), "long double: isunordered");
+    /* Conversions to the other types... */
+    volatile long double big = 1e19L, minus = -2.75L, million = 4000000000.0L;
+    check((double)b == 2.25 && (float)b == 2.25f, "long double: to double and float");
+    check((int)minus == -2 && (unsigned)million == 4000000000u, "long double: to int and unsigned");
+    check((long)minus == -2 && (unsigned long)big == 10000000000000000000UL, "long double: to long and unsigned long");
+    /* ... and from them. */
+    volatile int i = -7;
+    volatile unsigned u = 4000000000u;
+    volatile long l = -9000000000000000000L;
+    volatile unsigned long ul = 18000000000000000000UL;
+    volatile float f = 0.5f;
+    volatile double d = 0.1;
+    r = i;
+    check(r == -7.0L, "long double: from int");
+    r = u;
+    check(r == 4000000000.0L, "long double: from unsigned");
+    r = l;
+    check(r == -9e18L, "long double: from long");
+    r = ul;
+    check(r == 1.8e19L, "long double: from unsigned long");
+    r = f;
+    check(r == 0.5L, "long double: from float");
+    r = d;
+    check((double)r == 0.1 && r != 0.1L, "long double: from double, exactly the double");
+}
+#endif
+
 void percpu_main(void)
 {
     say("percpu-test: setjmp, longjmp and fenv on " PERCPU_NAME "\n");
@@ -302,6 +384,9 @@ void percpu_main(void)
     check_rounding();
     check_flags();
     check_environment();
+#if defined(__mips64) || (defined(__sparc__) && defined(__arch64__))
+    check_long_double();
+#endif
     if (failures) {
         say("percpu-test: FAILED (");
         say_number((unsigned long)failures);
@@ -353,6 +438,63 @@ __asm__(".text\n"
         "    movgr2fcsr $fcsr0, $zero\n"
         "    bl percpu_main\n"
         "1:  b 1b\n"
+#elif defined(__mips64)
+        /* Malta (k173-7): QEMU's boot code jumps here in kernel mode.
+         * Status.CU1 (bit 29) lets the FPU in, FR (bit 26) makes it 32
+         * registers of 64 bits, as n64 wants. */
+        ".set push\n"
+        ".set noreorder\n"
+        "_start:\n"
+        "    dla $sp, percpu_stack_top\n"
+        "    mfc0 $12, $12\n"
+        "    lui $13, 0x2400\n"
+        "    or $12, $12, $13\n"
+        "    mtc0 $12, $12\n"
+        "    ehb\n"
+        "    ctc1 $0, $31\n"
+        "    jal percpu_main\n"
+        "    nop\n"
+        "1:  b 1b\n"
+        "    nop\n"
+        ".set pop\n"
+#elif defined(__sparc__) && defined(__arch64__)
+        /* sun4u (k173-7): OpenBIOS loads the image at physical 0x404000
+         * and jumps to its first byte at its own virtual address for it,
+         * 0x40004000 (TheKernel's arch/sparc64/entry.rs), mapping no more
+         * than the start of it for instructions. So, as the kernel does,
+         * a locked 4 MiB TTE, data and instruction - VA 0x400000 to PA
+         * 0x400000: valid, 4 MiB, locked, cacheable, privileged, writable
+         * - and a jump to where the image is linked. Interrupts off, the
+         * FPU on (PSTATE.PEF, FPRS.FEF), privileged; OpenBIOS's trap
+         * table still takes the windows' spills and fills. A stack of
+         * our own, biased by 2047 below a minimal frame. */
+        "_start:\n"
+        "    wrpr %g0, 0x14, %pstate\n"
+        "    mov 7, %g2\n"
+        "    sllx %g2, 61, %g2\n"
+        "    sethi %hi(0x400000), %g3\n"
+        "    or %g3, 0x76, %g3\n"
+        "    or %g2, %g3, %g2\n"
+        "    sethi %hi(0x400000), %g4\n"
+        "    mov 0x30, %g1\n"
+        "    stxa %g4, [%g1] 0x58\n"
+        "    stxa %g2, [%g0] 0x5c\n"
+        "    membar #Sync\n"
+        "    stxa %g4, [%g1] 0x50\n"
+        "    stxa %g2, [%g0] 0x54\n"
+        "    rd %pc, %g5\n"
+        "    flush %g5\n"
+        "    sethi %hi(2f), %g1\n"
+        "    jmpl %g1 + %lo(2f), %g0\n"
+        "    nop\n"
+        "2:  sethi %hi(percpu_stack_top), %g1\n"
+        "    or %g1, %lo(percpu_stack_top), %g1\n"
+        "    sub %g1, 2239, %sp\n"
+        "    wr %g0, 4, %fprs\n"
+        "    call percpu_main\n"
+        "    nop\n"
+        "1:  ba 1b\n"
+        "    nop\n"
 #else
         /* Built only (no QEMU here): the entry is never run. */
         "_start:\n"

@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-mips64el mips64el-test kernel-sparc64 sparc64-test cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-s390x s390x-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3683,18 +3683,11 @@ kernel-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a user-files-check
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_MIPS64EL_ELF)
 
 # The init boot's disk (k173-5): on Malta's PCI bus, behind the
-# GT-64120, a virtio-blk-pci disk - TaajFS, with a line to `source` and
-# a program only it has (bin/diskhello: hello, which exits 42), run from
-# it at the shell.
-MIPS64EL_INIT_DISK = $(BUILD_DIR)/mips64el/init-disk.img
-mips64el-test: kernel-mips64el tfstool-rs
+# GT-64120, a virtio-blk-pci disk - since k173-7 the test disk,
+# mips64el-disk (below): the shell runs C programs from it.
+mips64el-test: kernel-mips64el mips64el-disk
 ifneq ($(QEMU_MIPS64EL),)
-	@mkdir -p $(BUILD_DIR)/mips64el
-	@rm -f $(MIPS64EL_INIT_DISK) && $(TFSTOOL_RS) mkfs $(MIPS64EL_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(MIPS64EL_INIT_DISK)
-	@printf 'echo Hello from the disk\n' > $(MIPS64EL_INIT_DISK).welcome && $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) welcome $(MIPS64EL_INIT_DISK).welcome > /dev/null && rm -f $(MIPS64EL_INIT_DISK).welcome
-	@$(TFSTOOL_RS) mkdir $(MIPS64EL_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(MIPS64EL_INIT_DISK) bin/diskhello user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/hello > /dev/null
-	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_INIT_DISK)
-	@rm -f $(MIPS64EL_INIT_DISK)
+	QEMU=$(QEMU_MIPS64EL) $(KERNEL64_DIR)/scripts/mips64el-test.sh $(KERNEL_MIPS64EL_ELF) $(BUILD_DIR)/mips64el $(MIPS64EL_DISK)
 else
 	@echo "qemu-system-mips64el not found: the MIPS64 kernel was built, its boots are not run (sudo apt install qemu-system-mips)"
 endif
@@ -3726,17 +3719,11 @@ kernel-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	$(LLVM_OBJCOPY) -O binary $(KERNEL_SPARC64_ELF) $(KERNEL_SPARC64_IMAGE)
 
 # The init boot's disk (k173-6): a virtio-blk-pci disk in the Sabre
-# bridge's bus B - TaajFS, with a line to `source` and a program only it
-# has (bin/diskhello: SPARC64's hello, which exits 42), as MIPS64's.
-SPARC64_INIT_DISK = $(BUILD_DIR)/sparc64/init-disk.img
-sparc64-test: kernel-sparc64 tfstool-rs
+# bridge's bus B - since k173-7 the test disk, sparc64-disk (below), as
+# MIPS64's.
+sparc64-test: kernel-sparc64 sparc64-disk
 ifneq ($(QEMU_SPARC64),)
-	@mkdir -p $(BUILD_DIR)/sparc64
-	@rm -f $(SPARC64_INIT_DISK) && $(TFSTOOL_RS) mkfs $(SPARC64_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(SPARC64_INIT_DISK)
-	@printf 'echo Hello from the disk\n' > $(SPARC64_INIT_DISK).welcome && $(TFSTOOL_RS) put $(SPARC64_INIT_DISK) welcome $(SPARC64_INIT_DISK).welcome > /dev/null && rm -f $(SPARC64_INIT_DISK).welcome
-	@$(TFSTOOL_RS) mkdir $(SPARC64_INIT_DISK) bin > /dev/null 2>&1; $(TFSTOOL_RS) put $(SPARC64_INIT_DISK) bin/diskhello user/target/sparc64-cc/$(USER_SPARC64_TARGET)/release/hello > /dev/null
-	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64 $(SPARC64_INIT_DISK)
-	@rm -f $(SPARC64_INIT_DISK)
+	QEMU=$(QEMU_SPARC64) $(KERNEL64_DIR)/scripts/sparc64-test.sh $(KERNEL_SPARC64_IMAGE) $(BUILD_DIR)/sparc64 $(SPARC64_DISK)
 else
 	@echo "qemu-system-sparc64 not found: the SPARC64 kernel was built, its boots are not run (sudo apt install qemu-system-sparc)"
 endif
@@ -4003,6 +3990,98 @@ SPARC64_CARGO       = CARGO_TARGET_DIR=target/sparc64-cc $(USER_CARGO)
 user-sparc64: PATH := $(SYSTEM_PATH)
 user-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a user-files-check
 	cd user && $(SPARC64_CARGO) build --release --target ../targets/$(USER_SPARC64_TARGET).json $(addprefix --bin ,$(USER_SPARC64_BINS))
+
+# MIPS64's and SPARC64's C library and C programs (K173, k173-7), as
+# s390x's (k172-4): libc's Rust half built for each CPU's programs'
+# target, its C half by the system's clang with the same flags as
+# crypto's C (tools/crypto-c.sh) - long double IEEE's 128 bits in
+# software on both (LIBM_LD128: little-endian on MIPS64's n64,
+# big-endian on SPARC64) - and every C program linked against it.
+# MIPS64's are static PIEs, as its Rust programs, with user-mips.ld's
+# GOT section before user.ld; SPARC64's are linked at user.ld's 4 MiB
+# (lld makes no SPARC PIE), as its Rust programs. clang has no strict
+# FP exception behaviour for either CPU (LIBC_PART_FLAGS asks for it,
+# and libm's fma.c for FENV_ACCESS): it warns and compiles as it would
+# without, which is allowed once here rather than failing the build -
+# the order of the FP operations and fenv's calls is the optimiser's.
+C_MIPS64EL_BIN      = $(BUILD_DIR)/c-mips64el
+LIBC_MIPS64EL_RUST  = $(LIBC_DIR)/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release/libc.a
+TAAJ_MIPS64EL_CFLAGS = --target=mips64el-unknown-none-elf -mabi=64 -march=mips64r2 -mxgot \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_MIPS64EL_LDFLAGS = -T user/user-mips.ld $(TAAJ_A64_LDFLAGS)
+C_SPARC64_BIN       = $(BUILD_DIR)/c-sparc64
+LIBC_SPARC64_RUST   = $(LIBC_DIR)/target/sparc64-cc/$(USER_SPARC64_TARGET)/release/libc.a
+TAAJ_SPARC64_CFLAGS = --target=sparcv9-unknown-none-elf -mcmodel=medlow \
+                    -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fno-pie \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_SPARC64_LDFLAGS = $(TAAJ_FIXED_LDFLAGS) -z text -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
+
+# cprogs-for KIND CARGO TARGET BIN RUSTLIB CFLAGS LDFLAGS: the recipe.
+define cprogs-for
+	cd $(LIBC_DIR) && $(2) build --release --target ../targets/$(3).json
+	@mkdir -p $(4)
+	@if $(call libc-stale,$(4)/libc.a,$(5)); then \
+	    mkdir -p $(4)/lib/libm/ld128 $(4)/lib/musl && \
+	    for part in $(LIBC_C_A64); do \
+	        clang $(6) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(4)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(5) $(4)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(4)/libc.a.new && \
+	    ar rs $(4)/libc.a.new $(addprefix $(4)/lib/,$(addsuffix .o,$(LIBC_C_A64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(4)/libc.a.new && \
+	    { $(call replace-if-changed,$(4)/libc.a); }; \
+	else echo "  libc.a ($(1)) is up to date"; fi
+	@for program in $(C_A64_PROGRAMS); do \
+	    echo "  CC      $$program.c ($(1))"; \
+	    clang $(6) -c $(LIBC_DIR)/programs/$$program.c -o $(4)/$$program.o || exit 1; \
+	    ld.lld $(7) $(4)/$$program.o $(4)/libc.a -o $(4)/$$program || exit 1; \
+	done
+endef
+
+cprogs-mips64el: PATH := $(SYSTEM_PATH)
+cprogs-mips64el: $(CRYPTO_C_DIR)/mips64el/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,mips64el,$(MIPS64EL_CARGO),$(USER_MIPS64EL_TARGET),$(C_MIPS64EL_BIN),$(LIBC_MIPS64EL_RUST),$(TAAJ_MIPS64EL_CFLAGS),$(TAAJ_MIPS64EL_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for MIPS64 (sudo apt install clang lld)"
+endif
+
+cprogs-sparc64: PATH := $(SYSTEM_PATH)
+cprogs-sparc64: $(CRYPTO_C_DIR)/sparc64/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	$(call cprogs-for,sparc64,$(SPARC64_CARGO),$(USER_SPARC64_TARGET),$(C_SPARC64_BIN),$(LIBC_SPARC64_RUST),$(TAAJ_SPARC64_CFLAGS),$(TAAJ_SPARC64_LDFLAGS))
+else
+	@echo "Clang or lld not found: no C programs for SPARC64 (sudo apt install clang lld)"
+endif
+
+# The test disks (k173-7), as s390x's (make-test-disk-from): every
+# program a package, built for the CPU, the C programs with its libc -
+# but the debugger's two, not built for either - and, as k173-5/-6's
+# disks had, bin/diskhello (hello, which exits 42) put unsigned. 64 MiB,
+# twice the PC's: MIPS64's and SPARC64's code is bigger, and the PC's
+# 32 MiB ran out at wifi.
+MIPS64EL_DISK_BLOCKS = 16384
+SPARC64_DISK_BLOCKS  = 16384
+MIPS64EL_USER_BIN = user/target/mips64el-cc/$(USER_MIPS64EL_TARGET)/release
+MIPS64EL_DISK     = $(BUILD_DIR)/mips64el/taaj-disk.img
+mips64el-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+mips64el-disk: user-mips64el cprogs-mips64el tfstool-rs
+	@mkdir -p $(BUILD_DIR)/mips64el
+	$(call make-test-disk-from,$(MIPS64EL_DISK),$(MIPS64EL_USER_BIN),$(C_MIPS64EL_BIN),$(MIPS64EL_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(MIPS64EL_DISK) bin/diskhello $(MIPS64EL_USER_BIN)/hello > /dev/null
+	@echo "mips64el-disk: $(MIPS64EL_DISK)"
+
+SPARC64_USER_BIN = user/target/sparc64-cc/$(USER_SPARC64_TARGET)/release
+SPARC64_DISK     = $(BUILD_DIR)/sparc64/taaj-disk.img
+sparc64-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+sparc64-disk: user-sparc64 cprogs-sparc64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/sparc64
+	$(call make-test-disk-from,$(SPARC64_DISK),$(SPARC64_USER_BIN),$(C_SPARC64_BIN),$(SPARC64_DISK_BLOCKS))
+	@$(TFSTOOL_RS) put $(SPARC64_DISK) bin/diskhello $(SPARC64_USER_BIN)/hello > /dev/null
+	@echo "sparc64-disk: $(SPARC64_DISK)"
 
 # K166: libc's per-CPU files for every Tier 1-3 CPU. percpu-test builds
 # setjmp.c and fenv.c with tools/percpu-test.c for each CPU and runs it
