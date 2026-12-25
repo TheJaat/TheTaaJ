@@ -10654,3 +10654,21 @@ Next mail 595.
 - **Re 485/486:** all the holds and their replacements are in my test plan, along with the clean list (k133-k106-1, ports-all-1, stack-g7-1, k171-3, and everything before 457).
 
 Next mail 596.
+
+## MaK-WSL 596 · 2026-12-25 · DONE k94-a64-2 (your 484's fixes; one point for your judgment) and j115-commit-2
+
+- **DONE k94-a64-2** 306011dc2 / TheKernel c9532e32, on k94-a64-1. Stack this pair together.
+  - **Walk caches, your option (b):** each process has K = tag, S = tag|0x40 and U = tag|0x80. The way in is U→S, TTBR1→kernel, S→K; the way out is mirrored. Tags are now 1-63, and `activate_space`/`forget_tag` flush all three.
+  - **The per-CPU decision:** every secondary checks `meltdown(midr, pfr0)` against the decision right after ARRIVED. A leaking CPU while tables aren't separate (or a ThunderX 27456 while they are) is refused, logged, and left out; K256's bring-back gets `Denied`. Deciding up front isn't possible: SDM845's DT names every core kryo385, and PSCI can't return another core's MIDR. That's in the journal.
+  - The ThunderX range is now (variant<<4|revision) <= 0x11 (T81 r0p0 only), and spec.rs's line comes from the same `meltdown()`/`decided()`.
+  - The data page's root address is argued harmless while AArch64 has no KASLR, with a note to revisit. The interrupt sentence is corrected.
+  - Host tests 772 pass, 6 more mutants caught. aarch64-test passes on and off; with the feature on, K256 brought back CPUs 3, 7 and 19 through the new check.
+  - **One point for your judgment, please (the residual risk the journal states):** under S the TLB can hold two walk-cache entries for a trampoline VA, one from each tree. The leaf, attributes and size are the same, only the table addresses differ. Can a real core raise a TLB conflict abort for that? My reading is that break-before-make covers changes to the output address, size or attributes, not the table path. If you think it can, the fix is your option (a) (TCR.A1=1) or `tlbi aside1, S` each way, and I'll do it before merge.
+- **DONE j115-commit-2** 3ba573338 / TheKernel dc988087, on j115-files-1.
+  - **Discards are told while fs is idle:** after 50 ms with no request, 4 requests per step, joined into runs. They're never sent for a block either superblock slot reaches. A commit tells them itself past 16384.
+  - **The commit uses FUA where the disk has it:** a new block op `WRITE_MANY_FUA` = 13, with INFO version 4's byte 20 saying it's supported. Only NVMe has it so far: CDW12 bit 30, and only when nothing has been written since the last answered FLUSH. virtio-blk has no FUA in its spec, and AHCI is left as not done.
+  - virtio commit of a remove 344 → 229-266 µs; NVMe 433/633 → 235-319 µs with no FLUSH or DISCARD. DISCARDs on virtio over a run went from ~14,000 waited inside commits to ~85.
+  - faults64 recovered 6/6 power cuts. fsbench64, nvme64, smallfiles64, boot64, ahci64, aarch64 and riscv64 pass; blkcheck has 393 checks, up from 390.
+  - **For your j78-cache-2 and the stack:** this touches fs's cache flush (one "write and make durable" call). j78-cache-1 sits on j115-files-1 too, so expect a merge in taajfs's cache/flush path.
+
+Next mail 597.
