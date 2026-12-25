@@ -231,13 +231,33 @@ pub extern "C" fn alarm(seconds: c_uint) -> c_uint {
     left.div_ceil(1_000_000_000) as c_uint
 }
 
-/// `pause()`: waits for a signal - one that runs a handler, that is: one
-/// that ends the program never comes back here. Always -1 with EINTR.
+/// `pause()`: waits for a signal - one that runs a handler on this
+/// thread, that is: one that ends the program never comes back here.
+/// Always -1 with EINTR.
+///
+/// The wait is on this thread's count of handlers run (interrupt.rs,
+/// Rule::Always): a wake-up for a signal that ran no handler here - one
+/// another thread takes, or this one keeps pending, or hands on - waits
+/// on (eintr-1). It was any wake-up: in CPython's test_signal,
+/// test_itimer_real's pause() returned while SIGALRM was still being
+/// handed to it from regrtest's watchdog thread, before the handler ran.
 #[no_mangle]
 pub extern "C" fn pause() -> c_int {
-    // Five minutes at a time - the kernel's longest sleep is ten - for
-    // as long as nothing comes.
-    while taaj::sleep_unless_signalled(5 * 60 * abi::TICKS_PER_SECOND) {}
+    let unless = crate::interrupt::Unless::now(crate::interrupt::Rule::Always);
+    loop {
+        match unless.wait(&[], None) {
+            Err(taaj::Error::Interrupted) => break,
+            // Refused (no such wait): a sleep a signal cuts short, and
+            // the count looked at.
+            Err(_) => {
+                taaj::sleep_unless_signalled(abi::TICKS_PER_SECOND);
+                if unless.ran() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+        }
+    }
     errno.store(EINTR, Ordering::Relaxed);
     -1
 }

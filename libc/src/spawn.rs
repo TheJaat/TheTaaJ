@@ -2086,27 +2086,72 @@ fn news_asked(options: c_int) -> u64 {
 /// asks for (abi::wait_events). With `no_hang`, None at once if none
 /// has ended and none has news asked for: with news, call 91 with
 /// NOHANG (k45-kernel-2), whose TimedOut is `wait_events_now`'s None.
-/// Err if the kernel refuses (no such process).
-fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, ()> {
-    if no_hang && news == 0 {
-        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
-            return Ok(None);
+/// Err(ECHILD) if the kernel refuses (no such process), Err(EINTR) if a
+/// handler installed without SA_RESTART ran on this thread while it
+/// waited (eintr-1): the wait is made here, interruptible, and the
+/// look without waiting after it.
+fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(usize, Change)>, c_int> {
+    if no_hang {
+        return look_change(handles, news);
+    }
+    let unless = crate::interrupt::Unless::restartable();
+    // An end is READY; with news, JOB says an end or news not yet told.
+    let what = if news == 0 { abi::wait::READY } else { abi::wait::JOB };
+    let entries: Vec<[Handle; 2]> = handles.iter().map(|&handle| [handle, what]).collect();
+    let mut woken_for_nothing = false;
+    loop {
+        if let Some(found) = look_change(handles, news)? {
+            return Ok(Some(found));
         }
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        // Woken with nothing asked for there - news `news` does not ask
+        // about (a continue, for WUNTRACED alone) keeps JOB ready - the
+        // next look is a tick later, not at once.
+        let waited = if woken_for_nothing {
+            unless.wait(&[], Some(taaj::monotonic_ns() + 1_000_000_000 / abi::TICKS_PER_SECOND))
+        } else {
+            unless.wait(&entries, None)
+        };
+        match waited {
+            Err(taaj::Error::Interrupted) => return Err(crate::errno::EINTR),
+            Ok(Some(_)) => woken_for_nothing = true,
+            Ok(None) => woken_for_nothing = false,
+            // More children than one wait takes (abi::WAIT_HANDLES_MAX),
+            // or a handle the wait refuses: the kernel's own wait, which
+            // restarts after every handler, as before.
+            Err(_) => return blocking_change(handles, news),
+        }
     }
+}
+
+/// `wait_change`'s wait as the kernel makes it: a handler does not end it.
+fn blocking_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
     if news == 0 {
-        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ());
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
     }
-    let told = if no_hang { taaj::wait_events_now(handles, news) } else { taaj::wait_events(handles, news).map(Some) };
-    let Some((index, event)) = told.map_err(|_| ())? else {
-        return Ok(None);
-    };
-    let change = match event {
+    let (index, event) = taaj::wait_events(handles, news).map_err(|_| ECHILD)?;
+    Ok(Some((index, change_of(event))))
+}
+
+fn change_of(event: abi::wait_events::Event) -> Change {
+    match event {
         abi::wait_events::Event::Ended(code) => Change::Ended(code),
         abi::wait_events::Event::Stopped(signal) => Change::Stopped(signal as c_int),
         abi::wait_events::Event::Continued => Change::Continued,
+    }
+}
+
+/// `wait_change` with no wait: None if nothing asked for has happened.
+fn look_change(handles: &[Handle], news: u64) -> Result<Option<(usize, Change)>, c_int> {
+    if news == 0 {
+        if matches!(taaj::object_wait_until(handles, 0), Ok(None)) {
+            return Ok(None);
+        }
+        return taaj::wait_any(handles).map(|(index, code)| Some((index, Change::Ended(code)))).map_err(|_| ECHILD);
+    }
+    let Some((index, event)) = taaj::wait_events_now(handles, news).map_err(|_| ECHILD)? else {
+        return Ok(None);
     };
-    Ok(Some((index, change)))
+    Ok(Some((index, change_of(event))))
 }
 
 /// `waitpid(process, status, options)`: waits for the child `process`
@@ -2131,7 +2176,7 @@ pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_
     let (index, change) = match wait_change(&handles, news_asked(options), options & WNOHANG != 0) {
         Ok(Some(found)) => found,
         Ok(None) => return 0,
-        Err(()) => return crate::descriptors::fail(ECHILD),
+        Err(code) => return crate::descriptors::fail(code),
     };
     let (id, handle) = waiting[index];
     if let Change::Ended(_) = change {
@@ -2207,7 +2252,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
         let (index, change) = match wait_change(&handles, news_asked(options), no_hang) {
             Ok(Some(found)) => found,
             Ok(None) => return 0,
-            Err(()) => return crate::descriptors::fail(ECHILD),
+            Err(code) => return crate::descriptors::fail(code),
         };
         let (child, handle) = waiting[index];
         if let (Change::Ended(_), false) = (change, ends) {

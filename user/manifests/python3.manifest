@@ -5,9 +5,15 @@
 #   dev    /dev/null: subprocess.DEVNULL, and os.devnull for scripts
 #   init   starting programs: subprocess, by posix_spawn (the patch's
 #          Lib/subprocess.py), and os.posix_spawn itself
+#   net    sockets: the socket module, asyncio, http.client, urllib,
+#          xmlrpc, socketserver, logging's handlers - and a server on
+#          127.0.0.1, which CPython's own tests open by the hundred
+#          (k264-5: about 390 of them failed, five modules hung, with
+#          bind refused); a program it starts gets net too
 # Not proc: the one /proc name it reads, /proc/self/exe (to find its
 # library), the C library answers itself.
 uses files
 uses tmp
 uses dev
 uses init
+uses net

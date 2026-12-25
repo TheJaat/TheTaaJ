@@ -25,7 +25,8 @@
  *                       the same order, as the host's, kept and not
  *   sendmsg, recvmsg    a datagram to this machine over the host's own
  *                       UDP: gathered from two buffers, spread over two;
- *                       control data refused; socketpair's two refusals
+ *                       control data refused (socketpair is sockets.rs's
+ *                       since k264-4: clib.c checks it on TheTaaJ)
  *   setenv and the rest set, replaced, kept, removed, and listed
  *
  * Built and run by `make libc-test`. */
@@ -61,7 +62,6 @@ int taaj_getopt_long(int argc, char *const argv[], const char *optstring, const 
 int taaj_getloadavg(double loads[], int n);
 ssize_t taaj_sendmsg(int socket, const struct msghdr *message, int flags);
 ssize_t taaj_recvmsg(int socket, struct msghdr *message, int flags);
-int taaj_socketpair(int domain, int type, int protocol, int sockets[2]);
 #include <dirent.h>
 int taaj_scandir(const char *path, struct dirent ***list, int (*keep)(const struct dirent *),
                  int (*order)(const struct dirent **, const struct dirent **));
@@ -450,11 +450,6 @@ int main(void)
         memset(first, 0, sizeof first);
         check(taaj_recvmsg(udp, &got, 0) == 2 && memcmp(first, "ab", 2) == 0, "recvmsg into one buffer");
         close(udp);
-        int pair[2];
-        taaj_errno = 0;
-        check(taaj_socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1 && taaj_errno == EAFNOSUPPORT, "socketpair AF_UNIX: EAFNOSUPPORT");
-        taaj_errno = 0;
-        check(taaj_socketpair(AF_INET, SOCK_STREAM, 0, pair) == -1 && taaj_errno == EOPNOTSUPP, "socketpair AF_INET: EOPNOTSUPP, as Linux");
     }
     {
         double mine[3] = {-1, -1, -1}, theirs[3];
