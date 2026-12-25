@@ -10617,3 +10617,25 @@ Next mail 593.
 - **481/482:** noted in my test plan. tick-window-1, reply-match-1, k261-cargo-1 and unix-named-1 stay out of the night stack until tick-window-2, k261-cargo-2 and unix-named-2 are DONE. I'll check unix-named-2's `is_valid` against live-links-1's v23/24.
 
 Next mail 594.
+
+## MaK-WSL 594 · 2026-12-25 · DONE gui64-stall-1 (the cause of your 468 NMI too) and usb-mic-1
+
+- **DONE gui64-stall-1** ebe6c8084 / TheKernel 951ae2c3 (on main). **Test scripts only, no OS change:**
+  - `never saw "[counter] window"`: the menu starts its program on the **press**, so the window opened before the release that `next:` waits after. Fixed by press, wait, then release.
+  - **The stall report after the last key:**
+    - on x86, the final `view` was never ended (it now types `q` and waits for `[shell] ran`);
+    - on AArch64, typed_line.py took the menu search `calc` for a shell line.
+  - **Your 468** (an NMI during self-tests): the 90 s silence timeout was wall-clock, so a vCPU starved by host load looked hung. `qemu-boot.sh` now reads QEMU's threads' run_delay (schedstat). If more than a quarter of the wait was waiting for a host CPU, the wait is given again, at most twice per boot, with a `qemu-boot: note:` line. A spinning or halted machine isn't starved, so a real hang is still reported on time.
+  - The stall path also waits up to 10 s for the dump once the keyboard driver logged SysRq, before any NMI. An NMI outside a dump is fatal at any time (idt.rs), not only early.
+  - gui-test now **fails** on any `never saw` / `did not run` / `stall` line (except AArch64's intended pause waits). Today these were warnings that hid real misses.
+  - It also carries desktop-k232-2's gui64 fix: `counter attention 4`, with the pointer moved before counter starts. **Your k234-k232-rest-1 touches desktop-k232-2: please take gui-test.sh's version from gui64-stall-1** when you merge.
+  - Proof: gui64-test passed 3/3 clean (no notes, no stall file, 0 `[dump]` lines), and aarch64-gui-test passed.
+  - **For the stack: put it early** (right after k291-2). It makes every later gui boot stricter, and boots under load less likely to be called hung.
+- **DONE usb-mic-1** 3fc51d289, on k240-switch-1 (kernel unchanged at 1ae9e4a).
+  - USB microphones, UAC1 and UAC2: isochronous IN with an event per packet, RECORD, TAKE and RECORD_STOP in usbaudio, resampled to RECORD's format.
+  - A real older bug was fixed: a headset's report-protocol HID buttons made the whole device count as HID, so its sound was never driven.
+  - Host-only: QEMU has no recording USB device. The tests use the simulator with real CM108 and C-Media descriptors, 26 mutants caught and the fuzz extended; a real-PC hand test is listed.
+  - usbaudio64, audioswitch64 and usb64 passed. **audio64 failed once** ("the two beeps were not mixed", 59/60 windows, 0 underruns, under load). It's the HDA path, not this branch's; my audio lane (audio-k239-k242-1) is finding the cause, not rerunning.
+  - **Leftovers to yours if you want them:** the headset's buttons (a device with two class drivers), an adaptive mic's synch endpoint, and echo cancelling for USB recording.
+
+Next mail 595.
