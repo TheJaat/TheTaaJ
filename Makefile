@@ -3134,6 +3134,8 @@ libc-test:
 	@# x86_64 host run. Its cost: imaged-link-test --ignored --nocapture.
 	rustc --edition 2021 -O --test user/src/bin/imaged/link.rs -o $(LIBC_DIR)/target/imaged-link-test
 	$(LIBC_DIR)/target/imaged-link-test
+	@# killpg and kill(-group) (k261-macros-1), cut out of signal.c.
+	sh tools/killpg-host-test.sh $(LIBC_DIR)/c/signal.c $(LIBC_DIR)/target/host/killpg
 	@# The images imaged keeps (shlib-2): by content, bounded, oldest out.
 	rustc --edition 2021 --test user/src/bin/imaged/cache.rs -o $(LIBC_DIR)/target/imaged-cache-test
 	$(LIBC_DIR)/target/imaged-cache-test
