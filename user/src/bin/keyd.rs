@@ -825,11 +825,14 @@ impl Keyd {
                 // keyring.volumes: a sealing key alone - a volume's slot is
                 // wrapped by one (the secret wiped by its drop). keyring.host:
                 // an Ed25519 signing key alone, whatever its name says;
-                // keyring.bluetooth and keyring.wifi: a sealing key alone.
+                // keyring.bluetooth and keyring.wifi: a sealing key alone -
+                // but keyring.wifi's `wifi.eap.*`, a client certificate's
+                // signing key (k218-eap-1).
                 let host = scope == Scope::Host;
                 let bluetooth = scope == Scope::Bluetooth || scope == Scope::Wifi;
+                let wifi_signer = scope == Scope::Wifi && name.starts_with(keyring::WIFI_EAP_PREFIX);
                 let opened = opened.and_then(|(kind, secret, origin)| {
-                    if ((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign) {
+                    if wifi_signer && kind != Kind::Sign || !wifi_signer && (((volumes || bluetooth) && kind != Kind::Seal) || (host && kind != Kind::Sign)) {
                         Err(Error::WrongKind)
                     } else {
                         Ok((kind, secret, origin))
@@ -1308,9 +1311,10 @@ impl Keyd {
         }
         // Had on keyring.bluetooth (bt-keyring-1): Seal, Unseal, and
         // Describe - its kind alone, below.
-        // Had on keyring.wifi (k218-wifi-1): the same.
+        // Had on keyring.wifi (k218-wifi-1): the same; a client
+        // certificate's signing key (k218-eap-1) Sign, Public and Describe.
         if wifi_only {
-            if let Some(why) = keyring::wifi_key_refuses(message) {
+            if let Some(why) = keyring::wifi_key_refuses(message, kind) {
                 reply.push(REFUSED);
                 reply.extend_from_slice(why);
                 if let Some(channel) = new_channel {

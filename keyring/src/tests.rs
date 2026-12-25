@@ -1263,7 +1263,7 @@ fn keyring_wifi_answers_its_few_requests_alone() {
         let (_, message) = every_request().into_iter().find(|(w, _)| *w == what).unwrap();
         assert_eq!(wifi_refuses(&message), Some(&b"not a request on keyring.wifi: it opens or makes a Wi-Fi key, and waits for the ring, alone"[..]), "{what}");
     }
-    let narrow = Some(&b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*"[..]);
+    let narrow = Some(&b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*, or a client certificate's signing key named wifi.eap.* (opened, not made)"[..]);
     for name in ["host.ssh-ed25519", "bluetooth.bonds", "disk", "wifi.", "wifi", "wifi.Bad"] {
         assert_eq!(wifi_refuses(&encoded(|b| Open { name }.encode(b))), narrow, "Open {name}");
         assert_eq!(wifi_refuses(&encoded(|b| Make { kind: 1, name }.encode(b))), narrow, "Make {name}");
@@ -1279,17 +1279,49 @@ fn keyring_wifi_answers_its_few_requests_alone() {
     assert_eq!(wifi_refuses(&encoded(|b| WaitUnlocked { name: "" }.encode(b))), None);
     assert!(wifi_refuses(&[]).is_some());
     assert!(wifi_refuses(&[0xEE, 1, 2]).is_some());
+    // k218-eap-1: a client certificate's signing key, wifi.eap.*, opened
+    // and waited for - never made here (it is imported on keyring.admin).
+    assert_eq!(wifi_refuses(&encoded(|b| Open { name: "wifi.eap.ann" }.encode(b))), None);
+    assert_eq!(wifi_refuses(&encoded(|b| WaitUnlocked { name: "wifi.eap.ann" }.encode(b))), None);
+    for kind in [1u8, 2, 3, 4] {
+        assert_eq!(wifi_refuses(&encoded(|b| Make { kind, name: "wifi.eap.ann" }.encode(b))), narrow, "Make kind {kind}");
+    }
+    assert_eq!(wifi_refuses(&encoded(|b| Open { name: "wifi.eap." }.encode(b))), narrow, "no name after the prefix");
+    assert_eq!(wifi_refuses(&encoded(|b| Open { name: "wifi.eap.Ann" }.encode(b))), narrow, "not a valid name");
+}
+
+#[test]
+fn keyring_wifi_reaches_client_certificates_signing_keys() {
+    assert!(wifi_key_allowed("wifi.eap.ann", Kind::Sign));
+    assert!(!wifi_key_allowed("wifi.eap.ann", Kind::Seal), "a wifi.eap.* key signs");
+    assert!(!wifi_key_allowed("wifi.eap.ann", Kind::SignHybrid));
+    assert!(!wifi_key_allowed("wifi.eap.", Kind::Sign));
+    assert!(!wifi_key_allowed("wifi.networks", Kind::Sign), "other wifi.* keys seal");
+    assert_eq!(WIFI_EAP_PREFIX, "wifi.eap.");
+}
+
+#[test]
+fn a_client_certificates_key_had_on_keyring_wifi_signs_alone() {
+    let allowed = ["Sign", "Public", "Describe"];
+    for (what, message) in every_request() {
+        let refused = wifi_key_refuses(&message, Kind::Sign);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}");
+        if !allowed.contains(&what) {
+            assert_eq!(refused, Some(&b"a client certificate's key had on keyring.wifi signs alone"[..]), "{what}");
+        }
+    }
 }
 
 #[test]
 fn a_key_had_on_keyring_wifi_seals_and_unseals_alone() {
     let allowed = ["Seal", "Unseal", "Describe"];
     for (what, message) in every_request() {
-        let refused = wifi_key_refuses(&message);
+        let refused = wifi_key_refuses(&message, Kind::Seal);
         assert_eq!(refused.is_none(), allowed.contains(&what), "{what}");
         if !allowed.contains(&what) {
             assert_eq!(refused, Some(&b"a key had on keyring.wifi seals and unseals alone"[..]), "{what}");
         }
     }
-    assert!(wifi_key_refuses(&[]).is_some());
+    assert!(wifi_key_refuses(&[], Kind::Seal).is_some());
+    assert!(wifi_key_refuses(&[], Kind::Sign).is_some());
 }
