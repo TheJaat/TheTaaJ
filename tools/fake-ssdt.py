@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
 with `-acpitable file=OUT`. The values are fixed per boot - the test
 chooses them by making the table:
 
-  \\_TZ.TZ00   a thermal zone: _TMP, _CRT, _PSV, _AC0 (degrees Celsius
+  \\_TZ.TZ00   a thermal zone: _TMP, _CRT, _HOT (with --hot), _PSV, _AC0 (degrees Celsius
               given, deci-Kelvin in the table, as ACPI says), _AL0 the
               fan \\_SB.FAN0, _TSP;
   \\_SB.FAN0   a fan (PNP0C0B) whose _PR0 is \\_SB.PFAN, a power resource
@@ -330,7 +330,7 @@ def touchpads():
     return scope("\\_SB.PCI0", device("I2C1", controller))
 
 
-def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None):
+def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -409,6 +409,10 @@ def build(tmp=None, crt=None, psv=None, ac0=None, battery=None, ac=None, ec=None
         zone = temperature + name("_TSP", integer(100))
         if crt is not None:
             zone += name("_CRT", dk(crt))
+        if hot is not None:
+            # _HOT (sysinfo-thermal-1): the trip at which sleeping is
+            # wise - only read and told (sysinfo), logged by power.
+            zone += name("_HOT", dk(hot))
         if psv is not None:
             zone += name("_PSV", dk(psv))
         if ac0 is not None:
