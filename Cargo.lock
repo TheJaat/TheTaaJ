@@ -93,6 +93,7 @@ dependencies = [
  "ext4",
  "fat",
  "ntfs",
+ "ring",
  "taajfs",
 ]
 

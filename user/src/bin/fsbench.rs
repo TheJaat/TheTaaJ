@@ -42,6 +42,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use fileserver::{DiskStore, Store};
+use fileserver::protocol::{self, Kind, Status};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
 
@@ -266,6 +267,7 @@ fn many_names(files: &Files) -> Result<(), (&'static str, FileError)> {
     // Looked up in a mixed order: 7919 is prime, so n * 7919 mod 2000
     // goes through every name once.
     let looked = timed(NAMES, |n| files.stat(&name(n * 7919 % NAMES)).map(|_| ())).map_err(|e| ("looking a name up", e))?;
+    through_a_ring(files, &name)?;
     let start = taaj::monotonic_ns();
     let listed = files.list("fsbench/many", |_, _, _| {}).map_err(|e| ("listing the directory", e))?;
     let list = taaj::monotonic_ns() - start;
@@ -282,6 +284,87 @@ fn many_names(files: &Files) -> Result<(), (&'static str, FileError)> {
         mean(removed, NAMES)
     );
     Ok(())
+}
+
+/// K251 step 3 (k251-rings-1): the same lookups through a ring
+/// (`Files::ring`) and by a call each, in turn - four rounds of NAMES
+/// each way, so that a busy host slows both alike - then names made and
+/// removed both ways. Every answer through the ring is checked: its tag
+/// one asked, its name's kind. A service without rings: said, and
+/// nothing measured.
+fn through_a_ring(files: &Files, name: &impl Fn(usize) -> String) -> Result<(), (&'static str, FileError)> {
+    let mut ring = match files.ring() {
+        Ok(ring) => ring,
+        Err(error) => {
+            println!("fsbench: no ring for files ({}): measured by calls only", error.describe());
+            return Ok(());
+        }
+    };
+    let stat = |n: usize| (protocol::STAT, name(n * 7919 % NAMES), protocol::STAT_FOLLOW, Vec::new());
+    let (mut by_calls, mut by_ring) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        by_calls.push(timed(NAMES, |n| files.stat(&name(n * 7919 % NAMES)).map(|_| ())).map_err(|e| ("looking a name up", e))?);
+        by_ring.push(ringed(&mut ring, NAMES, &stat, |reply| protocol::stat(&reply[1..]).is_some_and(|(kind, _)| kind == Kind::File)).map_err(|e| ("looking a name up through a ring", e))?);
+    }
+    // Made: the second half of a new directory's names through the ring,
+    // the first by calls; removed the same way.
+    files.make_directory("fsbench/ringed").map_err(|e| ("making fsbench/ringed", e))?;
+    let half = NAMES / 2;
+    let other = |n: usize| format!("fsbench/ringed/n{n:04}");
+    let made_calls = timed(half, |n| files.append(&other(n), &[]).map(|_| ())).map_err(|e| ("making a name", e))?;
+    let make = |n: usize| (protocol::WRITE, other(half + n), protocol::APPEND, Vec::new());
+    let made_ring = ringed(&mut ring, half, &make, |reply| reply[0] == Status::Ok as u8).map_err(|e| ("making a name through a ring", e))?;
+    let listed = files.list("fsbench/ringed", |_, _, _| {}).map_err(|e| ("listing fsbench/ringed", e))?;
+    if listed != NAMES {
+        return Err(("names made through a ring: not every one was there", FileError::Refused(Status::BadRequest)));
+    }
+    let removed_calls = timed(half, |n| files.remove(&other(n))).map_err(|e| ("removing a name", e))?;
+    let remove = |n: usize| (protocol::REMOVE, other(half + n), 0, Vec::new());
+    let removed_ring = ringed(&mut ring, half, &remove, |reply| reply[0] == Status::Ok as u8).map_err(|e| ("removing a name through a ring", e))?;
+    files.remove("fsbench/ringed").map_err(|e| ("removing fsbench/ringed (not empty?)", e))?;
+    let each = |times: &[u64]| times.iter().map(|&ns| mean(ns, NAMES)).collect::<Vec<_>>().join(", ");
+    println!("fsbench: looked up by a call each {} us, through a ring {} us each (4 rounds of {NAMES}, in turn)", each(&by_calls), each(&by_ring));
+    println!(
+        "fsbench: {half} names made by a call each {} us, through a ring {} us; removed {} us, {} us",
+        mean(made_calls, half),
+        mean(made_ring, half),
+        mean(removed_calls, half),
+        mean(removed_ring, half)
+    );
+    let (rung, slept) = ring.counts();
+    println!("fsbench: the ring's {} requests cost {rung} doorbells and {slept} waits for an answer", 4 * NAMES + 2 * half);
+    println!("fsbench: the ring's waits for an answer that ran out and found it there: {}", ring.late_wakes());
+    Ok(())
+}
+
+/// `count` requests through `ring` - `request(n)` the nth - kept as many
+/// at once as the ring takes; each answer checked by `good`. The time
+/// taken.
+fn ringed(ring: &mut taaj::files::FileRing, count: usize, request: &impl Fn(usize) -> (u8, String, u64, Vec<u8>), good: impl Fn(&[u8]) -> bool) -> Result<u64, FileError> {
+    let start = taaj::monotonic_ns();
+    let mut reply = taaj::message_buffer::MessageBuffer::zeroed();
+    let mut asked = alloc::collections::BTreeMap::new();
+    let (mut next, mut done) = (0, 0);
+    while done < count {
+        while next < count && ring.in_flight() < fileserver::rings::IN_FLIGHT_MAX {
+            let (op, name, number, data) = request(next);
+            match ring.submit(op, &name, number, &data) {
+                Ok(tag) => {
+                    asked.insert(tag, next);
+                    next += 1;
+                }
+                Err(FileError::Refused(Status::Busy)) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let (tag, length) = ring.answer(&mut reply)?;
+        if asked.remove(&tag).is_none() || length == 0 || !good(&reply[..length]) {
+            eprintln!("fsbench: a ring's answer, tag {tag}: {:?}", &reply[..length.min(16)]);
+            return Err(FileError::Refused(Status::from_u8(reply[0])));
+        }
+        done += 1;
+    }
+    Ok(taaj::monotonic_ns() - start)
 }
 
 /// J115: what a C program's small files cost - `open(O_CREAT|O_TRUNC)`,

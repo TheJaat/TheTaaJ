@@ -51,6 +51,7 @@ pub mod proc;
 pub mod lost;
 pub mod view;
 pub mod ram;
+pub mod rings;
 pub mod save;
 pub mod unlock;
 pub mod watch;
@@ -550,6 +551,17 @@ pub mod protocol {
     pub const SHM_OPEN: u8 = LONG + 50;
     pub const SHM_SIZE: u8 = LONG + 51;
     pub const SHM_UNLINK: u8 = LONG + 52;
+    /// A ring for this channel's requests (K251 step 3, k251-rings-1;
+    /// `crate::rings`): asked only in place (HERE) on an open file's or
+    /// directory's channel - one client's - with one handle, the
+    /// service's end of a new channel, the doorbell. Answered Ok with a
+    /// memory object of `rings::MEMORY` bytes, the two rings; then the
+    /// requests `rings::takes` names may come through it, each served
+    /// as on this channel. BadRequest on a root channel or without the
+    /// doorbell, Busy past `rings::RINGS_MAX`; a service from before
+    /// answers BadRequest too, and the client keeps to messages. (53-54
+    /// are unix-named-1's socket requests, 55 left free.)
+    pub const RING: u8 = LONG + 56;
     pub const SHM_CREATE: u64 = 1;
     pub const SHM_EXCLUSIVE: u64 = 2;
     pub const SHM_WRITE: u64 = 4;
@@ -2403,6 +2415,7 @@ mod idl_tests {
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
             Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK, UserKey = protocol::USER_KEY,
             ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
+            Ring = protocol::RING,
         );
     }
 

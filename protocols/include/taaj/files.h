@@ -58,6 +58,7 @@
 #define FILES_OP_SHM_OPEN 114
 #define FILES_OP_SHM_SIZE 115
 #define FILES_OP_SHM_UNLINK 116
+#define FILES_OP_RING 120
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -825,6 +826,21 @@ static inline size_t files_shm_unlink_encode(unsigned char *out, size_t room, co
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 116))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A ring for this channel's requests (K251 step 3, k251-rings-1): asked only in place (HERE), on an open file's or directory's own channel, `name` "", with one handle, the service's end of a new channel - the doorbell. Answered Ok with a memory object of 135168 bytes: two rings (the `ring` crate's layout), requests from offset 0 (65536 bytes of data), answers from 65728 (65536). A record's tag is the client's number for a request, and its answer's; a request's bytes are the request as it would be sent without HERE, an answer's the answer as it would come. Only List, Read, Write, Truncate, Remove, Stat, Mkdir, Rename, Touch, Chmod, Chown, Utimes, Symlink, Readlink, Link, Attrs, AttrRead, AttrWrite, AttrRemove and WriteWhole come through it (anything else is answered BadRequest there), each served as on this channel; at most 32 owed answers. The client rings the service - a message of one byte on the doorbell - only when the request ring's sleeping word is set, and after reading answers when its waiting word is; the service wakes a client whose answer ring's sleeping word is set with a shared futex on that word. The ring goes when this channel or the doorbell closes. BadRequest on a root channel or without the doorbell; Busy past 16 rings in the service. Handles: answer, doorbell. Its length, or 0 if it does not fit. */
+static inline size_t files_ring_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 120))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

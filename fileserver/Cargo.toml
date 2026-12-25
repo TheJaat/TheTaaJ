@@ -11,6 +11,8 @@ taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 ext4 = { path = "../ext4" }
 ntfs = { path = "../ntfs" }
+# The rings for files (K251 step 3, `rings`).
+ring = { path = "../ring" }
 
 [dev-dependencies]
 # Its protocol as idl/files.idl says it (K152).

@@ -28,6 +28,7 @@ dependencies = [
  "fat",
  "ntfs",
  "protocols",
+ "ring",
  "taajfs",
 ]
 
@@ -37,6 +38,10 @@ version = "0.1.0"
 
 [[package]]
 name = "protocols"
+version = "0.1.0"
+
+[[package]]
+name = "ring"
 version = "0.1.0"
 
 [[package]]

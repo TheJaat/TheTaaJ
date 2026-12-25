@@ -59,6 +59,7 @@ pub const OP_USER_KEY: u8 = 113;
 pub const OP_SHM_OPEN: u8 = 114;
 pub const OP_SHM_SIZE: u8 = 115;
 pub const OP_SHM_UNLINK: u8 = 116;
+pub const OP_RING: u8 = 120;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1978,6 +1979,43 @@ impl<'a> ShmUnlink<'a> {
     }
 }
 
+/// A ring for this channel's requests (K251 step 3, k251-rings-1): asked only in place (HERE), on an open file's or directory's own channel, `name` "", with one handle, the service's end of a new channel - the doorbell. Answered Ok with a memory object of 135168 bytes: two rings (the `ring` crate's layout), requests from offset 0 (65536 bytes of data), answers from 65728 (65536). A record's tag is the client's number for a request, and its answer's; a request's bytes are the request as it would be sent without HERE, an answer's the answer as it would come. Only List, Read, Write, Truncate, Remove, Stat, Mkdir, Rename, Touch, Chmod, Chown, Utimes, Symlink, Readlink, Link, Attrs, AttrRead, AttrWrite, AttrRemove and WriteWhole come through it (anything else is answered BadRequest there), each served as on this channel; at most 32 owed answers. The client rings the service - a message of one byte on the doorbell - only when the request ring's sleeping word is set, and after reading answers when its waiting word is; the service wakes a client whose answer ring's sleeping word is set with a shared futex on that word. The ring goes when this channel or the doorbell closes. BadRequest on a root channel or without the doorbell; Busy past 16 rings in the service.
+///
+/// Its handles, in order: answer, doorbell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ring<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Ring<'a> {
+    pub const OP: u8 = 120;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text16(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text16(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Ring { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 25 NameTooLong, 26 WouldBlock, 27 Deadlock, 28 NoMedium, 29 Locked, 30 IsLink), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -2177,6 +2215,7 @@ pub enum Request<'a> {
     ShmOpen(ShmOpen<'a>),
     ShmSize(ShmSize<'a>),
     ShmUnlink(ShmUnlink<'a>),
+    Ring(Ring<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -2235,6 +2274,7 @@ impl<'a> Request<'a> {
             ShmOpen::OP => ShmOpen::decode(message).map(Request::ShmOpen),
             ShmSize::OP => ShmSize::decode(message).map(Request::ShmSize),
             ShmUnlink::OP => ShmUnlink::decode(message).map(Request::ShmUnlink),
+            Ring::OP => Ring::decode(message).map(Request::Ring),
             _ => None,
         }
     }
@@ -2456,6 +2496,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(ShmUnlink::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::ShmUnlink(sent)));
+        let sent = Ring { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ring::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ring(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

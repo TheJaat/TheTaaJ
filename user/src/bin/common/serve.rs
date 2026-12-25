@@ -662,6 +662,38 @@ struct Service<'a, S: Store> {
     /// session - else a log-out of one session could count out another's,
     /// and the key go while a session still uses it.
     unheld: Vec<(u16, u32)>,
+    /// The rings its clients asked for (K251 step 3, `Ringed`).
+    rings: Vec<Ringed>,
+    /// The answers to requests that came through a ring, kept until
+    /// their group's commit as `Answer`s are: the ring's number, the
+    /// request's tag, the answer.
+    ring_answers: Vec<(u64, u32, Vec<u8>)>,
+}
+
+/// A ring for one open node's requests (K251 step 3, k251-rings-1;
+/// `fileserver::rings`): the service's memory, granted on that node's
+/// channel, each request in it served as on that channel.
+struct Ringed {
+    /// Its number in the port's keys (RING | id).
+    id: u64,
+    /// The open node's number in `opened`: the ring goes with it.
+    node: u64,
+    /// The service's end of the doorbell.
+    doorbell: Handle,
+    base: *mut u8,
+    served: fileserver::rings::Served,
+    /// Requests are waiting that it may take: served again at the next
+    /// turn of the loop, without a doorbell (none comes while it is
+    /// awake).
+    ready: bool,
+}
+
+impl Drop for Ringed {
+    fn drop(&mut self) {
+        let _ = taaj::port_unbind(port(), RING | self.id);
+        let _ = taaj::close(self.doorbell);
+        let _ = taaj::memory_unmap(self.base);
+    }
 }
 
 /// A user's session held by a channel (k184-rest-1).
@@ -737,11 +769,15 @@ const SESSIONS_MAX: usize = 64;
 /// gives back. (9: k184-rest-2's SESSION has 8 - both took 8 on their
 /// own bases, as WAITER and POWER did before: the check below.)
 const PRESSURE: u64 = 9 << 32;
+/// A ring's doorbell (K251 step 3, k251-rings-1): its client wrote
+/// requests while the service slept, or read answers that waited for
+/// room; or it closed the doorbell. The low half is the ring's number.
+const RING: u64 = 10 << 32;
 // Every kind's key its own: two kinds on one key would send one's
 // events to the other's arm, unseen (night-b7, night-b13, full-1222).
 // A kind added on a branch goes in this list too.
 const _: () = {
-    let keys = [STREAM, ROOM, NODE, WATCH, WAITER, POWER, EXTRA, SESSION, PRESSURE];
+    let keys = [STREAM, ROOM, NODE, WATCH, WAITER, POWER, EXTRA, SESSION, PRESSURE, RING];
     let mut i = 0;
     while i < keys.len() {
         assert!(keys[i] & !KIND == 0 && keys[i] != 0, "a kind's key is in the high half");
@@ -1065,6 +1101,8 @@ pub fn serve_extra<'a, S: Store>(
         sessions: Vec::new(),
         next_session: 1,
         unheld: Vec::new(),
+        rings: Vec::new(),
+        ring_answers: Vec::new(),
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -1273,9 +1311,17 @@ pub fn serve_extra<'a, S: Store>(
         // power again (fs-suspend-1), and a look at memory for the block
         // cache (j115-9).
         service.keep.arm();
-        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).min();
+        // A ring with requests it may take: served next, after a look at
+        // whatever else is ready (K251 step 3).
+        let rings_ready = service.rings.iter().any(|ring| ring.ready).then(taaj::ticks);
+        let until = wait.into_iter().chain(deferred).chain(power_try.map(|(when, _)| when)).chain(service.keep.look_at).chain(rings_ready).min();
         let mut from = match taaj::port_wait(port, &mut keys, until) {
             Ok(Some(_)) => keys[0],
+            // A ring ready, nothing else: its requests are the group's
+            // first - unless files made wait for their commit's time.
+            Ok(None) if rings_ready.is_some() && !deferred.is_some_and(|when| taaj::ticks() >= when) && service.rings.iter().any(|ring| ring.ready) => {
+                service.rings.iter().find(|ring| ring.ready).map_or(RING, |ring| RING | ring.id)
+            }
             Ok(None) => {
                 // No request in time to carry the files made: committed
                 // now, on their own - when their time came, or when a
@@ -1370,6 +1416,7 @@ pub fn serve_extra<'a, S: Store>(
             for answer in answers.drain(..) {
                 answer.send();
             }
+            send_ring_answers(&mut service, None);
             close_after_answers(&mut service.closing);
             service.times.lap(SEND);
             // The watches are told once it is on the disk; the MAP cache
@@ -1394,12 +1441,14 @@ pub fn serve_extra<'a, S: Store>(
             for answer in answers.drain(..) {
                 answer.refuse(status);
             }
+            send_ring_answers(&mut service, Some(status));
             close_after_answers(&mut service.closing);
             return CANNOT_WRITE;
         }
         for answer in answers.drain(..) {
             answer.send();
         }
+        send_ring_answers(&mut service, None);
         close_after_answers(&mut service.closing);
         service.times.lap(SEND);
         // And the watches told what changed: on the disk, and answered.
@@ -1436,6 +1485,161 @@ pub fn serve_extra<'a, S: Store>(
             println!("[{name}] asked to stall: answering nothing for {ticks} ticks");
             taaj::sleep(ticks);
             println!("[{name}] answering again");
+        }
+    }
+}
+
+/// A ring for open node `node`'s requests, its doorbell `doorbell`
+/// (K251 step 3): the memory made, mapped and given - the object to send
+/// with the answer - or why not. The doorbell is the ring's from here on.
+fn make_ring(rings: &mut Vec<Ringed>, node: u64, doorbell: Handle) -> Result<Handle, Status> {
+    use fileserver::rings::{Served as RingServed, MEMORY, RINGS_MAX};
+    if rings.len() >= RINGS_MAX {
+        return Err(Status::Busy);
+    }
+    let memory = taaj::memory_create(MEMORY as u64).map_err(|_| Status::Full)?;
+    let Ok(base) = taaj::memory_map(memory, true) else {
+        let _ = taaj::close(memory);
+        return Err(Status::Full);
+    };
+    // SAFETY: the mapping is MEMORY bytes, page-aligned, zeroed as made,
+    // and kept until the `Ringed` drops; the client's `Client` is the one
+    // other user - the object goes to it alone, on its own channel.
+    let Some(served) = (unsafe { RingServed::new(base) }) else {
+        let _ = taaj::memory_unmap(base);
+        let _ = taaj::close(memory);
+        return Err(Status::Full);
+    };
+    let id = next_id() & 0xFFFF_FFFF;
+    bind(doorbell, RING | id);
+    rings.push(Ringed { id, node, doorbell, base, served, ready: false });
+    Ok(memory)
+}
+
+/// One ring's turn (K251 step 3): its doorbells taken, the answers that
+/// waited for room written, and up to TAKE_MAX of its requests served -
+/// their answers kept with the group's (`ring_answers`). A doorbell
+/// closed, the node gone or the ring broken: the ring goes.
+fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
+    use fileserver::rings::{Taken, REFUSED, TAKE_MAX};
+    let Some(index) = service.rings.iter().position(|ring| ring.id == id) else {
+        return Served::Nothing;
+    };
+    let doorbell = service.rings[index].doorbell;
+    // Every byte on it taken: the port hears of the next. Anything else -
+    // its client closed it, or sent what a doorbell is not - and the
+    // ring goes.
+    let mut gone = false;
+    while let Ok(Some(_)) = taaj::poll(&[doorbell]) {
+        let mut bytes = [0u8; 8];
+        if taaj::receive(doorbell, &mut bytes, &mut []).is_err() {
+            gone = true;
+            break;
+        }
+    }
+    let node = service.opened.iter().find(|&&(_, _, opened)| opened == service.rings[index].node).map(|&(_, node, _)| node);
+    let Some(node) = node.filter(|_| !gone) else {
+        service.rings.swap_remove(index);
+        return Served::Nothing;
+    };
+    match service.rings[index].served.flush() {
+        Ok(true) => {
+            taaj::futex_wake_shared(service.rings[index].served.wake_word(), 1);
+        }
+        Ok(false) => {}
+        Err(_) => {
+            service.rings.swap_remove(index);
+            return Served::Nothing;
+        }
+    }
+    // Output streams emptied into their files first, as before any
+    // request (`serve_request`).
+    empty_outputs(service.store, &mut service.nodes, &mut service.streams, &mut service.message);
+    let mut took = 0;
+    while took < TAKE_MAX {
+        match service.rings[index].served.take(&mut service.message) {
+            Ok(Some(Taken::Serve { tag, length })) => {
+                let answer = serve_ring_request(service, node, length);
+                service.ring_answers.push((id, tag, answer));
+            }
+            Ok(Some(Taken::Refused { tag })) => service.ring_answers.push((id, tag, REFUSED.to_vec())),
+            Ok(None) => break,
+            Err(_) => {
+                service.rings.swap_remove(index);
+                service.ring_answers.retain(|&(ring, _, _)| ring != id);
+                return Served::Nothing;
+            }
+        }
+        took += 1;
+    }
+    let ring = &mut service.rings[index];
+    // More than a turn's: served again at the next turn. Else asleep -
+    // its client rings for the next - unless one came meanwhile.
+    ring.ready = ring.served.after_turn();
+    bind(doorbell, RING | id);
+    Served::Nothing
+}
+
+/// One request from a ring, its `length` bytes in `service.message`,
+/// served on open node `node` as the same request in place on its
+/// channel is (`serve_request`'s last steps): its answer.
+fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, length: usize) -> Vec<u8> {
+    if fileserver::rings::commits(&service.message[..length]) {
+        service.must_commit = true;
+    }
+    service.times.op = service.message[0];
+    // A request this service died serving twice is refused (K148).
+    if let Some(crashes) = service.crashes.as_mut() {
+        if crashes.begin(&service.message[..length]).is_err() {
+            return alloc::vec![Status::Poisoned as u8];
+        }
+    }
+    let answered = service.nodes.serve(&mut *service.store, node, &service.message[..length], &mut service.reply);
+    // A rename or a remove may have moved open nodes (K146).
+    if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&service.message[..length])) {
+        for &(channel, opened, id) in &service.opened {
+            if let Some(bytes) = service.nodes.describe(opened) {
+                hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
+            }
+        }
+    }
+    if let Some(crashes) = service.crashes.as_mut() {
+        crashes.end();
+    }
+    service.reply[..answered].to_vec()
+}
+
+/// The ring answers kept for the group, written to their rings - or, the
+/// commit having failed, `refused` in their place - and each client that
+/// sleeps woken, once (FUTEX_WAKE_SHARED on its answer ring's word: no
+/// message). A ring found broken goes.
+fn send_ring_answers<S: Store>(service: &mut Service<S>, refused: Option<Status>) {
+    if service.ring_answers.is_empty() {
+        return;
+    }
+    for (id, tag, bytes) in core::mem::take(&mut service.ring_answers) {
+        let Some(index) = service.rings.iter().position(|ring| ring.id == id) else {
+            continue;
+        };
+        let bytes = match refused {
+            Some(status) => alloc::vec![status as u8],
+            None => bytes,
+        };
+        match service.rings[index].served.answer(tag, &bytes) {
+            Ok(true) => {
+                taaj::futex_wake_shared(service.rings[index].served.wake_word(), 1);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                service.rings.swap_remove(index);
+            }
+        }
+    }
+    // Answers written may let a ring take what waited - or, with nothing
+    // waiting, leave it asleep for its client's next request.
+    for ring in &mut service.rings {
+        if !ring.ready {
+            ring.ready = ring.served.after_turn();
         }
     }
 }
@@ -1483,6 +1687,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         POWER => return power_events(service),
         PRESSURE => return pressure_heard(service),
         EXTRA => return extra_message(service, (key & !KIND) as usize),
+        RING => return serve_ring(service, key & !KIND),
         // A session's hold (k184-rest-1): its log-in closed it without a
         // REMOVE, or ended - the shell killed. The session counted out
         // now, not when the file service next restarts (891's limit).
@@ -1623,6 +1828,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             if let Some(hold) = service.hold.as_ref() {
                 hold.forget(&alloc::format!("node.{id}"));
             }
+            // A ring asked on it goes with it (K251 step 3).
+            service.rings.retain(|ring| ring.node != id);
             let _ = taaj::port_unbind(port(), NODE | id);
             // Closed once this group's answers are sent: one may be on
             // its way here, in place (j115-13).
@@ -1660,6 +1867,27 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         count
     };
     let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec(), handle: None, here };
+    // A ring (K251 step 3): only in place, on an open node's channel -
+    // one client's - with the doorbell, its one handle.
+    if n > 0 && message[0] == protocol::RING {
+        if !(here && from >= 2 && count == 2) {
+            if count > 1 {
+                close_all(&handles[1..count]);
+            }
+            return match handles[..count].first() {
+                Some(&to) => Served::Answer(answer(to, &[Status::BadRequest as u8])),
+                None => Served::Nothing,
+            };
+        }
+        let node = service.opened[from - 2].2;
+        return match make_ring(&mut service.rings, node, handles[1]) {
+            Ok(memory) => Served::Answer(Answer { to: handles[0], bytes: alloc::vec![Status::Ok as u8], handle: Some(memory), here }),
+            Err(status) => {
+                let _ = taaj::close(handles[1]);
+                Served::Answer(answer(handles[0], &[status as u8]))
+            }
+        };
+    }
     // A request this service died serving twice is refused, unserved
     // (K148): it would only take the service down again, for everyone.
     // Otherwise it is in the record until it has been served.
