@@ -6552,7 +6552,7 @@ endif
 # one cut short; a wrong name, an untrusted CA, no roots, VERIFYPEER,
 # VERIFYHOST or TLS 1.2 asked for - all refused). Needs cargo64's tree
 # (its patched curl) and the host's cmake.
-.PHONY: cargo-https-host-test cargo64-https-test curl-taaj-tls-host-test
+.PHONY: cargo-https-host-test cargo64-https-test aarch64-cargo-https-test curl-taaj-tls-host-test
 cargo-https-host-test:
 	@mkdir -p $(BUILD_DIR)
 	@VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) tools/cargo-https-test.sh host $(BUILD_DIR)/cargo-https-host.log
@@ -6571,6 +6571,23 @@ cargo64-https-test: iso64 user64 cprogs64 tfstool-rs cargo64
 	    $(CARGO_DIR)/cargo $(CARGO_RUSTC) $(CARGO_STD)/x86_64-unknown-taaj/lib/rustlib/x86_64-unknown-taaj/lib \
 	    $(CARGO_LLD) $(CARGO_DIR)/lib
 	@echo "cargo64-https-test passed"
+
+# The same on AArch64 TheTaaJ, under TCG (k261-arm-1): cargo-aarch64 is
+# built with the same backend (tools/build-cargo.sh, the same patch).
+CARGO_A64_HTTPS_LOG = $(BUILD_DIR)/aarch64/cargo-https.log
+aarch64-cargo-https-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs cargo-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(CARGO_A64_HTTPS_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),163840)
+	$(call sign-disk-for,$(CARGO_A64_HTTPS_LOG).disk,cargo=$(CARGO_A64_DIR)/cargo rustc=$(RUSTC_TAAJ_A64))
+	@TFSTOOL=$(TFSTOOL_RS) VENDOR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) STD_STAMP=$(CARGO_STD)/aarch64-unknown-taaj/libstd-stamp \
+	    tools/cargo-https-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CARGO_A64_HTTPS_LOG).disk $(CARGO_A64_HTTPS_LOG) \
+	    $(CARGO_A64_DIR)/cargo $(RUSTC_TAAJ_A64) $(CARGO_STD)/aarch64-unknown-taaj/lib/rustlib/aarch64-unknown-taaj/lib \
+	    $(CARGO_A64_LLD) $(CARGO_A64_DIR)/lib
+	@echo "aarch64-cargo-https-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cargo HTTPS boot is not run"
+endif
 
 # make on TheTaaJ: pdpmake builds a program with tcc there, and then
 # only what each change puts out of date (journal entry 078).

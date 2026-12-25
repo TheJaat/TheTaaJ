@@ -13,9 +13,10 @@
 # (rustup; its curl's OpenSSL, the CA given as CARGO_HTTP_CAINFO), no
 # boot - the server and its index checked against cargo itself, in
 # seconds. There the registry is https://127.0.0.1:PORT (the leaf names
-# that address too). Otherwise ARCH (x86_64) and the rest as
+# that address too). Otherwise ARCH (x86_64 or aarch64) and the rest as
 # tools/cargo-mirror-test.sh takes them; DISK made and signed for cargo
-# and rustc by the Makefile (cargo64-https-test).
+# and rustc by the Makefile (cargo64-https-test, aarch64-cargo-https-test:
+# AArch64 under TCG, a virtio-net card in memory as lldb-native-test's).
 #
 # The registry (tools/cargo-mirror.py): itoa 1.0.18 (the release's
 # vendored crate) and taaj-greet 0.1.0 (made here; it depends on itoa
@@ -79,7 +80,8 @@ else
     LIB_DIR=$9
     case $ARCH in
     x86_64) WAIT='~~ ~~' ;;
-    *) fail "ARCH is host or x86_64, not $ARCH" ;;
+    aarch64) WAIT='~~ ~~ ~~ ~~ ~~ ~~' ;;
+    *) fail "ARCH is host, x86_64 or aarch64, not $ARCH" ;;
     esac
     TARGET=$ARCH-unknown-taaj
     for file in "$CARGO" "$RUSTC" "$LLD" "$LIB_DIR/libc.a" "$LIB_DIR/cxx.ld"; do
@@ -311,8 +313,15 @@ else
     steps="$steps $(keys 'echo == end ==') ret ~"
 
     echo "Booting $ARCH: cargo fetches crates over HTTPS from this host (log: $LOG)..."
-    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
-        "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
+    if [ "$ARCH" = aarch64 ]; then
+        # The disk and the network card in memory (virtio-mmio), as
+        # cargo-mirror-test.sh's disk and lldb-native-test.sh's card.
+        KEYS="$steps" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=n0 -device virtio-net-device,netdev=n0" \
+            "$SCRIPTS/aarch64-boot.sh" "$IMAGE" "$LOG" 1500 > /dev/null 2> "$LOG.err"
+    else
+        DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G QEMU_ARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
+            "$SCRIPTS/qemu-boot.sh" "$IMAGE" "$LOG" 600 > /dev/null 2> "$LOG.err"
+    fi
     tr -d '\r' < "$LOG" > "$WORK/log"
     grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
     grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$WORK/log" && fail "the kernel stopped"
