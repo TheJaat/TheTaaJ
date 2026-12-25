@@ -1050,6 +1050,11 @@ pub mod le;
 pub mod link;
 pub mod policy;
 pub mod sdp;
+// A2DP (k219-a2dp-1): SBC, the codec; AVDTP, the streams' signalling;
+// the source that sends a headset sound.
+pub mod sbc;
+pub mod avdtp;
+pub mod a2dp;
 /// A radio and two LE keyboards, simulated (bt-sim-1): for `btsim`
 /// and the tests, never for a real radio.
 #[cfg(any(test, feature = "sim"))]
