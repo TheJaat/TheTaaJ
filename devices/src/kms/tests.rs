@@ -316,3 +316,114 @@ fn a_mode_qemu_did_not_take_is_set_back() {
     assert_eq!(kms.current(), &now);
     assert_eq!(kms.backend_mut().dispi.current().map(|m| (m.width, m.height)), Some((1024, 768)));
 }
+
+/// A virtio GPU's control queue as the backend sees it: SET_SCANOUTs
+/// recorded; a resource shown on the scanouts in `refuse` refused (as a
+/// host refuses a rectangle it cannot show), turning one off never.
+#[derive(Default)]
+struct ControlQueue {
+    sent: Vec<(u32, u32, virtio::gpu::Rect)>,
+    refuse: Vec<u32>,
+}
+
+impl virtio_gpu::Scanouts for ControlQueue {
+    fn set_scanout(&mut self, scanout: u32, resource: u32, rect: virtio::gpu::Rect) -> bool {
+        self.sent.push((scanout, resource, rect));
+        resource == 0 || !self.refuse.contains(&scanout)
+    }
+}
+
+fn rect(x: u32, y: u32, width: u32, height: u32) -> virtio::gpu::Rect {
+    virtio::gpu::Rect { x, y, width, height }
+}
+
+#[test]
+fn a_virtio_gpus_scanouts_are_set_through_the_common_layer() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let mut device = VirtioGpu::new(ControlQueue::default(), 2);
+    assert_eq!((device.resources().connectors.len(), device.resources().crtcs.len()), (2, 2));
+    // Two monitors side by side in one 3840x1080 resource (K232's layout).
+    let screen = Screen { resource: 2, width: 3840, height: 1080 };
+    device.set_screen(screen);
+    let both = device.layout(screen, &[(0, rect(0, 0, 1920, 1080)), (1, rect(1920, 0, 1920, 1080))]);
+    // The second one's framebuffer starts 1920 pixels in, the resource's
+    // row apart.
+    assert_eq!(both.crtcs[1].framebuffer, Some(Framebuffer { address: 1920 * 4, width: 1920, height: 1080, pitch: 3840 * 4, format: Format::Xrgb8888 }));
+    let mut kms = Kms::new(device, State::off(2));
+    assert_eq!(kms.apply(both.clone()), Ok(()));
+    assert_eq!(kms.backend().device.sent, [(0, 2, rect(0, 0, 1920, 1080)), (1, 2, rect(1920, 0, 1920, 1080))]);
+    assert_eq!(kms.backend().shown(kms.current()), [(0, rect(0, 0, 1920, 1080)), (1, rect(1920, 0, 1920, 1080))]);
+    // The second monitor taken away: only it is turned off - resource 0,
+    // an empty rectangle - before anything else.
+    kms.backend_mut().device.sent.clear();
+    let one = kms.backend().layout(screen, &[(0, rect(0, 0, 1920, 1080))]);
+    assert_eq!(kms.apply(one), Ok(()));
+    assert_eq!(kms.backend().device.sent, [(1, 0, rect(0, 0, 0, 0))]);
+    // Off altogether (the screen off, K244), and on again.
+    kms.backend_mut().device.sent.clear();
+    assert_eq!(kms.apply(State::off(2)), Ok(()));
+    assert_eq!(kms.apply(both), Ok(()));
+    assert_eq!(kms.backend().device.sent, [(0, 0, rect(0, 0, 0, 0)), (0, 2, rect(0, 0, 1920, 1080)), (1, 2, rect(1920, 0, 1920, 1080))]);
+}
+
+#[test]
+fn a_virtio_gpu_refuses_what_its_resource_cannot_show() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let refused = |kms: &mut Kms<VirtioGpu<ControlQueue>>, state: State| {
+        kms.backend_mut().device.sent.clear();
+        let why = match kms.apply(state) {
+            Err(NotSet::Refused(why)) => why.why(),
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(kms.backend().device.sent.is_empty(), "a refusal sent {:?}", kms.backend().device.sent);
+        why
+    };
+    let screen = Screen { resource: 1, width: 1280, height: 800 };
+    let mut kms = Kms::new(VirtioGpu::new(ControlQueue::default(), 1), State::off(1));
+    // No resource known yet: nothing can be shown (but off is fine).
+    let full = kms.backend().layout(screen, &[(0, rect(0, 0, 1280, 800))]);
+    assert_eq!(refused(&mut kms, full.clone()), "no screen resource to show");
+    assert_eq!(kms.apply(State::off(1)), Ok(()));
+    kms.backend_mut().set_screen(screen);
+    // Past the resource's right edge, or its bottom.
+    for bad in [rect(1, 0, 1280, 800), rect(0, 1, 1280, 800)] {
+        let state = kms.backend().layout(screen, &[(0, bad)]);
+        assert_eq!(refused(&mut kms, state), "a scanout's rectangle is not inside the screen's resource", "{bad:?}");
+    }
+    // A pitch that is not the resource's, a mode not the rectangle's size.
+    let mut pitch = full.clone();
+    pitch.crtcs[0].framebuffer.as_mut().unwrap().pitch = 8192;
+    assert_eq!(refused(&mut kms, pitch), "a scanout's rectangle is not inside the screen's resource");
+    let mut scaled = full.clone();
+    scaled.crtcs[0].mode = Some(Mode::sized(1024, 768));
+    assert_eq!(refused(&mut kms, scaled), "a scanout's rectangle is not inside the screen's resource");
+    // A scanout it does not have; a timed mode (the host has no clock).
+    assert_eq!(kms.backend().layout(screen, &[(3, rect(0, 0, 640, 480))]), State::off(1));
+    let mut timed = full.clone();
+    timed.crtcs[0].mode = Some(M1080);
+    assert_eq!(refused(&mut kms, timed), Refused::BadMode.why());
+    // The monitor's sizes are listed, but any size is still taken.
+    kms.backend_mut().set_modes(0, &[(1280, 800), (1024, 768)]);
+    assert_eq!(kms.resources().connectors[0].modes, [Mode::sized(1280, 800), Mode::sized(1024, 768)]);
+    let small = kms.backend().layout(screen, &[(0, rect(0, 0, 640, 480))]);
+    assert_eq!(kms.apply(small), Ok(()));
+    assert!(!kms.backend().can_flip());
+}
+
+#[test]
+fn a_scanout_the_device_refuses_leaves_the_old_layout() {
+    use self::virtio_gpu::{Screen, VirtioGpu};
+    let screen = Screen { resource: 2, width: 2048, height: 768 };
+    let mut device = VirtioGpu::new(ControlQueue::default(), 2);
+    device.set_screen(screen);
+    let one = device.layout(screen, &[(0, rect(0, 0, 1024, 768))]);
+    let mut kms = Kms::new(device, State::off(2));
+    assert_eq!(kms.apply(one.clone()), Ok(()));
+    kms.backend_mut().device.refuse = vec![1];
+    kms.backend_mut().device.sent.clear();
+    let two = kms.backend().layout(screen, &[(0, rect(0, 0, 1024, 768)), (1, rect(1024, 0, 1024, 768))]);
+    assert_eq!(kms.apply(two), Err(NotSet::Failed { why: Failed("an output refused its part of the screen"), restored: true }));
+    // Scanout 1 tried, then turned off again: the old layout, one screen.
+    assert_eq!(kms.backend().device.sent, [(1, 2, rect(1024, 0, 1024, 768)), (1, 0, rect(0, 0, 0, 0))]);
+    assert_eq!(kms.current(), &one);
+}

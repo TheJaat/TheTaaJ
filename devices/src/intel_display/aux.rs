@@ -240,6 +240,13 @@ pub trait Source<R> {
     fn pattern(&mut self, r: &mut R, pattern: u32);
     /// Drives the lanes at DDI_BUF_TRANS entry `entry`.
     fn level(&mut self, r: &mut R, entry: u8);
+    /// Whether its drive level is fixed (k217-kms-2: a generation 11-12
+    /// combo PHY keeps the firmware's swing, its tables not written here):
+    /// then the sink is told level 0 and that both maximums are reached,
+    /// so it asks for nothing the source cannot do.
+    fn fixed(&self) -> bool {
+        false
+    }
 }
 
 /// Why training failed.
@@ -259,6 +266,7 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw
     let lane_count = lanes | if enhanced { dpcd::ENHANCED_FRAMING } else { 0 };
     write(r, port, dpcd::LINK_BW_SET, &[bw_code, lane_count]).map_err(aux)?;
     let (mut swing, mut emphasis) = (0u8, 0u8);
+    let max = if source.fixed() { 0 } else { MAX_SWING };
     source.pattern(r, regs::tp::PATTERN_1);
     set_levels(r, source, port, lanes, swing, emphasis, Some(dpcd::PATTERN_1)).map_err(aux)?;
     // Clock recovery: up to 5 tries at one swing, and the swing at most
@@ -271,7 +279,12 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw
             break;
         }
         let (want_swing, want_emphasis) = adjust(r, port, lanes).map_err(aux)?;
-        if want_swing == swing {
+        // The swing that will be driven, not the one asked for: a request
+        // past the source's maximum is clamped to the same swing each time
+        // (k217-kms-2: counting the asked one never reached 5, and a sink
+        // asking for more than the source has kept this loop going).
+        let (next_swing, next_emphasis) = clamp(want_swing, want_emphasis, max);
+        if next_swing == swing {
             same += 1;
             if same == 5 {
                 return Err(TrainingFailed::ClockRecovery);
@@ -279,7 +292,7 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw
         } else {
             same = 0;
         }
-        (swing, emphasis) = clamp(want_swing, want_emphasis);
+        (swing, emphasis) = (next_swing, next_emphasis);
         set_levels(r, source, port, lanes, swing, emphasis, None).map_err(aux)?;
     }
     // Channel equalization: up to 5 tries.
@@ -293,7 +306,7 @@ pub fn train<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, bw
             return Ok(());
         }
         let (want_swing, want_emphasis) = adjust(r, port, lanes).map_err(aux)?;
-        (swing, emphasis) = clamp(want_swing, want_emphasis);
+        (swing, emphasis) = clamp(want_swing, want_emphasis, max);
         set_levels(r, source, port, lanes, swing, emphasis, None).map_err(aux)?;
     }
     Err(TrainingFailed::Equalization)
@@ -306,8 +319,11 @@ pub fn finish<R: Registers>(r: &mut R, port: u8) -> Result<(), Error> {
 
 /// The levels to a combination the table has: the pre-emphasis lowered
 /// until it does.
-fn clamp(swing: u8, mut emphasis: u8) -> (u8, u8) {
-    let swing = swing.min(MAX_SWING);
+fn clamp(swing: u8, mut emphasis: u8, max: u8) -> (u8, u8) {
+    let swing = swing.min(max);
+    if max == 0 {
+        return (0, 0);
+    }
     while level_entry(swing, emphasis).is_none() && emphasis > 0 {
         emphasis -= 1;
     }
@@ -320,10 +336,10 @@ fn clamp(swing: u8, mut emphasis: u8) -> (u8, u8) {
 fn set_levels<R: Registers, S: Source<R>>(r: &mut R, source: &mut S, port: u8, lanes: u8, swing: u8, emphasis: u8, pattern: Option<u8>) -> Result<(), Error> {
     source.level(r, level_entry(swing, emphasis).unwrap_or(0));
     let mut lane = swing | emphasis << 3;
-    if swing == MAX_SWING {
+    if swing == MAX_SWING || source.fixed() {
         lane |= dpcd::MAX_SWING_REACHED;
     }
-    if level_entry(swing, emphasis + 1).is_none() {
+    if level_entry(swing, emphasis + 1).is_none() || source.fixed() {
         lane |= dpcd::MAX_PRE_EMPHASIS_REACHED;
     }
     let mut bytes = [0u8; 5];

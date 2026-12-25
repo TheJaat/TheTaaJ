@@ -166,3 +166,103 @@ pub fn m_n(clock_khz: u32, bytes_per_pixel: u32, rate: LinkRate, lanes: u8) -> (
 pub fn link_carries(clock_khz: u32, bytes_per_pixel: u32, rate: LinkRate, lanes: u8) -> bool {
     u64::from(clock_khz) * u64::from(bytes_per_pixel) <= u64::from(rate.symbol_khz) * u64::from(lanes)
 }
+
+/// A combo PHY PLL's settings, generations 11 and 12 (k217-kms-2; Ice
+/// Lake's and Tiger Lake's Vol 12, "Combo PHY DPLL programming"; Vol 2c
+/// DPLL_CFGCR0, DPLL_CFGCR1): a DCO between 7998 and 10000 MHz, given in
+/// units of the reference clock (an integer, 9:0, and a 15-bit fraction,
+/// 24:10), divided by P (PDIV: 2, 3, 5 or 7), Q (QDIV: 1-255, only with
+/// K = 2) and K (KDIV: 1, 2 or 3) into the "AFE clock" - five times
+/// HDMI's pixel clock, five times DisplayPort's symbol clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combo {
+    pub dco_khz: u64,
+    pub reference_khz: u32,
+    pub p: u32,
+    pub q: u32,
+    pub k: u32,
+}
+
+/// The DCO's range and middle, kHz.
+const COMBO_DCO_MIN: u64 = 7_998_000;
+const COMBO_DCO_MAX: u64 = 10_000_000;
+const COMBO_DCO_MID: u64 = 8_999_000;
+/// DisplayPort's DCO: 8100 MHz, every standard rate a whole divider of it.
+const COMBO_DCO_DP: u64 = 8_100_000;
+/// The dividers HDMI's DCO is searched over (Vol 12's list: P * Q * K the
+/// PLL can make, all even).
+const COMBO_DIVIDERS: [u32; 38] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 50, 52, 54, 56, 60, 64, 66, 68, 70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98];
+
+impl Combo {
+    /// HDMI's settings for a pixel clock of `clock_khz`: the divider whose
+    /// DCO is in range and nearest the middle. None if none is.
+    pub fn for_hdmi(clock_khz: u32, reference_khz: u32) -> Option<Combo> {
+        let afe = u64::from(clock_khz) * 5;
+        let divider = COMBO_DIVIDERS
+            .iter()
+            .copied()
+            .filter(|&d| (COMBO_DCO_MIN..=COMBO_DCO_MAX).contains(&(afe * u64::from(d))))
+            .min_by_key(|&d| (afe * u64::from(d)).abs_diff(COMBO_DCO_MID))?;
+        Combo::with(afe * u64::from(divider), divider, reference_khz)
+    }
+
+    /// DisplayPort's settings for a link `rate`: the DCO at 8100 MHz.
+    pub fn for_dp(rate: LinkRate, reference_khz: u32) -> Option<Combo> {
+        let afe = u64::from(rate.symbol_khz) * 5;
+        if afe == 0 || COMBO_DCO_DP % afe != 0 {
+            return None;
+        }
+        Combo::with(COMBO_DCO_DP, (COMBO_DCO_DP / afe) as u32, reference_khz)
+    }
+
+    fn with(dco_khz: u64, divider: u32, reference_khz: u32) -> Option<Combo> {
+        let (p, q, k) = combo_split(divider)?;
+        (reference_khz != 0).then_some(Combo { dco_khz, reference_khz, p, q, k })
+    }
+
+    /// DPLL_CFGCR0: the DCO's fraction (24:10) and integer (9:0).
+    pub fn cfgcr0(&self) -> u32 {
+        let reference = u64::from(self.reference_khz);
+        let integer = self.dco_khz / reference;
+        let fraction = (self.dco_khz % reference) * 0x8000 / reference;
+        (fraction as u32 & 0x7FFF) << 10 | (integer as u32 & 0x3FF)
+    }
+
+    /// DPLL_CFGCR1: QDIV's ratio (17:10) and mode (9, Q not 1), KDIV
+    /// (8:6: 1, 2, 4 for K 1, 2, 3), PDIV (5:2: 1, 2, 4, 8 for P 2, 3, 5,
+    /// 7), and the central frequency (1:0, 3: 8400 MHz).
+    pub fn cfgcr1(&self) -> u32 {
+        let kdiv = match self.k {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let pdiv = match self.p {
+            2 => 1,
+            3 => 2,
+            5 => 4,
+            _ => 8,
+        };
+        (self.q & 0xFF) << 10 | u32::from(self.q != 1) << 9 | kdiv << 6 | pdiv << 2 | 3
+    }
+
+    /// The AFE clock, kHz (for checking).
+    pub fn afe_khz(&self) -> u64 {
+        self.dco_khz / u64::from(self.p * self.q * self.k)
+    }
+}
+
+/// A divider as (P, Q, K): P alone with K = 1 if it is one of P's values,
+/// else K = 2 and Q the rest (Q only with K = 2), else K = 3.
+fn combo_split(divider: u32) -> Option<(u32, u32, u32)> {
+    const PS: [u32; 4] = [2, 3, 5, 7];
+    if PS.contains(&divider) {
+        return Some((divider, 1, 1));
+    }
+    for p in PS {
+        if divider % (2 * p) == 0 && divider / (2 * p) <= 255 {
+            return Some((p, divider / (2 * p), 2));
+        }
+    }
+    PS.iter().find(|&&p| divider == 3 * p).map(|&p| (p, 1, 3))
+}

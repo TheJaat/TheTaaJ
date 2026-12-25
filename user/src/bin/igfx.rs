@@ -16,9 +16,20 @@
 //!   framebuffer of ours - the GTT's first pages onto stolen memory, which
 //!   the CPU draws on through the aperture (BAR 2). Every generation, and
 //!   a laptop's panel;
-//! - another mode on an HDMI or DisplayPort monitor: a whole mode set, on
-//!   generation 9 only (`intel_display`'s comment says what is left as the
-//!   firmware set it).
+//! - another mode on an HDMI or DisplayPort monitor: a whole mode set -
+//!   on every DDI of generation 9, on the combo PHY ports of generations
+//!   11 and 12 (k217-kms-2; `intel_display`'s comment says what is left
+//!   as the firmware set it).
+//!
+//! After an S3 sleep (k217-kms-2) init starts this driver again with the
+//! other drivers, and the display engine is dark: the firmware does not
+//! start it on a wake. So at start, if the display core is off, it is
+//! started (`intel_display::bringup`, generation 9) and a laptop panel's
+//! VDD put on so its AUX answers - nothing of a screen is there to keep.
+//! Then init asks for the mode it had (`ask_screen_back`, "WxH" as `mode`
+//! asks) and it is set from nothing: the PLL, the port, the transcoder,
+//! the plane - and a laptop's panel powered and its backlight on
+//! (`intel_display::panel`), at its own mode.
 //! On success init is given the new screen - BAR 2, described for the
 //! mode - and starts the display and the terminal again on it, as for
 //! bochs. If it fails, or the driver is not there, the firmware's
@@ -139,9 +150,15 @@ fn start(device: Handle) -> Result<Started, &'static str> {
         memory.stolen_size >> 20,
         memory.stolen_base,
         memory.aperture >> 20,
-        if generation.modeset() { "" } else { " - this generation keeps the firmware's mode" }
+        if generation == intel::Generation::Nine { "" } else { " - whole modes on its combo PHY ports only" }
     );
     let mut r = Mapped(base);
+    // After an S3 sleep the core is off (k217-kms-2): started, or this
+    // driver cannot show anything - its AUX and GMBUS are in its power.
+    if !intel::bringup::core_up(&mut r, generation) {
+        let khz = intel::bringup::start_core(&mut r, generation).map_err(|why| why.0)?;
+        println!("[igfx] the display core was off (after a sleep): started, its core clock {} MHz", khz / 1000);
+    }
     let from_vbt = match vbt_outputs(device) {
         Ok(outputs) => Some(outputs),
         Err(why) => {
@@ -149,7 +166,15 @@ fn start(device: Handle) -> Result<Started, &'static str> {
             None
         }
     };
+    // A laptop's panel left dark (after a sleep) answers on AUX only with
+    // its VDD on: put on for the probe, let go if no panel is found. A lit
+    // panel is left as it is (`vdd_on` writes nothing then).
+    let panel_named = from_vbt.as_ref().map_or(true, |outputs| outputs.iter().any(|o| o.internal || o.port == 0));
+    let vdd = generation == intel::Generation::Nine && panel_named && intel::panel::vdd_on(&mut r);
     let outputs = intel::probe(&mut r, generation, from_vbt.as_deref());
+    if vdd && !outputs.iter().any(|o| o.kind == devices::kms::ConnectorKind::Edp) {
+        intel::panel::vdd_off(&mut r);
+    }
     for output in &outputs {
         let name = output.name();
         let name = core::str::from_utf8(&name).unwrap_or("?").trim_end();

@@ -3984,7 +3984,7 @@ fn main() -> i64 {
                 alive_at = 0;
                 let restarted = restart_after_resume(&mut services, &launch, true);
                 println!("[init] woke from S3: {restarted}");
-                ask_screen_back(&services, screen_now.get(), bochs_requests_out);
+                ask_screen_back(&services, screen_now.get(), screen_driver, bochs_requests_out);
                 continue;
             }
             // power asks to hibernate: the lid closed (suspend-1), or the
@@ -5162,17 +5162,26 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
 /// registers, and SeaBIOS does not run the VGA ROM again; the bochs
 /// started again by `restart_after_resume` finds no mode and sets none.
 /// The mode the machine had is init's alone (`screen_now`), so init asks
-/// for it on bochs's request channel, as `mode WxH` does. bochs sets it
-/// and sends the screen back, and the screen's step (`screen_index`)
-/// starts the display and the terminal again on it, once. A virtio GPU
-/// sets its scanout again at its start: nothing to ask. No answer
-/// channel: what bochs does is in its log and in the screen's step.
-fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, bochs: Handle) {
-    let (Some(fb), true) = (screen, services.iter().any(|s| s.name == "bochs" && !s.given_up && !s.absent && s.process != 0)) else { return };
+/// for it on the screen driver's request channel, as `mode WxH` does. The
+/// driver sets it and sends the screen back, and the screen's step
+/// (`screen_index`) starts the display and the terminal again on it,
+/// once. A virtio GPU sets its scanout again at its start: nothing to
+/// ask. No answer channel: what the driver does is in its log and in the
+/// screen's step.
+///
+/// Which driver (k217-kms-2): the one `screen_driver` names - bochs, or
+/// Intel's igfx, whose display engine a real PC's S3 leaves dark in the
+/// same way (the firmware lights the panel at boot, never at a wake):
+/// the igfx started again starts its display core, and sets the mode
+/// asked from nothing (user/src/bin/igfx.rs). Both serve "screen.mode"
+/// on the same channel.
+fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, driver: &str, requests: Handle) {
+    let running = |name: &str| services.iter().any(|s| s.name == name && !s.given_up && !s.absent && s.process != 0);
+    let (Some(fb), true) = (screen, matches!(driver, "bochs" | "igfx") && running(driver)) else { return };
     let request = ::bochs::size_request(fb.width, fb.height);
-    match taaj::send(bochs, request.as_bytes(), &[]) {
-        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of bochs again", fb.width, fb.height),
-        Err(error) => println!("[init] after the wake: bochs could not be asked for the screen ({error:?}) - it stays dark"),
+    match taaj::send(requests, request.as_bytes(), &[]) {
+        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of {driver} again", fb.width, fb.height),
+        Err(error) => println!("[init] after the wake: {driver} could not be asked for the screen ({error:?}) - it stays dark"),
     }
 }
 

@@ -39,6 +39,7 @@
 use alloc::vec::Vec;
 
 pub mod bochs;
+pub mod virtio_gpu;
 
 #[cfg(test)]
 mod tests;
@@ -508,6 +509,11 @@ impl<B: Backend> Kms<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    /// The backend back, the layer done with.
+    pub fn into_backend(self) -> B {
+        self.backend
     }
 
     pub fn resources(&self) -> &Resources {
