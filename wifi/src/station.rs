@@ -96,6 +96,24 @@ pub const COMEBACKS_MAX: u8 = 4;
 /// Status 30, and the Timeout Interval element's type for the comeback.
 const REFUSED_TEMPORARILY: u16 = 30;
 const COMEBACK: u8 = 3;
+/// Scanning while connected (k218-wifi-3): each other channel is visited
+/// this long (ms; a probe's answer comes at once), with this long back
+/// on the network's own channel between two - its beacons and frames
+/// still heard. The access point is told the station dozes while away
+/// (a Null frame with Power Management set) and keeps its frames.
+pub const AWAY_DWELL: u64 = 50;
+pub const HOME_BETWEEN: u64 = 100;
+/// Ethernet frames from the network service kept while away, sent once
+/// back; more are dropped.
+pub const HELD_MAX: usize = 32;
+/// PMKSA caching (k218-wifi-3): SAE's PMKs kept for this many access
+/// points of the network joined, so that going back to one needs no new
+/// SAE exchange.
+pub const PMKSA_MAX: usize = 4;
+/// Status 53: the PMKID is not one the access point has.
+const INVALID_PMKID: u16 = 53;
+/// Reason 8: leaving the BSS - said to the access point roamed away from.
+const REASON_LEAVING: u16 = 8;
 
 /// A network found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +249,9 @@ pub struct Counters {
     /// SA Queries started to check one.
     pub forged: u64,
     pub sa_queries: u64,
+    /// Roams within the network (k218-wifi-3): reassociations to another
+    /// access point of it that ended connected.
+    pub roams: u64,
 }
 
 /// A join asked for, waiting for its scan to end.
@@ -280,6 +301,69 @@ struct Joined {
     /// association comebacks taken in this join.
     heard: u64,
     comebacks: u8,
+    /// The access point's signal, averaged over its beacons (dBm, k218-wifi-3):
+    /// what roaming compares.
+    signal: i16,
+    /// SAE's password, kept while joined to make a new exchange with
+    /// another access point of the network when roaming (wiped when
+    /// dropped); empty for PSK, whose PMK is the same for all of them.
+    password: Vec<u8>,
+    /// Roaming (k218-wifi-3): the access point left, reassociated from;
+    /// and whether the PMK came from the PMKSA cache (no SAE exchange),
+    /// its PMKID in the reassociation's RSN element.
+    roamed_from: Option<Mac>,
+    pmkid: Option<[u8; 16]>,
+}
+
+impl Joined {
+    fn new(network: Network, akm: Akm, ours: Vec<u8>, open: bool, pmk: [u8; 32], sae: Option<Sae>, pmf: bool, now: u64) -> Joined {
+        let signal = i16::from(network.signal);
+        Joined {
+            network,
+            akm,
+            ours,
+            open,
+            pmk,
+            sae,
+            committed: false,
+            supplicant: None,
+            tx: None,
+            rx: None,
+            group: [None, None, None, None],
+            pmf,
+            igtk: [None, None],
+            sa_query: None,
+            heard: now,
+            comebacks: 0,
+            signal,
+            password: Vec::new(),
+            roamed_from: None,
+            pmkid: None,
+        }
+    }
+}
+
+/// A PMK an SAE exchange gave with one access point, and its PMKID.
+struct Pmksa {
+    bssid: Mac,
+    pmkid: [u8; 16],
+    pmk: [u8; 32],
+}
+
+impl Drop for Pmksa {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.pmk);
+    }
+}
+
+/// A scan while connected (k218-wifi-3): the next channel to visit, the
+/// channel the station is away on (and since when), and until when the
+/// present step lasts.
+#[derive(Clone, Copy)]
+struct Background {
+    next: u8,
+    away: Option<u64>,
+    until: u64,
 }
 
 /// An SA Query the station started: its transaction ID, when, when to
@@ -295,6 +379,7 @@ struct SaQuery {
 impl Drop for Joined {
     fn drop(&mut self) {
         crypto::ct::wipe(&mut self.pmk);
+        crypto::ct::wipe(&mut self.password);
     }
 }
 
@@ -315,13 +400,40 @@ pub struct Station {
     /// The time of the last call that gave one (ms): for the paths that
     /// are not given it (data, EAPOL), when the access point was heard.
     clock_hint: u64,
+    /// A scan while connected, and the frames held while away from the
+    /// network's channel (k218-wifi-3).
+    background: Option<Background>,
+    held: VecDeque<Vec<u8>>,
+    /// Scans ended since the start: whoever looks at `networks` knows
+    /// whether they are new.
+    scans: u64,
+    /// SAE's PMKs by access point, for roaming back without SAE.
+    pmksa: Vec<Pmksa>,
 }
 
 impl Station {
     /// The station with the card's address `mac`; `nonces` gives 32
     /// random bytes a call (the system's random source).
     pub fn new(mac: Mac, nonces: fn() -> [u8; 32]) -> Station {
-        Station { mac, phase: Phase::Idle, networks: Vec::new(), wanted: None, joined: None, failure: None, scanned: false, sequence: 0, nonces, out: VecDeque::new(), delivered: VecDeque::new(), counters: Counters::default(), clock_hint: 0 }
+        Station {
+            mac,
+            phase: Phase::Idle,
+            networks: Vec::new(),
+            wanted: None,
+            joined: None,
+            failure: None,
+            scanned: false,
+            sequence: 0,
+            nonces,
+            out: VecDeque::new(),
+            delivered: VecDeque::new(),
+            counters: Counters::default(),
+            clock_hint: 0,
+            background: None,
+            held: VecDeque::new(),
+            scans: 0,
+            pmksa: Vec::new(),
+        }
     }
 
     pub fn address(&self) -> Mac {
@@ -336,9 +448,41 @@ impl Station {
         self.phase == Phase::Connected
     }
 
-    /// Whether nothing is in progress: a scan or a join has ended.
+    /// Whether nothing is in progress: a scan or a join has ended (a
+    /// scan while connected too, k218-wifi-3).
     pub fn is_settled(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Connected)
+        matches!(self.phase, Phase::Idle | Phase::Connected) && self.background.is_none()
+    }
+
+    /// Whether a roam is under way (k218-wifi-3): the network's
+    /// connection left for another access point of it, not yet joined
+    /// there. The network service's link stays up meanwhile.
+    pub fn is_roaming(&self) -> bool {
+        !matches!(self.phase, Phase::Idle | Phase::Connected | Phase::Scanning { .. }) && self.joined.as_ref().is_some_and(|joined| joined.roamed_from.is_some())
+    }
+
+    /// Whether the station is away from its network's channel, scanning.
+    pub fn is_away(&self) -> bool {
+        self.background.is_some_and(|background| background.away.is_some())
+    }
+
+    /// The last connection's roam, once connected: the access point left,
+    /// and whether the PMKSA cache spared an SAE exchange.
+    pub fn roamed(&self) -> Option<(Mac, bool)> {
+        let joined = self.joined.as_ref()?;
+        Some((joined.roamed_from?, joined.pmkid.is_some()))
+    }
+
+    /// The access point's signal averaged over its beacons (dBm), while
+    /// connected.
+    pub fn signal(&self) -> Option<i8> {
+        let joined = self.joined.as_ref().filter(|_| self.phase == Phase::Connected)?;
+        Some(joined.signal.clamp(-128, 127) as i8)
+    }
+
+    /// How many scans have ended since the station started.
+    pub fn scans(&self) -> u64 {
+        self.scans
     }
 
     /// Why the last join or connection ended; None if it has not.
@@ -366,14 +510,154 @@ impl Station {
     }
 
     /// Looks for networks on every channel. Only when nothing else is in
-    /// progress: a connection stays (it goes off channel only between
-    /// its own frames... not yet: a connected station does not scan).
+    /// progress. Connected, the connection stays (k218-wifi-3): each other
+    /// channel is visited `AWAY_DWELL` ms, back home `HOME_BETWEEN` ms
+    /// between two, the access point told to keep our frames meanwhile.
     pub fn scan(&mut self, now: u64) -> Result<(), Error> {
-        if self.phase != Phase::Idle {
+        match self.phase {
+            Phase::Idle => self.start_scan(now),
+            Phase::Connected if self.background.is_none() => {
+                self.networks.clear();
+                self.scanned = false;
+                self.background = Some(Background { next: *CHANNELS.start(), away: None, until: now });
+                self.scan_step(now);
+            }
+            _ => return Err(Error::Unexpected),
+        }
+        Ok(())
+    }
+
+    /// A scan while connected, one step: back home from a channel, on to
+    /// the next, or done.
+    fn scan_step(&mut self, now: u64) {
+        let Some(background) = self.background else { return };
+        if now < background.until {
+            return;
+        }
+        let Some(home) = self.joined.as_ref().map(|joined| joined.network.channel) else {
+            self.background = None;
+            return;
+        };
+        if let Some(since) = background.away {
+            self.come_home(home, since, now);
+            self.background = Some(Background { away: None, until: now + HOME_BETWEEN, ..background });
+            return;
+        }
+        if background.next > *CHANNELS.end() {
+            self.background = None;
+            self.scan_ended();
+            return;
+        }
+        let channel = background.next;
+        let sequence = self.next_sequence();
+        let probe = frame::probe_request(self.mac, &[], &RATES, sequence);
+        let away = if channel == home {
+            None
+        } else {
+            // Dozing, as far as the access point knows: it keeps our frames.
+            if let Some(bssid) = self.bssid() {
+                let sequence = self.next_sequence();
+                self.out.push_back(Out::Send(frame::null_data(self.mac, bssid, true, sequence)));
+            }
+            self.out.push_back(Out::Tune(channel));
+            Some(now)
+        };
+        if let Ok(probe) = probe {
+            self.out.push_back(Out::Send(probe));
+        }
+        self.background = Some(Background { next: channel + 1, away, until: now + AWAY_DWELL });
+    }
+
+    /// Back on the network's channel: awake again (the access point sends
+    /// what it kept), the frames held sent, and the time away not counted
+    /// as the access point unheard.
+    fn come_home(&mut self, home: u8, since: u64, now: u64) {
+        self.out.push_back(Out::Tune(home));
+        if let Some(bssid) = self.bssid() {
+            let sequence = self.next_sequence();
+            self.out.push_back(Out::Send(frame::null_data(self.mac, bssid, false, sequence)));
+        }
+        if let Some(joined) = self.joined.as_mut() {
+            joined.heard = joined.heard.saturating_add(now.saturating_sub(since));
+        }
+        while let Some(ethernet) = self.held.pop_front() {
+            let _ = self.send_frame(&ethernet);
+        }
+    }
+
+    /// A scan has ended: the networks strongest first, and counted.
+    fn scan_ended(&mut self) {
+        self.scanned = true;
+        self.scans += 1;
+        self.networks.sort_by(|a, b| b.signal.cmp(&a.signal));
+    }
+
+    /// A scan while connected stopped (the connection ended, or left):
+    /// what it held is dropped.
+    fn stop_background(&mut self) {
+        if self.background.take().is_some() {
+            self.counters.dropped += self.held.len() as u64;
+        }
+        self.held.clear();
+    }
+
+    /// Roams to `target`, another access point of the network joined
+    /// (k218-wifi-3): the same SSID and RSN element. The access point left
+    /// is told (Disassociation, reason 8; sealed under 802.11w), then the
+    /// station authenticates with `target` - open system for PSK, whose
+    /// PMK it keeps; for SAE a new exchange with the password kept, or
+    /// none if the PMKSA cache has a PMK for it (its PMKID in the
+    /// Reassociation Request) - reassociates and makes new keys with the
+    /// 4-way handshake. No fast transition (802.11r). If it fails, the
+    /// connection has ended, as any other (`failure`).
+    pub fn roam(&mut self, target: &Network, now: u64) -> Result<(), Error> {
+        if self.phase != Phase::Connected || self.background.is_some() {
             return Err(Error::Unexpected);
         }
-        self.start_scan(now);
+        let joined = self.joined.as_ref().ok_or(Error::Unexpected)?;
+        let current = &joined.network;
+        if target.bssid == current.bssid || target.ssid != current.ssid || target.rsn != current.rsn || target.privacy != current.privacy {
+            return Err(Error::Unexpected);
+        }
+        let Some(mut old) = self.joined.take() else { return Err(Error::Unexpected) };
+        let from = old.network.bssid;
+        let sequence = self.next_sequence();
+        let mut farewell = Header::management(subtype::DISASSOC, from, self.mac, from, sequence).to_bytes();
+        farewell.extend_from_slice(&REASON_LEAVING.to_le_bytes());
+        if let (true, Some(tx)) = (old.pmf, old.tx.as_mut()) {
+            if let Ok(sealed) = tx.seal(&farewell) {
+                farewell = sealed;
+            }
+        }
+        self.out.push_back(Out::Send(farewell));
+        self.delivered.clear();
+        let mut next = Joined::new(target.clone(), old.akm, old.ours.clone(), old.open, old.pmk, None, old.pmf, now);
+        next.password = core::mem::take(&mut old.password);
+        next.roamed_from = Some(from);
+        if old.akm == Akm::Sae {
+            match self.pmksa.iter().find(|cached| cached.bssid == target.bssid) {
+                Some(cached) => {
+                    next.pmk = cached.pmk;
+                    next.pmkid = Some(cached.pmkid);
+                    next.ours = with_pmkid(&old.ours, Some(cached.pmkid));
+                }
+                None => next.sae = Some(self.new_sae(&next.password, target).map_err(|_| Error::Failed)?),
+            }
+        }
+        drop(old);
+        self.out.push_back(Out::Tune(target.channel));
+        self.joined = Some(next);
+        self.authenticate(1, now);
         Ok(())
+    }
+
+    /// An SAE exchange with `network`'s access point.
+    fn new_sae(&self, password: &[u8], network: &Network) -> Result<Sae, Error> {
+        if network.h2e {
+            Sae::new(&Pt::derive(&network.ssid, password, None), self.mac, network.bssid, None, self.nonces)
+        } else {
+            Sae::hunting(password, self.mac, network.bssid, None, self.nonces)
+        }
     }
 
     fn start_scan(&mut self, now: u64) {
@@ -398,6 +682,7 @@ impl Station {
     pub fn join(&mut self, ssid: &[u8], passphrase: &[u8], now: u64) -> Result<(), Failure> {
         let pmk = keys::psk(passphrase, ssid).map_err(|_| Failure::Passphrase)?;
         self.leave();
+        self.pmksa.clear();
         self.failure = None;
         self.wanted = Some(Wanted { ssid: ssid.to_vec(), pmk, password: passphrase.to_vec(), open: false });
         self.start_scan(now);
@@ -446,10 +731,12 @@ impl Station {
         }
         self.wanted = None;
         self.delivered.clear();
+        self.stop_background();
         self.phase = Phase::Idle;
     }
 
     fn fail(&mut self, why: Failure) {
+        self.stop_background();
         self.joined = None;
         self.wanted = None;
         self.delivered.clear();
@@ -497,9 +784,8 @@ impl Station {
                 if channel < *CHANNELS.end() {
                     return self.visit(channel + 1, now);
                 }
-                self.scanned = true;
                 self.phase = Phase::Idle;
-                self.networks.sort_by(|a, b| b.signal.cmp(&a.signal));
+                self.scan_ended();
                 if let Some(wanted) = self.wanted.take() {
                     self.choose(wanted, now);
                 }
@@ -518,7 +804,10 @@ impl Station {
                 self.associate(tries + 1, now);
             }
             Phase::Handshake { until } if now >= until => self.fail(Failure::Handshake),
-            Phase::Connected => self.watch(now),
+            Phase::Connected => {
+                self.scan_step(now);
+                self.watch(now);
+            }
             _ => {}
         }
     }
@@ -537,8 +826,10 @@ impl Station {
                 self.send_protected(bip::ACTION, &bip::sa_query(bip::SA_QUERY_REQUEST, query.id));
             }
         }
+        // (Away scanning, the access point cannot be heard: counted from
+        // the return - `come_home`.)
         let heard = self.joined.as_ref().map_or(now, |joined| joined.heard);
-        if now.saturating_sub(heard) >= LINK_LOST_AFTER {
+        if !self.is_away() && now.saturating_sub(heard) >= LINK_LOST_AFTER {
             self.fail(Failure::LinkLost);
         }
     }
@@ -595,24 +886,7 @@ impl Station {
             (false, true) => return self.fail(Failure::Open),
             (true, true) => {
                 self.out.push_back(Out::Tune(network.channel));
-                self.joined = Some(Joined {
-                    network,
-                    akm: Akm::Psk,
-                    ours: Vec::new(),
-                    open: true,
-                    pmk: [0; 32],
-                    sae: None,
-                    committed: false,
-                    supplicant: None,
-                    tx: None,
-                    rx: None,
-                    group: [None, None, None, None],
-                    pmf: false,
-                    igtk: [None, None],
-                    sa_query: None,
-                    heard: now,
-                    comebacks: 0,
-                });
+                self.joined = Some(Joined::new(network, Akm::Psk, Vec::new(), true, [0; 32], None, false, now));
                 return self.authenticate(1, now);
             }
             (false, false) => {}
@@ -624,38 +898,21 @@ impl Station {
             return self.fail(Failure::NotSupported);
         };
         let sae = if akm == Akm::Sae {
-            let made = if network.h2e {
-                Sae::new(&Pt::derive(&network.ssid, &wanted.password, None), self.mac, network.bssid, None, self.nonces)
-            } else {
-                Sae::hunting(&wanted.password, self.mac, network.bssid, None, self.nonces)
-            };
             // (Only if no password element was found in hunting and
             // pecking's 40 rounds: about one password in 2^40.)
-            let Ok(sae) = made else { return self.fail(Failure::NotSupported) };
+            let Ok(sae) = self.new_sae(&wanted.password, &network) else { return self.fail(Failure::NotSupported) };
             Some(sae)
         } else {
             None
         };
         self.out.push_back(Out::Tune(network.channel));
         let pmf = chosen.pmf();
-        self.joined = Some(Joined {
-            network,
-            akm,
-            ours: chosen.to_element(),
-            open: false,
-            pmk: wanted.pmk,
-            sae,
-            committed: false,
-            supplicant: None,
-            tx: None,
-            rx: None,
-            group: [None, None, None, None],
-            pmf,
-            igtk: [None, None],
-            sa_query: None,
-            heard: now,
-            comebacks: 0,
-        });
+        let mut joined = Joined::new(network, akm, chosen.to_element(), false, wanted.pmk, sae, pmf, now);
+        // SAE's password, for another exchange when roaming (k218-wifi-3).
+        if akm == Akm::Sae {
+            joined.password = wanted.password.clone();
+        }
+        self.joined = Some(joined);
         self.authenticate(1, now);
     }
 
@@ -701,10 +958,17 @@ impl Station {
                 self.out.push_back(Out::Send([Header::management(subtype::AUTH, bssid, mac, bssid, sequence).to_bytes(), reply].concat()));
                 self.phase = Phase::Authenticating { tries: 1, until: now + ANSWER_WAIT };
             }
-            Ok(sae::Step::Accepted { mut pmk, .. }) => {
+            Ok(sae::Step::Accepted { mut pmk, pmkid }) => {
                 joined.pmk = pmk;
                 crypto::ct::wipe(&mut pmk);
                 joined.sae = None;
+                // Kept for going back to this access point (k218-wifi-3).
+                let cached = Pmksa { bssid, pmkid, pmk: joined.pmk };
+                self.pmksa.retain(|known| known.bssid != bssid);
+                if self.pmksa.len() >= PMKSA_MAX {
+                    self.pmksa.remove(0);
+                }
+                self.pmksa.push(cached);
                 self.associate(1, now);
             }
             Err(Error::Refused(status)) => self.fail(Failure::AuthRefused(status)),
@@ -719,9 +983,14 @@ impl Station {
     }
 
     fn associate(&mut self, tries: u8, now: u64) {
-        let Some((bssid, ssid, ours)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone())) else { return };
+        let Some((bssid, ssid, ours, from)) = self.joined.as_ref().map(|joined| (joined.network.bssid, joined.network.ssid.clone(), joined.ours.clone(), joined.roamed_from)) else { return };
         let sequence = self.next_sequence();
-        if let Ok(request) = frame::assoc_request(self.mac, bssid, &ssid, &RATES, &ours, sequence) {
+        // Roaming, a Reassociation Request naming the access point left.
+        let request = match from {
+            Some(from) => frame::reassoc_request(self.mac, bssid, from, &ssid, &RATES, &ours, sequence),
+            None => frame::assoc_request(self.mac, bssid, &ssid, &RATES, &ours, sequence),
+        };
+        if let Ok(request) = request {
             self.out.push_back(Out::Send(request));
         }
         self.phase = Phase::Associating { tries, until: now + ANSWER_WAIT };
@@ -746,10 +1015,15 @@ impl Station {
         let body = &frame[header.length..];
         let subtype = header.control.subtype();
         if matches!(subtype, subtype::BEACON | subtype::PROBE_RESPONSE) {
-            if let Phase::Scanning { .. } = self.phase {
-                self.found(header, body, rx);
-            } else if self.phase == Phase::Connected && self.bssid() == Some(header.addr2) {
+            if self.phase == Phase::Connected && self.bssid() == Some(header.addr2) {
                 self.heard(now);
+                // Its signal, averaged: a quarter of each new beacon's.
+                if let Some(joined) = self.joined.as_mut() {
+                    joined.signal = (3 * joined.signal + i16::from(rx.signal)) / 4;
+                }
+            }
+            if matches!(self.phase, Phase::Scanning { .. }) || self.background.is_some() {
+                self.found(header, body, rx);
             }
             return;
         }
@@ -821,8 +1095,18 @@ impl Station {
                 }
                 self.associate(1, now);
             }
-            (subtype::ASSOC_RESPONSE, Phase::Associating { .. }) => {
+            (subtype::ASSOC_RESPONSE | subtype::REASSOC_RESPONSE, Phase::Associating { .. }) => {
+                // The answer to what was sent: a reassociation when roaming.
+                let roaming = self.joined.as_ref().is_some_and(|joined| joined.roamed_from.is_some());
+                if (subtype == subtype::REASSOC_RESPONSE) != roaming {
+                    return;
+                }
                 let Ok(response) = AssocResponse::parse(body) else { return };
+                // The PMKSA cached is no longer the access point's (it
+                // restarted, or let it expire): SAE after all.
+                if response.status == INVALID_PMKID && self.joined.as_ref().is_some_and(|joined| joined.pmkid.is_some()) {
+                    return self.forget_pmksa(now);
+                }
                 // Not now (k218-wifi-2): the access point is checking an
                 // old association of ours with an SA Query. Asked again
                 // after the comeback time it gives (in time units),
@@ -845,14 +1129,22 @@ impl Station {
                 // Open: connected now, with no keys (k218-wifi-2).
                 if joined.open {
                     joined.heard = now;
+                    if joined.roamed_from.is_some() {
+                        self.counters.roams += 1;
+                    }
                     self.phase = Phase::Connected;
                     self.failure = None;
                     return;
                 }
                 let theirs = joined.network.rsn.clone().unwrap_or_default();
                 joined.supplicant = Some(Supplicant::new(joined.akm, joined.pmk, mac, joined.network.bssid, &joined.ours, &theirs, nonces));
-                // (The supplicant has its copy: this one is not needed.)
-                crypto::ct::wipe(&mut joined.pmk);
+                // (The supplicant has its copy; this one stays for PSK's
+                // roaming - the same PMK at every access point - and is
+                // wiped with the connection. SAE's goes: the PMKSA cache
+                // has it.)
+                if joined.akm == Akm::Sae {
+                    crypto::ct::wipe(&mut joined.pmk);
+                }
                 self.phase = Phase::Handshake { until: now + HANDSHAKE_WAIT };
             }
             (bip::ACTION, Phase::Connected) if protected => match bip::parse_sa_query(body) {
@@ -983,6 +1275,11 @@ impl Station {
                     joined.igtk[usize::from(igtk.id & 1)] = Some(bip::Receiver::new(igtk));
                 }
                 joined.heard = self.clock_hint;
+                // (Message 3 again on a rekey installs again: a roam is
+                // counted once, when its handshake first ends.)
+                if joined.roamed_from.is_some() && self.phase != Phase::Connected {
+                    self.counters.roams += 1;
+                }
                 self.phase = Phase::Connected;
                 self.failure = None;
             }
@@ -1022,7 +1319,35 @@ impl Station {
         if self.phase != Phase::Connected {
             return Err(Error::Unexpected);
         }
+        // Away scanning (k218-wifi-3): held until back, within reason.
+        if self.is_away() {
+            if self.held.len() >= HELD_MAX {
+                self.counters.dropped += 1;
+                return Err(Error::Unexpected);
+            }
+            self.held.push_back(ethernet.to_vec());
+            return Ok(());
+        }
         self.send_frame(ethernet)
+    }
+
+    /// The PMKSA cached for the access point being reassociated with was
+    /// refused (status 53): dropped, and SAE made with it instead.
+    fn forget_pmksa(&mut self, now: u64) {
+        let Some(bssid) = self.bssid() else { return };
+        self.pmksa.retain(|cached| cached.bssid != bssid);
+        let Some(joined) = self.joined.as_ref() else { return };
+        let (password, network) = (joined.password.clone(), joined.network.clone());
+        let made = self.new_sae(&password, &network);
+        let mut password = password;
+        crypto::ct::wipe(&mut password);
+        let Ok(sae) = made else { return self.fail(Failure::NotSupported) };
+        let Some(joined) = self.joined.as_mut() else { return };
+        joined.pmkid = None;
+        joined.ours = with_pmkid(&joined.ours, None);
+        joined.sae = Some(sae);
+        joined.committed = false;
+        self.authenticate(1, now);
     }
 
     /// Sealed if the pairwise key is installed, in the clear if not (the
@@ -1042,5 +1367,14 @@ impl Station {
         };
         self.out.push_back(Out::Send(frame));
         Ok(())
+    }
+}
+
+/// An RSN element with its PMKID list set to `pmkid` (or emptied): the
+/// element a reassociation with a PMKSA cached sends (k218-wifi-3).
+fn with_pmkid(element: &[u8], pmkid: Option<[u8; 16]>) -> Vec<u8> {
+    match element.get(2..).and_then(|body| Rsn::parse(body).ok()) {
+        Some(rsn) => Rsn { pmkids: pmkid.into_iter().collect(), ..rsn }.to_element(),
+        None => element.to_vec(),
     }
 }

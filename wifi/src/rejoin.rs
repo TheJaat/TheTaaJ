@@ -242,7 +242,9 @@ impl Rejoin {
     /// join or scan of the round that has ended is taken; the next step,
     /// when due, is started on `station`. `kept`: the networks kept.
     pub fn drive(&mut self, station: &mut Station, kept: &[Credentials], now: u64) -> Option<Event> {
-        let connected = station.is_connected();
+        // (Roaming to another access point of the network is still the
+        // connection - k218-wifi-3: a roam that fails is a link lost.)
+        let connected = station.is_connected() || station.is_roaming();
         let was = core::mem::replace(&mut self.was_connected, connected);
         if was && !connected && station.phase() == Phase::Idle {
             if let Some(failure) = station.failure() {

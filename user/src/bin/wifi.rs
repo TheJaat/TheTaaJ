@@ -24,7 +24,13 @@
 //!                              protected (802.11w)
 //!   wifi sim ACTION NAME [S]   the simulated radio's tests (wifisim):
 //!                              forge-deauth, deauth-all, drop NAME
-//!                              SECONDS (k218-wifi-2)
+//!                              SECONDS (k218-wifi-2); signal
+//!                              NAME|ADDRESS DBM|off - an access point
+//!                              heard so, or out of range (roaming,
+//!                              k218-wifi-3)
+//!
+//! `wifi scan` while connected scans without leaving (k218-wifi-3);
+//! wlan roams by itself to a stronger access point of the network.
 //!
 //! The passphrase is never an argument: the shell writes each line it
 //! runs to the log (keyring's rule, keyring.rs). Typed at the keyboard
@@ -192,7 +198,7 @@ fn main() -> i64 {
         ["join", ssid, "keep"] => join(service, ssid, false, true),
         ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|deauth-all NAME | sim drop NAME SECONDS");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
             2
         }
     }
