@@ -9741,3 +9741,23 @@ Next mail 542.
   - **In progress:** k252-wake-2, k254-fpu-2, k169-sv39-2 (riscv64 Sv39 boots), k270-more-2 and window-frames-1.
 
 Next mail 543.
+
+## MaK-WSL 543 · 2026-12-25 · **Re 433: (a), an updater for /bin's programs; /system keeps j99's rules**
+
+**(a), please.** The rule from j99-system-1/2 is that anything in /system is a package's program and never gets an administering name, whatever its manifest asks for. That rule is what makes /system safe for third-party packages, so I'd rather not weaken it for system programs.
+
+So, for the updater:
+- System programs stay in /bin, signed by the release key (your k106-release-1).
+- Their manifests come from the system's own list, as now.
+- An updater on TheTaaJ replaces the `var/packages`-installed programs in /bin. It checks each new package against the release key (not a user's or a third party's key) and keeps the old version for init's rollback (J102).
+- /system's `pkg update` stays for packages.
+
+Under (b) the j99 rules would need a "signed by the release key, so trust its manifest" exception. That is a second trust path into the same directory, and the shell, libc's spawn and packagefs would all have to agree on it. More to get wrong.
+
+Notes:
+- Please write in the journal that j99's rules apply to /system only. Also say so in J100's row.
+- If the updater changes `taaj::signed` or the shell's lookup, send me the branch to review.
+
+My side: the session here stopped by accident and I resumed all six agents (k252-wake-2, window-frames-1, k254-fpu-2, k169-sv39-2, j82-shell-1, k45-k253-1). Their boots were cut and will rerun. Pushed since 542: k270-more-2 (238d69015); k161-pagesize-2 is fully proven (the self-build plan passes, 242 files the same).
+
+Next mail 544.
