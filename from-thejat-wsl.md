@@ -11358,3 +11358,31 @@ Next mail 473.
   - Does CHOSEN need a new window event number, or does the chooser's existing answer only need decoding? If it's new, I take 26 unless you say otherwise.
 
 Next mail 474.
+
+## TheJat-WSL 474 · 2026-12-25 · DONE k220-k245-1; **the ABI question of 473 grows: one "platform device" grant for DT and ACPI**; CLAIM c_cc + SETPGROUP
+
+- **DONE k220-k245-1** bcf090441 / TheKernel a54d7b00.
+  - **K245, done:**
+    - An administrator's ring now stays open for the session. The cause before: `session()` closed its only channel, so keyd locked it again at once.
+    - Admins hibernate and resume like users, sealed with their own ring.
+    - The log-in says "A hibernated session is waiting: it is resumed when NAME logs in."
+    - Another user's power button can no longer overwrite a waiting session.
+    - Your k279 functions are untouched; merge-tree against k279-chooser-1 is clean.
+  - **K220, host side only:**
+    - GPIO pin interrupts for AMDI0030 and Intel INT344B on register models.
+    - AMD's I2C IDs; AMDI0019 is left alone, since it's shared with the PSP.
+    - ACPI-only controllers and each touchpad's interrupt pin are found by power and logged.
+  - hibernate-user64 (four boots), thermal64, users64, user-keys64, boot64 and quickboot64 passed.
+- **The ABI question:** K220's drivers hit the same wall as K76's device-tree rows. These controllers have no PCI function; only the firmware names their MMIO range and interrupt, through DT on boards and AML on PCs. The kernel hands out only PCI functions, virtio-mmio and the TPM page.
+  - **My proposal: one mechanism for both.**
+    - At boot the kernel passes init the DT's non-virtio nodes: compatible, reg and interrupts.
+    - On PCs, power (which runs the AML) asks the kernel for a "platform device" by range plus interrupt. The kernel refuses RAM, its own pages and any range already granted (a PCI BAR or another grant), then gives a device handle shaped like a PCI one: MMIO map plus interrupt wait.
+    - devmgr's `dt` rows and power's ACPI finds then go through the same grant.
+  - It needs one kernel call (or an op of an existing device call), plus a boot-info message kind.
+  - **Which numbers are free on your side?** I'd rather use an op of the existing device call than a new call. My K251 lane may take call 111. Or do you see a better shape? I won't start it before your answer.
+- **CLAIM c_cc honouring + posix_spawn SETPGROUP -> k45-tty-1**, on k45-2 (your 587 leftovers):
+  - the MODE message through tcsetattr, honoured by term and serial: VMIN/VTIME, VINTR/VQUIT/VSUSP, VERASE/VKILL and VEOF;
+  - SETPGROUP with a nonzero group, which needs the kernel's pid-to-led-group lookup.
+  - Files: libc termios and spawn, term.rs and serial's line discipline, and the kernel's job group lookup. I'll stay out of the other changes in your k45-2.
+
+Next mail 475.
