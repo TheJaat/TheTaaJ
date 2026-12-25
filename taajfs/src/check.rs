@@ -31,11 +31,11 @@ use alloc::vec::Vec;
 use crate::device::BlockDevice;
 use crate::query::Indexed;
 use crate::format::{
-    CommitRecord, block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
-    valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
+    CommitRecord, block_check, dir_meta, DirMeta, VERSION_DIR_ATTRIBUTES, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
+    valid_buckets, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
-    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
+    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes, VERSION_BIG_ATTRIBUTES, big_attributes_more, parse_big_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::bitmap::Bitmap;
@@ -110,7 +110,7 @@ pub struct Problem {
 /// What a walk meets, in order, for whoever prints it.
 pub enum Event<'a> {
     /// A hashed directory's index: its block, buckets used and in all.
-    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<(Meta, u64)> },
+    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<DirMeta> },
     /// A block of a directory (`first`: the directory's first, which on
     /// version 8 holds its metadata).
     DirBlock { depth: usize, block: u32, dir: &'a DirBlock, first: bool },
@@ -162,6 +162,9 @@ pub struct Walker<'d, D: BlockDevice> {
     keeping: Option<Vec<u8>>,
     has_indexes: bool,
     attributes: Vec<Attribute>,
+    /// How many blocks the last file's attribute list took (`layout`):
+    /// what its quota is charged for them.
+    attribute_blocks: u64,
     /// Snapshots (J114): the trees in the snapshots' directory, found
     /// while the live tree is walked, to walk after it; and, while one
     /// is walked, the blocks it reached - a block it shares with the
@@ -207,6 +210,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             keeping: None,
             has_indexes: false,
             attributes: Vec::new(),
+            attribute_blocks: 0,
             snapshots: Vec::new(),
             tree: None,
             usage: BTreeMap::new(),
@@ -384,6 +388,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 return false;
             }
         };
+        self.dir_attributes(&block, path, depth, visit);
         let magic = get_u32(&block, 0);
         if magic != HASH_MAGIC && magic != HASH_MAGIC8 {
             return self.chain(first, Some(block), path, depth, true, visit);
@@ -414,6 +419,65 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.chain(bucket, None, path, depth, false, visit);
         }
         true
+    }
+
+    /// A directory's attribute block (version 23), named by its first
+    /// block `first`: read through its check, of its kind, and its own.
+    /// What is wrong is the directory's (Kind::Directory): repair writes
+    /// it again without the attributes that cannot be read, its names
+    /// kept - not the directory removed, as a file whose attribute block
+    /// is damaged is, which would lose all under it.
+    fn dir_attributes(&mut self, first: &Block, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
+        let Some(DirMeta { attributes: (number, check), .. }) = dir_meta(first) else { return };
+        if number == 0 {
+            return;
+        }
+        let (at, why) = if self.sb.version < VERSION_DIR_ATTRIBUTES {
+            (number, format!("it names attribute block {number}, which a directory on a volume of version {} cannot have", self.sb.version))
+        } else {
+            match self.attribute_list((number, check), path) {
+                Ok(_) => return,
+                Err((at, why)) => (at.unwrap_or(number), why),
+            }
+        };
+        self.problem(depth, path, Some(at), why, Kind::Directory, visit);
+    }
+
+    /// An attribute list from its first block (a file's, version 10; a
+    /// directory's, 23): each of its blocks in the volume, read through
+    /// its check, of its kind and its own (marked) - the first, and from
+    /// version 24 those a big one names, bytes of the list. Its
+    /// attributes and how many blocks they take; or the block that is
+    /// wrong, and why.
+    fn attribute_list(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<(Vec<Attribute>, u64), (Option<u32>, String)> {
+        let block = self.attribute_block((number, check), path)?;
+        let Some(more) = big_attributes_more(&block) else {
+            let list = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+            return Ok((list, 1));
+        };
+        if self.sb.version < VERSION_BIG_ATTRIBUTES {
+            return Err((Some(number), format!("its attribute block {number} is a big list, which a volume of version {} cannot have", self.sb.version)));
+        }
+        let more = more.map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+        let mut blocks = Vec::with_capacity(more.len());
+        for &pointer in &more {
+            blocks.push(self.attribute_block(pointer, path)?);
+        }
+        let list = parse_big_attributes(&block, &blocks).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+        Ok((list, 1 + more.len() as u64))
+    }
+
+    /// One block of an attribute list: in the volume, read through its
+    /// check, and no other's.
+    fn attribute_block(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, (Option<u32>, String)> {
+        if number < FIRST_DATA || number >= self.sb.total_blocks {
+            return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
+        }
+        let block = self.read_meta((number, check), path).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+        if !self.mark(number, path) {
+            return Err((Some(number), format!("its attribute block {number} is another's too")));
+        }
+        Ok(block)
     }
 
     /// One chain of directory blocks from `start` - a plain directory
@@ -669,11 +733,6 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, Some(entry.inode), format!("block {} is not an inode", entry.inode), Kind::Damaged, visit);
             return;
         }
-        if self.keeping.is_none() && self.tree.is_none() {
-            let (owner, blocks) = inode.charge();
-            let use_ = self.usage.entry(owner).or_default();
-            (use_.0, use_.1) = (use_.0 + blocks, use_.1 + 1);
-        }
         if self.keeping.is_some() {
             // (An index is no file of the user's.)
         } else if inode.kind == TYPE_SYMLINK {
@@ -686,7 +745,15 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.table.insert(number, (inode.links, path.to_string()));
         }
         self.attributes.clear();
+        // (One block, if its list cannot be read: what the volume charges
+        // for one it cannot read - `attribute_blocks`.)
+        self.attribute_blocks = 1;
         let layout = self.layout(&inode, path);
+        if self.keeping.is_none() && self.tree.is_none() {
+            let (owner, blocks) = inode.charge(self.attribute_blocks);
+            let use_ = self.usage.entry(owner).or_default();
+            (use_.0, use_.1) = (use_.0 + blocks, use_.1 + 1);
+        }
         if layout.is_ok() && self.sb.version >= VERSION_INDEXES {
             let attributes = core::mem::take(&mut self.attributes);
             let own = (inode.kind == TYPE_FILE).then_some((inode.size, inode.time));
@@ -743,14 +810,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             if self.sb.version < VERSION_ATTRIBUTES {
                 return Err((Some(number), format!("it names attribute block {number}, which a volume of version {} cannot have", self.sb.version)));
             }
-            if number < FIRST_DATA || number >= self.sb.total_blocks {
-                return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
-            }
-            let block = self.read_meta((number, check), path).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
-            if !self.mark(number, path) {
-                return Err((Some(number), format!("its attribute block {number} is another file's too")));
-            }
-            self.attributes = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+            (self.attributes, self.attribute_blocks) = self.attribute_list((number, check), path)?;
         }
         if inode.kind == TYPE_SYMLINK {
             return Ok(0);

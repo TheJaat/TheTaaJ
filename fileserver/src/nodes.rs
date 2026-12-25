@@ -762,7 +762,13 @@ impl Nodes {
                     Kind::Directory => {}
                 }
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
-                crate::live::Live::new(store, &path, text, self.view(id))
+                // Flags (live-links-1): a bit no service knows is refused,
+                // so a later one is never taken for nothing asked.
+                if request.number & !protocol::LIVE_MOVES != 0 {
+                    return Err(Status::BadRequest);
+                }
+                let live = crate::live::Live::new(store, &path, text, self.view(id))?;
+                Ok(crate::live::Live { moves: request.number & protocol::LIVE_MOVES != 0, ..live })
             });
         match answer {
             Ok(live) => {
@@ -2215,6 +2221,17 @@ mod tests {
         let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
         assert_eq!(again.matches, live.matches, "kept in the hold with its view");
         assert_eq!(again.view.as_deref().map(View::describe), Some("home/ann"));
+        assert!(!live.moves);
+        // LIVE_MOVES (live-links-1): kept in the hold too; a bit no
+        // service knows refused.
+        let n = Request { op: protocol::LIVE, name: "", number: protocol::LIVE_MOVES, data: b"rating > 3" }.encode(&mut message).unwrap();
+        let live = nodes.live(store, ann, &message[..n], &mut reply).1.unwrap();
+        assert!(live.moves);
+        let again = crate::live::Live::restore(store, &live.to_bytes()).unwrap().unwrap();
+        assert!(again.moves && again.view.is_some());
+        let n = Request { op: protocol::LIVE, name: "", number: 2, data: b"rating > 3" }.encode(&mut message).unwrap();
+        assert!(nodes.live(store, ann, &message[..n], &mut reply).1.is_none());
+        assert_eq!(reply[0], Status::BadRequest as u8);
     }
 
     #[test]

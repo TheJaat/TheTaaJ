@@ -97,7 +97,10 @@ pub const LINKS_MAX: usize = 8;
 pub const WRITES_IN_FLIGHT: usize = 8;
 
 /// Attribute types, and what a value of each may be (J111): TaajFS's.
+/// (ATTRIBUTE_VALUE_MAX is what TaajFS keeps, 64 KiB less a byte;
+/// ATTRIBUTE_SENT_MAX what a request carries - taajfs-attrs-2.)
 pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
+pub use fileserver::protocol::ATTRIBUTE_SENT_MAX;
 
 /// One attribute of a file, as ATTRS lists it (J111).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1264,6 +1267,14 @@ impl Files {
     /// `query` is.
     pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
         self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
+    }
+
+    /// The same, and a match renamed in the directory that still
+    /// matches is told as one Moved, not a Left and an Entered
+    /// (protocol::LIVE_MOVES, live-links-1). A service of before says
+    /// Left and Entered all the same.
+    pub fn live_query_moves(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, protocol::LIVE_MOVES, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
     /// A shared memory object in the file service's /shm (J59, POSIX
@@ -2747,6 +2758,10 @@ pub enum LiveEvent {
     Entered(String),
     /// A file that matched does not, or is gone.
     Left(String),
+    /// A file that matched at the first path matches at the second,
+    /// renamed there in the directory - only for `live_query_moves`.
+    /// The first is in the answer, the second not.
+    Moved(String, String),
     /// Every file that matched when it was asked has been told.
     Current,
     /// Events were lost, the channel being full: ask `query` again for
@@ -2779,6 +2794,10 @@ impl LiveQuery {
         Some(match code {
             protocol::event::ENTERED => LiveEvent::Entered(path),
             protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::MOVED => match path.split_once('\0') {
+                Some((from, to)) => LiveEvent::Moved(String::from(from), String::from(to)),
+                None => LiveEvent::Ended,
+            },
             protocol::event::CURRENT => LiveEvent::Current,
             protocol::event::OVERFLOWED => LiveEvent::Overflowed,
             _ => LiveEvent::Ended,

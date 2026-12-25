@@ -421,6 +421,28 @@ impl<K: Sticks> Store for Mounts<K> {
         self.on(path, false, |s, rest| s.query(rest, text))
     }
 
+    /// Asked of the store `dir` is on, as `query` is: a file under a
+    /// stick mounted below `dir` is in neither's answer.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<Vec<(String, bool)>>, Status> {
+        self.on(dir, false, |s, rest| s.query_file(rest, path, text))
+    }
+
+    /// Asked of the store `path` is on, its answer given back as paths
+    /// from the service's root: a hard link never crosses stores.
+    fn other_names(&mut self, path: &str) -> Result<Vec<String>, Status> {
+        let mut at = String::new();
+        let names = self.on(path, false, |s, rest| {
+            // `rest` is the end of `path` (`first`): what is before it
+            // is the stick's mount point, or nothing on the base.
+            at = String::from(&path[..path.len() - rest.len()]);
+            s.other_names(rest)
+        })?;
+        if !at.is_empty() && !at.ends_with('/') {
+            at.push('/');
+        }
+        Ok(names.into_iter().map(|name| alloc::format!("{at}{name}")).collect())
+    }
+
     fn indexes(&mut self) -> Result<Vec<(String, u32)>, Status> {
         self.base.indexes()
     }
@@ -692,6 +714,51 @@ mod tests {
         m.look(1, false);
         assert!(!m.owed_wipe());
         assert!(m.owed_wipe_step(16).is_none());
+    }
+
+    /// A TaajFS volume with indexes and a file of two names, `f` and
+    /// `d/g` (live-links-1).
+    fn linked() -> crate::disk::DiskStore<taajfs::MemDevice> {
+        let mut device = taajfs::MemDevice::new(512);
+        taajfs::format_volume(&mut device, 512).unwrap();
+        let mut store = crate::disk::DiskStore::mount(device).unwrap();
+        store.write("f", 0, b"x").unwrap();
+        store.make_directory("d").unwrap();
+        store.link("f", "d/g").unwrap();
+        store.make_index("rating", taajfs::format::attribute_type::INT32).unwrap();
+        store
+    }
+
+    /// A stick in slot 0 that is `linked()`.
+    struct LinkedSticks;
+
+    impl Sticks for LinkedSticks {
+        fn arrive(&mut self, slot: usize, _listing: bool) -> Option<Mounted> {
+            (slot == 0).then(|| Mounted { volume: Box::new(linked()), read_only: false })
+        }
+        fn present(&mut self, slot: usize) -> bool {
+            slot == 0
+        }
+    }
+
+    /// A file's other names (a live query told of a change through one,
+    /// live-links-1) are asked of the volume it is on, and given back as
+    /// paths from the service's root: the stick's under its mount point.
+    #[test]
+    fn a_files_other_names_are_paths_from_the_root() {
+        let mut m = Mounts::new(Box::new(linked()), LinkedSticks);
+        assert_eq!(m.other_names("f"), Ok(vec![String::from("d/g")]));
+        assert_eq!(m.other_names("usb/d/g"), Ok(vec![String::from("usb/f")]));
+        assert_eq!(m.other_names("usb/f"), Ok(vec![String::from("usb/d/g")]));
+        assert_eq!(m.other_names("usb"), Ok(vec![]), "the mount point");
+        assert_eq!(m.other_names("usb/nothing"), Ok(vec![]));
+        // In a writable clone (j114-rest-1): its own names, under it.
+        let mut store = linked();
+        store.snapshot_take("s").unwrap();
+        store.clone_make("s", "c").unwrap();
+        assert_eq!(store.other_names(".clones/c/f"), Ok(vec![String::from(".clones/c/d/g")]));
+        assert_eq!(store.other_names(".clones"), Ok(vec![]));
+        assert_eq!(store.other_names(""), Ok(vec![]));
     }
 
     fn setup() -> (Mounts<TestSticks>, Rc<RefCell<World>>) {

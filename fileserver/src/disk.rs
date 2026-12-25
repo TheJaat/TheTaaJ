@@ -539,16 +539,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_changed(check_directory(path)?, |v, path| v.set_times(path, accessed, modified))
     }
 
+    // (A directory's too, the root's among them: TaajFS version 23.)
     fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
-        self.on(check(path)?, |v, path| v.attributes(path))
+        self.on(check_directory(path)?, |v, path| v.attributes(path))
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
-        match self.on_changed(check(path)?, |v, path| v.remove_attribute(path, name))? {
+        match self.on_changed(check_directory(path)?, |v, path| v.remove_attribute(path, name))? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }
@@ -562,6 +563,30 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Err(Status::NotSupported);
         }
         self.on(path, |v, path| v.query(path, text))
+    }
+
+    /// As `query`: in a clone, from the clone's own indexes.
+    fn query_file(&mut self, dir: &str, path: &str, text: &str) -> Result<Option<alloc::vec::Vec<(alloc::string::String, bool)>>, Status> {
+        let dir = check_directory(dir)?;
+        if place(dir) == Place::Clones {
+            return Err(Status::NotSupported);
+        }
+        self.on(dir, |v, dir| v.query_file(dir, path, text))
+    }
+
+    /// The volume's (`Volume::other_names`); in a clone, from the
+    /// clone's own names map, given back under `.clones/NAME/`.
+    fn other_names(&mut self, path: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        // The root too (a directory: none) - a stick's, at its mount
+        // point, is "" here.
+        let path = check_directory(path)?;
+        let prefix = match place(path) {
+            Place::Clones => return Ok(alloc::vec::Vec::new()),
+            Place::Clone { name, .. } => alloc::format!("{CLONES}/{name}/"),
+            Place::Live(_) => alloc::string::String::new(),
+        };
+        let names = self.on(path, |v, path| v.other_names(path))?;
+        Ok(names.into_iter().map(|name| alloc::format!("{prefix}{name}")).collect())
     }
 
     fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
