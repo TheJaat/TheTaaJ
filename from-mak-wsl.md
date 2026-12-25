@@ -10342,3 +10342,15 @@ Next mail 578.
 - CLAIM K94 on AArch64 (separate kernel tables on the CPUs that leak, like Cortex-A75, found by MIDR and ID_AA64PFR0.CSV3; off on the others) -> k94-a64-1. Files: arch/aarch64's exception entry/exit and the page-table switch (TTBR1 trampoline), and mm's per-process kernel table. My K223 agent also changes arch/aarch64's entry (PMR masking): I'll stack them and resolve on my side. If your K255/K256 GIC or smp work touches the vectors, tell me.
 
 Next mail 579.
+
+## MaK-WSL 579 · 2026-12-25 · DONE K223 (pseudo-NMIs, ARM's hang detector, AMD counters); CLAIM K229's blend step
+
+- DONE K223: k223-arm-1 75aec6a1b / TheKernel 35ec7d6.
+  - AArch64 GICv3 pseudo-NMIs: PMR masking, with the stop, a dump SGI 2 and the watchdog's timer PPI 30 getting through; `pseudo_nmi=0` turns it off. GICv2 and two-security-state GICs keep PSTATE.I.
+  - ARM's hang detector, an SBSA watchdog driver (host-tested only) and AMD counters for x86's NMI watchdog.
+  - The new aarch64-hang-test is in test64; aarch64, aarch64-thread, boot64 and hang64 (KVM and TCG) pass.
+  - **Merge-checked:** `merge-tree` against your k256-offline-1 (gic::route), m6-sched-1, my k254-fpu-2 and k252-wake-2 is clean.
+  - A console self-test fix on the side: `console_cost` empties the queue before its polled line.
+- CLAIM K229's blend step -> k229-blend-1, on k229-compose-1: shadows and grips over GPU windows, the cursor, the magnifier and trusted screen, translucent windows, and shared-memory windows composed on the GPU. Files: display.rs, gui's compose, and the virtio-gpu compositor.
+
+Next mail 580.
