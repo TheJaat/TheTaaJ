@@ -124,7 +124,17 @@ enum Registers {
     /// `status`: its device status byte, in the common structure
     /// (virtio-reset-1).
     Modern { notify: [*mut u16; 2], config: *mut u8, isr: Option<*mut u8>, status: *mut u8 },
+    /// A card on s390x's channel subsystem (virtio-ccw, k172-4): told of
+    /// new buffers through its device handle (`channel_notify`), its
+    /// interruptions said by `indicators` (a doubleword in the DMA
+    /// memory, a bit per queue), and its configuration read once, as it
+    /// started (READ_CONF: there is no register to read a byte of).
+    Channel { device: Handle, indicators: *mut u64, config: [u8; CHANNEL_CONFIG] },
 }
+
+/// The card's configuration read on a channel: the address (6 bytes) and
+/// the status (2) are all `finish` asks of it.
+const CHANNEL_CONFIG: usize = 16;
 
 impl Registers {
     /// # Safety
@@ -156,6 +166,9 @@ impl Registers {
             // area (checked in `start_modern`); told which queue by the
             // value.
             Registers::Modern { notify, .. } => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
+            Registers::Channel { device, .. } => {
+                let _ = taaj::device::channel_notify(device, queue);
+            }
         }
     }
 
@@ -173,6 +186,10 @@ impl Registers {
             // the BAR (`start_modern` checked it). Volatile: a question
             // put to the device.
             Registers::Modern { status, .. } => unsafe { status.read_volatile() },
+            // No status to read before virtio-ccw's revision 2 (blk's
+            // `status` says the same): one that gives up is seen by its
+            // buffers not coming back.
+            Registers::Channel { .. } => legacy::ACKNOWLEDGE | legacy::DRIVER | modern::FEATURES_OK | legacy::DRIVER_OK,
         }
     }
 
@@ -189,6 +206,9 @@ impl Registers {
             Registers::Memory(registers) => unsafe { Registers::write(registers, mmio::STATUS, 0) },
             // SAFETY: as for `status`.
             Registers::Modern { status, .. } => unsafe { status.write_volatile(0) },
+            // The kernel resets it (VDEV_RESET) when this driver's
+            // bus-master handle closes, at its end (k172-3).
+            Registers::Channel { .. } => {}
         }
     }
 
@@ -219,6 +239,13 @@ impl Registers {
                 let why = Registers::read(registers, mmio::INTERRUPT_STATUS);
                 Registers::write(registers, mmio::INTERRUPT_ACK, why);
             },
+            // The indicators cleared, as blk's: the card sets a queue's
+            // bit again before its next interruption.
+            // SAFETY: an aligned doubleword in the DMA memory, which the
+            // card sets atomically (compare and swap, virtio-ccw.c).
+            Registers::Channel { indicators, .. } => unsafe {
+                (*indicators.cast::<core::sync::atomic::AtomicU64>()).swap(0, core::sync::atomic::Ordering::AcqRel);
+            },
         }
     }
 
@@ -237,6 +264,7 @@ impl Registers {
             // SAFETY: a byte of the device structure, which is at least
             // as long as the fields read (checked in `start_modern`).
             Registers::Modern { config, .. } => unsafe { config.add(offset as usize).read_volatile() },
+            Registers::Channel { config, .. } => config.get(offset as usize).copied().unwrap_or(0),
         }
     }
 }
@@ -491,10 +519,34 @@ impl Card {
         physical: u64,
         vectors: Option<(u16, u16)>,
     ) -> Result<(Queue, Queue, u32), &'static str> {
+        // SAFETY: the caller's promise.
+        unsafe { Card::modern_queues_with(transport, memory, physical, vectors, QUEUE_AREA) }
+    }
+
+    /// `modern_queues` with no interrupt vectors, the receive queue in
+    /// `room` bytes of its area (a channel's card: the rest holds the
+    /// command scratch and the indicators, k172-4).
+    ///
+    /// # Safety
+    /// As for `modern_queues`.
+    unsafe fn modern_queues_in(transport: &mut impl modern::Transport, memory: *mut u8, physical: u64, room: usize) -> Result<(Queue, Queue, u32), &'static str> {
+        // SAFETY: the caller's promise.
+        unsafe { Card::modern_queues_with(transport, memory, physical, None, room) }
+    }
+
+    /// # Safety
+    /// As for `modern_queues`; `receive_room` at most QUEUE_AREA.
+    unsafe fn modern_queues_with(
+        transport: &mut impl modern::Transport,
+        memory: *mut u8,
+        physical: u64,
+        vectors: Option<(u16, u16)>,
+        receive_room: usize,
+    ) -> Result<(Queue, Queue, u32), &'static str> {
         // Every feature `accepted` would take (K58: checksums and TSO).
         let wanted = u64::from(net::accepted(u32::MAX));
         let queues = [
-            Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: QUEUE_AREA, vector: vectors.map(|v| v.0) },
+            Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: receive_room, vector: vectors.map(|v| v.0) },
             Wanted { index: QUEUE_TRANSMIT, physical: physical + TRANSMIT_QUEUE as u64, room: QUEUE_AREA, vector: vectors.map(|v| v.1) },
         ];
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
@@ -980,6 +1032,63 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     Ok(card)
 }
 
+/// On a channel (k172-4): the command scratch area and the indicators,
+/// at the end of the receive queue's area - which the queue does not
+/// reach: its room is given as CHANNEL_SCRATCH (1024 entries, the most
+/// a card asks, take 28 KiB with the legacy alignment).
+const CHANNEL_SCRATCH: usize = RECEIVE_QUEUE + QUEUE_AREA - 0x200;
+const CHANNEL_INDICATORS: usize = RECEIVE_QUEUE + QUEUE_AREA - 8;
+const _: () = assert!(CHANNEL_SCRATCH + virtio::ccw::DATA_MAX <= CHANNEL_INDICATORS);
+
+/// The description is of a virtio-ccw card (s390x, k172-4), as blk's
+/// `start_on_channel`: set up with channel commands (`virtio::ccw`) at
+/// revision 1 - the modern interface's queues and header.
+fn start_on_channel(info: &MmioDeviceInfo, handle: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
+    if info.dma_size < DMA_NEEDED {
+        println!("[nic] no usable device description");
+        return Err(2);
+    }
+    let memory = map(dma, "the DMA memory")?;
+    // SAFETY: the DMA memory's queue areas, not yet the card's.
+    unsafe {
+        memory.write_bytes(0, RECEIVE_AREA);
+    }
+    let mut channel = taaj::device::Subchannel { handle, interrupt, memory: dma, mapped: memory, scratch: CHANNEL_SCRATCH as u32 };
+    let indicators = interrupt.map(|_| info.dma_physical + CHANNEL_INDICATORS as u64);
+    let mut ccw = virtio::ccw::Ccw::new(&mut channel, indicators);
+    // SAFETY: the DMA memory, mapped, at dma_physical for the card.
+    let queues = unsafe { Card::modern_queues_in(&mut ccw, memory, info.dma_physical, CHANNEL_SCRATCH - RECEIVE_QUEUE) };
+    // A command refused is the better reason: start's own follows from it.
+    let queues = match ccw.failed() {
+        Some(why) => Err(why),
+        None => queues,
+    };
+    let (receive, transmit, accepted) = queues.map_err(|why| {
+        println!("[nic] the card would not start: {why}");
+        5
+    })?;
+    let mut config = [0u8; CHANNEL_CONFIG];
+    ccw.read_config(&mut config).map_err(|why| {
+        println!("[nic] the card's configuration: {why}");
+        5
+    })?;
+    // SAFETY: inside the DMA memory, 8-aligned.
+    let indicators = unsafe { memory.add(CHANNEL_INDICATORS).cast() };
+    let registers = Registers::Channel { device: handle, indicators, config };
+    let card = Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE_MODERN);
+    println!(
+        "[nic] virtio network card on subchannel {:#x} (device 0.0.{:04x}), revision 1: address {}, link {}, queues of {} and {}, {}",
+        info.registers,
+        info.registers_size,
+        Address(card.address),
+        if card.link_up { "up" } else { "down" },
+        card.receive.size(),
+        card.transmit.size(),
+        if interrupt.is_some() { "interrupts" } else { "polled" }
+    );
+    Ok(card)
+}
+
 /// Whether this CPU has no instructions for I/O ports (K167: PCI on
 /// AArch64): a transitional virtio card - legacy ports and the modern
 /// structures both - is then driven the modern way, through memory.
@@ -1053,6 +1162,18 @@ fn main() -> i64 {
             }
             Err(error) => {
                 println!("[nic] the card's ports or interrupt: {error:?}");
+                Err(2)
+            }
+        }
+    } else if let Some(info) = MmioDeviceInfo::from_bytes(described).filter(|info| info.version == MmioDeviceInfo::VERSION_CHANNEL) {
+        // On a channel (s390x): commands, not registers (k172-4).
+        match taaj::device::claim_channel(handle, &info, "nic") {
+            Ok(line) => {
+                interrupt = line;
+                start_on_channel(&info, handle, dma, interrupt)
+            }
+            Err(error) => {
+                println!("[nic] the card's interrupt: {error:?}");
                 Err(2)
             }
         }

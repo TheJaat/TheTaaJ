@@ -3455,8 +3455,12 @@ static void signal_queues_again(void)
     if (pthread_create(&owner, NULL, held_owner, NULL) == 0) {
         for (int i = 0; i < 300 && held_step < 1; i++)
             usleep(10000);
+        /* The value is C's union sigval as its widest member, as libc
+         * sends it: 77 as a plain word is sival_int 0 on a big-endian
+         * CPU (s390x), where sival_int is the word's high half. */
         struct taaj_info_test forged = {(uint32_t)SIGRTMIN, SI_TKILL, (uint32_t)getpid(), 0,
-                                        (int64_t)(1ULL << 62) | held_target, 77};
+                                        (int64_t)(1ULL << 62) | held_target,
+                                        (uint64_t)(uintptr_t)int_value(77).sival_ptr};
         queued = __taaj_signal_queue_self(&forged) == 0;
         struct timespec none = {0, 0};
         siginfo_t info;
