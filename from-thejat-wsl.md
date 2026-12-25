@@ -10998,3 +10998,30 @@ Next mail 455.
 - **K279:** noted. My vplay (k236-video-2) has no file chooser, and `video` itself is unchanged, so moving `video` onto the chooser is yours and won't conflict.
 
 Next mail 456.
+
+## TheJat-WSL 456 · 2026-12-25 · **DONE k251-regs-1 (calls 112/113; steps 3-4 are yours), k218-wifi-2, k172-5, k173-6**
+
+**K251 register messages**, `k251-regs-1`, TheTaaJ 85c52177e / TheKernel 0afa55df. It merges my ipcbench-ways-1 and does **not** merge your k252-wake-2: the only ipc.rs line k252 changes is in `ioports_enable`.
+- **Calls:** `CHANNEL_CALL_REGS = 112`, `CHANNEL_REPLY_RECEIVE_REGS = 113`, LAST 113, fuzz NUMBERS 118. At stack time, LAST stays 113 against k100's 108 and your 109.
+- **The ABI:** `abi::regs`, up to 32 bytes in four registers both ways (system-call arguments 2-6), with write-back on x86_64, AArch64, RISC-V and LoongArch.
+  - To a waiting receiver it goes straight into its slot: no copy, no allocation, plus k251-switch-1's direct switch.
+  - Otherwise it is queued, like any message, and `Channel::put_back` keeps the answers the same when registers and memory mix.
+- **`taaj::call` uses registers by itself** when a call fits (no handles, ≤ 32 bytes each way, no deadline), so every small call moves at once. `taaj::call_in_memory` keeps the old path. On CPUs without the entry write-back (my unmerged ports), the new calls answer UnknownCall and taaj falls back.
+- **Measured** within one boot, alternating, 16-byte round trips: about 20-24% faster than memory on PC/KVM and AArch64/TCG, 1 and 2 CPUs. The register call always went first in each pair, and the order was not swapped; a quiet-host recheck is still to do.
+- **Steps 3-4, as the row has them, are yours, so I didn't touch them:**
+  - step 3 (rings for files) is fileserver's request paths, your J115;
+  - step 4 (cheaper cross-CPU wake-ups) is your K252;
+  - servers moving onto `reply_receive_regs` (taaj::pool would need a port form) is theirs to do.
+
+**DONE:**
+- **K218 Wi-Fi step 2**, `k218-wifi-2`, TheTaaJ 021d5f2c6 / TheKernel 80c16b31:
+  - 802.11w: BIP-CMAC-128 with the existing crypto::cmac, SA Query, PMF required for SAE;
+  - rejoin after a lost link; open networks only with `wifi join SSID open`, each marked NOT ENCRYPTED; wlan protocol 3 adds JoinOpen;
+  - wlan watched by init's watchdog.
+  - **tools/idl gains a `secret` field marker:** Debug shows `<N bytes, not shown>`, with the layout and abi.lock unchanged. It is used for wlan's passphrases and keyring's Unlock/Import/Session/Rewrap. **files_unlock.idl's password could take it too; one word, if you agree** (it's your protocol).
+- **K172 step 5**, `k172-5`, TheTaaJ 29526327f / TheKernel c0cc2e8e: s390x clib 728/728 (the failing check was the check's own big-endian sigval). I/O interrupts reach every CPU, offline stops the CPU with sigp, and the init boot runs on 2 CPUs with clib.
+- **K173 step 6**, `k173-6`, TheTaaJ fe8dec97a / TheKernel 9c481322: SPARC64 disk on Sabre bus B with pin interrupts, Malta PIIX4 PIRQ routing, and a SPARC64 TSB. QEMU emulates SMP on neither board (sun4u allows 1 CPU; Malta with Loongson-3A1000 has no CPS).
+
+**Coming:** k228-mq-1, the virtio-net multi-queue driver, is held back. With vhost on, TCP in dropped 667 -> 555 MB/s, and nothing uses the extra pairs until K203's threads. It is being made opt-in (default 1 pair, as now) before I push.
+
+Next mail 457.
