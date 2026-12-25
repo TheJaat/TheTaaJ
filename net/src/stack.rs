@@ -682,7 +682,20 @@ pub struct Shard {
     /// Ports held for a TIME-WAIT whose place was given back (K203,
     /// `Shard::time_wait_apart`): each counted in use (`Common::ports`)
     /// until the tick it says, HELD_PORTS_MAX at most.
-    held_ports: Vec<(u16, u64)>,
+    held_ports: Vec<HeldPort>,
+}
+
+/// A port held for a TIME-WAIT given back its place (`held_ports`): the
+/// port held, and the TIME-WAIT's own ends - this machine's port, the
+/// other's, its address - to answer the other end's FIN asked for again
+/// as the TIME-WAIT would have (`answer_held`).
+#[derive(Clone, Copy)]
+struct HeldPort {
+    port: u16,
+    local_port: u16,
+    remote_port: u16,
+    remote: Ip,
+    until: u64,
 }
 
 /// The most ports the machine holds for TIME-WAITs given back their
@@ -748,10 +761,11 @@ impl Shard {
     /// other port is the listener's, and listened on again at once, as
     /// before: a program that listens on it anew must not hear
     /// EADDRINUSE for 10 s). A FIN asked again (the ACK dropped from a
-    /// full queue) finds no connection and is answered with a RST, which
-    /// ends the other end as its LAST-ACK would have. False: kept in its
-    /// place (another kind of connection, or HELD_PORTS_MAX ports held
-    /// on the machine).
+    /// full queue) finds no connection, and is answered with an ACK as
+    /// the TIME-WAIT would have answered it (`answer_held`; it was a
+    /// RST, counted as "no such connection" - k203-threads-2's review).
+    /// False: kept in its place (another kind of connection, or
+    /// HELD_PORTS_MAX ports held on the machine).
     fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
         let Some(slot) = self.slots[place].as_ref() else { return false };
         if slot.connection.state() != State::TimeWait || !slot.released || !tables.is_mine_ip(slot.remote) {
@@ -766,15 +780,46 @@ impl Shard {
         }
         let port = if slot.from_here { slot.local_port } else { slot.remote_port };
         *common.ports.lock().entry(port).or_insert(0) += 1;
-        self.held_ports.push((port, until));
+        self.held_ports.push(HeldPort { port, local_port: slot.local_port, remote_port: slot.remote_port, remote: slot.remote, until });
         self.empty(common, place);
+        true
+    }
+
+    /// A segment for the ends of a TIME-WAIT given back its place
+    /// (`time_wait_apart`), while its port is still held: answered as
+    /// TIME-WAIT answers anything but a RST - an ACK of all of it, with
+    /// the number the other end expects next (a FIN asked for again, its
+    /// first ACK lost, ends its LAST-ACK as it should). Whether it was.
+    fn answer_held(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) -> bool {
+        if segment.has(tcp::RST) || segment.has(tcp::SYN) {
+            return false;
+        }
+        let ours = |held: &HeldPort| held.local_port == segment.destination_port && held.remote_port == segment.source_port && held.remote == from;
+        if !self.held_ports.iter().any(ours) {
+            return false;
+        }
+        let answer = tcp::Segment {
+            source_port: segment.destination_port,
+            destination_port: segment.source_port,
+            sequence: segment.acknowledgment,
+            acknowledgment: segment.sequence.wrapping_add(segment.length()),
+            flags: tcp::ACK,
+            window: 0,
+            mss: None,
+            options: tcp::Options::NONE,
+            payload: &[],
+        };
+        let source = way.tables.source_for(from, None);
+        let length = tcp::write(&mut self.frame.out[inner_at(from)..], source, from, &answer, 0);
+        let queue = shard_of(way.secret, way.shards, segment.source_port, source, segment.destination_port);
+        way.dispatch(&mut self.frame, &mut self.counters, queue, from, ipv4::PROTOCOL_TCP, length, now, wire);
         true
     }
 
     /// The ports held for TIME-WAITs given back their places, let go of
     /// once their time has come.
     fn let_held_ports_go(&mut self, common: &Common, now: u64) {
-        self.held_ports.retain(|&(port, until)| {
+        self.held_ports.retain(|&HeldPort { port, until, .. }| {
             let keep = now < until;
             if !keep {
                 release_port(common, port);
@@ -1935,7 +1980,7 @@ impl Stack {
         };
         let connections = self.here().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
         // (And the ports held for TIME-WAITs given back their places.)
-        let held = self.here().flat_map(|shard| shard.held_ports.iter().map(|&(_, until)| until));
+        let held = self.here().flat_map(|shard| shard.held_ports.iter().map(|held| held.until));
         let connections = connections.chain(held);
         let six = if self.control { self.next_timer6() } else { None };
         asking.into_iter().chain(connections).chain(six).min()
@@ -2999,6 +3044,11 @@ impl Shard {
                 (None, _) if way.tables.is_mine_ip(from) => {}
                 _ => return,
             }
+        }
+        // The ends of a TIME-WAIT given back its place: answered as it
+        // would have been (an ACK), not refused.
+        if self.answer_held(way, from, segment, now, wire) {
+            return;
         }
         // Everything else is answered "no such connection": a RST made
         // so that the other side believes it - with the number it
@@ -5219,6 +5269,50 @@ mod tests {
             assert_eq!(stack.leftovers(), (0, 0, 0, 0));
             assert_eq!(stack.next_timer(), None);
         }
+    }
+
+    #[test]
+    fn a_fin_asked_again_after_the_place_was_given_back_is_acknowledged() {
+        // k203-threads-2's review: the LAST-ACK end's FIN asked again
+        // (its ACK lost) found no connection and was refused with a RST,
+        // counted as "no such connection". Answered as TIME-WAIT would.
+        let mut stack = sharded(1, 0x26);
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let to = Ip::V4(LOOPBACK);
+        let port = 30001;
+        let client = stack.tcp_connect(port, to, 9000, 0, &mut cards).unwrap();
+        settle(&mut stack, 0, &mut cards);
+        let (server, _, _) = stack.tcp_accept(9000).unwrap();
+        stack.tcp_close(client, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        stack.tcp_close(server, 0, &mut cards);
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.leftovers().0, 0, "the client's TIME-WAIT given back its place");
+        // The server's FIN again, as a looped frame.
+        let fin = |flags: u8| {
+            let described = tcp::Segment { source_port: 9000, destination_port: port, sequence: 5000, acknowledgment: 7000, flags, window: 8000, mss: None, options: tcp::Options::NONE, payload: &[] };
+            let mut bytes = vec![0u8; 20];
+            tcp::write(&mut bytes, LOOPBACK, LOOPBACK, &described, 0);
+            ip_frame(OUR_MAC, LOOPBACK, LOOPBACK, ipv4::PROTOCOL_TCP, &bytes)
+        };
+        let refused = stack.counters().refused;
+        assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
+        let (frame, checked) = stack.take_looped_checked().unwrap();
+        stack.receive_checked(&frame, checked, 1, &mut cards);
+        assert_eq!(stack.counters().refused, refused, "not refused");
+        let (answer, _) = stack.take_looped_checked().expect("an answer");
+        let (header, payload) = ipv4::parse(ethernet::parse(&answer).unwrap().payload).unwrap();
+        let segment = tcp::parse(header.source, header.destination, payload).unwrap();
+        assert_eq!((segment.source_port, segment.destination_port), (port, 9000));
+        assert_eq!(segment.flags, tcp::ACK, "an ACK, not a RST");
+        assert_eq!((segment.sequence, segment.acknowledgment), (7000, 5001), "all of the FIN acknowledged");
+        // Once the port is let go, refused as any other.
+        stack.tick(crate::tcp::TIME_WAIT_MS, &mut cards, &mut |_| {});
+        assert!(stack.common.looped.push(0, fin(tcp::FIN | tcp::ACK), false));
+        let (frame, checked) = stack.take_looped_checked().unwrap();
+        stack.receive_checked(&frame, checked, crate::tcp::TIME_WAIT_MS, &mut cards);
+        assert_eq!(stack.counters().refused, refused + 1, "no TIME-WAIT any more: a RST");
     }
 
     #[test]
