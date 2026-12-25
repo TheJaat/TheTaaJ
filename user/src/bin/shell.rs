@@ -1154,10 +1154,11 @@ impl Shell {
 
     /// What Tab could put in place of `word` (J83). A command's name -
     /// the first word, with no '/' in it: the shell's own commands, the
-    /// language's builtins, and the files in the root and in /bin (where
-    /// a bare name is looked for). Anything else: the names in the
-    /// directory the word names, a directory's with '/' after it. Names
-    /// starting with '.' only when the word does.
+    /// language's builtins, and the files in the root, /bin and
+    /// /system/bin (where a bare name is looked for, J99). Anything
+    /// else: the names in the directory the word names, a directory's
+    /// with '/' after it. Names starting with '.' only when the word
+    /// does.
     fn completions(&self, word: &str, command: bool) -> Vec<String> {
         let mut words: Vec<String> = Vec::new();
         let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return words };
@@ -2622,6 +2623,22 @@ impl Shell {
         }
         let Some((_, trust)) = cached.as_ref() else { return Vec::new() };
         let size = files.size(&path).unwrap_or(0);
+        // A package's program (J99, j99-system-1): in /system, given
+        // what its package's manifest grants if its bytes are the ones
+        // its package signed - asked first, and whatever the keys: never
+        // `manifest(name)`, the system's own program of that name's.
+        match taaj::signed::package(files, &path, image, size) {
+            taaj::signed::Packaged::NotPackage => {}
+            taaj::signed::Packaged::Signed(uses) => {
+                println!("[shell] {name}: /{path}, signed by its package");
+                return uses;
+            }
+            taaj::signed::Packaged::Unsigned(why) => {
+                println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
+                tell!(self, "{name}: not signed ({why}): started with no names\n");
+                return Vec::new();
+            }
+        }
         // A program a user built (K106's rest, k106-dev-1): in a home's
         // bin, signed by that user's own list, and given its names only
         // in that user's session - whose it is, the file service's view
@@ -2659,18 +2676,29 @@ impl Shell {
     /// the '/' in front ("" is the root): a name with a '/' in it is a
     /// path from here; a bare name is a file in the root, or else one in
     /// /bin - the two places libc's exec looks without a PATH (see
-    /// `program_image`). If neither has it, the root's name, for the
-    /// message.
+    /// `program_image`) - or else one in /system/bin, a package's (J99,
+    /// j99-system-1). In that order (`complete::command_file`): the
+    /// system's programs before a package's, so a package can add a
+    /// command but never take one the system has. If none has it, the
+    /// root's name, for the message.
     fn program_path(&self, name: &str) -> String {
+        use lineedit::complete::{command_file, Found};
         if name.contains('/') {
             return path::resolve(&self.directory.borrow(), name);
         }
-        let in_bin = alloc::format!("bin/{name}");
-        let files = self.look.as_ref().or(self.files.as_ref());
-        match files {
-            Some(files) if files.size(name).is_err() && matches!(files.stat(&in_bin), Ok((Kind::File, _))) => in_bin,
-            _ => String::from(name),
-        }
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return String::from(name) };
+        command_file(name, |path| {
+            // The root's: anything there of that name (its size asked,
+            // as before); elsewhere only a file.
+            if !path.contains('/') {
+                return if files.size(path).is_ok() { Found::Other } else { Found::Nothing };
+            }
+            match files.stat(path) {
+                Ok((Kind::File, _)) => Found::File,
+                Ok(_) => Found::Other,
+                Err(_) => Found::Nothing,
+            }
+        })
     }
 
     /// A copy of one of the shell's own handles, to give to a program:
@@ -4360,7 +4388,8 @@ impl sh::System for Keyboard<'_> {
         signals::take()
     }
 
-    /// Where `run_words` would find the program: the root, then /bin.
+    /// Where `run_words` would find the program: the root, then /bin,
+    /// then /system/bin (J99) - what `type` and `command -v` say.
     fn find_program(&mut self, name: &str) -> Option<String> {
         let files = self.shell.look.as_ref().or(self.shell.files.as_ref())?;
         let path = self.shell.program_path(name);
