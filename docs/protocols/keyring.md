@@ -78,7 +78,7 @@ keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet,
 | Byte | Field | Type |
 |---|---|---|
 | 0 | (what it is) | u8 = 6 |
-| 1 | passphrase | bytes |
+| 1 | passphrase | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 
@@ -224,7 +224,7 @@ Since version 2 (K184). keyring.admin's: `secret` (32 bytes) kept as `name`, a k
 | 0 | (what it is) | u8 = 23 |
 | 1 | kind | u8 |
 | 2 | name | text8 |
-| after | secret | bytes |
+| after | secret | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 
@@ -236,7 +236,7 @@ Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own rin
 |---|---|---|
 | 0 | (what it is) | u8 = 25 |
 | 1 | user | u32 |
-| 5 | password | bytes |
+| 5 | password | bytes (secret: never formatted) |
 
 Handles, in order: answer, ring.
 
@@ -248,7 +248,7 @@ Since version 3 (users-4). keyring.admin's: user `user`'s ring wrapped again und
 |---|---|---|
 | 0 | (what it is) | u8 = 26 |
 | 1 | user | u32 |
-| 5 | password | bytes |
+| 5 | password | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 

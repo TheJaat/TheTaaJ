@@ -29,7 +29,7 @@ request Forget 5
 
 # keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet, made with it (answered MADE). Answered Answer.
 request Unlock 6
-    passphrase: bytes
+    passphrase: bytes secret
     handle answer
 
 # keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer.
@@ -98,20 +98,20 @@ request SignBlock 22
 request Import 23
     kind: u8
     name: text8
-    secret: bytes
+    secret: bytes secret
     handle answer
 
 # Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer.
 request Session 25
     user: u32
-    password: bytes
+    password: bytes secret
     handle answer
     handle ring
 
 # Since version 3 (users-4). keyring.admin's: user `user`'s ring wrapped again under a new `password` (theirs changed): one write of the ring's file, every kept key as it was. Only while keyd holds it unlocked - a session of theirs is open - else LOCKED; NO_SUCH if they have no ring. Answered Answer.
 request Rewrap 26
     user: u32
-    password: bytes
+    password: bytes secret
     handle answer
 
 # Since version 3 (users-4). keyring.admin's: user `user`'s ring set aside - its directory renamed `USER.retired` (one kept; an older one is removed), not deleted - when the user is removed, or their password reset with their ring locked. Their channels are closed first. NO_SUCH if they have no ring. Answered Answer.

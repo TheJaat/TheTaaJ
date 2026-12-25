@@ -29,6 +29,11 @@
 //! each ending in a zero byte (as abi::arguments lays out a command line). Every protocol also has request 0,
 //! `Version` (K153): a client's version, answered with the service's.
 //!
+//! A field may end with `secret` (k218-wifi-2): a passphrase, a key.
+//! Its message's `Debug` then shows it as `<N bytes, not shown>`, so
+//! that no `{:?}` of a request - a log line, a panic's message - prints
+//! it. Not part of the layout: the signature is the same.
+//!
 //! `signature` is a message's layout in one line, for the ABI check
 //! (K154): what was released is kept in `idl/abi.lock`, and a layout
 //! that changes without the protocol's version changing is refused.
@@ -122,6 +127,8 @@ impl Type {
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// Never formatted (`secret`): a passphrase, a key.
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +204,7 @@ fn version_message() -> Message {
     Message {
         name: String::from("Version"),
         op: Some(0),
-        fields: vec![Field { name: String::from("version"), ty: Type::U16 }],
+        fields: vec![Field { name: String::from("version"), ty: Type::U16, secret: false }],
         handles: vec![String::from("answer")],
         doc: String::from("The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older."),
     }
@@ -237,7 +244,8 @@ pub fn parse(text: &str) -> Result<Protocol, Error> {
             match words[..] {
                 // (Handles are not in the bytes: they may follow anything.)
                 ["handle", name] if ident(name) => message.handles.push(String::from(name)),
-                [name, ty] if name.ends_with(':') && ident(name.trim_end_matches(':')) => {
+                [name, ty] | [name, ty, "secret"] if name.ends_with(':') && ident(name.trim_end_matches(':')) => {
+                    let secret = words.len() == 3;
                     if message.fields.last().is_some_and(|f| f.ty.rest()) {
                         return Err(fail("nothing may follow a field that takes the rest"));
                     }
@@ -259,9 +267,9 @@ pub fn parse(text: &str) -> Result<Protocol, Error> {
                     if !message.handles.is_empty() {
                         return Err(fail("fields come before handles"));
                     }
-                    message.fields.push(Field { name: String::from(name), ty });
+                    message.fields.push(Field { name: String::from(name), ty, secret });
                 }
-                _ => return Err(fail("NAME: TYPE, or handle NAME")),
+                _ => return Err(fail("NAME: TYPE [secret], or handle NAME")),
             }
             continue;
         }
@@ -330,7 +338,13 @@ pub fn rust(protocol: &Protocol) -> String {
         if !message.handles.is_empty() {
             let _ = writeln!(out, "///\n/// Its handles, in order: {}.", message.handles.join(", "));
         }
-        let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
+        // A message with a secret field formats it as its length only.
+        let secret = message.fields.iter().any(|field| field.secret);
+        if secret {
+            let _ = writeln!(out, "#[derive(Clone, Copy, PartialEq, Eq)]");
+        } else {
+            let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq)]");
+        }
         if message.fields.is_empty() {
             let _ = writeln!(out, "pub struct {};", message.name);
         } else {
@@ -339,6 +353,19 @@ pub fn rust(protocol: &Protocol) -> String {
                 let _ = writeln!(out, "    pub {}: {},", field.name, field.ty.rust());
             }
             let _ = writeln!(out, "}}");
+        }
+        if secret {
+            let _ = writeln!(out, "\n/// Its secret fields shown as their length alone: never formatted.\nimpl{life} core::fmt::Debug for {}{life} {{", message.name);
+            let _ = writeln!(out, "    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{");
+            let _ = writeln!(out, "        f.debug_struct({:?})", message.name);
+            for field in &message.fields {
+                if field.secret {
+                    let _ = writeln!(out, "            .field({:?}, &format_args!(\"<{{}} bytes, not shown>\", self.{}.len()))", field.name, field.name);
+                } else {
+                    let _ = writeln!(out, "            .field({:?}, &self.{})", field.name, field.name);
+                }
+            }
+            let _ = writeln!(out, "            .finish()\n    }}\n}}");
         }
         let _ = writeln!(out, "\nimpl{life} {}{life} {{", message.name);
         if let Some(op) = message.op {
@@ -387,7 +414,8 @@ pub fn rust(protocol: &Protocol) -> String {
     let _ = writeln!(out, "            _ => None,\n        }}\n    }}\n}}");
     // Every message, out and back (K151): what is written decodes to
     // what was encoded, and a request is found by its first byte.
-    let _ = writeln!(out, "\n#[cfg(test)]\nmod written_tests {{\n    use super::*;\n\n    #[test]\n    fn every_message_goes_out_and_comes_back() {{\n        let mut out = [0u8; 512];");
+    let std = if protocol.messages.iter().any(|m| m.fields.iter().any(|f| f.secret)) { "    extern crate std;\n" } else { "" };
+    let _ = writeln!(out, "\n#[cfg(test)]\nmod written_tests {{\n{std}    use super::*;\n\n    #[test]\n    fn every_message_goes_out_and_comes_back() {{\n        let mut out = [0u8; 512];");
     for message in &protocol.messages {
         let value = if message.fields.is_empty() {
             message.name.clone()
@@ -396,6 +424,10 @@ pub fn rust(protocol: &Protocol) -> String {
             format!("{} {{ {} }}", message.name, fields.join(", "))
         };
         let _ = writeln!(out, "        let sent = {value};\n        let n = sent.encode(&mut out).unwrap();\n        assert_eq!({}::decode(&out[..n]), Some(sent));", message.name);
+        // A secret field's sample is never in what is formatted.
+        for field in message.fields.iter().filter(|f| f.secret) {
+            let _ = writeln!(out, "        let shown = std::format!(\"{{sent:?}}\");\n        assert!(shown.contains(\"not shown\") && !shown.contains(&std::format!(\"{}: {{:?}}\", {})), \"{{shown}}\");", field.name, sample(field.ty));
+        }
         if message.op.is_some() {
             let _ = writeln!(out, "        assert_eq!(Request::decode(&out[..n]), Some(Request::{}(sent)));", message.name);
         }
@@ -509,7 +541,8 @@ pub fn page(protocol: &Protocol) -> String {
             row("(what it is)", &format!("u8 = {op}"), Some(1), &mut at);
         }
         for field in &message.fields {
-            row(&field.name, field.ty.word(), field.ty.size(), &mut at);
+            let ty = if field.secret { format!("{} (secret: never formatted)", field.ty.word()) } else { String::from(field.ty.word()) };
+            row(&field.name, &ty, field.ty.size(), &mut at);
         }
         if !message.handles.is_empty() {
             let _ = writeln!(out, "\nHandles, in order: {}.", message.handles.join(", "));

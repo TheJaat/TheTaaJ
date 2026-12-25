@@ -8,7 +8,7 @@ request Scan 1
 # Joins the network `ssid` (1 to 32 bytes) with `passphrase` (WPA2- or WPA3-Personal: 8 to 63 printable characters): a scan, authentication (open system, or SAE since version 2), association and the 4-way handshake. Answered Answer when connected (OK, with the network's line) or when it has failed (NOT_FOUND, WRONG_KEY, FAILED).
 request Join 2
     ssid: bytes8
-    passphrase: bytes
+    passphrase: bytes secret
     handle answer
 
 # Leaves the network joined, or stops a join. Answered Answer with OK.
@@ -27,7 +27,7 @@ reply Answer
 # Since version 2: as Join, and once connected the network is kept - its name and passphrase, sealed by the keyring - to be joined again at the next start. Kept for this run alone while the ring is locked, and written once it is unlocked. Answered Answer as Join, its text saying whether it was kept.
 request JoinKeep 5
     ssid: bytes8
-    passphrase: bytes
+    passphrase: bytes secret
     handle answer
 
 # Since version 2: the network `ssid` no longer kept (and written so). OK, or NOT_FOUND if it was not kept. A connection to it stays.

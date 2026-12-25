@@ -35,7 +35,7 @@ Joins the network `ssid` (1 to 32 bytes) with `passphrase` (WPA2- or WPA3-Person
 |---|---|---|
 | 0 | (what it is) | u8 = 2 |
 | 1 | ssid | bytes8 |
-| after | passphrase | bytes |
+| after | passphrase | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 
@@ -76,7 +76,7 @@ Since version 2: as Join, and once connected the network is kept - its name and 
 |---|---|---|
 | 0 | (what it is) | u8 = 5 |
 | 1 | ssid | bytes8 |
-| after | passphrase | bytes |
+| after | passphrase | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 

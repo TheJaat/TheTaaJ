@@ -79,10 +79,20 @@ impl Scan {
 /// Joins the network `ssid` (1 to 32 bytes) with `passphrase` (WPA2- or WPA3-Personal: 8 to 63 printable characters): a scan, authentication (open system, or SAE since version 2), association and the 4-way handshake. Answered Answer when connected (OK, with the network's line) or when it has failed (NOT_FOUND, WRONG_KEY, FAILED).
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Join<'a> {
     pub ssid: &'a [u8],
     pub passphrase: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Join<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Join")
+            .field("ssid", &self.ssid)
+            .field("passphrase", &format_args!("<{} bytes, not shown>", self.passphrase.len()))
+            .finish()
+    }
 }
 
 impl<'a> Join<'a> {
@@ -194,10 +204,20 @@ impl<'a> Answer<'a> {
 /// Since version 2: as Join, and once connected the network is kept - its name and passphrase, sealed by the keyring - to be joined again at the next start. Kept for this run alone while the ring is locked, and written once it is unlocked. Answered Answer as Join, its text saying whether it was kept.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct JoinKeep<'a> {
     pub ssid: &'a [u8],
     pub passphrase: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for JoinKeep<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("JoinKeep")
+            .field("ssid", &self.ssid)
+            .field("passphrase", &format_args!("<{} bytes, not shown>", self.passphrase.len()))
+            .finish()
+    }
 }
 
 impl<'a> JoinKeep<'a> {
@@ -384,6 +404,7 @@ impl<'a> Request<'a> {
 
 #[cfg(test)]
 mod written_tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -402,6 +423,8 @@ mod written_tests {
         let sent = Join { ssid: b"x", passphrase: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Join::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("passphrase: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Join(sent)));
         let sent = Leave;
         let n = sent.encode(&mut out).unwrap();
@@ -419,6 +442,8 @@ mod written_tests {
         let sent = JoinKeep { ssid: b"x", passphrase: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(JoinKeep::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("passphrase: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::JoinKeep(sent)));
         let sent = Forget { ssid: b"x" };
         let n = sent.encode(&mut out).unwrap();

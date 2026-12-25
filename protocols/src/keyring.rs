@@ -225,9 +225,18 @@ impl<'a> Forget<'a> {
 /// keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet, made with it (answered MADE). Answered Answer.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Unlock<'a> {
     pub passphrase: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Unlock<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Unlock")
+            .field("passphrase", &format_args!("<{} bytes, not shown>", self.passphrase.len()))
+            .finish()
+    }
 }
 
 impl<'a> Unlock<'a> {
@@ -627,11 +636,22 @@ impl<'a> SignBlock<'a> {
 /// Since version 2 (K184). keyring.admin's: `secret` (32 bytes) kept as `name`, a key of `kind`, sealed as Make's kept keys are - a key made elsewhere (an encrypted volume's, made with tfstool) taken into the ring, so that the file it came in can go. The ring unlocked; EXISTS if a key has that name. Answered Answer.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Import<'a> {
     pub kind: u8,
     pub name: &'a str,
     pub secret: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Import<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Import")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("secret", &format_args!("<{} bytes, not shown>", self.secret.len()))
+            .finish()
+    }
 }
 
 impl<'a> Import<'a> {
@@ -664,10 +684,20 @@ impl<'a> Import<'a> {
 /// Since version 3 (users-4). keyring.admin's - the log-in's: user `user`'s own ring (`/var/keys/users/USER`) unlocked with their `password`, or made with it if they have none yet (answered MADE), and `ring` made a channel to it: "keyring" for that user's session alone. On it, Make with a name, Open, List, Forget, Import, State and WaitUnlocked are about that user's ring, and nothing else's; Unlock, Lock and Hibernate are refused. The ring is locked, and every channel to a key from it closed, when the last channel to it is let go of. A wrong password: FORGED, then refused for a while that doubles (per user). Answered Answer.
 ///
 /// Its handles, in order: answer, ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Session<'a> {
     pub user: u32,
     pub password: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Session<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("user", &self.user)
+            .field("password", &format_args!("<{} bytes, not shown>", self.password.len()))
+            .finish()
+    }
 }
 
 impl<'a> Session<'a> {
@@ -698,10 +728,20 @@ impl<'a> Session<'a> {
 /// Since version 3 (users-4). keyring.admin's: user `user`'s ring wrapped again under a new `password` (theirs changed): one write of the ring's file, every kept key as it was. Only while keyd holds it unlocked - a session of theirs is open - else LOCKED; NO_SUCH if they have no ring. Answered Answer.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rewrap<'a> {
     pub user: u32,
     pub password: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Rewrap<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Rewrap")
+            .field("user", &self.user)
+            .field("password", &format_args!("<{} bytes, not shown>", self.password.len()))
+            .finish()
+    }
 }
 
 impl<'a> Rewrap<'a> {
@@ -1176,6 +1216,7 @@ impl<'a> Request<'a> {
 
 #[cfg(test)]
 mod written_tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -1211,6 +1252,8 @@ mod written_tests {
         let sent = Unlock { passphrase: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Unlock::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("passphrase: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Unlock(sent)));
         let sent = Lock;
         let n = sent.encode(&mut out).unwrap();
@@ -1270,14 +1313,20 @@ mod written_tests {
         let sent = Import { kind: 7, name: "x", secret: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Import::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("secret: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Import(sent)));
         let sent = Session { user: 0x1234_5678, password: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Session::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("password: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Session(sent)));
         let sent = Rewrap { user: 0x1234_5678, password: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Rewrap::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("password: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Rewrap(sent)));
         let sent = Retire { user: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
