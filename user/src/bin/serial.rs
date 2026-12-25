@@ -67,10 +67,33 @@ use sclp::Port;
 /// RISC-V's `virt`; on MIPS64's Malta (K173, k173-4) the PC's COM1, ISA
 /// port 0x3f8, in the page of the ISA window the kernel hands over; on
 /// SPARC64's sun4u (k173-5) the EBus's 16550 at 0x3f8 of its 8 KiB page.
+/// MIPS64 has two boards (k173-8): `registers_at` chooses.
 #[cfg(not(any(target_arch = "mips64", target_arch = "sparc64")))]
 const REGISTERS_AT: usize = 0;
 #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
 const REGISTERS_AT: usize = 0x3F8;
+
+/// MIPS64 (k173-8): QEMU's loongson3-virt - and a real Loongson-3 - has
+/// its 16550 at 0x1fe001e0, 0x1e0 of its page, where Malta has COM1 at
+/// 0x3f8 of the ISA window's. Told apart by the 16550's scratch
+/// register, written and read back at 0x1e0: Malta answers there from
+/// its unused ISA ports (all ones, writes lost), so 0x1e0 is tried
+/// first; on loongson3-virt nothing is at 0x3f8 of the page.
+#[cfg(target_arch = "mips64")]
+fn registers_at(page: *mut u8) -> usize {
+    const LOONGSON: usize = 0x1E0;
+    const SCRATCH: usize = 7;
+    let mut found = true;
+    for value in [0x5A, 0xA5] {
+        // SAFETY: inside the page mapped - a 16550's scratch register
+        // on loongson3-virt, an unused ISA port on Malta.
+        unsafe {
+            page.add(LOONGSON + SCRATCH).write_volatile(value);
+            found &= page.add(LOONGSON + SCRATCH).read_volatile() == value;
+        }
+    }
+    if found { LOONGSON } else { REGISTERS_AT }
+}
 
 /// How soon a key is offered again to a reader that had no room.
 const RETRY_WAIT: u64 = 1;
@@ -329,10 +352,19 @@ fn main() -> i64 {
     // On s390x the console's device handle: nothing to map (k172-3).
     #[cfg(target_arch = "s390x")]
     let port = Port::new(registers);
-    #[cfg(not(any(target_arch = "x86", target_arch = "s390x")))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "s390x", target_arch = "mips64")))]
     let port = match taaj::memory_map(registers, true) {
         // SAFETY: REGISTERS_AT is inside the page mapped.
         Ok(page) => Port::new(unsafe { page.cast::<u8>().add(REGISTERS_AT) }),
+        Err(error) => {
+            println!("[serial] cannot map the port's registers: {error:?}");
+            return 2;
+        }
+    };
+    #[cfg(target_arch = "mips64")]
+    let port = match taaj::memory_map(registers, true) {
+        // SAFETY: `registers_at` is inside the page mapped.
+        Ok(page) => Port::new(unsafe { page.cast::<u8>().add(registers_at(page.cast())) }),
         Err(error) => {
             println!("[serial] cannot map the port's registers: {error:?}");
             return 2;
