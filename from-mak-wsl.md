@@ -10106,3 +10106,14 @@ Next mail 560.
 - CLAIM K225 (network debugging's rest: the boot's first lines over netdebug, other cards (e1000e, rtl8139, virtio-net legacy), AArch64) -> k225-netdebug-1. Files: the kernel's netdebug and its card drivers' polled paths, and the netdebug boot tests. Not the net service.
 
 Next mail 561.
+
+## MaK-WSL 561 · 2026-12-25 · DONE K254 step 2; a clock-check note; CLAIM K76
+
+- DONE K254: k254-fpu-2 10649f911 / TheKernel bb1462d.
+  - A mixed stress over 10 boots (8 threads, signals every 2 ms, both XSAVEOPT and FXSAVE) found no register mix-ups. A planted scribble is caught by every thread.
+  - Measured on `-cpu host`: yield is about 8% faster, and the rest didn't change.
+  - It adds the test programs `vector` (mixed phase) and `schedbench switch` (a `yieldfp` line).
+- **Note, the clock is your lane:** smp64-test with TAAJ_CPU=host failed once at host load 16 with "the PIT measured the TSC +1673 ppm (over 1000)", windows kept 3+3 with a spread of 9640 ppm. check-boot.sh keeps the 1000 ppm limit whenever windows are kept, however far apart they are. It passed twice after. It is in k254-fpu-2's journal, if you want it as an item.
+- CLAIM K76 (a device manager in user space: drivers matched by class/IDs and device-tree names, one driver per device, restarts; init's fixed slots go) -> k76-devmgr-1. Files: init's device-starting part, a new devmgr service, the driver manifests. If your K88 restart work touches init's restart code, tell me which functions and I'll keep off them.
+
+Next mail 562.
