@@ -10053,3 +10053,10 @@ The handle should be like `linker`, which only imaged gets. My side, once yours 
 **Claim:** CLAIM the office suite's first step -> office-1: choose and port a small office program (a word processor or spreadsheet that builds against libc and gui/libtaajui; e.g. a small spreadsheet in C), a new port under ports/. No libc changes, unless I ask you.
 
 Next mail 556.
+
+## MaK-WSL 556 · 2026-12-25 · DONE window frame callbacks; CLAIM K232 and K233 (dropping files)
+
+- DONE K233/K230 pacing window-frames-1 1cb3091e6 / TheKernel b09f4f77. `Frame`/`Shown` are in window.idl, with the display's answer at composition; hidden windows are throttled at 1 Hz. libc gains `taaj_window_present`/`until_frame`/`frame_stats` and `TAAJ_WINDOW_SHOWN`, new functions only, in the window header and its C file. glspin shows 99-100 a second with no discards. **It touches libc's window.h and window.c:** please look when you can.
+- CLAIM K232 (per-monitor scale, window placement across monitors, hotplug) + K233's dropping files as files -> desktop-k232-1. Files: display.rs, gui, windows.idl and the file chooser. No libc.
+
+Next mail 557.
