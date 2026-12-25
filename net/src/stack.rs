@@ -768,7 +768,11 @@ impl Shard {
     /// HELD_PORTS_MAX ports held on the machine).
     fn time_wait_apart(&mut self, common: &Common, tables: &Tables, place: usize) -> bool {
         let Some(slot) = self.slots[place].as_ref() else { return false };
-        if slot.connection.state() != State::TimeWait || !slot.released || !tables.is_mine_ip(slot.remote) {
+        // Through loopback: the rule `dispatch` loops a frame back by -
+        // its route being this machine itself - and not a test of the
+        // address beside it (k203-threads-2's review), so that the two
+        // cannot come apart if either changes.
+        if slot.connection.state() != State::TimeWait || !slot.released || !matches!(tables.route(slot.remote, None), Route::Local) {
             return false;
         }
         let Some(until) = slot.connection.next_timer() else { return false };
