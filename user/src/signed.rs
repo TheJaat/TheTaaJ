@@ -58,7 +58,18 @@ use crate::Handle;
 /// be read or does not check leaves no certified key. A certificate not
 /// taken is said in the log, with why.
 pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
-    let (keys, policy, _) = trusted_and_asked(files, root);
+    let (keys, policy, _) = trusted_and_asked(files, root, true);
+    (keys, policy)
+}
+
+/// The release key's keys alone (J100's updater, `pkg system update`):
+/// each key a `.cert` in `packages/trusted` carries, signed by a root in
+/// `packages/roots`, less every key the revoked list names - never a
+/// `.pub` there (a development build's key, or one an administrator
+/// trusts for packages), never a developer's (`packages/developers`),
+/// never a root. Empty on a disk with no certificate, or none left.
+pub fn release_trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
+    let (keys, policy, _) = trusted_and_asked(files, root, false);
     (keys, policy)
 }
 
@@ -67,10 +78,11 @@ pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
 /// no key is left - each certificate refused, each key revoked - has
 /// nothing its programs could be signed by, which is not a disk with
 /// nothing to check (`Trust::NoKeys`).
-fn trusted_and_asked(files: &Files, root: &str) -> (Vec<PublicKey>, Policy, bool) {
+fn trusted_and_asked(files: &Files, root: &str, direct_too: bool) -> (Vec<PublicKey>, Policy, bool) {
     let policy = policy(files, root);
     let directory = alloc::format!("{root}{}", active::TRUSTED);
-    let direct = public_keys(files, &directory);
+    // The release key's alone: no direct key, so only certified ones.
+    let direct = if direct_too { public_keys(files, &directory) } else { Vec::new() };
     let mut certificates: Vec<(String, Vec<u8>)> = Vec::new();
     let mut names = Vec::new();
     let _ = files.list(&directory, |name, kind, size| {
@@ -375,7 +387,7 @@ pub enum Answer {
 impl Trust {
     /// Loaded from the disk `files` names, `root` "" or "/".
     pub fn load(files: &Files, root: &str) -> Trust {
-        let (keys, policy, asked) = trusted_and_asked(files, root);
+        let (keys, policy, asked) = trusted_and_asked(files, root, true);
         if keys.is_empty() {
             // Certificates or a revoked list there, and no key left (the
             // release key revoked, say): nothing in /bin is signed. Never

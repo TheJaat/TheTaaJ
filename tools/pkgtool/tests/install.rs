@@ -80,6 +80,11 @@ fn packed_installed_upgraded_and_refused() {
     assert_eq!(get(&dir, "share/alpha/hello.txt").unwrap(), b"hello\n");
     let record = String::from_utf8(get(&dir, "var/packages/alpha").unwrap()).unwrap();
     assert!(record.starts_with("package alpha\nversion 1.0.0\n") && record.contains("\nfile bin/alpha\n") && record.ends_with("manifest\nuses net\n"), "{record}");
+    // As TheTaaJ's `pkg system update` reads and writes records (J100's
+    // updater, pkg::system::Record): the same bytes back.
+    let read = pkg::system::Record::parse(&record).unwrap();
+    assert_eq!(read.text(), record);
+    assert_eq!(read.owned().collect::<Vec<_>>(), ["share/alpha/hello.txt", "bin/alpha", "bin/a"]);
 
     // Upgraded: what the new version has not, gone.
     ok(&dir, &["pack", "a2.pkg", "--key", "k.seed", "--name", "alpha", "--version", "1.1.0", "--file", "bin/alpha=v2.txt:755"]);

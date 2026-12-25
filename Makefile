@@ -4954,6 +4954,27 @@ release64-test: iso64 cprogs64 tfstool-rs
 release64-disk:
 	$(call make-test-disk,$(RELEASE64_LOG).disk)
 
+# System updates (J100's updater, pkg::system): a release test disk as
+# release64-test's (keys made for this test alone, gone when it passes),
+# its cat and ls updated on TheTaaJ by `pkg system update` from
+# repositories the script puts on the disk - the release key's packages
+# alone taken, rolled back by hand and by pkgboot, whole after a cut
+# (tools/sysupdate-test.sh: eight boots). pkg goes on as one of the
+# disk's packages too.
+SYSUPDATE64_LOG  = $(BUILD_DIR)/sysupdate64.log
+SYSUPDATE64_KEYS = $(BUILD_DIR)/sysupdate64.keys
+.PHONY: sysupdate64-test sysupdate64-disk
+sysupdate64-test: iso64 cprogs64 tfstool-rs
+	@rm -rf $(SYSUPDATE64_KEYS) && mkdir -p $(SYSUPDATE64_KEYS)
+	@for name in root line line2 dev; do $(PKGTOOL) key $(SYSUPDATE64_KEYS)/$$name > /dev/null || exit 1; done
+	@for name in line line2; do $(PKGTOOL) certify $(SYSUPDATE64_KEYS)/$$name.cert --key $(SYSUPDATE64_KEYS)/root.seed --line test $(SYSUPDATE64_KEYS)/$$name.pub > /dev/null || exit 1; done
+	@$(MAKE) --no-print-directory sysupdate64-disk TAAJ_RELEASE_KEY=$(SYSUPDATE64_KEYS)/line TAAJ_RELEASE_ROOT=$(SYSUPDATE64_KEYS)/root.pub
+	@sh tools/sysupdate-test.sh $(ISO64_IMG) $(SYSUPDATE64_LOG).disk $(SYSUPDATE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE64_KEYS)
+	@rm -rf $(SYSUPDATE64_KEYS)
+	@echo "sysupdate64-test passed"
+sysupdate64-disk:
+	$(call make-test-disk,$(SYSUPDATE64_LOG).disk,,pkg)
+
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64

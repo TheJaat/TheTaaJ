@@ -15,6 +15,35 @@
 //!   pkg rollback          the set an update replaced, back in use (J102)
 //!   pkg confirm           that set let go, and its packages removed:
 //!                         the new set has run
+//!   pkg system list       the packages installed (var/packages): the
+//!                         system's programs in /bin (J100)
+//!   pkg system update SOURCE
+//!                         each installed package a repository has a
+//!                         newer version of, and the release's list of
+//!                         programs (system-list), fetched, checked
+//!                         against the release key alone, and put in
+//!                         place of the old ones: all, or none
+//!   pkg system rollback   the versions the update replaced, back
+//!   pkg system confirm    they are let go: the update has run
+//!
+//! System updates (J100's updater, pkg::system) are for what J100's run
+//! disks install in /bin - the system's own programs, signed by the
+//! release key, given their names by the release's list `/bin/signed`.
+//! /system and its rules (J99: nothing there gets a name that
+//! administers) are `pkg update`'s and unchanged. A system update takes
+//! an index and packages signed by the release key alone - a key
+//! certified by a root in /packages/roots, not revoked
+//! (taaj::signed::release_trusted) - never a development key's `.pub`
+//! nor a developer's; each package newer than the version installed,
+//! never older; and the release's list, which must name each new
+//! program with its size and SHA-256. Every new file is written first
+//! under /var/sysupdate/new, then the plan is committed (one RENAME):
+//! before it nothing in /bin has changed, after it the update is
+//! finished - here, or by pkgboot at the next start after a crash - and
+//! never left half done. The files it replaced are kept in
+//! /var/sysupdate/previous until `pkg system confirm`; pkgboot tries
+//! the update at the next start and puts them back by itself if that
+//! start never comes up (J102), as it does for /system's packages.
 //!
 //! At each start init runs `pkgboot` (J102): an update's set is tried at
 //! the first start after it, and put back by itself if that start never
@@ -69,6 +98,7 @@ use pkg::fetch::{Download, Source};
 use pkg::repo::{self, Index, Listed, Seen};
 use pkg::record::{self, Record};
 use pkg::switch;
+use pkg::system;
 use pkg::{Header, Version};
 use taaj::files::{open, FileError, Files};
 use taaj::{eprintln, println};
@@ -87,7 +117,7 @@ use pkgdisk::{at_root, OnDisk};
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm";
+const USAGE: &str = "usage: pkg list | pkg add FILE... | pkg remove NAME... | pkg update [SOURCE] | pkg fetch NAME... | pkg rollback | pkg confirm | pkg system list | pkg system update SOURCE | pkg system rollback | pkg system confirm";
 
 /// The list in use: empty if there is none yet.
 fn read_list(files: &Files) -> Result<Active, String> {
@@ -618,6 +648,311 @@ fn confirm(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
+// ---- system updates (J100's updater): the programs in /bin
+
+/// The release key's keys alone (taaj::signed::release_trusted): what a
+/// system update's index and packages must be signed by.
+fn release_trust(files: &Files) -> Result<packagefile::Trust, String> {
+    let (keys, policy) = taaj::signed::release_trusted(files, "/");
+    if keys.is_empty() {
+        return Err(String::from(
+            "no release key is trusted (a certificate in /packages/trusted, signed by a root in /packages/roots, not revoked): a system update takes the release key's packages alone, never a development key's or a developer's",
+        ));
+    }
+    Ok(packagefile::Trust { keys, policy })
+}
+
+/// The packages installed in /bin and elsewhere (var/packages), each
+/// record read: refused whole if one is not a record, or is under
+/// another package's name.
+fn installed(files: &Files) -> Result<Vec<system::Record>, String> {
+    let directory = at_root(pkg::RECORDS);
+    let mut names = Vec::new();
+    match files.list(&directory, |name, kind, _| names.push((String::from(name), kind))) {
+        Ok(_) => {}
+        Err(FileError::Refused(Status::NotFound)) => return Ok(Vec::new()),
+        Err(error) => return Err(alloc::format!("{directory}: {}", error.describe())),
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut records = Vec::new();
+    for (name, kind) in names {
+        let path = alloc::format!("{directory}/{name}");
+        if kind != fileserver::protocol::Kind::File {
+            return Err(alloc::format!("{path}: not a file - the records cannot be trusted"));
+        }
+        let bytes = read_at_most(files, &path, 1024 * 1024)?;
+        let text = core::str::from_utf8(&bytes).map_err(|_| alloc::format!("{path}: not text"))?;
+        let record = system::Record::parse(text).map_err(|why| alloc::format!("{path}: {why}"))?;
+        if record.header.name != name {
+            return Err(alloc::format!("{path}: the record of {}, under another name", record.header.name));
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// What is at `path` (from the root, no '/'): a directory, something
+/// else, or nothing.
+fn what_is(files: &Files, path: &str) -> Result<Option<bool>, String> {
+    match files.stat(&at_root(path)) {
+        Ok((kind, _)) => Ok(Some(kind == fileserver::protocol::Kind::Directory)),
+        Err(FileError::Refused(Status::NotFound)) => Ok(None),
+        Err(FileError::Refused(Status::NotDirectory)) => Ok(Some(false)),
+        Err(error) => Err(alloc::format!("/{path}: {}", error.describe())),
+    }
+}
+
+/// `directory` and each above it made, if not there.
+fn make_directories(files: &Files, directory: &str) -> Result<(), String> {
+    let mut made = String::new();
+    for name in directory.split('/') {
+        if !made.is_empty() {
+            made.push('/');
+        }
+        made.push_str(name);
+        match files.make_directory(&at_root(&made)) {
+            Ok(()) | Err(FileError::Refused(Status::Exists)) => {}
+            Err(error) => return Err(alloc::format!("/{made}: {}", error.describe())),
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of `file` (a package's) in `package`, copied to `to`, a
+/// piece at a time: their SHA-256 must be the one its signed table
+/// says - the package is read again here, and could have changed since
+/// it was checked.
+fn copy_out(files: &Files, package: &str, file: &pkg::stream::File, to: &str) -> Result<(), String> {
+    let from = files.open(package, open::READ).map_err(|error| alloc::format!("{package}: {}", error.describe()))?;
+    files.write(to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+    let mut hash = crypto::sha2::Sha256::new();
+    let mut piece = alloc::vec![0u8; protocol::WRITE_FROM_MAX.min(protocol::READ_MAX)];
+    let mut done = 0u64;
+    while done < file.size {
+        let want = usize::try_from(file.size - done).map_or(piece.len(), |left| left.min(piece.len()));
+        packagefile::read_exactly(&from, file.offset + done, &mut piece[..want]).map_err(|why| alloc::format!("{package}: {why}"))?;
+        hash.update(&piece[..want]);
+        files.append(to, &piece[..want]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        done += want as u64;
+    }
+    if hash.finish() != file.hash {
+        return Err(alloc::format!("{package}: {} changed since it was checked", file.path));
+    }
+    let _ = files.set_mode(to, u32::from(file.mode));
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| alloc::format!("{b:02x}")).collect()
+}
+
+/// A package of the update, fetched to `path` and checked.
+struct Fetched {
+    path: String,
+    package: pkg::stream::Index,
+}
+
+/// The update's list of programs (the list's package's `bin/signed`),
+/// opened with the release key: it must name every program the update
+/// puts in /bin, with that program's size and SHA-256 - or the program
+/// would run with no names.
+fn check_list(files: &Files, fetched: &[Fetched], trust: &packagefile::Trust) -> Result<(), String> {
+    let list = fetched.iter().find(|one| one.package.header.name == system::LIST_PACKAGE).ok_or_else(|| {
+        alloc::format!("the update brings no new list of programs ({}): its programs would run with no names", system::LIST_PACKAGE)
+    })?;
+    let files_of_list: Vec<&pkg::stream::File> = list.package.files.iter().filter(|file| file.kind != pkg::Kind::Directory).collect();
+    let [entry] = files_of_list[..] else {
+        return Err(alloc::format!("{} has files other than {}", system::LIST_PACKAGE, system::LIST_PATH));
+    };
+    if entry.path != system::LIST_PATH || entry.kind != pkg::Kind::File || entry.size > pkg::programs::LIST_MAX as u64 {
+        return Err(alloc::format!("{} has files other than {}", system::LIST_PACKAGE, system::LIST_PATH));
+    }
+    let from = files.open(&list.path, open::READ).map_err(|error| alloc::format!("{}: {}", list.path, error.describe()))?;
+    let mut bytes = alloc::vec![0u8; entry.size as usize];
+    packagefile::read_exactly(&from, entry.offset, &mut bytes).map_err(|why| alloc::format!("{}: {why}", list.path))?;
+    if crypto::sha2::sha256(&bytes) != entry.hash {
+        return Err(alloc::format!("{}: {} changed since it was checked", list.path, entry.path));
+    }
+    let programs = pkg::programs::open::<crypto::Chosen>(&bytes, &trust.keys, trust.policy).map_err(|why| alloc::format!("the update's {}: {why}", system::LIST_PATH))?;
+    for one in fetched {
+        for file in &one.package.files {
+            let Some(name) = file.path.strip_prefix("bin/").filter(|name| !name.contains('/')) else { continue };
+            if file.kind != pkg::Kind::File || file.path == system::LIST_PATH {
+                continue;
+            }
+            match programs.check(name, file.size, &file.hash) {
+                pkg::programs::Verdict::Signed => {}
+                verdict => return Err(alloc::format!("the update's list does not sign {} of {} {} ({verdict})", file.path, one.package.header.name, one.package.header.version)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An update or a rollback cut off (by a crash, or a power cut) finished
+/// first, as the next start would.
+fn finish_cut(files: &Files) -> Result<(), String> {
+    if let Some(plan) = system::apply(&mut OnDisk(files))? {
+        println!("pkg: a system update cut off was finished: {}", plan.shown());
+    }
+    if let Some(plan) = system::undo(&mut OnDisk(files))? {
+        println!("pkg: a system rollback cut off was finished: {}", plan.shown());
+    }
+    Ok(())
+}
+
+fn system_list(files: &Files) -> Result<(), String> {
+    match system::kept(&mut OnDisk(files)) {
+        Ok(Some(plan)) => println!("pkg: a system update is kept until pkg system confirm (pkg system rollback goes back): {}", plan.shown()),
+        Ok(None) => {}
+        Err(why) => println!("pkg: {why}"),
+    }
+    let records = installed(files)?;
+    if records.is_empty() {
+        println!("no packages installed in /{}", pkg::RECORDS);
+    }
+    for record in &records {
+        println!("{} {}", record.header.name, record.header.version);
+    }
+    Ok(())
+}
+
+fn system_update(files: &Files, source: &str) -> Result<(), String> {
+    finish_cut(files)?;
+    if let Some(plan) = system::kept(&mut OnDisk(files))? {
+        return Err(alloc::format!("a system update is kept ({}): pkg system confirm once it has run, or pkg system rollback, first", plan.shown()));
+    }
+    let trust = release_trust(files)?;
+    let source = Source::parse(source).map_err(|why| alloc::format!("{source}: {why}"))?;
+    // The index: signed by the release key, and fresh (pkg update's
+    // rules: its sequence not below the last seen from that repository).
+    let bytes = get_whole(files, &source, repo::INDEX, repo::INDEX_MAX)?;
+    let index = repo::open::<crypto::Chosen>(&bytes, &trust.keys, trust.policy).map_err(|why| alloc::format!("{source}: the index: {why} (a system update takes the release key's alone)"))?;
+    let digest = crypto::sha2::sha256(&bytes);
+    index.fresh(seen(files, &index.repository)?, &digest, now()).map_err(|why| alloc::format!("{}'s index: {why}", index.repository))?;
+    let records = installed(files)?;
+    let mut wanted: Vec<Listed> = Vec::new();
+    for listed in &index.packages {
+        match records.iter().find(|record| record.header.name == listed.name) {
+            Some(record) if listed.version < record.header.version => {
+                return Err(alloc::format!(
+                    "{}'s index offers {} {}, older than {} installed: an update never goes back (nothing changed)",
+                    index.repository,
+                    listed.name,
+                    listed.version,
+                    record.header.version
+                ));
+            }
+            Some(record) if listed.version > record.header.version => wanted.push(listed.clone()),
+            None if listed.name == system::LIST_PACKAGE => wanted.push(listed.clone()),
+            _ => {}
+        }
+    }
+    if wanted.iter().all(|listed| listed.name == system::LIST_PACKAGE) {
+        println!("pkg: nothing installed has a newer version in {}'s index {}", index.repository, index.sequence);
+        return Ok(());
+    }
+    // What was seen moved on before anything else is written.
+    make_directories(files, repo::SEEN)?;
+    put_whole(files, &alloc::format!("/{}/{}", repo::SEEN, index.repository), Seen { sequence: index.sequence, digest }.text().as_bytes())?;
+    let mut fetched: Vec<Fetched> = Vec::new();
+    let done = fetch_check_and_put(files, &source, &wanted, &trust, &records, &mut fetched);
+    for one in &fetched {
+        let _ = files.remove(&one.path);
+    }
+    // Copies cut off in /tmp.
+    for listed in &wanted {
+        let _ = files.remove(&alloc::format!("/tmp/system-{}", listed.file()));
+    }
+    done
+}
+
+/// The rest of `system_update`: each package fetched into /tmp and
+/// checked against the release key, the list checked, the plan made,
+/// every new file written, the plan committed and put in place.
+fn fetch_check_and_put(files: &Files, source: &Source, wanted: &[Listed], trust: &packagefile::Trust, records: &[system::Record], fetched: &mut Vec<Fetched>) -> Result<(), String> {
+    for listed in wanted {
+        let to = alloc::format!("/tmp/system-{}", listed.file());
+        get_package(files, source, listed, &to)?;
+        let file = files.open(&to, open::READ).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        let size = file.size().map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        let package = packagefile::check(&file, size, trust).map_err(|why| alloc::format!("{} {}: {why} (a system update takes the release key's packages alone)", listed.name, listed.version))?;
+        listed.matches(&package.header).map_err(|why| alloc::format!("{} {}: {why}", listed.name, listed.version))?;
+        println!("pkg: {} {} fetched and checked: signed by the release key", listed.name, listed.version);
+        fetched.push(Fetched { path: to, package });
+    }
+    check_list(files, fetched, trust)?;
+    let entries: Vec<Vec<(pkg::Kind, String)>> = fetched.iter().map(|one| one.package.files.iter().map(|file| (file.kind, file.path.clone())).collect()).collect();
+    let offered: Vec<system::Offered> = fetched.iter().zip(&entries).map(|(one, entries)| system::Offered { header: &one.package.header, entries }).collect();
+    let plan = system::plan(records, &offered, &mut |path| what_is(files, path))?;
+    // Every new file written under new/, whole, before the plan.
+    let mut disk = OnDisk(files);
+    system::clean(&mut disk)?;
+    make_directories(files, system::NEW)?;
+    make_directories(files, system::PREVIOUS)?;
+    for one in fetched.iter() {
+        for file in one.package.files.iter().filter(|file| file.kind == pkg::Kind::Directory) {
+            make_directories(files, &file.path)?;
+        }
+    }
+    for (n, (step, path)) in plan.steps.iter().enumerate() {
+        if *step == system::Step::Drop {
+            continue;
+        }
+        let to = at_root(&system::staged(n));
+        let part = alloc::format!("{to}.part");
+        if let Some(name) = path.strip_prefix(pkg::RECORDS).and_then(|rest| rest.strip_prefix('/')) {
+            let one = fetched.iter().find(|one| one.package.header.name == name).ok_or_else(|| alloc::format!("no package for /{path}"))?;
+            let record = system::Record {
+                header: one.package.header.clone(),
+                signer: hex(&one.package.signer.id::<crypto::Chosen>()),
+                entries: one.package.files.iter().map(|file| (file.kind, file.path.clone())).collect(),
+                manifest: one.package.manifest.clone(),
+            };
+            put_whole(files, &to, record.text().as_bytes())?;
+            continue;
+        }
+        let (one, file) = fetched
+            .iter()
+            .find_map(|one| one.package.files.iter().find(|file| file.path == *path).map(|file| (one, file)))
+            .ok_or_else(|| alloc::format!("no package has /{path}"))?;
+        copy_out(files, &one.path, file, &part)?;
+        files.rename(&part, &to).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+    }
+    system::commit(&mut disk, &plan)?;
+    println!("pkg: system update committed: {}", plan.shown());
+    system::apply(&mut disk)?;
+    println!("pkg: system update in place: {}", plan.shown());
+    println!("pkg: the versions before are kept: pkg system confirm once this has run, pkg system rollback to go back (the next start goes back by itself if it does not come up)");
+    Ok(())
+}
+
+fn system_rollback(files: &Files) -> Result<(), String> {
+    finish_cut(files)?;
+    let plan = system::rollback(&mut OnDisk(files))?;
+    println!("pkg: system update undone, the versions before back: {}", plan.shown());
+    Ok(())
+}
+
+fn system_confirm(files: &Files) -> Result<(), String> {
+    finish_cut(files)?;
+    match system::confirm(&mut OnDisk(files))? {
+        Some(plan) => println!("pkg: system update confirmed ({}): the versions before let go", plan.shown()),
+        None => println!("pkg: no system update is kept: nothing to confirm"),
+    }
+    Ok(())
+}
+
+fn system(files: &Files, rest: &[String]) -> Result<(), String> {
+    match rest {
+        [command] if command == "list" => system_list(files),
+        [command, source] if command == "update" => system_update(files, source),
+        [command] if command == "rollback" => system_rollback(files),
+        [command] if command == "confirm" => system_confirm(files),
+        _ => Err(String::from(USAGE)),
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let Some(files) = taaj::file_service() else {
@@ -632,6 +967,7 @@ fn main() -> i64 {
         Some((command, rest)) if command == "update" && rest.len() <= 1 => update(&files, rest.first()),
         Some((command, rest)) if command == "fetch" && !rest.is_empty() => fetch(&files, rest),
         Some((command, rest)) if command == "remove" && !rest.is_empty() => remove(&files, rest),
+        Some((command, rest)) if command == "system" => system(&files, rest),
         _ => {
             eprintln!("{USAGE}");
             return 2;

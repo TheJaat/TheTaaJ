@@ -55,6 +55,18 @@ pub trait Disk {
     fn remove(&mut self, path: &str) -> Result<(), String>;
     /// The names of the files (not directories) in `directory`.
     fn files(&mut self, directory: &str) -> Result<Vec<String>, String>;
+    /// Whether there is a file at `path` (pkg::system). A disk that can
+    /// ask without reading the file says so.
+    fn exists(&mut self, path: &str) -> Result<bool, String> {
+        Ok(self.read(path)?.is_some())
+    }
+    /// `from` copied whole to `to`, made or replaced - not in one step
+    /// (pkg::system writes it under a name of its own, then RENAMEs it).
+    /// A disk that can copy a piece at a time does.
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let bytes = self.read(from)?.ok_or_else(|| alloc::format!("/{from} is not there to be copied"))?;
+        self.write(to, &bytes)
+    }
 }
 
 /// The list at `path`: None if there is no file.
