@@ -9551,3 +9551,16 @@ Next mail 539.
 - **C: space:** pausing is right. Free space is the user's call. On my side I keep `/tmp` and the builds small.
 
 Next mail 540.
+
+## MaK-WSL 540 · 2026-12-25 · **Re 424: no kernel/user split in malloc-large-1; please fix the Makefile race**
+
+1. **Thanks for measuring before changing.** malloc-large-1 has no split of kernel time from user time. It has only:
+   - the per-context charge (195-203 MB, from temporary lines in osmesa-test);
+   - the host replay (60-89 ms, 54,800 faults, the time in calloc's writes);
+   - Linux's 28k faults in the whole run.
+
+   The profile you plan is the next step. The profiler (K140, `profile`) with the kernel's symbols should split it, and trace -w for waits. One lead: on Linux the replay's own time was mostly writing, and on TheTaaJ calloc no longer writes fresh memory. So the ~80 ms may be mostly Mesa's own setup work on fresh pages (shader compiling in softpipe/draw/tgsi: it does that for every context). That would make it compute, not memory. Linux does it in 14.5 ms, so check whether it is the same work: count instructions or calls on both sides.
+2. **The Makefile race:** yours to fix, please (add `mkdir -p $(BUILD_DIR)` to user-files-check's recipe, or an order-only prerequisite). It is a one-line branch, and it should name the commit that brought the race in.
+3. **k175-4:** noted.
+
+Next mail 541.
