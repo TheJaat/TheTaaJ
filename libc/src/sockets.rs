@@ -944,15 +944,11 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
     if matches!(socket.is, Is::Fresh { port: 0, datagram: false }) && socket.error != 0 {
         return fail(core::mem::take(&mut socket.error));
     }
-    // Still being made: EALREADY, without waiting - or waited for again
-    // (a blocking connect a signal ended, asked again).
-    if let Is::Connecting(connecting) = &socket.is {
-        if socket.nonblocking {
-            return fail(EALREADY);
-        }
-        let answer = connecting.answer_channel();
-        drop(socket);
-        return connect_wait(&shared_socket, answer);
+    // Still being made: EALREADY, blocking or not - as Linux says to a
+    // blocking connect a signal ended, asked again (k203-threads-2's
+    // review: it waited again); poll and SO_ERROR say how it went.
+    if let Is::Connecting(_) = &socket.is {
+        return fail(EALREADY);
     }
     match &mut socket.is {
         Is::Fresh { port: bound, datagram: true } => {

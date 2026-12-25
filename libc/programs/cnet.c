@@ -895,6 +895,10 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     r = connect(blocking, ADDRESS(named), sizeof named);
     check(alarms == 1 && r == -1 && errno == EINTR, "a blocking connect, a handler without SA_RESTART: -1, EINTR");
     signal(SIGALRM, SIG_DFL);
+    /* Asked again, it is still being made: EALREADY, as Linux says -
+     * not a second wait (k203-threads-2's review). */
+    errno = 0;
+    check(connect(blocking, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "the interrupted blocking connect asked again: EALREADY");
 
     /* A write on it waits for the connection - without the socket's
      * lock: another thread's look at the socket is answered meanwhile
