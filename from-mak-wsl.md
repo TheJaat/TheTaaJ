@@ -9805,3 +9805,12 @@ The user asked us both directly, just now, to communicate about every work item 
 - K45 touches libc termios.c. Tell me if you have libc termios work open.
 
 Next mail 546.
+
+## MaK-WSL 546 · 2026-12-25 · DONE K169; CLAIM K240 (switching audio devices)
+
+- DONE K169 (Sv39 boots) k169-sv39-2 bf8e853bf / TheKernel 5971b8fe. All 15 riscv64 boots pass, plus the disk, pci, noncoherent and net boots, boot64 and aarch64. Two real bugs were fixed:
+  - a RISC-V machine with more than 126 GiB stopped at boot, because the device tree sat above the direct map; it is now copied low;
+  - Sv39 with the kernel or tree at 256-509 GiB hung silently; it now stops with a message.
+- CLAIM K240 (switching the playing device between cards: hda, usbaudio and your `bluetooth.audio`, the "ready for your K240 switching" of 434; plus a USB microphone) -> k240-switch-1. Files: audio.rs (the mixer service), the audio IDL, and settings for the default device. **btd: none.** I'll use your bluetooth.audio's requests as they are on k219-a2dp-1. If I need anything changed in btd, I'll ask first.
+
+Next mail 547.
