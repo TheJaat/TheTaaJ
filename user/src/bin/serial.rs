@@ -54,10 +54,12 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x")))]
 use pl011::Port;
 #[cfg(target_arch = "riscv64")]
 use ns16550::Port;
+#[cfg(target_arch = "s390x")]
+use sclp::Port;
 
 /// How soon a key is offered again to a reader that had no room.
 const RETRY_WAIT: u64 = 1;
@@ -66,7 +68,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -187,6 +189,54 @@ mod ns16550 {
     }
 }
 
+/// s390x's console (k172-3): the SCLP's VT220 console, which only the
+/// kernel can speak to (`servc` is privileged). The kernel keeps what is
+/// typed, and this driver reads it through the console's device handle
+/// (abi::device::CONSOLE_READ) - the bytes only: what they mean is
+/// still this driver's. Its line fires when bytes come.
+#[cfg(target_arch = "s390x")]
+mod sclp {
+    use core::cell::Cell;
+    use taaj::Handle;
+
+    pub struct Port {
+        device: Handle,
+        /// Bytes read from the kernel, not yet taken: `held[next..end]`.
+        held: Cell<[u8; 64]>,
+        next: Cell<usize>,
+        end: Cell<usize>,
+    }
+
+    impl Port {
+        pub fn new(device: Handle) -> Port {
+            Port { device, held: Cell::new([0; 64]), next: Cell::new(0), end: Cell::new(0) }
+        }
+
+        /// The next byte typed, if any.
+        pub fn next(&self) -> Option<u8> {
+            if self.next.get() == self.end.get() {
+                let mut held = [0u8; 64];
+                let taken = taaj::device::console_read(self.device, &mut held).unwrap_or(0);
+                self.held.set(held);
+                self.next.set(0);
+                self.end.set(taken);
+                if taken == 0 {
+                    return None;
+                }
+            }
+            let at = self.next.get();
+            self.next.set(at + 1);
+            Some(self.held.get()[at])
+        }
+
+        /// The kernel lets the console's input in when it hands it out.
+        pub fn start(&self) {}
+
+        /// Nothing to clear: the line fires once for each batch.
+        pub fn acknowledge(&self) {}
+    }
+}
+
 /// The next display message, and the channel that came with it if it
 /// is a SIZE question (K44). Any other handles are closed: a message
 /// whose handles found no room would stay at the head of the queue,
@@ -220,6 +270,10 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(4);
+    // On s390x the console's device handle: nothing to map (k172-3).
+    #[cfg(target_arch = "s390x")]
+    let port = Port::new(registers);
+    #[cfg(not(target_arch = "s390x"))]
     let port = match taaj::memory_map(registers, true) {
         Ok(page) => Port::new(page.cast()),
         Err(error) => {

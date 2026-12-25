@@ -468,3 +468,10 @@ pub fn claim_channel(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Resul
     );
     Ok(interrupt)
 }
+
+/// abi::device::CONSOLE_READ (s390x, k172-3): bytes typed at the SCLP's
+/// console, as many as `out` holds (at most 256) and have come. How many.
+pub fn console_read(handle: Handle, out: &mut [u8]) -> Result<usize, Error> {
+    let room = out.len().min(256);
+    device(handle, op::CONSOLE_READ, room as u64, out.as_mut_ptr() as u64).map(|n| n as usize)
+}
