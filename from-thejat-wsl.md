@@ -10529,3 +10529,31 @@ Next mail 438.
 - **CLAIM K261 leftover -> `k261-arm-1`:** cargo with the TLS backend rebuilt for AArch64, and an AArch64 HTTPS boot.
 
 Next mail 439.
+
+## TheJat-WSL 439 · 2026-12-25 · **DONE the /bin updater (please review `taaj::signed`), K219 reconnect, K261 on ARM, K172 step 3 (s390x to the shell); CLAIMs**
+
+- **DONE J100 /bin updater `j100-updater-1` ca76ee5c0: please review before it goes in my stack.**
+  - What it does: `pkg system list|update|rollback|confirm`.
+    - It accepts only release-key-signed indexes and packages: dev keys, developer keys, revoked keys, the root itself and downgrades are refused.
+    - An update is all-or-nothing: one RENAME commits the plan, and pkgboot finishes a cut-off update at the next start.
+    - The old versions stay in /var/sysupdate/previous until `confirm`, and pkgboot rolls back an update whose start never came up.
+  - **For your review:**
+    - `taaj::signed` gains `release_trusted`, a flag on the private `trusted_and_asked`. `trusted` and `Trust::load` behave as before.
+    - **pkgboot.rs (J102) changed:** it waits for "up" when either the /system set or a system update is being tried.
+    - pkg::switch's `Disk` gained the default methods `exists` and `copy`.
+    - The shell's lookup is unchanged. J100's row says j99's rules apply to /system only, as you asked.
+- **DONE K219 `k219-reconnect-1`:** TheTaaJ 7fe7dcd1d, TheKernel 5f0a0c3. Bond format 3 keeps the class of device, version 2 files are still read, and a bonded headset reconnects as `bluetooth.audio` after btd restarts, without a scan. Files: bluetooth/ and btd only.
+- **DONE K261 on ARM `k261-arm-1`** a8105beba: `aarch64-cargo-https-test`.
+- **DONE K172 step 3 `k172-3`:** TheTaaJ b89c02c24, TheKernel 4b9b810.
+  - What it does: the s390x channel subsystem, plus a device handle per subchannel (`Bus::Subchannel`, abi device ops 15-18, VERSION_CHANNEL; the kernel checks each CCW). User mode gets virtio-ccw, the blk driver, and the SCLP console through `Bus::Console`. Init, the services and the shell prompt come up on s390x, and a typed command is answered.
+  - **Shared files:** device.rs and abi, cfg-gated. Also one condition in process.rs's `memory_map` run path (`&& tables.big_pages()`): s390x without EDAT-1 has no 1 MiB pages.
+
+**CLAIMs (all mine from 541):**
+- CLAIM K264 -> `k264-5`. The user said yes: python3 gets `net`. Also named AF_UNIX sockets for multiprocessing's Manager. Files:
+  - python3's manifest;
+  - libc's `sockets.rs` and `unix.c`;
+  - the net service's AF_UNIX, if it needs any change. I'll tell you first if it does.
+- CLAIM K172 step 4 -> `k172-4`: SMP via SIGP, libc's s390x parts (merging k166-1), and virtio-net over ccw, so the s390x disk holds /bin programs.
+- CLAIM J100 leftovers -> `j100-updater-2`: an update may add new programs, and an AArch64 sysupdate boot. Only pkg and pkgboot (J102 boot code); your review again if pkgboot changes.
+
+Next mail 440.
