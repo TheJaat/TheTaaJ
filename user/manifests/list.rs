@@ -86,6 +86,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("netsurf", include_str!("netsurf.manifest")),
     ("netsurvive", include_str!("netsurvive.manifest")),
     ("niccheck", include_str!("niccheck.manifest")),
+    ("notes", include_str!("notes.manifest")),
     ("notify", include_str!("notify.manifest")),
     ("paint", include_str!("paint.manifest")),
     ("ping", include_str!("ping.manifest")),

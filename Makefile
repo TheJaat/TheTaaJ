@@ -1374,7 +1374,7 @@ TEST_LIBC_PACKAGE ?= no
 # brings libc with it, which it needs.
 TEST_LIBC_DEV_PACKAGE ?= no
 
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
+run-disk: user64 cprogs64 taajui64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@rm -f $(RUN_DISK).tosign
@@ -1465,6 +1465,13 @@ ifeq ($(RUN_LIBC_PACKAGE),yes)
 endif
 endif
 	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
+ifeq ($(HAVE_CC),yes)
+	@# notes, libtaajui's demo (k275-capi-1): in /bin, and its menu entry
+	@# in a package of its own, as an application installed later has.
+	@$(call put-signed-program,$(RUN_DISK),notes,$(C_BIN)/notes)
+	$(call notes-package,$(C_BIN))
+	$(call put-store-package,$(RUN_DISK),$(C_BIN)/notes-$(PACKAGE_VERSION).pkg,notes)
+endif
 	$(call sign-run-disk,$(RUN_DISK))
 
 # One C program of your own, built and put on that disk (close QEMU
@@ -1582,6 +1589,66 @@ ifeq ($(HAVE_CC),yes)
 else
 	@echo "Clang or lld not found: no C programs (sudo apt install clang lld)"
 endif
+
+# libtaajui (K275, k275-capi-1): the window toolkit for C programs -
+# gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static
+# library linked before libc.a:
+#   ld.lld $(TAAJ_LDFLAGS) PROGRAM.o $(TAAJUI_LDLIBS) -o PROGRAM
+# The crate (taajui/) is a Rust static library, so it carries its own
+# copy of Rust's runtime (core, alloc, compiler_builtins) beside libc.a's.
+# Two copies of the same names would clash at the link, so the archive
+# is first linked into one object (ld.lld -r: its parts reach each
+# other) and then every name in it is made local but taaj_ui_*
+# (TAAJUI_PRIVATE): the program sees only the toolkit, and libtaajui
+# reaches libc only through C names it leaves undefined (malloc, the
+# windows of taaj/window.h, the clock). Debug information and LLVM's
+# bitcode go, as from libc.a. The demo, notes (taajui/c/notes.c), is
+# built with it; gui64-test and aarch64-gui-test drive it.
+TAAJUI_DIR     = taajui
+TAAJUI_A       = $(C_BIN)/libtaajui.a
+TAAJUI_LDLIBS  = $(TAAJUI_A) $(LIBC_A)
+TAAJUI_PRIVATE = --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --wildcard --keep-global-symbol='taaj_ui_*'
+NOTES_C        = $(TAAJUI_DIR)/c/notes.c
+# taajui-archive RUST_A DIR: DIR/libtaajui.a from cargo's archive, replaced
+# only if it changed (so nothing linked with it is linked again).
+define taajui-archive
+	@mkdir -p $(2)/taajui
+	@ld.lld -r --whole-archive $(1) -o $(2)/taajui/taajui.o
+	@$(LLVM_OBJCOPY) $(TAAJUI_PRIVATE) $(2)/taajui/taajui.o
+	@rm -f $(2)/libtaajui.a.new && ar rcsD $(2)/libtaajui.a.new $(2)/taajui/taajui.o && { $(call replace-if-changed,$(2)/libtaajui.a); }
+	@! $(LLVM_NM) -g --defined-only $(2)/libtaajui.a | grep -v -e '^$$' -e ':$$' -e ' taaj_ui_' || { echo "FAIL: libtaajui.a exports more than taaj_ui_* (TAAJUI_PRIVATE)" >&2; exit 1; }
+endef
+.PHONY: taajui64 taajui-aarch64
+taajui64: libc64
+ifeq ($(HAVE_CC),yes)
+	@echo "Building libtaajui..."
+	cd $(TAAJUI_DIR) && $(USER_CARGO) build --release
+	$(call taajui-archive,$(TAAJUI_DIR)/target/$(USER_TARGET)/release/libtaajui.a,$(C_BIN))
+	@echo "  CC      $(NOTES_C)"
+	@clang $(TAAJ_CFLAGS) -c $(NOTES_C) -o $(C_BIN)/notes.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/notes.o $(TAAJUI_LDLIBS) -o $(C_BIN)/notes
+else
+	@echo "Clang or lld not found: no libtaajui (sudo apt install clang lld)"
+endif
+# The notes package (k275-capi-1): only its menu entry, apps/notes.entry
+# (k275-menu-1's /system/apps) - the program itself goes in /bin, where
+# the shell starts it by name (a package's /system/bin is not, yet: J99).
+# notes-package DIR: DIR/notes-VERSION.pkg.
+define notes-package
+	@$(PKGTOOL) pack $(1)/notes-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name notes --version $(PACKAGE_VERSION) \
+	    --summary "notes, libtaajui's demo: its menu entry" --dir apps --file apps/notes.entry=$(TAAJUI_DIR)/apps/notes.entry > /dev/null
+endef
+# put-notes DISK FILE: notes in DISK's /bin, signed with the disk's
+# other programs (sign-disk-for) - its manifest, user/manifests/
+# notes.manifest, gives it "windows" - and the notes package (its menu
+# entry) in use there, signed by the build's key, which test disks
+# trust: gui-test.sh starts notes from the panel menu.
+define put-notes
+	$(call sign-disk-for,$(1),notes=$(2))
+	@$(TFSTOOL_RS) put $(1) bin/notes $(2) > /dev/null
+	$(call notes-package,$(dir $(2)))
+	$(call put-store-package,$(1),$(dir $(2))notes-$(PACKAGE_VERSION).pkg,notes)
+endef
 
 # make: pdpmake, a public-domain POSIX make (ports/pdpmake, journal
 # entry 078), built as the C programs are, as build/c/make. On TheTaaJ:
@@ -3027,7 +3094,8 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	cd gfx && cargo test
 	cd ttf && cargo test --features c
 	cd image && cargo test --release --features c
-	cd gui && cargo test
+	@# --features c: gui::ui, libtaajui's core and its C names (k275-capi-1).
+	cd gui && cargo test --features c
 	cd racecheck && cargo test
 	cd speech && cargo test --release
 	@# gl in debug, overflow checked: --release hid an overflow (gl-2, bug 1).
@@ -3460,6 +3528,20 @@ else
 	@echo "Clang or lld not found: no C programs for AArch64 (sudo apt install clang lld)"
 endif
 
+# libtaajui for AArch64 (k275-capi-1): as taajui64, and notes with it.
+TAAJUI_A64_A = $(C_A64_BIN)/libtaajui.a
+taajui-aarch64: cprogs-aarch64
+ifeq ($(HAVE_CC),yes)
+	@echo "Building libtaajui (AArch64)..."
+	cd $(TAAJUI_DIR) && $(USER_CARGO) build --release --target $(USER_A64_TARGET)
+	$(call taajui-archive,$(TAAJUI_DIR)/target/$(USER_A64_TARGET)/release/libtaajui.a,$(C_A64_BIN))
+	@echo "  CC      $(NOTES_C) (AArch64)"
+	@clang $(TAAJ_A64_CFLAGS) -c $(NOTES_C) -o $(C_A64_BIN)/notes.o
+	@ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/notes.o $(TAAJUI_A64_A) $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/notes
+else
+	@echo "Clang or lld not found: no libtaajui for AArch64 (sudo apt install clang lld)"
+endif
+
 pdpmake-aarch64: cprogs-aarch64
 ifeq ($(HAVE_CC),yes)
 	@mkdir -p $(C_A64_BIN)/pdpmake
@@ -3488,7 +3570,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
+run-aarch64-disk: user-aarch64 cprogs-aarch64 taajui-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 git-aarch64 tfstool-rs roots
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -3550,6 +3632,12 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),pages,$(C_A64_BIN)/pages)
 endif
 	@$(call put-signed-program,$(RUN_A64_DISK),threadcheck,$(A64_USER_BIN)/threadcheck)
+ifeq ($(HAVE_CC),yes)
+	@# notes and its menu entry's package (k275-capi-1), as on the PC's.
+	@$(call put-signed-program,$(RUN_A64_DISK),notes,$(C_A64_BIN)/notes)
+	$(call notes-package,$(C_A64_BIN))
+	$(call put-store-package,$(RUN_A64_DISK),$(C_A64_BIN)/notes-$(PACKAGE_VERSION).pkg,notes)
+endif
 	$(call sign-run-disk,$(RUN_A64_DISK))
 
 # The serial port is this terminal: what you type goes to the shell.
@@ -4988,7 +5076,7 @@ composebench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
 	@echo "composebench64-test passed"
 
-gui64-test: iso64 cprogs64 tfstool-rs
+gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# 24 MiB: the input method, gldemo, browse, clock and calendar
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
 	@# go on this disk, more than on any other. 16 MiB left 158 blocks
@@ -4997,6 +5085,8 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
+	@# notes, libtaajui's demo (k275-capi-1): gui-test.sh's last step.
+	$(call put-notes,$(GUI64_LOG).disk,$(C_BIN)/notes)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
@@ -5014,10 +5104,11 @@ browse64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/browse-test.sh $(ISO64_IMG) $(BROWSE64_LOG).disk $(BROWSE64_LOG) $(SITE_DIR)
 	@echo "browse64-test passed"
 
-aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 taajui-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	$(call put-notes,$(GUI_A64_LOG).disk,$(C_A64_BIN)/notes)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GUI_A64_LOG).disk $(GUI_A64_LOG)
 	@echo "aarch64-gui-test passed"
 else
