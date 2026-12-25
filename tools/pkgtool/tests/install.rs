@@ -357,3 +357,45 @@ fn a_release_root_certifies_an_intermediate_and_revokes_it() {
     ok(&dir, &["revoke", "empty", "--key", "root.seed"]);
     assert_eq!(ok(&dir, &["trusted", "--root", "root.pub", "--cert", "line.cert", "--revoked", "empty"]), format!("trusted {}\n", id("line")));
 }
+
+/// A kept run disk (J100): its programs were put by make, files of no
+/// package's. --adopt takes those over where a package has the file,
+/// and nothing else: another package's file, a file where a package has
+/// a directory, and files no package names are left as they were.
+#[test]
+fn a_kept_disk_s_put_programs_are_taken_over_by_their_packages() {
+    let dir = scratch("adopt");
+    std::fs::write(dir.join("old"), "the program make put\n").unwrap();
+    std::fs::write(dir.join("new"), "the program, packaged\n").unwrap();
+    std::fs::write(dir.join("mine"), "a user's own\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    image(&dir);
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.make_directory("bin").unwrap();
+        volume.put("bin/ls", &std::fs::read(dir.join("old")).unwrap()).unwrap();
+        volume.put("bin/mine", &std::fs::read(dir.join("mine")).unwrap()).unwrap();
+        volume.put("share", b"a file where a package has a directory").unwrap();
+    }
+    ok(&dir, &["pack", "ls.pkg", "--key", "k.seed", "--name", "ls", "--version", "0.1.0", "--file", "bin/ls=new:755"]);
+    // Without --adopt, refused as before; nothing written.
+    refused(&dir, &["install", "img", "--trust", "k.pub", "ls.pkg"], "bin/ls is there already, and is no package's");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program make put\n");
+    // --adopt, anywhere among the words.
+    let said = ok(&dir, &["install", "img", "--adopt", "--trust", "k.pub", "ls.pkg"]);
+    assert!(said.contains("1 file of no package's taken over: bin/ls"), "{said}");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program, packaged\n");
+    assert_eq!(get(&dir, "bin/mine").unwrap(), b"a user's own\n", "a file no package names is left");
+    assert_eq!(ok(&dir, &["installed", "img"]), "ls 0.1.0\n");
+    // The next run: its own package's now, replaced with no word of taking over.
+    let said = ok(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "ls.pkg"]);
+    assert!(!said.contains("taken over"), "{said}");
+    // Never another package's file, nor a file where a package has a directory.
+    ok(&dir, &["pack", "other.pkg", "--key", "k.seed", "--name", "other", "--version", "0.1.0", "--file", "bin/ls=old:755"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "other.pkg"], "bin/ls is ls's, not other's");
+    ok(&dir, &["pack", "dir.pkg", "--key", "k.seed", "--name", "dirs", "--version", "0.1.0", "--file", "share/x=new"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "--adopt", "dir.pkg"], "share is a file there; dirs has a directory");
+    assert_eq!(get(&dir, "bin/ls").unwrap(), b"the program, packaged\n");
+}
