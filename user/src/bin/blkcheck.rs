@@ -327,6 +327,24 @@ fn main() -> i64 {
             one.fill(0xEE);
             check!(look.read(sector, &mut one) == Ok(()) && holds(&one, sector, written), "a write in flight with others reads back");
         }
+
+        // j115-commit-2: WRITE_MANY_FUA - the first piece again, the same
+        // bytes. Done and read back where INFO says the disk takes it;
+        // refused, UNSUPPORTED, where it says not.
+        let fua = disk.fua_info();
+        check!(fua.is_ok(), "INFO says whether the disk takes WRITE_MANY_FUA");
+        if let Some(window) = windows.first_mut().and_then(Option::as_mut) {
+            let answer = disk.send_write_many_fua(window, at(0), piece).and_then(Pending::wait);
+            if fua == Ok(true) {
+                check!(answer == Ok(()), "a write with FUA is done where the disk takes it");
+                one.fill(0xEE);
+                check!(look.read(at(0), &mut one) == Ok(()) && holds(&one, at(0), written), "a write with FUA reads back");
+            } else {
+                check!(answer == Err(DiskError::Refused(block::UNSUPPORTED)), "a write with FUA is refused where the disk takes none");
+            }
+            let answer = look.send_write_many_fua(window, at(0), 1).and_then(Pending::wait);
+            check!(answer == Err(DiskError::Refused(block::READ_ONLY)), "a write with FUA is refused on the channel that only reads");
+        }
     }
     println!(
         "[blkcheck] in flight at once: {IN_FLIGHT} reads, {out_of_order} answered before one sent earlier; the driver takes {depth} at a time; {} us together, {} us one at a time",

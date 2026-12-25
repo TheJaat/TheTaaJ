@@ -175,11 +175,20 @@ impl Disk {
     pub fn discard_info(&self) -> Result<Option<(u32, u32)>, DiskError> {
         let mut reply = [0u8; REPLY_MAX];
         let n = self.call(&[block::INFO], &mut reply)?;
-        if n < block::INFO_SIZE || reply[11] == 0 {
+        if n < block::INFO_SIZE_V3 || reply[11] == 0 {
             return Ok(None);
         }
         let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap_or([0; 4]));
         Ok(Some((word(12).max(1), word(16))))
+    }
+
+    /// Whether the disk takes WRITE_MANY_FUA (j115-commit-2): false also
+    /// for a driver from before the protocol's version 4, which does not
+    /// say.
+    pub fn fua_info(&self) -> Result<bool, DiskError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let n = self.call(&[block::INFO], &mut reply)?;
+        Ok(n >= block::INFO_SIZE && reply[20] != 0)
     }
 
     /// `count` sectors from `first` no longer needed (block::DISCARD).
@@ -219,6 +228,13 @@ impl Disk {
     /// them in either order (`abi::block::INFO`).
     pub fn send_write_many(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
         self.send_many(block::WRITE_MANY, window, sector, count)
+    }
+
+    /// WRITE_MANY_FUA, sent and not waited for (j115-commit-2): as
+    /// `send_write_many`, answered only once the sectors are on the
+    /// medium. Only to a disk whose INFO says it takes it (`fua_info`).
+    pub fn send_write_many_fua(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        self.send_many(block::WRITE_MANY_FUA, window, sector, count)
     }
 
     fn send_many(&self, op: u8, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
@@ -333,6 +349,14 @@ pub struct Region {
     /// most sectors a request names, asked once (`discards`); None
     /// within, from the first time it says UNSUPPORTED on.
     discard: Option<Option<(u32, u32)>>,
+    /// Whether the disk takes WRITE_MANY_FUA (j115-commit-2): asked once,
+    /// the first time a durable write is asked for; false from the first
+    /// time it says UNSUPPORTED on.
+    fua: Option<bool>,
+    /// Whether this region has sent a write since its last FLUSH was
+    /// answered (j115-commit-2): a durable write by FUA alone is durable
+    /// for itself only, so any write before it still needs the FLUSH.
+    unflushed: bool,
 }
 
 /// The time `fs` waits for the disk, by kind of request (J115): a read,
@@ -426,7 +450,9 @@ fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError
 
 impl Region {
     pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
-        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None, discard: None }
+        // (`unflushed` from the start: what was written before this
+        // region was made is not known to be flushed.)
+        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None, discard: None, fua: None, unflushed: true }
     }
 
     /// Whether the disk takes discards: its granularity and the most
@@ -469,6 +495,78 @@ impl Region {
         Ok(self.start + first)
     }
 
+    /// `write_runs`' work (J78), each piece a WRITE_MANY - or with `fua`
+    /// a WRITE_MANY_FUA (j115-commit-2, `write_runs_durable`).
+    fn send_runs(&mut self, runs: &[(u32, &[u8])], fua: bool) -> Result<(), taajfs::DeviceError> {
+        let _wait = Wait::start(Wait::WRITE);
+        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
+        if per == 0 {
+            return Err(taajfs::DeviceError::new("a window smaller than a block"));
+        }
+        // Every piece checked before anything is sent.
+        let mut pieces = alloc::vec::Vec::new();
+        for &(first, buffer) in runs {
+            if buffer.len() % BLOCK != 0 {
+                return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
+            }
+            for (n, part) in buffer.chunks(per).enumerate() {
+                let start = self.first_sector(first + (n * per / BLOCK) as u32)?;
+                let sectors = (part.len() / block::SECTOR) as u64;
+                if start + sectors > self.start + self.sectors {
+                    return Err(taajfs::DeviceError::new("block past the end of the disk"));
+                }
+                pieces.push((start, part));
+            }
+        }
+        let windows = self.windows_at_once();
+        let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
+        let mut failed = None;
+        for (start, part) in pieces {
+            let free = (0..windows).find(|w| !out.iter().any(|(busy, _)| busy == w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let Some((window, pending)) = out.pop_front() else { break };
+                    if let Err(error) = pending.wait() {
+                        failed = Some(error);
+                        break;
+                    }
+                    window
+                }
+            };
+            let target = self.window_mut(window);
+            target.bytes()[..part.len()].copy_from_slice(part);
+            let sectors = (part.len() / block::SECTOR) as u32;
+            let sent = if fua {
+                self.disk.send_write_many_fua(self.window_ref(window), start, sectors)
+            } else {
+                self.disk.send_write_many(self.window_ref(window), start, sectors)
+            };
+            match sent {
+                Ok(pending) => out.push_back((window, pending)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        for (_, pending) in out {
+            if let Err(error) = pending.wait() {
+                failed.get_or_insert(error);
+            }
+        }
+        match failed {
+            Some(error) => Err(device_error("disk write")(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the disk takes WRITE_MANY_FUA, asked once (`Disk::fua_info`).
+    fn takes_fua(&mut self) -> bool {
+        *self.fua.get_or_insert_with(|| self.disk.fua_info().unwrap_or(false))
+    }
+
     /// Sectors `first...` of the region, to or from `buffer` (a whole
     /// number of sectors), as many requests as the window needs.
     fn sectors_io(&mut self, write: bool, first: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
@@ -481,6 +579,7 @@ impl Region {
             let at = self.start + first + (n * per / block::SECTOR) as u64;
             let sectors = (part.len() / block::SECTOR) as u32;
             if write {
+                self.unflushed = true;
                 self.window.bytes()[..part.len()].copy_from_slice(part);
                 self.disk.write_many(&mut self.window, at, sectors)?;
             } else {
@@ -610,6 +709,7 @@ impl taajfs::BlockDevice for Region {
     fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::WRITE);
         let first = self.first_sector(number)?;
+        self.unflushed = true;
         self.window.bytes()[..taajfs::format::BLOCK_SIZE].copy_from_slice(buffer);
         self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
     }
@@ -627,68 +727,55 @@ impl taajfs::BlockDevice for Region {
     /// not: a window is not reused, nor this returned from, while the
     /// driver may still read it.
     fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
-        let _wait = Wait::start(Wait::WRITE);
-        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
-        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
-        if per == 0 {
-            return Err(taajfs::DeviceError::new("a window smaller than a block"));
-        }
-        // Every piece checked before anything is sent.
-        let mut pieces = alloc::vec::Vec::new();
-        for &(first, buffer) in runs {
-            if buffer.len() % BLOCK != 0 {
-                return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
-            }
-            for (n, part) in buffer.chunks(per).enumerate() {
-                let start = self.first_sector(first + (n * per / BLOCK) as u32)?;
-                let sectors = (part.len() / block::SECTOR) as u64;
-                if start + sectors > self.start + self.sectors {
-                    return Err(taajfs::DeviceError::new("block past the end of the disk"));
-                }
-                pieces.push((start, part));
-            }
-        }
-        let windows = self.windows_at_once();
-        let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
-        let mut failed = None;
-        for (start, part) in pieces {
-            let free = (0..windows).find(|w| !out.iter().any(|(busy, _)| busy == w));
-            let window = match free {
-                Some(window) => window,
-                None => {
-                    let Some((window, pending)) = out.pop_front() else { break };
-                    if let Err(error) = pending.wait() {
-                        failed = Some(error);
-                        break;
-                    }
-                    window
-                }
-            };
-            let target = self.window_mut(window);
-            target.bytes()[..part.len()].copy_from_slice(part);
-            let sectors = (part.len() / block::SECTOR) as u32;
-            match self.disk.send_write_many(self.window_ref(window), start, sectors) {
-                Ok(pending) => out.push_back((window, pending)),
-                Err(error) => {
-                    failed = Some(error);
-                    break;
-                }
-            }
-        }
-        for (_, pending) in out {
-            if let Err(error) = pending.wait() {
-                failed.get_or_insert(error);
-            }
-        }
-        match failed {
-            Some(error) => Err(device_error("disk write")(error)),
-            None => Ok(()),
-        }
+        self.unflushed = true;
+        self.send_runs(runs, false)
     }
 
+    /// The runs written, and they and every write before them on the
+    /// medium (j115-commit-2): on a disk with Force Unit Access, with
+    /// nothing written since the last FLUSH, each piece as
+    /// WRITE_MANY_FUA and no FLUSH - one wait for the disk where there
+    /// were two (a commit: its blocks and superblock, then the FLUSH).
+    /// Else `write_runs`, then `flush`, as before.
+    ///
+    /// Why that is as safe: each FUA write is answered only once it is
+    /// on the medium, and this returns only when every one is answered;
+    /// every other write this region sent was flushed before (`unflushed`
+    /// is false only after a FLUSH answered, with no write since). Until
+    /// it returns, any of the pieces may have landed and any not - as
+    /// with writes in flight together before a FLUSH, which is all a
+    /// commit's order ever relied on (its record names every block, and
+    /// a mount takes the slot before if one is missing; or the tree was
+    /// made durable before its superblock was sent).
+    fn write_runs_durable(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        if self.unflushed || !self.takes_fua() {
+            self.write_runs(runs)?;
+            return self.flush();
+        }
+        match self.send_runs(runs, true) {
+            Ok(()) => Ok(()),
+            // A driver that said it takes FUA and then does not: asked no
+            // more, and these written again the old way.
+            Err(error) if error.code == Some(i64::from(block::UNSUPPORTED)) => {
+                self.fua = Some(false);
+                self.write_runs(runs)?;
+                self.flush()
+            }
+            Err(error) => {
+                // Some may have landed and some not: a FLUSH before the
+                // next durable write, whatever it is.
+                self.unflushed = true;
+                Err(error)
+            }
+        }
+    }
     fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
         let _wait = Wait::start(Wait::FLUSH);
-        self.disk.flush().map_err(device_error("disk flush"))
+        // Cleared only once the FLUSH is answered: a write sent before it
+        // is then on the medium (`write_runs_durable`).
+        self.disk.flush().map_err(device_error("disk flush"))?;
+        self.unflushed = false;
+        Ok(())
     }
 }
 
@@ -715,6 +802,8 @@ impl fat::device::Sectors for Region {
     }
 
     fn flush(&mut self) -> Result<(), fat::device::DeviceError> {
-        self.disk.flush().map_err(|_| fat::device::DeviceError::new("disk flush"))
+        self.disk.flush().map_err(|_| fat::device::DeviceError::new("disk flush"))?;
+        self.unflushed = false;
+        Ok(())
     }
 }
