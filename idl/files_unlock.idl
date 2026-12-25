@@ -4,13 +4,13 @@ protocol files_unlock 1
 # The disk opened by `name`'s `password`, and its files served from then on. Answered Answer. The password is wiped as soon as it is used.
 request Unlock 1
     name: text8
-    password: bytes
+    password: bytes secret
     handle answer
 
 # `name`'s slot made, or its password changed, with a new slot's costs; written before the answer. Answered Answer.
 request SlotAdd 2
     name: text8
-    password: bytes
+    password: bytes secret
     handle answer
 
 # `name`'s slot removed, before the answer. Never the last. Answered Answer.

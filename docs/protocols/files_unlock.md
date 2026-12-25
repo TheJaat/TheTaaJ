@@ -25,7 +25,7 @@ The disk opened by `name`'s `password`, and its files served from then on. Answe
 |---|---|---|
 | 0 | (what it is) | u8 = 1 |
 | 1 | name | text8 |
-| after | password | bytes |
+| after | password | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 
@@ -37,7 +37,7 @@ Handles, in order: answer.
 |---|---|---|
 | 0 | (what it is) | u8 = 2 |
 | 1 | name | text8 |
-| after | password | bytes |
+| after | password | bytes (secret: never formatted) |
 
 Handles, in order: answer.
 

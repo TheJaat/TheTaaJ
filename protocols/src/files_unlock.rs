@@ -47,10 +47,20 @@ impl Version {
 /// The disk opened by `name`'s `password`, and its files served from then on. Answered Answer. The password is wiped as soon as it is used.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Unlock<'a> {
     pub name: &'a str,
     pub password: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for Unlock<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Unlock")
+            .field("name", &self.name)
+            .field("password", &format_args!("<{} bytes, not shown>", self.password.len()))
+            .finish()
+    }
 }
 
 impl<'a> Unlock<'a> {
@@ -81,10 +91,20 @@ impl<'a> Unlock<'a> {
 /// `name`'s slot made, or its password changed, with a new slot's costs; written before the answer. Answered Answer.
 ///
 /// Its handles, in order: answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SlotAdd<'a> {
     pub name: &'a str,
     pub password: &'a [u8],
+}
+
+/// Its secret fields shown as their length alone: never formatted.
+impl<'a> core::fmt::Debug for SlotAdd<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotAdd")
+            .field("name", &self.name)
+            .field("password", &format_args!("<{} bytes, not shown>", self.password.len()))
+            .finish()
+    }
 }
 
 impl<'a> SlotAdd<'a> {
@@ -223,6 +243,7 @@ impl<'a> Request<'a> {
 
 #[cfg(test)]
 mod written_tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -236,10 +257,14 @@ mod written_tests {
         let sent = Unlock { name: "x", password: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Unlock::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("password: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::Unlock(sent)));
         let sent = SlotAdd { name: "x", password: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SlotAdd::decode(&out[..n]), Some(sent));
+        let shown = std::format!("{sent:?}");
+        assert!(shown.contains("not shown") && !shown.contains(&std::format!("password: {:?}", b"x")), "{shown}");
         assert_eq!(Request::decode(&out[..n]), Some(Request::SlotAdd(sent)));
         let sent = SlotRemove { name: "x" };
         let n = sent.encode(&mut out).unwrap();
