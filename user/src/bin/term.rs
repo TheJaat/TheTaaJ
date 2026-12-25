@@ -1388,9 +1388,12 @@ fn main() -> i64 {
     // started on purpose only - one restarted after a crash has its own,
     // with the text, in init's memory (term-4).
     let layout = if restarted { None } else { settings.and_then(kept_layout) };
-    // The scrollback past init's memory (k270-more-1), for every pane.
+    // The scrollback past init's memory (k270-more-1), for every pane;
+    // and its changes, watched (k270-more-2): taken at once.
     if let Some(settings) = settings {
         SCROLLBACK.store(kept_scrollback(settings), core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: main thread only, before `run`.
+        unsafe { *(&raw mut SCROLLBACK_WATCH) = watch_scrollback(settings) };
     }
     // And each pane's directory (term-18), for the new shells asked.
     let directories = match (&layout, settings) {
@@ -1751,6 +1754,79 @@ fn room_for(bytes: usize) -> bool {
     taaj::memory_used().saturating_add(bytes as u64).saturating_add(spare) <= limit
 }
 
+/// Where the settings service tells each change of SCROLLBACK_SETTING
+/// (k270-more-2: taken while the terminal runs, as the voice's settings
+/// are - before, only at the next start). None if it would not, or did
+/// not answer; then a change waits for the next start, as before. Only
+/// the main thread touches it.
+static mut SCROLLBACK_WATCH: Option<Handle> = None;
+
+/// SCROLLBACK_SETTING watched (k270-more-2, `abi::settings::WATCH`): the
+/// channel its changes come on. Asked only of a service that has
+/// answered, and waited for SETTING_WAIT at most.
+fn watch_scrollback(settings: Handle) -> Option<Handle> {
+    // SAFETY: SETTINGS_ANSWERED is touched by the main thread only.
+    if unsafe { *(&raw const SETTINGS_ANSWERED) } != 1 {
+        return None;
+    }
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    let Ok((events, given)) = taaj::channel_create() else {
+        let _ = (taaj::close(answer), taaj::close(theirs));
+        return None;
+    };
+    let mut request = alloc::vec![abi::settings::WATCH];
+    request.extend_from_slice(gui::terminal::SCROLLBACK_SETTING.as_bytes());
+    if taaj::send(settings, &request, &[theirs, given]).is_err() {
+        let _ = (taaj::close(theirs), taaj::close(given), taaj::close(answer), taaj::close(events));
+        return None;
+    }
+    let mut reply = [0u8; 64];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTING_WAIT);
+    let _ = taaj::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Some(events),
+        _ => {
+            println!("[term] scrollback: the settings service would not tell its changes: a change is taken at the next start");
+            let _ = taaj::close(events);
+            None
+        }
+    }
+}
+
+/// The changes of SCROLLBACK_SETTING told since the last look
+/// (k270-more-2): the newest value's budget, if any came - each logged.
+/// The watch dropped if its channel is gone (the settings service ended),
+/// so that a closed channel never wakes the terminal again and again.
+fn scrollback_changes(watch: &mut Option<Handle>) -> Option<usize> {
+    let handle = (*watch)?;
+    let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+    let mut newest = None;
+    while let Ok(Some(_)) = taaj::poll(&[handle]) {
+        match taaj::receive(handle, &mut event, &mut []) {
+            Ok((n, _)) if n > 1 && event[0] == abi::settings::CHANGED => {
+                let text = core::str::from_utf8(&event[1..n]).unwrap_or("");
+                // The prefix watched matches longer names too.
+                let Some(value) = text.strip_prefix(gui::terminal::SCROLLBACK_SETTING).and_then(|rest| rest.strip_prefix('=')) else { continue };
+                let (bytes, why) = gui::terminal::read_scrollback(value);
+                match why {
+                    // Shown escaped: the value is the file's, not ours.
+                    Some(why) => println!("[term] scrollback: {}={:?}: {why} ({} MiB), now", gui::terminal::SCROLLBACK_SETTING, value, bytes >> 20),
+                    None => println!("[term] scrollback: {} MiB a pane, now", bytes >> 20),
+                }
+                newest = Some(bytes);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                println!("[term] scrollback: the settings service's channel closed: a change is taken at the next start");
+                let _ = taaj::close(handle);
+                *watch = None;
+                break;
+            }
+        }
+    }
+    newest
+}
+
 /// SCROLLBACK_SETTING read (k270-more-1): the budget, logged if the value
 /// was not taken as written; the default when none is kept.
 fn kept_scrollback(settings: Handle) -> usize {
@@ -2054,6 +2130,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // to say. None before, and for good if it could not be started.
     let mut speaker: Option<Speaker> = None;
     let mut waiting: Vec<Handle> = Vec::new();
+    // `terminal.scrollback`'s changes (k270-more-2), if watched.
+    // SAFETY: SCROLLBACK_WATCH, main thread only; read once, here.
+    let mut scrollback_watch = unsafe { *(&raw const SCROLLBACK_WATCH) };
     // Panes put back before the wait below (k271-crash-1): the window is
     // drawn again at once, not when something next comes.
     let mut repaint_now = false;
@@ -2155,6 +2234,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
+        // The scrollback's changes (k270-more-2): last, so the panes keep
+        // their places in the list; read below, whatever woke it.
+        waiting.extend(scrollback_watch);
         // Bold or italic text drawn in made-up styles (term-14): their
         // faces loaded from the disk once nothing has come for a moment -
         // never while a key's echo waits to be drawn.
@@ -2164,6 +2246,26 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let Ok(woke) = taaj::object_wait_until(&waiting, deadline) else {
             return 5;
         };
+        // `terminal.scrollback` changed (k270-more-2): every pane's history
+        // past init's memory takes the new budget now - a smaller one drops
+        // its oldest lines at once - and so does each pane made after.
+        if let Some(bytes) = scrollback_changes(&mut scrollback_watch) {
+            SCROLLBACK.store(bytes, core::sync::atomic::Ordering::Relaxed);
+            for pane in panes.iter_mut() {
+                let before = pane.grid.history_len();
+                pane.grid.set_scrollback(bytes);
+                // Lines gone from under a view: shown from the bottom,
+                // as when new text comes.
+                if pane.grid.history_len() != before {
+                    pane.view = View::default();
+                    pane.selection = Selection::default();
+                    if let Some(open) = pane.search.as_mut() {
+                        open.recount_due.get_or_insert(taaj::ticks() + RECOUNT_WAIT);
+                    }
+                }
+            }
+            repaint_now = true;
+        }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
         let mut lost = false;
