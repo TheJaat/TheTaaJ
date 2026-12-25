@@ -200,9 +200,30 @@ impl Socket {
     }
 
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
-    /// rather than wait.
+    /// rather than wait. A wait ends with EINTR if a handler installed
+    /// without SA_RESTART runs on this thread meanwhile (eintr-1,
+    /// interrupt.rs): it is made here, on what `ready` says to wait on,
+    /// and each look after it does not wait.
     fn receive(&mut self, out: &mut [u8], dont_wait: bool) -> Result<(usize, Option<(Ip, u16)>), c_int> {
-        let deadline = if dont_wait { 0 } else { u64::MAX };
+        if dont_wait {
+            return self.receive_now(out);
+        }
+        let unless = crate::interrupt::Unless::restartable();
+        loop {
+            match self.receive_now(out) {
+                Err(EAGAIN) => {}
+                got => return got,
+            }
+            let Some(entry) = self.ready().wait_on else { continue };
+            if unless.wait(&[entry], None) == Err(Error::Interrupted) {
+                return Err(EINTR);
+            }
+        }
+    }
+
+    /// `receive` that does not wait: EAGAIN if nothing is there.
+    fn receive_now(&mut self, out: &mut [u8]) -> Result<(usize, Option<(Ip, u16)>), c_int> {
+        let deadline = 0;
         match &mut self.is {
             Is::Connected { stream, .. } => match stream.read_until(out, deadline) {
                 Ok(Some(count)) => Ok((count, None)),
@@ -236,7 +257,7 @@ impl Socket {
                     }
                 }
             }
-            Is::Pair { end, .. } => pair_read(end, out, dont_wait).map(|count| (count, None)),
+            Is::Pair { end, .. } => pair_read(end, out, true).map(|count| (count, None)),
             _ => Err(ENOTCONN),
         }
     }
@@ -278,12 +299,16 @@ impl Socket {
                 if bytes.len() > most {
                     return Err(EMSGSIZE);
                 }
+                let unless = crate::interrupt::Unless::restartable();
                 loop {
                     match socket.send_to(ip, port, bytes) {
                         Ok(()) => return Ok(bytes.len()),
                         Err(Error::QueueFull) if dont_wait => return Err(EAGAIN),
+                        // Room, or a handler without SA_RESTART (eintr-1).
                         Err(Error::QueueFull) => {
-                            let _ = taaj::wait_writable(socket.channel(), None);
+                            if unless.wait(&[[socket.channel(), abi::wait::WRITABLE]], None) == Err(Error::Interrupted) {
+                                return Err(EINTR);
+                            }
                         }
                         Err(_) => return Err(EIO),
                     }
@@ -369,7 +394,8 @@ fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_i
     if dont_wait {
         end.read_now(out).ok_or(EAGAIN)
     } else {
-        Ok(end.read(out))
+        // -1 only for EINTR: a handler without SA_RESTART (eintr-1).
+        usize::try_from(end.read(out)).map_err(|_| EINTR)
     }
 }
 
@@ -379,10 +405,13 @@ fn pair_read(end: &Reader, out: &mut [u8], dont_wait: bool) -> Result<usize, c_i
 /// first - then the count, and the next write meets it.
 fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c_int> {
     if !dont_wait {
-        return match taaj::write_to_stream_counted(channel, bytes) {
+        // A handler without SA_RESTART ends the wait for room (eintr-1):
+        // EINTR if nothing went, else the count, as a pipe's write.
+        return match crate::interrupt::write_stream(channel, bytes, &crate::interrupt::Unless::restartable()) {
             Ok(()) => Ok(bytes.len()),
             Err((went, _)) if went > 0 => Ok(went),
             Err((_, Error::PeerClosed)) => Err(EPIPE),
+            Err((_, Error::Interrupted)) => Err(EINTR),
             Err(_) => Err(EIO),
         };
     }
@@ -773,6 +802,10 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     // the lock, and both for ever). The Socket stays this call's while
     // it waits (`socket` holds it), and with it the channel.
     let six = socket.lock().six;
+    // A handler installed without SA_RESTART ends the wait (eintr-1);
+    // made here, before the first look, so one that runs between a look
+    // and the wait still counts.
+    let unless = crate::interrupt::Unless::restartable();
     let stream = loop {
         let channel = {
             let mut socket = socket.lock();
@@ -787,7 +820,9 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
                 _ => return fail(EINVAL),
             }
         };
-        let _ = taaj::object_wait_for(&[[channel, abi::wait::READY]], None);
+        if unless.wait_ready(channel) == Err(Error::Interrupted) {
+            return fail(EINTR);
+        }
     };
     let (from, from_port) = stream.peer();
     // SAFETY: the caller's promise.

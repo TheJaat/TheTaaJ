@@ -112,6 +112,11 @@ struct thread_signals {
     sigset_t retake;
     uint32_t retake_seen[NSIG];
     uint32_t handled; /* handlers run on it: sigsuspend's count */
+    /* Of those, the handlers installed without SA_RESTART (eintr-1): a
+     * call that waits and may restart (read, write, waitpid, accept,
+     * recv, sem_wait, a lock) ends with EINTR if this moved while it
+     * waited - libc/src/interrupt.rs. */
+    uint32_t restartless;
     /* Made new each time the slot is given to a thread: a signal sent
      * to the thread that had it before (`target_of`) is not this one's. */
     uint32_t generation;
@@ -956,6 +961,7 @@ int __taaj_signal_thread_new(sigset_t *hold)
         __atomic_store_n(&slot->deferred, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->retake, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&slot->handled, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&slot->restartless, 0, __ATOMIC_SEQ_CST);
         for (int signal = 0; signal < NSIG; signal++)
             __atomic_store_n(&slot->in_flight[signal], 0, __ATOMIC_SEQ_CST);
         /* A send to the thread this slot had is not this one's. */
@@ -1090,6 +1096,10 @@ static void deliver(int signal, void *context, const siginfo_t *info)
      * the entry, every other signal kept off it until it made a call. */
     if ((extra & ~before) || context)
         tell_kernel();
+    /* Counted before `handled`: a wait that sees `handled` move and
+     * looks at this then sees it moved too (interrupt.rs's Rule). */
+    if (!(action.sa_flags & SA_RESTART))
+        __atomic_fetch_add(&self->restartless, 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&self->handled, 1, __ATOMIC_SEQ_CST);
     /* A sigtimedwait on this thread that has looked at `handled` but not
      * yet slept must not sleep through this: its wait on `kept` then
@@ -1754,13 +1764,32 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
     return 0;
 }
 
+/* `signal(signal, handler)`: sigaction with SA_RESTART, as glibc's
+ * (BSD's) signal: a call that waits goes on waiting after the handler
+ * (eintr-1). sigaction without SA_RESTART is what makes it EINTR. */
 sighandler_t signal(int signal, sighandler_t handler)
 {
     struct sigaction action = {0}, old;
     action.sa_handler = handler;
+    action.sa_flags = SA_RESTART;
     if (sigaction(signal, &action, &old) != 0)
         return SIG_ERR;
     return old.sa_handler;
+}
+
+/* `siginterrupt(signal, flag)`: whether the handler of `signal` makes a
+ * call that waits end with EINTR (flag 1: SA_RESTART taken off) or go
+ * on (0: SA_RESTART put on). 0, or -1 with EINVAL. */
+int siginterrupt(int signal, int flag)
+{
+    struct sigaction action;
+    if (sigaction(signal, 0, &action) != 0)
+        return -1;
+    if (flag)
+        action.sa_flags &= ~SA_RESTART;
+    else
+        action.sa_flags |= SA_RESTART;
+    return sigaction(signal, &action, 0);
 }
 
 /* `signal` to the thread `target` (`__taaj_signal_target`: pthread_kill,
@@ -2160,6 +2189,13 @@ unsigned long __taaj_handlers_run(void)
 const uint32_t *__taaj_handled_word(void)
 {
     return &me()->handled;
+}
+
+/* Where the calling thread's count of handlers run without SA_RESTART
+ * is (eintr-1): the waits that restart compare it (interrupt.rs). */
+const uint32_t *__taaj_restartless_word(void)
+{
+    return &me()->restartless;
 }
 
 /* ppoll and pselect's part: `mask` set (if not null) as the calling

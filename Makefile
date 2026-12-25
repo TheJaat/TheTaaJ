@@ -11,7 +11,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test eintr64-test aarch64-eintr-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
         llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
@@ -3111,6 +3111,9 @@ libc-test:
 	$(LIBC_DIR)/target/string-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/errno.rs -o $(LIBC_DIR)/target/errno-test
 	$(LIBC_DIR)/target/errno-test
+	@# What a call that waits does after a signal's handler (eintr-1).
+	rustc --edition 2021 --test $(LIBC_DIR)/src/interrupt.rs -o $(LIBC_DIR)/target/interrupt-test
+	$(LIBC_DIR)/target/interrupt-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/number.rs -o $(LIBC_DIR)/target/number-test
 	$(LIBC_DIR)/target/number-test
 	rustc --edition 2021 --test $(LIBC_DIR)/src/words.rs -o $(LIBC_DIR)/target/words-test
@@ -7303,6 +7306,21 @@ else
 	@echo "NOTE: aarch64-escape-test skipped - it needs qemu-system-aarch64"
 endif
 
+# EINTR (eintr-1, tools/eintr-test.sh): a call that waits and a signal's
+# handler, by POSIX's rule per handler - clib's interrupted_calls alone,
+# clib put on a test disk (`eclib`), so a libc changed is tested with clib
+# linked again and no new image.
+EINTR64_LOG   = $(BUILD_DIR)/eintr64.log
+EINTR_A64_LOG = $(BUILD_DIR)/aarch64/eintr.log
+eintr64-test: iso64 cprogs64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/eintr-test.sh x86_64 $(ISO64_IMG) $(EINTR64_LOG).disk $(EINTR64_LOG) $(KERNEL64_DIR)/scripts $(C_BIN)/clib
+	@echo "eintr64-test passed"
+
+aarch64-eintr-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) sh tools/eintr-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EINTR_A64_LOG).disk $(EINTR_A64_LOG) $(KERNEL64_DIR)/scripts $(C_A64_BIN)/clib
+	@echo "aarch64-eintr-test passed"
+
 BASICS64_LOG   = $(BUILD_DIR)/basics64.log
 BASICS_A64_LOG = $(BUILD_DIR)/aarch64/basics.log
 BASICS_C       = $(KERNEL64_DIR)/scripts/basics.c
@@ -8356,6 +8374,8 @@ TEST64_PARTS = \
 	aarch64-bigmem-test \
 	basics64-test \
 	aarch64-basics-test \
+	eintr64-test \
+	aarch64-eintr-test \
 	ground64-test \
 	aarch64-ground-test \
 	vector64-test \
