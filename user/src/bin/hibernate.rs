@@ -40,7 +40,7 @@ extern crate alloc;
 
 use crypto::argon2::Params;
 use crypto::{Audited, Suite};
-use devices::hibernate::{self, Header, Sealer, HEADER, PAGE, RECORD};
+use devices::hibernate::{self, Header, NotResumed, Sealer, HEADER, PAGE, RECORD};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -408,12 +408,12 @@ fn image(given: &Given, secret: &Secret) -> i64 {
 
 /// The image's header read, its key made and checked, its length
 /// checked: (header, key, the header's bytes), or the exit status.
-fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, alloc::vec::Vec<u8>), i64> {
+fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, alloc::vec::Vec<u8>), (i64, NotResumed)> {
     let mut first = alloc::vec::Vec::new();
     let _ = files.read_from(FILE, 0, |piece| first.extend_from_slice(piece));
     let Some(header) = Header::peek(&first) else {
         println!("hibernate: no image in /{FILE}");
-        return Err(1);
+        return Err((1, NotResumed::NoImage));
     };
     // A keyring image (version 3, hibernate-key-1; 4, k245-user-1) is
     // never opened with a passphrase, nor a passphrase's with the
@@ -423,29 +423,32 @@ fn open(files: &taaj::files::Files, secret: &Secret) -> Result<(Header, Key, all
             Secret::Passphrase(_) => println!("hibernate: /{FILE} is sealed with the keyring's key, not a passphrase - it opens only after login"),
             Secret::Keyring(_) => println!("hibernate: /{FILE} is sealed with a passphrase, not the keyring's key - left alone"),
         }
-        return Err(1);
+        return Err((1, NotResumed::NotOurs));
     }
     // A user's image (k245-user-1): their log-in first. Until then keyd
     // would only say LOCKED - and another user's log-in must not open it.
     if let (hibernate::Source::User(user), Secret::Keyring(keyring)) = (header.source, secret) {
         if let Err(status) = wait_for_user(files, *keyring, user) {
-            return Err(status);
+            return Err((status, NotResumed::ForNow));
         }
     }
     let key = match key_for(secret, &header) {
         Ok(key) => key,
         Err(why) => {
             println!("hibernate: no key for /{FILE}: {why}");
-            return Err(1);
+            return Err((1, NotResumed::ForNow));
         }
     };
+    // A passphrase typed wrong is the typist's: tried again. A ring's
+    // key that does not open it never will.
+    let wrong_key = if matches!(secret, Secret::Passphrase(_)) { NotResumed::ForNow } else { NotResumed::ForGood };
     if !header.verify(&first, &key) {
         println!("hibernate: /{FILE}: the key is not the image's (a wrong passphrase, or another ring), or its header was changed");
-        return Err(1);
+        return Err((1, wrong_key));
     }
     if files.size(FILE).ok() != Some(header.file_bytes()) {
         println!("hibernate: /{FILE}: {} bytes, not the {} its header says - cut short or added to", files.size(FILE).unwrap_or(0), header.file_bytes());
-        return Err(1);
+        return Err((1, NotResumed::ForGood));
     }
     Ok((header, key, first))
 }
@@ -533,7 +536,7 @@ fn read_record(files: &taaj::files::Files, i: u64, record: &mut [u8; RECORD]) ->
 fn check(files: &taaj::files::Files, secret: &Secret) -> i64 {
     let (header, key, _) = match open(files, secret) {
         Ok(opened) => opened,
-        Err(status) => return status,
+        Err((status, _)) => return status,
     };
     let mut record = [0u8; RECORD];
     let mut last = None;
@@ -561,17 +564,48 @@ fn check(files: &taaj::files::Files, secret: &Secret) -> i64 {
 /// checks their APIC ids too.
 fn resume(given: &Given, secret: &Secret) -> i64 {
     let files = &given.files;
+    match resume_or_why(given, secret) {
+        Ok(never) => match never {},
+        Err((status, why)) => {
+            if why.set_aside() {
+                set_aside(files);
+            }
+            status
+        }
+    }
+}
+
+/// An image that can never be resumed taken out of /var/hibernate
+/// (review of k220-k245-1): left there, it holds off every other user's
+/// hibernation ("holds ann's session") - their lid, power button and
+/// the batteries' critical level all fail to write an image - and the
+/// log-in goes on saying it is resumed at its owner's log-in. Kept as
+/// hibernate::FAILED, for its owner; an older one there is replaced.
+fn set_aside(files: &taaj::files::Files) {
+    let failed = hibernate::FAILED;
+    let _ = files.remove(failed);
+    match files.rename(FILE, failed) {
+        Ok(_) => println!("hibernate: /{FILE} can never be resumed: put aside as /{failed} - another session may hibernate now"),
+        Err(_) => match files.remove(FILE) {
+            Ok(_) => println!("hibernate: /{FILE} can never be resumed, and could not be put aside as /{failed}: removed"),
+            Err(_) => println!("hibernate: /{FILE} can never be resumed, and could neither be put aside nor removed"),
+        },
+    }
+}
+
+/// `resume`'s work: it comes back only when nothing was restored (a
+/// restore does not return), with the exit status and whether the image
+/// is ever to be tried again.
+fn resume_or_why(given: &Given, secret: &Secret) -> Result<core::convert::Infallible, (i64, NotResumed)> {
+    let files = &given.files;
     let Some(system) = given.system else {
         eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
-        return 2;
+        return Err((2, NotResumed::ForNow));
     };
-    let (header, key, first) = match open(files, secret) {
-        Ok(opened) => opened,
-        Err(status) => return status,
-    };
+    let (header, key, first) = open(files, secret)?;
     let Some(resume) = header.resume(&first, &key) else {
         println!("hibernate: /{FILE}: the kernel's words in its header fail their check");
-        return 1;
+        return Err((1, NotResumed::ForGood));
     };
     // The image's kernel goes on with the CPUs it had: said here, before
     // the pages are read, and before the image is put aside.
@@ -580,7 +614,7 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     if made_with != cpus {
         let plural = if made_with == 1 { "" } else { "s" };
         println!("hibernate: the image was made with {made_with} CPU{plural} and this boot runs {cpus} - it is resumed only with as many: nothing done");
-        return 1;
+        return Err((1, NotResumed::ForGood));
     }
     let words = kernel64_header_words() as u64;
     let count = header.count;
@@ -588,11 +622,11 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     let pages = index + count;
     let Ok(memory) = taaj::memory_create(pages * PAGE as u64) else {
         println!("hibernate: no room for the image's {} MiB in memory", pages * PAGE as u64 >> 20);
-        return 1;
+        return Err((1, NotResumed::ForNow));
     };
     let Ok(base) = taaj::memory_map(memory, true) else {
         println!("hibernate: the image's memory cannot be mapped");
-        return 1;
+        return Err((1, NotResumed::ForNow));
     };
     let w = base.cast::<u64>();
     let head = [SNAPSHOT_MAGIC, SNAPSHOT_VERSION, header.frames, count, index, PAGE as u64];
@@ -607,7 +641,7 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     let mut last = None;
     for i in 0..count {
         if !read_record(files, i, &mut record) {
-            return 1;
+            return Err((1, NotResumed::ForNow));
         }
         match hibernate::open_record(i, &header, &mut record, &key, last) {
             Ok(frame) => {
@@ -620,7 +654,7 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
             }
             Err(why) => {
                 println!("hibernate: /{FILE}: page {i} fails its check ({why:?}): nothing restored");
-                return 1;
+                return Err((1, NotResumed::ForGood));
             }
         }
     }
@@ -629,16 +663,21 @@ fn resume(given: &Given, secret: &Secret) -> i64 {
     // by the next boot), and back if the kernel says no.
     if files.rename(FILE, USED).is_err() {
         println!("hibernate: /{FILE} cannot be put aside: nothing restored");
-        return 1;
+        return Err((1, NotResumed::ForNow));
     }
     println!("hibernate: {count} pages opened and checked; /{FILE} put aside as /{USED}; restoring");
     let refused = taaj::hibernate_restore(system, memory);
     let _ = files.rename(USED, FILE);
     match refused {
-        Err(abi::Error::TimedOut) => println!("hibernate: the kernel did not restore the image: this boot's other CPUs did not all stop for it (or this program could not move to the first CPU). /{FILE} is back: try again"),
-        _ => println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, on a machine with other memory, or with other CPUs? /{FILE} is back"),
+        Err(abi::Error::TimedOut) => {
+            println!("hibernate: the kernel did not restore the image: this boot's other CPUs did not all stop for it (or this program could not move to the first CPU). /{FILE} is back: try again");
+            Err((1, NotResumed::ForNow))
+        }
+        _ => {
+            println!("hibernate: the kernel did not restore the image ({refused:?}) - made by another kernel, on a machine with other memory, or with other CPUs?");
+            Err((1, NotResumed::ForGood))
+        }
     }
-    1
 }
 
 /// After a resume (power-5): the devices were set up again by the boot
