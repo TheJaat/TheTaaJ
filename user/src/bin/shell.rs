@@ -136,7 +136,10 @@ const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// Ctrl+Z, sent alone by the terminal under ISIG as Ctrl+C is (K45).
 const CTRL_Z: &[u8] = b"\x1a";
-use abi::signal::{SIGCONT, SIGTSTP, SIGTTIN, SIGTTOU};
+/// Ctrl+\, sent alone by the terminal under ISIG (k45-tty-1: VQUIT) -
+/// or whichever key a program made VQUIT: SIGQUIT for the foreground job.
+const CTRL_BACKSLASH: &[u8] = b"\x1c";
+use abi::signal::{SIGCONT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
 
 /// The program images the shell's starts have read (images-1): a
 /// command typed again is not read again (taaj::images).
@@ -549,6 +552,32 @@ struct Job {
     /// `fg` and `bg` continue all of them through. None if no group
     /// could be made: then only its own programs are reached.
     group: Option<JobGroup>,
+}
+
+/// A signal key's signal (Ctrl+C's SIGINT, Ctrl+\'s SIGQUIT, Ctrl+Z's
+/// SIGTSTP - or whichever keys a program made them, k45-tty-1) to the
+/// foreground job: its running programs - never the shell, init or a
+/// background job. Through the job's group when it has one (k45-tty-1),
+/// as POSIX's terminal sends them to its foreground process group, so a
+/// program one of the job's programs started is reached too (`make`'s
+/// compiler, `sh -c`'s child) - as `kill`, `fg` and `bg` reach it since
+/// k45-2; else to the shell's own process handles. How many of the
+/// job's programs were running: 0 for no foreground job.
+fn signal_foreground(jobs: &[Job], signal: u64) -> usize {
+    let Some(job) = jobs.iter().find(|job| job.number == 0) else { return 0 };
+    let targets = lineedit::jobs::signal_targets(Some(job.codes.as_slice()));
+    if targets.is_empty() {
+        return 0;
+    }
+    // A group the kernel refuses to signal (none should be) falls back
+    // to the shell's own programs: the key must not reach nobody.
+    let through_group = job.group.as_ref().is_some_and(|group| taaj::job_terminal_signal(group.0, signal).is_ok());
+    if !through_group {
+        for &n in &targets {
+            let _ = taaj::signal_send(job.processes[n], signal);
+        }
+    }
+    targets.len()
 }
 
 /// A job's group handle, closed when the job is forgotten (k45-2): a
@@ -3608,12 +3637,7 @@ impl Shell {
                         // program may catch - to tidy up before it
                         // ends, or not to end. One that does not catch
                         // it ends as if killed (`kill` always kills).
-                        let foreground = jobs.iter().find(|job| job.number == 0);
-                        for n in lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice())) {
-                            if let Some(job) = foreground {
-                                let _ = taaj::signal_send(job.processes[n], abi::signal::SIGINT);
-                            }
-                        }
+                        signal_foreground(&jobs, abi::signal::SIGINT);
                     }
                     // Ctrl+Z (K45): SIGTSTP to the foreground job's
                     // running programs only - never the shell, init or a
@@ -3627,15 +3651,19 @@ impl Shell {
                     // job running: Ctrl+C still ends it.
                     Ok((n, _)) if &input[..n] == CTRL_Z => {
                         self.typed_ahead.borrow_mut().clear();
-                        let foreground = jobs.iter().find(|job| job.number == 0);
-                        let targets = lineedit::jobs::signal_targets(foreground.map(|job| job.codes.as_slice()));
-                        if let Some(job) = foreground {
-                            for &n in &targets {
-                                let _ = taaj::signal_send(job.processes[n], SIGTSTP);
-                            }
+                        let targets = signal_foreground(&jobs, SIGTSTP);
+                        if targets > 0 {
+                            println!("[shell] ctrl+z: SIGTSTP to {targets} program(s)");
                         }
-                        if !targets.is_empty() {
-                            println!("[shell] ctrl+z: SIGTSTP to {} program(s)", targets.len());
+                    }
+                    // Ctrl+\ (k45-tty-1, VQUIT): SIGQUIT to the foreground
+                    // job, as Ctrl+C's SIGINT - the line typed dropped by
+                    // the terminal, what was typed ahead here too.
+                    Ok((n, _)) if &input[..n] == CTRL_BACKSLASH => {
+                        self.typed_ahead.borrow_mut().clear();
+                        let targets = signal_foreground(&jobs, SIGQUIT);
+                        if targets > 0 {
+                            println!("[shell] ctrl+\\: SIGQUIT to {targets} program(s)");
                         }
                     }
                     Ok((n, _)) => {

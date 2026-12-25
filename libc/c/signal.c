@@ -61,6 +61,8 @@ int __taaj_signal_setup(uint64_t entry, uint64_t caught, uint64_t ignored, uint6
 int __taaj_signal_nocldstop(int on);
 int __taaj_signal_self(int signal);
 int __taaj_signal_child(int id, int signal);
+/* spawn.rs (k45-tty-1): a group of this program's children - 0, ESRCH or EINVAL. */
+int __taaj_signal_group(int group, int signal);
 int __taaj_signals_must_wait(void);
 void __taaj_signal_entry(void);
 /* signals.rs and threads.rs: this thread's slot below; refusing the
@@ -1835,12 +1837,34 @@ int kill(pid_t process, int signal)
     /* The process's: taken by any thread that does not block it. */
     if (process == 0 || process == getpid())
         return signal == 0 ? 0 : __taaj_signal_self(signal);
+    /* A process group of this program's children (k45-tty-1: started by
+     * posix_spawn with POSIX_SPAWN_SETPGROUP): every program in it. */
+    if (process < -1) {
+        int error = __taaj_signal_group(-process, signal);
+        if (error == 0)
+            return 0;
+        if (error != ESRCH) {
+            errno = error;
+            return -1;
+        }
+    }
     int error = __taaj_signal_child(process, signal);
     if (error) {
         errno = error;
         return -1;
     }
     return 0;
+}
+
+/* killpg(group, signal) (k45-tty-1): kill(-group, signal); 0 is the
+ * caller's own group, kill(0, ...). */
+int killpg(pid_t group, int signal)
+{
+    if (group < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(group == 0 ? 0 : -group, signal);
 }
 
 /* sigqueue-1: `signal` to `process` - this program, or a child it

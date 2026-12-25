@@ -177,6 +177,10 @@ sighandler_t signal(int signal, sighandler_t handler);
 int sigaction(int signal, const struct sigaction *action, struct sigaction *old);
 int raise(int signal);
 int kill(pid_t process, int signal);
+/* `signal` to every program of the process group `group` (k45-tty-1): a
+ * group of this program's children, started by posix_spawn with
+ * POSIX_SPAWN_SETPGROUP - kill(-group, signal). ESRCH for any other. */
+int killpg(pid_t group, int signal);
 /* `signal` to `process` (this one, or a child) with `value`: its handler
  * is told SI_QUEUE and the value. EAGAIN when a real-time signal has
  * too many waiting there already. */

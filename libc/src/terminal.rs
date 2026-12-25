@@ -136,6 +136,67 @@ pub extern "C" fn __taaj_tty_tostop() -> c_int {
     c_int::from(word & abi::job_terminal::TOSTOP != 0)
 }
 
+/// How this program's reads of the keyboard are timed (K45, k45-tty-1):
+/// termios's VMIN and VTIME as its tcsetattr last set them, in a raw
+/// mode - `READ_TIMED`'s bit 16 set, VMIN in bits 0-7, VTIME in 8-15 -
+/// or 0: canonical, or VMIN 1 and VTIME 0, a read as it always was (a
+/// key's bytes, when one comes). The program's own: it is its read that
+/// is timed, and a program it starts reads as the terminal is.
+static READ_TIMED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const TIMED: u32 = 1 << 16;
+
+/// VMIN and VTIME (in ticks: tenths of a second, ten ticks each) for a
+/// read of the keyboard, if this program's mode times its reads
+/// (descriptors.rs's `read_input`).
+pub(crate) fn read_timing() -> Option<(usize, u64)> {
+    let word = READ_TIMED.load(Ordering::Relaxed);
+    (word & TIMED != 0).then(|| ((word & 0xff) as usize, u64::from((word >> 8) & 0xff) * 10))
+}
+
+/// What `READ_TIMED` holds for `mode` and `chars` (the long MODE form's):
+/// abi::display::timed_read's answer.
+fn timing_word(mode: u8, chars: &[u8; abi::display::CHARS]) -> u32 {
+    match abi::display::timed_read(mode, chars) {
+        Some((min, time)) => TIMED | u32::from(min) | (u32::from(time) << 8),
+        None => 0,
+    }
+}
+
+/// tcsetattr (k45-tty-1): the terminal told the mode (abi::display's
+/// MODE_* bits) and termios's special characters - CHARS bytes at
+/// `chars`, in abi::display's CHAR_* order (VINTR, VQUIT, VERASE, VKILL,
+/// VEOF, VSUSP, VWERASE, VMIN, VTIME) - in MODE's long form; and this
+/// program's reads timed by VMIN and VTIME from then on. 0, or -1 and
+/// errno, as `__taaj_tty_mode`.
+///
+/// # Safety
+///
+/// `chars` points at abi::display::CHARS readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_tty_mode_chars(fd: c_int, mode: c_int, chars: *const u8) -> c_int {
+    if chars.is_null() {
+        return fail(EFAULT);
+    }
+    let mut kept = [0u8; abi::display::CHARS];
+    // SAFETY: the caller's promise.
+    kept.copy_from_slice(unsafe { core::slice::from_raw_parts(chars, abi::display::CHARS) });
+    if isatty(fd) == 0 {
+        return -1; // errno set by isatty
+    }
+    if settings_asked() < 0 {
+        return -1;
+    }
+    let Some(screen) = terminal() else { return fail(ENOTTY) };
+    let bits = (mode.max(0) & c_int::from(abi::display::MODE_DEFAULT)) as u8;
+    match taaj::send(screen, &abi::display::mode_message(bits, &kept), &[]) {
+        Ok(()) => {
+            READ_TIMED.store(timing_word(bits, &kept), Ordering::Relaxed);
+            0
+        }
+        Err(_) => fail(EIO),
+    }
+}
+
 /// `mode` < 0: 0 if `fd` is a terminal, -1 and errno (ENOTTY, EBADF) if
 /// not. Else: the terminal told to treat the keys so (abi::display's
 /// MODE_* bits: canonical 1, echo 2, signals 4) - 0, or -1 and errno.
@@ -157,7 +218,11 @@ pub extern "C" fn __taaj_tty_mode(fd: c_int, mode: c_int) -> c_int {
     let Some(screen) = terminal() else { return fail(ENOTTY) };
     let bits = (mode & c_int::from(abi::display::MODE_DEFAULT)) as u8;
     match taaj::send(screen, &[abi::display::MODE, bits], &[]) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // The short form: the default characters, VMIN 1, VTIME 0.
+            READ_TIMED.store(0, Ordering::Relaxed);
+            0
+        }
         Err(_) => fail(EIO),
     }
 }

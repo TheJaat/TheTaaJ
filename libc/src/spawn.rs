@@ -41,8 +41,11 @@
 //! to copy it; as 3 and up, the file itself.
 //!
 //! Attributes (`check_attributes`): those that ask what a new program
-//! is anyway are taken; a signal mask or a process group it cannot have
-//! is refused. The scheduling ones (POSIX_SPAWN_SETSCHEDULER and
+//! is anyway are taken; a signal mask it cannot have is refused.
+//! POSIX_SPAWN_SETPGROUP (`process_group`, k45-tty-1) starts it in a new
+//! group it leads (0) or in a sibling's (that sibling's number), which
+//! killpg and waitpid then name; any other group is refused. The
+//! scheduling ones (POSIX_SPAWN_SETSCHEDULER and
 //! POSIX_SPAWN_SETSCHEDPARAM, spawn-sched-1) are given before the
 //! program's first instruction: it is started stopped
 //! (abi::init::STOPPED), given its priority, then let go
@@ -60,7 +63,7 @@
 
 use crate::descriptors::with;
 use crate::descriptors::reason;
-use crate::errno::{E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM};
+use crate::errno::{E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM, ESRCH};
 
 // open's flags (fcntl.h), as descriptors.rs has them.
 const O_RDONLY: c_int = 0;
@@ -158,8 +161,8 @@ fn halves_of(set: u64) -> [c_int; 2] {
 /// from its file with every signal at its default and none blocked, as
 /// its own process group and session, as user and group 0. So
 /// SETSIGDEF, SETSID and RESETIDS ask what is so; SETSIGMASK only the
-/// empty mask, SETPGROUP only the child's own group (0); anything else
-/// cannot be done here. (The scheduling flags are `scheduling`'s.)
+/// empty mask; anything else cannot be done here. (The scheduling flags
+/// are `scheduling`'s, SETPGROUP `process_group`'s.)
 fn check_attributes(attributes: &Attributes) -> c_int {
     if attributes.flags & !KNOWN_FLAGS != 0 {
         return ENOSYS;
@@ -167,10 +170,120 @@ fn check_attributes(attributes: &Attributes) -> c_int {
     if attributes.flags & POSIX_SPAWN_SETSIGMASK != 0 && set_of(attributes.mask) != 0 {
         return ENOSYS;
     }
-    if attributes.flags & POSIX_SPAWN_SETPGROUP != 0 && attributes.group != 0 {
-        return EPERM;
-    }
     0
+}
+
+/// The process groups this program's children are in (K45, k45-tty-1):
+/// one entry for each child started with POSIX_SPAWN_SETPGROUP and not
+/// yet waited for - its number, its group's number (the leader's: its
+/// own for SETPGROUP 0, a sibling's for that sibling's group), and this
+/// program's handle to the group, with KILL (killpg's authority). A
+/// group is a kernel group of processes (K100's, the one the child is
+/// started in, as every child is in one): signalled through it
+/// (JOB_TERMINAL's SIGNAL), it reaches each of its members and every
+/// program they start, as POSIX's process group does.
+///
+/// No group is ever looked up by number in the kernel: a child's number
+/// is this program's own (from 2 up), and the group's handle is held
+/// here. So only a group of this program's own children can be joined -
+/// the "same session" POSIX asks for, by holding the group; any other
+/// number is EPERM (a group not in the caller's session, or none).
+/// Children started without SETPGROUP are in this program's group
+/// (POSIX's default) and lead none.
+struct Member {
+    child: c_int,
+    group_id: c_int,
+    group: Handle,
+}
+
+static GROUPS: taaj::sync::Mutex<Vec<Member>> = taaj::sync::Mutex::new(Vec::new());
+
+/// The group handle to start a child in for POSIX_SPAWN_SETPGROUP `id`,
+/// and the group's number: Ok(None) for no group of its own - no flag,
+/// or the caller's own group (`getpgrp`, which every child starts in);
+/// a new group for 0, the child its leader; a copy of the group `id`
+/// names for a group of this program's children (one that still has a
+/// member not waited for); EPERM for any other.
+fn process_group(attributes: Option<&Attributes>) -> Result<Option<(Option<c_int>, Handle)>, c_int> {
+    let Some(attributes) = attributes.filter(|a| a.flags & POSIX_SPAWN_SETPGROUP != 0) else { return Ok(None) };
+    match attributes.group {
+        group if group < 0 => Err(EINVAL),
+        0 => taaj::sched_group_create(None).map(|group| Some((None, group))).map_err(|_| EAGAIN),
+        group => {
+            let members = GROUPS.lock();
+            match members.iter().find(|member| member.group_id == group) {
+                Some(member) => {
+                    let rights = abi::rights::DUPLICATE | abi::rights::TRANSFER | abi::rights::KILL;
+                    taaj::duplicate(member.group, rights).map(|copy| Some((Some(group), copy))).map_err(|_| EAGAIN)
+                }
+                None if group == crate::system::getpgrp() => Ok(None),
+                None => Err(EPERM),
+            }
+        }
+    }
+}
+
+/// A child waited for (waitpid, waitid): its place in a group, if it had
+/// one, let go - the group lives on while another member does.
+fn forget_member(child: c_int) {
+    let gone: Vec<Handle> = {
+        let mut members = GROUPS.lock();
+        let gone = members.iter().filter(|member| member.child == child).map(|member| member.group).collect();
+        members.retain(|member| member.child != child);
+        gone
+    };
+    for handle in gone {
+        let _ = taaj::close(handle);
+    }
+}
+
+/// The process group of this program's child `child`, if it was started
+/// in one (getpgid, k45-tty-1).
+pub(crate) fn group_of(child: c_int) -> Option<c_int> {
+    GROUPS.lock().iter().find(|member| member.child == child).map(|member| member.group_id)
+}
+
+/// Which children waitpid(-`group`) waits for (k45-tty-1): the members
+/// of a group of this program's children not yet waited for; for the
+/// caller's own group (`getpgrp`), every child started in no group of
+/// its own (POSIX's children are in their parent's group); for any other
+/// number, none - ECHILD.
+fn in_group(group: c_int, child: c_int) -> bool {
+    let members = GROUPS.lock();
+    match members.iter().find(|member| member.child == child) {
+        Some(member) => member.group_id == group,
+        None => group == crate::system::getpgrp(),
+    }
+}
+
+/// killpg(group, signal) and kill(-group, signal) for a group of this
+/// program's children (k45-tty-1): 0 - the signal sent to every program
+/// in the group, through the kernel's group (JOB_TERMINAL's SIGNAL), or
+/// for signal 0 only found - or ESRCH if `group` is no such group,
+/// EINVAL for a signal there is not.
+#[no_mangle]
+pub extern "C" fn __taaj_signal_group(group: c_int, signal: c_int) -> c_int {
+    if !(0..=abi::signal::MAX as c_int).contains(&signal) {
+        return EINVAL;
+    }
+    let handle = {
+        let members = GROUPS.lock();
+        let Some(member) = members.iter().find(|member| member.group_id == group) else { return ESRCH };
+        if signal == 0 {
+            return 0;
+        }
+        // A copy, so the lock is not held over the call.
+        match taaj::duplicate(member.group, abi::rights::KILL) {
+            Ok(copy) => copy,
+            Err(_) => return EAGAIN,
+        }
+    };
+    let sent = taaj::job_terminal_signal(handle, signal as u64);
+    let _ = taaj::close(handle);
+    match sent {
+        Ok(()) => 0,
+        Err(_) => ESRCH,
+    }
 }
 
 /// The level the new program must be given before it runs, from the
@@ -674,7 +787,30 @@ unsafe fn spawn(
     }
     // SAFETY: the caller's promise: null, or strings ending in null.
     let environment = unsafe { environment_of(envp) };
-    match run(&path, &words, actions, command, &environment, level) {
+    // POSIX_SPAWN_SETPGROUP (k45-tty-1): the group to start it in, kept
+    // here for killpg - a new one it leads, or a sibling's.
+    let group = match process_group(attributes) {
+        Ok(group) => group,
+        Err(refused) => return refused,
+    };
+    let started = run(&path, &words, actions, command, &environment, level, group.map(|(_, handle)| handle));
+    match (started, group) {
+        (Ok(id), Some((leader, handle))) => {
+            GROUPS.lock().push(Member { child: id, group_id: leader.unwrap_or(id), group: handle });
+            // Another thread may have waited for it already - between
+            // `adopt` and the line above - and found no entry to forget:
+            // forgotten here then. (A waiter takes it off CHILDREN before
+            // it forgets, so one of the two always sees the other.)
+            if !children(|list| list.iter().any(|&(other, _)| other == id)) {
+                forget_member(id);
+            }
+        }
+        (Err(_), Some((_, handle))) => {
+            let _ = taaj::close(handle);
+        }
+        _ => {}
+    }
+    match started {
         Ok(id) => {
             if !pid.is_null() {
                 // SAFETY: the caller's promise.
@@ -688,11 +824,13 @@ unsafe fn spawn(
 
 /// Starts the program `path` with `words` (argv, its name first) and
 /// the file actions done: its number, for waitpid, or an error number.
-/// (posix_spawn, and system and popen, which build their own actions.)
+/// (posix_spawn; system and popen start theirs through `start`.)
 /// `level`: the priority (and FIFO flag) it gets before its first
 /// instruction (`give_scheduling`), or None for the kernel's own:
 /// DEFAULT, or its starter's nice (K190).
-pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>) -> Result<c_int, c_int> {
+/// `group`: the process group to start it in (posix_spawn's SETPGROUP,
+/// k45-tty-1), or None for a group of its own beside this program.
+fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8], level: Option<crate::sched::Level>, group: Option<Handle>) -> Result<c_int, c_int> {
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
     // The last Root action, if any: the new program's tree.
     let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
@@ -707,7 +845,7 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
         return Err(ENOSYS);
     }
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false, level)?;
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir, false, level, group)?;
     Ok(adopt(process))
 }
 
@@ -1204,6 +1342,7 @@ fn start(
     chdir: &[String],
     exec: bool,
     level: Option<crate::sched::Level>,
+    group: Option<Handle>,
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
@@ -1295,7 +1434,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some());
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), group);
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1634,6 +1773,7 @@ fn ask_init(
     root: Option<&taaj::files::File>,
     exec: bool,
     stopped: bool,
+    group: Option<Handle>,
 ) -> Result<Handle, c_int> {
     use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1728,7 +1868,21 @@ fn ask_init(
     // the last it passes on. Sent, it is the child's (the send moves it);
     // not sent, `close_given` closes it with the rest. Without one - no
     // group could be made - init puts the program among the sessions.
-    if let Some(group) = (!exec).then(|| taaj::sched_group_create(None).ok()).flatten() {
+    //
+    // Or the group the caller names (posix_spawn's SETPGROUP, k45-tty-1):
+    // a copy of it, without KILL - the caller keeps its own, the one it
+    // signals the group by (killpg).
+    let group = match group {
+        Some(group) => match taaj::duplicate(group, abi::rights::DUPLICATE | abi::rights::TRANSFER) {
+            Ok(copy) => Some(copy),
+            Err(_) => {
+                close_given(&given);
+                return Err(EAGAIN);
+            }
+        },
+        None => (!exec).then(|| taaj::sched_group_create(None).ok()).flatten(),
+    };
+    if let Some(group) = group {
         given.push(group);
         flags |= abi::startup::GROUP as u16;
     }
@@ -1972,7 +2126,7 @@ impl abi::exec::Steps for Exec<'_> {
     fn prepare(&mut self, given: Standard) -> Result<Handle, c_int> {
         // `start` sends `given` with the request, or closes it.
         let name = self.words.first().map_or(self.path, String::as_str);
-        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true, None)
+        start(self.path, name, self.words.get(1..).unwrap_or(&[]), self.command, given, self.environment, None, &[], true, None, None)
     }
 
     fn exec(&mut self, prepared: Handle) -> c_int {
@@ -2112,8 +2266,10 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 }
 
 /// `waitpid(process, status, options)`: waits for the child `process`
-/// to end (or any, for -1, 0 or any other number below 1 - there are no
-/// process groups), says how in `*status`, and returns its number. With
+/// to end (or any, for -1 and 0; for -N, one in process group N -
+/// k45-tty-1: a group posix_spawn's SETPGROUP made, or this program's
+/// own, which holds every child started in no other), says how in
+/// `*status`, and returns its number. With
 /// WUNTRACED (2), a child stopped by a signal is reported too, and with
 /// WCONTINUED (8) one continued (K45); either stays a child, to be
 /// waited for again. With WNOHANG (1), 0 if none has ended and none
@@ -2124,8 +2280,17 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 /// `status` must be null or valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int {
-    let waiting: Vec<(c_int, Handle)> =
-        children(|list| list.iter().copied().filter(|&(id, _)| process < 1 || id == process).collect());
+    // -pgid (k45-tty-1): the children in that group (`in_group`). -1,
+    // and 0, any child, as before.
+    let listed: Vec<(c_int, Handle)> = children(|list| list.clone());
+    let waiting: Vec<(c_int, Handle)> = listed
+        .into_iter()
+        .filter(|&(id, _)| match process {
+            -1 | 0 => true,
+            group if group < -1 => group.checked_neg().is_some_and(|group| in_group(group, id)),
+            _ => id == process,
+        })
+        .collect();
     if waiting.is_empty() {
         return crate::descriptors::fail(ECHILD);
     }
@@ -2139,6 +2304,7 @@ pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_
     if let Change::Ended(_) = change {
         children(|list| list.retain(|&(other, _)| other != id));
         let _ = taaj::close(handle);
+        forget_member(id);
     }
     if !status.is_null() {
         // SAFETY: the caller's promise.
@@ -2226,6 +2392,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
         if options & WNOWAIT == 0 {
             children(|list| list.retain(|&(other, _)| other != child));
             let _ = taaj::close(handle);
+            forget_member(child);
         }
     }
     info.si_signo = abi::signal::SIGCHLD as c_int;
@@ -2518,7 +2685,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 // The caller's policy and priority, inherited (k45-k253-1),
                 // as posix_spawn's with no attributes.
                 let level = crate::sched::spawn_level(false, false, 0, 0).unwrap_or(None);
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, level).inspect_err(|&code| {
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[], false, level, None).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

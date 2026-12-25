@@ -442,6 +442,72 @@ impl Input {
         }
     }
 
+    /// POSIX's read in a terminal's non-canonical mode (K45, k45-tty-1):
+    /// up to `out.len()` bytes, timed by termios's VMIN (`min`) and VTIME
+    /// (`time`, in ticks - VTIME's tenths of a second times 10):
+    ///
+    ///   - min 0, time 0: what is there now, perhaps nothing - no wait;
+    ///   - min 0, time T: what comes before T from the start of the read,
+    ///     returned at its first byte; 0 if nothing came;
+    ///   - min M, time 0: at least M bytes (or `out`'s size), however
+    ///     long that takes;
+    ///   - min M, time T: waits for the first byte, then returns at M, or
+    ///     when T passes with no byte after the last one.
+    ///
+    /// 0 is also the end, as `read`'s. The terminal sends each key as it
+    /// comes in a raw mode, and the keyboard is asked once (WANT) as
+    /// `read` asks: an asking left over from a read that timed out
+    /// brings the next key in for the next read.
+    pub fn read_for(&mut self, out: &mut [u8], min: usize, time: u64) -> usize {
+        let started = ticks();
+        let mut last = started;
+        let mut got = 0;
+        loop {
+            if self.taken < self.held.len() && got < out.len() {
+                let n = (out.len() - got).min(self.held.len() - self.taken);
+                out[got..got + n].copy_from_slice(&self.held[self.taken..self.taken + n]);
+                self.taken += n;
+                got += n;
+                last = ticks();
+            }
+            if input::discipline::timed_read_done(min, got, out.len()) {
+                return got;
+            }
+            // None: wait for ever. Some(0): only what is there now.
+            let deadline = input::discipline::timed_read_deadline(min, time, got, started, last);
+            let Some(channel) = self.channel else { return got };
+            if self.keyboard && !self.asked {
+                if send(channel, &[abi::stream::WANT], &[]).is_err() {
+                    self.channel = None;
+                    return got;
+                }
+                self.asked = true;
+            }
+            let mut message = message_buffer::MessageBuffer::uncleared();
+            let received = match deadline {
+                None => receive(channel, &mut message[..], &mut []),
+                Some(deadline) => match object_wait_until(&[channel], deadline) {
+                    Ok(Some(_)) => receive(channel, &mut message[..], &mut []),
+                    Ok(None) => return got, // the time is up
+                    Err(error) => Err(error),
+                },
+            };
+            match received {
+                Ok((length, _)) if length >= 1 && message[0] == abi::stream::DATA => {
+                    self.asked = false;
+                    self.held.clear();
+                    self.held.extend_from_slice(&message[1..length]);
+                    self.taken = 0;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.channel = None;
+                    return got;
+                }
+            }
+        }
+    }
+
     /// Whether a read would not wait, finding out without waiting:
     /// `(bytes, ended)` - bytes held or come in, or the end reached.
     /// Messages already there are taken in. A keyboard is asked for its

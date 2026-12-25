@@ -549,10 +549,11 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
 }
 
 /// `getpgid(process)`: the process group a process is in - its own, as
-/// for getsid.
+/// for getsid; for a child started by posix_spawn with
+/// POSIX_SPAWN_SETPGROUP, the group it was started in (k45-tty-1).
 #[no_mangle]
 pub extern "C" fn getpgid(process: c_int) -> c_int {
-    getsid(process)
+    crate::spawn::group_of(process).unwrap_or_else(|| getsid(process))
 }
 
 /// `getpgrp()`: the caller's process group: itself.

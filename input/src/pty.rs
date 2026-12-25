@@ -20,11 +20,11 @@
 //!     the echo goes back to the client, the pieces to the shell. F11
 //!     and F12, the serial driver's own crash tests, are only keys here:
 //!     passed on as the bytes they came as (`serial::function_key`).
-//!     Ctrl+C and Ctrl+Z, under MODE_SIGNALS, are sent alone ("\x03",
-//!     "\x1a"), as `term` and `serial` send them: the shell turns them
-//!     into SIGINT and SIGTSTP for the foreground job. Ctrl+\ is a key
-//!     like any other control key, as there (no SIGQUIT is sent by
-//!     anyone yet).
+//!     Ctrl+C, Ctrl+\ and Ctrl+Z, under MODE_SIGNALS, are sent alone
+//!     ("\x03", "\x1c", "\x1a"), as `term` and `serial` send them: the
+//!     shell turns them into SIGINT, SIGQUIT and SIGTSTP for the
+//!     foreground job - or whichever keys a C program's tcsetattr made
+//!     them (k45-tty-1: the MODE message's long form).
 //!   - **The screen's messages to bytes for the client** (`screen`):
 //!       - TEXT: its bytes, each "\n" written as "\r\n" - termios's
 //!         ONLCR, Linux's default, which a client in raw mode expects
@@ -416,9 +416,11 @@ impl Pty {
                 let output = &mut self.output;
                 serial::form_feeds_cleared(text, &mut |piece: &[u8]| output.text(piece));
             }
-            [display::MODE, mode] => {
+            // Either form (k45-tty-1: the long one carries the special
+            // characters).
+            [display::MODE, ..] if display::mode_of_message(message).is_some() => {
                 let Pty { discipline, pieces, .. } = self;
-                discipline.set_mode(*mode, &mut |piece: &[u8]| pieces.push_back(piece.to_vec()));
+                discipline.mode_message(message, &mut |piece: &[u8]| pieces.push_back(piece.to_vec()));
                 self.tell_pastes();
             }
             [display::READ] => {
@@ -675,14 +677,20 @@ mod tests {
         assert_eq!(pty.input(b"x\x1a"), 2);
         assert_eq!(pieces(&mut pty), [b"\x1a".to_vec()]);
         assert_eq!(out(&mut pty), b"ls\r\n^Z\r\n");
-        // Ctrl+\ is a key like other control keys (no SIGQUIT here):
-        // nothing in the canonical mode, the key itself in a raw one.
+        // Ctrl+\ is VQUIT since k45-tty-1: sent alone, as the shell's
+        // word for SIGQUIT, in either mode with signals; without them a
+        // key, marked so that the shell does not take it for the word.
         read(&mut pty);
         let (_, sent) = typed(&mut pty, b"\x1c");
-        assert!(sent.is_empty());
+        assert_eq!(sent, [b"\x1c".to_vec()]);
         mode(&mut pty, PROMPT);
+        read(&mut pty);
         let (_, sent) = typed(&mut pty, b"\x1c");
         assert_eq!(sent, [b"\x1c".to_vec()]);
+        mode(&mut pty, 0);
+        read(&mut pty);
+        let (_, sent) = typed(&mut pty, b"\x1c");
+        assert_eq!(sent, [b"\0key\0\x1c".to_vec()]);
     }
 
     #[test]

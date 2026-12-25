@@ -2301,10 +2301,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             spoken.shown(bytes, taaj::ticks());
                         }
                     }
-                    // How the keys are to be treated (K?-line-discipline).
-                    // Half a line typed is sent if the new mode is raw.
-                    [abi::display::MODE, mode] => {
-                        discipline.set_mode(*mode, &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
+                    // How the keys are to be treated (K?-line-discipline),
+                    // and since k45-tty-1 which keys do what (the long
+                    // form, a C program's tcsetattr). Half a line typed is
+                    // sent if the new mode is raw.
+                    [abi::display::MODE, ..] if abi::display::mode_of_message(message).is_some() => {
+                        discipline.mode_message(message, &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                     }
                     // The shell waits for the next piece: the keys kept
                     // meanwhile are taken, and shown, now.

@@ -176,7 +176,15 @@ pub(crate) struct State {
 static INPUT: Mutex<Option<taaj::Input>> = Mutex::new(None);
 
 fn read_input(out: &mut [u8]) -> usize {
-    INPUT.lock().get_or_insert_with(taaj::input).read(out)
+    let mut input = INPUT.lock();
+    let input = input.get_or_insert_with(taaj::input);
+    // The keyboard in a raw mode this program set with VMIN and VTIME
+    // (K45, k45-tty-1): POSIX's timed read. A file or a pipe as standard
+    // input is never timed, as on Linux.
+    match crate::terminal::read_timing().filter(|_| taaj::input_is_keyboard()) {
+        Some((min, time)) => input.read_for(out, min, time),
+        None => input.read(out),
+    }
 }
 
 /// Whether reading standard input would not wait - `(bytes, ended)` -

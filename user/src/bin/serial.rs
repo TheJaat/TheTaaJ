@@ -337,9 +337,10 @@ fn main() -> i64 {
             }
             Ok(Some(1)) => match receive(text, &mut message) {
                 Ok((n, _)) if n >= 1 && message[0] == abi::display::TEXT => show(&message[1..n]),
-                // How the keys are to be treated (K?-line-discipline).
-                Ok((2, _)) if message[0] == abi::display::MODE => {
-                    discipline.set_mode(message[1], &mut |piece: &[u8]| unsent.send(piece, &mut send));
+                // How the keys are to be treated (K?-line-discipline), and
+                // since k45-tty-1 which keys do what (the long form).
+                Ok((n, _)) if abi::display::mode_of_message(&message[..n]).is_some() => {
+                    discipline.mode_message(&message[..n], &mut |piece: &[u8]| unsent.send(piece, &mut send));
                 }
                 // The shell waits for the next piece: the keys kept
                 // meanwhile are taken, and shown, now.

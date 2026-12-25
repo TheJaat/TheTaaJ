@@ -3,13 +3,19 @@
  * or as a key - and its size, through sys/ioctl.h's TIOCGWINSZ.
  *
  * What TheTaaJ's terminals have (K?-line-discipline, abi::display::MODE)
- * is three switches: ICANON, ECHO and ISIG in c_lflag. tcsetattr sends
- * them to the terminal; the other flags and c_cc are kept as given, and
- * tcgetattr gives them back - a program that saves the terminal's state
- * and puts it back finds it as it was - but they change nothing: Enter
- * is always "\n", output always goes as it is written, the special keys
- * are always Ctrl+C, Ctrl+D, Backspace and Ctrl+U. VMIN and VTIME too:
- * a read in the raw mode waits for a key and gives what one key made.
+ * is three switches - ICANON, ECHO and ISIG in c_lflag - and since
+ * k45-tty-1 the special characters: VINTR, VQUIT and VSUSP (SIGINT,
+ * SIGQUIT and SIGTSTP for the foreground job, under ISIG), VERASE,
+ * VKILL, VWERASE and VEOF (under ICANON; the Backspace key's two codes,
+ * BS and DEL, are one key for VERASE), each turned off by
+ * _POSIX_VDISABLE (unistd.h); and VMIN and VTIME, POSIX's four cases,
+ * for a read of the keyboard without ICANON. tcsetattr sends them all
+ * to the terminal; the other flags and c_cc's other characters are kept
+ * as given, and tcgetattr gives them back - a program that saves the
+ * terminal's state and puts it back finds it as it was - but they
+ * change nothing: Enter is always "\n", output always goes as it is
+ * written; VSTART/VSTOP, VLNEXT, VREPRINT, VDISCARD and VEOL are no
+ * keys here.
  *
  * Which descriptors are a terminal: isatty's - standard input when it
  * is the keyboard, standard output when it is the screen, and standard
@@ -42,6 +48,14 @@ struct termios {
     speed_t c_ispeed;
     speed_t c_ospeed;
 };
+
+/* The c_cc value that turns a key off (k45-tty-1): '\0', Linux's and
+ * glibc's, and what pathconf(_PC_VDISABLE) answers. POSIX puts it in
+ * unistd.h, which small-libc-clock-1 does - the same spelling, so the
+ * two definitions agree wherever both are seen. */
+#ifndef _POSIX_VDISABLE
+#define _POSIX_VDISABLE '\0'
+#endif
 
 /* c_cc */
 #define VINTR    0

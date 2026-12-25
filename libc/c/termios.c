@@ -1,6 +1,7 @@
 /* termios.c - tcgetattr, tcsetattr and the rest of termios.h (J85),
  * on the two things the terminal does (libc/src/terminal.rs): its mode
- * - three switches, canonical, echo and signals - and its size. */
+ * - three switches, canonical, echo and signals, and since k45-tty-1
+ * the special characters of c_cc - and its size. */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 
 /* libc/src/terminal.rs. The mode's bits are abi::display::MODE_*. */
 int __taaj_tty_mode(int fd, int mode);
+int __taaj_tty_mode_chars(int fd, int mode, const unsigned char *chars);
 int __taaj_tty_size(int fd, unsigned short *rows, unsigned short *columns);
 int __taaj_tty_tostop(void);
 int __taaj_tty_change(int fd);
@@ -18,6 +20,10 @@ int __taaj_tty_background(void);
 #define MODE_CANONICAL 1
 #define MODE_ECHO 2
 #define MODE_SIGNALS 4
+
+/* abi::display::CHARS: the special characters MODE's long form carries,
+ * in its order (CHAR_INTR, CHAR_QUIT, ...). */
+#define MODE_CHARS 9
 
 /* What the program last set (or the terminal as a program finds it, its
  * shell's: canonical, echo, signals), kept whole: what tcgetattr gives
@@ -95,7 +101,15 @@ int tcsetattr(int fd, int when, const struct termios *t)
     /* TCSADRAIN, TCSAFLUSH: what was written has gone to the terminal
      * already (a write returns once it is sent), and what is typed but
      * not read is the terminal's to keep - it is not dropped. */
-    if (__taaj_tty_mode(fd, mode_of(t)) < 0)
+    /* The special characters go with the mode (K45, k45-tty-1): the
+     * terminal honours VINTR, VQUIT and VSUSP under ISIG, VERASE, VKILL,
+     * VWERASE and VEOF under ICANON, a character set to _POSIX_VDISABLE
+     * is off; libc's read is timed by VMIN and VTIME without ICANON. */
+    unsigned char chars[MODE_CHARS] = {
+        t->c_cc[VINTR], t->c_cc[VQUIT], t->c_cc[VERASE], t->c_cc[VKILL], t->c_cc[VEOF],
+        t->c_cc[VSUSP], t->c_cc[VWERASE], t->c_cc[VMIN], t->c_cc[VTIME],
+    };
+    if (__taaj_tty_mode_chars(fd, mode_of(t), chars) < 0)
         return -1;
     kept = *t;
     kept_set = 1;

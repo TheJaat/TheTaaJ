@@ -48,6 +48,18 @@
 //! does not, so keys typed early show after its reader's greeting
 //! (`not_asked`, term-first-keys).
 //!
+//! The keys named above are the default special characters (termios's
+//! `c_cc`). Since k45-tty-1 they are whichever keys the mode's long form
+//! says (abi::display::MODE, a C program's tcsetattr): VINTR, VQUIT and
+//! VSUSP under signals - each sent as the shell's word for its signal,
+//! "\x03", "\x1c" or "\x1a", and echoed as the key typed ("^X");
+//! VERASE, VKILL, VWERASE and VEOF in the canonical mode (VEOF's end of
+//! the input sent as "\x04"); and one set to DISABLED (`_POSIX_VDISABLE`)
+//! is no key's. In a raw mode every key that alone would be one of the
+//! shell's words is sent marked (LITERAL) - Ctrl+\ and Ctrl+Z too, not
+//! only Ctrl+C and Ctrl+D. VMIN and VTIME are kept, for the reader to
+//! time its reads by (libc): each key is still sent as it comes.
+//!
 //! What is shown and what is sent are the caller's to do (`echo` and
 //! `send`): pure logic, so it is tested on the host.
 
@@ -81,13 +93,8 @@ pub const PASTE_END_CUT: &[u8] = b"\x1b[202~";
 /// it for (abi::stream::LITERAL): Ctrl+C and Ctrl+D in a raw mode.
 pub use abi::stream::LITERAL;
 
-const CTRL_C: u8 = 0x03;
-const CTRL_D: u8 = 0x04;
-/// Ctrl+Z (K45): under SIGNALS sent alone, as Ctrl+C - the shell turns
-/// it into SIGTSTP for the job in the foreground (ISIG's VSUSP).
-const CTRL_Z: u8 = 0x1A;
-const CTRL_U: u8 = 0x15;
-const CTRL_W: u8 = 0x17;
+// The keys that were fixed before k45-tty-1 - Ctrl+C, Ctrl+D, Ctrl+Z,
+// Ctrl+U, Ctrl+W - are abi::display::CHARS_DEFAULT's now.
 const ESC: u8 = 0x1B;
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7F;
@@ -98,10 +105,17 @@ const DELETE: u8 = 0x7F;
 /// serial port's) does.
 pub const KEPT_MAX: usize = 4096;
 
+/// termios's special characters (K45, k45-tty-1): abi::display's
+/// CHAR_* indices, CHARS_DEFAULT at first. DISABLED is no key's.
+pub use abi::display::{CHARS, CHARS_DEFAULT, CHAR_EOF, CHAR_ERASE, CHAR_INTR, CHAR_KILL, CHAR_MIN, CHAR_QUIT, CHAR_SUSP, CHAR_TIME, CHAR_WERASE, DISABLED};
+
 /// One terminal's mode, the line being typed in it, and the keys typed
 /// while nobody waited.
 pub struct Discipline {
     mode: u8,
+    /// The special characters (k45-tty-1): until then the keys were
+    /// fixed - Ctrl+C, Ctrl+Z, Ctrl+D, BS/DEL, Ctrl+U, Ctrl+W.
+    chars: [u8; CHARS],
     line: [u8; PIECE_MAX],
     length: usize,
     /// The reader waits for a piece: keys are taken as they come.
@@ -112,6 +126,41 @@ pub struct Discipline {
     dropped: u64,
 }
 
+/// POSIX's non-canonical read (K45, k45-tty-1), for the reader that
+/// times it (taaj's `Input::read_for`, libc's read): whether a read that
+/// has `got` of `size` bytes is done, by VMIN (`min`) - at its first
+/// byte with VMIN 0, at VMIN bytes (or `size`) otherwise.
+pub fn timed_read_done(min: usize, got: usize, size: usize) -> bool {
+    got >= size || if min == 0 { got > 0 } else { got >= min }
+}
+
+/// When such a read stops waiting for its next byte: None for never
+/// (VMIN bytes are waited for), Some(0) for at once (VMIN 0 and VTIME
+/// 0: only what is there), else the tick - VTIME (`time`, in ticks)
+/// from the read's start (`started`) with VMIN 0, or from the last byte
+/// (`last`) once one came with VMIN above 0 (POSIX's byte timer, which
+/// starts at the first byte).
+pub fn timed_read_deadline(min: usize, time: u64, got: usize, started: u64, last: u64) -> Option<u64> {
+    match (min, time) {
+        (0, 0) => Some(0),
+        (0, time) => Some(started.saturating_add(time)),
+        (_, 0) => None,
+        (_, _) if got == 0 => None,
+        (_, time) => Some(last.saturating_add(time)),
+    }
+}
+
+/// How a key is echoed when it does its job (k45-tty-1): a control
+/// code as ^ and its letter ("^C"), DEL as "^?", anything else itself -
+/// Linux's ECHOCTL. The bytes and how many.
+fn caret(byte: u8) -> ([u8; 2], usize) {
+    match byte {
+        0..=0x1F => ([b'^', byte + 0x40], 2),
+        DELETE => ([b'^', b'?'], 2),
+        _ => ([byte, 0], 1),
+    }
+}
+
 impl Default for Discipline {
     fn default() -> Self {
         Self::new()
@@ -120,7 +169,7 @@ impl Default for Discipline {
 
 impl Discipline {
     pub const fn new() -> Self {
-        Discipline { mode: DEFAULT, line: [0; PIECE_MAX], length: 0, waited: true, kept: [0; KEPT_MAX], kept_length: 0, dropped: 0 }
+        Discipline { mode: DEFAULT, chars: CHARS_DEFAULT, line: [0; PIECE_MAX], length: 0, waited: true, kept: [0; KEPT_MAX], kept_length: 0, dropped: 0 }
     }
 
     /// A terminal whose reader is new and has not asked yet: keys typed
@@ -184,32 +233,100 @@ impl Discipline {
         self.mode & PASTE != 0 && self.mode & CANONICAL == 0
     }
 
-    /// A new mode (bits other than DEFAULT's and PASTE ignored). Leaving
-    /// the canonical mode with half a line typed sends that half: the
-    /// keys are the reader's now, and they were typed.
+    /// A new mode (bits other than DEFAULT's and PASTE ignored), with the
+    /// special characters as they were at first (abi::display::MODE's
+    /// short form). Leaving the canonical mode with half a line typed
+    /// sends that half: the keys are the reader's now, and they were
+    /// typed.
     pub fn set_mode(&mut self, mode: u8, send: &mut impl FnMut(&[u8])) {
+        self.set_mode_and_chars(mode, CHARS_DEFAULT, send);
+    }
+
+    /// A new mode and new special characters (abi::display::MODE's long
+    /// form, k45-tty-1: a C program's tcsetattr).
+    pub fn set_mode_and_chars(&mut self, mode: u8, chars: [u8; CHARS], send: &mut impl FnMut(&[u8])) {
         let mode = mode & (DEFAULT | PASTE);
         if self.mode & CANONICAL != 0 && mode & CANONICAL == 0 && self.length > 0 {
             send(&self.line[..self.length]);
             self.length = 0;
         }
         self.mode = mode;
+        self.chars = chars;
+    }
+
+    /// A MODE message of either form (abi::display::mode_of_message):
+    /// false, and nothing changed, if it is not one.
+    pub fn mode_message(&mut self, message: &[u8], send: &mut impl FnMut(&[u8])) -> bool {
+        match abi::display::mode_of_message(message) {
+            Some((mode, chars)) => {
+                self.set_mode_and_chars(mode, chars, send);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The special characters as set.
+    pub fn chars(&self) -> [u8; CHARS] {
+        self.chars
+    }
+
+    /// Whether `key` is the special character at `index`: a one-byte key
+    /// equal to it, never a DISABLED one. The Backspace key's two codes,
+    /// BS and DEL, are one key for VERASE: keyboards and serial lines
+    /// send either for it (and both erased before k45-tty-1).
+    fn is_char(&self, key: &[u8], index: usize) -> bool {
+        let wanted = self.chars[index];
+        let [byte] = *key else { return false };
+        if wanted == DISABLED {
+            return false;
+        }
+        byte == wanted || (index == CHAR_ERASE && matches!(wanted, BACKSPACE | DELETE) && matches!(byte, BACKSPACE | DELETE))
+    }
+
+    /// The shell's word for a signal key under SIGNALS (abi::stream's
+    /// INTERRUPT, QUIT, SUSPEND), if `key` is one.
+    fn signal_word(&self, key: &[u8]) -> Option<u8> {
+        if self.mode & SIGNALS == 0 {
+            return None;
+        }
+        if self.is_char(key, CHAR_INTR) {
+            Some(abi::stream::INTERRUPT)
+        } else if self.is_char(key, CHAR_QUIT) {
+            Some(abi::stream::QUIT)
+        } else if self.is_char(key, CHAR_SUSP) {
+            Some(abi::stream::SUSPEND)
+        } else {
+            None
+        }
     }
 
     /// One key's bytes, as the keyboard made them: a character (UTF-8),
     /// a control code, or an escape sequence. `echo` is given what to
     /// show, `send` what goes to the reader.
     pub fn key(&mut self, key: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
-        if self.mode & SIGNALS != 0 && (key == [CTRL_C] || key == [CTRL_Z]) {
+        self.key_as(key, true, echo, send);
+    }
+
+    /// `key`, or a pasted character (`signals` false): a paste never
+    /// sends a signal - its control codes are dropped before they get
+    /// here, and since k45-tty-1 a special character can be printable
+    /// (VINTR as 'q'), which a paste must not turn into SIGINT either.
+    fn key_as(&mut self, key: &[u8], signals: bool, echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        if let Some(word) = self.signal_word(key).filter(|_| signals) {
             // At once, waited for or not; what was typed before it was
             // for what it stops. Ctrl+Z the same (K45): POSIX's VSUSP
-            // drops the line as VINTR does.
+            // drops the line as VINTR does, and VQUIT too (k45-tty-1).
+            // The key is whichever the characters say; what is sent is
+            // the shell's word for its signal.
             self.kept_length = 0;
             self.length = 0;
             if self.mode & ECHO != 0 {
-                echo(if key == [CTRL_C] { b"^C\n" } else { b"^Z\n" });
+                let shown = caret(key[0]);
+                echo(&shown.0[..shown.1]);
+                echo(b"\n");
             }
-            send(key);
+            send(&[word]);
             return;
         }
         // The form of the terminal's own marks on the keys (LAUNCH, OPEN,
@@ -245,21 +362,39 @@ impl Discipline {
                 echo(key);
             }
             self.waited = false;
-            if key == [CTRL_C] || key == [CTRL_D] {
-                // Alone, the shell would take "\x03" for SIGINT and
-                // "\x04" for the end of the input. (A Ctrl+C with
-                // signals on never gets here: `key` took it.)
-                let mut marked = [0u8; LITERAL.len() + 1];
-                marked[..LITERAL.len()].copy_from_slice(LITERAL);
-                marked[LITERAL.len()] = key[0];
-                send(&marked);
-            } else {
-                send(key);
+            if let [byte] = *key {
+                if abi::stream::is_word(byte) {
+                    // Alone, the shell would take "\x03" for SIGINT,
+                    // "\x1c" for SIGQUIT, "\x1a" for SIGTSTP and "\x04"
+                    // for the end of the input. (A signal key with
+                    // signals on never gets here: `key` took it.) Before
+                    // k45-tty-1 only Ctrl+C and Ctrl+D were marked, and a
+                    // raw Ctrl+Z without signals stopped the job anyway.
+                    let mut marked = [0u8; LITERAL.len() + 1];
+                    marked[..LITERAL.len()].copy_from_slice(LITERAL);
+                    marked[LITERAL.len()] = byte;
+                    send(&marked);
+                    return;
+                }
             }
+            send(key);
             return;
         }
-        match key {
-            b"\n" => {
+        // The special characters first (k45-tty-1): each is whichever key
+        // c_cc says, or none.
+        let special = if self.is_char(key, CHAR_EOF) {
+            Some(CHAR_EOF)
+        } else if self.is_char(key, CHAR_ERASE) {
+            Some(CHAR_ERASE)
+        } else if self.is_char(key, CHAR_KILL) {
+            Some(CHAR_KILL)
+        } else if self.is_char(key, CHAR_WERASE) || key == [ESC, BACKSPACE] {
+            Some(CHAR_WERASE)
+        } else {
+            None
+        };
+        match (special, key) {
+            (None, b"\n") => {
                 if echoing {
                     echo(b"\n");
                 }
@@ -268,14 +403,14 @@ impl Discipline {
                 send(&self.line[..self.length + 1]);
                 self.length = 0;
             }
-            [BACKSPACE] | [DELETE] => {
+            (Some(CHAR_ERASE), _) => {
                 if let Some(gone) = self.rub_out() {
                     if echoing {
                         self.echo_erase(gone, echo);
                     }
                 }
             }
-            [CTRL_U] => {
+            (Some(CHAR_KILL), _) => {
                 while let Some(gone) = self.rub_out() {
                     if echoing {
                         self.echo_erase(gone, echo);
@@ -285,7 +420,7 @@ impl Discipline {
             // A word back (lineedit-words): Ctrl+W, POSIX's WERASE, and
             // Ctrl or Alt with Backspace (ESC BS) - back over blanks, then
             // to the blank before the word. Before, both did nothing here.
-            [CTRL_W] | [ESC, BACKSPACE] => {
+            (Some(CHAR_WERASE), _) => {
                 let mut seen_word = false;
                 while let Some(last) = self.last_char() {
                     let blank = last == ' ' || last == '\t';
@@ -300,18 +435,22 @@ impl Discipline {
                     }
                 }
             }
-            [CTRL_D] if self.length == 0 => {
+            (Some(_), _) if self.length == 0 => {
+                // VEOF on an empty line: the end of the input, the
+                // shell's word for it whatever the key.
                 self.waited = false;
-                send(&[CTRL_D]);
+                send(&[abi::stream::END]);
             }
-            [CTRL_D] => {
+            (Some(_), _) => {
                 self.waited = false;
                 send(&self.line[..self.length]);
                 self.length = 0;
             }
-            // Other control keys, escapes: nothing yet.
-            [first, ..] if *first < 0x20 || *first == DELETE => {}
-            text if self.length + text.len() <= LINE_MAX => {
+            // Other control keys, escapes: nothing yet. (A special
+            // character that is not a control key - VERASE as '#' - is
+            // taken above; with it changed, '#' is text again.)
+            (None, [first, ..]) if *first < 0x20 || *first == DELETE => {}
+            (None, text) if self.length + text.len() <= LINE_MAX => {
                 self.line[self.length..self.length + text.len()].copy_from_slice(text);
                 self.length += text.len();
                 if echoing {
@@ -347,9 +486,9 @@ impl Discipline {
             let (character, after) = rest.split_at(size);
             rest = after;
             match first {
-                b'\r' | b'\n' => self.key(b"\n", echo, send),
+                b'\r' | b'\n' => self.key_as(b"\n", false, echo, send),
                 _ if first < 0x20 || first == DELETE => {}
-                _ => self.key(character, echo, send),
+                _ => self.key_as(character, false, echo, send),
             }
         }
     }
@@ -752,11 +891,134 @@ mod tests {
         assert_eq!(shown, b"ab^Z\n");
         assert_eq!(sent, vec![b"\x1a".to_vec()]);
         assert!(discipline.line().is_empty());
-        // Without SIGNALS it is a key like any other.
+        // Without SIGNALS it is a key like any other - marked, so that the
+        // shell does not take it for its word (k45-tty-1: it was sent
+        // bare, and the shell stopped the job anyway).
         discipline.set_mode(0, &mut |_: &[u8]| {});
         let (shown, sent) = run(&mut discipline, &[b"\x1a"]);
         assert!(shown.is_empty());
-        assert_eq!(sent, vec![b"\x1a".to_vec()]);
+        assert_eq!(sent, vec![b"\0key\0\x1a".to_vec()]);
+        assert_eq!(abi::stream::as_typed(&sent[0]), b"\x1a");
+    }
+
+    /// k45-tty-1: POSIX's four cases of VMIN and VTIME.
+    #[test]
+    fn a_timed_read_by_posixs_four_cases() {
+        // VMIN 0, VTIME 0: done at once, with or without bytes.
+        assert_eq!(timed_read_deadline(0, 0, 0, 100, 100), Some(0));
+        assert!(!timed_read_done(0, 0, 8) && timed_read_done(0, 1, 8));
+        // VMIN 0, VTIME 5 (50 ticks): from the read's start, not the last byte.
+        assert_eq!(timed_read_deadline(0, 50, 0, 100, 130), Some(150));
+        // VMIN 3, VTIME 0: for ever, until 3 - or the buffer is full.
+        assert_eq!(timed_read_deadline(3, 0, 2, 100, 130), None);
+        assert!(!timed_read_done(3, 2, 8) && timed_read_done(3, 3, 8) && timed_read_done(3, 2, 2));
+        // VMIN 3, VTIME 5: no timer before the first byte, then from the last.
+        assert_eq!(timed_read_deadline(3, 50, 0, 100, 100), None);
+        assert_eq!(timed_read_deadline(3, 50, 1, 100, 130), Some(180));
+        assert_eq!(timed_read_deadline(3, 50, 2, 100, u64::MAX), Some(u64::MAX));
+    }
+
+    /// k45-tty-1: a discipline in `mode` with `chars` changed at `index`.
+    fn with_chars(mode: u8, changes: &[(usize, u8)]) -> Discipline {
+        let mut discipline = Discipline::new();
+        let mut chars = CHARS_DEFAULT;
+        for &(index, value) in changes {
+            chars[index] = value;
+        }
+        discipline.set_mode_and_chars(mode, chars, &mut |_: &[u8]| {});
+        discipline
+    }
+
+    #[test]
+    fn a_changed_intr_key_sends_the_interrupt_word_and_ctrl_c_is_a_key() {
+        // Canonical: ^X drops the line and is sent as "\x03", echoed "^X";
+        // Ctrl+C is a control key, which does nothing here.
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_INTR, 0x18)]);
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x03", b"b", b"\x18", b"c", b"\n"]);
+        assert_eq!(shown, b"ab^X\nc\n");
+        assert_eq!(sent, vec![b"\x03".to_vec(), b"c\n".to_vec()]);
+        // Raw with signals: Ctrl+C reaches the reader as a key, marked.
+        let mut discipline = with_chars(SIGNALS, &[(CHAR_INTR, 0x18)]);
+        let (_, sent) = run(&mut discipline, &[b"\x03", b"\x18"]);
+        assert_eq!(sent, vec![b"\0key\0\x03".to_vec(), b"\x03".to_vec()]);
+    }
+
+    #[test]
+    fn quit_is_a_signal_key_and_any_key_can_be_it() {
+        let mut discipline = Discipline::new();
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x1c"]);
+        assert_eq!((shown, sent), (b"a^\\\n".to_vec(), vec![b"\x1c".to_vec()]));
+        assert!(discipline.line().is_empty());
+        // VQUIT as ^X; a printable VSUSP is echoed as itself.
+        let mut discipline = with_chars(SIGNALS | ECHO, &[(CHAR_QUIT, 0x18), (CHAR_SUSP, b'q')]);
+        let (shown, sent) = run(&mut discipline, &[b"\x18", b"q", b"\x1c"]);
+        assert_eq!(sent, vec![b"\x1c".to_vec(), b"\x1a".to_vec(), b"\0key\0\x1c".to_vec()]);
+        assert_eq!(shown, b"^X\nq\n");
+    }
+
+    #[test]
+    fn a_disabled_character_is_no_keys() {
+        // VSUSP off: Ctrl+Z is a key, marked in a raw mode, nothing in
+        // the canonical one; VINTR off the same.
+        let mut discipline = with_chars(SIGNALS, &[(CHAR_SUSP, DISABLED), (CHAR_INTR, DISABLED)]);
+        let (_, sent) = run(&mut discipline, &[b"\x1a", b"\x03"]);
+        assert_eq!(sent, vec![b"\0key\0\x1a".to_vec(), b"\0key\0\x03".to_vec()]);
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_SUSP, DISABLED), (CHAR_EOF, DISABLED), (CHAR_ERASE, DISABLED)]);
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x1a", b"\x04", b"\x7f", b"\x08", b"\n"]);
+        assert_eq!((shown, sent), (b"a\n".to_vec(), vec![b"a\n".to_vec()]));
+        // A disabled character is never the zero byte typed (Ctrl+Space).
+        let mut discipline = with_chars(SIGNALS, &[(CHAR_INTR, DISABLED)]);
+        let (_, sent) = run(&mut discipline, &[b"\0"]);
+        assert_eq!(sent, vec![b"\0".to_vec()]);
+    }
+
+    #[test]
+    fn erase_kill_and_werase_are_the_characters_set() {
+        // The classic '#' and '@': text no more, and Backspace text no
+        // more either (it is a control key: nothing).
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_ERASE, b'#'), (CHAR_KILL, b'@'), (CHAR_WERASE, b'!')]);
+        let (_, sent) = run(&mut discipline, &[b"a", b"b", b"#", b"c", b"\x7f", b"\n", b"x", b"@", b"y", b"\x15", b"\n", b"p", b" ", b"q", b"!", b"\x17", b"\n"]);
+        assert_eq!(sent, vec![b"ac\n".to_vec(), b"y\n".to_vec(), b"p \n".to_vec()]);
+        // VERASE as BS: DEL erases too - the Backspace key's two codes.
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_ERASE, 0x08)]);
+        let (_, sent) = run(&mut discipline, &[b"a", b"b", b"\x7f", b"c", b"\x08", b"\n"]);
+        assert_eq!(sent, vec![b"a\n".to_vec()]);
+        // '#' is text again with the defaults.
+        let (_, sent) = typed(&[b"#", b"\n"]);
+        assert_eq!(sent, vec![b"#\n".to_vec()]);
+    }
+
+    #[test]
+    fn a_printable_signal_key_pasted_sends_no_signal() {
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_INTR, b'q')]);
+        let (_, sent) = pasted(&mut discipline, b"quit\n");
+        assert_eq!(sent, vec![b"quit\n".to_vec()]);
+        let (_, sent) = run(&mut discipline, &[b"q"]);
+        assert_eq!(sent, vec![b"\x03".to_vec()]);
+    }
+
+    #[test]
+    fn a_changed_eof_key_ends_the_input_and_ctrl_d_does_not() {
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_EOF, 0x05)]);
+        let (_, sent) = run(&mut discipline, &[b"a", b"\x04", b"b", b"\x05", b"\x05"]);
+        assert_eq!(sent, vec![b"ab".to_vec(), b"\x04".to_vec()]);
+    }
+
+    #[test]
+    fn the_short_mode_message_puts_the_characters_back() {
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_INTR, 0x18), (CHAR_MIN, 0), (CHAR_TIME, 5)]);
+        assert_eq!(discipline.chars()[CHAR_TIME], 5);
+        assert!(discipline.mode_message(&[abi::display::MODE, DEFAULT], &mut |_: &[u8]| {}));
+        assert_eq!(discipline.chars(), CHARS_DEFAULT);
+        // set_mode itself (the shell's stty, the short form's callers) too.
+        let mut discipline = with_chars(DEFAULT, &[(CHAR_INTR, 0x18)]);
+        discipline.set_mode(SIGNALS, &mut |_: &[u8]| {});
+        assert_eq!(discipline.chars(), CHARS_DEFAULT);
+        let long = abi::display::mode_message(SIGNALS, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(discipline.mode_message(&long, &mut |_: &[u8]| {}));
+        assert_eq!((discipline.mode(), discipline.chars()), (SIGNALS, [1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert!(!discipline.mode_message(&long[..5], &mut |_: &[u8]| {}));
+        assert_eq!(discipline.mode(), SIGNALS);
     }
 
     #[test]
