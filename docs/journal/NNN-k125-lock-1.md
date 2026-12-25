@@ -63,7 +63,7 @@ Otherwise the program is told FULL_REFUSED. Never for the terminal, the chooser,
 
 9. **AArch64's typer has no `next~~:`** (aarch64-gui-test, first run). Evidence: `qmp-type: input-send-event: Parameter 'data' does not accept value 'next~~:wait,after,a,wrong,one,is,over'`, then `FAIL: the passphrase did not unlock the screen`. Cause: `qmp-type.py` knows `next:` and `see~~:`, not `next~~:` (qemu-boot.sh knows all four), so it sent the token as a key. Fix: gui-test waits with `next:` (10 s: the waits there are 4 s at most); chooser-test, the PC's only, keeps `next~~:` for the log-in's Argon2id. Proof: the next aarch64-gui-test (below).
 
-Seen, not caused here: every gui64-test run printed `qemu-boot: never saw "[counter] window" after the last key` for one of the two older `next:[counter],window` steps (the panel's click, or `counter attention 2`), though counter's window line is in each log after the step's keys; it fails nothing (`next:` only waits). Not chased in this branch.
+Seen, not caused here: every gui64-test run printed `qemu-boot: never saw "[counter] window" after the last key` for one of the two older `next:[counter],window` steps (the panel's click, or `counter attention 2`), though counter's window does open in each log; it fails nothing (`next:` only waits). Not chased in this branch.
 
 ## Tests
 
@@ -76,11 +76,21 @@ Host:
 | `cd servicefile && cargo test --release` | 55 + 5 passed (`a_manifest_may_ask_to_cover_the_screen`; `desktop.window-limit` guarded) |
 | `cd protocols && cargo test --release` | 51 passed: Fullscreen, FullscreenState, Program, Checker, CheckAsk, CheckRight, CheckWrong as `idl/window.idl` describes them |
 | `make idl`, `make idl-check` | pass; `idl/abi.lock` gains the seven new layouts |
-| `make user64`, `make user-aarch64` | built, no warnings |
+| `make user64`, `make user-aarch64` | built, no warnings (before the boots' fixes to counter and the display; those were built by each boot's make, and `cargo check --bin counter --bin display` stayed clean) |
 
 Boots (one at a time, `flock /tmp/taaj-test64.lock nice -n 19 make ...`, KVM for x86-64):
 
-BOOTS_PENDING
+| Test | Result |
+|---|---|
+| `make gui64-test`, runs 1-4 | **failed**: bugs 5, 6 and 8 above (the limit steps typed into view; counter's arguments; the held Shift). Every lock step passed in each run |
+| `make gui64-test`, run 5 (2026-12-25) | **passed** - `too soon after a wrong one: not checked - 1 s left` (twice), `the wait after a wrong one is over`, `Super+L: lock`, both unlocks; `a program may have 3 windows open, a user's session 12`; `[counter] extra window 2 open`, `3 open`, `extra window 4 refused: a program may have at most 3 windows open (desktop.window-limit)`; `window 13 "counter": full screen refused`, then `covers the screen (Super+F)`, `[counter] covers the screen`, `no longer covers the screen (Ctrl+Alt+Delete)`; the red cells 324 pixels, 0 in high contrast |
+| `make chooser64-test` | **passed** (first run): `[login] user 1001's session: the screen lock opens with their password`, `[display] Super+L: lock`, `[login] the screen lock's password: wrong`, `the wait after a wrong one is over`, `[login] the screen lock's password: right`, `unlocked`, `the log-in's checker closed: its session ended`; neither password in the log |
+| `make aarch64-gui-test`, run 1 | **failed**: bug 9 |
+| `make aarch64-gui-test`, run 2 | **passed** - the same lines as the PC's (window 12 covers the screen) |
+| `make users64-test` | **passed** |
+| `make gui64-test`, run 6 (the final scripts: `next:` for the waits) | **passed** |
+
+Each run printed `never saw "[counter] window" after the last key` (see "Seen, not caused here"); aarch64-gui-test also `never saw 'reading 2 keys'`, `'reading 1 keys'` and `'raw: 1b 5b 4d 43'` from the terminal's raw-mode steps (term-8), which this branch does not touch - and it passed.
 
 ## What is still missing
 
