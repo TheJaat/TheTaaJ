@@ -204,10 +204,12 @@ pub const SHARDED_FROM: usize = 4096;
 /// The heap gives a page its frame only when it is first touched, so the
 /// arena costs what the cache has held, not what it may hold; it is not
 /// zeroed, for that reason, and a slot is written before it is read.
-/// (J78: one arena a shard, reached only with its shard's lock held.)
+/// (J78: one piece of memory still, `Memory`, owned by the cache; each
+/// shard's arena is its own part of it, reached only with its shard's
+/// lock held. A piece a shard cost the file service's mount 5-40 ms: 16
+/// allocations of several MiB, each a new region from the heap.)
 struct Arena {
     base: NonNull<u8>,
-    layout: Layout,
     slots: usize,
     /// Slots never taken start here.
     fresh: usize,
@@ -215,16 +217,46 @@ struct Arena {
     free: Vec<u32>,
 }
 
-// SAFETY: the arena's memory is its own, reached only through it.
+// SAFETY: the arena's part of the cache's memory is its own, reached
+// only through it.
 unsafe impl Send for Arena {}
 
-impl Arena {
-    fn new(slots: usize) -> Arena {
+/// The memory of every shard's arena: one allocation, given back when the
+/// cache goes (after its shards, which wipe their parts first).
+struct Memory {
+    base: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: only the arenas reach the memory, each its own part.
+unsafe impl Send for Memory {}
+unsafe impl Sync for Memory {}
+
+impl Memory {
+    fn new(slots: usize) -> Memory {
         let layout = Layout::from_size_align(OFFSET + slots * BLOCK_SIZE, BLOCK_SIZE).expect("a cache's arena");
         // SAFETY: the layout has a size (slots is at least 1).
         let base = unsafe { alloc::alloc::alloc(layout) };
         let base = NonNull::new(base).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout));
-        Arena { base, layout, slots, fresh: 0, free: Vec::new() }
+        Memory { base, layout }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout in `new`.
+        unsafe { alloc::alloc::dealloc(self.base.as_ptr(), self.layout) }
+    }
+}
+
+impl Arena {
+    /// `slots` slots from slot `first` of `memory`: a part no other arena
+    /// has, inside it.
+    fn new(memory: &Memory, first: usize, slots: usize) -> Arena {
+        debug_assert!(OFFSET + (first + slots) * BLOCK_SIZE <= memory.layout.size());
+        // SAFETY: inside the allocation, as the caller promises.
+        let base = unsafe { NonNull::new_unchecked(memory.base.as_ptr().add(first * BLOCK_SIZE)) };
+        Arena { base, slots, fresh: 0, free: Vec::new() }
     }
 
     /// A slot to hold a block; None if every one holds one.
@@ -282,10 +314,9 @@ impl Arena {
 }
 
 impl Drop for Arena {
+    /// Wiped; the memory is the cache's, given back after.
     fn drop(&mut self) {
         self.wipe();
-        // SAFETY: allocated with this layout in `new`.
-        unsafe { alloc::alloc::dealloc(self.base.as_ptr(), self.layout) }
     }
 }
 
@@ -330,12 +361,12 @@ struct Shard {
 }
 
 impl Shard {
-    fn new(capacity: usize, data_share: usize) -> Shard {
-        let capacity = capacity.max(1);
+    /// Slots `first..first + capacity` of `memory`, its arena.
+    fn new(memory: &Memory, first: usize, capacity: usize, data_share: usize) -> Shard {
         Shard {
             blocks: BTreeMap::new(),
             held: BTreeSet::new(),
-            arena: Arena::new(capacity),
+            arena: Arena::new(memory, first, capacity),
             order: BTreeMap::new(),
             probation: BTreeMap::new(),
             protected: BTreeMap::new(),
@@ -647,6 +678,8 @@ pub struct Cache<D: BlockDevice> {
     misses: AtomicU64,
     /// Checked reads answered by a check kept, nothing summed.
     sums_saved: AtomicU64,
+    /// Every shard's arena (after `shards`: dropped after them).
+    _memory: Memory,
     #[cfg(test)]
     between: Option<Between<D>>,
     /// A test's hook in a miss, after the device's read and before the
@@ -681,7 +714,16 @@ impl<D: BlockDevice> Cache<D> {
         let capacity = capacity.max(1);
         assert!(shards.is_power_of_two() && shards <= capacity, "shards: a power of two, at most the capacity");
         let data_share = data_share.min(capacity);
-        let shards = (0..shards).map(|n| Lock::new(Shard::new(part(capacity, shards, n), part(data_share, shards, n)))).collect();
+        let memory = Memory::new(capacity);
+        let mut first = 0;
+        let shards = (0..shards)
+            .map(|n| {
+                let slots = part(capacity, shards, n);
+                let shard = Shard::new(&memory, first, slots, part(data_share, shards, n));
+                first += slots;
+                Lock::new(shard)
+            })
+            .collect();
         Cache {
             device: Lock::new(device),
             shards,
@@ -691,6 +733,7 @@ impl<D: BlockDevice> Cache<D> {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             sums_saved: AtomicU64::new(0),
+            _memory: memory,
             #[cfg(test)]
             between: None,
             #[cfg(test)]
