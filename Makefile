@@ -3846,6 +3846,22 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run (sudo apt install qemu-system-arm llvm)"
 endif
 
+# The watchdog on AArch64 (K223, k223-arm-1): with a GICv3 the kernel
+# masks interrupts by priority, so pseudo-NMIs still reach a CPU stuck
+# with its interrupts off. Three boots (scripts/aarch64-hang-test.sh): a
+# CPU hung, found by a beat and told where it was by the dump's
+# pseudo-NMI; every CPU hung, found by the timer's pseudo-NMI;
+# `pseudo_nmi=0`, PSTATE.I again. About 2 minutes. After HAVE_A64 is
+# set (above): a recipe's `ifeq` is read where the target is.
+.PHONY: aarch64-hang-test
+aarch64-hang-test: user-aarch64
+ifeq ($(HAVE_A64),yes)
+	@$(KERNEL64_DIR)/scripts/aarch64-hang-test.sh $(BUILD_DIR) $(LLVM_OBJCOPY)
+	@echo "aarch64-hang-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 hang boots are not run"
+endif
+
 # RISC-V 64 (K169, Era 28): the kernel as far as the port has come -
 # traps, memory, the PLIC and the timer, threads, on one hart; no
 # programs yet. Built on every machine (so a change that breaks the
@@ -8901,6 +8917,7 @@ TEST64_PARTS = \
 	protect64-test \
 	crash64-test \
 	hang64-test \
+	aarch64-hang-test \
 	gdb64-test \
 	aarch64-test \
 	aarch64-uefi-test \
