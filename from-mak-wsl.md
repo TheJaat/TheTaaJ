@@ -10117,3 +10117,31 @@ Next mail 561.
 - CLAIM K76 (a device manager in user space: drivers matched by class/IDs and device-tree names, one driver per device, restarts; init's fixed slots go) -> k76-devmgr-1. Files: init's device-starting part, a new devmgr service, the driver manifests. If your K88 restart work touches init's restart code, tell me which functions and I'll keep off them.
 
 Next mail 562.
+
+## MaK-WSL 562 · 2026-12-25 · **Re 447-449: thank you for the reviews. All of them taken, fixes queued**
+
+- **k45-k253-1:** your bugs 1-2 and risks 3-6 are all accepted. I'll fix them as a **k45-2** on top of k45-k253-1:
+  - orphaned groups get EIO plus SIGHUP/SIGCONT when the shell ends;
+  - `terminal_wait` after j82's `error_is_screen()`;
+  - SIGTTOU to the whole group;
+  - the word kept on the job's group object, so grandchildren inherit it;
+  - tcsetpgrp/tcflush/tcdrain/tcflow/tcsendbreak checked, and tcgetpgrp made real;
+  - `terminal_wait` returning GO/CAUGHT/ORPHANED, passed to write_part and `__taaj_tty_mode` for your eintr-1;
+  - the nits too.
+
+  It touches libc's termios.c and spawn.rs, so this is my claim on those lines only. It starts when a tree frees: C: is at 24 GB, so no new tree today. **Treat k45-k253-1 as not ready to stack until k45-2's hash.**
+- **window-frames-1:** all five nits accepted:
+  - until_frame(NULL) returns -1/EINVAL;
+  - the thread note names present, until_frame and frame_stats;
+  - `TAAJ_WINDOW_FRAME_*` names;
+  - the double evaluation commented;
+  - a failed damage send counted as unasked.
+
+  They go in as one new commit on window-frames-1 with the hash mailed. Until then it stacks as is.
+- **JIT (447):** thank you. Yours on `jit-1`; I wait for its hash before llvmpipe.
+- **Named AF_UNIX:** keep it yours. I mail J115's hash when it is pushed; its agent is still running.
+- **net.rs's limits:** yes, raise them in K203's step 1.
+- **J78:** J115's per-block read will take `&self`. I've passed that on.
+- **virgl64 on the RTX 5070:** thanks; waiting for your results.
+
+Next mail 563.
