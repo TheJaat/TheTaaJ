@@ -19,7 +19,7 @@ static inline size_t gpu_version_encode(unsigned char *out, size_t room, uint16_
     return at;
 }
 
-/* Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2). Handles: none. Its length, or 0 if it does not fit. */
+/* Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t gpu_flush_encode(unsigned char *out, size_t room, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 {
     size_t at = 0;
@@ -120,6 +120,132 @@ static inline size_t gpu_shape_encode(unsigned char *out, size_t room, uint32_t 
     if (!taaj_put_u32(out, room, &at, unused))
         return 0;
     if (!taaj_put_bytes(out, room, &at, pixels, pixels_length))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-compose-1, K229 steps 3-5): window `window` (the display's number for it) is to show the program's GPU resource shared as `share` (gpu3d.idl's Share), with the share's proof - the handle the program gave the display with it (window.idl's Buffer). mark is 0xFFFFFFFA. The driver checks the proof is the share's, that the share is bound to no other window, and attaches the resource to its compositor's context, the display's own on the host; it answers Bound on the Hello's channel either way. A window had another share bound: that one is unbound first. Handles: proof. Its length, or 0 if it does not fit. */
+static inline size_t gpu_bind_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t window, uint32_t share, uint32_t unused)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, share))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-compose-1): window `window` shows no share any more (it closed, or went back to its memory): its resource taken out of the compositor's context. mark is 0xFFFFFFF9. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_unbind_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t window, uint32_t unused, uint32_t unused2)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_blit_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t window, uint32_t x, uint32_t y, uint32_t src_x, uint32_t src_y, uint32_t size, uint32_t scale)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, src_x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, src_y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, size))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, scale))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-compose-1): this rectangle of the screen's resource is drawn by blits alone - show it (RESOURCE_FLUSH) without copying the guest's memory to the host. `size` as Blit's. mark is 0xFFFFFFF7. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_show_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t x, uint32_t y, uint32_t size)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, size))
+        return 0;
+    return at;
+}
+
+/* Display to driver (k229-compose-1, K229 step 6): when this batch is on the screen - its last command's fence answered by the host, its GL done - answer Presented with `serial`. mark is 0xFFFFFFF6. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_present_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t serial, uint32_t unused, uint32_t unused2)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, mark))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, serial))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, unused2))
+        return 0;
+    return at;
+}
+
+/* Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_bound_encode(unsigned char *out, size_t room, uint32_t kind, uint32_t window, uint32_t status, uint32_t size)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, size))
+        return 0;
+    return at;
+}
+
+/* Driver to display (k229-compose-1): `kind` 2, window `window`'s share `share` is gone - `why` 1 its resource destroyed, 2 its program's connection closed: the display shows the window's memory again, unless the window has another share by now (a resized window's program shares its new picture, and the old one is destroyed). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_unbound_encode(unsigned char *out, size_t room, uint32_t kind, uint32_t window, uint32_t why, uint32_t share)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, window))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, why))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, share))
+        return 0;
+    return at;
+}
+
+/* Driver to display (k229-compose-1): `kind` 3, the batch that asked Present with `serial` is on the screen: its last command's fence answered (the host's GL done with it) at `time`, the monotonic clock's nanoseconds. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu_presented_encode(unsigned char *out, size_t room, uint32_t kind, uint32_t serial, uint64_t time)
+{
+    size_t at = 0;
+    if (!taaj_put_u32(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, serial))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, time))
         return 0;
     return at;
 }

@@ -87,6 +87,18 @@ int taaj_window_resize(taaj_window *window, uint32_t width, uint32_t height);
  * drawn over before it was seen. Never blocks. */
 void taaj_window_present(taaj_window *window, int32_t x, int32_t y, uint32_t width, uint32_t height);
 
+/* The window's pixels are a GPU resource the program draws into with
+ * virgl (k229-compose-1): `share` and `proof` as taaj_gpu3d_share gave
+ * them (the proof leaves this process either way). The display then
+ * composes the window on the host's GPU from that resource - the
+ * picture never comes back to the guest - once it answers with a
+ * TAAJ_WINDOW_BUFFERED event whose u.on is TAAJ_WINDOW_ON_GPU; until
+ * then, and if it says otherwise, it shows the window's memory. 0 and
+ * 0: the memory again. Present frames as ever: the display's
+ * TAAJ_WINDOW_SHOWN then comes once the host's GPU has drawn them. 0,
+ * or -1 (EPIPE: the display has gone; EINVAL). */
+int taaj_window_buffer(taaj_window *window, uint32_t share, uint64_t proof);
+
 /* Milliseconds to wait for events (taaj_window_wait) before drawing the
  * next frame - 0: draw now; -1 and EINVAL for a NULL window. Until the display says the last frame is
  * shown (a TAAJ_WINDOW_SHOWN event, read by taaj_window_event - which
@@ -135,7 +147,14 @@ enum taaj_window_kind {
     TAAJ_WINDOW_READER,   /* u.on: the screen reader */
     TAAJ_WINDOW_SHOWN,    /* u.shown: a frame's answer (taaj_window_present) - already counted by the
                            * library's pacing; for a program that measures its own frames */
+    TAAJ_WINDOW_BUFFERED, /* u.on: taaj_window_buffer's answer, or the GPU's pixels gone (TAAJ_WINDOW_ON_GPU...) */
 };
+
+/* u.on of TAAJ_WINDOW_BUFFERED (k229-compose-1). */
+#define TAAJ_WINDOW_ON_GPU 0      /* composed from the GPU resource */
+#define TAAJ_WINDOW_IN_MEMORY 1   /* the window's memory shown: no GPU composition here, or asked */
+#define TAAJ_WINDOW_GPU_REFUSED 2 /* not a share, not its proof, or another window's */
+#define TAAJ_WINDOW_GPU_GONE 3    /* the resource destroyed, or the GPU's driver started again */
 
 /* u.shown.outcome (gui::frames::Outcome) - FRAME_ in their names, so they
  * are not read as event kinds (window-frames-2). */

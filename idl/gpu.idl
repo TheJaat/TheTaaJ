@@ -1,7 +1,7 @@
 # The gpu protocol: the private channel from the display to the driver of a virtio GPU (`gpu`, K123), both MaK-WSL's (k229-1, K229's step 1, agreed in mail 321 as a description of the channel as it is). init makes the channel, gives the driver its receiving end and the display a sending end with Info (idl/display.idl); the driver never answers on it. A message is one byte (Power), or one or more records of 16 bytes, each four u32s; a record's first u32 says what it is: a value below Report is a rectangle's x (Flush). Shape takes the rest of its message after its record. A driver started again (desktop-8) reads on from where the last stopped. No first byte of its own, so every message here is a reply; request 0, Version, is every protocol's and is not served on this channel.
 protocol gpu 1
 
-# Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+# Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
 reply Flush
     x: u32
     y: u32
@@ -50,3 +50,63 @@ reply Shape
     hot_y: u16
     unused: u32
     pixels: bytes
+
+# Display to driver (k229-compose-1, K229 steps 3-5): window `window` (the display's number for it) is to show the program's GPU resource shared as `share` (gpu3d.idl's Share), with the share's proof - the handle the program gave the display with it (window.idl's Buffer). mark is 0xFFFFFFFA. The driver checks the proof is the share's, that the share is bound to no other window, and attaches the resource to its compositor's context, the display's own on the host; it answers Bound on the Hello's channel either way. A window had another share bound: that one is unbound first.
+reply Bind
+    mark: u32
+    window: u32
+    share: u32
+    unused: u32
+    handle proof
+
+# Display to driver (k229-compose-1): window `window` shows no share any more (it closed, or went back to its memory): its resource taken out of the compositor's context. mark is 0xFFFFFFF9.
+reply Unbind
+    mark: u32
+    window: u32
+    unused: u32
+    unused2: u32
+
+# Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+reply Blit
+    mark: u32
+    window: u32
+    x: u32
+    y: u32
+    src_x: u32
+    src_y: u32
+    size: u32
+    scale: u32
+
+# Display to driver (k229-compose-1): this rectangle of the screen's resource is drawn by blits alone - show it (RESOURCE_FLUSH) without copying the guest's memory to the host. `size` as Blit's. mark is 0xFFFFFFF7.
+reply Show
+    mark: u32
+    x: u32
+    y: u32
+    size: u32
+
+# Display to driver (k229-compose-1, K229 step 6): when this batch is on the screen - its last command's fence answered by the host, its GL done - answer Presented with `serial`. mark is 0xFFFFFFF6.
+reply Present
+    mark: u32
+    serial: u32
+    unused: u32
+    unused2: u32
+
+# Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D.
+reply Bound
+    kind: u32
+    window: u32
+    status: u32
+    size: u32
+
+# Driver to display (k229-compose-1): `kind` 2, window `window`'s share `share` is gone - `why` 1 its resource destroyed, 2 its program's connection closed: the display shows the window's memory again, unless the window has another share by now (a resized window's program shares its new picture, and the old one is destroyed).
+reply Unbound
+    kind: u32
+    window: u32
+    why: u32
+    share: u32
+
+# Driver to display (k229-compose-1): `kind` 3, the batch that asked Present with `serial` is on the screen: its last command's fence answered (the host's GL done with it) at `time`, the monotonic clock's nanoseconds.
+reply Presented
+    kind: u32
+    serial: u32
+    time: u64

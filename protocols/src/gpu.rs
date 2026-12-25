@@ -40,7 +40,7 @@ impl Version {
     }
 }
 
-/// Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFFB; cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
+/// Display to driver: this rectangle of the screen's resource was drawn - copy it to the host's resource and show it (TRANSFER_TO_HOST_2D and RESOURCE_FLUSH). x below 0xFFFFFFF7 (every mark is above); cut to the resource. Up to BATCH_MAX in a message, each kept apart (gpu-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flush {
     pub x: u32,
@@ -273,6 +273,281 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// Display to driver (k229-compose-1, K229 steps 3-5): window `window` (the display's number for it) is to show the program's GPU resource shared as `share` (gpu3d.idl's Share), with the share's proof - the handle the program gave the display with it (window.idl's Buffer). mark is 0xFFFFFFFA. The driver checks the proof is the share's, that the share is bound to no other window, and attaches the resource to its compositor's context, the display's own on the host; it answers Bound on the Hello's channel either way. A window had another share bound: that one is unbound first.
+///
+/// Its handles, in order: proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bind {
+    pub mark: u32,
+    pub window: u32,
+    pub share: u32,
+    pub unused: u32,
+}
+
+impl Bind {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.share)?;
+        put_u32(out, &mut at, self.unused)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let share = get_u32(message, &mut at)?;
+        let unused = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Bind { mark, window, share, unused })
+    }
+}
+
+/// Display to driver (k229-compose-1): window `window` shows no share any more (it closed, or went back to its memory): its resource taken out of the compositor's context. mark is 0xFFFFFFF9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unbind {
+    pub mark: u32,
+    pub window: u32,
+    pub unused: u32,
+    pub unused2: u32,
+}
+
+impl Unbind {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.unused)?;
+        put_u32(out, &mut at, self.unused2)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let unused = get_u32(message, &mut at)?;
+        let unused2 = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Unbind { mark, window, unused, unused2 })
+    }
+}
+
+/// Display to driver (k229-compose-1), two records: window `window`'s pixels from (src_x, src_y), `size`'s low 16 bits wide and high 16 bits tall, drawn at (x, y) of the screen's resource, each a `scale` x `scale` square (1 to 8) - a virgl BLIT in the compositor's context, after the batch's copies and before its flushes, cut to the shared resource and to the screen. mark is 0xFFFFFFF8. For a window with no share bound, nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blit {
+    pub mark: u32,
+    pub window: u32,
+    pub x: u32,
+    pub y: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub size: u32,
+    pub scale: u32,
+}
+
+impl Blit {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u32(out, &mut at, self.src_x)?;
+        put_u32(out, &mut at, self.src_y)?;
+        put_u32(out, &mut at, self.size)?;
+        put_u32(out, &mut at, self.scale)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let src_x = get_u32(message, &mut at)?;
+        let src_y = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        let scale = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Blit { mark, window, x, y, src_x, src_y, size, scale })
+    }
+}
+
+/// Display to driver (k229-compose-1): this rectangle of the screen's resource is drawn by blits alone - show it (RESOURCE_FLUSH) without copying the guest's memory to the host. `size` as Blit's. mark is 0xFFFFFFF7.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Show {
+    pub mark: u32,
+    pub x: u32,
+    pub y: u32,
+    pub size: u32,
+}
+
+impl Show {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u32(out, &mut at, self.size)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Show { mark, x, y, size })
+    }
+}
+
+/// Display to driver (k229-compose-1, K229 step 6): when this batch is on the screen - its last command's fence answered by the host, its GL done - answer Presented with `serial`. mark is 0xFFFFFFF6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Present {
+    pub mark: u32,
+    pub serial: u32,
+    pub unused: u32,
+    pub unused2: u32,
+}
+
+impl Present {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.mark)?;
+        put_u32(out, &mut at, self.serial)?;
+        put_u32(out, &mut at, self.unused)?;
+        put_u32(out, &mut at, self.unused2)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let mark = get_u32(message, &mut at)?;
+        let serial = get_u32(message, &mut at)?;
+        let unused = get_u32(message, &mut at)?;
+        let unused2 = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Present { mark, serial, unused, unused2 })
+    }
+}
+
+/// Driver to display, on the Hello's channel (k229-compose-1): a record after its one-byte answer. `kind` 1: Bind's answer for `window` - `status` 0 bound (the resource `size`'s low 16 bits wide, high 16 tall), 1 no such share, 2 the handle is not its proof, 3 bound to another window, 4 the compositor's context could not be made or the resource attached, 5 the device has no 3D.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub kind: u32,
+    pub window: u32,
+    pub status: u32,
+    pub size: u32,
+}
+
+impl Bound {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.size)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let status = get_u32(message, &mut at)?;
+        let size = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Bound { kind, window, status, size })
+    }
+}
+
+/// Driver to display (k229-compose-1): `kind` 2, window `window`'s share `share` is gone - `why` 1 its resource destroyed, 2 its program's connection closed: the display shows the window's memory again, unless the window has another share by now (a resized window's program shares its new picture, and the old one is destroyed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unbound {
+    pub kind: u32,
+    pub window: u32,
+    pub why: u32,
+    pub share: u32,
+}
+
+impl Unbound {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.window)?;
+        put_u32(out, &mut at, self.why)?;
+        put_u32(out, &mut at, self.share)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u32(message, &mut at)?;
+        let window = get_u32(message, &mut at)?;
+        let why = get_u32(message, &mut at)?;
+        let share = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Unbound { kind, window, why, share })
+    }
+}
+
+/// Driver to display (k229-compose-1): `kind` 3, the batch that asked Present with `serial` is on the screen: its last command's fence answered (the host's GL done with it) at `time`, the monotonic clock's nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presented {
+    pub kind: u32,
+    pub serial: u32,
+    pub time: u64,
+}
+
+impl Presented {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.serial)?;
+        put_u64(out, &mut at, self.time)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u32(message, &mut at)?;
+        let serial = get_u32(message, &mut at)?;
+        let time = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(Presented { kind, serial, time })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -328,5 +603,37 @@ mod written_tests {
         let sent = Shape { mark: 0x1234_5678, width: 0x1234, height: 0x1234, hot_x: 0x1234, hot_y: 0x1234, unused: 0x1234_5678, pixels: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Shape::decode(&out[..n]), Some(sent));
+        let sent = Bind { mark: 0x1234_5678, window: 0x1234_5678, share: 0x1234_5678, unused: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Bind::decode(&out[..n]), Some(sent));
+        assert_eq!(Bind::decode(&out[..n + 1]), None);
+        let sent = Unbind { mark: 0x1234_5678, window: 0x1234_5678, unused: 0x1234_5678, unused2: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Unbind::decode(&out[..n]), Some(sent));
+        assert_eq!(Unbind::decode(&out[..n + 1]), None);
+        let sent = Blit { mark: 0x1234_5678, window: 0x1234_5678, x: 0x1234_5678, y: 0x1234_5678, src_x: 0x1234_5678, src_y: 0x1234_5678, size: 0x1234_5678, scale: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Blit::decode(&out[..n]), Some(sent));
+        assert_eq!(Blit::decode(&out[..n + 1]), None);
+        let sent = Show { mark: 0x1234_5678, x: 0x1234_5678, y: 0x1234_5678, size: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Show::decode(&out[..n]), Some(sent));
+        assert_eq!(Show::decode(&out[..n + 1]), None);
+        let sent = Present { mark: 0x1234_5678, serial: 0x1234_5678, unused: 0x1234_5678, unused2: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Present::decode(&out[..n]), Some(sent));
+        assert_eq!(Present::decode(&out[..n + 1]), None);
+        let sent = Bound { kind: 0x1234_5678, window: 0x1234_5678, status: 0x1234_5678, size: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Bound::decode(&out[..n]), Some(sent));
+        assert_eq!(Bound::decode(&out[..n + 1]), None);
+        let sent = Unbound { kind: 0x1234_5678, window: 0x1234_5678, why: 0x1234_5678, share: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Unbound::decode(&out[..n]), Some(sent));
+        assert_eq!(Unbound::decode(&out[..n + 1]), None);
+        let sent = Presented { kind: 0x1234_5678, serial: 0x1234_5678, time: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Presented::decode(&out[..n]), Some(sent));
+        assert_eq!(Presented::decode(&out[..n + 1]), None);
     }
 }

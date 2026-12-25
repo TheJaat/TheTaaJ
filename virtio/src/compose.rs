@@ -1,0 +1,646 @@
+//! The screen composed on the host's GPU (K229, k229-compose-1): what
+//! the GPU's driver keeps and works out to draw a program's GPU
+//! resource into the screen's resource - in the driver's own virgl
+//! context, the compositor's - and nothing that needs the device, so
+//! all of it is tested on the build machine.
+//!
+//! The path: a program drawing with virgl (k229-virgl-1's gpu3d) asks
+//! the driver to share one of its resources (`Shares::offer`), and gets
+//! a number and a proof - a handle the driver can recognise. It hands
+//! both to the display with its window (window.idl's Buffer). The
+//! display passes them on (gpu.idl's Bind); the driver checks the proof
+//! and only then attaches the resource to the compositor's context
+//! (`Shares::bind`). From then on each frame the display sends, beside
+//! the rectangles it drew on the CPU, where the window's pixels go
+//! (Blit records): the driver turns each into a virgl BLIT from the
+//! program's resource into the screen's (`place`, `blit`), and shows the
+//! result. The picture never comes back to the guest.
+//!
+//! The rules kept here, and tested:
+//! - A share is found only by its number, and bound only with its proof:
+//!   no program's resource reaches the compositor's context any other
+//!   way, and never another program's context.
+//! - A share is bound to one window at a time; the display's Unbind (the
+//!   window closed, or given other pixels) takes it out of the
+//!   compositor's context; a resource destroyed, or its program's
+//!   connection closed, takes its shares away first, bound or not.
+//! - Numbers are never used again: a Bind that names a share gone finds
+//!   nothing, not some later program's resource.
+//! - A blit reads only inside the shared resource and writes only
+//!   inside the screen (`place` clips both).
+
+use crate::gpu::{Rect, RECORD};
+use crate::virgl::ccmd;
+
+/// The most shares the driver keeps at once: a window's worth for each
+/// of gpu3d's eight programs, and more.
+pub const SHARES_MAX: usize = 32;
+
+/// One share: whose resource (its program's context, its number), its
+/// size and format as made, and the window it is bound to, if any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Share {
+    pub number: u32,
+    pub context: u32,
+    pub resource: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub window: Option<u32>,
+}
+
+/// Why a Bind was refused (gpu.idl's Bound statuses, from 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// No share has that number (never made, or gone).
+    NoSuch = 1,
+    /// The handle given with it is not the share's proof.
+    NotProven = 2,
+    /// It is bound to another window.
+    Taken = 3,
+}
+
+/// The driver's shares.
+#[derive(Clone, Copy, Debug)]
+pub struct Shares {
+    list: [Option<Share>; SHARES_MAX],
+    next: u32,
+}
+
+impl Default for Shares {
+    fn default() -> Shares {
+        Shares::new()
+    }
+}
+
+impl Shares {
+    pub const fn new() -> Shares {
+        Shares { list: [None; SHARES_MAX], next: 1 }
+    }
+
+    /// `resource` of `context`, `width` x `height` in `format`, offered
+    /// to the display: its share's number - the one it has if offered
+    /// before, else a new one, never given before. None when full (or
+    /// the numbers ran out, after four thousand million shares).
+    pub fn offer(&mut self, context: u32, resource: u32, width: u32, height: u32, format: u32) -> Option<u32> {
+        if let Some(had) = self.list.iter().flatten().find(|s| s.context == context && s.resource == resource) {
+            return Some(had.number);
+        }
+        let free = self.list.iter().position(Option::is_none)?;
+        let number = self.next;
+        self.next = self.next.checked_add(1)?;
+        self.list[free] = Some(Share { number, context, resource, width, height, format, window: None });
+        Some(number)
+    }
+
+    pub fn get(&self, number: u32) -> Option<&Share> {
+        self.list.iter().flatten().find(|s| s.number == number)
+    }
+
+    /// The share bound to `window`, if any.
+    pub fn of_window(&self, window: u32) -> Option<&Share> {
+        self.list.iter().flatten().find(|s| s.window == Some(window))
+    }
+
+    /// Share `number` bound to `window`, if `proven` - the handle the
+    /// display passed on was the share's proof (the driver's check).
+    /// Bound to it already: done again. The share another window of
+    /// the display's had - the caller unbinds it first (`unbind`).
+    pub fn bind(&mut self, number: u32, window: u32, proven: bool) -> Result<Share, Refused> {
+        let share = self.list.iter_mut().flatten().find(|s| s.number == number).ok_or(Refused::NoSuch)?;
+        if !proven {
+            return Err(Refused::NotProven);
+        }
+        match share.window {
+            Some(other) if other != window => Err(Refused::Taken),
+            _ => {
+                share.window = Some(window);
+                Ok(*share)
+            }
+        }
+    }
+
+    /// `window`'s share unbound: what it was, to take out of the
+    /// compositor's context. The share stays, to be bound again.
+    pub fn unbind(&mut self, window: u32) -> Option<Share> {
+        let share = self.list.iter_mut().flatten().find(|s| s.window == Some(window))?;
+        let was = *share;
+        share.window = None;
+        Some(was)
+    }
+
+    /// `resource` of `context` gone (destroyed): its share, if it had
+    /// one, removed and given back - bound, the caller takes it out of
+    /// the compositor's context and tells the display.
+    pub fn forget(&mut self, context: u32, resource: u32) -> Option<Share> {
+        let at = self.list.iter().position(|s| s.is_some_and(|s| s.context == context && s.resource == resource))?;
+        self.list[at].take()
+    }
+
+    /// Every share of `context` (its connection closed) removed, each
+    /// handed to `gone`.
+    pub fn forget_context(&mut self, context: u32, mut gone: impl FnMut(Share)) {
+        for slot in self.list.iter_mut() {
+            if slot.is_some_and(|s| s.context == context) {
+                if let Some(share) = slot.take() {
+                    gone(share);
+                }
+            }
+        }
+    }
+
+    /// Every bound share unbound (the display ended: its windows with
+    /// it), each handed to `gone`.
+    pub fn unbind_all(&mut self, mut gone: impl FnMut(Share)) {
+        for share in self.list.iter_mut().flatten() {
+            if share.window.take().is_some() {
+                gone(*share);
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Share> {
+        self.list.iter().flatten()
+    }
+}
+
+/// A Blit record (gpu.idl), as the driver reads it: window `window`'s
+/// pixels at (src_x, src_y), `width` x `height` of them, drawn at (x, y)
+/// of the screen's resource each a `scale` x `scale` square (a monitor
+/// of another scale, K124).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Place {
+    pub window: u32,
+    pub x: u32,
+    pub y: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+}
+
+/// A BLIT's two boxes: x, y, width, height each, signed - a negative
+/// height reads the source upwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Boxes {
+    pub dst: [i32; 4],
+    pub src: [i32; 4],
+}
+
+/// The most a side may be: what virgl's boxes and the display's
+/// coordinates both hold (gui's SIZE_MAX and the screens are far less).
+pub const SIDE_MAX: u32 = 1 << 15;
+
+/// Where a Blit record reads and writes: its source cut to the shared
+/// resource (`resource`, width and height), its destination to the
+/// screen (`screen`), each cut carried over to the other at the scale.
+/// The source rows reversed: a GL render target's first row is the
+/// picture's bottom (OpenGL's window coordinates), the screen's its top
+/// - so the box reads from the source's `height - src_y` upwards.
+///
+/// And the destination's y counted from the screen's bottom: QEMU makes
+/// the screen's resource Y_0_TOP, and virglrenderer takes a BLIT's
+/// destination box on such a resource in GL's rows, from the bottom -
+/// it moves the box, it does not turn the picture (k229-compose-1's
+/// Bugs 6: a 480-row window at y 205 of an 800-row screen landed at
+/// 800 - 205 - 480 = 115, upright). None if nothing is left, or the
+/// record is out of every range.
+pub fn place(p: &Place, resource: (u32, u32), screen: (u32, u32)) -> Option<Boxes> {
+    let s = p.scale;
+    if !(1..=8).contains(&s) || [p.x, p.y, p.src_x, p.src_y, p.width, p.height].iter().any(|&v| v >= SIDE_MAX) {
+        return None;
+    }
+    let (rw, rh) = resource;
+    let (sw, sh) = screen;
+    if rw > SIDE_MAX || rh > SIDE_MAX || sw > SIDE_MAX || sh > SIDE_MAX {
+        return None;
+    }
+    // In source pixels: what the resource has, and what fits on the
+    // screen from (x, y) on.
+    let width = p.width.min(rw.saturating_sub(p.src_x)).min(sw.saturating_sub(p.x) / s);
+    let height = p.height.min(rh.saturating_sub(p.src_y)).min(sh.saturating_sub(p.y) / s);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // (y + height * s <= sh: the cut above.)
+    let dst = [p.x as i32, (sh - p.y - height * s) as i32, (width * s) as i32, (height * s) as i32];
+    let src = [p.src_x as i32, (rh - p.src_y) as i32, width as i32, -(height as i32)];
+    Some(Boxes { dst, src })
+}
+
+/// The words of one BLIT (virgl's VIRGL_CCMD_BLIT: a header and 21).
+pub const BLIT_WORDS: usize = 22;
+
+/// virgl's PIPE_MASK_RGBA: every channel written.
+const MASK_RGBA: u32 = 0xF;
+
+/// A BLIT of `boxes.src` of resource `src` (in `src_format`) to
+/// `boxes.dst` of resource `dst` (in `dst_format`), level 0, nearest
+/// (each source pixel a whole square at a scale), no blending - the
+/// window is opaque on the GPU (k229-blend-1 is translucency's step).
+/// The words written into `out`; None if they do not fit.
+pub fn blit(out: &mut [u32], dst: u32, dst_format: u32, src: u32, src_format: u32, boxes: &Boxes) -> Option<usize> {
+    let words = out.get_mut(..BLIT_WORDS)?;
+    let [dx, dy, dw, dh] = boxes.dst;
+    let [sx, sy, sw, sh] = boxes.src;
+    let all = [
+        ((BLIT_WORDS as u32 - 1) << 16) | ccmd::BLIT,
+        MASK_RGBA, // filter 0 (nearest), no scissor, no render condition, no blend
+        0,         // the scissor, unused
+        0,
+        dst,
+        0,
+        dst_format,
+        dx as u32,
+        dy as u32,
+        0,
+        dw as u32,
+        dh as u32,
+        1,
+        src,
+        0,
+        src_format,
+        sx as u32,
+        sy as u32,
+        0,
+        sw as u32,
+        sh as u32,
+        1,
+    ];
+    words.copy_from_slice(&all);
+    Some(BLIT_WORDS)
+}
+
+/// The display's records for the GPU (gpu.idl), past the ones k229-1
+/// has (MARK_SHAPE and above): each below the last.
+pub const MARK_BIND: u32 = u32::MAX - 5;
+pub const MARK_UNBIND: u32 = u32::MAX - 6;
+pub const MARK_BLIT: u32 = u32::MAX - 7;
+pub const MARK_SHOW: u32 = u32::MAX - 8;
+pub const MARK_PRESENT: u32 = u32::MAX - 9;
+/// A Blit is two records.
+pub const BLIT_RECORDS: usize = 2;
+
+/// The driver's answers on the Hello's channel past its one byte: a
+/// record of RECORD bytes, the first u32 its kind.
+pub const ANSWER_BOUND: u32 = 1;
+pub const ANSWER_UNBOUND: u32 = 2;
+pub const ANSWER_PRESENTED: u32 = 3;
+
+/// The most Blit records a batch carries out: more are dropped (and the
+/// screen there shows what the CPU drew) - the display sends at most
+/// this many (`gui::compose::PIECES_MAX` a window, few windows).
+pub const BLITS_MAX: usize = 32;
+/// The most rectangles shown without a copy in a batch (Show).
+pub const SHOWN_MAX: usize = 16;
+
+/// What a batch has beside its copies (`gpu::Batch`): the blits, the
+/// rectangles only to show (drawn by blits alone, nothing copied), and
+/// the display's serial to answer once shown.
+#[derive(Clone, Copy, Debug)]
+pub struct Extra {
+    blits: [Place; BLITS_MAX],
+    blit_count: usize,
+    shown: [Rect; SHOWN_MAX],
+    shown_count: usize,
+    /// The newest serial asked for, if any (wrapping: the newer is the
+    /// one less than half the range ahead).
+    pub present: Option<u32>,
+    /// Records dropped for want of room.
+    pub dropped: u32,
+}
+
+impl Default for Extra {
+    fn default() -> Extra {
+        Extra { blits: [Place::default(); BLITS_MAX], blit_count: 0, shown: [Rect::default(); SHOWN_MAX], shown_count: 0, present: None, dropped: 0 }
+    }
+}
+
+impl Extra {
+    pub fn blit(&mut self, place: Place) {
+        if self.blit_count == BLITS_MAX {
+            self.dropped += 1;
+            return;
+        }
+        self.blits[self.blit_count] = place;
+        self.blit_count += 1;
+    }
+
+    /// A rectangle to show: one inside another already there is not
+    /// kept twice; when full, the two that waste least are joined (the
+    /// host's flush shows more, never less).
+    pub fn show(&mut self, r: Rect) {
+        if r.is_empty() || self.shown().iter().any(|had| had.covers(&r)) {
+            return;
+        }
+        if self.shown_count == SHOWN_MAX {
+            // Joined into the one whose union with it is smallest.
+            let mut best = (0, u64::MAX);
+            for (n, had) in self.shown().iter().enumerate() {
+                let area = had.union(&r).area();
+                if area < best.1 {
+                    best = (n, area);
+                }
+            }
+            self.shown[best.0] = self.shown[best.0].union(&r);
+            return;
+        }
+        self.shown[self.shown_count] = r;
+        self.shown_count += 1;
+    }
+
+    pub fn ask(&mut self, serial: u32) {
+        self.present = Some(match self.present {
+            Some(had) if newer(had, serial) => had,
+            _ => serial,
+        });
+    }
+
+    pub fn blits(&self) -> &[Place] {
+        &self.blits[..self.blit_count]
+    }
+
+    pub fn shown(&self) -> &[Rect] {
+        &self.shown[..self.shown_count]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blit_count == 0 && self.shown_count == 0 && self.present.is_none()
+    }
+}
+
+/// Whether serial `a` is newer than `b`, wrapping: `a` is less than half
+/// the range ahead.
+pub fn newer(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 1 << 31
+}
+
+/// A 16-byte record's four u32s.
+pub fn fields(record: &[u8]) -> Option<[u32; 4]> {
+    let r: &[u8; RECORD] = record.get(..RECORD)?.try_into().ok()?;
+    let f = |n: usize| u32::from_le_bytes([r[4 * n], r[4 * n + 1], r[4 * n + 2], r[4 * n + 3]]);
+    Some([f(0), f(1), f(2), f(3)])
+}
+
+/// The words a record of four u32s is.
+pub fn record(fields: [u32; 4]) -> [u8; RECORD] {
+    let mut out = [0u8; RECORD];
+    for (n, field) in fields.iter().enumerate() {
+        out[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    out
+}
+
+/// A Blit's two records, from its Place.
+pub fn blit_records(p: &Place) -> [u8; BLIT_RECORDS * RECORD] {
+    let mut out = [0u8; BLIT_RECORDS * RECORD];
+    out[..RECORD].copy_from_slice(&record([MARK_BLIT, p.window, p.x, p.y]));
+    out[RECORD..].copy_from_slice(&record([p.src_x, p.src_y, (p.width & 0xFFFF) | (p.height << 16), p.scale]));
+    out
+}
+
+/// A Blit's Place from its two records' fields; None if the first is not
+/// a Blit's, or a size does not fit its 16 bits.
+pub fn blit_of(first: [u32; 4], second: [u32; 4]) -> Option<Place> {
+    if first[0] != MARK_BLIT {
+        return None;
+    }
+    Some(Place { window: first[1], x: first[2], y: first[3], src_x: second[0], src_y: second[1], width: second[2] & 0xFFFF, height: second[2] >> 16, scale: second[3] })
+}
+
+/// A Show record: the rectangle's x and y, then its width and height as
+/// two u16s (all of a screen fits).
+pub fn show_record(r: Rect) -> Option<[u8; RECORD]> {
+    if r.width > 0xFFFF || r.height > 0xFFFF {
+        return None;
+    }
+    Some(record([MARK_SHOW, r.x, r.y, r.width | (r.height << 16)]))
+}
+
+pub fn show_of(f: [u32; 4]) -> Option<Rect> {
+    (f[0] == MARK_SHOW).then_some(Rect { x: f[1], y: f[2], width: f[3] & 0xFFFF, height: f[3] >> 16 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virgl;
+
+    #[test]
+    fn a_share_has_one_number_never_given_again() {
+        let mut shares = Shares::new();
+        let a = shares.offer(1, 0x1000, 640, 480, 1).unwrap();
+        assert_eq!(shares.offer(1, 0x1000, 640, 480, 1), Some(a), "offered again: the same number");
+        let b = shares.offer(2, 0x1000, 64, 64, 1).unwrap();
+        assert_ne!(a, b, "another context's resource of the same number is another share");
+        assert_eq!(shares.forget(1, 0x1000).map(|s| s.number), Some(a));
+        assert!(shares.get(a).is_none());
+        let c = shares.offer(1, 0x1000, 640, 480, 1).unwrap();
+        assert!(c != a && c != b, "a number is never given again");
+        assert_eq!(shares.bind(a, 7, true), Err(Refused::NoSuch), "the old number finds nothing");
+    }
+
+    #[test]
+    fn a_bind_needs_the_number_and_the_proof() {
+        let mut shares = Shares::new();
+        let a = shares.offer(1, 0x1000, 640, 480, 1).unwrap();
+        assert_eq!(shares.bind(a + 1, 7, true), Err(Refused::NoSuch));
+        assert_eq!(shares.bind(a, 7, false), Err(Refused::NotProven));
+        assert!(shares.of_window(7).is_none(), "refused: nothing bound");
+        let bound = shares.bind(a, 7, true).unwrap();
+        assert_eq!((bound.context, bound.resource, bound.window), (1, 0x1000, Some(7)));
+        assert_eq!(shares.of_window(7).map(|s| s.number), Some(a));
+        assert!(shares.bind(a, 7, true).is_ok(), "bound again to the same window");
+        assert_eq!(shares.bind(a, 8, true), Err(Refused::Taken), "one window at a time");
+        assert!(shares.of_window(8).is_none());
+    }
+
+    #[test]
+    fn unbinding_keeps_the_share_and_forgetting_gives_back_the_bound_one() {
+        let mut shares = Shares::new();
+        let a = shares.offer(1, 0x1000, 640, 480, 1).unwrap();
+        shares.bind(a, 7, true).unwrap();
+        assert_eq!(shares.unbind(7).map(|s| (s.number, s.window)), Some((a, Some(7))));
+        assert_eq!(shares.unbind(7), None, "unbound once");
+        assert!(shares.get(a).is_some(), "the share stays, to be bound again");
+        assert!(shares.bind(a, 8, true).is_ok(), "free for another window now");
+        // Another context's resource of the same number destroyed: its
+        // own share, not this one (resource numbers are each context's).
+        let other = shares.offer(2, 0x1000, 64, 64, 1).unwrap();
+        assert_eq!(shares.forget(2, 0x1000).map(|s| s.number), Some(other));
+        assert_eq!(shares.get(a).and_then(|s| s.window), Some(8), "context 1's share untouched");
+        // Destroyed while bound: given back with its window, for the
+        // caller to take out of the compositor's context.
+        assert_eq!(shares.forget(1, 0x1000).map(|s| s.window), Some(Some(8)));
+        assert!(shares.of_window(8).is_none());
+        assert_eq!(shares.forget(1, 0x1000), None);
+    }
+
+    #[test]
+    fn a_closed_context_takes_all_its_shares_and_no_others() {
+        let mut shares = Shares::new();
+        let a = shares.offer(1, 0x1000, 8, 8, 1).unwrap();
+        let b = shares.offer(1, 0x1001, 8, 8, 1).unwrap();
+        let c = shares.offer(2, 0x1002, 8, 8, 1).unwrap();
+        shares.bind(b, 5, true).unwrap();
+        shares.bind(c, 6, true).unwrap();
+        let mut gone = [None; 4];
+        let mut n = 0;
+        shares.forget_context(1, |s| {
+            gone[n] = Some((s.number, s.window));
+            n += 1;
+        });
+        assert_eq!(&gone[..n], &[Some((a, None)), Some((b, Some(5)))]);
+        assert!(shares.get(a).is_none() && shares.get(b).is_none());
+        assert_eq!(shares.of_window(6).map(|s| s.number), Some(c), "another program's untouched");
+        let mut unbound = 0;
+        shares.unbind_all(|s| {
+            assert_eq!(s.number, c);
+            unbound += 1;
+        });
+        assert_eq!(unbound, 1);
+        assert!(shares.of_window(6).is_none() && shares.get(c).is_some());
+    }
+
+    #[test]
+    fn shares_fill_up() {
+        let mut shares = Shares::new();
+        for n in 0..SHARES_MAX as u32 {
+            assert!(shares.offer(1, 0x1000 + n, 1, 1, 1).is_some());
+        }
+        assert_eq!(shares.offer(2, 1, 1, 1, 1), None);
+        shares.forget(1, 0x1000);
+        assert!(shares.offer(2, 1, 1, 1, 1).is_some(), "room again once one is gone");
+    }
+
+    #[test]
+    fn a_place_is_cut_to_the_resource_and_the_screen_and_read_upwards() {
+        // A 640x480 window's whole picture at (100, 50) of a 1024x768
+        // screen: its row 0 (the top) is the resource's row 479, and the
+        // box's y is counted from the screen's bottom (768 - 50 - 480).
+        let p = Place { window: 1, x: 100, y: 50, src_x: 0, src_y: 0, width: 640, height: 480, scale: 1 };
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [100, 768 - 50 - 480, 640, 480], src: [0, 480, 640, -480] }));
+        // A piece: rows 10-19 of the window, columns 20-49.
+        let p = Place { window: 1, x: 120, y: 60, src_x: 20, src_y: 10, width: 30, height: 10, scale: 1 };
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [120, 768 - 60 - 10, 30, 10], src: [20, 470, 30, -10] }));
+        // Past the resource (a window larger than its picture): cut.
+        let p = Place { window: 1, x: 0, y: 0, src_x: 600, src_y: 400, width: 100, height: 100, scale: 1 };
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [0, 768 - 80, 40, 80], src: [600, 80, 40, -80] }));
+        // Past the screen: cut, in whole source pixels at a scale.
+        let p = Place { window: 1, x: 1000, y: 760, src_x: 0, src_y: 0, width: 100, height: 100, scale: 2 };
+        assert_eq!(place(&p, (640, 480), (1024, 768)), Some(Boxes { dst: [1000, 0, 24, 8], src: [0, 480, 12, -4] }));
+        // Nothing left, or out of range.
+        assert_eq!(place(&Place { src_x: 640, ..p }, (640, 480), (1024, 768)), None);
+        assert_eq!(place(&Place { x: 1024, scale: 1, ..p }, (640, 480), (1024, 768)), None);
+        assert_eq!(place(&Place { scale: 0, ..p }, (640, 480), (1024, 768)), None);
+        // (At (0, 0), where nine times would fit: refused for the scale.)
+        assert!(place(&Place { scale: 8, x: 0, y: 0, ..p }, (640, 480), (1024, 768)).is_some());
+        assert_eq!(place(&Place { scale: 9, x: 0, y: 0, ..p }, (640, 480), (1024, 768)), None);
+        assert_eq!(place(&Place { width: SIDE_MAX, ..p }, (640, 480), (1024, 768)), None);
+        assert_eq!(place(&Place { src_y: u32::MAX, ..p }, (640, 480), (1024, 768)), None);
+        assert_eq!(place(&p, (SIDE_MAX + 1, 480), (1024, 768)), None);
+    }
+
+    #[test]
+    fn a_place_never_reaches_outside_either_resource() {
+        // Every record over a grid of values: the source box inside the
+        // resource and the destination inside the screen.
+        let (rw, rh, sw, sh) = (37u32, 23u32, 101u32, 59u32);
+        let values = [0u32, 1, 5, 22, 23, 36, 37, 58, 59, 100, 101, 200];
+        for &x in &values {
+            for &y in &values {
+                for &sx in &values {
+                    for &sy in &values {
+                        for &(w, h) in &[(1, 1), (5, 7), (37, 23), (200, 200)] {
+                            for scale in 1..=3 {
+                                let p = Place { window: 1, x, y, src_x: sx, src_y: sy, width: w, height: h, scale };
+                                let Some(b) = place(&p, (rw, rh), (sw, sh)) else { continue };
+                                let [dx, dy, dw, dh] = b.dst;
+                                assert!(dx >= 0 && dy >= 0 && dw > 0 && dh > 0 && dx + dw <= sw as i32 && dy + dh <= sh as i32, "{p:?} -> {b:?}");
+                                let [ax, ay, aw, ah] = b.src;
+                                // Read upwards: rows ay + ah .. ay.
+                                assert!(ah < 0 && ax >= 0 && aw > 0 && ax + aw <= rw as i32 && ay + ah >= 0 && ay <= rh as i32, "{p:?} -> {b:?}");
+                                assert_eq!((dw, dh), (aw * scale as i32, -ah * scale as i32));
+                                // Counted from the bottom: the place's
+                                // top row is the box's last.
+                                assert_eq!(sh as i32 - dy - dh, y as i32, "{p:?} -> {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blit_is_virgls_and_passes_the_drivers_own_check() {
+        let boxes = Boxes { dst: [100, 50, 640, 480], src: [0, 480, 640, -480] };
+        let mut out = [0u32; BLIT_WORDS];
+        assert_eq!(blit(&mut out, 2, 2, 0x1005, 1, &boxes), Some(BLIT_WORDS));
+        assert_eq!(out[0], (21 << 16) | 16, "BLIT, 21 words after its header");
+        assert_eq!(out[1], 0xF, "RGBA, nearest, nothing else");
+        assert_eq!((out[4], out[6]), (2, 2), "the screen's resource, B8G8R8X8");
+        assert_eq!(&out[7..13], &[100, 50, 0, 640, 480, 1]);
+        assert_eq!((out[13], out[15]), (0x1005, 1), "the window's, B8G8R8A8");
+        assert_eq!(&out[16..22], &[0, 480, 0, 640, (-480i32) as u32, 1]);
+        // The words naming resources are the checker's for BLIT: both
+        // owned passes, either not owned is refused at its word.
+        assert!(virgl::check(&out, |r| r == 2 || r == 0x1005).is_ok());
+        assert!(virgl::check(&out, |r| r == 2).is_err());
+        assert!(virgl::check(&out, |r| r == 0x1005).is_err());
+        assert_eq!(blit(&mut [0u32; BLIT_WORDS - 1], 2, 2, 3, 1, &boxes), None);
+    }
+
+    #[test]
+    fn records_go_there_and_back() {
+        let p = Place { window: 9, x: 1, y: 2, src_x: 3, src_y: 4, width: 640, height: 480, scale: 2 };
+        let bytes = blit_records(&p);
+        let (a, b) = (fields(&bytes[..RECORD]).unwrap(), fields(&bytes[RECORD..]).unwrap());
+        assert_eq!(blit_of(a, b), Some(p));
+        assert_eq!(blit_of(b, a), None, "the second record is not a Blit's first");
+        let r = Rect { x: 5, y: 6, width: 1920, height: 1080 };
+        assert_eq!(show_of(fields(&show_record(r).unwrap()).unwrap()), Some(r));
+        assert_eq!(show_record(Rect { x: 0, y: 0, width: 0x10000, height: 1 }), None);
+        // Every mark is above any rectangle's x the display sends, and
+        // apart from k229-1's.
+        let marks = [crate::gpu::MARK_REPORT, crate::gpu::MARK_LAYOUT, crate::gpu::MARK_CURSOR, crate::gpu::MARK_HELLO, crate::gpu::MARK_SHAPE, MARK_BIND, MARK_UNBIND, MARK_BLIT, MARK_SHOW, MARK_PRESENT];
+        for (n, a) in marks.iter().enumerate() {
+            assert!(*a > 1 << 31);
+            assert!(marks[n + 1..].iter().all(|b| b != a));
+        }
+    }
+
+    #[test]
+    fn a_batchs_extras_keep_the_newest_serial_and_fit() {
+        let mut extra = Extra::default();
+        assert!(extra.is_empty());
+        extra.ask(5);
+        extra.ask(3);
+        assert_eq!(extra.present, Some(5), "an older serial does not replace a newer one");
+        extra.ask(6);
+        assert_eq!(extra.present, Some(6));
+        let mut wrap = Extra::default();
+        wrap.ask(u32::MAX);
+        wrap.ask(1);
+        assert_eq!(wrap.present, Some(1), "1 is newer than u32::MAX, wrapping");
+        assert!(newer(0, u32::MAX) && !newer(u32::MAX, 0) && !newer(7, 7));
+        for n in 0..BLITS_MAX as u32 + 3 {
+            extra.blit(Place { window: n, ..Place::default() });
+        }
+        assert_eq!((extra.blits().len(), extra.dropped), (BLITS_MAX, 3));
+        // Shown rectangles: one inside another is kept once; past the
+        // room, joined - never lost.
+        extra.show(Rect { x: 0, y: 0, width: 10, height: 10 });
+        extra.show(Rect { x: 2, y: 2, width: 3, height: 3 });
+        assert_eq!(extra.shown().len(), 1);
+        for n in 1..SHOWN_MAX as u32 + 4 {
+            extra.show(Rect { x: n * 100, y: 0, width: 10, height: 10 });
+        }
+        assert_eq!(extra.shown().len(), SHOWN_MAX);
+        for n in 0..SHOWN_MAX as u32 + 4 {
+            let r = Rect { x: n * 100, y: 0, width: 10, height: 10 };
+            assert!(extra.shown().iter().any(|s| s.covers(&r)), "rectangle {n} still shown");
+        }
+    }
+}

@@ -98,6 +98,14 @@ int taaj_glwindow_until_frame(const taaj_glwindow *gw);
  * wait past the time limit if what came was a message libc skips. */
 int taaj_glwindow_event(taaj_glwindow *gw, struct taaj_window_event *event, int timeout_ms);
 
+/* 1 when the display composes the window from the context's texture on
+ * the host's GPU and nothing is copied back (k229-compose-1: Mesa draws
+ * with virgl, and the display took the texture); 0 when each frame is
+ * copied into the window's pixels. A TAAJ_WINDOW_BUFFERED event, passed
+ * on by taaj_glwindow_event, says each change. TAAJ_GLWINDOW_READBACK=1
+ * in the environment: always copied. */
+int taaj_glwindow_on_gpu(const taaj_glwindow *gw);
+
 /* The window and the context, for what this library does not wrap. */
 taaj_window *taaj_glwindow_window(taaj_glwindow *gw);
 OSMesaContext taaj_glwindow_context(taaj_glwindow *gw);

@@ -286,18 +286,41 @@ struct Screen {
     plane_at: Option<(u32, u32)>,
     /// A Cursor record for the next flush, after its rectangles.
     plane_record: Option<[u8; virtio::gpu::RECORD]>,
+    /// The GPU's part of the next flush (k229-compose-1): where windows
+    /// composed on the GPU are drawn (Blit), the rectangles drawn by
+    /// blits alone (Show), and whether to ask when it is shown
+    /// (Present, with the next serial).
+    blits: Vec<virtio::compose::Place>,
+    shows: Vec<virtio::gpu::Rect>,
+    present: bool,
+    serial: u32,
+    /// The driver's records on the Hello's channel, for the server to
+    /// read (Bound, Unbound, Presented), and whether the driver ended
+    /// since the server last looked.
+    answers: Vec<[u32; 4]>,
+    driver_ended: bool,
+    /// The arrow drawn into the screen (no cursor plane): where, in the
+    /// desktop's pixels, and where it was drawn or taken away since the
+    /// last batch - the CPU's picture copied there, which the GPU's
+    /// blits must cover again (k229-compose-1).
+    arrow_at: Option<Rect>,
+    arrow_touched: Vec<Rect>,
 }
 
 /// The GPU's cursor plane (k229-1): the channel the driver answers on
 /// and keeps while it runs - its closing says the driver ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plane {
-    /// None: no GPU, no answer channel to be had, or the driver has no
-    /// plane. The arrow is drawn into the screen.
+    /// None: no GPU, or no answer channel to be had. The arrow is drawn
+    /// into the screen.
     None,
     /// Asked; drawn into the screen until the answer.
     Asked(Handle),
     On(Handle),
+    /// The driver has no plane - the arrow is drawn into the screen -
+    /// but its channel is kept: its answers about windows composed on
+    /// the GPU come on it (k229-compose-1).
+    Without(Handle),
 }
 
 impl Screen {
@@ -327,27 +350,109 @@ impl Screen {
     /// host's screen and shows it. One message, every rectangle in it.
     /// And where the arrow is now, on the cursor plane (k229-1): a
     /// record after the rectangles.
-    fn flush(&mut self) {
-        let Some(gpu) = self.gpu else { return };
-        if self.changed.is_empty() && self.plane_record.is_none() {
-            return;
+    ///
+    /// The GPU's part (k229-compose-1) after them: each Blit (two
+    /// records), each Show, and a Present when anything was blitted -
+    /// the driver does the copies, then the blits, then shows it all.
+    fn flush(&mut self) -> Option<u32> {
+        let gpu = self.gpu?;
+        if self.changed.is_empty() && self.plane_record.is_none() && self.blits.is_empty() && self.shows.is_empty() {
+            return None;
         }
-        let mut message = [0u8; virtio::gpu::RECORD * (virtio::gpu::BATCH_MAX + 1)];
-        let mut length = 0;
+        let records = self.changed.rects().len() + 1 + virtio::compose::BLIT_RECORDS * self.blits.len() + self.shows.len() + 1;
+        let mut message = Vec::with_capacity(virtio::gpu::RECORD * records);
         for r in self.changed.rects() {
             for field in [r.x, r.y, r.width, r.height] {
-                message[length..length + 4].copy_from_slice(&field.to_le_bytes());
-                length += 4;
+                message.extend_from_slice(&field.to_le_bytes());
             }
         }
         if let Some(record) = self.plane_record {
-            message[length..length + record.len()].copy_from_slice(&record);
-            length += record.len();
+            message.extend_from_slice(&record);
         }
-        // A driver with no room: these join the next flush.
-        if taaj::send(gpu, &message[..length], &[]).is_ok() {
-            self.changed = virtio::gpu::Batch::default();
-            self.plane_record = None;
+        for place in &self.blits {
+            message.extend_from_slice(&virtio::compose::blit_records(place));
+        }
+        for r in &self.shows {
+            if let Some(record) = virtio::compose::show_record(*r) {
+                message.extend_from_slice(&record);
+            }
+        }
+        let present = self.present.then(|| self.serial.wrapping_add(1));
+        if let Some(serial) = present {
+            message.extend_from_slice(&virtio::compose::record([virtio::compose::MARK_PRESENT, serial, 0, 0]));
+        }
+        // A driver with no room: these join the next flush - but the
+        // blits are of this frame, and a later frame sends its own.
+        let sent = message.len() <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message, &[]).is_ok();
+        (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
+        if !sent {
+            return None;
+        }
+        self.changed = virtio::gpu::Batch::default();
+        self.plane_record = None;
+        if let Some(serial) = present {
+            self.serial = serial;
+        }
+        present
+    }
+
+    /// Whether windows can be composed on the GPU (k229-compose-1): a
+    /// virtio GPU's screen whose driver is there to answer.
+    fn gpu_composes(&self) -> bool {
+        self.gpu.is_some() && matches!(self.plane, Plane::On(_) | Plane::Without(_))
+    }
+
+    /// Window `window`'s share `share` and its proof passed to the
+    /// driver (gpu.idl's Bind); its answer comes on the Hello's channel.
+    fn bind(&mut self, window: u32, share: u32, proof: Handle) -> bool {
+        let Some(gpu) = self.gpu.filter(|_| self.gpu_composes()) else {
+            let _ = taaj::close(proof);
+            return false;
+        };
+        let record = virtio::compose::record([virtio::compose::MARK_BIND, window, share, 0]);
+        if taaj::send(gpu, &record, &[proof]).is_err() {
+            let _ = taaj::close(proof);
+            return false;
+        }
+        true
+    }
+
+    /// Window `window` shows no share now (gpu.idl's Unbind).
+    fn unbind(&mut self, window: u32) {
+        if let Some(gpu) = self.gpu {
+            let _ = taaj::send(gpu, &virtio::compose::record([virtio::compose::MARK_UNBIND, window, 0, 0]), &[]);
+        }
+    }
+
+    /// The desktop's `piece` of window `window`, whose content's corner
+    /// is at (`content_x`, `content_y`), drawn by the GPU: a Blit for
+    /// each monitor that shows part of it, at that monitor's scale (as
+    /// `present` copies).
+    fn gpu_blit(&mut self, window: u32, content_x: i32, content_y: i32, piece: Rect) {
+        let layout = self.layout;
+        for (m, (x, y, width, height)) in layout.parts((piece.x, piece.y, piece.width, piece.height)) {
+            let s = m.scale;
+            let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
+            let (src_x, src_y) = (x - content_x, y - content_y);
+            if to_x < 0 || to_y < 0 || src_x < 0 || src_y < 0 || width > 0xFFFF || height > 0xFFFF {
+                continue;
+            }
+            self.blits.push(virtio::compose::Place { window, x: to_x as u32, y: to_y as u32, src_x: src_x as u32, src_y: src_y as u32, width, height, scale: s });
+            self.present = true;
+        }
+    }
+
+    /// The desktop's `area`, drawn by blits alone: shown on each monitor
+    /// without a copy of the guest's memory (gpu.idl's Show).
+    fn gpu_show(&mut self, area: Rect) {
+        let layout = self.layout;
+        for (m, (x, y, width, height)) in layout.parts((area.x, area.y, area.width, area.height)) {
+            let s = m.scale;
+            let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
+            let on = Rect::new(to_x, to_y, width * s, height * s).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+            if !on.is_empty() {
+                self.shows.push(virtio::gpu::Rect { x: on.x as u32, y: on.y as u32, width: on.width, height: on.height });
+            }
         }
     }
 
@@ -359,7 +464,7 @@ impl Screen {
     /// The channel the GPU's driver answers on, while there is one.
     fn plane_channel(&self) -> Option<Handle> {
         match self.plane {
-            Plane::Asked(channel) | Plane::On(channel) => Some(channel),
+            Plane::Asked(channel) | Plane::On(channel) | Plane::Without(channel) => Some(channel),
             Plane::None => None,
         }
     }
@@ -392,8 +497,16 @@ impl Screen {
     /// asked. False if the channel waited on changed.
     fn plane_event(&mut self, arrow: &mut Pointer, x: i32, y: i32) -> bool {
         let Some(channel) = self.plane_channel() else { return false };
-        let mut answer = [0u8; 1];
+        let mut answer = [0u8; virtio::gpu::RECORD];
         match taaj::receive(channel, &mut answer, &mut []) {
+            // The GPU's composition (k229-compose-1): a record, for the
+            // server (`Server::gpu_answered`).
+            Ok((virtio::gpu::RECORD, _)) => {
+                if let Some(fields) = virtio::compose::fields(&answer) {
+                    self.answers.push(fields);
+                }
+                true
+            }
             Ok((1, _)) if answer[0] == 1 && self.plane == Plane::Asked(channel) => {
                 let drawn = arrow.shown().is_some();
                 self.hide_arrow(arrow);
@@ -406,15 +519,18 @@ impl Screen {
                 true
             }
             Ok((1, _)) if answer[0] == 0 => {
-                let _ = taaj::close(channel);
-                self.plane = Plane::None;
+                // The channel kept: the driver's other answers come on it.
+                self.plane = Plane::Without(channel);
                 println!("[display] the GPU's driver has no cursor plane: the arrow drawn into the screen");
-                false
+                true
             }
             // Nothing else is ever sent: a second answer is ignored.
             Ok(_) => true,
             Err(_) => {
                 let _ = taaj::close(channel);
+                // Its windows' GPU pixels went with it (k229-compose-1).
+                self.driver_ended = true;
+                (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
                 let shown = self.plane() && self.plane_at.is_some();
                 self.plane = Plane::None;
                 (self.plane_shape, self.plane_at, self.plane_record) = (None, None, None);
@@ -500,6 +616,7 @@ impl Screen {
     /// its scale changed, then its place - nothing drawn, nothing
     /// copied to the host. Damage never holds the arrow there.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
+        let (desk_x, desk_y) = (x, y);
         let (x, y, scale) = self.layout.to_screen(x, y);
         if self.plane() {
             if self.plane_shape != Some(scale) && self.send_shape(scale) {
@@ -518,6 +635,11 @@ impl Screen {
         }
         arrow.show(&mut self.surface(), x, y);
         self.touch_arrow(x, y);
+        // In the desktop's pixels, as big as at the smallest scale.
+        let most = gfx::SCALE_MAX;
+        let at = Rect::new(desk_x, desk_y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most);
+        self.arrow_at = Some(at);
+        self.arrow_touched.push(at);
     }
 
     /// The arrow's picture at `scale`, to the GPU's driver (k229-1,
@@ -559,6 +681,18 @@ impl Screen {
             self.touch_arrow(x, y);
         }
         arrow.hide(&mut self.surface());
+        // Where it was is the CPU's picture again, copied to the host:
+        // the GPU draws its windows there again (k229-compose-1).
+        if let Some(was) = self.arrow_at.take() {
+            self.arrow_touched.push(was);
+        }
+    }
+
+    /// The desktop's rectangle the arrow drawn into the screen covers
+    /// at most (k229-compose-1): left out of the GPU's blits. None on
+    /// the cursor plane.
+    fn arrow_rect(&self) -> Option<Rect> {
+        self.arrow_at
     }
 
     /// The most an arrow at (x, y) covers: drawn as big as the biggest
@@ -706,6 +840,33 @@ struct Client {
     /// `gui::frames`): one at most - a second answers the first,
     /// discarded.
     frame: Option<frames::Asked>,
+    /// Its pixels on the GPU (k229-compose-1).
+    gpu: OnGpu,
+    /// Its frame request, answered Shown by a batch that blitted it but
+    /// held until the driver says that batch is on the screen
+    /// (`gui::compose::Held`).
+    frame_held: Option<gui::compose::Held>,
+}
+
+/// Whether a window's pixels are a GPU resource the display composes on
+/// the GPU (k229-compose-1, window.idl's Buffer): its memory is shown
+/// until the driver has bound the share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnGpu {
+    No,
+    /// Bind sent for this share; the memory shown until Bound.
+    Asked(u32),
+    /// Composed from this share's resource, of this size.
+    Yes { share: u32, width: u32, height: u32 },
+}
+
+impl OnGpu {
+    fn share(self) -> Option<u32> {
+        match self {
+            OnGpu::No => None,
+            OnGpu::Asked(share) | OnGpu::Yes { share, .. } => Some(share),
+        }
+    }
 }
 
 /// A request for a file (K279) passed to the chooser: the window that
@@ -3031,7 +3192,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -3135,6 +3296,12 @@ impl Server {
                 self.dragged(id, length, handles);
                 return true;
             }
+            // Its pixels a GPU resource (k229-compose-1): its proof comes
+            // with it.
+            Some(Request::Buffer(share)) => {
+                self.buffer(slot, share, handles);
+                return true;
+            }
             _ => {}
         }
         for &handle in handles {
@@ -3155,7 +3322,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_)) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. } | Request::Wallpaper { .. } | Request::Drag(_) | Request::Buffer(_)) => {} // above
             // A file asked for (K279): passed to the chooser.
             Some(Request::Choose { save, title, name }) => self.choose(id, save, title, name),
             Some(Request::Done(kept)) => self.choice_done(id, kept),
@@ -3286,6 +3453,196 @@ impl Server {
             None => {}
         }
         true
+    }
+
+    /// A window's Buffer (k229-compose-1): its pixels are the GPU
+    /// resource shared as `share`, its proof the one handle with it -
+    /// passed to the GPU's driver, which checks the proof and answers
+    /// (`gpu_answered`). The window's memory is shown until then. Share
+    /// 0: the memory again. Answered Buffered at once when there is no
+    /// composition on the GPU here (1) or the request is malformed (2).
+    fn buffer(&mut self, slot: usize, share: u32, handles: &[Handle]) {
+        let Some(client) = self.clients[slot].as_mut() else {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+            return;
+        };
+        let (id, was) = (client.id, client.gpu);
+        let proof = match *handles {
+            [proof] if share != 0 => Some(proof),
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                None
+            }
+        };
+        // Whatever it had is let go first.
+        if was != OnGpu::No {
+            client.gpu = OnGpu::No;
+            self.screen.unbind(id);
+            if let Some(window) = self.desktop.window(id) {
+                self.damage.add(window.content);
+            }
+        }
+        let status = match proof {
+            None if share == 0 => 1,
+            None => 2,
+            Some(proof) if self.screen.bind(id, share, proof) => {
+                if let Some(client) = self.clients[slot].as_mut() {
+                    client.gpu = OnGpu::Asked(share);
+                }
+                return;
+            }
+            Some(_) => 1,
+        };
+        if let Some(client) = &self.clients[slot] {
+            client.send(Event::Buffered(status));
+        }
+    }
+
+    /// What the GPU's driver said on the Hello's channel
+    /// (k229-compose-1): a share bound or refused, a share gone, a batch
+    /// on the screen - and, if it ended, every window's GPU pixels gone
+    /// with it. A window whose pixels change between its memory and the
+    /// GPU's is drawn again, and told (Buffered).
+    fn gpu_answered(&mut self) {
+        let answers = core::mem::take(&mut self.screen.answers);
+        let ended = core::mem::take(&mut self.screen.driver_ended);
+        let mut presented = None;
+        for [kind, window, status, size] in answers {
+            match kind {
+                virtio::compose::ANSWER_BOUND => {
+                    let Some(client) = self.clients.iter_mut().flatten().find(|c| c.id == window) else { continue };
+                    let OnGpu::Asked(share) = client.gpu else { continue };
+                    let (width, height) = (size & 0xFFFF, size >> 16);
+                    if status == 0 {
+                        client.gpu = OnGpu::Yes { share, width, height };
+                        client.send(Event::Buffered(0));
+                        println!("[display] window {window} composed on the GPU (share {share}, {width}x{height})");
+                    } else {
+                        client.gpu = OnGpu::No;
+                        // 5: the device has no 3D - its memory, as asked of
+                        // a display with no GPU composition.
+                        client.send(Event::Buffered(if status == 5 { 1 } else { 2 }));
+                        println!("[display] window {window}: its share {share} refused by the GPU's driver ({status})");
+                    }
+                    if let Some(w) = self.desktop.window(window) {
+                        self.damage.add(w.content);
+                    }
+                }
+                virtio::compose::ANSWER_UNBOUND => {
+                    // `size` is the share's number here.
+                    let Some(client) = self.clients.iter_mut().flatten().find(|c| c.id == window && c.gpu.share() == Some(size)) else { continue };
+                    client.gpu = OnGpu::No;
+                    client.send(Event::Buffered(3));
+                    println!("[display] window {window}: its GPU pixels are gone ({status}): its memory shown");
+                    if let Some(w) = self.desktop.window(window) {
+                        self.damage.add(w.content);
+                    }
+                }
+                virtio::compose::ANSWER_PRESENTED => {
+                    let serial = window;
+                    presented = Some(match presented {
+                        Some(had) if virtio::compose::newer(had, serial) => had,
+                        _ => serial,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if ended {
+            for client in self.clients.iter_mut().flatten() {
+                if client.gpu != OnGpu::No {
+                    client.gpu = OnGpu::No;
+                    client.send(Event::Buffered(3));
+                    if let Some(w) = self.desktop.window(client.id) {
+                        self.damage.add(w.content);
+                    }
+                }
+            }
+        }
+        self.release_frames(presented, ended);
+    }
+
+    /// Held frame answers given (`gui::compose::release`): the batch they
+    /// wait for is shown, they waited long enough, or (`all`) the driver
+    /// ended. The time is the driver's word's: when the fence came back.
+    fn release_frames(&mut self, presented: Option<u32>, all: bool) {
+        let now = taaj::ticks();
+        let time = taaj::monotonic_ns();
+        for client in self.clients.iter_mut().flatten() {
+            let Some(held) = client.frame_held else { continue };
+            if all || gui::compose::release(&held, presented, now) {
+                client.frame_held = None;
+                client.send(Event::Shown { serial: held.asked.serial, outcome: Outcome::Shown, time, refresh: frames::REFRESH_NS });
+                self.frames_answered[Outcome::Shown as usize] += 1;
+            }
+        }
+    }
+
+    /// The parts of window `id`'s content inside `area` the GPU draws
+    /// (k229-compose-1): none unless it is composed on the GPU, seen,
+    /// and the screen is drawn the ordinary way (not the magnifier, not
+    /// the system's own trusted screens, which no program's pixels may
+    /// reach); then its content less whatever is drawn over it - the
+    /// frames of the windows above, the menus, the notices,
+    /// the drag's label, the animations' outlines, and the arrow when
+    /// it is drawn into the screen (`gui::compose::visible`). None also
+    /// when too many pieces would be needed: the CPU's picture stays
+    /// there.
+    fn gpu_pieces(&self, id: Id, area: Rect) -> Option<Vec<Rect>> {
+        if self.zoom > 1 || self.trusted.active() || self.blanker.blank() || !self.screen.gpu_composes() {
+            return None;
+        }
+        let client = self.clients.iter().flatten().find(|c| c.id == id)?;
+        let OnGpu::Yes { width, height, .. } = client.gpu else { return None };
+        let window = self.desktop.window(id).filter(|w| !w.hidden())?;
+        // The resource's picture where the content is; past it, the CPU's.
+        let content = Rect::new(window.content.x, window.content.y, window.content.width.min(width), window.content.height.min(height));
+        let inside = content.clip(&area);
+        if inside.is_empty() {
+            return Some(Vec::new());
+        }
+        // Not its grip (K40): the grip's lines are drawn over the
+        // content, and left out the 12x12 corner would show the window's
+        // memory - stale once its frames stay on the GPU. The GPU's
+        // picture goes over the grip instead (the corner still resizes);
+        // drawing it over on the GPU is k229-blend-1's, with shadows.
+        let mut above: Vec<Rect> = self.desktop.stack().skip_while(|w| w.id != id).skip(1).filter(|w| !w.hidden()).map(|w| w.frame()).collect();
+        if self.desktop.menu_open() {
+            above.push(self.desktop.menu_area());
+        }
+        if self.desktop.task_list_open() {
+            above.push(self.desktop.task_list_area());
+        }
+        if !self.notices.is_empty() {
+            above.push(self.notice_area());
+        }
+        if let Some(drag) = self.drag.as_ref() {
+            above.push(self.drag_rect(drag.label.len(), self.pointer_at));
+        }
+        above.extend(self.animations.outlines(self.animated_at));
+        if let Some(arrow) = self.screen.arrow_rect() {
+            above.push(arrow);
+        }
+        gui::compose::visible(inside, &above)
+    }
+
+    /// The windows composed on the GPU in `area`, bottom to top, and the
+    /// parts of each the GPU draws.
+    fn gpu_windows(&self, area: Rect) -> Vec<(Id, Rect, Vec<Rect>)> {
+        let mut out = Vec::new();
+        if !self.screen.gpu_composes() || !self.clients.iter().flatten().any(|c| matches!(c.gpu, OnGpu::Yes { .. })) {
+            return out;
+        }
+        for window in self.desktop.stack() {
+            if let Some(pieces) = self.gpu_pieces(window.id, area).filter(|p| !p.is_empty()) {
+                out.push((window.id, window.content, pieces));
+            }
+        }
+        out
     }
 
     /// A program's answer to `Event::Resize` (K40): its window is now
@@ -3697,7 +4054,7 @@ impl Server {
             }
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None, gpu: OnGpu::No, frame_held: None };
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
             // it on with the old display, and this one's may differ if
@@ -4107,6 +4464,11 @@ impl Server {
     /// Closes a program's window: its handles, its mapping, its place.
     fn close(&mut self, slot: usize) {
         let Some(client) = self.clients[slot].take() else { return };
+        // Its GPU pixels let go (k229-compose-1): out of the driver's
+        // compositor's context.
+        if client.gpu != OnGpu::No {
+            self.screen.unbind(client.id);
+        }
         let _ = taaj::memory_unmap(client.pixels.cast_mut().cast());
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
@@ -5031,7 +5393,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -5443,7 +5805,10 @@ fn main() -> i64 {
                 From::AccessSetting => server.access_setting_event(waited[ready]),
                 // The GPU's driver about its cursor plane (k229-1).
                 From::Plane => {
-                    if !server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y) {
+                    let same = server.screen.plane_event(&mut mouse.arrow, mouse.x, mouse.y);
+                    // Its answers about windows on the GPU (k229-compose-1).
+                    server.gpu_answered();
+                    if !same {
                         // Its channel changed: wait again with the new one.
                         break;
                     }
@@ -5576,6 +5941,8 @@ fn main() -> i64 {
         // Whether this batch drew the screen: the windows' frame requests
         // waiting are answered by it (window-frames-1).
         let mut drew = false;
+        // The windows the GPU drew in it (k229-compose-1).
+        let mut blitted: Vec<Id> = Vec::new();
         // The screen off (K244): nothing drawn; waking draws it all.
         if server.blanker.blank() {
             batch.moved = false;
@@ -5584,8 +5951,28 @@ fn main() -> i64 {
             server.drawn_tick = now;
             server.frames += 1;
             server.screen.hide_arrow(&mut mouse.arrow);
+            // Windows composed on the GPU (k229-compose-1): a damaged
+            // rectangle the GPU draws every pixel of - one such window's
+            // content with nothing over it, a frame of glspin's - is not
+            // composed on the CPU at all, nor copied to the host: only
+            // blitted and shown. Every other is composed as ever, and
+            // the GPU then draws its windows' visible parts over it.
+            let mut composed = Vec::new();
             for rect in damage.rects() {
+                let area = rect.clip(&server.desktop.screen());
+                let on_gpu = server.gpu_windows(area);
+                if on_gpu.iter().any(|(_, _, pieces)| pieces.as_slice() == [area]) {
+                    for (id, content, pieces) in on_gpu {
+                        for piece in pieces {
+                            server.screen.gpu_blit(id, content.x, content.y, piece);
+                        }
+                        blitted.push(id);
+                    }
+                    server.screen.gpu_show(area);
+                    continue;
+                }
                 server.compose(*rect);
+                composed.push(area);
             }
             if server.zoom > 1 && !server.trusted.active() {
                 // The magnifier (K127): the whole view again, as the
@@ -5594,12 +5981,28 @@ fn main() -> i64 {
             } else if drawn || batch.moved {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
+            // The GPU's windows over what the CPU drew and copied: the
+            // composed rectangles, and where the arrow drawn into the
+            // screen came and went.
+            composed.extend(core::mem::take(&mut server.screen.arrow_touched));
+            for area in composed {
+                for (id, content, pieces) in server.gpu_windows(area) {
+                    for piece in pieces {
+                        server.screen.gpu_blit(id, content.x, content.y, piece);
+                    }
+                    blitted.push(id);
+                }
+            }
         }
-        // A virtio GPU's screen (K123): what was drawn, shown.
-        server.screen.flush();
+        server.screen.arrow_touched.clear();
+        // A virtio GPU's screen (K123): what was drawn, shown - and the
+        // serial the GPU's driver answers once it is on the screen, if
+        // the GPU drew windows in it (k229-compose-1).
+        let presented = server.screen.flush();
         // The windows that asked when their frame is shown, told: those
         // this batch drew, and those whose time has come (`gui::frames`).
-        server.answer_frames(drew);
+        // A window the GPU drew waits for the driver's word (`Held`).
+        server.answer_frames(drew, &blitted, presented);
         // What an animation's frame cost, from its time to the screen:
         // logged when the last ends (the measure the frames are kept to).
         if let Some(at) = animated {
@@ -5788,16 +6191,32 @@ impl Server {
     /// that asked in an earlier tick; a window not seen (minimised, or
     /// the screen off), throttled, a second after it asked. `time` is
     /// now, just after the flush: when the frame went to the screen.
-    fn answer_frames(&mut self, drew: bool) {
+    ///
+    /// A window the GPU drew in this batch (`blitted`, k229-compose-1),
+    /// asked Present as `presented`: its Shown is held until the GPU's
+    /// driver says that batch is on the screen (`gpu_answered`) - its
+    /// fence answered, the host's GL done - or half a second has gone.
+    fn answer_frames(&mut self, drew: bool, blitted: &[Id], presented: Option<u32>) {
         let now = taaj::ticks();
         let time = taaj::monotonic_ns();
         let damage_waiting = !self.damage.is_empty();
         let blank = self.blanker.blank();
+        // Held answers whose driver never said: given now.
+        self.release_frames(None, false);
         for client in self.clients.iter_mut().flatten() {
             let Some(asked) = client.frame else { continue };
             let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
             if let Some(outcome) = frames::answer(asked, now, drew, seen, damage_waiting) {
                 client.frame = None;
+                if let (Outcome::Shown, Some(serial), true) = (outcome, presented, blitted.contains(&client.id)) {
+                    // One held a window: an older one held is answered now
+                    // (its batch went before this one's).
+                    if let Some(old) = client.frame_held.replace(gui::compose::Held { asked, serial, since: now }) {
+                        client.send(Event::Shown { serial: old.asked.serial, outcome, time, refresh: frames::REFRESH_NS });
+                        self.frames_answered[outcome as usize] += 1;
+                    }
+                    continue;
+                }
                 client.send(Event::Shown { serial: asked.serial, outcome, time, refresh: frames::REFRESH_NS });
                 self.frames_answered[outcome as usize] += 1;
             }
@@ -5812,9 +6231,11 @@ impl Server {
             .iter()
             .flatten()
             .filter_map(|client| {
-                let asked = client.frame?;
+                // A held answer (k229-compose-1): by its time at the latest.
+                let held = client.frame_held.map(|held| held.since + gui::compose::HELD_TICKS);
+                let Some(asked) = client.frame else { return held };
                 let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
-                Some(frames::due(asked, seen))
+                Some(held.map_or(frames::due(asked, seen), |held| held.min(frames::due(asked, seen))))
             })
             .min()
     }

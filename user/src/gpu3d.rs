@@ -16,7 +16,7 @@
 //! Used by `virglcheck` and, under C names, by libc's taaj/gpu3d.h (Mesa's
 //! virgl winsys).
 
-use protocols::gpu3d::{Caps, Capset, Create, Created, Destroy, Done, Open, Opened, Submit, Transfer};
+use protocols::gpu3d::{Caps, Capset, Create, Created, Destroy, Done, Open, Opened, Share, Shared, Submit, Transfer};
 
 use crate::{Error, Handle};
 
@@ -248,6 +248,36 @@ impl Gpu3d {
             Some(Created { status: 0, resource, offset }) => Ok((resource, offset)),
             Some(Created { status, .. }) => Err(Gpu3dError::Status(status)),
             None => Err(Gpu3dError::Gone),
+        }
+    }
+
+    /// `resource` (a render target this context made) shared with the
+    /// display (k229-compose-1, idl/gpu3d.idl's Share): the share's
+    /// number and its proof, a handle - give both to the window
+    /// (`window::Window::buffer`), and the display composes the window
+    /// from the resource on the GPU.
+    pub fn share(&mut self, resource: u32) -> Result<(u32, Handle), Gpu3dError> {
+        let mut request = [0u8; 8];
+        let length = (Share { resource }).encode(&mut request).ok_or(Gpu3dError::Status(4))?;
+        crate::send(self.channel, &request[..length], &[]).map_err(|_| Gpu3dError::Gone)?;
+        match crate::object_wait_until(&[self.channel], crate::ticks() + ANSWER_WAIT) {
+            Ok(Some(_)) => {}
+            _ => return Err(Gpu3dError::Gone),
+        }
+        let mut answer = [0u8; 16];
+        let mut handles = [0u64; 1];
+        let (n, count) = crate::receive(self.channel, &mut answer, &mut handles).map_err(|_| Gpu3dError::Gone)?;
+        match (Shared::decode(&answer[..n]), count) {
+            (Some(Shared { status: 0, share }), 1) => Ok((share, handles[0])),
+            (shared, _) => {
+                for &handle in &handles[..count] {
+                    let _ = crate::close(handle);
+                }
+                Err(match shared {
+                    Some(s) => Gpu3dError::Status(s.status),
+                    None => Gpu3dError::Gone,
+                })
+            }
         }
     }
 

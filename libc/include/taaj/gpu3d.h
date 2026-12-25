@@ -56,6 +56,14 @@ long taaj_gpu3d_caps(taaj_gpu3d *gpu, void *out, size_t room);
  * and the offset of its piece, or -1. */
 int taaj_gpu3d_create(taaj_gpu3d *gpu, const struct taaj_gpu3d_resource *r, uint32_t size, uint32_t *id, uint64_t *offset);
 int taaj_gpu3d_destroy(taaj_gpu3d *gpu, uint32_t id);
+/* Resource `id` - a 2D render target this context made - shared with the
+ * display (k229-compose-1): 0, its share's number in *share and its
+ * proof, a handle, in *proof - give both to the window
+ * (taaj_window_buffer, taaj/window.h), and the display composes the
+ * window from the resource on the host's GPU. Destroying the resource,
+ * or closing the context, ends the share. -1: EPERM (not this context's,
+ * or not a render target), ENOSPC (the driver's shares are full). */
+int taaj_gpu3d_share(taaj_gpu3d *gpu, uint32_t id, uint32_t *share, uint64_t *proof);
 /* `length` bytes of virgl commands at `offset` of the arena, run. */
 int taaj_gpu3d_submit(taaj_gpu3d *gpu, uint64_t offset, uint32_t length);
 /* A box of `level` of resource `id` copied TO_HOST or FROM_HOST, its

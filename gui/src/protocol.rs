@@ -262,6 +262,7 @@ const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
 const SHOWN: u8 = 22;
+const BUFFERED: u8 = 23;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -383,6 +384,12 @@ pub enum Event<'a> {
     /// (or answered, if not shown); `refresh`, nanoseconds from one of
     /// the display's frames to the next. Window event 22.
     Shown { serial: u32, outcome: crate::frames::Outcome, time: u64, refresh: u32 },
+    /// The answer to `Request::Buffer` (k229-compose-1), and said again
+    /// when the GPU's pixels stop being shown: 0 composed from the GPU
+    /// resource; 1 the window's memory is shown (no GPU composition, or
+    /// share 0 asked); 2 refused; 3 gone (the resource destroyed, or the
+    /// GPU's driver started again). Window event 23.
+    Buffered(u8),
 }
 
 impl<'a> Event<'a> {
@@ -481,6 +488,10 @@ impl<'a> Event<'a> {
                 writer.byte(CHOSEN)?;
                 writer.bytes(&bytes[1..n])?;
             }
+            Event::Buffered(status) => {
+                writer.byte(BUFFERED)?;
+                writer.byte(status)?;
+            }
             Event::Shown { serial, outcome, time, refresh } => {
                 writer.byte(SHOWN)?;
                 writer.bytes(&serial.to_le_bytes())?;
@@ -528,6 +539,7 @@ impl<'a> Event<'a> {
             (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (INPUT_METHOD_ON, 1) if rest[0] <= 1 => Some(Event::InputMethod(rest[0] == 1)),
             (REDRAW, 0) => Some(Event::Redraw),
+            (BUFFERED, 1) if rest[0] <= 3 => Some(Event::Buffered(rest[0])),
             (SHOWN, 17) => Some(Event::Shown {
                 serial: u32::from_le_bytes(rest[0..4].try_into().ok()?),
                 outcome: crate::frames::Outcome::from_byte(rest[4])?,
@@ -573,6 +585,7 @@ const OPACITY: u8 = 15;
 pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
 const FRAME: u8 = 18;
+const BUFFER: u8 = 19;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only
@@ -672,6 +685,12 @@ pub enum Request<'a> {
     /// damage. One waits a window; a second answers the first at once,
     /// discarded. Window request 18.
     Frame(u32),
+    /// This window's pixels are a GPU resource the program shares
+    /// (k229-compose-1): the share's number, and with the message its
+    /// proof (one handle) - from the GPU's driver (gpu3d's Share). 0,
+    /// with no handle: the window's memory again. Answered by
+    /// `Event::Buffered`. Window request 19.
+    Buffer(u32),
 }
 
 /// A `Request::Choose` the display passes on: a title of at most
@@ -794,6 +813,10 @@ impl<'a> Request<'a> {
                 writer.byte(FRAME)?;
                 writer.bytes(&serial.to_le_bytes())?;
             }
+            Request::Buffer(share) => {
+                writer.byte(BUFFER)?;
+                writer.bytes(&share.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -841,6 +864,7 @@ impl<'a> Request<'a> {
             }
             (DONE, 1) if rest[0] <= 1 => Some(Request::Done(rest[0] == 1)),
             (FRAME, 4) => Some(Request::Frame(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (BUFFER, 4) => Some(Request::Buffer(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             _ => None,
         }
     }
@@ -979,6 +1003,8 @@ mod tests {
             Event::Shown { serial: 0x1234_5678, outcome: crate::frames::Outcome::Shown, time: 0x0102_0304_0506_0708, refresh: 10_000_000 },
             Event::Shown { serial: u32::MAX, outcome: crate::frames::Outcome::Discarded, time: u64::MAX, refresh: 0 },
             Event::Shown { serial: 1, outcome: crate::frames::Outcome::Throttled, time: 0, refresh: 1 },
+            Event::Buffered(0),
+            Event::Buffered(3),
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -1026,7 +1052,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }, Request::InputMethod, Request::Commit("你好".as_bytes()), Request::Caret { x: 40, y: 300, height: 16 }, Request::Motion(true), Request::Motion(false), Request::Wallpaper { width: 1920, height: 1080 }, Request::Wallpaper { width: 0, height: 0 }, Request::Drag(1), Request::Drag(CLIPBOARD_MAX), Request::Opacity(0), Request::Opacity(200), Request::Opacity(255), Request::Choose { save: true, title: "Save the picture", name: "pic.png" }, Request::Choose { save: false, title: "", name: "" }, Request::Done(true), Request::Done(false), Request::Frame(0), Request::Frame(u32::MAX), Request::Buffer(0), Request::Buffer(7)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -1048,6 +1074,11 @@ mod tests {
         assert_eq!(Request::decode(&[FRAME, 1, 0, 0, 0, 0]), None);
         let n = Request::Frame(0x0403_0201).encode(&mut out).unwrap();
         assert_eq!(&out[..n], &[FRAME, 1, 2, 3, 4]);
+        // A share's number is four bytes; a Buffered status one of four.
+        assert_eq!(Request::decode(&[BUFFER, 1, 0, 0]), None);
+        assert_eq!(Request::decode(&[BUFFER, 1, 0, 0, 0, 0]), None);
+        assert_eq!(Event::decode(&[BUFFERED, 4]), None);
+        assert_eq!(Event::decode(&[BUFFERED, 0, 0]), None);
         assert_eq!(Request::decode(&[MOTION]), None);
         // A wallpaper is both sides or neither, each at most SIZE_MAX.
         assert_eq!(Request::Wallpaper { width: 0, height: 10 }.encode(&mut out), None);

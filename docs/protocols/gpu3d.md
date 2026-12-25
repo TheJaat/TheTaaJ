@@ -94,6 +94,15 @@ A box of the program's resource copied between its memory (at `offset` of the re
 | 42 | stride | u32 |
 | 46 | layer_stride | u32 |
 
+## Share (request 7)
+
+The program's resource `resource` offered to the display as a window's pixels (k229-compose-1, K229 step 3): answered Shared. Only a texture made to be drawn into (a render target, 2D, at most 32768 a side) may be shared. Pass the share's number and its proof to the display with the window (window.idl's Buffer): the display hands both to the driver, which checks the proof and only then lets its own compositor's context read the resource - nothing else ever reaches it, and no other program's context. Shared again: the same number, another proof. Destroyed, or the connection closed, the share is gone and the window shows its memory again.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | resource | u32 |
+
 ## Opened (a reply)
 
 Open's answer: the context's number, the arena's size in bytes, and - if OK - the arena itself, a memory object to map READ and WRITE; the capset the context speaks (2 VIRGL2, or 1 VIRGL) and its version.
@@ -134,4 +143,15 @@ The answer to Destroy, Submit and Transfer.
 | Byte | Field | Type |
 |---|---|---|
 | 0 | status | u8 |
+
+## Shared (a reply)
+
+Share's answer: the share's number and, if OK, its proof - a channel's sending end; the driver keeps the receiving end, and recognises the proof by what arrives there. Statuses: REFUSED (not the program's resource, or not one that can be shared), NO_ROOM (the driver's shares are full).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | share | u32 |
+
+Handles, in order: proof.
 

@@ -162,6 +162,32 @@ pub unsafe extern "C" fn taaj_gpu3d_destroy(gpu: *mut Gpu3d, id: u32) -> c_int {
 }
 
 /// # Safety
+/// `gpu` is from taaj_gpu3d_open and open; `share` and `proof` NULL or
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_gpu3d_share(gpu: *mut Gpu3d, id: u32, share: *mut u32, proof: *mut u64) -> c_int {
+    // SAFETY: the caller's.
+    let Some(gpu) = (unsafe { gpu.as_mut() }) else { return fail(EINVAL, -1) };
+    match gpu.share(id) {
+        Ok((number, handle)) => {
+            // SAFETY: the caller's.
+            unsafe {
+                if !share.is_null() {
+                    share.write(number);
+                }
+                if proof.is_null() {
+                    let _ = taaj::close(handle);
+                } else {
+                    proof.write(handle);
+                }
+            }
+            0
+        }
+        Err(error) => fail(errno_of(error), -1),
+    }
+}
+
+/// # Safety
 /// `gpu` is from taaj_gpu3d_open and open.
 #[no_mangle]
 pub unsafe extern "C" fn taaj_gpu3d_submit(gpu: *mut Gpu3d, offset: u64, length: u32) -> c_int {

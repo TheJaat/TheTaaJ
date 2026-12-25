@@ -1,0 +1,242 @@
+TheTaaJ (K229, k229-compose-1): a window's pixels kept on the GPU.
+OSMesaTaajShareFront shares the context's colour texture (drawn by virgl)
+with the display through the GPU driver's gpu3d Share, and
+OSMesaTaajKeepOnGpu stops glFinish's copy back into the program's memory
+once the display composes the window from that texture. The virgl winsys
+gives a resource's number (WINSYS_HANDLE_TYPE_KMS) and virgl_taaj_share.
+
+diff -ruN a/include/GL/osmesa.h b/include/GL/osmesa.h
+--- a/include/GL/osmesa.h
++++ b/include/GL/osmesa.h
+@@ -324,6 +324,30 @@
+                   unsigned enable_value);
+ 
+ 
++#ifdef __TAAJ__
++/*
++ * TheTaaJ (K229, k229-compose-1): a window's pixels kept on the GPU.
++ *
++ * OSMesaTaajShareFront: the current buffer's colour texture - drawn
++ * by virgl, on the host's GPU - shared with the display through the GPU
++ * driver (taaj/gpu3d.h's taaj_gpu3d_share): its share's number and its
++ * proof, for taaj_window_buffer (taaj/window.h). GL_FALSE when the
++ * context does not draw with virgl, nothing has been drawn yet, or the
++ * driver refused.
++ *
++ * OSMesaTaajKeepOnGpu: GL_TRUE - glFinish no longer copies the picture
++ * into the buffer given to OSMesaMakeCurrent (the display composes the
++ * window from the shared texture instead); GL_FALSE - copied again, as
++ * OSMesa always does.
++ */
++GLAPI GLboolean APIENTRY
++OSMesaTaajShareFront(OSMesaContext osmesa, GLuint *share, unsigned long long *proof);
++
++GLAPI void APIENTRY
++OSMesaTaajKeepOnGpu(OSMesaContext osmesa, GLboolean keep);
++#endif
++
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff -ruN a/src/gallium/frontends/osmesa/osmesa.c b/src/gallium/frontends/osmesa/osmesa.c
+--- a/src/gallium/frontends/osmesa/osmesa.c
++++ b/src/gallium/frontends/osmesa/osmesa.c
+@@ -128,6 +128,12 @@
+    /** Which postprocessing filters are enabled. */
+    unsigned pp_enabled[PP_FILTERS];
+    struct pp_queue_t *pp;
++
++#ifdef __TAAJ__
++   /** TheTaaJ (k229-compose-1): the display composes the window from the
++    *  shared front texture - glFinish copies nothing back. */
++   GLboolean keep_on_gpu;
++#endif
+ };
+ 
+ /**
+@@ -383,6 +389,15 @@
+       pp_run(osmesa->pp, res, res, zsbuf);
+    }
+ 
++#ifdef __TAAJ__
++   /* Kept on the GPU (k229-compose-1): the picture stays in the shared
++    * texture, which the display composes - no copy back to the guest,
++    * the whole point. The commands are submitted already (st's flush
++    * came first). */
++   if (osmesa->keep_on_gpu)
++      return true;
++#endif
++
+    /* Snapshot the color buffer to the user's buffer. */
+    bpp = util_format_get_blocksize(osbuffer->visual.color_format);
+    if (osmesa->user_row_length)
+@@ -402,6 +417,46 @@
+ }
+ 
+ 
++#ifdef __TAAJ__
++#include "frontend/winsys_handle.h"
++
++/* osmesa_target.c (TheTaaJ, k229-compose-1): the virgl winsys's share
++ * of resource `resource`, or false - no virgl here, or refused. */
++bool osmesa_taaj_share(uint32_t resource, uint32_t *share, uint64_t *proof);
++
++GLAPI GLboolean GLAPIENTRY
++OSMesaTaajShareFront(OSMesaContext osmesa, GLuint *share, unsigned long long *proof)
++{
++   if (!osmesa || !osmesa->current_buffer)
++      return GL_FALSE;
++   struct pipe_resource *res = osmesa->current_buffer->textures[ST_ATTACHMENT_FRONT_LEFT];
++   if (!res)
++      return GL_FALSE; /* nothing drawn yet: the texture is made at the first draw */
++   struct pipe_screen *screen = get_st_manager()->screen;
++   struct winsys_handle whandle;
++   memset(&whandle, 0, sizeof whandle);
++   /* The resource's number on the host: virgl's KMS handle (TheTaaJ's
++    * winsys gives it); softpipe has none. */
++   whandle.type = WINSYS_HANDLE_TYPE_KMS;
++   if (!screen->resource_get_handle || !screen->resource_get_handle(screen, NULL, res, &whandle, 0))
++      return GL_FALSE;
++   uint32_t number;
++   uint64_t handle;
++   if (!osmesa_taaj_share(whandle.handle, &number, &handle))
++      return GL_FALSE;
++   *share = number;
++   *proof = handle;
++   return GL_TRUE;
++}
++
++GLAPI void GLAPIENTRY
++OSMesaTaajKeepOnGpu(OSMesaContext osmesa, GLboolean keep)
++{
++   if (osmesa)
++      osmesa->keep_on_gpu = keep;
++}
++#endif
++
+ /**
+  * Called by the st manager to validate the framebuffer (allocate
+  * its resources).
+diff -ruN a/src/gallium/targets/osmesa/osmesa_target.c b/src/gallium/targets/osmesa/osmesa_target.c
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -36,6 +36,27 @@
+ struct pipe_screen *
+ osmesa_create_screen(void);
+ 
++#ifdef __TAAJ__
++#include <stdbool.h>
++#include <stdint.h>
++/* OSMesaTaajShareFront's way to the virgl winsys (k229-compose-1): the
++ * frontend does not know which driver it has. */
++bool osmesa_taaj_share(uint32_t resource, uint32_t *share, uint64_t *proof);
++
++bool
++osmesa_taaj_share(uint32_t resource, uint32_t *share, uint64_t *proof)
++{
++#ifdef GALLIUM_VIRGL
++   return virgl_taaj_share(resource, share, proof);
++#else
++   (void)resource;
++   (void)share;
++   (void)proof;
++   return false;
++#endif
++}
++#endif
++
+ 
+ struct pipe_screen *
+ osmesa_create_screen(void)
+diff -ruN a/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h b/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
+--- a/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
++++ b/src/gallium/winsys/virgl/taaj/virgl_taaj_public.h
+@@ -12,4 +12,12 @@
+  * VIRGL: then the caller draws on the CPU (softpipe). */
+ struct pipe_screen *virgl_taaj_screen_create(void);
+ 
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Resource `resource` of this program's context shared with the display
++ * (k229-compose-1, taaj_gpu3d_share): its share's number and its proof,
++ * or false - no virgl screen made, or the driver refused. */
++bool virgl_taaj_share(uint32_t resource, uint32_t *share, uint64_t *proof);
++
+ #endif
+diff -ruN a/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c b/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
+--- a/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
++++ b/src/gallium/winsys/virgl/taaj/virgl_taaj_winsys.c
+@@ -47,6 +47,7 @@
+ #include "util/macros.h"
+ #include "virgl/virgl_public.h"
+ #include "virgl_taaj_public.h"
++#include "frontend/winsys_handle.h"
+ 
+ /* idl/gpu3d.idl's Submit: the most bytes a stream may have (Mesa's
+  * VIRGL_MAX_CMDBUF_DWORDS), and the room the driver keeps for streams
+@@ -93,6 +94,10 @@
+    mtx_t mutex;
+ };
+ 
++/* The program's winsys (k229-compose-1): OSMesa makes one screen a
++ * process, so one winsys - what virgl_taaj_share asks. */
++static struct virgl_taaj_winsys *taaj_the_winsys;
++
+ static inline struct virgl_taaj_winsys *
+ taaj_winsys(struct virgl_winsys *vws)
+ {
+@@ -241,12 +246,33 @@
+    (void)usage; (void)modifier; (void)plane_count; (void)plane_strides; (void)plane_offsets;
+ }
+ 
++/* Only the resource's number (WINSYS_HANDLE_TYPE_KMS), for
++ * OSMesaTaajShareFront (k229-compose-1): a number is no capability -
++ * sharing is the driver's Share, with its proof. No file descriptors. */
+ static bool
+ virgl_taaj_resource_get_handle(struct virgl_winsys *vws, struct virgl_hw_res *res,
+                                uint32_t stride, struct winsys_handle *whandle)
+ {
+-   (void)vws; (void)res; (void)stride; (void)whandle;
+-   return false;
++   (void)vws;
++   (void)stride;
++   if (whandle->type != WINSYS_HANDLE_TYPE_KMS)
++      return false;
++   whandle->handle = res->res_handle;
++   return true;
++}
++
++bool
++virgl_taaj_share(uint32_t resource, uint32_t *share, uint64_t *proof)
++{
++   struct virgl_taaj_winsys *tws = taaj_the_winsys;
++   if (!tws)
++      return false;
++   mtx_lock(&tws->mutex);
++   int ret = taaj_gpu3d_share(tws->gpu, resource, share, proof);
++   mtx_unlock(&tws->mutex);
++   if (ret < 0)
++      fprintf(stderr, "virgl (taaj): resource %u not shared (errno %d)\n", resource, errno);
++   return ret == 0;
+ }
+ 
+ static uint32_t
+@@ -419,6 +445,8 @@
+ virgl_taaj_winsys_destroy(struct virgl_winsys *vws)
+ {
+    struct virgl_taaj_winsys *tws = taaj_winsys(vws);
++   if (taaj_the_winsys == tws)
++      taaj_the_winsys = NULL;
+    /* Closing frees every resource of the context, the stream's too. */
+    taaj_gpu3d_close(tws->gpu);
+    mtx_destroy(&tws->mutex);
+@@ -491,6 +519,7 @@
+     * the submit is answered - so a map after a flush sees the bytes. */
+    tws->base.supports_encoded_transfers = 1;
+    tws->base.supports_coherent = 0;
++   taaj_the_winsys = tws;
+    return &tws->base;
+ }
+ 
