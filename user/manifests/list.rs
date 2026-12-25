@@ -45,6 +45,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("fstrim", include_str!("fstrim.manifest")),
     ("git", include_str!("git.manifest")),
     ("gldemo", include_str!("gldemo.manifest")),
+    ("glspin", include_str!("glspin.manifest")),
     ("greet", include_str!("greet.manifest")),
     ("growfs", include_str!("growfs.manifest")),
     ("heapswap", include_str!("heapswap.manifest")),

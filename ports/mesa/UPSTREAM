@@ -81,6 +81,18 @@ and builds it with Meson and a cross file for TheTaaJ:
                  softpipe into memory, its pixels checked against the
                  picture the same Mesa draws on the host (make
                  mesa-host builds it there and prints its hash)
+  glwindow.c, glwindow.h
+                 (mesa-3) OpenGL in a TheTaaJ window: an OSMesa context
+                 put on the window's pixels (libc's taaj/window.h), so
+                 OSMesa's own copy at glFinish lands there; resize,
+                 redraw and the display's pace. Built by build-mesa.sh,
+                 outside Meson, as libglwindow.a
+  glspin.c       (mesa-3) a lit cube turning in a window, through
+                 glwindow; --headless on the host gives the first
+                 frame's hash TheTaaJ's must equal
+  mesa-test.sh, glspin-check.py
+                 the boot test (mesa64-test, aarch64-mesa-test), and the
+                 check of glspin's frame on the screen
 
 What is built: gallium's softpipe driver, Mesa's GL front end (desktop
 OpenGL; the compatibility profile and the core one), the GLSL compiler,
