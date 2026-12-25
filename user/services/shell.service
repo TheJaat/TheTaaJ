@@ -1,9 +1,10 @@
 # The shell: everything it may reach, by name.
 grant names send
-# (The network card itself only for the program that tests its driver.
-# Everything else uses "net".)
+# (The network card itself only for the program that tests its driver -
+# and wlan's, nic.wlan, for `niccheck stall nic.wlan`: init's watchdog
+# watching wlan, k218-wifi-2. Everything else uses "net".)
 uses keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc
-uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
+uses disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
 uses settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin wlan power.watch imaged
 # keyring.host (keyhost-1): for keycheck's checks of it. The shell holds
 # keyring.admin, which opens every kept key, so it gains no power; it is

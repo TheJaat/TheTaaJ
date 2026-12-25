@@ -294,10 +294,12 @@ pub fn open_auth_request(from: Mac, bssid: Mac, sequence: u16) -> Vec<u8> {
 
 /// An Association Request to `bssid` for `ssid`: its rates, and the
 /// RSN element the station chose (which the 4-way handshake's second
-/// message carries again).
+/// message carries again) - none, and no Privacy bit, for an open
+/// network (k218-wifi-2).
 pub fn assoc_request(from: Mac, bssid: Mac, ssid: &[u8], rates: &[u8], rsn: &[u8], sequence: u16) -> Result<Vec<u8>, Error> {
     let mut frame = Header::management(subtype::ASSOC_REQUEST, bssid, from, bssid, sequence).to_bytes();
-    frame.extend_from_slice(&(CAPABILITY_ESS | CAPABILITY_PRIVACY).to_le_bytes());
+    let capability = if rsn.is_empty() { CAPABILITY_ESS } else { CAPABILITY_ESS | CAPABILITY_PRIVACY };
+    frame.extend_from_slice(&capability.to_le_bytes());
     // Listen interval: every 10 beacons.
     frame.extend_from_slice(&10u16.to_le_bytes());
     crate::element::push(&mut frame, crate::element::SSID, ssid)?;

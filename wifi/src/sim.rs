@@ -6,9 +6,13 @@
 //! `wlan` program, which uses it until a card's driver exists, starts
 //! only when the kernel's command line says `wifisim`.
 //!
-//! - `AccessPoint`: a WPA2-Personal (PSK, CCMP) access point - beacons
-//!   every ~100 ms, probe answers, open-system authentication,
-//!   association (the station's RSN element checked), the 4-way
+//! - `AccessPoint`: a WPA2-Personal (PSK, CCMP) access point, or
+//!   WPA3-Personal (SAE), or both (`Security`, k218-wifi-1) - beacons
+//!   every ~100 ms, probe answers, open-system authentication or SAE's
+//!   commit and confirm (`sae`, its own side of the same code: SAE is
+//!   between equals; hash-to-element said in its RSN Extension element,
+//!   hunting and pecking taken too), association (the station's RSN
+//!   element checked against how it authenticated), the 4-way
 //!   handshake as the authenticator (`ap::Authenticator`, message 1 and
 //!   3 sent again on a timer, a deauthentication with reason 15 when
 //!   it gives up - what a wrong passphrase looks like to a station),
@@ -20,13 +24,15 @@
 //!   point on one of them.
 
 use crate::ap::{self, Authenticator};
+use crate::bip::{self, Igtk};
 use crate::ccmp::{Receiver, Sender};
 use crate::element::{self, Rsn};
 use crate::frame::{self, flag, subtype, Header, Kind};
 use crate::handshake::GroupKey;
 use crate::keys::{self, Akm};
+use crate::sae::{self, Pt, Sae};
 use crate::station::{Radio, Rx};
-use crate::{eapol, llc, Mac};
+use crate::{eapol, llc, Error, Mac};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -44,10 +50,93 @@ pub const STATIONS_MAX: usize = 8;
 /// Status codes (Table 9-50).
 const REFUSED: u16 = 1;
 const ALGORITHM_NOT_SUPPORTED: u16 = 13;
+/// Association refused for now: the station's old association is being
+/// checked with an SA Query; try again after the Timeout Interval's
+/// comeback time (k218-wifi-2).
+pub const REFUSED_TEMPORARILY: u16 = 30;
+/// The station's element breaks the network's management frame
+/// protection policy (it requires it; the station does not offer it).
+pub const ROBUST_POLICY_VIOLATION: u16 = 31;
 const INVALID_RSNE: u16 = 72;
+
+/// The SA Query procedure (802.11-2020 11.13, k218-wifi-2): how long the
+/// access point waits for a station it still holds to answer before it
+/// lets the association go (dot11AssociationSAQueryMaximumTimeout, short
+/// here so that a station joining again is not kept waiting long), and
+/// how often it asks again (dot11AssociationSAQueryRetryTimeout).
+pub const SA_QUERY_MAX: u64 = 500;
+pub const SA_QUERY_RETRY: u64 = 201;
+
+/// Management frame protection, as the access point offers it (802.11w,
+/// k218-wifi-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pmf {
+    /// Not offered: robust management frames go in the clear.
+    Off,
+    /// Offered (MFPC): agreed with a station that offers it too.
+    Capable,
+    /// Required (MFPC and MFPR): a station without it is refused (31).
+    Required,
+}
+
+impl Pmf {
+    fn capabilities(self) -> u16 {
+        match self {
+            Pmf::Off => 0,
+            Pmf::Capable => element::MFP_CAPABLE,
+            Pmf::Required => element::MFP_CAPABLE | element::MFP_REQUIRED,
+        }
+    }
+}
+
+/// What an access point asks of its stations (k218-wifi-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Security {
+    /// WPA2-Personal: PSK.
+    Wpa2,
+    /// WPA3-Personal: SAE alone.
+    Wpa3,
+    /// Both, as most home access points offer while older stations
+    /// remain: PSK or SAE, the station's choice.
+    Transition,
+    /// None (k218-wifi-2): an open network - no RSN element, no
+    /// Privacy bit, open-system authentication, data in the clear.
+    Open,
+}
+
+impl Security {
+    fn psk(self) -> bool {
+        matches!(self, Security::Wpa2 | Security::Transition)
+    }
+
+    fn sae(self) -> bool {
+        matches!(self, Security::Wpa3 | Security::Transition)
+    }
+
+    /// Its AKMs, in its RSN element.
+    fn akms(self) -> Vec<element::Suite> {
+        match self {
+            Security::Wpa2 => alloc::vec![element::AKM_PSK],
+            Security::Wpa3 => alloc::vec![element::AKM_SAE],
+            Security::Transition => alloc::vec![element::AKM_PSK, element::AKM_SAE],
+            Security::Open => Vec::new(),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Security::Wpa2 => "WPA2-Personal",
+            Security::Wpa3 => "WPA3-Personal",
+            Security::Transition => "WPA2/WPA3-Personal",
+            Security::Open => "open (not encrypted)",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// SAE's commits exchanged, its confirm awaited.
+    Committing,
     Authenticated,
     /// Associated: the handshake running; sent so many times, the next
     /// at a time.
@@ -59,9 +148,34 @@ struct Client {
     mac: Mac,
     phase: Phase,
     aid: u16,
+    /// Management frame protection agreed with it (k218-wifi-2): robust
+    /// management frames to and from it under its pairwise key.
+    pmf: bool,
+    /// An SA Query to it under way (it authenticated again while held
+    /// with protection): the transaction ID, when it was started, and
+    /// when to ask again.
+    sa_query: Option<(u16, u64, u64)>,
+    /// SAE's exchange while committing, then its PMK (a station that
+    /// authenticated with SAE associates with SAE's AKM alone).
+    sae: Option<Sae>,
+    sae_pmk: Option<[u8; 32]>,
     authenticator: Option<Authenticator>,
     tx: Option<Sender>,
     rx: Option<Receiver>,
+}
+
+impl Client {
+    fn new(mac: Mac, phase: Phase, sae: Option<Sae>) -> Client {
+        Client { mac, phase, aid: 0, pmf: false, sa_query: None, sae, sae_pmk: None, authenticator: None, tx: None, rx: None }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(pmk) = self.sae_pmk.as_mut() {
+            crypto::ct::wipe(pmk);
+        }
+    }
 }
 
 /// What the access point has counted.
@@ -69,12 +183,25 @@ struct Client {
 pub struct Counters {
     /// Messages 2 whose MIC was wrong: a station with another passphrase.
     pub bad_mic: u64,
+    /// SAE: exchanges accepted, and confirms that did not check (a
+    /// station with another password).
+    pub sae_accepted: u64,
+    pub bad_confirm: u64,
     /// Handshakes finished, and given up on.
     pub joined: u64,
     pub timed_out: u64,
     /// Data frames opened from stations, and sealed to them.
     pub opened: u64,
     pub sealed: u64,
+    /// Management frame protection (k218-wifi-2): SA Queries answered
+    /// (a station checking a deauthentication it was sent), SA Queries
+    /// of its own that timed out (the station gone), associations
+    /// refused for now while one ran, and robust management frames from
+    /// a protected station dropped for coming unprotected.
+    pub sa_answered: u64,
+    pub sa_timed_out: u64,
+    pub comebacks: u64,
+    pub unprotected_dropped: u64,
 }
 
 pub struct AccessPoint {
@@ -82,10 +209,21 @@ pub struct AccessPoint {
     ssid: Vec<u8>,
     channel: u8,
     pmk: [u8; 32],
-    /// Its RSN element, whole: WPA2-Personal, CCMP.
+    security: Security,
+    /// The password, for SAE's hunting and pecking (its PWE depends on
+    /// both addresses), and hash-to-element's PT, made once.
+    password: Vec<u8>,
+    pt: Option<Pt>,
+    /// Whether its beacon says SAE hash-to-element (an older access
+    /// point does not: stations then hunt and peck).
+    h2e: bool,
+    /// Its RSN element, whole: CCMP, and its AKMs.
     rsn: Vec<u8>,
     group: GroupKey,
     group_tx: Sender,
+    /// Management frame protection, and the IGTK's sender (k218-wifi-2).
+    pmf: Pmf,
+    bip_tx: bip::Sender,
     random: fn() -> [u8; 32],
     sequence: u16,
     next_beacon: u64,
@@ -98,6 +236,7 @@ pub struct AccessPoint {
 impl Drop for AccessPoint {
     fn drop(&mut self) {
         crypto::ct::wipe(&mut self.pmk);
+        crypto::ct::wipe(&mut self.password);
     }
 }
 
@@ -105,9 +244,30 @@ impl AccessPoint {
     /// The network `ssid` with `passphrase` (WPA2-PSK) on `channel`, its
     /// address `bssid`; `random` for its nonces and group key.
     pub fn new(ssid: &[u8], passphrase: &[u8], channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        AccessPoint::with_security(ssid, passphrase, Security::Wpa2, channel, bssid, random)
+    }
+
+    /// The same, asking for `security` (k218-wifi-1). The passphrase is
+    /// one WPA2 allows (8 to 63 printable characters) whatever the
+    /// security, as a transition network's must be.
+    pub fn with_security(ssid: &[u8], passphrase: &[u8], security: Security, channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
         let pmk = keys::psk(passphrase, ssid)?;
+        let pt = security.sae().then(|| Pt::derive(ssid, passphrase, None));
         let mut key = random();
-        let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0 };
+        // The IGTK: the other half of the same random bytes, key ID 4.
+        let mut half = [0u8; 16];
+        half.copy_from_slice(&key[16..]);
+        let igtk = Igtk { key: half, id: 4, ipn: 0 };
+        crypto::ct::wipe(&mut half);
+        // WPA3 requires management frame protection, a transition network
+        // offers it (WPA3 asks that of one); WPA2 does not
+        // offer it unless asked (`with_pmf`).
+        let pmf = match security {
+            Security::Wpa3 => Pmf::Required,
+            Security::Transition => Pmf::Capable,
+            Security::Wpa2 | Security::Open => Pmf::Off,
+        };
+        let group = GroupKey { key: key[..16].to_vec(), id: 1, rsc: 0, igtk: (pmf != Pmf::Off).then(|| igtk.clone()) };
         let group_tx = Sender::new(&key[..16].try_into().map_err(|_| crate::Error::Length)?, 1);
         crypto::ct::wipe(&mut key);
         Ok(AccessPoint {
@@ -115,9 +275,15 @@ impl AccessPoint {
             ssid: ssid.to_vec(),
             channel,
             pmk,
-            rsn: Rsn::wpa2_psk().to_element(),
+            security,
+            password: passphrase.to_vec(),
+            pt,
+            h2e: security.sae(),
+            rsn: AccessPoint::element(security, pmf),
             group,
             group_tx,
+            pmf,
+            bip_tx: bip::Sender::new(&igtk),
             random,
             sequence: 0,
             next_beacon: 0,
@@ -128,12 +294,114 @@ impl AccessPoint {
         })
     }
 
+    /// An open network `ssid` on `channel` (k218-wifi-2): no passphrase,
+    /// nothing encrypted.
+    pub fn open(ssid: &[u8], channel: u8, bssid: Mac, random: fn() -> [u8; 32]) -> Result<AccessPoint, crate::Error> {
+        // (A passphrase only to make the unused keys from.)
+        AccessPoint::with_security(ssid, b"no passphrase: open", Security::Open, channel, bssid, random)
+    }
+
+    /// Its RSN element: CCMP, its AKMs, and management frame protection.
+    /// None for an open network.
+    fn element(security: Security, pmf: Pmf) -> Vec<u8> {
+        if security == Security::Open {
+            return Vec::new();
+        }
+        let group_management = (pmf != Pmf::Off).then_some(element::CIPHER_BIP_CMAC);
+        Rsn { akm: security.akms(), capabilities: pmf.capabilities(), group_management, ..Rsn::wpa2_psk() }.to_element()
+    }
+
+    /// Management frame protection offered as `pmf` (k218-wifi-2): before
+    /// any station has joined.
+    pub fn with_pmf(mut self, pmf: Pmf) -> AccessPoint {
+        self.pmf = pmf;
+        self.rsn = AccessPoint::element(self.security, pmf);
+        if pmf == Pmf::Off {
+            self.group.igtk = None;
+        } else if self.group.igtk.is_none() {
+            let mut key = (self.random)();
+            let mut half = [0u8; 16];
+            half.copy_from_slice(&key[16..]);
+            let igtk = Igtk { key: half, id: 4, ipn: 0 };
+            crypto::ct::wipe(&mut key);
+            crypto::ct::wipe(&mut half);
+            self.bip_tx = bip::Sender::new(&igtk);
+            self.group.igtk = Some(igtk);
+        }
+        self
+    }
+
+    pub fn pmf(&self) -> Pmf {
+        self.pmf
+    }
+
+    /// Whether `station` agreed to management frame protection.
+    pub fn is_protected(&self, station: Mac) -> bool {
+        self.clients.iter().any(|client| client.mac == station && client.pmf)
+    }
+
+    /// The tests' attacker (k218-wifi-2): a Deauthentication with this
+    /// access point's address as its sender, unprotected, to `to` (or to
+    /// everyone) - what anyone in range can send. A station with
+    /// management frame protection must not believe it.
+    pub fn forge_deauth(&mut self, to: Mac, reason: u16) {
+        let mut frame = self.management(subtype::DEAUTH, to);
+        frame.extend_from_slice(&reason.to_le_bytes());
+        self.air.push_back(frame);
+    }
+
+    /// `station` forgotten without a word, as an access point that
+    /// restarted has forgotten every station and its keys.
+    pub fn forget(&mut self, station: Mac) {
+        self.clients.retain(|client| client.mac != station);
+    }
+
+    /// Every station sent away at once, as an access point that is
+    /// stopping does: a broadcast Deauthentication - under BIP when it
+    /// offers protection, so that protected stations believe it.
+    pub fn deauthenticate_all(&mut self, reason: u16) {
+        let mut frame = self.management(subtype::DEAUTH, [0xff; 6]);
+        frame.extend_from_slice(&reason.to_le_bytes());
+        let frame = if self.pmf != Pmf::Off {
+            match self.bip_tx.protect(&frame) {
+                Ok(frame) => frame,
+                Err(_) => return,
+            }
+        } else {
+            frame
+        };
+        self.clients.clear();
+        self.air.push_back(frame);
+    }
+
     pub fn channel(&self) -> u8 {
         self.channel
     }
 
     pub fn bssid(&self) -> Mac {
         self.bssid
+    }
+
+    pub fn ssid(&self) -> &[u8] {
+        &self.ssid
+    }
+
+    pub fn security(&self) -> Security {
+        self.security
+    }
+
+    /// Its network behind it another (a second access point's /24).
+    pub fn with_lan(mut self, lan: Lan) -> AccessPoint {
+        self.lan = lan;
+        self
+    }
+
+    /// Its beacon no longer says hash-to-element, as an access point
+    /// older than WPA3's H2E: stations make SAE's PWE by hunting and
+    /// pecking (both are still taken).
+    pub fn without_h2e(mut self) -> AccessPoint {
+        self.h2e = false;
+        self
     }
 
     pub fn counters(&self) -> Counters {
@@ -169,12 +437,17 @@ impl AccessPoint {
         let mut frame = Header::management(kind, to, self.bssid, self.bssid, sequence).to_bytes();
         frame.extend_from_slice(&(now * 1000).to_le_bytes());
         frame.extend_from_slice(&100u16.to_le_bytes());
-        frame.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+        let privacy = if self.security == Security::Open { 0 } else { frame::CAPABILITY_PRIVACY };
+        frame.extend_from_slice(&(frame::CAPABILITY_ESS | privacy).to_le_bytes());
         // (An SSID of up to 32 bytes and 8 rates: pushing cannot fail.)
         let _ = element::push(&mut frame, element::SSID, &self.ssid);
         let _ = element::push(&mut frame, element::RATES, &crate::station::RATES);
         let _ = element::push(&mut frame, element::DS_PARAMETERS, &[self.channel]);
         frame.extend_from_slice(&self.rsn);
+        // SAE's PWE by hash-to-element (what WPA3 asks of new devices).
+        if self.h2e {
+            let _ = element::push(&mut frame, element::RSNX, &[element::RSNX_SAE_H2E]);
+        }
         frame
     }
 
@@ -186,6 +459,7 @@ impl AccessPoint {
             let beacon = self.advertisement(subtype::BEACON, [0xff; 6], sequence, now);
             self.air.push_back(beacon);
         }
+        self.sa_queries(now);
         let mut given_up = Vec::new();
         for at in 0..self.clients.len() {
             let Phase::Handshake { sends, next } = self.clients[at].phase else { continue };
@@ -196,7 +470,9 @@ impl AccessPoint {
                 given_up.push(self.clients[at].mac);
                 continue;
             }
+            let ipn = self.bip_tx.ipn();
             let Some(authenticator) = self.clients[at].authenticator.as_mut() else { continue };
+            authenticator.igtk_ipn(ipn);
             let again = match authenticator.state() {
                 ap::State::Sent1 => authenticator.message1(),
                 ap::State::Sent3 => authenticator.message3(),
@@ -215,10 +491,71 @@ impl AccessPoint {
     }
 
     fn deauthenticate(&mut self, mac: Mac, reason: u16) {
-        self.clients.retain(|client| client.mac != mac);
         let mut frame = self.management(subtype::DEAUTH, mac);
         frame.extend_from_slice(&reason.to_le_bytes());
+        // Under its pairwise key, if protection was agreed and the keys
+        // are in (k218-wifi-2).
+        if let Some(client) = self.clients.iter_mut().find(|client| client.mac == mac && client.pmf) {
+            if let Some(Ok(sealed)) = client.tx.as_mut().map(|tx| tx.seal(&frame)) {
+                frame = sealed;
+            }
+        }
+        self.clients.retain(|client| client.mac != mac);
         self.air.push_back(frame);
+    }
+
+    /// A robust management frame to a protected station: sealed under its
+    /// pairwise key.
+    fn send_protected(&mut self, to: Mac, subtype: u8, body: &[u8]) {
+        let mut frame = self.management(subtype, to);
+        frame.extend_from_slice(body);
+        let Some(client) = self.clients.iter_mut().find(|client| client.mac == to) else { return };
+        if let Some(Ok(sealed)) = client.tx.as_mut().map(|tx| tx.seal(&frame)) {
+            self.air.push_back(sealed);
+        }
+    }
+
+    /// The SA Queries of its own under way: asked again, or the
+    /// association let go when the station has not answered in time -
+    /// then it is a station that authenticated, and may associate.
+    fn sa_queries(&mut self, now: u64) {
+        let mut ask = Vec::new();
+        for client in self.clients.iter_mut() {
+            let Some((id, started, next)) = client.sa_query else { continue };
+            if now >= started + SA_QUERY_MAX {
+                client.sa_query = None;
+                client.phase = Phase::Authenticated;
+                client.pmf = false;
+                client.authenticator = None;
+                client.tx = None;
+                client.rx = None;
+                self.counters.sa_timed_out += 1;
+            } else if now >= next {
+                client.sa_query = Some((id, started, now + SA_QUERY_RETRY));
+                ask.push((client.mac, id));
+            }
+        }
+        for (mac, id) in ask {
+            self.send_protected(mac, bip::ACTION, &bip::sa_query(bip::SA_QUERY_REQUEST, id));
+        }
+    }
+
+    /// Whether `mac` is held with protection (connected, keys agreed):
+    /// then a new authentication from it may be someone else's, and is
+    /// checked with an SA Query before the association goes (11.13).
+    fn held(&self, mac: Mac) -> bool {
+        self.clients.iter().any(|client| client.mac == mac && client.pmf && client.phase == Phase::Connected)
+    }
+
+    /// An SA Query to `mac` started, if none is under way.
+    fn start_sa_query(&mut self, mac: Mac, now: u64) {
+        let id = u16::from_le_bytes([(self.random)()[0], (self.random)()[1]]);
+        let Some(client) = self.clients.iter_mut().find(|client| client.mac == mac) else { return };
+        if client.sa_query.is_some() {
+            return;
+        }
+        client.sa_query = Some((id, now, now + SA_QUERY_RETRY));
+        self.send_protected(mac, bip::ACTION, &bip::sa_query(bip::SA_QUERY_REQUEST, id));
     }
 
     /// A frame from the air.
@@ -226,10 +563,54 @@ impl AccessPoint {
         let Ok(header) = Header::parse(frame) else { return };
         let body = &frame[header.length..];
         match header.control.kind() {
-            Kind::Management => self.management_in(&header, body, now),
+            Kind::Management if header.control.has(flag::PROTECTED) => self.protected_in(&header, frame, now),
+            Kind::Management => {
+                // From a protected station, a robust frame must come
+                // sealed: one in the clear is anyone's (k218-wifi-2).
+                let protected = self.clients.iter().any(|client| client.mac == header.addr2 && client.pmf && client.rx.is_some());
+                if protected && header.addr1 == self.bssid && bip::robust(header.control.subtype(), body) {
+                    self.counters.unprotected_dropped += 1;
+                    return;
+                }
+                self.management_in(&header, body, now)
+            }
             Kind::Data => self.data_in(&header, frame, now),
             _ => {}
         }
+    }
+
+    /// A sealed management frame (k218-wifi-2): opened under the sender's
+    /// pairwise key, if it is a station with protection agreed; then an
+    /// SA Query is answered, or ends ours, and a Deauthentication or
+    /// Disassociation is believed.
+    fn protected_in(&mut self, header: &Header, frame: &[u8], now: u64) {
+        if header.addr1 != self.bssid {
+            return;
+        }
+        let from = header.addr2;
+        let Some(client) = self.clients.iter_mut().find(|client| client.mac == from && client.pmf) else { return };
+        let Some(Ok((plain, _))) = client.rx.as_mut().map(|rx| rx.open(frame)) else { return };
+        let Ok(header) = Header::parse(&plain) else { return };
+        let body = &plain[header.length..];
+        match header.control.subtype() {
+            bip::ACTION => match bip::parse_sa_query(body) {
+                Some((bip::SA_QUERY_REQUEST, id)) => {
+                    self.counters.sa_answered += 1;
+                    self.send_protected(from, bip::ACTION, &bip::sa_query(bip::SA_QUERY_RESPONSE, id));
+                }
+                Some((bip::SA_QUERY_RESPONSE, id)) => {
+                    // The station is there: the new authentication was not
+                    // its own. The association stays.
+                    if let Some(client) = self.clients.iter_mut().find(|client| client.mac == from && client.sa_query.is_some_and(|(ours, ..)| ours == id)) {
+                        client.sa_query = None;
+                    }
+                }
+                _ => {}
+            },
+            subtype::DEAUTH | subtype::DISASSOC => self.clients.retain(|client| client.mac != from),
+            _ => {}
+        }
+        let _ = now;
     }
 
     fn management_in(&mut self, header: &Header, body: &[u8], now: u64) {
@@ -251,17 +632,33 @@ impl AccessPoint {
         match subtype {
             subtype::AUTH => {
                 let Ok(auth) = frame::Auth::parse(body) else { return };
+                // Held with protection: an authentication in its name is
+                // checked with the station first (11.13). Open system is
+                // answered (association then waits: 30); SAE's commit is
+                // dropped until the query ends - the station sends it again.
+                if self.held(from) || self.clients.iter().any(|client| client.mac == from && client.sa_query.is_some()) {
+                    self.start_sa_query(from, now);
+                    if auth.algorithm == frame::AUTH_OPEN && auth.sequence == 1 && self.security.psk() {
+                        let mut answer = self.management(subtype::AUTH, from);
+                        answer.extend_from_slice(&[0, 0, 2, 0, 0, 0]);
+                        self.air.push_back(answer);
+                    }
+                    return;
+                }
+                if auth.algorithm == frame::AUTH_SAE && self.security.sae() {
+                    return self.sae_in(from, &auth, body);
+                }
                 if auth.sequence != 1 {
                     return;
                 }
-                let status = if auth.algorithm != frame::AUTH_OPEN {
+                let status = if auth.algorithm != frame::AUTH_OPEN || !(self.security.psk() || self.security == Security::Open) {
                     ALGORITHM_NOT_SUPPORTED
-                } else if !self.clients.iter().any(|client| client.mac == from) && self.clients.len() >= STATIONS_MAX {
+                } else if !self.has_room(from) {
                     REFUSED
                 } else {
                     // Authenticated again: whatever it had is dropped.
                     self.clients.retain(|client| client.mac != from);
-                    self.clients.push(Client { mac: from, phase: Phase::Authenticated, aid: 0, authenticator: None, tx: None, rx: None });
+                    self.clients.push(Client::new(from, Phase::Authenticated, None));
                     0
                 };
                 let mut answer = self.management(subtype::AUTH, from);
@@ -276,20 +673,163 @@ impl AccessPoint {
         }
     }
 
+    /// Whether `mac` may authenticate: there already, or room for it.
+    fn has_room(&self, mac: Mac) -> bool {
+        self.clients.iter().any(|client| client.mac == mac) || self.clients.len() < STATIONS_MAX
+    }
+
+    fn send_auth(&mut self, to: Mac, body: &[u8]) {
+        let mut frame = self.management(subtype::AUTH, to);
+        frame.extend_from_slice(body);
+        self.air.push_back(frame);
+    }
+
+    /// An SAE authentication frame from `from` (k218-wifi-1): its commit,
+    /// answered with ours and our confirm, or its confirm, which gives
+    /// the PMK the 4-way handshake then uses. Hash-to-element if
+    /// the station's commit says so (status 126), else hunting and
+    /// pecking. A frame SAE refuses is dropped, as the standard says
+    /// (12.4.8.6), but counted when it is a confirm that does not check.
+    fn sae_in(&mut self, from: Mac, auth: &frame::Auth, body: &[u8]) {
+        let mut at = self.clients.iter().position(|client| client.mac == from && client.phase == Phase::Committing);
+        // A commit that is not the one this exchange had (not ours
+        // lost, but a new join: another password tried) starts over.
+        if let (1, Some(was)) = (auth.sequence, at) {
+            let again = self.clients[was].sae.as_mut().map(|exchange| exchange.receive(body));
+            match again {
+                Some(Ok(sae::Step::Send(reply))) => return self.send_auth(from, &reply),
+                _ => at = None,
+            }
+        }
+        match (auth.sequence, at) {
+            // A confirm, or a commit again (our confirm lost): its
+            // exchange goes on.
+            (_, Some(at)) => {
+                let Some(exchange) = self.clients[at].sae.as_mut() else { return };
+                match exchange.receive(body) {
+                    Ok(sae::Step::Send(reply)) => self.send_auth(from, &reply),
+                    Ok(sae::Step::Accepted { mut pmk, .. }) => {
+                        let client = &mut self.clients[at];
+                        client.sae = None;
+                        client.sae_pmk = Some(pmk);
+                        crypto::ct::wipe(&mut pmk);
+                        client.phase = Phase::Authenticated;
+                        self.counters.sae_accepted += 1;
+                    }
+                    Err(Error::Mic) => self.counters.bad_confirm += 1,
+                    // Given up (dot11RSNASAESync): the station is forgotten.
+                    Err(Error::Failed) => {
+                        self.counters.bad_confirm += 1;
+                        self.clients.retain(|client| client.mac != from);
+                    }
+                    Err(_) => {}
+                }
+            }
+            (1, None) => {
+                if !self.has_room(from) {
+                    let mut refusal = Vec::from(sae::ALGORITHM.to_le_bytes());
+                    refusal.extend_from_slice(&1u16.to_le_bytes());
+                    refusal.extend_from_slice(&REFUSED.to_le_bytes());
+                    return self.send_auth(from, &refusal);
+                }
+                let made = match (auth.status, self.pt.as_ref()) {
+                    (sae::status::HASH_TO_ELEMENT, Some(pt)) => Sae::new(pt, from, self.bssid, None, self.random),
+                    (sae::status::SUCCESS, _) => Sae::hunting(&self.password, from, self.bssid, None, self.random),
+                    _ => return,
+                };
+                let Ok(mut exchange) = made else { return };
+                let Ok(commit) = exchange.commit() else { return };
+                match exchange.receive(body) {
+                    Ok(sae::Step::Send(confirm)) => {
+                        // Authenticated again: whatever it had is dropped.
+                        self.clients.retain(|client| client.mac != from);
+                        self.clients.push(Client::new(from, Phase::Committing, Some(exchange)));
+                        self.send_auth(from, &commit);
+                        self.send_auth(from, &confirm);
+                    }
+                    Err(Error::Unsupported) => {
+                        // Another group than 19: said so (77), with ours.
+                        let mut refusal = Vec::from(sae::ALGORITHM.to_le_bytes());
+                        refusal.extend_from_slice(&1u16.to_le_bytes());
+                        refusal.extend_from_slice(&sae::status::UNSUPPORTED_GROUP.to_le_bytes());
+                        refusal.extend_from_slice(&sae::GROUP.to_le_bytes());
+                        self.send_auth(from, &refusal);
+                    }
+                    // A reflection, a scalar or element out of range, cut
+                    // short: dropped. (Accepted cannot come of a commit.)
+                    Err(_) | Ok(sae::Step::Accepted { .. }) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn associate(&mut self, from: Mac, body: &[u8], now: u64) {
-        let Some(at) = self.clients.iter().position(|client| client.mac == from) else {
+        // Its old association still being checked: not now, come back
+        // when the query will have ended (a Timeout Interval element,
+        // type 3: the association comeback time, in time units).
+        if let Some((_, started, _)) = self.clients.iter().find(|client| client.mac == from).and_then(|client| client.sa_query) {
+            let comeback = (started + SA_QUERY_MAX).saturating_sub(now).max(1) as u32;
+            let mut answer = self.management(subtype::ASSOC_RESPONSE, from);
+            answer.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
+            answer.extend_from_slice(&REFUSED_TEMPORARILY.to_le_bytes());
+            answer.extend_from_slice(&0u16.to_le_bytes());
+            let mut interval = alloc::vec![3u8];
+            interval.extend_from_slice(&comeback.to_le_bytes());
+            let _ = element::push(&mut answer, element::TIMEOUT_INTERVAL, &interval);
+            self.counters.comebacks += 1;
+            // (Its MIC under the pairwise key would need the old keys,
+            // which the station no longer has: sent in the clear, as
+            // hostapd does for a station that has just authenticated.)
+            self.air.push_back(answer);
+            return;
+        }
+        let Some(at) = self.clients.iter().position(|client| client.mac == from && client.phase != Phase::Committing) else {
             // Not authenticated: told so (reason 6, class 2 frame).
             return self.deauthenticate(from, 6);
         };
+        // An open network: no RSN element, connected at once, no keys.
+        if self.security == Security::Open {
+            let ours = body.get(4..).and_then(|rest| element::Elements::new(rest).ok()).is_some_and(|elements| elements.ssid() == Some(self.ssid.as_slice()) && elements.rsn_bytes().is_none());
+            let aid = at as u16 + 1;
+            let mut answer = self.management(subtype::ASSOC_RESPONSE, from);
+            answer.extend_from_slice(&frame::CAPABILITY_ESS.to_le_bytes());
+            answer.extend_from_slice(&(if ours { 0 } else { INVALID_RSNE }).to_le_bytes());
+            answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
+            let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
+            self.air.push_back(answer);
+            if ours {
+                let client = &mut self.clients[at];
+                client.aid = aid;
+                client.phase = Phase::Connected;
+                self.counters.joined += 1;
+            }
+            return;
+        }
+        // The AKM it may associate with: SAE's if it authenticated with
+        // SAE, PSK's if with open system.
+        let (akm, suite) = if self.clients[at].sae_pmk.is_some() { (Akm::Sae, element::AKM_SAE) } else { (Akm::Psk, element::AKM_PSK) };
         // Capability, listen interval, then elements.
         let elements = body.get(4..).and_then(|rest| element::Elements::new(rest).ok());
         let theirs = elements.and_then(|elements| {
             let rsn = elements.rsn_bytes()?.to_vec();
             let parsed = Rsn::parse(rsn.get(2..)?).ok()?;
             let ours = elements.ssid()? == self.ssid.as_slice();
-            (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [element::AKM_PSK]).then_some(rsn)
+            (ours && parsed.pairwise == [element::CIPHER_CCMP] && parsed.akm == [suite]).then_some((rsn, parsed.pmf()))
         });
-        let status = if theirs.is_some() { 0 } else { INVALID_RSNE };
+        // Management frame protection (k218-wifi-2): required here and
+        // not offered, or asked for and not offered here - refused (31).
+        // WPA3's SAE without it is refused the same way.
+        let policy = match theirs.as_ref() {
+            Some((_, pmf)) => (self.pmf == Pmf::Required || akm == Akm::Sae) && !pmf || self.pmf == Pmf::Off && *pmf,
+            None => false,
+        };
+        let status = match (theirs.is_some(), policy) {
+            (false, _) => INVALID_RSNE,
+            (true, true) => ROBUST_POLICY_VIOLATION,
+            (true, false) => 0,
+        };
+        let theirs = if status == 0 { theirs } else { None };
         let aid = at as u16 + 1;
         let mut answer = self.management(subtype::ASSOC_RESPONSE, from);
         answer.extend_from_slice(&(frame::CAPABILITY_ESS | frame::CAPABILITY_PRIVACY).to_le_bytes());
@@ -297,12 +837,17 @@ impl AccessPoint {
         answer.extend_from_slice(&(aid | 0xc000).to_le_bytes());
         let _ = element::push(&mut answer, element::RATES, &crate::station::RATES);
         self.air.push_back(answer);
-        let Some(theirs) = theirs else { return };
+        let Some((theirs, pmf)) = theirs else { return };
         let anonce = (self.random)();
-        let mut authenticator = Authenticator::new(Akm::Psk, self.pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
+        let pmk = self.clients[at].sae_pmk.unwrap_or(self.pmk);
+        if let Some(igtk) = self.group.igtk.as_mut() {
+            igtk.ipn = self.bip_tx.ipn();
+        }
+        let mut authenticator = Authenticator::new(akm, pmk, self.bssid, from, &self.rsn, &theirs, anonce, &self.group);
         let message1 = authenticator.message1();
         let client = &mut self.clients[at];
         client.aid = aid;
+        client.pmf = pmf;
         client.tx = None;
         client.rx = None;
         client.authenticator = Some(authenticator);
@@ -331,8 +876,9 @@ impl AccessPoint {
         if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE {
             return self.eapol_in(at, &ethernet[llc::ETHERNET_HEADER..], now);
         }
-        // Data only from a connected station, and only sealed.
-        if self.clients[at].phase != Phase::Connected || !control.has(flag::PROTECTED) {
+        // Data only from a connected station, and only sealed - in the
+        // clear on an open network.
+        if self.clients[at].phase != Phase::Connected || control.has(flag::PROTECTED) == (self.security == Security::Open) {
             return;
         }
         for answer in self.lan.receive(&ethernet) {
@@ -342,17 +888,30 @@ impl AccessPoint {
 
     fn eapol_in(&mut self, at: usize, body: &[u8], now: u64) {
         let mac = self.clients[at].mac;
+        let ipn = self.bip_tx.ipn();
         let Some(authenticator) = self.clients[at].authenticator.as_mut() else { return };
+        authenticator.igtk_ipn(ipn);
         match authenticator.receive(body) {
             Ok(ap::Step::Send(message3)) => {
+                // Its receive key from now on: a message 4 sent again
+                // by a station that installed its keys comes sealed.
+                // (Message 3 itself, and any again, go in the clear.)
+                let pending = authenticator.pending_tk();
+                let client = &mut self.clients[at];
+                if let (Some(tk), None) = (pending, client.rx.as_ref()) {
+                    client.rx = Some(Receiver::new(&tk));
+                }
                 // Sent again if message 4 does not come in time.
-                self.clients[at].phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
+                client.phase = Phase::Handshake { sends: 1, next: now + RESEND_AFTER };
                 self.send_eapol(mac, &message3);
             }
             Ok(ap::Step::Install(tk)) => {
                 let client = &mut self.clients[at];
                 client.tx = Some(Sender::new(&tk, 0));
-                client.rx = Some(Receiver::new(&tk));
+                // (Kept if message 3 made it: its replay counter stays.)
+                if client.rx.is_none() {
+                    client.rx = Some(Receiver::new(&tk));
+                }
                 client.phase = Phase::Connected;
                 self.counters.joined += 1;
             }
@@ -386,10 +945,16 @@ impl AccessPoint {
             if !self.clients.iter().any(|client| client.phase == Phase::Connected) {
                 return;
             }
-            self.group_tx.seal(&plain)
+            if self.security == Security::Open {
+                Ok(plain)
+            } else {
+                self.group_tx.seal(&plain)
+            }
         } else {
+            let open = self.security == Security::Open;
             let Some(client) = self.clients.iter_mut().find(|client| client.mac == to) else { return };
             match client.tx.as_mut() {
+                None if open && client.phase == Phase::Connected => Ok(plain),
                 Some(tx) => tx.seal(&plain),
                 None if u16::from_be_bytes([ethernet[12], ethernet[13]]) == eapol::ETHERTYPE => Ok(plain),
                 None => return,
@@ -404,11 +969,30 @@ impl AccessPoint {
     }
 }
 
-/// The network behind the access point: a router at 192.168.50.1 that
-/// answers ARP and pings, and a DHCP server giving 192.168.50.20 on.
+/// The network behind the access point: a router at 192.168.50.1 (or
+/// another /24's .1) that answers ARP and pings, a DHCP server giving
+/// .20 on, and a TCP echo service on port 7 (k218-wifi-1).
 pub struct Lan {
+    /// The network's first three bytes.
+    subnet: [u8; 3],
     leases: Vec<Mac>,
+    connections: Vec<Connection>,
+    /// The next initial sequence number (each connection's differs).
+    isn: u32,
     counters: LanCounters,
+}
+
+/// A TCP connection to the echo service (RFC 793, as little of it as
+/// echoing needs: no window of its own, no retransmission - the air
+/// here loses nothing unless a test says so, and then the station's TCP
+/// sends again and is answered from what was taken).
+struct Connection {
+    peer: ([u8; 4], u16),
+    /// Our next sequence number, and the next of theirs we expect.
+    ours: u32,
+    theirs: u32,
+    /// Our FIN sent (it answered theirs).
+    closing: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -417,6 +1001,11 @@ pub struct LanCounters {
     pub offers: u64,
     pub acks: u64,
     pub pings_answered: u64,
+    /// TCP: connections accepted, ended in order, bytes echoed, resets.
+    pub tcp_accepted: u64,
+    pub tcp_closed: u64,
+    pub tcp_echoed: u64,
+    pub tcp_resets: u64,
 }
 
 /// The router's addresses.
@@ -432,10 +1021,35 @@ const ARP: u16 = 0x0806;
 const IPV4: u16 = 0x0800;
 const UDP: u8 = 17;
 const ICMP: u8 = 1;
+const TCP: u8 = 6;
+/// The echo service's port (RFC 862).
+pub const ECHO_PORT: u16 = 7;
+/// TCP's flags.
+mod tcp {
+    pub const FIN: u8 = 0x01;
+    pub const SYN: u8 = 0x02;
+    pub const RST: u8 = 0x04;
+    pub const PSH: u8 = 0x08;
+    pub const ACK: u8 = 0x10;
+}
+/// The most connections at once, and the window offered.
+const CONNECTIONS_MAX: usize = 16;
+const WINDOW: u16 = 8192;
 
 impl Lan {
+    /// 192.168.50.0/24.
     pub fn new() -> Lan {
-        Lan { leases: Vec::new(), counters: LanCounters::default() }
+        Lan::on([192, 168, 50])
+    }
+
+    /// The /24 network `subnet`.0, its router at .1.
+    pub fn on(subnet: [u8; 3]) -> Lan {
+        Lan { subnet, leases: Vec::new(), connections: Vec::new(), isn: 0x5441_0000, counters: LanCounters::default() }
+    }
+
+    /// The router's address.
+    pub fn router(&self) -> [u8; 4] {
+        [self.subnet[0], self.subnet[1], self.subnet[2], 1]
     }
 
     pub fn counters(&self) -> LanCounters {
@@ -444,7 +1058,7 @@ impl Lan {
 
     /// The address leased to `mac`, if any.
     pub fn leased(&self, mac: Mac) -> Option<[u8; 4]> {
-        self.leases.iter().position(|&m| m == mac).map(|at| [192, 168, 50, FIRST_LEASE + at as u8])
+        self.leases.iter().position(|&m| m == mac).map(|at| [self.subnet[0], self.subnet[1], self.subnet[2], FIRST_LEASE + at as u8])
     }
 
     fn lease(&mut self, mac: Mac) -> [u8; 4] {
@@ -460,16 +1074,17 @@ impl Lan {
         if frame.len() < 14 {
             return out;
         }
+        let router = self.router();
         let source: Mac = frame[6..12].try_into().unwrap_or([0; 6]);
         let payload = &frame[14..];
         match u16::from_be_bytes([frame[12], frame[13]]) {
             ARP => {
                 // A request (1) for the router's address.
-                if payload.len() >= 28 && payload[6..8] == [0, 1] && payload[24..28] == ROUTER {
+                if payload.len() >= 28 && payload[6..8] == [0, 1] && payload[24..28] == router {
                     let mut answer = Vec::with_capacity(28);
                     answer.extend_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
                     answer.extend_from_slice(&ROUTER_MAC);
-                    answer.extend_from_slice(&ROUTER);
+                    answer.extend_from_slice(&router);
                     answer.extend_from_slice(&payload[8..18]);
                     self.counters.arp_answered += 1;
                     out.push(ethernet(source, ARP, &answer));
@@ -484,7 +1099,7 @@ impl Lan {
                 let (protocol, from, to) = (payload[9], &payload[12..16], &payload[16..20]);
                 let data = &payload[ihl..total.max(ihl)];
                 match protocol {
-                    ICMP if to == ROUTER && data.len() >= 8 && data[0] == 8 => {
+                    ICMP if to == router && data.len() >= 8 && data[0] == 8 => {
                         let mut reply = data.to_vec();
                         reply[0] = 0;
                         reply[2..4].copy_from_slice(&[0, 0]);
@@ -492,12 +1107,18 @@ impl Lan {
                         reply[2..4].copy_from_slice(&sum.to_be_bytes());
                         let to: [u8; 4] = from.try_into().unwrap_or([0; 4]);
                         self.counters.pings_answered += 1;
-                        out.push(ethernet(source, IPV4, &ipv4(ICMP, ROUTER, to, &reply)));
+                        out.push(ethernet(source, IPV4, &ipv4(ICMP, router, to, &reply)));
                     }
                     UDP if data.len() >= 8 && data[2..4] == 67u16.to_be_bytes() => {
                         if let Some(answer) = self.dhcp(source, &data[8..]) {
-                            let udp = udp(67, 68, ROUTER, [255; 4], &answer);
-                            out.push(ethernet([0xff; 6], IPV4, &ipv4(UDP, ROUTER, [255; 4], &udp)));
+                            let udp = udp(67, 68, router, [255; 4], &answer);
+                            out.push(ethernet([0xff; 6], IPV4, &ipv4(UDP, router, [255; 4], &udp)));
+                        }
+                    }
+                    TCP if to == router && data.len() >= 20 => {
+                        let from: [u8; 4] = from.try_into().unwrap_or([0; 4]);
+                        if let Some(segment) = self.tcp(from, data) {
+                            out.push(ethernet(source, IPV4, &ipv4(TCP, router, from, &segment)));
                         }
                     }
                     _ => {}
@@ -545,10 +1166,11 @@ impl Lan {
         out[4..8].copy_from_slice(&message[4..8]);
         out[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
         out[16..20].copy_from_slice(&address);
-        out[20..24].copy_from_slice(&ROUTER);
+        out[20..24].copy_from_slice(&self.router());
         out[28..44].copy_from_slice(&message[28..44]);
         out[236..240].copy_from_slice(&[99, 130, 83, 99]);
-        for (option, value) in [(53u8, &[answer][..]), (54, &ROUTER[..]), (51, &LEASE_SECONDS.to_be_bytes()[..]), (1, &[255, 255, 255, 0][..]), (3, &ROUTER[..])] {
+        let router = self.router();
+        for (option, value) in [(53u8, &[answer][..]), (54, &router[..]), (51, &LEASE_SECONDS.to_be_bytes()[..]), (1, &[255, 255, 255, 0][..]), (3, &router[..])] {
             out.push(option);
             out.push(value.len() as u8);
             out.extend_from_slice(value);
@@ -556,6 +1178,102 @@ impl Lan {
         out.push(255);
         Some(out)
     }
+}
+
+impl Lan {
+    /// A TCP segment from `from` to the router: the segment
+    /// to answer with, if any. Port 7 echoes; any other port, or a
+    /// segment of no connection, is reset (RFC 793 3.4).
+    fn tcp(&mut self, from: [u8; 4], segment: &[u8]) -> Option<Vec<u8>> {
+        let port = |at: usize| u16::from_be_bytes([segment[at], segment[at + 1]]);
+        let word = |at: usize| u32::from_be_bytes([segment[at], segment[at + 1], segment[at + 2], segment[at + 3]]);
+        let (their_port, our_port, seq, ack) = (port(0), port(2), word(4), word(8));
+        let offset = usize::from(segment[12] >> 4) * 4;
+        let flags = segment[13];
+        if offset < 20 || offset > segment.len() || flags & tcp::RST != 0 {
+            // (A reset is never answered.)
+            if flags & tcp::RST != 0 {
+                self.connections.retain(|c| c.peer != (from, their_port));
+            }
+            return None;
+        }
+        let data = &segment[offset..];
+        let router = self.router();
+        let reply = |ours: u32, theirs: u32, flags: u8, data: &[u8]| tcp_segment(router, from, our_port, their_port, ours, theirs, flags, data);
+        let at = self.connections.iter().position(|c| c.peer == (from, their_port));
+        if flags & tcp::SYN != 0 && flags & tcp::ACK == 0 {
+            if our_port != ECHO_PORT || (at.is_none() && self.connections.len() >= CONNECTIONS_MAX) {
+                self.counters.tcp_resets += 1;
+                return Some(reply(0, seq.wrapping_add(1), tcp::RST | tcp::ACK, &[]));
+            }
+            // A SYN again (our SYN-ACK lost, or a new connection from
+            // the same port): it starts over.
+            if let Some(at) = at {
+                self.connections.remove(at);
+            }
+            let isn = self.isn;
+            self.isn = self.isn.wrapping_add(0x0001_0000);
+            self.connections.push(Connection { peer: (from, their_port), ours: isn.wrapping_add(1), theirs: seq.wrapping_add(1), closing: false });
+            self.counters.tcp_accepted += 1;
+            return Some(reply(isn, seq.wrapping_add(1), tcp::SYN | tcp::ACK, &[]));
+        }
+        let Some(at) = at else {
+            self.counters.tcp_resets += 1;
+            return Some(reply(ack, 0, tcp::RST, &[]));
+        };
+        let connection = &mut self.connections[at];
+        if seq != connection.theirs {
+            // Sent again, or out of order: what we have, acknowledged.
+            return Some(reply(connection.ours, connection.theirs, tcp::ACK, &[]));
+        }
+        let fin = flags & tcp::FIN != 0;
+        if data.is_empty() && !fin {
+            // An acknowledgement alone: of our FIN, it is the end.
+            if connection.closing && ack == connection.ours {
+                self.connections.remove(at);
+                self.counters.tcp_closed += 1;
+            }
+            return None;
+        }
+        connection.theirs = connection.theirs.wrapping_add(data.len() as u32 + u32::from(fin));
+        // What came, sent back; their FIN answered with ours.
+        let mut flags = tcp::ACK;
+        if !data.is_empty() {
+            flags |= tcp::PSH;
+        }
+        if fin && !connection.closing {
+            flags |= tcp::FIN;
+            connection.closing = true;
+        }
+        let ours = connection.ours;
+        connection.ours = ours.wrapping_add(data.len() as u32 + u32::from(flags & tcp::FIN != 0));
+        let theirs = connection.theirs;
+        self.counters.tcp_echoed += data.len() as u64;
+        Some(reply(ours, theirs, flags, data))
+    }
+}
+
+/// A TCP segment from `from`:`from_port`, its checksum over the
+/// pseudo-header (RFC 793 3.1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tcp_segment(from: [u8; 4], to: [u8; 4], from_port: u16, to_port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + data.len());
+    out.extend_from_slice(&from_port.to_be_bytes());
+    out.extend_from_slice(&to_port.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ack.to_be_bytes());
+    out.extend_from_slice(&[5 << 4, flags]);
+    out.extend_from_slice(&WINDOW.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(data);
+    let mut pseudo = 0u32;
+    for pair in [from, to].concat().chunks(2) {
+        pseudo += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    pseudo += u32::from(TCP) + out.len() as u32;
+    let sum = checksum(&out, pseudo);
+    out[16..18].copy_from_slice(&sum.to_be_bytes());
+    out
 }
 
 impl Default for Lan {
@@ -622,25 +1340,73 @@ pub(crate) fn udp(from_port: u16, to_port: u16, from: [u8; 4], to: [u8; 4], data
     out
 }
 
-/// A radio that hears the simulated access point (k218-sim-1): on its
-/// channel, every frame it sends; anything sent on that channel, given
-/// to it. `clock` is the time in ms.
+/// A radio that hears the simulated access points (k218-sim-1; more
+/// than one since k218-wifi-1): on an access point's channel, every
+/// frame it sends; anything sent on that channel, given to it (each
+/// takes what is addressed to it). `clock` is the time in ms.
 pub struct SimRadio {
     mac: Mac,
     channel: u8,
-    ap: AccessPoint,
+    aps: Vec<AccessPoint>,
     clock: fn() -> u64,
     /// The signal the access point is heard with, in dBm.
     pub signal: i8,
+    /// Data frames the station sent that the air loses: their numbers,
+    /// counting from 1 (the tests' lost message 2 or 4).
+    pub lose: Vec<u64>,
+    data_sent: u64,
+    /// Access points out of the air until a time (ms), by index: off, or
+    /// out of range - nothing heard from them, nothing reaches them
+    /// (k218-wifi-2: the link dropped).
+    silent: Vec<(usize, u64)>,
+    /// Frames put on the air by someone else (the tests' attacker, a
+    /// replay), heard at the next receive on any channel.
+    injected: VecDeque<Vec<u8>>,
+    /// Every frame the station heard, kept while `record` is set.
+    pub record: bool,
+    pub recorded: Vec<Vec<u8>>,
 }
 
 impl SimRadio {
     pub fn new(mac: Mac, ap: AccessPoint, clock: fn() -> u64) -> SimRadio {
-        SimRadio { mac, channel: 0, ap, clock, signal: -42 }
+        SimRadio { mac, channel: 0, aps: alloc::vec![ap], clock, signal: -42, lose: Vec::new(), data_sent: 0, silent: Vec::new(), injected: VecDeque::new(), record: false, recorded: Vec::new() }
     }
 
+    /// The access point at `index` out of the air until `until` (ms):
+    /// switched off, or out of range. Its stations are kept, as an access
+    /// point that only lost its radio a while keeps them.
+    pub fn silence(&mut self, index: usize, until: u64) {
+        self.silent.retain(|(at, _)| *at != index);
+        self.silent.push((index, until));
+    }
+
+    fn is_silent(&self, index: usize, now: u64) -> bool {
+        self.silent.iter().any(|&(at, until)| at == index && now < until)
+    }
+
+    /// A frame put on the air by someone else: heard next.
+    pub fn inject(&mut self, frame: Vec<u8>) {
+        self.injected.push_back(frame);
+    }
+
+    /// The access point at `index`, to change (the tests' attacker, a
+    /// deauthentication of everyone).
+    pub fn access_point_mut(&mut self, index: usize) -> &mut AccessPoint {
+        &mut self.aps[index]
+    }
+
+    /// Another access point in range.
+    pub fn add(&mut self, ap: AccessPoint) {
+        self.aps.push(ap);
+    }
+
+    /// The first access point.
     pub fn access_point(&self) -> &AccessPoint {
-        &self.ap
+        &self.aps[0]
+    }
+
+    pub fn access_points(&self) -> &[AccessPoint] {
+        &self.aps
     }
 }
 
@@ -654,23 +1420,44 @@ impl Radio for SimRadio {
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        if self.channel == self.ap.channel() {
-            let now = (self.clock)();
-            self.ap.receive(frame, now);
+        if Header::parse(frame).is_ok_and(|header| header.control.kind() == Kind::Data) {
+            self.data_sent += 1;
+            if self.lose.contains(&self.data_sent) {
+                return true;
+            }
+        }
+        let now = (self.clock)();
+        let channel = self.channel;
+        for (index, ap) in self.aps.iter_mut().enumerate() {
+            if ap.channel() == channel && !self.silent.iter().any(|&(at, until)| at == index && now < until) {
+                ap.receive(frame, now);
+            }
         }
         true
     }
 
     fn receive(&mut self, pass: &mut dyn FnMut(&[u8], Rx)) {
         let now = (self.clock)();
-        self.ap.poll(now);
-        let heard = self.channel == self.ap.channel();
-        let rx = Rx { channel: self.channel, signal: self.signal };
-        while let Some(frame) = self.ap.take_air() {
-            // Off its channel, the access point is not heard.
-            if heard {
-                pass(&frame, rx);
+        let silent: Vec<bool> = (0..self.aps.len()).map(|n| self.is_silent(n, now)).collect();
+        let (record, recorded) = (self.record, &mut self.recorded);
+        // Each further access point is heard 6 dB weaker.
+        for (n, ap) in self.aps.iter_mut().enumerate() {
+            ap.poll(now);
+            // Off its channel, or silenced, an access point is not heard.
+            let heard = self.channel == ap.channel() && !silent[n];
+            let rx = Rx { channel: self.channel, signal: self.signal.saturating_sub(6 * n as i8) };
+            while let Some(frame) = ap.take_air() {
+                if heard {
+                    if record {
+                        recorded.push(frame.clone());
+                    }
+                    pass(&frame, rx);
+                }
             }
+        }
+        let rx = Rx { channel: self.channel, signal: self.signal };
+        while let Some(frame) = self.injected.pop_front() {
+            pass(&frame, rx);
         }
     }
 }

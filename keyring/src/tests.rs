@@ -1283,3 +1283,62 @@ fn a_key_had_on_keyring_bluetooth_seals_and_unseals_alone() {
     }
     assert!(bluetooth_key_refuses(&[]).is_some());
 }
+
+#[test]
+fn wifi_keys_are_seal_keys_named_wifi() {
+    assert!(wifi_key_allowed("wifi.networks", Kind::Seal));
+    assert!(wifi_key_allowed("wifi.x", Kind::Seal));
+    for name in ["wifi.", "wifi", "wifinetworks", "bluetooth.networks", "wifi.Networks", "kernel.wifi", "networks", "", "xwifi.networks", "bluetooth.bonds"] {
+        assert!(!wifi_key_allowed(name, Kind::Seal), "{name}");
+    }
+    for kind in [Kind::Sign, Kind::Derive, Kind::SignHybrid] {
+        assert!(!wifi_key_allowed("wifi.networks", kind), "{kind:?}");
+    }
+    assert_eq!(WIFI_PREFIX, "wifi.");
+    // Neither narrow channel reaches the other's keys.
+    assert!(!bluetooth_key_allowed("wifi.networks", Kind::Seal));
+}
+
+#[test]
+fn keyring_wifi_answers_its_few_requests_alone() {
+    use protocols::keyring::*;
+    // (every_request's Make and Open name bluetooth.bonds: refused here.)
+    let allowed = ["Version", "Ping", "State", "WaitUnlocked"];
+    for (what, message) in every_request() {
+        let refused = wifi_refuses(&message);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}: {:?}", refused.map(|r| core::str::from_utf8(r).unwrap()));
+    }
+    for what in ["List", "Forget", "Unlock", "Lock", "Import", "TpmSeal", "TpmForget", "TpmUnlock", "Fresh", "WrapVolume", "UnwrapVolume", "Session", "Join", "Rewrap", "Retire", "VolumeKey", "Hibernate", "HibernateUser", "WaitUser"] {
+        let (_, message) = every_request().into_iter().find(|(w, _)| *w == what).unwrap();
+        assert_eq!(wifi_refuses(&message), Some(&b"not a request on keyring.wifi: it opens or makes a Wi-Fi key, and waits for the ring, alone"[..]), "{what}");
+    }
+    let narrow = Some(&b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*"[..]);
+    for name in ["host.ssh-ed25519", "bluetooth.bonds", "disk", "wifi.", "wifi", "wifi.Bad"] {
+        assert_eq!(wifi_refuses(&encoded(|b| Open { name }.encode(b))), narrow, "Open {name}");
+        assert_eq!(wifi_refuses(&encoded(|b| Make { kind: 1, name }.encode(b))), narrow, "Make {name}");
+        assert_eq!(wifi_refuses(&encoded(|b| WaitUnlocked { name }.encode(b))), narrow, "WaitUnlocked {name}");
+    }
+    for kind in [0u8, 2, 3, 4, 5, 255] {
+        assert_eq!(wifi_refuses(&encoded(|b| Make { kind, name: "wifi.networks" }.encode(b))), narrow, "Make kind {kind}");
+    }
+    assert_eq!(wifi_refuses(&encoded(|b| Make { kind: 1, name: "" }.encode(b))), narrow);
+    assert_eq!(wifi_refuses(&encoded(|b| Make { kind: 1, name: "wifi.networks" }.encode(b))), None);
+    assert_eq!(wifi_refuses(&encoded(|b| Open { name: "wifi.networks" }.encode(b))), None);
+    assert_eq!(wifi_refuses(&encoded(|b| WaitUnlocked { name: "wifi.networks" }.encode(b))), None);
+    assert_eq!(wifi_refuses(&encoded(|b| WaitUnlocked { name: "" }.encode(b))), None);
+    assert!(wifi_refuses(&[]).is_some());
+    assert!(wifi_refuses(&[0xEE, 1, 2]).is_some());
+}
+
+#[test]
+fn a_key_had_on_keyring_wifi_seals_and_unseals_alone() {
+    let allowed = ["Seal", "Unseal", "Describe"];
+    for (what, message) in every_request() {
+        let refused = wifi_key_refuses(&message);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}");
+        if !allowed.contains(&what) {
+            assert_eq!(refused, Some(&b"a key had on keyring.wifi seals and unseals alone"[..]), "{what}");
+        }
+    }
+    assert!(wifi_key_refuses(&[]).is_some());
+}

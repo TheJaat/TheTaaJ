@@ -790,3 +790,58 @@ keyring 11 SignMemory 38 length:u64 &answer &memory
 keyring 11 TpmNext 39 kernel:bytes &answer
 keyring 11 WaitUnlocked 24 name:text8 &answer
 keyring 11 Answer reply status:u8 data:bytes
+wlan 2 Version 0 version:u16 &answer
+wlan 2 Scan 1 &answer
+wlan 2 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 2 Leave 3 &answer
+wlan 2 Status 4 &answer
+wlan 2 Answer reply status:u8 text:text
+wlan 2 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
+wlan 2 Forget 6 ssid:bytes8 &answer
+wlan 2 Kept 7 &answer
+wlan 3 Version 0 version:u16 &answer
+wlan 3 Scan 1 &answer
+wlan 3 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 3 Leave 3 &answer
+wlan 3 Status 4 &answer
+wlan 3 Answer reply status:u8 text:text
+wlan 3 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
+wlan 3 Forget 6 ssid:bytes8 &answer
+wlan 3 Kept 7 &answer
+wlan 3 JoinOpen 8 ssid:bytes8 keep:u8 &answer
+wlan 3 Simulate 9 action:text &answer
+keyring 12 Version 0 version:u16 &answer
+keyring 12 Ping 1 &answer
+keyring 12 Make 2 kind:u8 name:text &answer &key
+keyring 12 Open 3 name:text &answer &key
+keyring 12 List 4 &answer
+keyring 12 Forget 5 name:text &answer
+keyring 12 Unlock 6 passphrase:bytes &answer
+keyring 12 Lock 7 &answer
+keyring 12 State 8 &answer
+keyring 12 Hibernate 9 salt:bytes8 &answer
+keyring 12 HibernateUser 31 salt:bytes8 user:u32 &answer
+keyring 12 WaitUser 32 user:u32 &answer
+keyring 12 Seal 16 aad:bytes8 data:bytes &answer
+keyring 12 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 12 Sign 18 data:bytes &answer
+keyring 12 Public 19 &answer
+keyring 12 Derive 20 kind:u8 context:bytes &answer &key
+keyring 12 Describe 21 &answer
+keyring 12 SignBlock 22 context:text8 digest:bytes &answer
+keyring 12 Import 23 kind:u8 name:text8 secret:bytes &answer
+keyring 12 Session 25 user:u32 password:bytes &answer &ring
+keyring 12 Rewrap 26 user:u32 password:bytes &answer
+keyring 12 Retire 27 user:u32 &answer
+keyring 12 TpmSeal 28 &answer
+keyring 12 TpmForget 29 &answer
+keyring 12 TpmUnlock 30 &answer
+keyring 12 VolumeKey 33 user:u32 volume:bytes8 &answer
+keyring 12 WrapVolume 34 volume:bytes8 master:bytes8 &answer
+keyring 12 UnwrapVolume 35 volume:bytes8 wrapped:bytes8 &answer
+keyring 12 Join 36 user:u32 &answer &ring
+keyring 12 Fresh 37 h:bytes &answer
+keyring 12 SignMemory 38 length:u64 &answer &memory
+keyring 12 TpmNext 39 kernel:bytes &answer
+keyring 12 WaitUnlocked 24 name:text8 &answer
+keyring 12 Answer reply status:u8 data:bytes

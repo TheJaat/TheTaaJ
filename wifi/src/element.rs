@@ -10,6 +10,13 @@ pub const RATES: u8 = 1;
 pub const DS_PARAMETERS: u8 = 3;
 pub const RSN: u8 = 48;
 pub const EXTENDED_RATES: u8 = 50;
+/// The Timeout Interval element (9.4.2.49): a type (3, the association
+/// comeback time) and a value in time units (k218-wifi-2).
+pub const TIMEOUT_INTERVAL: u8 = 56;
+/// The RSN Extension element (9.4.2.241): its first byte's bit 5 says
+/// SAE's password element is made by hash-to-element (k218-wifi-1).
+pub const RSNX: u8 = 244;
+pub const RSNX_SAE_H2E: u8 = 0x20;
 pub const VENDOR: u8 = 221;
 
 /// The longest SSID: 32 bytes.
@@ -60,6 +67,13 @@ impl<'a> Elements<'a> {
     /// The channel, from the DS Parameter Set.
     pub fn channel(&self) -> Option<u8> {
         self.get(DS_PARAMETERS).and_then(|ds| ds.first().copied())
+    }
+
+    /// Whether the RSN Extension element says SAE hash-to-element: a
+    /// station then makes SAE's PWE that way; else by hunting and
+    /// pecking (12.4.4.2).
+    pub fn sae_h2e(&self) -> bool {
+        self.get(RSNX).and_then(|rsnx| rsnx.first()).is_some_and(|&first| first & RSNX_SAE_H2E != 0)
     }
 
     /// The RSN element, read.
@@ -217,22 +231,46 @@ impl Rsn {
     /// a network's element: CCMP for its pairwise cipher, and the
     /// strongest AKM both have (SAE, then PSK-SHA256, then PSK). None if
     /// they share none - a network with only TKIP is not joined.
+    ///
+    /// Management frame protection (802.11w, k218-wifi-2) is agreed
+    /// whenever the network offers it (MFPC) with BIP-CMAC-128, the one
+    /// group management cipher here. SAE is chosen only with it (WPA3
+    /// requires it), and then asked for as required (MFPR); a network
+    /// that requires it (MFPR) is joined only with it. MFPR without
+    /// MFPC is not a valid element (12.6.3): not joined.
     pub fn choose(&self, ours: &[Suite]) -> Option<Rsn> {
         if !self.pairwise.contains(&CIPHER_CCMP) || !matches!(self.group, CIPHER_CCMP | CIPHER_TKIP) {
             return None;
         }
-        let akm = [AKM_SAE, AKM_PSK_SHA256, AKM_PSK].into_iter().find(|akm| ours.contains(akm) && self.akm.contains(akm))?;
-        // SAE requires management frame protection; ask for it when the
-        // network offers it.
-        let mfp = (akm == AKM_SAE || self.capabilities & MFP_REQUIRED != 0) && self.capabilities & MFP_CAPABLE != 0;
+        let capable = self.capabilities & MFP_CAPABLE != 0;
+        let required = self.capabilities & MFP_REQUIRED != 0;
+        if required && !capable {
+            return None;
+        }
+        let pmf = capable && matches!(self.group_management, None | Some(CIPHER_BIP_CMAC));
+        if required && !pmf {
+            return None;
+        }
+        let akm = [AKM_SAE, AKM_PSK_SHA256, AKM_PSK].into_iter().find(|&akm| ours.contains(&akm) && self.akm.contains(&akm) && (akm != AKM_SAE || pmf))?;
+        let capabilities = match (pmf, required || akm == AKM_SAE) {
+            (false, _) => 0,
+            (true, false) => MFP_CAPABLE,
+            (true, true) => MFP_CAPABLE | MFP_REQUIRED,
+        };
         Some(Rsn {
             group: self.group,
             pairwise: alloc::vec![CIPHER_CCMP],
             akm: alloc::vec![akm],
-            capabilities: if mfp { MFP_CAPABLE | (self.capabilities & MFP_REQUIRED) } else { 0 },
+            capabilities,
             pmkids: Vec::new(),
-            group_management: if mfp { self.group_management.or(Some(CIPHER_BIP_CMAC)) } else { None },
+            group_management: pmf.then_some(CIPHER_BIP_CMAC),
         })
+    }
+
+    /// Whether this (a station's chosen element) agrees to management
+    /// frame protection.
+    pub fn pmf(&self) -> bool {
+        self.capabilities & MFP_CAPABLE != 0 && self.group_management.is_some()
     }
 }
 
@@ -271,15 +309,36 @@ mod tests {
         let rsn = elements.rsn().unwrap().unwrap();
         assert_eq!((rsn.group, &rsn.pairwise[..], &rsn.akm[..], rsn.capabilities), (CIPHER_CCMP, &[CIPHER_CCMP][..], &[AKM_PSK, AKM_SAE][..], MFP_CAPABLE));
         assert_eq!(rsn.to_element(), element);
-        // A station with PSK only takes PSK; one with SAE takes SAE and MFP.
-        assert_eq!(rsn.choose(&[AKM_PSK]).unwrap().to_element(), Rsn::wpa2_psk().to_element());
+        // A station with PSK only takes PSK, with management frame
+        // protection since the network offers it; one with SAE takes SAE,
+        // and asks for protection as required (k218-wifi-2).
+        let psk = rsn.choose(&[AKM_PSK]).unwrap();
+        assert_eq!((&psk.akm[..], psk.capabilities, psk.group_management), (&[AKM_PSK][..], MFP_CAPABLE, Some(CIPHER_BIP_CMAC)));
+        assert!(psk.pmf());
         let sae = rsn.choose(&[AKM_PSK, AKM_SAE]).unwrap();
-        assert_eq!((&sae.akm[..], sae.capabilities, sae.group_management), (&[AKM_SAE][..], MFP_CAPABLE, Some(CIPHER_BIP_CMAC)));
+        assert_eq!((&sae.akm[..], sae.capabilities, sae.group_management), (&[AKM_SAE][..], MFP_CAPABLE | MFP_REQUIRED, Some(CIPHER_BIP_CMAC)));
         assert_eq!(Rsn::parse(&sae.to_element()[2..]).unwrap(), sae);
         // Only TKIP, or no AKM in common: not joined.
         let tkip = Rsn { pairwise: alloc::vec![CIPHER_TKIP], ..rsn.clone() };
         assert!(tkip.choose(&[AKM_PSK]).is_none());
         assert!(rsn.choose(&[AKM_PSK_SHA256]).is_none());
+        // Without MFPC: PSK without protection, and never SAE (WPA3
+        // requires it).
+        let unprotected = Rsn { capabilities: 0, ..rsn.clone() };
+        let psk = unprotected.choose(&[AKM_PSK, AKM_SAE]).unwrap();
+        assert_eq!((&psk.akm[..], psk.capabilities, psk.group_management, psk.pmf()), (&[AKM_PSK][..], 0, None, false));
+        assert!(Rsn { akm: alloc::vec![AKM_SAE], ..unprotected.clone() }.choose(&[AKM_SAE]).is_none());
+        // MFPR without MFPC is no valid element; MFPR with a group
+        // management cipher not done here (BIP-GMAC-256) cannot be met;
+        // with it only offered, the network is joined unprotected.
+        assert!(Rsn { capabilities: MFP_REQUIRED, ..rsn.clone() }.choose(&[AKM_PSK]).is_none());
+        let gmac = [0x00, 0x0f, 0xac, 12];
+        assert!(Rsn { capabilities: MFP_CAPABLE | MFP_REQUIRED, group_management: Some(gmac), ..rsn.clone() }.choose(&[AKM_PSK, AKM_SAE]).is_none());
+        let offered = Rsn { group_management: Some(gmac), ..rsn.clone() }.choose(&[AKM_PSK, AKM_SAE]).unwrap();
+        assert_eq!((&offered.akm[..], offered.pmf()), (&[AKM_PSK][..], false));
+        // Required, and met.
+        let required = Rsn { capabilities: MFP_CAPABLE | MFP_REQUIRED, ..rsn.clone() }.choose(&[AKM_PSK]).unwrap();
+        assert_eq!(required.capabilities, MFP_CAPABLE | MFP_REQUIRED);
         // With PMKIDs and a group management cipher.
         let full = Rsn { pmkids: alloc::vec![[7; 16]], group_management: Some(CIPHER_BIP_CMAC), ..rsn.clone() };
         assert_eq!(Rsn::parse(&full.to_element()[2..]).unwrap(), full);

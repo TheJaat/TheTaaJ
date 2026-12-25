@@ -16,6 +16,8 @@
 //! keystream - the KRACK attack (Vanhoef and Piessens, 2017).
 
 use crate::eapol::{self, info, Kde, Key};
+use crate::bip::{self, Igtk};
+use crate::element::{Rsn, MFP_CAPABLE};
 use crate::keys::{Akm, Ptk};
 use crate::{Error, Mac};
 use alloc::boxed::Box;
@@ -31,6 +33,10 @@ pub struct GroupKey {
     /// The last packet number the access point sent with it (the RSC):
     /// frames at or below it are replays (`ccmp::Receiver::with_start`).
     pub rsc: u64,
+    /// BIP's key, sent beside it once management frame protection was
+    /// agreed (k218-wifi-2): group-addressed robust management frames
+    /// are checked with it (`bip::Receiver`).
+    pub igtk: Option<Igtk>,
 }
 
 impl Drop for GroupKey {
@@ -102,10 +108,20 @@ pub struct Supplicant {
     /// The installed keys and their ANonce.
     ptk: Option<(Ptk, [u8; 32])>,
     gtk: Vec<u8>,
+    /// Whether management frame protection was agreed (our element says
+    /// MFPC and a group management cipher: `Rsn::choose` sets them only
+    /// when the network offered it): then every message carrying the
+    /// group key must carry the IGTK too (k218-wifi-2).
+    pmf: bool,
+    /// The IGTK installed, compared as the GTK is.
+    igtk: Option<[u8; 16]>,
 }
 
 impl Drop for Supplicant {
     fn drop(&mut self) {
+        if let Some(igtk) = self.igtk.as_mut() {
+            crypto::ct::wipe(igtk);
+        }
         crypto::ct::wipe(&mut self.pmk);
         crypto::ct::wipe(&mut self.gtk);
         crypto::ct::wipe(&mut self.snonce);
@@ -133,6 +149,8 @@ impl Supplicant {
             temporary: None,
             ptk: None,
             gtk: Vec::new(),
+            igtk: None,
+            pmf: ours.get(2..).and_then(|body| Rsn::parse(body).ok()).is_some_and(|rsn| rsn.capabilities & MFP_CAPABLE != 0 && rsn.group_management.is_some()),
         }
     }
 
@@ -220,7 +238,7 @@ impl Supplicant {
         if rsn != self.theirs.get(2..) {
             return Err(Error::Downgrade);
         }
-        let group = group_key(&found, key)?;
+        let group = group_key(&found, key, self.pmf)?;
         self.replay = Some(key.replay);
         let reply = Key {
             version: key.version,
@@ -243,6 +261,7 @@ impl Supplicant {
         self.ptk = self.temporary.take();
         self.state = State::Done;
         self.gtk = group.key.clone();
+        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key);
         Ok(Step::Install(reply, Keys { tk: ptk.tk, group }))
     }
 
@@ -255,7 +274,7 @@ impl Supplicant {
             return Err(Error::Mic);
         }
         let data = unwrap(&ptk.kek, &key.data)?;
-        let group = group_key(&eapol::kdes(&data)?, key)?;
+        let group = group_key(&eapol::kdes(&data)?, key, self.pmf)?;
         self.replay = Some(key.replay);
         let reply = Key {
             version: key.version,
@@ -269,12 +288,19 @@ impl Supplicant {
             data: Vec::new(),
         };
         let reply = self.signed(&ptk.kck, reply);
-        // The key in use, sent again: not installed again, which would
-        // reset its replay counter (KRACK's group key form).
-        if crypto::ct::equal(&group.key, &self.gtk) {
+        // The keys in use, sent again: not installed again, which would
+        // reset their replay counters (KRACK's group key form) - the
+        // IGTK's IPN as the GTK's PN.
+        let same_igtk = match (&group.igtk, &self.igtk) {
+            (Some(new), Some(old)) => crypto::ct::equal(&new.key, old),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if crypto::ct::equal(&group.key, &self.gtk) && same_igtk {
             return Ok(Step::Send(reply));
         }
         self.gtk = group.key.clone();
+        self.igtk = group.igtk.as_ref().map(|igtk| igtk.key);
         Ok(Step::Group(reply, group))
     }
 
@@ -286,8 +312,11 @@ impl Supplicant {
 }
 
 /// The GTK KDE in key data, with the RSC of the frame that carried it
-/// (6 bytes of packet number, low byte first).
-fn group_key(found: &[Kde], key: &Key) -> Result<GroupKey, Error> {
+/// (6 bytes of packet number, low byte first); and the IGTK KDE, which
+/// must be there with management frame protection (`pmf`) - a message
+/// without it would leave broadcast deauthentications unchecked - and
+/// is ignored without (k218-wifi-2).
+fn group_key(found: &[Kde], key: &Key, pmf: bool) -> Result<GroupKey, Error> {
     let (gtk, id) = found
         .iter()
         .find_map(|kde| match kde {
@@ -297,7 +326,17 @@ fn group_key(found: &[Kde], key: &Key) -> Result<GroupKey, Error> {
         .ok_or(Error::Malformed)?;
     let mut rsc = [0u8; 8];
     rsc[..6].copy_from_slice(&key.rsc[..6]);
-    Ok(GroupKey { key: gtk, id, rsc: u64::from_le_bytes(rsc) })
+    let igtk = if pmf {
+        let igtk = found.iter().find_map(|kde| match kde {
+            // BIP-CMAC-128's key: 16 bytes; key IDs 4 and 5 (12.7.2).
+            Kde::Igtk { id, pn, key } if matches!(id, 4 | 5) => <[u8; 16]>::try_from(*key).ok().map(|key| Igtk { key, id: *id, ipn: bip::ipn(*pn) }),
+            _ => None,
+        });
+        Some(igtk.ok_or(Error::Malformed)?)
+    } else {
+        None
+    };
+    Ok(GroupKey { key: gtk, id, rsc: u64::from_le_bytes(rsc), igtk })
 }
 
 /// Key data, unwrapped with the KEK.
@@ -419,6 +458,28 @@ mod tests {
         assert!(ap.take4(&message4));
         assert_ne!(keys.tk, old_tk);
         assert_eq!(keys.tk, ap.ptk.as_ref().unwrap().tk);
+    }
+
+    #[test]
+    fn keys_in_use_are_not_installed_again_even_by_a_new_handshake() {
+        // A random source that gives the same bytes each time, on both
+        // sides: a rekey then makes the same PTK. Installing it again
+        // would start its packet numbers over under the same key (KRACK's
+        // nonce reuse): answered, not installed (k218-wifi-1's mutants:
+        // nothing tested this before).
+        let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
+        let beacon = Rsn::wpa2_psk().to_element();
+        let mut ap = Authenticator::new(Akm::Psk, pmk, beacon.clone());
+        let mut station = Supplicant::new(Akm::Psk, pmk, STATION, AP, &beacon, &beacon, || [0x9a; 32]);
+        let message2 = sent(station.receive(&ap.message1()).unwrap());
+        assert!(ap.take2(&message2, &beacon));
+        let (message4, keys) = installed(station.receive(&ap.message3()).unwrap());
+        assert!(ap.take4(&message4));
+        // The rekey, the same ANonce, the same SNonce: the same keys.
+        let message2 = sent(station.receive(&ap.message1()).unwrap());
+        assert!(ap.take2(&message2, &beacon));
+        assert_eq!(ap.ptk.as_ref().unwrap().tk, keys.tk);
+        assert!(matches!(station.receive(&ap.message3()).unwrap(), Step::Send(_)), "the same keys installed again");
     }
 
     #[test]

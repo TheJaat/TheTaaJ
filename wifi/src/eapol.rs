@@ -182,6 +182,18 @@ pub fn gtk_kde(id: u8, key: &[u8]) -> Vec<u8> {
     out
 }
 
+/// An IGTK KDE (12.7.2, Figure 12-38): its key ID, the IPN its sender
+/// last used, and the key (k218-wifi-2: the access point's messages 3
+/// and group messages to a station with management frame protection).
+pub fn igtk_kde(id: u16, ipn: u64, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.len() + 14);
+    out.extend_from_slice(&[0xdd, (key.len() + 12) as u8, 0x00, 0x0f, 0xac, 9]);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&ipn.to_le_bytes()[..6]);
+    out.extend_from_slice(key);
+    out
+}
+
 /// Key data padded for AES key wrap: to a multiple of 8, at least 16
 /// bytes, with 0xDD and zeros.
 pub fn pad(data: &mut Vec<u8>) {
@@ -255,6 +267,7 @@ mod tests {
         assert_eq!(found.len(), 2, "the padding ends it: {found:?}");
         let igtk = [&[0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 2, 3, 4, 5, 6][..], &[3; 16]].concat();
         assert_eq!(kdes(&igtk).unwrap(), [Kde::Igtk { id: 4, pn: [1, 2, 3, 4, 5, 6], key: &[3; 16] }]);
+        assert_eq!(igtk_kde(4, 0x0605_0403_0201, &[3; 16]), igtk);
         // An IGTK of no key, a GTK of 3 bytes: malformed.
         assert_eq!(kdes(&[0xdd, 12, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 2, 3, 4, 5, 6]), Err(Error::Malformed));
         assert_eq!(kdes(&[0xdd, 9, 0x00, 0x0f, 0xac, 1, 0, 0, 1, 2, 3]), Err(Error::Malformed));
