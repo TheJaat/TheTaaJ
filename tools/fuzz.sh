@@ -541,6 +541,16 @@ open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 1
             cp "$ROOT"/fonts/$f.ttf "$ROOT"/fonts/disk/$f.ttf "$2"/ 2>/dev/null
         done
         ;;
+    wifi_eap)
+        # k218-eap-1: a whole EAP-TLS exchange, each frame passed as it is
+        # (0 to the peer, 4 to the server), and one with a byte changed
+        # half way; the peer's EAPOL-Start first.
+        python3 -I -c '
+import sys
+whole = bytes([7]) + bytes([0, 4]) * 40
+open(sys.argv[1] + "/whole", "wb").write(whole)
+open(sys.argv[1] + "/changed", "wb").write(bytes([0, 4]) * 4 + bytes([1, 40, 2]) + bytes([0, 4]) * 30)' "$2"
+        ;;
     tls)
         # fuzz-more-1: a first byte to choose (fuzz/src/bin/tls.rs), then
         # a ServerHello and a HelloRetryRequest for its client (0); a
