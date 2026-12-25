@@ -394,6 +394,81 @@ pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
     (result, out)
 }
 
+/// `syscall6_regs` on i686 (ports-32-jit-1): the six arguments go as
+/// `syscall6`'s block, and the kernel writes its answer back into the
+/// block's words 1 to 5 (abi::regs::BLOCK_OUT) - the 32-bit CPUs'
+/// "registers", a whole message wide.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as `syscall6`; the kernel may write the block's words 1 to
+    // 5, which it is given as mutable memory that lives until the call
+    // is back.
+    unsafe {
+        asm!("int 0x80",
+             inlateout("eax") number as u32 => low,
+             in("ebx") block.as_mut_ptr(),
+             lateout("edx") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on ARMv7 (ports-32-jit-1): the answer in the block's
+/// words 1 to 5, as i686's.
+#[cfg(target_arch = "arm")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as i686's.
+    unsafe {
+        asm!("svc #0",
+             in("r7") number as u32,
+             inlateout("r0") block.as_mut_ptr() => low,
+             lateout("r1") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on RV32 (ports-32-jit-1): the answer in the block's
+/// words 1 to 5, as i686's.
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let mut block: abi::Arguments = args;
+    let (low, high): (u32, u32);
+    // SAFETY: as i686's.
+    unsafe {
+        asm!("ecall",
+             in("a7") number as u32,
+             inlateout("a0") block.as_mut_ptr() => low,
+             lateout("a1") high,
+             options(nostack));
+    }
+    (u64::from(high) << 32 | u64::from(low), [block[1], block[2], block[3], block[4], block[5]])
+}
+
+/// `syscall6_regs` on the CPUs whose programs are built but no kernel
+/// of theirs writes the registers back yet (PowerPC64, s390x, MIPS64,
+/// SPARC64): UnknownCall, as such a kernel answers, without a system
+/// call - `call` and the servers then take the way through memory.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32"
+)))]
+#[inline(always)]
+pub fn syscall6_regs(_number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    (abi::encode(Err(Error::UnknownCall)), [args[1], args[2], args[3], args[4], args[5]])
+}
+
 pub fn exit(code: i64) -> ! {
     syscall(call::EXIT, code as u64, 0, 0);
     unreachable!("exit returned")
