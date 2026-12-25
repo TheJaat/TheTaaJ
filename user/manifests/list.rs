@@ -105,6 +105,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("rm", include_str!("rm.manifest")),
     ("route", include_str!("route.manifest")),
     ("say", include_str!("say.manifest")),
+    ("sc", include_str!("sc.manifest")),
     ("scrub", include_str!("scrub.manifest")),
     ("search", include_str!("search.manifest")),
     ("service", include_str!("service.manifest")),

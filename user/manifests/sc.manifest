@@ -1,0 +1,9 @@
+# sc (K236's office part, office-1): the spreadsheet calculator, a
+# terminal program (ports/sc). It reads and writes the spreadsheets it
+# is given, and its own files beside them (a backup when asked, the
+# history in the home directory); /tmp for what it writes through a
+# pipe. It runs no programs here: its `|` commands (sort, a pager, a
+# printer) would need init's, not given.
+uses files
+uses tmp
+uses dev
