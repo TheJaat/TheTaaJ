@@ -126,6 +126,12 @@ They also check that refusals write nothing, that a link that never trains leave
    - **Fix:** `MAX_SWING` is 2. A request above it is clamped to the table (`clamp`: swing capped, pre-emphasis lowered until an entry exists), and the sink is told that the maximum swing was reached. Clock recovery gives up after 5 tries at the same levels.
    - **Proof:** the training test (swing 1 maps to entry 4, as `DDI_BUF_CTL`'s translation field shows). The mutation `3 + p` makes it fail.
 
+5. **The device operation's number clashed with another pushed branch.**
+   - **Evidence:** in review before pushing, the pushed branches were searched for new `abi::device` numbers. TheJat-WSL's k172-3, k172-4 and k173-5 (s390x) give 15-18 to CHANNEL_START, CHANNEL_STATUS, CHANNEL_NOTIFY and CONSOLE_READ, and this branch had OPREGION at 15.
+   - **Cause:** both branches took the next free number after main's CONFIG_WRITE, independently.
+   - **Fix:** OPREGION is 19. Its comment says why. Every user names the constant, so only abi's value changed.
+   - **Proof:** abi's 103 tests pass, `make kernel64 user64` builds with no warnings, and `mode64-test` passes on the renumbered build.
+
 ## Tests
 
 Each test or build below was run in this step.
