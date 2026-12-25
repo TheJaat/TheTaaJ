@@ -124,6 +124,47 @@ enum Sticky {
     Locked,
 }
 
+/// A group of modifiers as sticky keys holds it (K127, m8-small-1):
+/// let go alone once (latched: for the next key), twice (locked: until
+/// pressed again), or neither. Ordered: locked wins over latched in a
+/// group.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum Latch {
+    #[default]
+    Off,
+    Latched,
+    Locked,
+}
+
+/// The groups `Access::latches` gives, in order: both Shifts, both
+/// Controls, both Alts (AltGr is the right Alt), both Supers.
+pub const LATCH_NAMES: [&str; 4] = ["Shift", "Control", "Alt", "Super"];
+
+/// Each of MODIFIERS' group in LATCH_NAMES.
+const LATCH_GROUPS: [usize; MODIFIERS.len()] = [0, 0, 1, 1, 2, 2, 3, 3];
+
+/// What changed from `before` to `after` in words, for the screen
+/// reader: "Shift latched", "Control locked, Shift off" - each group
+/// that changed, in LATCH_NAMES' order; None if none did.
+pub fn latches_said(before: &[Latch; LATCH_NAMES.len()], after: &[Latch; LATCH_NAMES.len()]) -> Option<alloc::string::String> {
+    let mut out = alloc::string::String::new();
+    for (name, (was, now)) in LATCH_NAMES.iter().zip(before.iter().zip(after)) {
+        if was == now {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(name);
+        out.push_str(match now {
+            Latch::Off => " off",
+            Latch::Latched => " latched",
+            Latch::Locked => " locked",
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// What comes out: keys to pass on, in order, and the shortcuts' news.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Out {
@@ -249,6 +290,26 @@ impl Access {
 
     pub fn sticky(&self) -> bool {
         self.sticky
+    }
+
+    /// Each group of modifiers (`LATCH_NAMES`) as sticky keys holds it
+    /// now (K127, m8-small-1): for the panel's indicator and the screen
+    /// reader. A group is locked if one of its keys is, else latched if
+    /// one is; a modifier a finger holds is what it was before the press
+    /// (pressed from up, it is down as any key: off). All off with
+    /// sticky keys off.
+    pub fn latches(&self) -> [Latch; LATCH_NAMES.len()] {
+        let mut out = [Latch::Off; LATCH_NAMES.len()];
+        for (at, state) in self.mods.iter().enumerate() {
+            let group = LATCH_GROUPS[at];
+            let latch = match state {
+                Sticky::Latched { .. } | Sticky::Held { before: Before::Latched, .. } => Latch::Latched,
+                Sticky::Locked | Sticky::Held { before: Before::Locked, .. } => Latch::Locked,
+                Sticky::Up | Sticky::Held { before: Before::Up, .. } => Latch::Off,
+            };
+            out[group] = out[group].max(latch);
+        }
+        out
     }
 
     pub fn slow(&self) -> Option<u64> {
@@ -551,6 +612,43 @@ mod tests {
         let mut access = Access::new();
         assert!(access.set_sticky(true).as_slice().is_empty());
         access
+    }
+
+    #[test]
+    fn latches_are_shown_and_said_per_group() {
+        // m8-small-1: Shift let go alone latched, again locked, again
+        // off; a Control latched beside it; a held modifier pressed from
+        // up is not a latch; the right Alt (AltGr) counts as Alt.
+        use Latch::{Latched, Locked, Off};
+        let mut a = sticky();
+        assert_eq!(a.latches(), [Off; 4]);
+        run(&mut a, &[(SHIFT, true)]);
+        assert_eq!(a.latches(), [Off; 4], "held, not latched");
+        run(&mut a, &[(SHIFT, false)]);
+        assert_eq!(a.latches(), [Latched, Off, Off, Off]);
+        run(&mut a, &[(SHIFT, true)]);
+        assert_eq!(a.latches(), [Latched, Off, Off, Off], "pressed again while latched: still latched while held");
+        run(&mut a, &[(SHIFT, false), (CONTROL, true), (CONTROL, false)]);
+        assert_eq!(a.latches(), [Locked, Latched, Off, Off]);
+        run(&mut a, &[(A, true), (A, false)]);
+        assert_eq!(a.latches(), [Locked, Off, Off, Off], "the latched Control used by A, the locked Shift kept");
+        run(&mut a, &[(100, true), (100, false), (SUPER, true), (SUPER, false)]);
+        assert_eq!(a.latches(), [Locked, Off, Latched, Latched]);
+        run(&mut a, &[(SHIFT, true), (SHIFT, false)]);
+        assert_eq!(a.latches()[0], Off, "a third press lets it go");
+        let _ = a.set_sticky(false);
+        assert_eq!(a.latches(), [Off; 4], "sticky keys off lets every latch go");
+        let _ = ALT;
+    }
+
+    #[test]
+    fn latches_are_said_as_they_change() {
+        use Latch::{Latched, Locked, Off};
+        assert_eq!(latches_said(&[Off; 4], &[Off; 4]), None);
+        assert_eq!(latches_said(&[Off; 4], &[Latched, Off, Off, Off]).as_deref(), Some("Shift latched"));
+        assert_eq!(latches_said(&[Latched, Off, Off, Off], &[Locked, Off, Off, Off]).as_deref(), Some("Shift locked"));
+        assert_eq!(latches_said(&[Locked, Latched, Off, Off], &[Off, Off, Off, Locked]).as_deref(), Some("Shift off, Control off, Super locked"));
+        assert_eq!(latches_said(&[Off, Off, Latched, Off], &[Off, Off, Off, Off]).as_deref(), Some("Alt off"));
     }
 
     #[test]

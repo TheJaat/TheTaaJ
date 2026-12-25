@@ -95,7 +95,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use input::access::{Access, Out as AccessOut};
+use input::access::{Access, Latch, Out as AccessOut};
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, KeysDown, Press};
 use input::mousekeys::{Buttons, Event as MouseKeysEvent, MouseKeys};
@@ -1072,6 +1072,9 @@ struct Server {
     /// Shift+Alt+NumLock) - off, it takes no key. What it makes waits in
     /// it until `mouse_keys_flush`, which has the pointer.
     mouse_keys: MouseKeys,
+    /// Each group of modifiers as sticky keys holds it, as last shown in
+    /// the panel and said (K127, m8-small-1; `latches_now`).
+    latches: [Latch; input::access::LATCH_NAMES.len()],
     /// For each key code down now, the window its down was told to -
     /// 0 for nobody. Its up goes there and nowhere
     /// else: a window is never told of an up whose down it did not see
@@ -1440,6 +1443,34 @@ impl Server {
             let clock = self.desktop.clock();
             self.damage.add(clock);
         }
+        self.latches_now();
+    }
+
+    /// Sticky keys' latches as they are now (K127, m8-small-1): the
+    /// panel's indicator given room while sticky keys is on (taken away
+    /// when off), drawn again when a latch changed; and what changed said
+    /// - in the log, and aloud with the screen reader on: someone who
+    /// cannot see the panel hears that Shift is latched or locked, and
+    /// when it lets go.
+    fn latches_now(&mut self) {
+        let before = (self.desktop.task_bar(), self.desktop.clock(), self.desktop.power());
+        if self.desktop.set_latches_shown(self.access.sticky()) {
+            for rect in [before.0, before.1, self.desktop.task_bar(), self.desktop.clock()].into_iter().chain(before.2).chain(self.desktop.power()).chain(self.desktop.latches()) {
+                self.damage.add(rect);
+            }
+        }
+        let now = self.access.latches();
+        if now == self.latches {
+            return;
+        }
+        if let Some(said) = input::access::latches_said(&self.latches, &now) {
+            println!("[display] sticky keys: {said}");
+            self.say(&format!("{said}."));
+        }
+        self.latches = now;
+        if let Some(rect) = self.desktop.latches() {
+            self.damage.add(rect);
+        }
     }
 
     /// What mouse keys made (K127): its moves and buttons through the
@@ -1529,6 +1560,21 @@ impl Server {
             None => println!("[display] bounce keys off"),
         }
         self.say(if delay.is_some() { "Bounce keys on." } else { "Bounce keys off." });
+    }
+
+    /// Mouse keys' speed (K127, m8-small-1): a level of
+    /// `input::mousekeys::SPEEDS`; one past them refused, said in the log.
+    fn set_mouse_keys_speed(&mut self, level: u8) {
+        if self.mouse_keys.speed() == level {
+            return;
+        }
+        if !self.mouse_keys.set_speed(level) {
+            println!("[display] mouse keys speed {level} refused: 0 to {}", input::access_kept::SPEED_MAX);
+            return;
+        }
+        let word = input::access_kept::SPEED_WORDS[usize::from(level)];
+        println!("[display] mouse keys speed {word}");
+        self.say(&format!("Mouse keys speed {word}."));
     }
 
     /// Mouse keys on or off (K127): from the shell or a window's Setting.
@@ -2489,6 +2535,7 @@ impl Server {
                 // A button mouse keys held, let go by turning it off, is
                 // flushed by the loop's `mouse_keys_tick`.
                 self.set_mouse_keys(kept.mouse_keys);
+                self.set_mouse_keys_speed(kept.mouse_speed_level());
             }
             Some((Err(why), text)) => println!("[display] keyboard access: {text:?} refused ({why:?}): kept as it is"),
             None => {}
@@ -2501,7 +2548,7 @@ impl Server {
     /// the rest), or by the keyboard's own shortcuts. Not when settingsd
     /// said it. The user's choice wins over a read still on its way.
     fn keep_access(&mut self) {
-        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND);
+        let kept = input::access_kept::Kept::from_state(self.access.sticky(), self.access.slow(), self.access.bounce(), self.mouse_keys.on(), abi::TICKS_PER_SECOND).with_mouse_speed(self.mouse_keys.speed());
         let Some(watched) = self.access_setting.as_mut() else { return };
         watched.forget_read();
         let value = kept.value();
@@ -4689,7 +4736,7 @@ impl Server {
         // when the chosen one is not US (`Keyboard::shown_layout`).
         let shown_layout = self.keyboard.shown_layout();
         {
-            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, subpixel, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, contrast, search, animations, power, subpixel, latches, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -4777,6 +4824,24 @@ impl Server {
                             let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
                             let width = region.text(rect.x - area.x, y - area.y, &digits[..n], TEXT_SCALE, backdrop.navy);
                             region.text(rect.x + width as i32 + 6 - area.x, y + 8 - area.y, label, 1, backdrop.navy);
+                        }
+                    }
+                    // The sticky keys indicator (K127, m8-small-1), while
+                    // sticky keys is on: a letter for each group latched
+                    // (S, C, A, W), a bar under it when locked.
+                    if let Some(rect) = desktop.latches() {
+                        if !rect.clip(&area).is_empty() {
+                            let y = rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                            let cell = (rect.width / latches.len() as u32) as i32;
+                            for (at, (latch, letter)) in latches.iter().zip(gui::desktop::LATCH_LETTERS).enumerate() {
+                                let x = rect.x + at as i32 * cell;
+                                if *latch != Latch::Off {
+                                    region.text(x - area.x, y - area.y, &[letter], TEXT_SCALE, backdrop.navy);
+                                }
+                                if *latch == Latch::Locked {
+                                    region.fill(Rect::new(x - area.x, y + 8 * TEXT_SCALE as i32 + 1 - area.y, cell as u32 - 4, 2), backdrop.navy);
+                                }
+                            }
                         }
                     }
                     // The menu (K119), over the windows: in each row the
@@ -5138,6 +5203,7 @@ fn main() -> i64 {
         driver_keys: KeysDown::new(),
         access: Access::new(),
         mouse_keys: MouseKeys::new(),
+        latches: [Latch::Off; input::access::LATCH_NAMES.len()],
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
@@ -5586,7 +5652,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS | abi::display::REDUCE_MOTION | abi::display::STICKY_KEYS | abi::display::SLOW_KEYS | abi::display::BOUNCE_KEYS | abi::display::MOUSE_KEYS | abi::display::SUBPIXEL | abi::display::MOUSE_KEYS_SPEED => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -5933,6 +5999,10 @@ impl Server {
                 self.set_mouse_keys(on == 1);
                 self.keep_access();
                 self.mouse_keys_flush(mouse, batch);
+            }
+            [abi::display::MOUSE_KEYS_SPEED, level] => {
+                self.set_mouse_keys_speed(level);
+                self.keep_access();
             }
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::SUBPIXEL, way] => match gui::subpixel::Subpixel::from_byte(way) {
