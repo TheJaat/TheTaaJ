@@ -5,6 +5,10 @@
 //!      its PciDeviceInfo, with its device handle (BAR 0 asked of it)
 //!   1  the display's channel: pointer reports (abi::display::POINTER),
 //!      as hid and usbhid send
+//!   2  its names (`grant names`): power.watch and gpio.pins. Not
+//!      `taaj::services()`, which is a shell's start's (startup::SERVICES
+//!      flag): a service file's program has its names at its grant's
+//!      place (platform-dev-1; until then i2chid never reached power)
 //!
 //! What is on a controller only the firmware says: power, which runs
 //! the AML interpreter, is asked through "power.watch"
@@ -82,6 +86,14 @@ impl designware::Registers for Mapped {
 /// How long power has to answer: it answers once its firmware's AML is
 /// loaded, a second or two under emulation.
 const ASK_PATIENCE: u64 = 15 * abi::TICKS_PER_SECOND;
+
+/// Where i2chid.service's `grant names` puts its names.
+const NAMES: u64 = 2;
+
+/// Service `name`, looked up in its names.
+fn lookup(name: &str) -> Option<Handle> {
+    taaj::services::Services::new(taaj::startup_handle(NAMES)?).lookup(name).ok()
+}
 /// Reads that fail in a row before a device is given up on.
 const FAILURES_MAX: u32 = 100;
 
@@ -202,9 +214,15 @@ fn idle() -> i64 {
 /// device handle. None where power has none, or no power.watch.
 fn acpi_controllers() -> Vec<(Granted, Handle)> {
     let mut found = Vec::new();
-    let Some(watch) = taaj::services().and_then(|s| s.lookup("power.watch").ok()) else { return found };
-    let Ok((answer, theirs)) = taaj::channel_create() else { return found };
-    if taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]).is_err() {
+    let Some(watch) = lookup("power.watch") else { return found };
+    let Ok((answer, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(watch);
+        return found;
+    };
+    let sent = taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]);
+    let _ = taaj::close(watch);
+    if sent.is_err() {
+        let _ = taaj::close(answer);
         let _ = taaj::close(theirs);
         return found;
     }
@@ -228,10 +246,15 @@ fn acpi_controllers() -> Vec<(Granted, Handle)> {
 /// The gpio driver's news of `pin`, a touchpad's interrupt: the channel
 /// FIRED comes on, if the gpio driver serves gpio.pins.
 fn watch_pin(pin: u16) -> Option<Handle> {
-    let pins = taaj::services().and_then(|s| s.lookup("gpio.pins").ok())?;
-    let (mine, theirs) = taaj::channel_create().ok()?;
+    let pins = lookup("gpio.pins")?;
+    let Ok((mine, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(pins);
+        return None;
+    };
     // Any controller's pin: power's I2C_HID answer names the pin alone.
-    if taaj::send(pins, &acpi_pins::watch(pin, "*"), &[theirs]).is_err() {
+    let sent = taaj::send(pins, &acpi_pins::watch(pin, "*"), &[theirs]);
+    let _ = taaj::close(pins);
+    if sent.is_err() {
         let _ = taaj::close(theirs);
         let _ = taaj::close(mine);
         return None;
@@ -248,12 +271,18 @@ enum Bus<'a> {
 
 /// power's answer to I2C_HID, through power.watch.
 fn ask_power() -> Option<Vec<Touchpad>> {
-    let Some(watch) = taaj::services().and_then(|s| s.lookup("power.watch").ok()) else {
+    let Some(watch) = lookup("power.watch") else {
         println!("[i2chid] no power.watch to ask what the firmware describes");
         return None;
     };
-    let (answer, theirs) = taaj::channel_create().ok()?;
-    if taaj::send(watch, &[abi::power::I2C_HID], &[theirs]).is_err() {
+    let Ok((answer, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(watch);
+        return None;
+    };
+    let sent = taaj::send(watch, &[abi::power::I2C_HID], &[theirs]);
+    let _ = taaj::close(watch);
+    if sent.is_err() {
+        let _ = taaj::close(answer);
         let _ = taaj::close(theirs);
         println!("[i2chid] power.watch did not take the question");
         return None;

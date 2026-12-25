@@ -40,6 +40,12 @@ taaj::program!(main);
 
 /// How long power has to answer: it answers once its AML is loaded.
 const ASK_PATIENCE: u64 = 15 * abi::TICKS_PER_SECOND;
+
+/// Where gpio.service's `grant names` puts its names (not
+/// `taaj::services()`: that is a shell's start's).
+const NAMES: u64 = 1;
+/// Firings in a row with no pin pending before the line is let go of.
+const IDLE_FIRINGS_MAX: u32 = 1000;
 /// How long a level pin waits for its watcher's SERVED.
 const SERVED_PATIENCE: u64 = abi::TICKS_PER_SECOND / 10;
 
@@ -93,12 +99,19 @@ type Watchers = Arc<Mutex<Vec<(String, u16, Handle)>>>;
 
 fn ask_power() -> Vec<(Granted, Handle)> {
     let mut found = Vec::new();
-    let Some(watch) = taaj::services().and_then(|s| s.lookup("power.watch").ok()) else {
+    let watch = taaj::startup_handle(NAMES).and_then(|names| taaj::services::Services::new(names).lookup("power.watch").ok());
+    let Some(watch) = watch else {
         println!("[gpio] no power.watch to ask");
         return found;
     };
-    let Ok((answer, theirs)) = taaj::channel_create() else { return found };
-    if taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]).is_err() {
+    let Ok((answer, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(watch);
+        return found;
+    };
+    let sent = taaj::send(watch, &[abi::power::PLATFORM_DEVICES], &[theirs]);
+    let _ = taaj::close(watch);
+    if sent.is_err() {
+        let _ = taaj::close(answer);
         let _ = taaj::close(theirs);
         return found;
     }
@@ -154,9 +167,22 @@ fn start(granted: &Granted, device: Handle, watchers: &Watchers) -> Result<(), S
 /// each told to its watchers; a level pin let through again once served.
 fn serve(mut pins: Pins, line: Handle, path: String, levels: Vec<u16>, watchers: Watchers) {
     let mut fired = Vec::new();
+    let mut idle = 0;
     while taaj::interrupt_wait(line).is_ok() {
         fired.clear();
         pins.fired(&mut |pin| fired.push(pin));
+        // A line that keeps firing with no pin of the controller's
+        // pending is not this controller's to serve: a wrong trigger in
+        // the firmware's table, or (QEMU) nothing behind the line, an
+        // active-low level left low. Waited on for ever it would take a
+        // CPU; let go of, the pins are not served (Linux's "nobody
+        // cared").
+        idle = if fired.is_empty() { idle + 1 } else { 0 };
+        if idle == IDLE_FIRINGS_MAX {
+            println!("[gpio] {path}: its line fired {IDLE_FIRINGS_MAX} times with no pin pending - let go of; its pins are not served");
+            let _ = taaj::close(line);
+            return;
+        }
         for &pin in &fired {
             let theirs: Vec<Handle> = watchers.lock().iter().filter(|(p, n, _)| (*p == path || p == "*") && *n == pin).map(|&(_, _, h)| h).collect();
             for channel in &theirs {
