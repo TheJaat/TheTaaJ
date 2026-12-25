@@ -51,15 +51,16 @@ taaj::program!(main);
 /// Keyboard row - in 440 pixels the row's three buttons were 74 pixels
 /// each, too narrow for its 7 characters of 12 pixels (84).
 const WIDTH: u32 = 520;
-/// Eight rows of settings, the Keyboard access, Sound and About buttons
+/// Nine rows of settings, the Keyboard access, Sound and About buttons
 /// and the status line, each row at least as tall as when there were
 /// five (32 pixels: theme-1, then settings-layouts-1, layouts-2 and
 /// settings-sound-1 each a row and its gap taller; 16 on each side,
 /// eleven rows with 12 between, the 24 of the status line: 553 gives
 /// rows of 33). mak-1222: layouts-2's eighth row and settings-sound-1's
 /// Sound button met here, each having made 464 alone; k127-settings-1's
-/// Keyboard access row made it 553 (one row and its gap, 45).
-const HEIGHT: u32 = 553;
+/// Keyboard access row made it 553 (one row and its gap, 45); and
+/// m8-small-1's Text row (subpixel text, K231) 598.
+const HEIGHT: u32 = 598;
 
 /// The Sound page's buttons: what each does to (level, muted).
 #[derive(Clone, Copy)]
@@ -109,10 +110,16 @@ type Row = (&'static str, &'static [(&'static str, u8, u8)]);
 /// (13, 14) - seven buttons of 37 pixels (520 less the margins' 32, the
 /// label's 170 and seven gaps of 8, shared by seven), each name two
 /// characters of 12 pixels (24), so the window keeps its size.
-const ROWS: [Row; 8] = [
+///
+/// "Text" (K231, m8-small-1): text in grey, or drawn for an LCD whose
+/// stripes are red, green, blue from the left (most) or the other way
+/// (`gui::subpixel`); the display keeps it (`desktop.text`) and tells
+/// every window.
+const ROWS: [Row; 9] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
     ("Theme", &[("dark", abi::display::THEME, 0), ("light", abi::display::THEME, 1)]),
+    ("Text", &[("grey", abi::display::SUBPIXEL, 0), ("LCD rgb", abi::display::SUBPIXEL, 1), ("LCD bgr", abi::display::SUBPIXEL, 2)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
     ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1), ("colemak", abi::display::LAYOUT, 7)]),
     (

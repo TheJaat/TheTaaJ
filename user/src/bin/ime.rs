@@ -313,6 +313,14 @@ fn main() -> i64 {
                 ime.theme = Theme::of(ime.window.format(), ime.looks);
                 ime.draw();
             }
+            // Subpixel text (K231, m8-small-1): the candidates drawn the
+            // new way.
+            Event::Subpixel(way) => {
+                if let Some(glyphs) = ime.glyphs.as_mut() {
+                    glyphs.set_render(way.render(glyphs.render()));
+                }
+                ime.draw();
+            }
             // A display started again (desktop-19): drawn again.
             Event::Redraw => ime.draw(),
             Event::Resize { .. } | Event::Pointer { .. } | Event::Wheel { .. } | Event::KeyCode { .. } | Event::Focus(_) | Event::Copy | Event::Cut | Event::Paste(_) | Event::Reader(_) | Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::Chosen { .. } => {}

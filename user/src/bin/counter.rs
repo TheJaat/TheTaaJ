@@ -242,7 +242,9 @@ fn main() -> i64 {
                 counter.draw_all();
                 log!("asked to draw again");
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } => {}
+            // Subpixel text (K231, m8-small-1): its digits are the
+            // built-in bitmap font's, with no edges to colour.
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Chosen { .. } | Event::Subpixel(_) => {}
         }
     }
 }

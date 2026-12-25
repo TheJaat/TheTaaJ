@@ -18,7 +18,8 @@
 //!   on a light ground would otherwise fade), and subpixel (LCD)
 //!   rendering - three coverages a pixel, one for each of its red, green
 //!   and blue stripes, FreeType's default filter over them; off unless
-//!   asked for, as it suits only screens with RGB stripes.
+//!   asked for, as it suits only LCD screens - with RGB stripes, or BGR
+//!   ones (`Render::bgr`, m8-small-1: the three given blue first).
 //! - `Fonts`: several fonts, tried in order for each character - the
 //!   first that has it draws it (a fallback); and the glyphs drawn kept,
 //!   so a terminal full of text rasterises each character once a size.
@@ -509,7 +510,8 @@ pub struct Glyph {
     pub advance: u32,
     pub coverage: Vec<u8>,
     /// Subpixel (`Render::subpixel`): three coverages a pixel, red,
-    /// green, blue, left to right - `coverage` is 3 x `width` x `height`.
+    /// green, blue - left to right on an RGB screen, right to left on a
+    /// BGR one (`Render::bgr`) - `coverage` is 3 x `width` x `height`.
     pub subpixel: bool,
 }
 
@@ -520,15 +522,20 @@ pub struct Render {
     pub hinting: bool,
     /// Strokes widened at small sizes (`darkening`).
     pub darken: bool,
-    /// Three coverages a pixel, for an LCD's RGB stripes.
+    /// Three coverages a pixel, for an LCD's stripes.
     pub subpixel: bool,
+    /// With `subpixel`: the stripes blue, green, red from the left (a
+    /// BGR panel, or an RGB one upside down), not red, green, blue -
+    /// each pixel's three are still given red first, the one on its
+    /// right edge now. Nothing without `subpixel`.
+    pub bgr: bool,
 }
 
 impl Render {
     /// The outline as it is: what `rasterise` draws.
-    pub const PLAIN: Render = Render { hinting: false, darken: false, subpixel: false };
+    pub const PLAIN: Render = Render { hinting: false, darken: false, subpixel: false, bgr: false };
     /// What the desktop draws with: hinted and darkened, no subpixels.
-    pub const DEFAULT: Render = Render { hinting: true, darken: true, subpixel: false };
+    pub const DEFAULT: Render = Render { hinting: true, darken: true, subpixel: false, bgr: false };
 }
 
 impl Default for Render {
@@ -760,6 +767,13 @@ pub fn rasterise_with(font: &Font, glyph: u16, size: u32, render: Render) -> Opt
             }
         }
         coverage = filtered;
+        // A BGR screen's stripes the other way round: the filter is
+        // symmetric, so the left stripe's coverage is the right one's.
+        if render.bgr {
+            for pixel in coverage.chunks_mut(3) {
+                pixel.swap(0, 2);
+            }
+        }
     }
     Some(Glyph { width, height, left, top, advance, coverage, subpixel: render.subpixel })
 }

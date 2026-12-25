@@ -1583,6 +1583,17 @@ impl Shell {
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display theme light|dark\n"),
                 },
+                // Subpixel text (K231, m8-small-1): grey, or for an
+                // LCD's RGB or BGR stripes - every window's text, and
+                // kept by settingsd (`desktop.text`).
+                _ if rest.starts_with("text") => match (gui::subpixel::read(&rest["text".len()..]), self.screen) {
+                    (Ok(way), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::SUBPIXEL, way.byte()], &[]);
+                        say!(self, "display: text {}\n", way.value());
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display text grey|rgb|bgr\n"),
+                },
                 // The screen reader (K127): Ctrl+Alt+S does the same.
                 _ if rest.starts_with("reader") => match (rest["reader".len()..].trim(), self.screen) {
                     (on @ ("on" | "off"), Some(screen)) => {
@@ -1727,7 +1738,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

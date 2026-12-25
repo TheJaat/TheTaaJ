@@ -3013,6 +3013,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 repaint = true;
                                 println!("[term] window {}: light theme {}", window.id(), if on { "on" } else { "off" });
                             }
+                            // Subpixel text (K231, m8-small-1): the fonts
+                            // drawn the new way (made now if not yet: they
+                            // would be at the first character), every pane
+                            // drawn again. The cells' built-in bitmap
+                            // letters have no edges to colour.
+                            Some(Event::Subpixel(way)) => {
+                                if let Some(glyphs) = fonts(place.scale) {
+                                    glyphs.set_render(way.render(glyphs.render()));
+                                }
+                                repaint = true;
+                                println!("[term] window {}: subpixel text {}", window.id(), way.value());
+                            }
                             // The screen reader (K127): from now, what is
                             // shown is said.
                             Some(Event::Reader(on)) => {

@@ -56,7 +56,7 @@ const SHOWN_MAX: usize = 200;
 /// window server (the display's message, and its value) - the settings
 /// window's rows (settings.rs, another lane's) and the shell's `display`
 /// commands, as words.
-const SETTINGS: [(&str, u8, u8); 41] = [
+const SETTINGS: [(&str, u8, u8); 44] = [
     ("pointer speed 0", abi::display::ACCEL, 0),
     ("pointer speed 1", abi::display::ACCEL, 1),
     ("pointer speed 2", abi::display::ACCEL, 2),
@@ -90,6 +90,10 @@ const SETTINGS: [(&str, u8, u8); 41] = [
     ("screen reader on", abi::display::READER, 1),
     ("theme dark", abi::display::THEME, 0),
     ("theme light", abi::display::THEME, 1),
+    // Subpixel text (K231, m8-small-1).
+    ("text grey", abi::display::SUBPIXEL, 0),
+    ("text rgb", abi::display::SUBPIXEL, 1),
+    ("text bgr", abi::display::SUBPIXEL, 2),
     ("monitors 1", abi::display::MONITORS, 1),
     ("monitors 2", abi::display::MONITORS, 2),
     ("monitors 3", abi::display::MONITORS, 3),

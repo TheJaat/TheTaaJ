@@ -172,6 +172,33 @@ fn subpixels() {
 }
 
 #[test]
+fn bgr_subpixels_are_rgbs_mirrored_in_each_pixel() {
+    // A BGR screen (m8-small-1): each pixel's red and blue swapped, green
+    // and the shape as they were; and nothing changes without subpixels.
+    let font = mono();
+    let rgb = Render { subpixel: true, ..Render::DEFAULT };
+    let bgr = Render { bgr: true, ..rgb };
+    for c in ['a', 'W', 'l', '/', 'é'] {
+        let g = font.glyph(c).unwrap();
+        let (a, b) = (rasterise_with(&font, g, 12, rgb).unwrap(), rasterise_with(&font, g, 12, bgr).unwrap());
+        assert_eq!((a.width, a.height, a.left, a.top, a.advance, b.subpixel), (b.width, b.height, b.left, b.top, b.advance, true));
+        for (p, q) in a.coverage.chunks(3).zip(b.coverage.chunks(3)) {
+            assert_eq!([p[2], p[1], p[0]], [q[0], q[1], q[2]], "{c}");
+        }
+        assert!(a.coverage != b.coverage, "{c}: an edge is coloured by its side");
+        // RGB's red stripe is the pixel's left: at a row's first inked
+        // pixel (a left edge, ink growing rightwards) red has the least.
+        for row in a.coverage.chunks(3 * a.width as usize) {
+            if let Some(p) = row.chunks(3).find(|p| p.iter().any(|&v| v > 0)) {
+                assert!(p[0] <= p[2], "{c}: a left edge {p:?}");
+            }
+        }
+        let grey = Render { bgr: true, ..Render::DEFAULT };
+        assert_eq!(rasterise_with(&font, g, 12, grey), rasterise_with(&font, g, 12, Render::DEFAULT), "{c}");
+    }
+}
+
+#[test]
 fn as_accepted() {
     let font = mono();
     let write = std::env::var("TEXT_REFERENCE").as_deref() == Ok("write");
