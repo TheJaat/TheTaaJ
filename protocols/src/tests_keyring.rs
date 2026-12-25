@@ -39,6 +39,7 @@ fn round(request: Request, out: &mut [u8]) {
         Request::Join(m) => m.encode(out),
         Request::Fresh(m) => m.encode(out),
         Request::SignMemory(m) => m.encode(out),
+        Request::TpmNext(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -94,6 +95,8 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::Fresh(Fresh { h: &[3; 32] }),
         Request::Fresh(Fresh { h: &[4; 64] }),
         Request::SignMemory(SignMemory { length: 12 << 20 }),
+        // j102-reseal-1: a kernel's SHA-256.
+        Request::TpmNext(TpmNext { kernel: &[0x9C; 32] }),
     ] {
         round(request, &mut out);
     }
@@ -109,7 +112,9 @@ fn every_keyring_request_reads_back_as_itself() {
     assert_eq!((Session::OP, Rewrap::OP, Retire::OP, Session::HANDLES, Rewrap::HANDLES, Retire::HANDLES), (25, 26, 27, 2, 1, 1));
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
     // Version 10 (bt-keyring-1): keyring.bluetooth, no request new.
-    assert_eq!(VERSION, 10);
+    // Version 11 (j102-reseal-1): keyring.kernels and TpmNext.
+    assert_eq!(VERSION, 11);
+    assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);

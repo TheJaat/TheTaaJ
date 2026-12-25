@@ -151,6 +151,8 @@ const VOLUMES: u64 = u64::MAX - 4;
 const HOST: u64 = u64::MAX - 5;
 /// keyring.bluetooth's (bt-keyring-1), likewise.
 const BLUETOOTH: u64 = u64::MAX - 6;
+/// keyring.kernels's (j102-reseal-1), likewise.
+const KERNELS: u64 = u64::MAX - 7;
 /// How long a host key's signature is remembered for Fresh (keyhost-1,
 /// T4): 2 minutes, twice sshd's LOGIN_GRACE (a minute from the key
 /// exchange to the log-in), so a slow but real log-in is not refused.
@@ -175,6 +177,16 @@ fn port_key(index: usize, generation: u32) -> u64 {
 /// minute) - without keyd stopping to wait: it serves everything else.
 const BACKOFF: u64 = 100;
 const BACKOFF_DOUBLINGS: u32 = 6;
+
+/// Bytes as lower-case hex, for the log (a PCR's value: no secret).
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 fn status(error: Error) -> u8 {
     match error {
@@ -296,6 +308,9 @@ enum Scope {
     /// keyring.bluetooth (bt-keyring-1): the system ring's `bluetooth.*`
     /// sealing keys, for btd's bond table alone.
     Bluetooth,
+    /// keyring.kernels (j102-reseal-1): TpmNext alone, for `kernels try`
+    /// - the TPM's copy sealed for an update's kernel, no key reached.
+    Kernels,
 }
 
 /// A user's ring (users-4) and what keyd keeps for it: how many session
@@ -705,6 +720,18 @@ impl Keyd {
                 return false;
             }
         }
+        // keyring.kernels (j102-reseal-1): the TPM's copy sealed for an
+        // update's kernel, and nothing else - no key, no state of the ring.
+        if scope == Scope::Kernels
+            && !matches!(protocol::Request::decode(message), Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::TpmNext(_)))
+        {
+            reply.push(REFUSED);
+            reply.extend_from_slice(b"not a request on keyring.kernels: it seals the TPM's copy for a kernel put in place, alone");
+            if let Some(channel) = key_channel {
+                let _ = taaj::close(channel);
+            }
+            return false;
+        }
         // keyring.bluetooth (bt-keyring-1): the same, for a Bluetooth key -
         // a sealing key named bluetooth.* (keyring's `bluetooth_refuses`).
         if scope == Scope::Bluetooth {
@@ -901,8 +928,25 @@ impl Keyd {
                 Ok(false) => reply.push(NO_SUCH),
                 Err(error) => reply.push(status(error)),
             },
+            // j102-reseal-1 (J102): an update's kernel is in place.
+            Some(protocol::Request::TpmNext(protocol::TpmNext { kernel })) if admin || scope == Scope::Kernels => match self.tpm_next(kernel) {
+                Ok(Some(pcr9)) => {
+                    println!("[keyd] the TPM's copy sealed again for this start, and for the next: PCR 9 will be {}", hex(&pcr9));
+                    reply.push(OK);
+                    reply.extend_from_slice(b"next");
+                }
+                Ok(None) => {
+                    println!("[keyd] the TPM's copy sealed again for this start; the next start's PCRs are the same (PCR 9 not measured here)");
+                    reply.push(OK);
+                    reply.extend_from_slice(b"same");
+                }
+                Err(failed) => {
+                    failed.log("for the next start");
+                    failed.reply(reply);
+                }
+            },
             Some(protocol::Request::TpmUnlock(_)) if admin => match self.tpm_unlock() {
-                Ok(()) => {
+                Ok(_) => {
                     println!("[keyd] unlocked by the TPM");
                     reply.push(OK);
                     woken = true;
@@ -938,6 +982,7 @@ impl Keyd {
                     Scope::Volumes => b"not a request on keyring.volumes",
                     Scope::Host => b"not a request on keyring.host",
                     Scope::Bluetooth => b"not a request on keyring.bluetooth",
+                    Scope::Kernels => b"not a request on keyring.kernels",
                 });
             }
             None => reply.push(REFUSED),
@@ -959,15 +1004,68 @@ impl Keyd {
         Ok(Tpm::new(Service { handle, wait: TPM_WAIT }))
     }
 
-    /// The system ring unlocked by the TPM's copy (k182-3).
-    fn tpm_unlock(&mut self) -> Result<(), TpmFailed> {
-        let copy = self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.ok_or(TpmFailed::Ring(Error::NoSuch))?;
+    /// The system ring unlocked by the TPM's copy (k182-3) - or, if the
+    /// TPM will not unseal that one, by the copy sealed for this start
+    /// before an update's kernel was put in place (j102-reseal-1). True
+    /// if it was the next start's copy. The first copy's failure is the
+    /// one told, when neither unlocks.
+    fn tpm_unlock(&mut self) -> Result<bool, TpmFailed> {
+        let first = match self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)? {
+            Some(copy) => self.tpm_unlock_by(&copy),
+            None => Err(TpmFailed::Ring(Error::NoSuch)),
+        };
+        match first {
+            Ok(()) => Ok(false),
+            // No TPM, or the ring's own failure (a damaged file, a copy
+            // not this ring's): the next copy would fare no better.
+            Err(TpmFailed::NoTpm) => Err(TpmFailed::NoTpm),
+            Err(why) => match self.ring.tpm_next(&mut self.disk) {
+                Ok(Some(next)) => self.tpm_unlock_by(&next).map(|()| true).map_err(|_| why),
+                _ => Err(why),
+            },
+        }
+    }
+
+    fn tpm_unlock_by(&mut self, copy: &keyring::TpmCopy) -> Result<(), TpmFailed> {
         let sealed = tpm2::Sealed::from_bytes(&copy.sealed).map_err(|_| TpmFailed::Ring(Error::Damaged))?;
         let mut bytes = self.tpm()?.unseal(&sealed).map_err(TpmFailed::of)?;
         let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
         crypto::ct::wipe(&mut bytes);
         let key = key.ok_or(TpmFailed::Ring(Error::Damaged))?;
-        self.ring.unlock_by_tpm::<Chosen>(&key, &copy, &mut self.disk).map_err(TpmFailed::Ring)
+        self.ring.unlock_by_tpm::<Chosen>(&key, copy, &mut self.disk).map_err(TpmFailed::Ring)
+    }
+
+    /// TpmNext (j102-reseal-1, J102): an update has put a kernel in place,
+    /// SHA-256 `kernel`, to be tried at the next start. The TPM's copy is
+    /// sealed again to the PCRs as they are - the kernel running is the
+    /// one the update falls back to - and a second copy to the PCRs the
+    /// next start will have (`tpm2::next_kernel_pcr`): PCRs 0 and 7 as
+    /// now, PCR 9 the new kernel's measurement. Its PCR 9 if one was
+    /// sealed; None if those PCRs are this start's (PCR 9 not measured),
+    /// an older next start's copy then removed. Only where a copy is
+    /// kept (NO_SUCH otherwise): sealing to the TPM is the user's choice.
+    fn tpm_next(&mut self, kernel: &[u8]) -> Result<Option<[u8; 32]>, TpmFailed> {
+        let kernel = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        // No copy kept: nothing to say, locked or not (`kernels` then
+        // says nothing either).
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        if !self.ring.is_unlocked() {
+            return Err(TpmFailed::Ring(Error::Locked));
+        }
+        let now = self.tpm()?.pcr_read(&TPM_PCRS).map_err(TpmFailed::of)?;
+        let mut next = now.clone();
+        next[2] = tpm2::next_kernel_pcr(&now[2], &kernel);
+        self.tpm_seal()?;
+        if next == now {
+            self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
+            return Ok(None);
+        }
+        let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+        let sealed = self.tpm()?.seal_to(key.bytes(), &TPM_PCRS, &next).map_err(TpmFailed::of)?;
+        self.ring.keep_tpm_next::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+        Ok(Some(next[2]))
     }
 
     /// The unlocked system ring's master key kept by the TPM: a new random
@@ -1501,6 +1599,11 @@ fn main() -> i64 {
     if let Some(channel) = bluetooth {
         keyd.bind(channel, BLUETOOTH);
     }
+    // keyring.kernels (j102-reseal-1): handle 8, if keyd.service grants it.
+    let kernels = taaj::startup_handle(8);
+    if let Some(channel) = kernels {
+        keyd.bind(channel, KERNELS);
+    }
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
     // The TPM's copy (k182-3): tpmd asked for random bytes, the answer not
     // waited for - with no TPM nothing ever answers - and the copy
@@ -1546,8 +1649,12 @@ fn main() -> i64 {
                 }
                 if !keyd.ring.is_unlocked() {
                     match keyd.tpm_unlock() {
-                        Ok(()) => {
+                        Ok(false) => {
                             println!("[keyd] unlocked by the TPM (PCRs 0, 7, 9 as when it was sealed)");
+                            keyd.wake();
+                        }
+                        Ok(true) => {
+                            println!("[keyd] unlocked by the TPM (the copy sealed for this start: PCRs 0, 7, 9 as predicted)");
                             keyd.wake();
                         }
                         Err(failed) => failed.log("at the start"),
@@ -1556,7 +1663,7 @@ fn main() -> i64 {
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
-            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which != BLUETOOTH && which & SESSION_BIT != 0;
+            let session = which != REQUESTS && which != ADMIN && which != HIBERNATE && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS && which & SESSION_BIT != 0;
             let (channel, scope) = match which {
                 REQUESTS => (requests, Scope::Plain),
                 ADMIN => (admin, Scope::Admin),
@@ -1574,6 +1681,10 @@ fn main() -> i64 {
                 },
                 BLUETOOTH => match bluetooth {
                     Some(channel) => (channel, Scope::Bluetooth),
+                    None => continue,
+                },
+                KERNELS => match kernels {
+                    Some(channel) => (channel, Scope::Kernels),
                     None => continue,
                 },
                 // A user's session channel (users-4), if still the one.
@@ -1602,14 +1713,14 @@ fn main() -> i64 {
                 // keyring.volumes: every sender gone (init's and its
                 // clients'), it is not listened to again. Any other error
                 // is the request's, retried below as the others' are.
-                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST || which == BLUETOOTH => continue,
+                Err(taaj::Error::PeerClosed) if which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS => continue,
                 // A session's holder let go (it ended): the user's ring
                 // locked if it was their last.
                 Err(_) if session => {
                     keyd.drop_session(slot);
                     continue;
                 }
-                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST && which != BLUETOOTH => {
+                Err(_) if which != REQUESTS && which != ADMIN && which != VOLUMES && which != HOST && which != BLUETOOTH && which != KERNELS => {
                     keyd.drop_key(slot);
                     continue;
                 }
@@ -1627,6 +1738,7 @@ fn main() -> i64 {
                             VOLUMES => "keyring.volumes",
                             HOST => "keyring.host",
                             BLUETOOTH => "keyring.bluetooth",
+                            KERNELS => "keyring.kernels",
                             _ => "keyring",
                         };
                         println!("[keyd] a request on {on} could not be received: {error:?}");
@@ -1640,7 +1752,7 @@ fn main() -> i64 {
             let mut answer = handles[..given].first().copied();
             if answer.is_some() {
                 match which {
-                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || which == BLUETOOTH || session => {
+                    _ if which == REQUESTS || which == ADMIN || which == VOLUMES || which == HOST || which == BLUETOOTH || which == KERNELS || session => {
                         // Kept to be answered later (WaitUnlocked).
                         if keyd.request(scope, &message[..length], &handles[..given], &mut reply) {
                             answer = None;
@@ -1669,7 +1781,7 @@ fn main() -> i64 {
             crypto::ct::wipe(&mut reply);
             // The request channels and a key still held: listen again.
             match which {
-                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH => keyd.bind(channel, which),
+                REQUESTS | ADMIN | HIBERNATE | VOLUMES | HOST | BLUETOOTH | KERNELS => keyd.bind(channel, which),
                 _ if session => {
                     if keyd.sessions.get(slot).and_then(Option::as_ref).is_some_and(|held| SESSION_BIT | port_key(slot, held.generation) == which) {
                         keyd.bind(channel, which);

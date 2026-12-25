@@ -2,3 +2,6 @@
 # system partition only, and the files, to read a new kernel from.
 uses boot.disk
 uses files from files.look
+# keyd's TpmNext alone (j102-reseal-1, J102): once a new kernel is in
+# place, the keyring's TPM copy sealed for its first start too.
+uses keyring.kernels

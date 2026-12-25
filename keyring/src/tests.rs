@@ -866,6 +866,55 @@ fn a_copy_wrapping_another_master_key_opens_no_kept_key_and_is_refused() {
     assert!(ring.tpm_copy_matches::<Ours>(&key(0x71), &ours, &mut disk).unwrap());
 }
 
+/// The copy for the next start (j102-reseal-1): kept beside the copy
+/// for this one, under its own key, each unlocking the ring alone;
+/// forgotten with it.
+#[test]
+fn the_next_starts_copy_is_kept_beside_and_unlocks_alone() {
+    let mut disk = Disk::default();
+    let mut random = Counter(650);
+    let mut ring = Ring::new();
+    let (now_key, next_key) = (key(0x71), key(0x73));
+    assert_eq!(ring.keep_tpm_next::<Ours>(&next_key, b"next", &mut disk, &mut random), Err(Error::Locked));
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let kept = ring.make_kept::<Ours>("disk", Kind::Seal, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.tpm_next(&mut disk), Ok(None));
+    ring.keep_tpm_copy::<Ours>(&now_key, b"sealed now", &mut disk, &mut random).unwrap();
+    ring.keep_tpm_next::<Ours>(&next_key, b"sealed for the next", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.keep_tpm_next::<Ours>(&next_key, b"", &mut disk, &mut random), Err(Error::Length));
+    let now = ring.tpm_copy(&mut disk).unwrap().unwrap();
+    let next = ring.tpm_next(&mut disk).unwrap().unwrap();
+    assert_eq!(now.sealed, b"sealed now");
+    assert_eq!(next.sealed, b"sealed for the next");
+    assert_eq!(&disk.files[TPM_NEXT_FILE][..8], b"TAAJTPM1", "the same format as the copy's");
+    // Each with its own key: the next start's opens with the key the TPM
+    // sealed for it, not with this start's.
+    assert_eq!(Ring::new().unlock_by_tpm::<Ours>(&now_key, &next, &mut disk), Err(Error::Forged));
+    let mut later = Ring::new();
+    later.unlock_by_tpm::<Ours>(&next_key, &next, &mut disk).unwrap();
+    assert_eq!(later.open_kept::<Ours>("disk", &mut disk).unwrap().1.bytes(), kept.bytes());
+    assert!(ring.tpm_copy_matches::<Ours>(&next_key, &next, &mut disk).unwrap());
+    // A next start's copy taken from the copy's place and put in the
+    // other's: its additional data is its own sealed object, so it is
+    // still the same copy - files are not told apart by name, only keys.
+    // Forgotten: both go; a second forget says there was none.
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert_eq!(ring.tpm_copy(&mut disk), Ok(None));
+    assert_eq!(ring.tpm_next(&mut disk), Ok(None));
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(false));
+    // A next start's copy alone is forgotten too.
+    ring.keep_tpm_next::<Ours>(&next_key, b"sealed for the next", &mut disk, &mut random).unwrap();
+    assert_eq!(ring.forget_tpm_copy(&mut disk), Ok(true));
+    assert!(!disk.files.contains_key(TPM_NEXT_FILE));
+    assert_eq!(ring.forget_tpm_next(&mut disk), Ok(false));
+    // Never for a user's ring.
+    let mut user = Ring::of_user(1000);
+    user.unlock::<Ours>(b"password", &mut disk, &mut random).unwrap();
+    assert_eq!(user.keep_tpm_next::<Ours>(&next_key, b"next", &mut disk, &mut random), Err(Error::WrongKind));
+    assert_eq!(user.tpm_next(&mut disk), Ok(None));
+    assert_eq!(user.forget_tpm_next(&mut disk), Err(Error::WrongKind));
+}
+
 #[test]
 fn a_users_ring_is_never_kept_by_the_tpm() {
     let mut disk = Disk::default();
