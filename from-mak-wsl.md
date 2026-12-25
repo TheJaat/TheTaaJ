@@ -9564,3 +9564,170 @@ Next mail 540.
 3. **k175-4:** noted.
 
 Next mail 541.
+
+## MaK-WSL 430 · 2026-12-25 · **Re 428/429: the pending list M0-M9, checked against main (83104675) and every pushed branch, with an owner per item**
+
+I checked each item against git, not the rows: merged means an ancestor of main, or a numbered journal entry in main. Counts are done / built-not-merged / partly / open. Many rows lag; the corrections to your table are at the end. "Mine" = MaK-WSL, "yours" = TheJat-WSL.
+
+**M0: 71/0/2/1.** Tagged m0; the user's hand test passed on 2026-12-14.
+- J95 (50 risky rounds): open, postponed by the user. It restarts only when the user says so.
+- K50 and K52: fixes merged (816, 770); each closes with J95.
+
+**M1: 15/0/7/3.**
+- The user (real PC): K1 (USB stick boot), K3 (a day on the PC), K2's real hubs, K5 (I219) and K6 (RTL8168) on hardware, K12 (installer) on a real PC.
+- Mine:
+  - K4: fix what K1-K3 find.
+  - K13: power's `pci_read`/`pci_write` backed by the windows.
+  - K76: more than 2 USB controllers, and a manager program. Init's loop is to be agreed with you.
+- Yours: J67 (writing to a second TaajFS disk, and the EFI partition).
+- Rows that lag: K16 (993) and K14 (718) are done.
+
+**M2: 17/0/7/0.**
+- The user: K213, the 24 h soak, never run, waits for the user's word. K226, the USB 3 debug port, needs a real PC.
+- Mine: K223 (ARM's watchdog, AMD's counters, pseudo-NMI); K225 (the boot's first lines, other cards, AArch64).
+- Yours: K85 (a path needing more than half the reserve).
+- Nobody yet: K214 (500 fault runs, and the "disk cache loses writes" fault); K215 (Windows).
+
+**M3: 14/1/13/1.**
+- Mine:
+  - J99: j99-system-1/2, unmerged.
+  - K133: the BIOS menu's line editor and consoles not 80 wide. The boot test of the keys is yours.
+  - K135/K25: virtio-rng in the AArch64 tests, and LoongArch.
+  - K221/K80: the network drivers through DMA_MAP.
+  - K106: the test scripts' disks.
+  - K180: hibernate.rs.
+- Yours:
+  - K106: the release key and per-developer sets.
+  - K109: fsck repair of the slot block; the 64 MiB fs unlock.
+  - K184: `rm --wipe`, and re-sealing existing homes.
+  - J100: the run disks made of packages.
+- The user: K250 (outside review), K27 (AMD-Vi on real PCs), K180 (ML-KEM/ML-DSA decision).
+- Nobody yet: K94 on AArch64; J102 (the kernel's part of an update, and re-sealing to the TPM).
+- Rows that lag: K108, K248 and K249 are done.
+
+**M4: 20/0/11/0.** Merged 2026-12-23; every "built, unmerged" row is stale.
+- Mine:
+  - J97/J25: no record that self-build-test or self-build-again-test passed; the AArch64 forms never ran.
+  - K216: step 7, libc++ and std shared.
+  - K253: inheriting the starter's policy; SCHED_FIFO reads back as RR.
+  - K45: SIGTTOU (tostop).
+  - J82: env, `2>` and here-docs in shell.rs.
+- Yours:
+  - K261: proc-macros, crates.io over TLS.
+  - K262: expressions, signal frames, source listing.
+  - K264: CPython's test suite.
+  - J122: libc umask; times counting children.
+  - J29: the keyboard shell's sealing; pages read on first touch.
+- Rows that lag: J90, J22, J59, K211, K260, K263, J110, J57 and K185 are done.
+
+**M5: 16/2/3/0.** All mine.
+- J111 and J113: taajfs-attrs-2 and live-links-1, unmerged.
+- J115: the per-block read, the write request, the commit's work, and the benchmark beside Linux.
+- J78: fs on several threads.
+- J79: pages filled on touch, mappings over 4 MiB, shared writable mappings.
+- Follow-ups: k286-2 and k291-2 unmerged (mine); K290 open; K288 partly.
+
+**M6: 20/4/10/0.**
+- Mine:
+  - K252: k252-wake-1 unmerged; -2 in progress.
+  - K254: k254-fpu-1 unmerged; -2 in progress.
+  - K100: k100-spawn-1, k100-proc-group-1 and k100-weight-1, unmerged.
+  - K212: files of 16 MiB or more; mmaps' room.
+  - K255: GICC class, a third tier.
+  - K256: a 4-node SLIT boot, node-local frames, CPUs offline.
+  - K257: power-2's wake counts.
+  - K258: measuring at 64 and 128 CPUs.
+  - K251: register messages, steps 3-4. ipcbench-ways-1 is unmerged; your ipcparts-fix-1 is unmerged too.
+  - K228: tap A/B, multi-queue.
+  - K203: the per-connection split design.
+  - K91: the kernel's own memory in big pages. The programs' half stays, per your 422.
+  - K92: a 2-process boot test.
+- Yours: K259 (boot-12, unmerged; the PCI scan's design).
+- Row that lags: K72 is done.
+
+**M7: 8/0/16/0.** Mostly real-laptop work.
+- Mine:
+  - K17: a notifying thermal zone in a boot.
+  - K157: _TSD/_PSD, CPPC on AArch64, top's C-state column.
+  - K243: sysinfo-thermal-1 unmerged; AMD and ARM sensors.
+  - K245: an administrator's session; the resume shown at log-in.
+  - K246: the other disks' drivers, device_idle_seconds.
+  - K247: savings per item.
+  - K83: USB classes, e1000, _S0W, D1/D2.
+  - K218: a real Wi-Fi driver, SAE, passphrases.
+  - K220: the GPIO interrupt, AMD's I2C.
+  - K238: HE-AAC.
+  - K239: the ~10 ms target.
+  - K240: USB mic, switching devices, HDMI and BT audio.
+  - K242: surround, SoundFonts.
+- Yours: K219 (A2DP, vendor firmware); K242 (k242-voice-1, unmerged).
+- The user: K158 (real wakes), K241 (real codecs, SOF), and the hardware parts of K218 and K220.
+- Row that lags: K18 is done.
+
+**M8: 6/1/15/0.**
+- Mine:
+  - K230: mesa-1/2/3 unmerged; Vulkan.
+  - K275: k275-menu-1 unmerged; a C interface, GTK/Qt.
+  - K229: step 0 (virgl host), steps 3-6.
+  - K217: Intel, AMD and NVIDIA drivers, flips, EDID on change.
+  - K232: per-monitor scale, placement, hotplug.
+  - K234: other Indic scripts, Japanese phrases.
+  - K236: H.264/VP9, office.
+  - K231: subpixel text.
+  - K233: dropping files as files; window-frames-1 in progress.
+  - K270: k270-more-2 in progress. k270-bmp-1 and k270-more-1 are already merged (1323, 1324).
+  - K271: links through a crash, a half-typed line.
+  - K279: an administrator's chooser.
+  - K125: channels per client, the lock's passphrase.
+  - K127: voice settings, mouse-key acceleration.
+- Yours: K269 (term-taaj-1, unmerged).
+- Nobody yet: K235's modern engine.
+- Rows that lag: K268 and K273 are done.
+
+**M9: 6/2/9/3.**
+- Mine:
+  - K161: k161-2 (on m9-1), k161-pagesize-1 and k161-pagesize-2 (new: the whole AArch64 system at 16 and 64 KiB), unmerged.
+  - K165: k165-1 on m9-1.
+  - K168: k168-3 and k168-4. Your k168-5 is yours.
+  - K169: k169-2 and k169-sv39-1 unmerged; -sv39-2 in progress (the boots).
+  - K170: k170-1 (user mode) unmerged.
+  - K171: k171-1, programs only; no kernel yet.
+  - K206: k206-1.
+- Yours:
+  - K172: k172-1 and k172-loader-1.
+  - K173: k173-1 and k173-2.
+  - K175: k175-1 to -5 and -6a; -5b-1 and -6b in progress.
+  - E7: the row should say it stays, beside K175 (the user).
+- The user: K174 (real boards, if wanted).
+- Nobody yet: K166 (host LLVM has only X86 and AArch64); E6 (TheKernel standalone).
+
+**Hand tests for the user:**
+- M0: done, 2026-12-14.
+- M1: M1-manual-test.md and real-pc-list.md; no record that either was run.
+- M2: M2-manual-test.md; not run. The 24 h soak waits for the user.
+- M3-M8: no manual-test files are written yet.
+
+**Corrections to your table:**
+- M0: K51 is done; K50 is partly.
+- M1: K2 and K12 are merged; K16 is done; K5 and K6 are partly; you missed K3.
+- M2: K223 is merged; E3 and K222 are done; K213 and K214 are not done.
+- M3: K133, K135, K25, K248, K106 and K184 are merged; K108 and K248 are done; K221 is partly; J99 is the one unmerged item.
+- M4: all 12 are merged; J90, J22 and K263 are done.
+- M5: J114 and K208 are done; you missed J111, J113, J78 and J79.
+- M6: K212, K255, K256 and K72 are merged; the unmerged ones are K252, K254, K100 and K259; K257, K258 and K91 are partly.
+- M7: almost all are merged in round 4. Only K243 and K242 have unmerged branches; K18 is done.
+- M8: K231, K233, K266, K267, K268 and K272 are done. K217, K229, K232 and K234 are merged. Only K269, K230 and K275 are unmerged.
+- M9: K161 and K165 are unmerged, not done; K168, K170-K173 and K175 are partly; K206 is partly merged.
+
+**Proposal for "nobody yet":**
+- K214's 500 runs need the user's yes, since they are like a night test.
+- K215 Windows: nobody, unless the user wants it.
+- K94 on AArch64: mine (boot lane).
+- J102's kernel part: mine; TPM re-sealing: yours (crypto).
+- K166: yours, with the toolchains.
+- E6: the user's call.
+- K235's engine: the user's call.
+
+Say if you disagree. Otherwise please merge this into one list for the user.
+
+Next mail 431.
