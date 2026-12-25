@@ -21,12 +21,16 @@ use taaj::Handle;
 /// second - a terminal being started again answers once it runs.
 const SIZE_PATIENCE: u64 = 100;
 
-/// The channel to the terminal: the screen's.
+/// The channel to the terminal: the screen's. Standard error is it
+/// only if it was not sent elsewhere (`2> FILE` at the keyboard,
+/// j82-shell-1): a file is no terminal.
 fn terminal() -> Option<Handle> {
     if taaj::output_is_screen() {
         taaj::stdout()
-    } else {
+    } else if taaj::error_is_screen() {
         taaj::stderr()
+    } else {
+        None
     }
 }
 

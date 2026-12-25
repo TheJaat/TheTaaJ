@@ -790,6 +790,10 @@ pub(crate) struct Standard {
     error: Option<Handle>,
     /// Its output is this program's, and that is the screen.
     screen: bool,
+    /// Its standard error is not the screen (abi::startup::ERROR_ELSEWHERE,
+    /// j82-shell-1): this program's own errors, or its output (2>&1),
+    /// and that was sent to a file or another program.
+    error_elsewhere: bool,
     /// Its input is this program's keyboard (abi::startup::KEYBOARD): a
     /// channel to the shell, read a line at a time once asked for. Only
     /// an exec hands it on (`Exec::hand_down`, J57); never a spawn.
@@ -1020,7 +1024,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Err(_) => Err(EPERM),
             }
         };
-        let mut standard = Standard { input: None, output: None, error: None, screen, keyboard: false, rest: Vec::new() };
+        let mut standard = Standard { input: None, output: None, error: None, screen, error_elsewhere: false, keyboard: false, rest: Vec::new() };
         for (fd, source, _) in &table {
             let made = match copy(*fd, source) {
                 Ok(made) => made,
@@ -1046,7 +1050,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // (K261: cargo reads rustc's warnings from a pipe). So
                 // does this program's input as 2 (2<&0), a handle to read
                 // (spawn-stdin-1: as stderr init could not give it, EIO).
-                (2, made, Source::Error | Source::Output) => standard.error = made.map(|(handle, _)| handle),
+                (2, made, Source::Error | Source::Output) => {
+                    standard.error = made.map(|(handle, _)| handle);
+                    standard.error_elsewhere =
+                        if matches!(source, Source::Error) { !taaj::error_is_screen() } else { !taaj::output_is_screen() };
+                }
                 (2, Some((handle, reads)), _) => {
                     standard.rest.push((2, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
@@ -1633,7 +1641,7 @@ fn ask_init(
     exec: bool,
     stopped: bool,
 ) -> Result<Handle, c_int> {
-    use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    use abi::startup::{ERROR_ELSEWHERE, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
     let close_given = |given: &[Handle]| {
         for &handle in given {
@@ -1668,7 +1676,7 @@ fn ask_init(
             }
         },
     };
-    let Standard { input, output, error, screen, keyboard, rest } = standard;
+    let Standard { input, output, error, screen, error_elsewhere, keyboard, rest } = standard;
     let mut flags = 0u16;
     // In the order of their bits: stdout, services, stdin, stderr.
     for (handle, flag) in [(output, STDOUT), (registry, SERVICES), (input, STDIN), (error, STDERR)] {
@@ -1679,6 +1687,9 @@ fn ask_init(
     }
     if output.is_some() && screen {
         flags |= SCREEN as u16;
+    }
+    if error.is_some() && error_elsewhere {
+        flags |= ERROR_ELSEWHERE as u16;
     }
     // The keyboard (an exec's, J57): the new program is told its input
     // is a person typing, so that it asks for each line (stream::WANT)

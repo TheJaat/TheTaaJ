@@ -594,12 +594,46 @@ LANGUAGE_KEYS = x equal shift-4 shift-9 e c h o spc i n n e r shift-0 semicolon 
                 e c h o spc a f t e r spc s t o p ret \
                 shift-p shift-s 1 equal apostrophe bracket_left shift-4 x shift-semicolon shift-4 shift-9 shift-9 2 shift-equal 3 shift-0 shift-0 bracket_right shift-dot spc apostrophe ret \
                 x equal apostrophe shift-4 shift-9 e c h o spc n o shift-0 apostrophe ret \
-                u n s e t spc shift-p shift-s 1 ret
+                u n s e t spc shift-p shift-s 1 ret \
+                $(REDIRECT_KEYS)
+# J82's redirections and here-documents at the keyboard (j82-shell-1):
+#   cat nofile4 2> err4; echo "errs $(cat err4)"       a program's errors to a file
+#   x=$(cat nofile5 2>&1); echo "got $x"               2>&1 into $(...)
+#   echo one 2>>err6 >&2; echo two 2>>err6 >&2; echo e6 $(cat err6)
+#                                                      2>>, then >&2 to it (order)
+#   cat nofile7 2>&1 > out7; echo "o7 [$(cat out7)]"   2>&1 first: the errors to the screen
+#   cat nofile10 2>&1 | cat > p10; echo "p10 $(cat p10)"   2>&1 into a pipe
+#   cd /nowhere8 2> err8; echo "e8 $(cat err8)"        a builtin's complaint to a file
+#   cat nofile9 3> x9                                  refused, and nothing made:
+#   cat x9; rm err4 err6 out7 p10 err8
+#   X=doc; cat <<END / hello $X / END                  a here-document, expanded
+#   cat <<'END' / raw $X / END                         quoted: not
+#   read v <<E; echo "read $v" / in here / E           a builtin reads one
+# (<<- is not typed: Tab at the prompt completes; lineedit's host tests
+# have it.)
+REDIRECT_KEYS = c a t spc n o f i l e 4 spc 2 shift-dot spc e r r 4 semicolon spc e c h o spc shift-apostrophe e r r s spc shift-4 shift-9 c a t spc e r r 4 shift-0 shift-apostrophe ret \
+                x equal shift-4 shift-9 c a t spc n o f i l e 5 spc 2 shift-dot shift-7 1 shift-0 semicolon spc e c h o spc shift-apostrophe g o t spc shift-4 x shift-apostrophe ret \
+                e c h o spc o n e spc 2 shift-dot shift-dot e r r 6 spc shift-dot shift-7 2 semicolon spc e c h o spc t w o spc 2 shift-dot shift-dot e r r 6 spc shift-dot shift-7 2 semicolon spc e c h o spc e 6 spc shift-4 shift-9 c a t spc e r r 6 shift-0 ret \
+                c a t spc n o f i l e 7 spc 2 shift-dot shift-7 1 spc shift-dot spc o u t 7 semicolon spc e c h o spc shift-apostrophe o 7 spc bracket_left shift-4 shift-9 c a t spc o u t 7 shift-0 bracket_right shift-apostrophe ret \
+                c a t spc n o f i l e 1 0 spc 2 shift-dot shift-7 1 spc shift-backslash spc c a t spc shift-dot spc p 1 0 semicolon spc e c h o spc shift-apostrophe p 1 0 spc shift-4 shift-9 c a t spc p 1 0 shift-0 shift-apostrophe ret \
+                c d spc slash n o w h e r e 8 spc 2 shift-dot spc e r r 8 semicolon spc e c h o spc shift-apostrophe e 8 spc shift-4 shift-9 c a t spc e r r 8 shift-0 shift-apostrophe ret \
+                c a t spc n o f i l e 9 spc 3 shift-dot spc x 9 ret \
+                c a t spc x 9 semicolon spc r m spc e r r 4 spc e r r 6 spc o u t 7 spc p 1 0 spc e r r 8 ret \
+                shift-x equal d o c semicolon spc c a t spc shift-comma shift-comma shift-e shift-n shift-d ret \
+                h e l l o spc shift-4 shift-x ret \
+                shift-e shift-n shift-d ret \
+                c a t spc shift-comma shift-comma apostrophe shift-e shift-n shift-d apostrophe ret \
+                r a w spc shift-4 shift-x ret \
+                shift-e shift-n shift-d ret \
+                r e a d spc v spc shift-comma shift-comma shift-e semicolon spc e c h o spc shift-apostrophe r e a d spc shift-4 v shift-apostrophe ret \
+                i n spc h e r e ret \
+                shift-e ret
+EXPECT_REDIRECT = ^errs cat: nofile4: no such file;^got cat: nofile5: no such file;^e6 one two\s*$$;^o7 \[\]\s*$$;^p10 cat: nofile10: no such file;^e8 cd: /nowhere8: ;^3> FILE: not at the keyboard;^cat: x9: no such file;^hello doc\s*$$;^raw .X\s*$$;^read in here\s*$$
 # shell-8: PS1's $VARIABLES and $((...)) expanded at each prompt - once:
 # X holding "$(echo no)" is shown as it is, not run.
 # No " in an EXPECT_: the recipes pass EXPECT="$(TEST_EXPECT)", and one would
 # end that string. `.` stands for a quote here, and for a `$` in the text.
-EXPECT_LANGUAGE = \[shell\] the prompt, expanded: .\[inner:5\]> .;\[shell\] the prompt, expanded: .\[.\(echo no\):5\]> .;^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
+EXPECT_LANGUAGE = \[shell\] the prompt, expanded: .\[inner:5\]> .;\[shell\] the prompt, expanded: .\[.\(echo no\):5\]> .;^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$;$(EXPECT_REDIRECT)
 # J83: the line edited at the prompt. Each check's output is its own, as
 # the expectations are looked for anywhere in the log: the line before,
 # taken back with Up and changed ("histtwo"); a letter put in where the
