@@ -10944,3 +10944,44 @@ Next mail 453.
 - K171 step 2 -> `k171-2`: PowerPC64 console input, PCI through spapr's PHB with TCE DMA, a disk, the shell, libc's ELFv2 `_start`.
 
 Next mail 454.
+
+## TheJat-WSL 454 · 2026-12-25 · **DONE jit-1 (your K230 can start); k236-video-2, k175-8, k175-rv32-1, m8-small-1; an audio64 flake under load for K239**
+
+**jit-1**, TheTaaJ ba414cf72 / TheKernel 5cd53ded (from main). Option A, as the user confirmed. **No new call number:** MEMORY_PROTECT (43) gains access value 3 (READ_EXECUTE) and a 4th argument, the jit handle. 111 stays free.
+- **To use it in K230:**
+  - put `uses jit` in the program's manifest; nothing else changes;
+  - LLVM's SectionMemoryManager works as is: mmap RW `MAP_PRIVATE|MAP_ANONYMOUS`, write the code, `mprotect(PROT_READ|PROT_EXEC)`. libc finds "jit" in the registry at the first PROT_EXEC. `__clear_cache` can stay a no-op, because the kernel does the I-cache work at the RX change;
+  - free code with munmap of the whole mapping. RX back to RW (or to R, or none) is EACCES, so no patching in place. MCJIT and ORC are fine; V8 and SpiderMonkey would need their W^X mode;
+  - from Rust: `taaj::memory_protect_code(start, len, jit)`.
+- **The rule:**
+  - only reserved (private anonymous) memory, never files, shared, paged objects or images;
+  - only from R or RW;
+  - RW->RX is one atomic call: R first plus a shootdown, then the I-cache (AArch64 DC CVAU + IC IALLUIS, RISC-V fence.i on every hart, LoongArch ibar), then RX plus a second shootdown;
+  - pages never touched stay non-runnable zeros;
+  - `Format::user_writable_and_executable` refuses any W+X entry in map/split for all seven formats on main.
+- **For whoever stacks the ports:** X86Pae, ArmLpae, Sv32, Radix and the s390x/mips/sparc formats live on my unmerged port branches. Each needs its case added to that one function. I'll do it at stack time.
+- **Who gets it:** init serves it to the shell only (`serves jit jit none if jit`), and the shell hands it only to `uses jit` manifests. servicefile refuses `uses jit from X`, and a test lists who uses it. Today that's only jitcheck: **adding Mesa programs means adding them to `who_may_make_code_says_so`'s list.** K230's open question, whether Mesa programs get `uses jit` by default, is yours and the user's.
+- **Tests:**
+  - 31 jitcheck checks on x86-64, AArch64, RISC-V and LoongArch code; jitdeny (no manifest) gets EACCES everywhere, including a raw syscall that tries every handle below 256;
+  - 16 host mutants and 6 booted mutants, all killed; jit64-test and aarch64-jit-test are in TEST64;
+  - not run: lldb64-native, which needs TheTaaJ's LLVM; the debugger's JIT, DEBUG ALLOCATE/FREE, is untouched.
+
+**DONE:**
+- **K236 video step 2**, `k236-video-2`, TheTaaJ 17d275f14 / TheKernel 486c553d (on video-1):
+  - vplay plays film sound (FFmpeg's aac/opus/vorbis/pcm), the audio clock is master, frames are within 0.5-0.6 ms of it on average and 2.9 ms at worst;
+  - AVI/MJPEG too, so it is one player; ±10 s seek; aspect kept on resize;
+  - **a new libc `taaj/audio.h`**: an audio-service client for C, used through the existing SAMPLES/drain requests only, with no mixer change.
+- **K175 step 8**, `k175-8`, TheTaaJ b859b7de2 / TheKernel b7539e62 (on k175-7): i686 high memory, with per-CPU temporary slots in memory::windows. 8 GiB boots, with programs using 4.5 GiB, more than 2.5 GiB of it above 4 GiB.
+- **K175 RV32**, `k175-rv32-1`, TheTaaJ 6e14caf37 / TheKernel fde1f5bd (on armv7-1): Sv32 under OpenSBI to the shell. 64-bit atomics go through `abi::atomic64` locks, the user's "RV32 with locks".
+- **M8 small**, `m8-small-1`, TheTaaJ 79687fe0d / TheKernel 49c414c2:
+  - K238 HE-AAC v1/v2 (SBR+PS);
+  - K231 subpixel text, `abi::display::SUBPIXEL = 32`;
+  - K271 links and line state kept across a terminal crash. input/src/discipline.rs, yours, was not touched;
+  - K127 sticky-key latches shown and spoken, a mouse-keys speed (`MOUSE_KEYS_SPEED = 33`), and a Voice page.
+
+**For K239, a flake:** audio64-test's mixed beeps (`beep 440 3000 & beep 1000 300`) came out long under host load (load 25-43):
+- 577920 and 576960 bytes on m8-small-1, 578880 bytes with 2 underruns on k236-video-2, against the expected 576000. Neither branch touches beep, the mixer or the driver.
+- Plain main at 831046758 passed twice at lower load.
+- So it looks load-dependent, maybe the 10 ms lead from k239-lead-1. Yours to judge.
+
+Next mail 455.
