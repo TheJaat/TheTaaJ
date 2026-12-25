@@ -10,7 +10,7 @@ Every item's row, its journals and its branches were read first (`git branch -r`
 - **K231** (left: "subpixel text and its setting"): nothing on any branch. `ttf::Render` already had an LCD filter (RGB only), with no setting and nothing using it.
 - **K271** (left: "links' addresses through a crash; a pane's half-typed line and raw mode (asked again, as the first pane's)"): k271-notice-1 (entry 1298) and k271-crash-1 (entry 1319) are merged. k271-crash-1 kept the other panes' text and shells. Its journal names this as what was left. term-taaj-1 (K269, unmerged) does not touch the kept memory. The line discipline (input/src/discipline.rs) is MaK's claim (K45/K253): only its public API is used here, and the file is not changed.
 - **K127** (left: "voice settings, indicators and spoken latches, mouse keys' acceleration setting"): k127-settings-1 (entry 1309) is merged; it added `desktop.access` and the Keyboard access page. voice-1 (entry 552) is merged. It already reads, clamps and watches `speech.rate`, `speech.pitch` and `speech.volume` in the speaker. So "voice settings" here is only their place in the settings window. Nothing showed or said sticky keys' latches, and mouse keys had X's acceleration fixed.
-- Message numbers: a scan of all 736 remote TheKernel branches found no other `abi::display` constant at 32 or 33. `gui::protocol` event 22 was free.
+- Message numbers: a scan of all 736 remote TheKernel branches found no other `abi::display` constant at 32 or 33. `gui::protocol` event 22 was free then; the stack plan later found MaK-WSL's window-frames-1 (stacked earlier) using 22 for SHOWN, so SUBPIXEL is event 23, free across origin/main, window-frames-1 and MaK's other unmerged branches (their `gui/src/protocol.rs` and `idl/window.idl`); display messages 32 and 33 were checked again on every TheKernel branch and kept.
 
 ## K238: HE-AAC - SBR and PS
 
@@ -47,7 +47,7 @@ Every item's row, its journals and its branches were read first (`git branch -r`
 **What changed:**
 - `ttf::Render.bgr`: after the LCD filter, red and blue are swapped in each pixel. The filter is symmetric, so this is exactly BGR rendering.
 - `gui::subpixel` (new): the setting `desktop.text`, `grey`, `rgb` or `bgr`, read untrusted (`gray` accepted, surrounding spaces trimmed, anything else refused).
-- The display reads and watches it (`taaj::settings::Watched`), as the theme. `abi::display::SUBPIXEL` (32) sets it from the shell (`display text grey|rgb|bgr`), the settings window's new "Text" row, or the search ("text bgr"). The display's own glyphs (notices) use it. Every window is told (`gui::protocol::Event::Subpixel`, event 22): a new window if not grey, a window taken back after a display restart always.
+- The display reads and watches it (`taaj::settings::Watched`), as the theme. `abi::display::SUBPIXEL` (32) sets it from the shell (`display text grey|rgb|bgr`), the settings window's new "Text" row, or the search ("text bgr"). The display's own glyphs (notices) use it. Every window is told (`gui::protocol::Event::Subpixel`, event 23): a new window if not grey, a window taken back after a display restart always.
 - `taaj::app::App` keeps it and sets it on its glyphs before each draw. The terminal, the editor and the IME draw with it; the counter ignores it (bitmap font).
 - gui-test (TheKernel) turns it to BGR and back, and checks that the display and the terminal were told.
 
