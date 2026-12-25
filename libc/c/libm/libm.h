@@ -119,6 +119,9 @@ union ldshape {
         uint64_t hi;
     } i2;
 };
+#elif LDBL_MANT_DIG == 53 && LDBL_MAX_EXP == 1024
+/* ARMv7's long double is a double (k175-armv7-2): no shape of its own -
+ * every long double function here takes musl's double path for it. */
 #else
 #error "libm.h: no long double layout for this CPU (docs/port-contract.md)"
 #endif

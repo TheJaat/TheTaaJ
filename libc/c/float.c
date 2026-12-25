@@ -402,6 +402,10 @@ static int read_decimal(const char *text, struct hex *h, int *huge, struct big *
 #if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_PRECISION 64
 #define LONG_DOUBLE_LOWEST (-16445L)
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+/* ARMv7's long double is a double (k175-armv7-2): strtod's limits. */
+#define LONG_DOUBLE_PRECISION 53
+#define LONG_DOUBLE_LOWEST (-1074L)
 #else
 #define LONG_DOUBLE_PRECISION 113
 #define LONG_DOUBLE_LOWEST (-16494L)
@@ -530,6 +534,8 @@ float (fabsf)(float x)
  * byte 15. */
 #if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_SIGN_BYTE 9
+#elif __SIZEOF_LONG_DOUBLE__ == 8
+#define LONG_DOUBLE_SIGN_BYTE 7 /* ARMv7: a double's (k175-armv7-2) */
 #else
 #define LONG_DOUBLE_SIGN_BYTE 15
 #endif

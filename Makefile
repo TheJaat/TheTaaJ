@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 kernel-armv7 run-armv7 armv7-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 cprogs-armv7 kernel-armv7 run-armv7 armv7-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3789,7 +3789,60 @@ user-armv7 kernel-armv7: PATH := $(SYSTEM_PATH)
 user-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a user-files-check
 	cd user && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET) $(addprefix --bin ,$(USER_ARMV7_BINS))
 
-kernel-armv7: user-armv7
+# ARMv7-A's C library and C programs (k175-armv7-2): libc's Rust half
+# for armv7a-none-eabihf and its C half - LIBC_C_X86's files, since
+# ARM's long double is a double and musl's long double functions say
+# so (LDBL_MANT_DIG 53) - put together as libc64's, in build/c-armv7.
+# Hard float with a VFPv3-D16, A32 code, as the Rust programs' target.
+# Then every C program compiled and linked against it (cprogs-armv7
+# says how many link), and ctls again with its thread-local template 32
+# bytes past a multiple of 64, as RISC-V's and i686's: the kernel embeds
+# it, and the user check runs it - its thread-locals through TPIDRURO,
+# which clang reads with `mrc p15, 0, rN, c13, c0, 3` for ARMv7.
+C_ARMV7_BIN       = $(BUILD_DIR)/c-armv7
+LIBC_ARMV7_RUST   = $(LIBC_DIR)/target/$(USER_ARMV7_TARGET)/release/libc.a
+LIBC_C_ARMV7      = $(LIBC_C_X86)
+TAAJ_ARMV7_CFLAGS = --target=armv7a-none-eabihf -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard -marm \
+                    -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_ARMV7_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+# clang 23 has no strict floating-point exceptions for 32-bit Arm: it
+# says so for LIBC_PART_FLAGS' -ffp-exception-behavior=strict and for
+# musl's `#pragma STDC FENV_ACCESS ON` (fma.c), and compiles as without
+# them. Said once here, not in every file's errors.
+LIBC_ARMV7_FLAGS  = -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas
+cprogs-armv7: PATH := $(SYSTEM_PATH)
+cprogs-armv7: $(CRYPTO_C_DIR)/armv7/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(USER_CARGO) build --release --target $(USER_ARMV7_TARGET)
+	@mkdir -p $(C_ARMV7_BIN)/lib/libm $(C_ARMV7_BIN)/lib/musl
+	@if $(call libc-stale,$(C_ARMV7_BIN)/libc.a,$(LIBC_ARMV7_RUST)); then \
+	    for part in $(LIBC_C_ARMV7); do \
+	        clang $(TAAJ_ARMV7_CFLAGS) $(LIBC_PART_FLAGS) $(LIBC_ARMV7_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_ARMV7_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_ARMV7_RUST) $(C_ARMV7_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_ARMV7_BIN)/libc.a.new && \
+	    ar rs $(C_ARMV7_BIN)/libc.a.new $(addprefix $(C_ARMV7_BIN)/lib/,$(addsuffix .o,$(LIBC_C_ARMV7))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_ARMV7_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_ARMV7_BIN)/libc.a); }; \
+	else echo "  libc.a (ARMv7) is up to date"; fi
+	@linked=0; for program in $(C_PROGRAMS); do \
+	    clang $(TAAJ_ARMV7_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_ARMV7_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_ARMV7_LDFLAGS) $(C_ARMV7_BIN)/$$program.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/$$program || exit 1; \
+	    linked=$$((linked + 1)); \
+	done; echo "cprogs-armv7: libc's C half ($(words $(LIBC_C_ARMV7)) files) and $$linked C programs built for ARMv7 in $(C_ARMV7_BIN)"
+	sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_ARMV7_BIN)/ctls.ld
+	@grep -q 'ALIGN(64) + 32' $(C_ARMV7_BIN)/ctls.ld
+	clang $(TAAJ_ARMV7_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_ARMV7_BIN)/ctls.o
+	@ld.lld $(filter-out -T user/user.ld,$(TAAJ_ARMV7_LDFLAGS)) -T $(C_ARMV7_BIN)/ctls.ld $(C_ARMV7_BIN)/ctls.o $(C_ARMV7_BIN)/libc.a -o $(C_ARMV7_BIN)/ctls 2>&1 \
+	    | grep -v "is not a multiple of alignment" || true
+	@test $(C_ARMV7_BIN)/ctls -nt $(C_ARMV7_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }
+else
+	@echo "Clang or lld not found: no C programs for ARMv7 (sudo apt install clang lld)"; exit 1
+endif
+
+kernel-armv7: user-armv7 cprogs-armv7
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
 	    -Zbuild-std-features=compiler-builtins-mem --target $(KERNEL_ARMV7_TARGET)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_ARMV7_ELF)

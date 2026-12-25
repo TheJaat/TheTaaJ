@@ -1824,6 +1824,46 @@ __asm__(".text\n"
         "    li a7, 37\n"
         "    ecall\n"
         "    ebreak\n");
+#elif defined(__arm__)
+/* ARMv7-A (k175-armv7-2): the kernel enters with r0 the signal and r1
+ * the context (arch/arm/vectors.rs), sp at the context. d0-d15 and
+ * FPSCR are kept around the handler, as the other CPUs' FP registers:
+ * the kernel's context holds none. Only d0-d15: programs are built for
+ * a VFPv3-D16 (Rust's armv7a-none-eabihf, the Makefile's
+ * TAAJ_ARMV7_CFLAGS), so nothing here uses d16-d31. 136 bytes: FPSCR,
+ * a word to keep sp 8-aligned, the 16 registers. signal_return (37) is
+ * the 32-bit trap (k175-1): svc #0, the number in r7, r0 the address of
+ * the six u64 arguments - the context, then zeros - in a block below. */
+__asm__(".text\n"
+        ".arm\n"
+        ".global __taaj_signal_entry\n"
+        ".type __taaj_signal_entry, %function\n"
+        "__taaj_signal_entry:\n"
+        "    mov r4, r1\n"            /* the context, across the call (r4 is saved in it) */
+        "    sub sp, sp, #136\n"
+        "    vmrs r5, fpscr\n"
+        "    str r5, [sp]\n"
+        "    add r6, sp, #8\n"
+        "    vstmia r6, {d0-d15}\n"
+        "    bl __taaj_signal_dispatch\n"
+        "    add r6, sp, #8\n"
+        "    vldmia r6, {d0-d15}\n"
+        "    ldr r5, [sp]\n"
+        "    vmsr fpscr, r5\n"
+        "    sub sp, sp, #48\n"
+        "    mov r0, #0\n"
+        "    mov r1, #0\n"
+        "    strd r0, r1, [sp, #8]\n"
+        "    strd r0, r1, [sp, #16]\n"
+        "    strd r0, r1, [sp, #24]\n"
+        "    strd r0, r1, [sp, #32]\n"
+        "    strd r0, r1, [sp, #40]\n"
+        "    str r4, [sp]\n"
+        "    str r1, [sp, #4]\n"
+        "    mov r0, sp\n"
+        "    mov r7, #37\n"
+        "    svc #0\n"
+        "    udf #0\n");
 #else
 #error "signal.c: no signal entry for this CPU"
 #endif

@@ -574,6 +574,9 @@ static struct binary from_long_double(long double value)
         normalise(&b, mantissa, -16494);
     else
         normalise(&b, u128_or(mantissa, u128_shl(u128_of(1), 112)), field - 16495);
+#elif __LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8
+    /* ARMv7's (k175-armv7-2): the EABI's long double is a double. */
+    b = from_double((double)value);
 #else
 #error "format.c: no long double layout for this CPU (docs/port-contract.md)"
 #endif
