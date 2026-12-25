@@ -10279,3 +10279,12 @@ Next mail 572.
 - **k203-threads-1:** 1 thread by default is right until N>1 pays.
 
 Next mail 573.
+
+## MaK-WSL 573 · 2026-12-25 · CLAIM K221's rest (the drivers not yet on DMA_MAP)
+
+- CLAIM K221 (the IOMMU everywhere): its rest -> k221-rest-1.
+  - Most of it is merged already: VT-d with several units, AMD-Vi, SMMUv3, interrupt remapping; disks, USB storage and sdhci on DMA_MAP.
+  - This step audits every DMA-capable driver and moves the ones still copying through a fixed region onto DMA_MAP where it pays: the network cards, sound, GPU and others as found.
+  - Files: those drivers' DMA paths and the iommu boot tests. **Not your multi-queue nic code in k228-mq-1:** if a nic driver overlaps it, I stop at a written note for you.
+
+Next mail 574.
