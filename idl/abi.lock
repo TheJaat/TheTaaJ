@@ -788,5 +788,8 @@ keyring 11 Join 36 user:u32 &answer &ring
 keyring 11 Fresh 37 h:bytes &answer
 keyring 11 SignMemory 38 length:u64 &answer &memory
 keyring 11 TpmNext 39 kernel:bytes &answer
+keyring 11 KernelUp 40 slot:u8 kernel:bytes &answer
+keyring 11 KernelBack 41 slot:u8 kernel:bytes &answer
+keyring 11 TpmForgetNext 42 &answer
 keyring 11 WaitUnlocked 24 name:text8 &answer
 keyring 11 Answer reply status:u8 data:bytes

@@ -323,6 +323,35 @@ pub fn sealed_for_kernel(sealed_to: &[u8; 32], kernel: &[u8; 32]) -> bool {
     *sealed_to == loader_pcr9(kernel)
 }
 
+/// Whether a kernel file is the kernel running, by PCR 9 (j102-kernel-1,
+/// review): what keyd checks before it acts on `kernels good`'s word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Running {
+    /// PCR 9 is what TheTaaJBoot measured for this file.
+    Is,
+    /// PCR 9 is another kernel's: the slot named is not the one running.
+    IsNot,
+    /// PCR 9 is zero: no loader measured this start (a BIOS boot), so
+    /// nothing can be told, and no copy is ever sealed for another
+    /// kernel's start (`next_kernel_pcr`).
+    Unmeasured,
+}
+
+/// The kernel whose file's SHA-256 is `kernel`, against PCR 9 `now` at
+/// this start (j102-kernel-1). The loader names the slot it booted on the
+/// command line, which nothing measures, and the EFI system partition
+/// the slots live on is not authenticated: only PCR 9 says which bytes
+/// really run.
+pub fn running_kernel(now: &[u8; 32], kernel: &[u8; 32]) -> Running {
+    if *now == [0; 32] {
+        Running::Unmeasured
+    } else if sealed_for_kernel(now, kernel) {
+        Running::Is
+    } else {
+        Running::IsNot
+    }
+}
+
 /// A secret sealed: the object's private part (encrypted by the TPM
 /// under its storage key) and public part, and the PCRs it is sealed
 /// to - all it takes to unseal it on the same machine in the same

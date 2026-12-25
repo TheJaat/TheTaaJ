@@ -320,3 +320,22 @@ fn kernels_checks_keyds_seal_against_the_bytes_on_the_partition() {
     off_by_one[0] ^= 1;
     assert!(!sealed_for_kernel(&off_by_one, &kernel));
 }
+
+#[test]
+fn the_kernel_running_is_told_by_pcr_9_alone() {
+    // j102-kernel-1, review: `kernels good b` names a slot, keyd hashes
+    // nothing itself - the slot's file is the running kernel only if PCR
+    // 9 is what the loader measured for it.
+    let running = crypto::sha2::sha256(b"the kernel the loader booted");
+    let forged = crypto::sha2::sha256(b"a kernel written to the other slot");
+    let now = loader_pcr9(&running);
+    assert_eq!(running_kernel(&now, &running), Running::Is);
+    assert_eq!(running_kernel(&now, &forged), Running::IsNot);
+    // The hash itself is not the measurement (an extend left out).
+    assert_eq!(running_kernel(&running, &running), Running::IsNot);
+    // A start nothing measured: nothing to tell either way.
+    assert_eq!(running_kernel(&[0; 32], &running), Running::Unmeasured);
+    let mut one_bit = now;
+    one_bit[31] ^= 0x80;
+    assert_eq!(running_kernel(&one_bit, &running), Running::IsNot);
+}

@@ -1715,7 +1715,8 @@ fn main() -> i64 {
     let mut received = 0u32;
     // The command line the loader gave the kernel (K132, K133): "recovery"
     // starts the system without what it can do without; "slot=a" or
-    // "slot=b" names the kernel running, for `kernels` to mark it good.
+    // "slot=b", its last word, names the kernel running, for `kernels` to
+    // mark it good (keyd checks that against PCR 9).
     let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
     let mut command_line_len = 0;
     // The disk booted from, as written on it (K78, the kernel's
@@ -2054,11 +2055,9 @@ fn main() -> i64 {
         }
     }
     let recovery = line.split(' ').any(|word| word == "recovery");
-    let boot_slot = line.split(' ').find_map(|word| match word {
-        "slot=a" => Some(b'a'),
-        "slot=b" => Some(b'b'),
-        _ => None,
-    });
+    // The loader's own word, the line's last (j102-kernel-1, review): a
+    // `slot=` a menu entry or a hand-edited line carries comes before it.
+    let boot_slot = taajfs::boot_state::loader_slot(line);
     if recovery {
         println!("[init] a recovery start: no network, and the kernel is not marked good");
     }

@@ -40,6 +40,9 @@ fn round(request: Request, out: &mut [u8]) {
         Request::Fresh(m) => m.encode(out),
         Request::SignMemory(m) => m.encode(out),
         Request::TpmNext(m) => m.encode(out),
+        Request::KernelUp(m) => m.encode(out),
+        Request::KernelBack(m) => m.encode(out),
+        Request::TpmForgetNext(m) => m.encode(out),
     }
     .expect("fits");
     assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
@@ -97,6 +100,10 @@ fn every_keyring_request_reads_back_as_itself() {
         Request::SignMemory(SignMemory { length: 12 << 20 }),
         // j102-reseal-1: a kernel's SHA-256.
         Request::TpmNext(TpmNext { kernel: &[0x9C; 32] }),
+        // j102-kernel-1: a slot, and its file's SHA-256.
+        Request::KernelUp(KernelUp { slot: b'b', kernel: &[0x9D; 32] }),
+        Request::KernelBack(KernelBack { slot: b'a', kernel: &[0x9E; 32] }),
+        Request::TpmForgetNext(TpmForgetNext),
     ] {
         round(request, &mut out);
     }
@@ -115,6 +122,12 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 11 (j102-reseal-1): keyring.kernels and TpmNext.
     assert_eq!(VERSION, 11);
     assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
+    // j102-kernel-1, one version with it: KernelUp, KernelBack and
+    // TpmForgetNext.
+    assert_eq!((KernelUp::OP, KernelBack::OP, TpmForgetNext::OP), (40, 41, 42));
+    assert_eq!((KernelUp::HANDLES, KernelBack::HANDLES, TpmForgetNext::HANDLES), (1, 1, 1));
+    assert_eq!(Request::decode(&[42]), Some(Request::TpmForgetNext(TpmForgetNext)));
+    assert_eq!(TpmForgetNext::decode(&[42, 0]), None);
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));
     assert_eq!(TpmSeal::decode(&[28, 0]), None);

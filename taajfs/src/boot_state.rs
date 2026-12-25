@@ -8,6 +8,10 @@
 //!                        abstate.h: what each field means)
 //!   \kernel\tried        "b\n": the slot `kernels try` or `kernels back`
 //!                        put up to be tried, until a start of it came up
+//!                        and keyd let go of the copy sealed for it
+//!   \kernel\unrun        "b\n": the slot whose file `kernels try` replaced,
+//!                        until a start of it comes up - `kernels back`
+//!                        never puts up a kernel that never ran
 //! ```
 //!
 //! Why `tried`: a loader that gives up on a kernel - none of its tries
@@ -24,6 +28,10 @@ pub const STATE: &str = "kernel/boot.state";
 pub const STATE_SIZE: usize = 32;
 /// The slot put up to be tried, kept until a start of it came up.
 pub const TRIED: &str = "kernel/tried";
+/// The slot holding a kernel that has not come up (review): written
+/// before `kernels try` replaces a slot's file, gone when a start of that
+/// slot comes up. Same format as TRIED.
+pub const UNRUN: &str = "kernel/unrun";
 
 /// The file of kernel `slot` ('a' or 'b').
 pub fn slot_path(slot: u8) -> &'static str {
@@ -53,6 +61,10 @@ pub enum Start {
     /// this slot (a start that came up was cut off before removing it):
     /// it goes, with nothing said.
     Good { stale: bool },
+    /// The good kernel, and another put up to be tried during this very
+    /// start (`tried` names it, boot.state still tries it): nothing is
+    /// changed, and keyd is not told - its copy for that try is wanted.
+    Pending,
     /// Neither good nor tried: booted by its file's name from the menu.
     Neither,
 }
@@ -62,6 +74,77 @@ pub enum Start {
 pub enum BackRefused {
     /// The other kernel is already being tried at the next start.
     AlreadyTrying,
+    /// The other slot's kernel never came up (`unrun` names it): a try
+    /// that failed or was refused replaced the kernel before.
+    NeverRan,
+}
+
+/// What keyd answered `kernels good`'s KernelUp (review): it checks the
+/// slot's file against PCR 9 before it acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// Checked (or a start nothing measured): the copy for the next start
+    /// let go, the first sealed to this start, the slot recorded.
+    Done,
+    /// No TPM copy is kept: nothing to let go of.
+    NotKept,
+    /// The ring is locked: keyd does it once it is unlocked; until then
+    /// the copy for the next start is still there.
+    Locked,
+    /// PCR 9 says the slot's file is not the kernel running: the slot on
+    /// the command line is not the loader's.
+    NotRunning,
+    /// No keyring.kernels, no keyd, no TPM answering, or another failure.
+    Failed,
+}
+
+/// What `kernels good` does at a start, after keyd's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// Nothing changed, and an error: the slot named is not the kernel
+    /// running.
+    Refuse,
+    /// Nothing changed, and an error: `tried` is left, so the next start
+    /// asks keyd again - the failed kernel's copy may still be there.
+    KeepTried,
+    /// `state` written if any, `tried` and `unrun` removed if so.
+    Write { state: Option<State>, remove_tried: bool, remove_unrun: bool },
+}
+
+/// The slot the loader named on the kernel's command line: its LAST word,
+/// "slot=a" or "slot=b" (review). Both loaders append their own word after
+/// the menu entry's line (uefi/main.c, stage2's BootMenuCommandLine), so a
+/// `slot=` an entry or a hand-edited line carries comes before it and is
+/// not taken. An entry that names a file boots with no word of the
+/// loader's, and its own last word could still be one: keyd's PCR 9 check
+/// (KernelUp) is what refuses that.
+pub fn loader_slot(line: &str) -> Option<u8> {
+    match line.split(' ').filter(|word| !word.is_empty()).last()? {
+        "slot=a" => Some(b'a'),
+        "slot=b" => Some(b'b'),
+        _ => None,
+    }
+}
+
+/// At a start `start` of slot `slot`, with `unrun` as its file says, once
+/// keyd said `said` (review). A slot that is not the kernel running
+/// changes nothing. A failed try's `tried` goes only once keyd let go of
+/// its copy, or keeps none. Booted by name, or a try pending: keyd is not
+/// asked, and nothing changes.
+pub fn after_keyd(start: Start, slot: u8, unrun: Option<u8>, said: Said) -> Then {
+    if said == Said::NotRunning {
+        return Then::Refuse;
+    }
+    let came_up = unrun == Some(slot);
+    match start {
+        Start::CameUp(next) => Then::Write { state: Some(next), remove_tried: true, remove_unrun: came_up },
+        Start::FellBack(_) => match said {
+            Said::Done | Said::NotKept => Then::Write { state: None, remove_tried: true, remove_unrun: false },
+            _ => Then::KeepTried,
+        },
+        Start::Good { stale } => Then::Write { state: None, remove_tried: stale, remove_unrun: came_up },
+        Start::Pending | Start::Neither => Then::Write { state: None, remove_tried: false, remove_unrun: false },
+    }
 }
 
 impl State {
@@ -104,9 +187,13 @@ impl State {
     /// The kernel before, still in the other slot, tried once again at
     /// the next start (`kernels back`, J102): an update's kernel that
     /// came up and was marked good, but is found wanting later.
-    pub fn back(&self) -> Result<State, BackRefused> {
+    /// `unrun`: the slot `\kernel\unrun` names, if any.
+    pub fn back(&self, unrun: Option<u8>) -> Result<State, BackRefused> {
         if self.trying == self.other() && self.left > 0 {
             return Err(BackRefused::AlreadyTrying);
+        }
+        if unrun == Some(self.other()) {
+            return Err(BackRefused::NeverRan);
         }
         Ok(self.tried())
     }
@@ -125,7 +212,8 @@ impl State {
             // gave up on it. Still pending (try= names it, tries left):
             // put up during this start, after the loader ran.
             Some(slot) if slot != running && self.trying != slot => Start::FellBack(slot),
-            Some(slot) => Start::Good { stale: slot == running },
+            Some(slot) if slot != running => Start::Pending,
+            Some(_) => Start::Good { stale: true },
             None => Start::Good { stale: false },
         }
     }

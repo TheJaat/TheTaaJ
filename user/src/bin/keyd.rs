@@ -71,6 +71,19 @@
 //! kernel - the TPM refuses, the passphrase unlocks the ring, and the copy
 //! is sealed again to the PCRs as they are. Users' rings are never kept
 //! by the TPM.
+//!
+//! **keyring.kernels** (j102-reseal-1, j102-kernel-1, J102): `kernels`
+//! keeps the copies in step with the A/B kernels. TpmNext seals a copy
+//! for an update's next start; KernelUp, at every start that came up,
+//! checks the slot `kernels good` names against PCR 9 - the command line
+//! and the EFI system partition are not trusted - then records that
+//! slot's kernel, seals the first copy to this start if it is not known
+//! to unseal, and lets go of the next start's copy, sealing nothing for
+//! the kernel named; KernelBack is TpmNext for the kernel before, only
+//! if it is the one recorded. The next start's copy goes only once the
+//! first is known to unseal (`keyring::next_forget`), and nothing that
+//! acts on the copies is done while the start's probe is pending
+//! (NOT_YET).
 
 #![no_std]
 #![no_main]
@@ -362,10 +375,26 @@ enum Next {
     /// A copy sealed for the next start, to this PCR 9.
     Sealed([u8; 32]),
     /// The next start's PCRs are this start's: `resealed` if the first
-    /// copy was sealed again (the ring unlocked), `let_go` if a copy for
-    /// another kernel's start was removed.
+    /// copy was sealed again (it was not known to unseal now), `let_go`
+    /// if a copy for another kernel's start was removed.
     Same { resealed: bool, let_go: bool },
 }
+
+/// What KernelUp did (j102-kernel-1, review).
+enum Up {
+    /// PCR 9 checked: `resealed`, `let_go` as Next::Same's.
+    Checked { resealed: bool, let_go: bool },
+    /// PCR 9 is zero: nothing could be checked, nothing done.
+    Unmeasured,
+}
+
+/// How long keyd's start may be still trying the TPM's copy before a
+/// request that depends on it is answered anyway (NOT_YET until then):
+/// with no TPM, tpmd never answers the probe.
+const PROBE_PATIENCE: u64 = 4 * TPM_WAIT;
+/// Status 14 (keyring version 11): keyd's start is still trying the TPM's
+/// copy - ask again.
+const NOT_YET: u8 = 14;
 
 /// Why the TPM's copy did not do what was asked (k182-3).
 enum TpmFailed {
@@ -376,6 +405,16 @@ enum TpmFailed {
     NoTpm,
     /// The TPM refused, or tpmd could not carry a command: why.
     Tpm(String),
+    /// keyd's start is still trying the TPM's copy (j102-kernel-1): to be
+    /// asked again - acting now could remove the copy about to unlock.
+    NotYet,
+    /// Refused, FORGED, with why (j102-kernel-1): a kernel that is not the
+    /// one running, or not the one recorded.
+    Refused(String),
+    /// The TPM could not be asked what was needed (j102-kernel-1: PCR 9
+    /// for KernelUp): REFUSED with why - not FORGED, which there says the
+    /// kernel is not the one running.
+    Unasked(String),
 }
 
 impl TpmFailed {
@@ -396,9 +435,17 @@ impl TpmFailed {
                 reply.push(REFUSED);
                 reply.extend_from_slice(b"no TPM answers");
             }
-            TpmFailed::Tpm(why) => {
+            TpmFailed::Tpm(why) | TpmFailed::Refused(why) => {
                 reply.push(status(Error::Forged));
                 reply.extend_from_slice(why.as_bytes());
+            }
+            TpmFailed::Unasked(why) => {
+                reply.push(REFUSED);
+                reply.extend_from_slice(why.as_bytes());
+            }
+            TpmFailed::NotYet => {
+                reply.push(NOT_YET);
+                reply.extend_from_slice(b"keyd is still trying the TPM's copy: ask again");
             }
         }
     }
@@ -409,6 +456,9 @@ impl TpmFailed {
             TpmFailed::Ring(error) => println!("[keyd] the TPM's copy ({when}): {}", error.describe()),
             TpmFailed::NoTpm => println!("[keyd] the TPM's copy ({when}): no TPM answers"),
             TpmFailed::Tpm(why) => println!("[keyd] the TPM would not unseal the ring's copy ({when}: {why}): the passphrase unlocks it"),
+            TpmFailed::NotYet => {}
+            TpmFailed::Refused(why) => println!("[keyd] refused ({when}): {why}"),
+            TpmFailed::Unasked(why) => println!("[keyd] the TPM could not be asked ({when}): {why}"),
         }
     }
 }
@@ -435,6 +485,15 @@ struct Keyd {
     sessions: Vec<Option<Session>>,
     /// What keyring.host's keys signed lately, for Fresh (keyhost-1).
     host_signed: keyring::HostSigned,
+    /// The TPM's first copy unsealed at this start, or was sealed to its
+    /// PCRs since (j102-kernel-1): only then may the copy for the next
+    /// start go while the ring is locked (keyring::next_forget).
+    first_unseals: bool,
+    /// Until this tick keyd's start is still trying the TPM's copy (the
+    /// probe not answered): 0 once it has been tried.
+    probing_until: u64,
+    /// A KernelUp checked while the ring was locked: done at the unlock.
+    pending_up: Option<(u8, [u8; 32])>,
 }
 
 impl Keyd {
@@ -733,10 +792,17 @@ impl Keyd {
         // keyring.kernels (j102-reseal-1): the TPM's copy sealed for an
         // update's kernel, and nothing else - no key, no state of the ring.
         if scope == Scope::Kernels
-            && !matches!(protocol::Request::decode(message), Some(protocol::Request::Ping(_) | protocol::Request::Version(_) | protocol::Request::TpmNext(_)))
+            && !matches!(protocol::Request::decode(message), Some(
+                    protocol::Request::Ping(_)
+                        | protocol::Request::Version(_)
+                        | protocol::Request::TpmNext(_)
+                        | protocol::Request::KernelUp(_)
+                        | protocol::Request::KernelBack(_)
+                        | protocol::Request::TpmForgetNext(_)
+                ))
         {
             reply.push(REFUSED);
-            reply.extend_from_slice(b"not a request on keyring.kernels: it seals the TPM's copy for a kernel put in place, alone");
+            reply.extend_from_slice(b"not a request on keyring.kernels: it keeps the TPM's copies in step with the kernels, alone");
             if let Some(channel) = key_channel {
                 let _ = taaj::close(channel);
             }
@@ -884,6 +950,7 @@ impl Keyd {
                             println!("[keyd] unlocked{}", if how == Unlocked::Made { ": a new ring made" } else { "" });
                             woken = true;
                             self.tpm_check_copy();
+                            self.finish_pending_up();
                         }
                         Err(error) => {
                             if error == Error::Forged {
@@ -932,6 +999,7 @@ impl Keyd {
             },
             Some(protocol::Request::TpmForget(_)) if admin => match self.ring.forget_tpm_copy(&mut self.disk) {
                 Ok(true) => {
+                    self.first_unseals = false;
                     println!("[keyd] the TPM's copy forgotten: the passphrase alone unlocks the ring");
                     reply.push(OK);
                 }
@@ -939,34 +1007,56 @@ impl Keyd {
                 Err(error) => reply.push(status(error)),
             },
             // j102-reseal-1 (J102): an update's kernel is in place.
-            Some(protocol::Request::TpmNext(protocol::TpmNext { kernel })) if admin || scope == Scope::Kernels => match self.tpm_next(kernel) {
-                Ok(Next::Sealed(pcr9)) => {
-                    println!("[keyd] the TPM's copy sealed again for this start, and for the next: PCR 9 will be {}", hex(&pcr9));
+            Some(protocol::Request::TpmNext(protocol::TpmNext { kernel })) if admin || scope == Scope::Kernels => {
+                let done = self.tpm_next(kernel);
+                Self::next_reply(done, reply);
+            }
+            // j102-kernel-1 (review): `kernels good`, once a start is up -
+            // checked against PCR 9 before anything is done.
+            Some(protocol::Request::KernelUp(protocol::KernelUp { slot, kernel })) if admin || scope == Scope::Kernels => match self.kernel_up(slot, kernel) {
+                Ok(Up::Checked { resealed, let_go }) => {
+                    Self::up_log(slot, resealed, let_go);
                     reply.push(OK);
-                    // j102-kernel-1: the PCR 9 sealed to, for `kernels`
-                    // to check against the bytes it put in place.
-                    reply.extend_from_slice(b"next");
-                    reply.extend_from_slice(&pcr9);
+                    reply.extend_from_slice(b"up");
                 }
-                Ok(Next::Same { resealed, let_go }) => {
-                    match (resealed, let_go) {
-                        (_, true) => println!("[keyd] the next start's PCRs are this start's: the copy sealed for another kernel's start let go"),
-                        (true, false) => println!("[keyd] the TPM's copy sealed again for this start; the next start's PCRs are this start's"),
-                        (false, false) => {}
-                    }
+                Ok(Up::Unmeasured) => {
                     reply.push(OK);
-                    reply.extend_from_slice(b"same");
+                    reply.extend_from_slice(b"unmeasured");
                 }
                 Err(failed) => {
-                    failed.log("for the next start");
+                    failed.log("at the kernel's start");
+                    failed.reply(reply);
+                }
+            },
+            // `kernels back`: TpmNext for the kernel before, if it is the
+            // one recorded when it came up.
+            Some(protocol::Request::KernelBack(protocol::KernelBack { slot, kernel })) if admin || scope == Scope::Kernels => {
+                let done = self.kernel_back(slot, kernel);
+                Self::next_reply(done, reply);
+            }
+            // A copy for the next start that `kernels` did not use.
+            Some(protocol::Request::TpmForgetNext(_)) if admin || scope == Scope::Kernels => match self.drop_next() {
+                Ok((resealed, let_go)) => {
+                    if let_go {
+                        println!(
+                            "[keyd] the copy for the next start let go, unused{}",
+                            if resealed { "; the TPM's copy sealed again for this start" } else { "" }
+                        );
+                    }
+                    reply.push(OK);
+                }
+                Err(failed) => {
+                    failed.log("letting go of the next start's copy");
                     failed.reply(reply);
                 }
             },
             Some(protocol::Request::TpmUnlock(_)) if admin => match self.tpm_unlock() {
-                Ok(_) => {
+                Ok(by_next) => {
                     println!("[keyd] unlocked by the TPM");
+                    self.first_unseals = !by_next;
                     reply.push(OK);
                     woken = true;
+                    self.finish_pending_up();
                 }
                 Err(failed) => {
                     failed.log("asked");
@@ -1059,14 +1149,16 @@ impl Keyd {
     /// next start will have (`tpm2::next_kernel_pcr`): PCRs 0 and 7 as
     /// now, PCR 9 the new kernel's measurement: Sealed, with that PCR 9.
     /// Same if those PCRs are this start's (PCR 9 not measured, or
-    /// `kernel` is the kernel running): an older next start's copy is
-    /// let go - j102-kernel-1: `kernels good` asks so at a start that fell
-    /// back from a kernel that never came up, so that kernel no longer
-    /// unlocks the ring. Letting go needs no key, so that is done while
-    /// the ring is locked too; sealing is not. Only where a copy is kept
-    /// (NO_SUCH otherwise): sealing to the TPM is the user's choice.
+    /// `kernel` is the kernel running): the first copy is enough, and an
+    /// older next start's copy goes - after the first is sealed again if
+    /// it is not known to unseal (review: never the other way round).
+    /// Only where a copy is kept (NO_SUCH otherwise): sealing to the TPM
+    /// is the user's choice. NOT_YET while the start's probe is pending.
     fn tpm_next(&mut self, kernel: &[u8]) -> Result<Next, TpmFailed> {
         let kernel = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
         // No copy kept: nothing to say, locked or not (`kernels` then
         // says nothing either).
         if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
@@ -1076,11 +1168,7 @@ impl Keyd {
         let mut next = now.clone();
         next[2] = tpm2::next_kernel_pcr(&now[2], &kernel);
         if next == now {
-            let let_go = self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
-            let resealed = self.ring.is_unlocked();
-            if resealed {
-                self.tpm_seal()?;
-            }
+            let (resealed, let_go) = self.drop_next()?;
             return Ok(Next::Same { resealed, let_go });
         }
         if !self.ring.is_unlocked() {
@@ -1093,6 +1181,181 @@ impl Keyd {
         Ok(Next::Sealed(next[2]))
     }
 
+    /// TpmNext's and KernelBack's answer, and keyd's line.
+    fn next_reply(done: Result<Next, TpmFailed>, reply: &mut Vec<u8>) {
+        match done {
+            Ok(Next::Sealed(pcr9)) => {
+                println!("[keyd] the TPM's copy sealed again for this start, and for the next: PCR 9 will be {}", hex(&pcr9));
+                reply.push(OK);
+                // j102-kernel-1: the PCR 9 sealed to, for `kernels` to
+                // check against the bytes it put in place.
+                reply.extend_from_slice(b"next");
+                reply.extend_from_slice(&pcr9);
+            }
+            Ok(Next::Same { resealed, let_go }) => {
+                if resealed {
+                    println!("[keyd] the TPM's copy sealed again for this start; the next start's PCRs are this start's");
+                }
+                if let_go {
+                    println!("[keyd] the next start's PCRs are this start's: the copy sealed for another kernel's start let go");
+                }
+                reply.push(OK);
+                reply.extend_from_slice(b"same");
+            }
+            Err(failed) => {
+                failed.log("for the next start");
+                failed.reply(reply);
+            }
+        }
+    }
+
+    /// Whether keyd's start is still trying the TPM's copy (the probe not
+    /// answered, and not given up on).
+    fn probing(&self) -> bool {
+        self.probing_until != 0 && taaj::ticks() < self.probing_until
+    }
+
+    /// The copy for the next start removed (j102-kernel-1, review): only
+    /// once the first copy is known to unseal now - sealed again first if
+    /// it is not and the ring is unlocked (keyring::next_forget); LOCKED
+    /// if neither. Whether the first was sealed again, and whether a copy
+    /// went. NO_SUCH where no TPM copy is kept: nothing is sealed then.
+    fn drop_next(&mut self) -> Result<(bool, bool), TpmFailed> {
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        let resealed = match keyring::next_forget(self.first_unseals, self.ring.is_unlocked()) {
+            keyring::NextForget::Wait => return Err(TpmFailed::Ring(Error::Locked)),
+            keyring::NextForget::SealFirst => {
+                self.tpm_seal()?;
+                true
+            }
+            keyring::NextForget::Now => false,
+        };
+        let let_go = self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
+        Ok((resealed, let_go))
+    }
+
+    /// KernelUp (j102-kernel-1, review): `kernels good` says the start's
+    /// kernel, slot `slot`, whose file's SHA-256 is `kernel`, came up.
+    /// Neither the slot (the command line) nor the file (the EFI system
+    /// partition) is trusted: PCR 9 must be what the loader measured for
+    /// that file, else nothing is done. Then the slot is recorded (what
+    /// KernelBack is checked against), the first copy sealed to this
+    /// start if it is not known to unseal - an update's kernel that came
+    /// up by the next start's copy: the kernel before no longer unseals -
+    /// and the next start's copy goes: a try that never came up no longer
+    /// unlocks. No copy is ever sealed for `kernel`. Locked: done at the
+    /// unlock (`pending_up`), LOCKED answered - unless the first copy is
+    /// known to unseal, when the next start's copy goes at once.
+    fn kernel_up(&mut self, slot: u8, kernel: &[u8]) -> Result<Up, TpmFailed> {
+        let kernel = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if !matches!(slot, b'a' | b'b') {
+            return Err(TpmFailed::Ring(Error::BadName));
+        }
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
+        // No copy kept: nothing to let go of, and the TPM is not asked -
+        // keyd answers nothing else while it waits for one, and on a
+        // machine without a TPM that is TPM_WAIT at every start. The
+        // record waits for a start with a copy (`back` is refused until
+        // then, the safe way).
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        let pcr9 = match self.tpm().and_then(|mut tpm| tpm.pcr_read(&[9]).map_err(TpmFailed::of)) {
+            Ok(values) => values.first().copied().ok_or(TpmFailed::Unasked(String::from("PCR 9 not read")))?,
+            Err(TpmFailed::Tpm(why)) => return Err(TpmFailed::Unasked(why)),
+            Err(failed) => return Err(failed),
+        };
+        match tpm2::running_kernel(&pcr9, &kernel) {
+            tpm2::Running::Is => {}
+            tpm2::Running::Unmeasured => return Ok(Up::Unmeasured),
+            tpm2::Running::IsNot => {
+                return Err(TpmFailed::Refused(alloc::format!(
+                    "kernel {}'s file is not the kernel running: PCR 9 is {}, that file would give {}",
+                    (slot - b'a' + b'A') as char,
+                    hex(&pcr9),
+                    hex(&tpm2::loader_pcr9(&kernel))
+                )))
+            }
+        }
+        if !self.ring.is_unlocked() {
+            self.pending_up = Some((slot, kernel));
+            return match keyring::next_forget(self.first_unseals, false) {
+                keyring::NextForget::Now => {
+                    let let_go = self.ring.forget_tpm_next(&mut self.disk).map_err(TpmFailed::Ring)?;
+                    Ok(Up::Checked { resealed: false, let_go })
+                }
+                _ => Err(TpmFailed::Ring(Error::Locked)),
+            };
+        }
+        self.pending_up = None;
+        // The copies first: what keeps a failed try from unlocking. A
+        // record not written leaves `back` refused, the safe way.
+        let dropped = self.drop_next();
+        if let Err(error) = self.ring.record_kernel::<Chosen>(slot, &kernel, &mut self.disk, &mut TaajRandom) {
+            println!("[keyd] kernel {}'s start not recorded: {}", (slot - b'a' + b'A') as char, error.describe());
+        }
+        // FORGED is KernelUp's answer for a kernel not running alone: a
+        // TPM that would not seal is told as one not asked.
+        dropped.map(|(resealed, let_go)| Up::Checked { resealed, let_go }).map_err(|failed| match failed {
+            TpmFailed::Tpm(why) => TpmFailed::Unasked(why),
+            failed => failed,
+        })
+    }
+
+    /// KernelUp's lines.
+    fn up_log(slot: u8, resealed: bool, let_go: bool) {
+        let name = (slot - b'a' + b'A') as char;
+        if resealed {
+            println!("[keyd] kernel {name} came up (PCR 9 checked): the TPM's copy sealed again for this start - the kernel before no longer unseals it");
+        }
+        if let_go {
+            println!("[keyd] kernel {name} came up (PCR 9 checked): the copy sealed for another kernel's start let go");
+        }
+    }
+
+    /// A KernelUp the ring was locked for, done once it is unlocked.
+    fn finish_pending_up(&mut self) {
+        if !self.ring.is_unlocked() {
+            return;
+        }
+        let Some((slot, kernel)) = self.pending_up.take() else { return };
+        match self.kernel_up(slot, &kernel) {
+            Ok(Up::Checked { resealed, let_go }) => Self::up_log(slot, resealed, let_go),
+            Ok(Up::Unmeasured) => {}
+            Err(failed) => failed.log("at the kernel's start, once unlocked"),
+        }
+    }
+
+    /// KernelBack (j102-kernel-1, review): `kernels back` - TpmNext for the
+    /// kernel before, slot `slot`, SHA-256 `kernel`, only if that is the
+    /// file recorded for the slot when a start of it last came up: the
+    /// EFI system partition is not authenticated, and its file could be
+    /// any kernel by now.
+    fn kernel_back(&mut self, slot: u8, kernel: &[u8]) -> Result<Next, TpmFailed> {
+        let hash = <[u8; 32]>::try_from(kernel).map_err(|_| TpmFailed::Ring(Error::Length))?;
+        if self.probing() {
+            return Err(TpmFailed::NotYet);
+        }
+        if self.ring.tpm_copy(&mut self.disk).map_err(TpmFailed::Ring)?.is_none() {
+            return Err(TpmFailed::Ring(Error::NoSuch));
+        }
+        let name = (slot.wrapping_sub(b'a').wrapping_add(b'A')) as char;
+        match self.ring.kernel_recorded::<Chosen>(slot, &mut self.disk) {
+            Ok(Some(recorded)) if recorded == hash => {}
+            Ok(Some(_)) => return Err(TpmFailed::Refused(alloc::format!("kernel {name}'s file is not the one recorded when it last came up: it changed since"))),
+            Ok(None) | Err(Error::Damaged) => return Err(TpmFailed::Refused(alloc::format!("no start of kernel {name} is recorded as having come up"))),
+            Err(error) => return Err(TpmFailed::Ring(error)),
+        }
+        self.tpm_next(kernel)
+    }
+
     /// The unlocked system ring's master key kept by the TPM: a new random
     /// key sealed to TPM_PCRS as they are, the master key wrapped under it.
     fn tpm_seal(&mut self) -> Result<(), TpmFailed> {
@@ -1102,7 +1365,10 @@ impl Keyd {
         let mut tpm = self.tpm()?;
         let key = keyring::make_for(Kind::Seal, &mut TaajRandom).map_err(TpmFailed::Ring)?;
         let sealed = tpm.seal(key.bytes(), &TPM_PCRS).map_err(TpmFailed::of)?;
-        self.ring.keep_tpm_copy::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)
+        self.ring.keep_tpm_copy::<Chosen>(&key, &sealed.to_bytes(), &mut self.disk, &mut TaajRandom).map_err(TpmFailed::Ring)?;
+        // Sealed to the PCRs as they are: it unseals at this start.
+        self.first_unseals = true;
+        Ok(())
     }
 
     /// After a passphrase unlock of the system ring: if there is a TPM
@@ -1117,7 +1383,10 @@ impl Keyd {
                 let key = if bytes.len() == 32 { Secret::of(&bytes) } else { None };
                 crypto::ct::wipe(&mut bytes);
                 match key.map(|key| self.ring.tpm_copy_matches::<Chosen>(&key, &copy, &mut self.disk)) {
-                    Some(Ok(true)) => return,
+                    Some(Ok(true)) => {
+                        self.first_unseals = true;
+                        return;
+                    }
                     _ => "it is not this ring's",
                 }
             }
@@ -1125,6 +1394,8 @@ impl Keyd {
             Err(TpmFailed::NoTpm) => return,
             Err(TpmFailed::Tpm(_)) => "the TPM would not unseal it: the PCRs changed",
             Err(TpmFailed::Ring(_)) => "it is damaged",
+            // Not made by unsealing.
+            Err(TpmFailed::NotYet | TpmFailed::Refused(_) | TpmFailed::Unasked(_)) => return,
         };
         match self.tpm_seal() {
             Ok(()) => println!("[keyd] the TPM's copy sealed again ({why}), to PCRs 0, 7, 9 as they are now"),
@@ -1600,6 +1871,9 @@ fn main() -> i64 {
         users: Vec::with_capacity(USERS_MAX),
         sessions: Vec::with_capacity(SESSIONS_MAX),
         host_signed: keyring::HostSigned::new(HOST_KEEP),
+        first_unseals: false,
+        probing_until: 0,
+        pending_up: None,
     };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
@@ -1638,6 +1912,9 @@ fn main() -> i64 {
         (Some(tpm), Ok(Some(_)) | Err(_)) => taaj::channel_create().ok().and_then(|(answer, theirs)| {
             if taaj::send(tpm, &TPM_PROBE_COMMAND, &[theirs]).is_ok() {
                 keyd.bind(answer, TPM_PROBE);
+                // j102-kernel-1: until it is answered, requests that act
+                // on the TPM's copies are answered NOT_YET.
+                keyd.probing_until = taaj::ticks() + PROBE_PATIENCE;
                 Some(answer)
             } else {
                 let _ = taaj::close(theirs);
@@ -1676,6 +1953,7 @@ fn main() -> i64 {
                     match keyd.tpm_unlock() {
                         Ok(false) => {
                             println!("[keyd] unlocked by the TPM (PCRs 0, 7, 9 as when it was sealed)");
+                            keyd.first_unseals = true;
                             keyd.wake();
                         }
                         Ok(true) => {
@@ -1685,6 +1963,9 @@ fn main() -> i64 {
                         Err(failed) => failed.log("at the start"),
                     }
                 }
+                // Tried: what waited on it may act now.
+                keyd.probing_until = 0;
+                keyd.finish_pending_up();
                 continue;
             }
             let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;

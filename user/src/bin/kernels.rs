@@ -22,11 +22,14 @@
 //! value is refused, as `--sealed` refuses a copy that could not be
 //! sealed (an unattended update must not wait for a passphrase); only
 //! then are `\kernel\tried` and boot.state written, the switch. A
-//! refusal leaves boot.state trying nothing: the good kernel boots.
-//! `\kernel\tried` names the slot put up until a start of it comes up
-//! (taajfs::boot_state): a start the loader fell back in, which
-//! boot.state cannot tell, has the TPM copy sealed for the failed kernel
-//! let go.
+//! refusal leaves boot.state trying nothing, and has keyd let go of a
+//! copy it sealed. `\kernel\tried` names the slot put up until a start
+//! of it comes up, `\kernel\unrun` a slot whose kernel never came up
+//! (taajfs::boot_state). Nothing on the partition is trusted (review):
+//! `kernels good` has keyd check the slot's file against PCR 9 before
+//! anything is done (KernelUp), and keyd never seals a copy at it;
+//! `kernels back` seals only for the bytes keyd recorded when that slot
+//! came up (KernelBack).
 //!
 //! A is `\kernel\kernel.elf`, B `\kernel\kernel-b.elf`; which boots is
 //! in `\kernel\boot.state` - 32 bytes of text, "good=a try=b left=1",
@@ -37,9 +40,9 @@
 //! that does not come up costs one failed start, and nothing more.
 //!
 //! "Came up" is init's to say: once it has started the shell, it starts
-//! this program with `good` and the slot the loader named on the
-//! command line ("slot=b"). Not in a recovery start: that is not the
-//! system working.
+//! this program with `good` and the slot the loader named, the command
+//! line's last word ("slot=b"). Not in a recovery start: that is not
+//! the system working.
 //!
 //! The partition is written through the system disk's channel
 //! ("boot.disk"), as a stretch of sectors (`taaj::disk::Region`): fs
@@ -59,7 +62,8 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-use taajfs::boot_state::{self, slot_path, Start, State, STATE, STATE_SIZE, TRIED};
+use taaj::keyring::{KeyError, Keyring, NextStart, FORGED, LOCKED, NOT_YET, NO_SUCH};
+use taajfs::boot_state::{self, slot_path, BackRefused, Said, Start, State, Then, STATE, STATE_SIZE, TRIED, UNRUN};
 
 fn slot_name(slot: u8) -> char {
     (slot - b'a' + b'A') as char
@@ -142,16 +146,16 @@ fn measure(esp: &mut Esp, path: &str) -> Result<[u8; 32], String> {
     Ok(hash.finish())
 }
 
-/// `\kernel\tried`: the slot put up to be tried, if any.
-fn read_tried(esp: &mut Esp) -> Option<u8> {
+/// `\kernel\tried` or `\kernel\unrun`: the slot it names, if any.
+fn read_slot_file(esp: &mut Esp, path: &str) -> Option<u8> {
     let mut text = [0u8; 4];
-    let n = esp.read(TRIED, 0, &mut text).ok()?;
+    let n = esp.read(path, 0, &mut text).ok()?;
     boot_state::parse_tried(&text[..n])
 }
 
-fn write_tried(esp: &mut Esp, slot: u8) -> Result<(), String> {
-    let _ = esp.remove(TRIED);
-    esp.write(TRIED, 0, &boot_state::tried_text(slot)).map_err(|e| format!("writing \\kernel\\tried: {e}"))?;
+fn write_slot_file(esp: &mut Esp, path: &str, slot: u8) -> Result<(), String> {
+    let _ = esp.remove(path);
+    esp.write(path, 0, &boot_state::tried_text(slot)).map_err(|e| format!("writing \\{}: {e}", path.replace('/', "\\")))?;
     Ok(())
 }
 
@@ -159,35 +163,57 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// How long `kernels` asks keyd again while keyd's start is still trying
+/// the TPM's copy (NOT_YET): half a second at a time, up to 40 seconds -
+/// longer than keyd's own patience with the probe.
+const NOT_YET_TRIES: u32 = 80;
+
+/// `ask` put to keyd on keyring.kernels, asked again while keyd answers
+/// NOT_YET (review: `kernels good` runs at "up", which can come before
+/// keyd's start has tried the TPM's copy). None without keyring.kernels.
+fn keyd<T>(ask: impl Fn(&Keyring) -> Result<T, KeyError>) -> Option<Result<T, KeyError>> {
+    let keyring = Keyring::kernels()?;
+    let mut tries = 0;
+    loop {
+        match ask(&keyring) {
+            Err(KeyError::Refused(NOT_YET, _)) if tries < NOT_YET_TRIES => {
+                tries += 1;
+                taaj::sleep(abi::TICKS_PER_SECOND / 2);
+            }
+            done => return Some(done),
+        }
+    }
+}
+
 /// What keyd did with the keyring's TPM copy for a kernel put up.
 enum Sealed {
     /// A copy for the next start, sealed to this PCR 9.
     For([u8; 32]),
-    /// The next start's PCRs are this start's (PCR 9 not measured).
+    /// The next start's PCRs are this start's (PCR 9 not measured): no
+    /// copy of its own was sealed.
     Same,
     /// No TPM copy is kept: nothing to seal, nothing to say.
     NotKept,
     /// The ring is locked.
     Locked,
+    /// keyd refused the kernel (KernelBack: not the one recorded when it
+    /// came up): why.
+    Refused(String),
     /// No keyd, no TPM, or another failure: why.
     Failed(String),
 }
 
-/// The keyring's TPM copy sealed for the kernel measured `kernel`
-/// (j102-reseal-1, J102): keyd (keyring.kernels' TpmNext) seals it again
-/// to the PCRs as they are, and a second copy to those the new kernel's
-/// first start will have - its PCR 9 is the new kernel's measurement -
-/// so that start unlocks the ring without the passphrase, and a start
-/// that falls back to this kernel does too.
-fn seal_for(kernel: &[u8; 32]) -> Sealed {
-    use taaj::keyring::{KeyError, Keyring, NextStart, LOCKED, NO_SUCH};
-    let Some(keyring) = Keyring::kernels() else { return Sealed::Failed(String::from("not allowed keyring.kernels")) };
-    match keyring.tpm_next(kernel) {
-        Ok(NextStart::Sealed(pcr9)) => Sealed::For(pcr9),
-        Ok(NextStart::Same) => Sealed::Same,
-        Err(KeyError::Refused(NO_SUCH, _)) => Sealed::NotKept,
-        Err(KeyError::Refused(LOCKED, _)) => Sealed::Locked,
-        Err(error) => Sealed::Failed(String::from(error.describe())),
+/// keyd's answer to TpmNext or KernelBack. `forged_refuses`: KernelBack's
+/// FORGED is a refusal of the kernel; TpmNext's is the TPM's failure.
+fn sealed(answer: Option<Result<NextStart, KeyError>>, forged_refuses: bool) -> Sealed {
+    match answer {
+        None => Sealed::Failed(String::from("not allowed keyring.kernels")),
+        Some(Ok(NextStart::Sealed(pcr9))) => Sealed::For(pcr9),
+        Some(Ok(NextStart::Same)) => Sealed::Same,
+        Some(Err(KeyError::Refused(NO_SUCH, _))) => Sealed::NotKept,
+        Some(Err(KeyError::Refused(LOCKED, _))) => Sealed::Locked,
+        Some(Err(error @ KeyError::Refused(FORGED, _))) if forged_refuses => Sealed::Refused(String::from(error.describe())),
+        Some(Err(error)) => Sealed::Failed(String::from(error.describe())),
     }
 }
 
@@ -195,8 +221,9 @@ fn seal_for(kernel: &[u8; 32]) -> Sealed {
 /// (j102-kernel-1), and the line to say if so. A copy sealed to a PCR 9
 /// that is not the one computed here from the partition's bytes is
 /// refused always: its first start would ask for the passphrase, and the
-/// copy names a kernel that is not the one in place. A copy not sealed
-/// at all is refused with `--sealed`, said without.
+/// copy names a kernel that is not the one in place; so is a kernel keyd
+/// refused. No copy sealed for the next start - not sealed at all, or
+/// "same" (review) - is refused with `--sealed`, said without.
 fn judge(sealed: &Sealed, kernel: &[u8; 32], sealed_only: bool) -> Result<Option<String>, String> {
     let unsealed = |why: &str| {
         if sealed_only {
@@ -215,18 +242,44 @@ fn judge(sealed: &Sealed, kernel: &[u8; 32], sealed_only: bool) -> Result<Option
             "kernels: the keyring's TPM copy sealed for it too (PCR 9 {}, as computed here from the bytes on the EFI system partition): its first start unlocks the ring without the passphrase",
             hex(pcr9)
         ))),
-        Sealed::Same => Ok(Some(String::from("kernels: the keyring's TPM copy unlocks its first start as it is (this start's PCR 9 is not measured)"))),
+        Sealed::Same if sealed_only => Err(String::from(
+            "keyd sealed no copy for the next start (this start's PCR 9 is not measured, or the kernel is the one running): with --sealed it is not put up to be tried (the good kernel stays)",
+        )),
+        Sealed::Same => Ok(Some(String::from("kernels: keyd sealed no copy for the next start (this start's PCR 9 is not measured, or the kernel is the one running): the first copy is all there is"))),
         Sealed::NotKept => Ok(None),
         Sealed::Locked => unsealed("the keyring is locked"),
+        Sealed::Refused(why) => Err(format!("keyd refused it: {why} - not put up to be tried (the good kernel stays)")),
         Sealed::Failed(why) => unsealed(why),
     }
+}
+
+/// A copy keyd sealed for the next start, and not used (review): a refusal
+/// after the seal, or boot.state not written. Removed, or said.
+fn forget_next() {
+    match keyd(|keyring| keyring.tpm_forget_next()) {
+        Some(Ok(())) | Some(Err(KeyError::Refused(NO_SUCH, _))) => {}
+        Some(Err(error)) => eprintln!(
+            "kernels: the copy keyd sealed for the next start was not let go ({}): keyd lets it go at the next start that comes up",
+            error.describe()
+        ),
+        None => eprintln!("kernels: the copy keyd sealed for the next start was not let go (not allowed keyring.kernels)"),
+    }
+}
+
+/// How a kernel is put up: a new one (`kernels try`), or the kernel
+/// before (`kernels back`), which keyd checks against its record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    Try,
+    Back,
 }
 
 /// The slot `other`, its file in place, measured from the partition and
 /// the keyring sealed for it; then put up to be tried at the next start:
 /// `\kernel\tried`, then boot.state `next`. A refusal flushes what was
-/// written and leaves boot.state as it is. The line keyd's answer gave.
-fn put_up(mut esp: Esp, other: u8, next: State, wanted: Option<&[u8; 32]>, sealed_only: bool) -> Result<Option<String>, String> {
+/// written and leaves boot.state as it is, and a copy keyd sealed for it
+/// is let go. The line keyd's answer gave.
+fn put_up(mut esp: Esp, other: u8, next: State, wanted: Option<&[u8; 32]>, sealed_only: bool, how: How) -> Result<Option<String>, String> {
     let measured = match measure(&mut esp, slot_path(other)) {
         Ok(measured) => measured,
         Err(why) => {
@@ -243,16 +296,29 @@ fn put_up(mut esp: Esp, other: u8, next: State, wanted: Option<&[u8; 32]>, seale
             hex(wanted)
         ));
     }
-    let said = match judge(&seal_for(&measured), &measured, sealed_only) {
+    let sealed = match how {
+        How::Try => sealed(keyd(|keyring| keyring.tpm_next(&measured)), false),
+        How::Back => sealed(keyd(|keyring| keyring.kernel_back(other, &measured)), true),
+    };
+    let made_next = matches!(sealed, Sealed::For(_));
+    let said = match judge(&sealed, &measured, sealed_only) {
         Ok(said) => said,
         Err(why) => {
+            if made_next {
+                forget_next();
+            }
             finish(esp)?;
             return Err(why);
         }
     };
-    write_tried(&mut esp, other)?;
-    write_state(&mut esp, next)?;
-    finish(esp)?;
+    let written = write_slot_file(&mut esp, TRIED, other).and_then(|()| write_state(&mut esp, next));
+    let flushed = finish(esp);
+    if let Err(why) = written.and(flushed) {
+        if made_next {
+            forget_next();
+        }
+        return Err(why);
+    }
     Ok(said)
 }
 
@@ -279,6 +345,10 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     if state.trying == other {
         write_state(&mut esp, state.untried())?;
     }
+    // From here the slot holds no kernel that came up (review): `kernels
+    // back` refuses it until a start of it comes up, whatever happens to
+    // this try.
+    write_slot_file(&mut esp, UNRUN, other)?;
     let _ = esp.remove(slot_path(other));
     // Written to a new file first, then put in the slot's place: a
     // partition that fills up, or a disk that fails, leaves the good
@@ -307,7 +377,7 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
     // On the disk before it is read back (j102-kernel-1): the bytes
     // measured are the partition's, not this program's cache of them.
     finish(esp)?;
-    let said = put_up(crate::esp()?, other, State { good: state.good, trying: other, left: 1 }, Some(&wanted), sealed_only)?;
+    let said = put_up(crate::esp()?, other, State { good: state.good, trying: other, left: 1 }, Some(&wanted), sealed_only, How::Try)?;
     println!(
         "kernels: kernel {} is now {file} ({} KiB, {}): the next start tries it once, and kernel {} comes back if it does not come up",
         slot_name(other),
@@ -324,18 +394,28 @@ fn try_kernel(file: &str, sealed_only: bool) -> Result<(), String> {
 /// `kernels back` (J102, j102-kernel-1): the kernel before - an update's
 /// kernel came up and was marked good, and the one it replaced is still
 /// in the other slot - tried once again at the next start, the keyring's
-/// TPM copy sealed for it as for a new one. Marked good when it comes up;
-/// if it does not, the good one comes back, as for any try.
+/// TPM copy sealed for it as for a new one, but only if keyd recorded
+/// those very bytes when a start of that slot came up (review: the EFI
+/// system partition is not authenticated), and never a kernel that did
+/// not come up (`\kernel\unrun`). Marked good when it comes up; if it
+/// does not, the good one comes back, as for any try.
 fn back(sealed_only: bool) -> Result<(), String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
     let other = state.other();
-    let next = state.back().map_err(|_| format!("kernel {} is being tried at the next start already", slot_name(other)))?;
+    let next = state.back(read_slot_file(&mut esp, UNRUN)).map_err(|refused| match refused {
+        BackRefused::AlreadyTrying => format!("kernel {} is being tried at the next start already", slot_name(other)),
+        BackRefused::NeverRan => format!(
+            "kernel {} never came up (a try of it failed, or was refused): it is not the kernel before kernel {} - there is none to go back to",
+            slot_name(other),
+            slot_name(state.good)
+        ),
+    })?;
     let size = esp
         .find(slot_path(other))
         .map_err(|_| format!("kernel {}: none - there is no kernel before kernel {} to go back to", slot_name(other), slot_name(state.good)))?
         .size;
-    let said = put_up(esp, other, next, None, sealed_only)?;
+    let said = put_up(esp, other, next, None, sealed_only, How::Back)?;
     println!(
         "kernels: kernel {} ({} KiB), the kernel before kernel {}, is tried again at the next start, and kernel {} comes back if it does not come up",
         slot_name(other),
@@ -349,57 +429,94 @@ fn back(sealed_only: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// A start that fell back from kernel `tried` (j102-kernel-1): the
-/// keyring's copy sealed for its start is let go - keyd is told the next
-/// start is this kernel's (`running`, its measurement), and a copy for
-/// another kernel's start then goes. A kernel that never came up no
-/// longer unlocks the ring.
-fn let_go(tried: u8, running: &[u8; 32]) {
-    use taaj::keyring::{KeyError, Keyring, NextStart, NO_SUCH};
-    let Some(keyring) = Keyring::kernels() else { return };
-    match keyring.tpm_next(running) {
-        Ok(NextStart::Same) => println!("[kernels] the keyring keeps no TPM copy for kernel {}'s start: it does not unlock the ring", slot_name(tried)),
-        Ok(NextStart::Sealed(_)) => println!(
-            "[kernels] the keyring's TPM copy for kernel {}'s start replaced by one for this kernel's measurement (this start's PCR 9 is not the loader's for it)",
-            slot_name(tried)
-        ),
-        Err(KeyError::Refused(NO_SUCH, _)) => {}
-        Err(error) => println!("[kernels] the keyring's TPM copy for kernel {}'s start was not let go ({})", slot_name(tried), error.describe()),
+/// keyd's KernelUp for slot `slot`, its file measured `running` (review):
+/// what keyd said, and why if it failed.
+fn kernel_up(slot: u8, running: &[u8; 32]) -> (Said, String) {
+    match keyd(|keyring| keyring.kernel_up(slot, running)) {
+        None => (Said::Failed, String::from("not allowed keyring.kernels")),
+        Some(Ok(_)) => (Said::Done, String::new()),
+        Some(Err(KeyError::Refused(NO_SUCH, _))) => (Said::NotKept, String::new()),
+        Some(Err(KeyError::Refused(LOCKED, _))) => (Said::Locked, String::new()),
+        Some(Err(error @ KeyError::Refused(FORGED, _))) => (Said::NotRunning, String::from(error.describe())),
+        Some(Err(error)) => (Said::Failed, String::from(error.describe())),
     }
 }
 
+/// `kernels good SLOT`, init's at "up" (K132). keyd checks the slot's file
+/// against PCR 9 first (review: the command line's slot and the EFI
+/// system partition are not trusted), and nothing changes if it is not
+/// the kernel running. A try that came up becomes good; a try the loader
+/// gave up on (j102-kernel-1: `\kernel\tried` naming it) has its copy let
+/// go by keyd, and `tried` goes only once keyd says so; a kernel booted by
+/// name, or a try put up during this start, changes nothing.
 fn mark_good(slot: u8) -> Result<(), String> {
     let mut esp = esp()?;
     let state = read_state(&mut esp)?;
-    let tried = read_tried(&mut esp);
-    match state.at_start(slot, tried) {
-        Start::CameUp(next) => {
-            write_state(&mut esp, next)?;
-            let _ = esp.remove(TRIED);
-            finish(esp)?;
-            println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot));
+    let tried = read_slot_file(&mut esp, TRIED);
+    let unrun = read_slot_file(&mut esp, UNRUN);
+    let start = state.at_start(slot, tried);
+    match start {
+        // Booted by its file name from the menu: not a try, and keyd is
+        // not told (review: no A/B action).
+        Start::Neither => {
+            println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot));
+            return Ok(());
         }
-        Start::FellBack(failed) => {
-            let running = measure(&mut esp, slot_path(slot));
-            let _ = esp.remove(TRIED);
-            finish(esp)?;
-            println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
-            match running {
-                Ok(running) => let_go(failed, &running),
-                Err(why) => println!("[kernels] the keyring's TPM copy for kernel {}'s start was not let go: {why}", slot_name(failed)),
-            }
+        Start::Pending => {
+            println!("[kernels] kernel {}: good (kernel {} is put up to be tried at the next start)", slot_name(slot), slot_name(state.other()));
+            return Ok(());
         }
-        Start::Good { stale } => {
-            if stale {
-                let _ = esp.remove(TRIED);
-                finish(esp)?;
-            }
-            println!("[kernels] kernel {}: good", slot_name(slot));
-        }
-        // Booted by its file name from the menu: not a try.
-        Start::Neither => println!("[kernels] kernel {} is neither the good one nor being tried: nothing changed", slot_name(slot)),
+        _ => {}
     }
-    Ok(())
+    let running = measure(&mut esp, slot_path(slot)).map_err(|why| format!("kernel {}: {why} - nothing changed", slot_name(slot)))?;
+    let (said, why) = kernel_up(slot, &running);
+    match boot_state::after_keyd(start, slot, unrun, said) {
+        Then::Refuse => Err(format!("the slot on the command line, {}, is not the kernel running - nothing changed ({why})", slot_name(slot))),
+        Then::KeepTried => {
+            let failed = match start {
+                Start::FellBack(failed) => failed,
+                _ => state.other(),
+            };
+            println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
+            if said == Said::Locked {
+                println!("[kernels] the keyring is locked: keyd lets go of the TPM copy for kernel {}'s start once it is unlocked; \\kernel\\tried is kept until it has", slot_name(failed));
+                Ok(())
+            } else {
+                Err(format!(
+                    "the keyring's TPM copy for kernel {}'s start was not let go ({why}): \\kernel\\tried is kept, and the next start asks again",
+                    slot_name(failed)
+                ))
+            }
+        }
+        Then::Write { state: next, remove_tried, remove_unrun } => {
+            if let Some(next) = next {
+                write_state(&mut esp, next)?;
+            }
+            if remove_tried {
+                let _ = esp.remove(TRIED);
+            }
+            if remove_unrun {
+                let _ = esp.remove(UNRUN);
+            }
+            finish(esp)?;
+            match start {
+                Start::CameUp(_) => println!("[kernels] kernel {} came up: it is the good one now", slot_name(slot)),
+                Start::FellBack(failed) => {
+                    println!("[kernels] kernel {} was tried and did not come up: kernel {} stays the good one", slot_name(failed), slot_name(slot));
+                    if said == Said::Done {
+                        println!("[kernels] no TPM copy for kernel {}'s start is left: it does not unlock the ring", slot_name(failed));
+                    }
+                }
+                _ => println!("[kernels] kernel {}: good", slot_name(slot)),
+            }
+            match said {
+                Said::Locked => println!("[kernels] the keyring is locked: keyd brings its TPM copies in step with kernel {} once it is unlocked", slot_name(slot)),
+                Said::Failed => println!("[kernels] the keyring's TPM copies were not brought in step with kernel {} ({why})", slot_name(slot)),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
 }
 
 fn main() -> i64 {

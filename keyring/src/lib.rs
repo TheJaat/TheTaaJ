@@ -564,7 +564,55 @@ pub const TPM_FILE: &str = "var/keys/ring.tpm";
 /// to the PCRs as they are at the same moment, so the kernel running
 /// then (the one an update falls back to) still unlocks the ring too.
 pub const TPM_NEXT_FILE: &str = "var/keys/ring.tpm.next";
+/// The kernels that came up in slots A and B (j102-kernel-1, review): the
+/// SHA-256 of each slot's file the last time a start of it came up and
+/// keyd checked it against PCR 9. Sealed under the master key - the EFI
+/// system partition the slots live on is not authenticated, so this is
+/// what `kernels back` is checked against before keyd seals a copy for
+/// the kernel before.
+pub const KERNELS_FILE: &str = "var/keys/kernels";
+const KERNELS_MAGIC: &[u8; 8] = b"TAAJKRN1";
+/// Its sealing's additional data: unlike KEY_AAD's ("...key") from its
+/// 18th byte, so a kept key's file opens nothing here, nor this there.
+const KERNELS_AAD: &[u8] = b"TheTaaJ keyring kernels 1";
 const TPM_MAGIC: &[u8; 8] = b"TAAJTPM1";
+
+/// What may be done about the TPM's copy for the next start, which only
+/// ever unlocks a start of one kernel (j102-kernel-1, review): removing
+/// it needs no key, but if the first copy is not known to unseal at this
+/// start's PCRs, removing it could leave the running kernel with no copy
+/// at all - the first copy is sealed again first, which needs the ring
+/// unlocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextForget {
+    /// The first copy unseals now: remove the next start's copy.
+    Now,
+    /// Seal the first copy to the PCRs as they are, then remove it.
+    SealFirst,
+    /// Locked, and the first copy not known to unseal: wait for an unlock.
+    Wait,
+}
+
+/// `first_unseals`: the first copy unsealed at this start, or was sealed
+/// to its PCRs since. `unlocked`: the system ring is.
+pub fn next_forget(first_unseals: bool, unlocked: bool) -> NextForget {
+    if first_unseals {
+        NextForget::Now
+    } else if unlocked {
+        NextForget::SealFirst
+    } else {
+        NextForget::Wait
+    }
+}
+
+/// Slot `slot`'s place in the record: A first, then B.
+fn kernel_index(slot: u8) -> Result<usize, Error> {
+    match slot {
+        b'a' => Ok(0),
+        b'b' => Ok(1),
+        _ => Err(Error::BadName),
+    }
+}
 const TPM_AAD: &[u8] = b"TheTaaJ keyring tpm 1";
 /// The most a TPM's sealed object may take in the copy's file: tpm2's
 /// `Sealed` is a few hundred bytes.
@@ -798,6 +846,69 @@ impl Ring {
             return Ok(next);
         }
         storage.remove(TPM_FILE)?;
+        Ok(true)
+    }
+
+    /// The record of kernels that came up (KERNELS_FILE), both slots:
+    /// None for a slot never recorded. DAMAGED for a file that is not one
+    /// this ring sealed. The system ring only, unlocked.
+    fn kernels<S: Suite>(&self, storage: &mut dyn Storage) -> Result<[Option<[u8; 32]>; 2], Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        let master = self.master()?;
+        let Some(file) = storage.read(KERNELS_FILE)? else { return Ok([None, None]) };
+        if file.len() != 8 + 64 + SEALED_EXTRA || &file[..8] != KERNELS_MAGIC {
+            return Err(Error::Damaged);
+        }
+        let mut bytes = open::<S>(master, KERNELS_AAD, &file[8..]).map_err(|_| Error::Damaged)?;
+        let mut out = [None, None];
+        for (slot, hash) in out.iter_mut().zip(bytes.chunks_exact(32)) {
+            if hash != [0; 32] {
+                *slot = Some(hash.try_into().map_err(|_| Error::Damaged)?);
+            }
+        }
+        crypto::ct::wipe(&mut bytes);
+        Ok(out)
+    }
+
+    /// The SHA-256 recorded for slot `slot` ('a' or 'b') when a start of
+    /// it last came up: None if none was. DAMAGED as `kernels`.
+    pub fn kernel_recorded<S: Suite>(&self, slot: u8, storage: &mut dyn Storage) -> Result<Option<[u8; 32]>, Error> {
+        let index = kernel_index(slot)?;
+        Ok(self.kernels::<S>(storage)?[index])
+    }
+
+    /// `kernel` recorded for slot `slot`: a start of it came up, its PCR 9
+    /// checked (keyd's KernelUp). The other slot's record is kept; a
+    /// damaged record is written anew (what it held is lost, so `back` is
+    /// refused until that slot comes up again). False if it was recorded
+    /// already: nothing written. The system ring only, unlocked.
+    pub fn record_kernel<S: Suite>(&self, slot: u8, kernel: &[u8; 32], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<bool, Error> {
+        let index = kernel_index(slot)?;
+        if *kernel == [0; 32] {
+            return Err(Error::Length);
+        }
+        let mut record = match self.kernels::<S>(storage) {
+            Ok(record) => record,
+            Err(Error::Damaged) => [None, None],
+            Err(error) => return Err(error),
+        };
+        if record[index] == Some(*kernel) {
+            return Ok(false);
+        }
+        record[index] = Some(*kernel);
+        let mut bytes = [0u8; 64];
+        for (out, hash) in bytes.chunks_exact_mut(32).zip(record.iter()) {
+            if let Some(hash) = hash {
+                out.copy_from_slice(hash);
+            }
+        }
+        let sealed = seal::<S>(self.master()?, KERNELS_AAD, &bytes, random)?;
+        let mut file = Vec::with_capacity(8 + sealed.len());
+        file.extend_from_slice(KERNELS_MAGIC);
+        file.extend_from_slice(&sealed);
+        storage.write(KERNELS_FILE, &file)?;
         Ok(true)
     }
 
