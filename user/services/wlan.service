@@ -16,3 +16,9 @@ serves wlan wlan.out send
 # whose one key, wifi.networks, seals the table. Never keyring.admin.
 grant names send
 uses files keyring.wifi
+# Init's watchdog (k218-wifi-2), as for the wired cards': the card
+# protocol's INFO on nic.wlan, answered each turn of wlan's loop. A wlan
+# stuck (its loop, the keeper's lock) is stopped and started again - the
+# networks kept are read back and joined.
+watch wlan.nic.out nic-info 200
+priority watched
