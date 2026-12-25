@@ -1658,6 +1658,11 @@ fn main() -> i64 {
     // as linked by imaged, which alone may then be mapped into a running
     // process (dlopen). For imaged only; 0 if the kernel gave none.
     let mut linker = 0;
+    // The kernel's jit handle (jit-1): the right to make code at run
+    // time (MEMORY_PROTECT's READ_EXECUTE). Served as "jit" (init.conf),
+    // which the shell gives only to programs whose manifest says `uses
+    // jit`; 0 if the kernel gave none.
+    let mut jit = 0;
     // And the kernel's symbols that come with them, for the profiler
     // (K140); 0 if none.
     let mut trace_symbols = 0;
@@ -1834,6 +1839,9 @@ fn main() -> i64 {
             used = true;
         } else if (message, count) == (&b"linker"[..], 1) {
             linker = handles[0];
+            used = true;
+        } else if (message, count) == (&b"jit"[..], 1) {
+            jit = handles[0];
             used = true;
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
@@ -2569,7 +2577,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 200] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2771,6 +2779,8 @@ fn main() -> i64 {
         ("trace.symbols", trace_symbols),
         // The linker handle (shlib-8): imaged's alone.
         ("linker", linker),
+        // The jit handle (jit-1): served, for `uses jit` only.
+        ("jit", jit),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
         ("packages.in", packages_in),
@@ -2851,6 +2861,7 @@ fn main() -> i64 {
         "log" => log_memory != 0,
         "vconsole" => console_device.is_some(),
         "linker" => linker != 0,
+        "jit" => jit != 0,
         "screen-text" => screen_text != 0,
         "recovery" => recovery,
         // The simulated Wi-Fi card and its access point (k218-sim-1):
