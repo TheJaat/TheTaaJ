@@ -282,6 +282,11 @@ pub trait System {
     }
     /// The permissions new files are not to get, from now on (`umask`).
     fn set_umask(&mut self, _mask: u32) {}
+    /// The mask the shell starts with (J122): its starter's, where the
+    /// system hands it down; 022 where it says none.
+    fn mask_now(&mut self) -> u32 {
+        0o022
+    }
     /// The processor time this shell has used, and its children (for
     /// `times`), in nanoseconds; None for what is not counted.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
@@ -2657,7 +2662,10 @@ const ITS_ARGUMENTS: &str = "\"$@\"";
 impl<S: System> Shell<S> {
     /// A shell with `environment` (`NAME=value` strings) as its exported
     /// variables, `zero` as `$0` and `arguments` as `$1` on.
-    pub fn new(system: S, environment: &[String], zero: String, arguments: Vec<String>) -> Self {
+    pub fn new(mut system: S, environment: &[String], zero: String, arguments: Vec<String>) -> Self {
+        // The mask it was started with (J122), not a 022 of its own:
+        // `sh -c umask` under a shell that said `umask 077` says 0077.
+        let umask = system.mask_now() & 0o777;
         let variables = environment
             .iter()
             .filter_map(|entry| entry.split_once('='))
@@ -2696,7 +2704,7 @@ impl<S: System> Shell<S> {
             readonly: Vec::new(),
             locals: Vec::new(),
             getopts: (String::new(), 1),
-            umask: 0o022,
+            umask,
             pipefail: false,
             running: 0,
         }
@@ -5012,13 +5020,15 @@ mod tests {
         /// them); what `trap` asked of each; the signals that come, one
         /// each time `caught` is asked; the programs `find_program`
         /// finds (in /bin); the limits, of which only lowering works;
-        /// the umask set; the processor times.
+        /// the umask set, and the one it starts with (None: 022); the
+        /// processor times.
         no_signals: bool,
         trapped: Vec<(i32, Disposition)>,
         arriving: Vec<i32>,
         programs: Vec<String>,
         limits: BTreeMap<i32, (u64, u64)>,
         umask_set: Option<u32>,
+        umask_given: Option<u32>,
         times: (Option<u64>, Option<u64>),
     }
 
@@ -5322,6 +5332,10 @@ mod tests {
 
         fn set_umask(&mut self, mask: u32) {
             self.umask_set = Some(mask);
+        }
+
+        fn mask_now(&mut self) -> u32 {
+            self.umask_given.unwrap_or(0o022)
         }
 
         fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
@@ -6608,6 +6622,29 @@ mod tests {
         sh.system.times = (Some(61_500_000_000), None);
         assert_eq!(sh.run("times"), 0);
         assert_eq!(sh.system.out, "1m1.500s 0m0.000s\n0m0.000s 0m0.000s\n");
+    }
+
+    /// J122's rest: the shell starts with the mask it was given, not a
+    /// 022 of its own; `times` says the children's time the system
+    /// counted on the second line.
+    #[test]
+    fn the_mask_given_and_the_childrens_time() {
+        let system = Pretend { umask_given: Some(0o077), ..Pretend::default() };
+        let mut sh = Shell::new(system, &[], String::from("sh"), Vec::new());
+        assert_eq!(sh.run("umask; umask -S; umask g+r; umask"), 0);
+        assert_eq!(sh.system.out, "0077\nu=rwx,g=,o=\n0037\n");
+        assert_eq!(sh.system.umask_set, Some(0o037), "the system is told the new one");
+        let system = Pretend { umask_given: Some(0o7027), ..Pretend::default() };
+        let mut sh = Shell::new(system, &[], String::from("sh"), Vec::new());
+        assert_eq!(sh.run("umask"), 0);
+        assert_eq!(sh.system.out, "0027\n", "the permission bits only");
+        let mut sh = shell();
+        assert_eq!(sh.run("umask"), 0);
+        assert_eq!(sh.system.out, "0022\n", "none given: 022");
+        let mut sh = shell();
+        sh.system.times = (Some(2_250_000_000), Some(125_042_000_000));
+        assert_eq!(sh.run("times"), 0);
+        assert_eq!(sh.system.out, "0m2.250s 0m0.000s\n2m5.042s 0m0.000s\n");
     }
 
     #[test]

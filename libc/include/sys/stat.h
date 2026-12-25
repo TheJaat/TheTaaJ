@@ -104,8 +104,7 @@ int fstat(int fd, struct stat *out);
 /* lstat: a symbolic link the path ends in, as itself. */
 int lstat(const char *path, struct stat *out);
 
-/* Makes a directory, with `mode` (less 022, umask's) where modes are
- * kept. */
+/* Makes a directory, with `mode` less the umask where modes are kept. */
 int mkdir(const char *path, mode_t mode);
 /* A FIFO by name: TheTaaJ's file systems keep none, so -1 always:
  * EEXIST if the name is taken, ENOTDIR and the like if the path cannot
@@ -118,8 +117,10 @@ int mkdirat(int dirfd, const char *path, mode_t mode);
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags);
 
 /* chmod, fchmod: the permissions, kept where the store keeps them (else
- * said yes to, and forgotten); a file made by open keeps the default
- * mode, not open's. umask says 022, and changes nothing. */
+ * said yes to, and forgotten). umask (J122): the permission bits open
+ * and mkdir take from the modes they are given, 022 at the start or
+ * the parent's - a program started gets its starter's; returns the
+ * mask before. */
 /* The times: times null, or times[1].tv_nsec UTIME_NOW, marks the file
  * changed now (as touch does: a new, higher stamp too); a time given is
  * set, where times are kept; UTIME_OMIT leaves one. times[0] is the

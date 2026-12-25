@@ -238,7 +238,9 @@ fn ticks(nanoseconds: u64) -> c_long {
 
 /// `times(buffer)`: the processor time this program has used, all its
 /// threads together, as tms_utime - the kernel keeps no separate system
-/// time, so tms_stime is 0, and none for children (0 too). Returns the
+/// time, so tms_stime is 0 - and its children's that it waited for as
+/// tms_cutime (J122: read from each as it was waited for, spawn.rs;
+/// their own, not their children's), tms_cstime 0. Returns the
 /// ticks since the system started, which only mean anything as a
 /// difference.
 ///
@@ -247,7 +249,7 @@ fn ticks(nanoseconds: u64) -> c_long {
 #[no_mangle]
 pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
     if !buffer.is_null() {
-        let used = Tms { tms_utime: ticks(taaj::process_cpu_ns()), tms_stime: 0, tms_cutime: 0, tms_cstime: 0 };
+        let used = Tms { tms_utime: ticks(taaj::process_cpu_ns()), tms_stime: 0, tms_cutime: ticks(crate::mask::children_ns()), tms_cstime: 0 };
         // SAFETY: the caller's promise.
         unsafe { buffer.write(used) };
     }
@@ -263,6 +265,15 @@ pub struct Rusage {
     counts: [c_long; 14],
 }
 
+impl Rusage {
+    /// `nanoseconds` of processor time as ru_utime; everything else 0.
+    pub(crate) fn of(nanoseconds: u64) -> Rusage {
+        let micros = nanoseconds / 1000;
+        let utime = [(micros / 1_000_000) as c_long, (micros % 1_000_000) as c_long];
+        Rusage { ru_utime: utime, ru_stime: [0, 0], counts: [0; 14] }
+    }
+}
+
 const RUSAGE_SELF: c_int = 0;
 const RUSAGE_CHILDREN: c_int = -1;
 const RUSAGE_THREAD: c_int = 1;
@@ -271,8 +282,9 @@ const RUSAGE_THREAD: c_int = 1;
 /// the processor time of all its threads as ru_utime (the kernel's
 /// CPU-time clock, as `times` and `clock`), the kernel keeping no
 /// separate system time (ru_stime 0); RUSAGE_THREAD says the same - the
-/// kernel counts a process's time, not a thread's. Its children's time
-/// is not kept: RUSAGE_CHILDREN is all 0. The counts after the times
+/// kernel counts a process's time, not a thread's. RUSAGE_CHILDREN: the
+/// processor time of the children waited for (J122, as `times`' tms_
+/// cutime). The counts after the times
 /// (memory, faults, switches) are not kept either: 0. 0, or -1 with
 /// EINVAL for any other `who`.
 ///
@@ -282,16 +294,14 @@ const RUSAGE_THREAD: c_int = 1;
 pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut Rusage) -> c_int {
     let used = match who {
         RUSAGE_SELF | RUSAGE_THREAD => taaj::process_cpu_ns(),
-        RUSAGE_CHILDREN => 0,
+        RUSAGE_CHILDREN => crate::mask::children_ns(),
         _ => {
             errno.store(crate::errno::EINVAL, Ordering::Relaxed);
             return -1;
         }
     };
-    let micros = used / 1000;
-    let utime = [(micros / 1_000_000) as c_long, (micros % 1_000_000) as c_long];
     // SAFETY: the caller's promise.
-    unsafe { usage.write(Rusage { ru_utime: utime, ru_stime: [0, 0], counts: [0; 14] }) };
+    unsafe { usage.write(Rusage::of(used)) };
     0
 }
 

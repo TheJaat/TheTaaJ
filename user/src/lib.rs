@@ -617,6 +617,13 @@ pub fn process_cpu_ns() -> u64 {
     abi::decode(syscall(call::CLOCK, abi::clock::PROCESS_CPU, 0, 0)).unwrap_or(0)
 }
 
+/// The CPU time of the process `process` names (a handle to it, any
+/// rights), in nanoseconds (clock::PROCESS_CPU_OF, J122): all it used,
+/// once it has ended. A kernel from before refuses (InvalidArgument).
+pub fn process_cpu_ns_of(process: Handle) -> Result<u64, Error> {
+    abi::decode(syscall(call::CLOCK, abi::clock::PROCESS_CPU_OF, process, 0))
+}
+
 /// A new channel: the handles of its two ends.
 pub fn channel_create() -> Result<(Handle, Handle), Error> {
     let mut ends = [0u64; 2];

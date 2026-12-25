@@ -59,14 +59,15 @@ int setrlimit(int resource, const struct rlimit *limit);
 int getpriority(int which, int who);
 int setpriority(int which, int who, int priority);
 
-/* What a program has used, as Linux lays it out - and what wait4 would
- * say a child used (there are no children it could say it of).
+/* What a program has used, as Linux lays it out - and what wait4 says
+ * the child it waited for used (its processor time, J122).
  * getrusage(RUSAGE_SELF) fills ru_utime with the processor time of all
  * its threads (the kernel's CPU-time clock: clock() and times() read the
  * same), and RUSAGE_THREAD the same - the kernel counts a process's
  * time; ru_stime is 0 (no separate system time is kept), and so is
- * every count after. RUSAGE_CHILDREN: all 0 (not kept). -1 with EINVAL
- * for any other. */
+ * every count after. RUSAGE_CHILDREN: the processor time of the children
+ * waited for, as ru_utime (theirs only: not what their own children
+ * used). -1 with EINVAL for any other. */
 struct rusage {
     struct timeval ru_utime;
     struct timeval ru_stime;

@@ -31,6 +31,8 @@
 //!   - this program's services;
 //!   - this program's namespace: each directory it mounted, at the same
 //!     place (J62, namespace.rs), with the descriptors;
+//!   - this program's umask (J122), with them too - if it is not 022,
+//!     what a program told none starts with;
 //!   - the environment, `envp` (abi::init::ENVIRONMENT), which libc's
 //!     start makes `environ` (lib.rs).
 //!
@@ -72,7 +74,7 @@ const O_RDWR: c_int = 2;
 const O_APPEND: c_int = 0o2000;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, CStr};
+use core::ffi::{c_char, c_int, c_uint, CStr};
 use core::sync::atomic::{AtomicI32, Ordering};
 use taaj::Handle;
 
@@ -91,8 +93,9 @@ pub struct FileActions {
 /// fork and exec.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// `descriptor` open on `path`, with open's flags.
-    Open { descriptor: c_int, path: String, flags: c_int },
+    /// `descriptor` open on `path`, with open's flags - and its mode,
+    /// for a file it makes (J122: less the umask).
+    Open { descriptor: c_int, path: String, flags: c_int, mode: c_uint },
     Close(c_int),
     /// Every descriptor from this one up closed
     /// (posix_spawn_file_actions_addclosefrom_np, as glibc's).
@@ -290,8 +293,8 @@ const OPEN_MAX: c_int = crate::descriptors::OPEN_MAX as c_int;
 /// written - from the start with O_TRUNC, at the end otherwise - or
 /// read, from the start (the file service's STREAM_OUT and STREAM_IN).
 /// Above, the file, made ready here as open would (made, emptied) and
-/// handed down by name. `mode` means nothing here: files have no
-/// permissions.
+/// handed down by name. A file made gets `mode` less the umask, as
+/// open's (J122).
 ///
 /// # Safety
 /// `actions` made by posix_spawn_file_actions_init; `path` a string.
@@ -301,7 +304,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     descriptor: c_int,
     path: *const c_char,
     flags: c_int,
-    _mode: c_int,
+    mode: c_int,
 ) -> c_int {
     if path.is_null() {
         return EINVAL;
@@ -309,7 +312,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
     // SAFETY: the caller's promise: a string.
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
     // SAFETY: the caller's promise.
-    unsafe { add(actions, Action::Open { descriptor, path, flags }) }
+    unsafe { add(actions, Action::Open { descriptor, path, flags, mode: mode as c_uint }) }
 }
 
 /// `posix_spawn_file_actions_addclose(actions, fd)`: the new program
@@ -881,7 +884,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     set(&mut table, *to, Some(source));
                 }
-                Action::Open { descriptor, path, flags } if *descriptor > 2 => {
+                Action::Open { descriptor, path, flags, mode } if *descriptor > 2 => {
                     // Beyond 0, 1 and 2 a file stays a file: opened here,
                     // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
@@ -889,13 +892,23 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // As open: O_NOFOLLOW to the service with the rest
                     // (k264-3: it was not looked at here), and the path
                     // it was opened at, links followed, for its fstat.
-                    let (file, reached) = crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags)).map_err(reason)?;
+                    // Made with its mode less the umask, as open (J122).
+                    let open_as = |flags: c_int| crate::descriptors::open_reaching(files, path, crate::descriptors::open_flags(flags));
+                    let (file, reached) = crate::descriptors::open_making(flags, *mode, open_as).map_err(reason)?;
                     let from_root = alloc::format!("/{reached}");
                     let file = crate::descriptors::shared(crate::descriptors::File::new(file, from_root, 0, flags));
                     set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
-                Action::Open { descriptor, path, flags } => {
+                Action::Open { descriptor, path, flags, mode } => {
                     let files = state.files().ok_or(EACCES)?;
+                    // A file this makes gets its mode less the umask, as
+                    // open's (J122) - set by its name once the stream is
+                    // made, if it was not there before: a stream has no
+                    // EXCLUSIVE to tell (`mask::plan` with no O_EXCL).
+                    let made_mode = match crate::mask::plan(flags & O_CREAT != 0, false, *mode, crate::mask::get()) {
+                        crate::mask::Plan::ExclusiveFirst(mode) if files.stat(path).is_err() => Some(mode),
+                        _ => None,
+                    };
                     // A stream goes one way: a file opened to read and
                     // write is read as standard input, written as the
                     // others.
@@ -923,6 +936,9 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         files.stream_out(path, flags & O_TRUNC == 0)
                     };
                     let stream = stream.map_err(reason)?;
+                    if let Some(mode) = made_mode {
+                        let _ = files.set_mode(path, mode);
+                    }
                     opened.push(stream);
                     set(&mut table, *descriptor, Some(Source::Channel { handle: stream, reads, reader: None }));
                 }
@@ -1146,14 +1162,20 @@ fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>)
 /// them; the far end closed, so that the program reads them all and
 /// does not wait. None if there are none. The handles in `rest` go
 /// with the messages, or are closed.
-fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>) -> Result<Option<Handle>, c_int> {
+fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, mask: Option<u16>) -> Result<Option<Handle>, c_int> {
     use abi::descriptors::Entry;
-    if rest.is_empty() && mounts.is_empty() {
+    if rest.is_empty() && mounts.is_empty() && mask.is_none() {
         return Ok(None);
     }
     let channel = taaj::channel_create();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut failed = channel.is_err();
+    // The umask (J122), first, if it is not the default the child
+    // starts with anyway (`mask::handed_down`): no handle with it.
+    if let (Ok((tx, _)), Some(mask)) = (&channel, mask) {
+        let sent = Entry::Mask { mask }.encode(&mut message).is_some_and(|length| taaj::send(*tx, &message[..length], &[]).is_ok());
+        failed |= !sent;
+    }
     // The mounts first, in the order they were made (a later one at the
     // same place, or deeper, is seen over an earlier one): the namespace
     // (J62, namespace.rs).
@@ -1702,9 +1724,9 @@ fn ask_init(
             })
             .unwrap_or_default(),
     };
-    // Then the descriptors from 3 on, and the mounts, if there are any:
-    // one channel.
-    let descriptors = match descriptors_channel(rest, mounts) {
+    // Then the descriptors from 3 on, the mounts and the umask (J122;
+    // only one not 022), if there are any: one channel.
+    let descriptors = match descriptors_channel(rest, mounts, crate::mask::handed_down(crate::status::mask_now())) {
         Ok(descriptors) => descriptors,
         Err(code) => {
             close_given(&given);
@@ -1843,8 +1865,8 @@ fn ask_init(
 /// whoever waits for it, its parent, sees the new program end. What the
 /// new program gets is what Unix's exec leaves: the arguments, the
 /// environment, the current directory, every descriptor not marked
-/// close-on-exec (standard input too), the signal mask and the ignored
-/// signals; caught signals are back to their default.
+/// close-on-exec (standard input too), the umask, the signal mask and
+/// the ignored signals; caught signals are back to their default.
 ///
 /// The order is abi::exec's: the descriptors handed down as copies
 /// (`standard_for`); init asked to prepare the next self with them and
@@ -2122,27 +2144,50 @@ fn wait_change(handles: &[Handle], news: u64, no_hang: bool) -> Result<Option<(u
 /// `status` must be null or valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { wait_used(process, status, options) }.0
+}
+
+/// waitpid, and the processor time the child used if it ended (else 0):
+/// wait4's usage.
+///
+/// # Safety
+/// As waitpid.
+unsafe fn wait_used(process: c_int, status: *mut c_int, options: c_int) -> (c_int, u64) {
     let waiting: Vec<(c_int, Handle)> =
         children(|list| list.iter().copied().filter(|&(id, _)| process < 1 || id == process).collect());
     if waiting.is_empty() {
-        return crate::descriptors::fail(ECHILD);
+        return (crate::descriptors::fail(ECHILD), 0);
     }
     let handles: Vec<Handle> = waiting.iter().map(|&(_, handle)| handle).collect();
     let (index, change) = match wait_change(&handles, news_asked(options), options & WNOHANG != 0) {
         Ok(Some(found)) => found,
-        Ok(None) => return 0,
-        Err(()) => return crate::descriptors::fail(ECHILD),
+        Ok(None) => return (0, 0),
+        Err(()) => return (crate::descriptors::fail(ECHILD), 0),
     };
     let (id, handle) = waiting[index];
+    let mut used = 0;
     if let Change::Ended(_) = change {
         children(|list| list.retain(|&(other, _)| other != id));
-        let _ = taaj::close(handle);
+        used = reaped(handle);
     }
     if !status.is_null() {
         // SAFETY: the caller's promise.
         unsafe { status.write(change.status()) };
     }
-    id
+    (id, used)
+}
+
+/// A child waited for that has ended (J122): the processor time it used
+/// read from its handle - all of it, now it has ended - and counted to
+/// this program's children (`times`' tms_cutime, getrusage's
+/// RUSAGE_CHILDREN), then the handle let go. What it used; 0 where the
+/// kernel cannot say (one from before clock::PROCESS_CPU_OF).
+fn reaped(handle: Handle) -> u64 {
+    let used = taaj::process_cpu_ns_of(handle).unwrap_or(0);
+    crate::mask::child_used(used);
+    let _ = taaj::close(handle);
+    used
 }
 
 /// signal.h's siginfo_t, as waitid fills it.
@@ -2223,7 +2268,7 @@ pub unsafe extern "C" fn waitid(kind: c_int, id: u32, info: *mut SigInfo, option
     if let Change::Ended(_) = change {
         if options & WNOWAIT == 0 {
             children(|list| list.retain(|&(other, _)| other != child));
-            let _ = taaj::close(handle);
+            reaped(handle);
         }
     }
     info.si_signo = abi::signal::SIGCHLD as c_int;
@@ -2304,19 +2349,20 @@ pub unsafe extern "C" fn wait3(status: *mut c_int, options: c_int, usage: *mut u
 }
 
 /// `wait4(process, status, options, usage)`: waitpid that also says how
-/// much the child used. TheTaaJ does not count that, so `*usage` is all
-/// zeros.
+/// much the child used: its processor time as ru_utime (J122) if it
+/// ended - getrusage's way, every other field 0 - all zeros for a stop
+/// or a continue.
 ///
 /// # Safety
 /// As waitpid; `usage` null or valid for writing a struct rusage.
 #[no_mangle]
 pub unsafe extern "C" fn wait4(process: c_int, status: *mut c_int, options: c_int, usage: *mut u8) -> c_int {
     // SAFETY: the caller's promise.
-    let id = unsafe { waitpid(process, status, options) };
+    let (id, used) = unsafe { wait_used(process, status, options) };
     if id > 0 && !usage.is_null() {
         // SAFETY: the caller's promise: room for a struct rusage
         // (libc/include/sys/resource.h: two timevals and 14 longs).
-        unsafe { usage.write_bytes(0, 2 * 16 + 14 * 8) };
+        unsafe { usage.cast::<crate::system::Rusage>().write_unaligned(crate::system::Rusage::of(used)) };
     }
     id
 }
@@ -2439,9 +2485,9 @@ fn pipeline(command: &str, input: Option<c_int>, output: Option<c_int>) -> Resul
                     .redirections
                     .iter()
                     .map(|redirection| match redirection {
-                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS },
+                        Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS, mode: 0o666 },
                         Redirection::Out { fd, path, append } => {
-                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append) }
+                            Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append), mode: 0o666 }
                         }
                         Redirection::Copy { fd, to } => Action::Dup2 { from: *to as c_int, to: *fd as c_int },
                     })

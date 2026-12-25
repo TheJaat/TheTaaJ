@@ -43,10 +43,10 @@ extern "C" {
 /* Opens the file at path. Returns a descriptor - the lowest number
  * not in use - or -1, with the reason in errno.
  *
- * A third argument, the permissions of a file O_CREAT makes, is
- * accepted and not used: files here have no permissions. What a
- * program may do to files is decided by what it was started with
- * (`with files`, `with readonly`), not by the file. */
+ * A third argument, with O_CREAT, is the mode of a file it makes: less
+ * the umask (J122), as on Unix; kept, never enforced - what a program
+ * may do to files is decided by what it was started with (`with
+ * files`, `with readonly`), not by the file. */
 int open(const char *path, int flags, ...);
 /* open, with path taken from the directory dirfd is open on. */
 int openat(int dirfd, const char *path, int flags, ...);

@@ -402,6 +402,15 @@ struct Shell {
     /// `time`'s clocks when it began, one for each `time` running
     /// (`time time ls`): what `Keyboard::own_after` reads.
     timings: RefCell<Vec<(u64, Option<u64>)>>,
+    /// The file mode mask (`umask`, J122): what files the shell makes
+    /// for `>` do not get, and what the programs it starts begin with
+    /// (abi::descriptors::MASK; libc takes it). 022 at the start, as a
+    /// program told none.
+    umask: Cell<u32>,
+    /// The processor time of the programs the shell started and saw end
+    /// (J122, `times`' second line): each read as its handle is let go
+    /// (`let_go`), theirs only.
+    children_ns: Cell<u64>,
     /// How many copies of the language run here, inside one another
     /// (COPIES_MAX).
     copies: Cell<u32>,
@@ -883,10 +892,17 @@ impl Shell {
                 return Err(alloc::format!("{name}: no file service"));
             };
             // Adding nothing makes the file if it is not there, and
-            // leaves it alone if it is.
+            // leaves it alone if it is. One made here gets 0666 less the
+            // umask (J122) - set only if that is not the service's 0644,
+            // and only if it was not there: asked first then.
+            let mode = 0o666 & !self.umask.get() & 0o777;
+            let new = mode != 0o644 && files.stat(&path).is_err();
             let made = if *append { files.append(&path, &[]) } else { files.write(&path, &[]) };
             if let Err(error) = made {
                 return Err(alloc::format!("{name}: {}", error.describe()));
+            }
+            if new {
+                let _ = files.set_mode(&path, mode);
             }
             sink = Some(Sink::File(path));
         }
@@ -1388,7 +1404,7 @@ impl Shell {
                 last = status_of(code);
                 self.record_status(last);
             }
-            let _ = taaj::close(process);
+            self.let_go(process);
         }
         // A pipeline's status is its last command's, as POSIX says:
         // `false | true` is 0. `report` above set it from any that
@@ -2764,7 +2780,7 @@ impl Shell {
             Err(error) => Err(error),
         };
         self.report(name, code, explicit);
-        let _ = taaj::close(process);
+        self.let_go(process);
     }
 
     /// Says how a program ended, if that needs saying. It is the
@@ -2999,8 +3015,8 @@ impl Shell {
                 return None;
             }
         };
-        // The five below, the group and the answer's.
-        let mut handles = [0u64; 7];
+        // The five below, the descriptors', the group and the answer's.
+        let mut handles = [0u64; 8];
         let mut count = 0;
         // SCREEN brings no handle: it says what the output is.
         // SHELL: init's log says who asked.
@@ -3029,6 +3045,17 @@ impl Shell {
                 flags |= flag as u16;
             }
         }
+        // The umask (J122), if it is not the 022 a program starts with
+        // anyway: in a channel of descriptors (abi::descriptors::MASK),
+        // as libc's posix_spawn hands it down - the only entry, the
+        // shell hands down no descriptors - after the flags' handles,
+        // before the group's (abi::init::DESCRIPTORS).
+        let mut descriptors = false;
+        if let Some(channel) = mask_channel(self.umask.get()) {
+            handles[count] = channel;
+            count += 1;
+            descriptors = true;
+        }
         // The job's group (K100, startup::GROUP in the request's
         // flags): a copy for each program, after the flags' handles.
         // Without one, init gives the program a group of its own.
@@ -3053,7 +3080,8 @@ impl Shell {
             kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
                 | abi::init::LOG
                 | abi::init::REPLY
-                | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
+                | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT }
+                | if descriptors { abi::init::DESCRIPTORS } else { 0 },
             flags,
             name,
             directory: &directory,
@@ -3106,6 +3134,19 @@ impl Shell {
 }
 
 impl Shell {
+    /// Lets go of a program's handle once the shell is done with it: if
+    /// it has ended, what it used is counted to the children's time
+    /// first (J122, `times`) - read from the handle, all of it now. One
+    /// killed and not yet ended, whose time is not all there, is not
+    /// counted; nor anything a kernel from before cannot say.
+    fn let_go(&self, process: Handle) {
+        if let Ok(Some(_)) = taaj::poll(&[process]) {
+            let used = taaj::process_cpu_ns_of(process).unwrap_or(0);
+            self.children_ns.set(self.children_ns.get().saturating_add(used));
+        }
+        let _ = taaj::close(process);
+    }
+
     /// Waits for the foreground programs to end - one, or the several
     /// of a pipeline - and returns their exit codes, in their order.
     /// They become the foreground job, and `attend` does the rest:
@@ -3655,7 +3696,7 @@ impl Shell {
             if let (Some(path), Some(error)) = (&job.sink, job.failed) {
                 tell!(self, "[{}] /{path}: {}\n", job.number, error.describe());
             }
-            close_all(job.processes);
+            job.processes.into_iter().for_each(|process| self.let_go(process));
         }
     }
 
@@ -3815,7 +3856,7 @@ impl Shell {
                 // for a command's, nor `report_jobs`, as for one that
                 // ended in the background. (Not closed, each `fg` left an
                 // ended process behind: night-b2, boot64-test's `ps`.)
-                close_all(processes);
+                processes.into_iter().for_each(|process| self.let_go(process));
                 for (name, code) in names.iter().zip(codes) {
                     self.report(name, Ok(code), false);
                 }
@@ -4400,14 +4441,21 @@ impl sh::System for Keyboard<'_> {
         Err(String::from("this limit cannot be raised, or changed, here"))
     }
 
-    /// TheTaaJ's files have no permission bits yet: the mask is kept by
-    /// the language (`umask` says it) and changes nothing made - as
-    /// libc's `umask` does.
-    fn set_umask(&mut self, _mask: u32) {}
+    /// The shell's mask from now on (J122): the files it makes for `>`
+    /// and the programs it starts (`Shell::start`) have it.
+    fn set_umask(&mut self, mask: u32) {
+        self.shell.umask.set(mask & 0o777);
+    }
 
-    /// This shell's own processor time; its children's is not counted.
+    /// A copy of the language (`run_copy`) starts with the shell's mask.
+    fn mask_now(&mut self) -> u32 {
+        self.shell.umask.get()
+    }
+
+    /// This shell's own processor time, and that of the programs it saw
+    /// end (J122, `Shell::let_go`) - theirs, not their children's.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
-        (Some(taaj::process_cpu_ns()), None)
+        (Some(taaj::process_cpu_ns()), Some(self.shell.children_ns.get()))
     }
 }
 
@@ -4748,9 +4796,13 @@ impl Shell {
         }
         self.copies.set(self.copies.get() + 1);
         let directory = self.directory.borrow().clone();
+        // The mask too is the copy's own (J122): `(umask 077; ...)`
+        // leaves this shell's as it was, as a Unix shell's fork does.
+        let umask = self.umask.get();
         let mut language = sh::Shell::new(Keyboard { shell: self }, environment, copy.zero.clone(), words.to_vec());
         let status = language.run(&alloc::format!("{}{}", copy.functions, copy.script));
         *self.directory.borrow_mut() = directory;
+        self.umask.set(umask);
         self.copies.set(self.copies.get() - 1);
         status
     }
@@ -5123,6 +5175,26 @@ fn label(name: &str) -> String {
 }
 
 /// Closes handles the shell has no more use for.
+/// A channel holding the mask `mask` alone (abi::descriptors::MASK,
+/// J122), its sending end closed - None for 022, which a program starts
+/// with anyway, or if it could not be made (the program then starts
+/// with 022).
+fn mask_channel(mask: u32) -> Option<Handle> {
+    if mask & 0o777 == 0o022 {
+        return None;
+    }
+    let (ours, theirs) = taaj::channel_create().ok()?;
+    let mut message = [0u8; 4];
+    let sent = abi::descriptors::Entry::Mask { mask: (mask & 0o777) as u16 }.encode(&mut message).is_some_and(|n| taaj::send(ours, &message[..n], &[]).is_ok());
+    let _ = taaj::close(ours);
+    if sent {
+        Some(theirs)
+    } else {
+        let _ = taaj::close(theirs);
+        None
+    }
+}
+
 fn close_all(handles: impl IntoIterator<Item = Handle>) {
     for handle in handles {
         let _ = taaj::close(handle);
@@ -5196,6 +5268,8 @@ fn main() -> i64 {
         job_group: Cell::new(None),
         status: Cell::new(0),
         timings: RefCell::new(Vec::new()),
+        umask: Cell::new(0o022),
+        children_ns: Cell::new(0),
         copies: Cell::new(0),
         interrupt: Cell::new(false),
         int_trap: Cell::new(IntTrap::Default),
