@@ -78,3 +78,10 @@ with `_BCL` (100 on mains, 40 on battery; 10, 20, 40, 70, 100), `_BCM`
 and `_BQC` over a name at 70 - thermal64-test's lid table has the same:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-backlight.aml --backlight 1
+
+For K17's zone that notifies (m7-power-1; thermal-test's boot 10): a
+zone at 50 °C read every 60 s (`_TZP` 600) with the passive formula's
+constants (`_TC1` 4, `_TC2` 3, `_TSP` 20), and a lid whose third `_LID`
+warms the zone to 62 °C and does `Notify (\_TZ.TZ00, 0x80)`:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-notify.aml --tmp 50 --crt 100 --psv 60 --tz-notify 3,62

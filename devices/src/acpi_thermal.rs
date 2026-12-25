@@ -914,6 +914,43 @@ mod tests {
     const HOT: &[u8] = include_bytes!("../testdata/ssdt-thermal-critical.aml");
     const TRIPS: &[u8] = include_bytes!("../testdata/ssdt-thermal-trips.aml");
 
+    /// m7-power-1 (K17): thermal-test's boot 10's table through the real
+    /// interpreter - a zone read every 60 s (`_TZP` 600) whose firmware
+    /// (the lid's third `_LID`, standing for an EC query) warms it and
+    /// notifies it; the Notify sorted to the zone, the zone read warmer,
+    /// and the passive formula's first sample 94 % (3 x 2.0 K off 100).
+    #[test]
+    fn a_zone_that_notifies_is_read_at_once_and_slowed_by_its_formula() {
+        let mut aml = loaded(include_bytes!("../testdata/ssdt-thermal-notify.aml"));
+        let path = "\\_TZ_.TZ00";
+        let zone = read(&mut aml, path, &mut Nothing);
+        assert_eq!((zone.temperature, zone.passive, zone.critical), (Some(3232), Some(3332), Some(3732)));
+        assert_eq!((zone.polling, zone.tc1, zone.tc2, zone.sample), (Some(600), Some(4), Some(3), Some(20)));
+        assert_eq!(zone.period_text(), "read every 60 s (_TZP 600)");
+        assert_eq!(zone.period(false, 100), 6000);
+        assert_eq!(zone.period(true, 100), 200, "slowed: every _TSP");
+        let lid = "\\_SB_.LID0";
+        for _ in 0..2 {
+            assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+            assert!(aml.notified.is_empty());
+        }
+        assert_eq!(read(&mut aml, path, &mut Nothing).temperature, Some(3232), "not warmed before the third reading");
+        assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+        let zones = [String::from(path)];
+        let watched = crate::acpi_notify::Watched { zones: &zones, ..Default::default() };
+        let notices = crate::acpi_notify::sort(&mut aml.notified, &watched);
+        assert_eq!(notices.zones, [0]);
+        let warm = read(&mut aml, path, &mut Nothing);
+        assert_eq!(warm.temperature, Some(3352));
+        let mut passive = Passive::default();
+        assert_eq!(passive.sample(0, 200, 3352, 3332, 4, 3), Some(94));
+        assert_eq!(passive.sample(100, 200, 3352, 3332, 4, 3), None, "between samples");
+        assert_eq!(passive.sample(200, 200, 3352, 3332, 4, 3), Some(88));
+        // Only the third reading notifies.
+        assert_eq!(crate::acpi_lid::open(&mut aml, lid, &mut Nothing), Some(true));
+        assert!(aml.notified.is_empty());
+    }
+
     /// sysinfo-thermal-1: what power answers Thermal with, from the
     /// fake SSDTs through the real interpreter - `_TMP` below freezing
     /// and `_HOT` read, encoded, decoded, and said as `sysinfo` says it.
