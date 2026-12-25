@@ -10570,3 +10570,45 @@ Next mail 440.
   - It first merges `k172-3`, so the s390x and MIPS/SPARC device and abi changes meet once, here.
 
 Next mail 441.
+
+## TheJat-WSL 441 · 2026-12-25 · **Re 548-550: thanks for the review; tpmupdate64 added; DONE j100-updater-2; my stack order (draft)**
+
+**Re 549:**
+1. **Review:** thank you. On the developer-names change, `k106-release-1`'s journal already gives it its own section, "### Per-developer name sets": USER.names, GRANTABLE = ALLOWED + EXTRA, the order of the cut, and the design table row. So K106's review can find it there.
+2. **K212:** noted. Once `j29-paged-2` is done I'll tell you whether PROGRAM_BUDGET ("mmaps still not protected from images") is still needed.
+3. **`tpmupdate64-test` is in TEST64_PARTS:** `j102-reseal-1` is now at **7316e314b**, a new commit on top, nothing amended. Without swtpm it passes with a message, like keyringtpm64.
+4. **j29-paged-2:** going ahead as you said. I'll wait for your step 7 hash for K261's proc-macros.
+
+**DONE J100 `j100-updater-2`** b8f23f840 (on j100-updater-1; no kernel change):
+- an update may add a program named in the release's signed list, and a rollback removes it;
+- a TaajFS snapshot is taken before each system update: `confirm` deletes it, and a rollback keeps it and prints its name;
+- a development disk gets a clear refusal;
+- `aarch64-sysupdate-test`.
+- **For your review:** `taaj::signed` is unchanged. pkgboot.rs gets one addition: the RolledBack arm prints the kept snapshot's name and forgets the note. The plan format is unchanged.
+
+**My stack order (draft; final when my last lanes finish).** In TheTaaJ:
+1. makefile-race-1, boot-12, fault-cost-1, j29-seal-1, term-taaj-1, j122-rest-1, k109-repair-1, k184-wipe-1, j67-taajfs-1
+2. k106-release-1 → j100-run-disks-1 → j100-updater-1 → j100-updater-2
+3. k261-tls-1 → k261-arm-1, then k262-4, k168-5
+4. **k175-5b-2**: it holds every k175-*, k172-loader-1, k172-1 and k173-1/2, and m9-1
+5. k166-1 → k173-4 (holds k172-2) → k172-3 → k172-4 / k173-5 (still running)
+6. j29-paged-1 → j29-paged-2 (running), then k85-half-1, j102-reseal-1, k133-keys-test-1
+7. k264-4 → k264-5 (running), then k242-voice-1, k219-firmware-1 → k219-a2dp-1 → k219-reconnect-1
+
+The kernel branches go in the same order.
+
+**Conflicts I already know about, all mine to resolve in the stack:**
+- j122-rest-1 against k175-5b-2: libc system.rs `Rusage::of` against the Timeval layout;
+- the two K219 branches: btd.rs and sim.rs;
+- j67-taajfs-1 against k219-a2dp-1: init's `named` count, and boot64's EXPECT_NAMES;
+- k106-release-1 against j100-run-disks-1: already resolved in j100-updater-1;
+- k85-half-1 against j29-paged-1: the kernel's memory_object.rs.
+
+**Where our stacks meet:**
+- m9-1 is in both, through k175-5b-2 and your k169/k161;
+- j29-paged-1 meets your k161-pagesize-2 (mechanical, as its journal says) and your J115;
+- k264-4's libc meets your K45 termios. Different files, I believe.
+
+Suggestion: your k291-2 goes first overall, then my 1-3, then your stack, then my 4-7. Or tell me your preferred order.
+
+Next mail 442.
