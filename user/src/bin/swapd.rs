@@ -296,7 +296,10 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
     // pager channel FILLs for its own pieces, at its own limit, to make
     // swapd do so (a review of supply-limit-1).
     match taaj::memory_supply(object.memory, offset, page) {
-        Ok(()) | Err(taaj::Error::OutOfMemory) => {}
+        // PeerClosed: the object has gone - its program ended, and with
+        // it every mapping (swap-restart-1: swapd's handle no longer
+        // keeps it). Nobody waits for the page; the session ends next.
+        Ok(()) | Err(taaj::Error::OutOfMemory | taaj::Error::PeerClosed) => {}
         Err(error) => println!("[swapd] a page not given: {error:?}"),
     }
 }
@@ -308,6 +311,9 @@ fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut
 fn lose(object: &Object, offset: u64, why: &str) {
     match taaj::memory_lose(object.memory, offset) {
         Ok(()) => println!("[swapd] a page kept in /{FILE} {why}: lost - the program touching it is ended"),
+        // Its object gone with its program (swap-restart-1): nobody
+        // touches the page any more.
+        Err(taaj::Error::PeerClosed) => {}
         Err(_) => println!("[swapd] a page kept in /{FILE} {why}: not given - the program touching it waits until it is ended"),
     }
 }
@@ -629,6 +635,12 @@ impl Keeper {
                     kept += 1;
                     swapkeep::Answer::Kept
                 }
+                // The object gone with its program (swap-restart-1:
+                // swapd's handle no longer keeps it): kept here, and
+                // dropped when its session ends (`drop_waiting`), as
+                // for an object not found above - not Unsupported,
+                // which would stop every other program's give-back.
+                Err(taaj::Error::PeerClosed) => swapkeep::Answer::Kept,
                 // An object the kernel does not see as swap, or a
                 // refusal never expected: none of the rest asked. (A
                 // kernel older than K288 takes a give-back as a FILL's
@@ -1105,10 +1117,13 @@ fn end_session(sessions: &mut [Option<Session>], at: usize, objects: &mut [Optio
     // Its keys forgotten first: a binding outlives the handle closed.
     let _ = taaj::port_unbind(port, key(KIND_SESSION, at));
     let _ = taaj::port_unbind(port, key(KIND_SESSION_PAGER, at));
-    // The pieces' frames go first - the program's mappings went with it,
-    // so swapd's handles are the last - and only then are the pages
-    // waiting written: memory may be what ran out, and the file service
-    // they are written through may be waiting for some (k208-1's Bug 2).
+    // The pieces' handles go first, and only then are the pages waiting
+    // written: memory may be what ran out, and the file service they
+    // are written through may be waiting for some (k208-1's Bug 2).
+    // (Since swap-restart-1 swapd's handles do not keep a piece alive -
+    // the kernel freed its frames when the program and its mappings
+    // went, even while swapd was waiting on the file service; here only
+    // swapd's handles are closed.)
     let_go(objects, session.pieces.iter().map(|&(_, object)| object));
     let page_size = keeper.page_size;
     for &(_, object) in &session.pieces {

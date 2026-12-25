@@ -645,13 +645,13 @@ fn zero() -> i64 {
         4 * PAGES
     };
     let half = PAGES / 2;
-    // Counted again here, after the reader's join: its stack's pages go
-    // back at the join, and with 16 KiB pages one did, so the discard
-    // seemed to give back 129 of 128 (k161-pagesize-2). Only the discard
-    // is between this count and the next.
-    let before_discard = taaj::memory_used();
+    // Counted from just before the discard, not from `written`: the
+    // reader's `join` above unmaps its stack, and the page of it the
+    // reader touched is given back then - one page more than the discard
+    // gave (k92-discard-1: "129 of 128" in round 4's heapswap64-test).
+    let kept = taaj::memory_used();
     let discarded = taaj::memory_discard(base, half * page).is_ok();
-    let dropped = before_discard.saturating_sub(taaj::memory_used()) / page;
+    let dropped = kept.saturating_sub(taaj::memory_used()) / page;
     for n in 0..PAGES {
         let want = if n < half { 0 } else { word(n) };
         for at in [0, page - 8] {

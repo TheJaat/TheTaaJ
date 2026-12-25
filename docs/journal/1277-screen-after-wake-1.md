@@ -65,3 +65,9 @@ Not booted.
   - `[init] the screen is now 1024x768: the display and the terminal start again on it`;
   - `$LOG.1.wake.ppm` shows the terminal.
 - By hand: `make run` with `-global PIIX4_PM.disable_s3=0`, `suspend` in the shell, `system_wakeup` in QEMU's monitor. The screen should come back with the terminal, not stay black.
+
+## Merged in round 4
+
+- First booted in round 4's `suspend64-test` (night-r5-1), where it failed: "init did not ask bochs for the screen after the wake". The check was right, and two older bugs stood behind it. Both are fixed in suspend-screen-1 (journal NNN-suspend-screen-1):
+  - init left every service restarted after a wake "given up", so `ask_screen_back` found no bochs to ask;
+  - bochs's `set` never turned the display on in the VGA attribute controller, which QEMU's wake clears, so the mode was set and nothing was drawn.

@@ -5115,6 +5115,14 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                // stop_service gave it up, so that its end was not taken
+                // as a crash and restarted; running again, it is watched
+                // again (suspend-screen-1). Left given up, every service
+                // restarted here was never restarted after a crash, never
+                // stopped at the poweroff (the file service not told to
+                // finish), and not restarted at the next wake - and
+                // ask_screen_back found no bochs to ask.
+                service.given_up = false;
                 service.started_at = taaj::ticks();
                 service.starts.quick_ends = 0;
                 service.restart_count = 0;
