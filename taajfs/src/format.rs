@@ -179,8 +179,16 @@ pub const VERSION_ENCRYPTED: u32 = 21;
 /// not hold is not mounted. Code of 21 would trust such a slot's tree
 /// before all of it landed; it refuses the volume by its version.
 pub const VERSION_RECORD: u32 = 22;
+/// Version 25 (unix-named-1): a socket's node (TYPE_SOCKET), which
+/// `bind` of an AF_UNIX socket makes - written only then, so a volume
+/// that never had one stays as it was. Code of 22 would take such an
+/// entry for a file and its node for an empty one; it refuses the volume
+/// by its version. (23 and 24 are kept for other branches' raises, and
+/// refused here: `Superblock::is_valid`. The number waits on the format
+/// owner's yes.)
+pub const VERSION_SOCKETS: u32 = 25;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_RECORD;
+pub const VERSION_NEWEST: u32 = VERSION_SOCKETS;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -277,6 +285,11 @@ pub const TYPE_SYMLINK: u32 = 4;
 /// in hex - points to the inode as any file's entry does. Its `size` is
 /// not kept: the table's entry has it. Never 0.
 pub const TYPE_LINKED: u32 = 5;
+/// A socket's node (version 25, unix-named-1): an inode of this kind with
+/// no bytes and no blocks - its owner, group and mode alone, as a file's.
+/// What it names is a listener the file service keeps in memory: the
+/// node only says the name is taken, and by a socket.
+pub const TYPE_SOCKET: u32 = 6;
 /// The inode table's name in the root (version 9): a directory of the
 /// files that have more than one name, each entry named by its number
 /// in hex. A name nothing else may have (the DEL byte first, which no
@@ -1293,6 +1306,7 @@ impl Superblock {
     pub fn is_valid(&self) -> bool {
         self.magic == MAGIC
             && (VERSION..=VERSION_NEWEST).contains(&self.version)
+            && !(VERSION_RECORD + 1..VERSION_SOCKETS).contains(&self.version)
             && self.block_size == BLOCK_SIZE as u32
             && self.total_blocks != 0
             && self.total_blocks <= max_blocks(self.version)
@@ -2792,6 +2806,10 @@ mod tests {
         assert!(newest.sealed().is_valid());
         newest.version = VERSION_NEWEST + 1;
         assert!(!newest.sealed().is_valid(), "a version this code does not know");
+        for unknown in [VERSION_RECORD + 1, VERSION_SOCKETS - 1] {
+            newest.version = unknown;
+            assert!(!newest.sealed().is_valid(), "version {unknown}: not this code's");
+        }
     }
 
     #[test]

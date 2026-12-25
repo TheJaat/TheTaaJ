@@ -115,6 +115,8 @@ fn status(error: Error) -> Status {
         // what the link points to: the client follows it (`find_link`).
         // READLINK of something that is not one: EINVAL.
         Error::IsLink => Status::Link,
+        // A socket's node (unix-named-1), read or written as a file.
+        Error::IsSocket => Status::NotSupported,
         // A file sealed with a user's key that is not loaded (K184): its
         // user is not logged in.
         Error::Locked => Status::Locked,
@@ -156,6 +158,7 @@ fn kind_of(kind: u32) -> Kind {
     match kind {
         taajfs::format::TYPE_DIR => Kind::Directory,
         taajfs::format::TYPE_SYMLINK => Kind::Symlink,
+        taajfs::format::TYPE_SOCKET => Kind::Socket,
         _ => Kind::File,
     }
 }
@@ -614,6 +617,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
         self.on_named(check(path)?, |v, path| v.symlink(path, target))
+    }
+
+    /// A socket's node (unix-named-1): TaajFS's version 25, raised to at
+    /// the first.
+    fn make_socket(&mut self, path: &str, mode: u16) -> Result<(), Status> {
+        self.on_named(check(path)?, |v, path| v.make_socket(path, mode))
     }
 
     fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
@@ -1116,6 +1125,29 @@ pub(crate) mod tests {
     /// As if the machine rebooted: only what reached the disk is left.
     fn remount(store: DiskStore<MemDevice>) -> DiskStore<MemDevice> {
         DiskStore::mount(store.into_device()).unwrap()
+    }
+
+    #[test]
+    fn a_socket_node_is_kept_on_the_disk_and_is_no_file() {
+        let mut store = fresh();
+        store.make_directory("run").unwrap();
+        store.make_socket("run/s", 0o640).unwrap();
+        assert_eq!(store.make_socket("run/s", 0o640), Err(Status::Exists));
+        let mut store = remount(store);
+        assert_eq!(store.stat("run/s"), Ok((Kind::Socket, 0)));
+        assert_eq!(store.metadata("run/s").map(|meta| meta.mode), Ok(0o640));
+        assert_eq!(store.volume.superblock().version, taajfs::format::VERSION_SOCKETS);
+        assert_eq!(store.read("run/s", 0, &mut [0u8; 4]), Err(Status::NotSupported));
+        assert_eq!(store.write("run/s", 0, b"x"), Err(Status::NotSupported));
+        let mut kinds = Vec::new();
+        store.list("run", 0, &mut |name, kind, _| {
+            kinds.push((String::from(name), kind));
+            true
+        })
+        .unwrap();
+        assert_eq!(kinds, [(String::from("s"), Kind::Socket)]);
+        store.remove("run/s").unwrap();
+        assert_eq!(store.stat("run/s"), Err(Status::NotFound));
     }
 
     fn contents(store: &mut DiskStore<MemDevice>, name: &str) -> Vec<u8> {

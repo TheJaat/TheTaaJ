@@ -35,7 +35,7 @@ use crate::format::{
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
-    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
+    TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::bitmap::Bitmap;
@@ -228,6 +228,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// Whether the walk so far reached block `number`.
     pub fn is_reached(&self, number: u32) -> bool {
         self.reached.get(number as usize) == Some(true)
+    }
+
+    /// Whether the volume may hold sockets' nodes (version 25).
+    fn sockets(&self) -> bool {
+        self.sb.version >= VERSION_SOCKETS
     }
 
     fn eight(&self) -> bool {
@@ -512,7 +517,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         // A file of the inode table (J109): named by its number.
         if links && directory == TABLE_NAME {
             let number = u32::from_str_radix(&entry.name_lossy(), 16).ok().filter(|&n| n != 0);
-            let Some(number) = number.filter(|_| entry.kind == TYPE_FILE || entry.kind == TYPE_SYMLINK) else {
+            let Some(number) = number.filter(|_| entry.kind == TYPE_FILE || entry.kind == TYPE_SYMLINK || (entry.kind == TYPE_SOCKET && self.sockets())) else {
                 self.problem(at, &path, Some(entry.inode), "the inode table holds what is not a numbered file".into(), Kind::Damaged, visit);
                 return;
             };
@@ -537,6 +542,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             TYPE_FILE => self.file(entry, &path, at, visit),
             TYPE_SYMLINK if self.eight() => self.file(entry, &path, at, visit),
+            // A socket's node (version 25): an inode as a file's, empty.
+            TYPE_SOCKET if self.sockets() => self.file(entry, &path, at, visit),
             TYPE_LINKED if links => {
                 visit(Event::Linked { depth, entry });
                 self.named.entry(entry.inode).or_default().push(path);
@@ -709,13 +716,22 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             return;
         }
         if inode.kind != entry.kind {
-            let says = |kind| if kind == TYPE_SYMLINK { "symbolic link" } else { "file" };
+            let says = |kind| match kind {
+                TYPE_SYMLINK => "symbolic link",
+                TYPE_SOCKET => "socket",
+                _ => "file",
+            };
             self.problem(depth, path, Some(entry.inode), format!("the directory says a {}, its inode a {}", says(entry.kind), says(inode.kind)), Kind::Damaged, visit);
             return;
         }
         if inode.kind == TYPE_SYMLINK {
             if inode.size == 0 || inode.size as usize > SYMLINK_MAX || inode.block_count != 0 {
                 self.problem(depth, path, Some(entry.inode), format!("a symbolic link of {} bytes and {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
+                return;
+            }
+        } else if inode.kind == TYPE_SOCKET {
+            if inode.size != 0 || inode.block_count != 0 || inode.inline.is_some() {
+                self.problem(depth, path, Some(entry.inode), format!("a socket of {} bytes and {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
                 return;
             }
         } else if inode.inline.is_some() {

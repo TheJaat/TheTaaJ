@@ -49,7 +49,7 @@ use crate::device::{BlockDevice, DeviceError};
 use crate::format::{
     CommitRecord, FEATURE_RECORD, RECORD_MAX, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
-    TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
+    TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
     VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
@@ -123,6 +123,9 @@ pub enum Error {
     /// A symbolic link, where only a file will do: the volume does not
     /// follow links (version 8) - whoever resolves paths does.
     IsLink,
+    /// A socket's node (version 25), where only a file will do: it has
+    /// no bytes to read or write.
+    IsSocket,
     /// Sealed with a user's key that is not loaded (K184): the file opens
     /// only while its user is logged in.
     Locked,
@@ -177,6 +180,7 @@ impl fmt::Display for Error {
             Error::IntoItself => f.write_str("a directory cannot be moved into itself"),
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
             Error::IsLink => f.write_str("is a symbolic link"),
+            Error::IsSocket => f.write_str("is a socket"),
             Error::Locked => f.write_str("is sealed with a user's key that is not loaded: its user is not logged in"),
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
@@ -3307,7 +3311,7 @@ impl<D: BlockDevice> Volume<D> {
     fn charge_entry(&mut self, entry: &DirEntry, sign: i64, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>, dirs: &mut Vec<(Ptr, usize)>) -> Result<()> {
         match entry.kind {
             TYPE_DIR => dirs.push(((entry.inode, entry.check), depth)),
-            TYPE_FILE | TYPE_SYMLINK => match self.read_inode((entry.inode, entry.check)) {
+            TYPE_FILE | TYPE_SYMLINK | TYPE_SOCKET => match self.read_inode((entry.inode, entry.check)) {
                 Ok(inode) => {
                     let (owner, blocks) = inode.charge();
                     let use_ = delta.entry(owner).or_default();
@@ -5538,8 +5542,8 @@ impl<D: BlockDevice> Volume<D> {
         let missing = || Error::Corrupt(format!("a name for file {number}, which the inode table has not"));
         let table = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR).ok_or_else(missing)?;
         let entry = self.find_in((table.inode, table.check), &table_name(number))?.ok_or_else(missing)?;
-        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK {
-            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file nor a symbolic link")));
+        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK && entry.kind != TYPE_SOCKET {
+            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file, a symbolic link nor a socket")));
         }
         Ok(entry)
     }
@@ -7106,6 +7110,9 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
         }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
         if offset >= file.size {
             return Ok(0);
         }
@@ -7307,6 +7314,9 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
         }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
         let inode = self.read_inode((file.inode, file.check))?;
         let blocks = self.file_blocks(&inode)?;
         if blocks.len() > self.direct_slots() {
@@ -7418,6 +7428,38 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// A socket's node at `path` (version 25, unix-named-1): an inode of
+    /// TYPE_SOCKET, no bytes and no blocks, `mode` its permission bits,
+    /// under an entry of that kind, in one commit. The first one raises
+    /// the volume to 25 (in commits of its own first, `raise_version`'s
+    /// way); a volume that never has one stays as it was. A name taken -
+    /// by a socket too - is Exists: `bind` gives EADDRINUSE.
+    pub fn make_socket(&mut self, path: &str, mode: u16) -> Result<()> {
+        let (dirs, name) = split_leaf(path)?;
+        if self.find(&dirs, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_sockets()?;
+        self.allow_name(name)?;
+        self.change(|v| {
+            let time = v.time_now();
+            let meta = Meta { changed: time, ..Meta::new(mode & 0o7777) };
+            let inode = Inode::new8(0, TYPE_SOCKET, 0, 0, Vec::new(), meta, v.next_stamp(), time);
+            let inode = v.write_meta(&inode.to_block())?;
+            let entry = DirEntry::new(name, inode.0, 0, TYPE_SOCKET).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// The volume made one that may hold sockets' nodes (version 25): of
+    /// version 8 first (checked pointers, the free map on the disk - what
+    /// the records of version 22 need, which 25 has too), then 25.
+    pub fn allow_sockets(&mut self) -> Result<()> {
+        self.allow_checksums()?;
+        self.raise_version(VERSION_SOCKETS)
+    }
+
     /// What the symbolic link at `path` points to, as it was given.
     pub fn read_link(&mut self, path: &str) -> Result<Vec<u8>> {
         let (dirs, name) = split_leaf(path)?;
@@ -7444,6 +7486,9 @@ impl<D: BlockDevice> Volume<D> {
         // The volume does not follow a symbolic link: it has no data.
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
@@ -7579,6 +7624,11 @@ impl<D: BlockDevice> Volume<D> {
         if existing.is_some_and(|entry| entry.kind == TYPE_SYMLINK) {
             return Err(Error::IsLink);
         }
+        // Nor a socket's node (version 25): open(O_CREAT | O_TRUNC) of
+        // one is ENXIO on Linux, not a file in its place.
+        if existing.is_some_and(|entry| entry.kind == TYPE_SOCKET) {
+            return Err(Error::IsSocket);
+        }
         // A file replaced keeps its owner, group and mode (version 8), as
         // a file opened to be written from the start does.
         let old = match existing {
@@ -7662,6 +7712,9 @@ impl<D: BlockDevice> Volume<D> {
         // The volume does not follow a symbolic link: it has no data.
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         let count = length.div_ceil(BLOCK_SIZE as u64) as usize;
         if count > self.direct_slots() {
@@ -7784,6 +7837,9 @@ impl<D: BlockDevice> Volume<D> {
         }
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         let mut blocks = Vec::new();
         self.push_meta(&mut blocks, file.inode);
@@ -8421,7 +8477,7 @@ impl<D: BlockDevice> Volume<D> {
                 // known, or summed when its entry is written. Where blocks
                 // get copies, written again for its own (its attribute
                 // block with it).
-                TYPE_SYMLINK if self.copies => {
+                TYPE_SYMLINK | TYPE_SOCKET if self.copies => {
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     let attributes = match inode.attributes {
                         pointer if pointer.0 != 0 => {
@@ -11592,6 +11648,89 @@ mod tests {
             v.delete(path).unwrap();
         }
         assert_eq!(v.free_blocks(), free, "every block back (the map's own count the same)");
+    }
+
+    // ---- sockets' nodes (version 25, unix-named-1) ---------------------
+
+    #[test]
+    fn a_socket_is_a_node_of_its_own_kind_and_raises_the_volume_only_when_made() {
+        let mut v = mapped();
+        v.make_directory("run").unwrap();
+        v.put("run/file", b"bytes").unwrap();
+        let before = v.superblock().version;
+        assert!(before < VERSION_SOCKETS, "a volume with no socket stays as it was");
+        v.make_socket("run/s", 0o751).unwrap();
+        assert_eq!(v.superblock().version, VERSION_SOCKETS, "the first one raises it");
+        v.make_socket("t", 0o600).unwrap();
+        let mut v = remount(v);
+        let node = v.lookup("run/s").unwrap();
+        assert_eq!((node.kind, node.size), (TYPE_SOCKET, 0));
+        let meta = v.metadata("run/s").unwrap();
+        assert_eq!((meta.kind, meta.size, meta.mode, meta.links), (TYPE_SOCKET, 0, 0o751, 1));
+        assert!(v.list().unwrap().iter().any(|f| f.name == "t" && f.kind == TYPE_SOCKET));
+        // A name taken, by a file or a socket: Exists (bind: EADDRINUSE).
+        assert!(matches!(v.make_socket("run/s", 0o700), Err(Error::Exists)));
+        assert!(matches!(v.make_socket("run/file", 0o700), Err(Error::Exists)));
+        assert!(matches!(v.make_socket("nowhere/s", 0o700), Err(Error::NotFound)));
+        // No bytes: not read, written, cut or replaced by a file.
+        assert!(matches!(v.read_at(&node, 0, &mut [0u8; 4]), Err(Error::IsSocket)));
+        assert!(matches!(v.write_at("run/s", 0, b"x"), Err(Error::IsSocket)));
+        assert!(matches!(v.put("run/s", b"x"), Err(Error::IsSocket)));
+        assert!(matches!(v.truncate("run/s", 0), Err(Error::IsSocket)));
+        assert!(matches!(v.touch("run/s"), Err(Error::IsSocket)));
+        assert!(matches!(v.lookup("run/s/under"), Err(Error::NotDirectory)));
+        // Metadata, a rename, a second name and removal work on the node.
+        v.set_mode("run/s", 0o700).unwrap();
+        v.set_owner("run/s", 5, 6).unwrap();
+        v.rename("run/s", "moved").unwrap();
+        v.link("moved", "run/again").unwrap();
+        let mut v = clean(v);
+        let meta = v.metadata("moved").unwrap();
+        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 2));
+        assert_eq!(v.lookup("run/again").unwrap().kind, TYPE_SOCKET);
+        v.put("over", b"a file").unwrap();
+        v.rename("over", "t").unwrap();
+        assert_eq!(read(&mut v, "t"), b"a file", "a file renamed onto a socket replaces it, as on Linux");
+        for path in ["moved", "run/again", "t"] {
+            v.delete(path).unwrap();
+        }
+        let mut v = clean(v);
+        assert_eq!(v.superblock().version, VERSION_SOCKETS, "raised for good");
+        assert_eq!(read(&mut v, "run/file"), b"bytes");
+        // The raise wrote the free map again, the second name the inode
+        // table: what is left is those, never a socket's block.
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert!(report.problems.is_empty() && report.in_use > 0, "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_socket_node_with_bytes_is_damage_a_check_finds() {
+        let mut v = mapped();
+        v.make_socket("s", 0o700).unwrap();
+        v.make_socket("fine", 0o700).unwrap();
+        // Forged as a bad writer would leave it: a socket's inode saying
+        // 5 bytes, its entry agreeing.
+        let (dirs, name) = split_leaf("s").unwrap();
+        v.change(|v| {
+            let inode = Inode::new8(5, TYPE_SOCKET, 0, 0, Vec::new(), Meta::new(0o700), v.next_stamp(), 1);
+            let inode = v.write_meta(&inode.to_block())?;
+            let entry = DirEntry::new(name, inode.0, 5, TYPE_SOCKET).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+        .unwrap();
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("a socket of 5 bytes"), "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_socket_counts_against_its_owners_quota_as_an_empty_file() {
+        let mut v = mapped();
+        v.make_socket("s", 0o700).unwrap();
+        let entry = v.lookup("s").unwrap();
+        let inode = v.read_inode((entry.inode, entry.check)).unwrap();
+        assert_eq!(inode.charge(), (0, 1), "its inode alone");
     }
 
     #[test]
