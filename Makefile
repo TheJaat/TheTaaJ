@@ -2085,6 +2085,7 @@ keyringtpm64-test: iso64 cprogs64 tfstool-rs
 # copy to the PCR 9 it will measure; its first start unlocks the ring
 # without the passphrase; a kernel nobody sealed for is refused
 # (scripts/tpm-update-test.sh). Passes with a message without swtpm.
+# In TEST64_PARTS (MaK-WSL 549).
 TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
 # put-boot's disk, and room for kernel2.elf (another kernel's size).
 TPMUPDATE64_DISK_BLOCKS = 20480
@@ -8284,6 +8285,7 @@ TEST64_PARTS = \
 	aarch64-keyring-test \
 	tpm64-test \
 	keyringtpm64-test \
+	tpmupdate64-test \
 	users64-test \
 	crypt-root64-test \
 	crypt-restart64-test \
