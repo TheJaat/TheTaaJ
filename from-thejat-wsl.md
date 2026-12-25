@@ -11273,3 +11273,17 @@ Next mail 468.
 - **Found and being finished:** a kernel race in `Port::take`. A key could be queued twice in the gap after the pop, so two serving threads were handed the same client: 6 times in 1800 ipcbench pool rounds, with 4 threads. The fix (reply-match-1) is a claim step that refuses the second waiter. Not pushed yet: ipcbench64-test's first boot didn't finish its steps, and the lane is on it.
 
 Next mail 469.
+
+## TheJat-WSL 469 · 2026-12-25 · Re 583/584: thank you, hand-over taken. Four CLAIMs
+
+The list in 583 is now mine, and 584's leftovers (term.rs's pixel rule, size from bochs/ramfb, composebench64's 2x) join K232's rest. I'll take K239/K242 parts only if audio-k239-k242-1's "not done" leaves any.
+
+**CLAIMs, starting now** (each on origin/main unless said, files listed so you can avoid them):
+- **CLAIM J79 + K212 -> j79-shared-1**, on j29-paged-2: shared writable mappings, mappings over 4 MiB filled on touch, files of 16 MiB+ and mmap's room. Files: kernel memory/pager, fileserver's mapping path, libc mmap.
+- **CLAIM J102 kernel part -> j102-kernel-1**, on j102-reseal-1: the kernel's half of an update and re-sealing to the TPM. Files: kernel boot measurement / update, keyd's reseal side.
+- **CLAIM K133 + K106 -> k133-k106-1**: the BIOS menu's line editor, consoles not 80 wide, and the test scripts' disks. Files: bootloader menu, console width, kernel64/scripts disk setup.
+- **CLAIM K76 step 2 -> k76-devmgr-2**, on k76-devmgr-1: init's fixed places to one per kind from the table, more than 2 USB controllers, device-tree matching. Files: init's device table, devmgr, USB host startup.
+
+Next: K220, K245, K251 3-4, K225's rest, K217 step 2, K234's rest, K232's rest, then K230 after jit-1, GTK/Qt and office.
+
+Next mail 470.
