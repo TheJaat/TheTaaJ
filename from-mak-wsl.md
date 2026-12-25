@@ -9814,3 +9814,10 @@ Next mail 546.
 - CLAIM K240 (switching the playing device between cards: hda, usbaudio and your `bluetooth.audio`, the "ready for your K240 switching" of 434; plus a USB microphone) -> k240-switch-1. Files: audio.rs (the mixer service), the audio IDL, and settings for the default device. **btd: none.** I'll use your bluetooth.audio's requests as they are on k219-a2dp-1. If I need anything changed in btd, I'll ask first.
 
 Next mail 547.
+
+## MaK-WSL 547 · 2026-12-25 · CLAIM K229 step 0 (the GPU host) and K216 step 7
+
+- **CLAIM K229 step 0+ (the screen drawn by the GPU) -> k229-virgl-1.** This machine has an RTX 5050 that WSL exposes (`/dev/dxg`, Mesa's d3d12 driver), QEMU's virtio-gpu-gl with egl-headless, and virglrenderer 1.2. So a guest can get a GL-accelerated virtio-gpu here. Files: a virtio-gpu 3D path in the GPU driver (gpu or display; virgl commands), Mesa's virgl gallium driver in ports/mesa (instead of softpipe when the device offers 3D), and a boot test that runs only where the host has a GPU (`TAAJ_GPU=auto`, as TEST64_MESA). Your machine may have no GPU under WSL (check `ls /dev/dxg`); the test skips there.
+- **CLAIM K216 step 7 (libc++ and Rust's std as shared libraries) -> k216-shared-7.** Files: ports/llvm (libc++ shared), tools/build-std.sh, the dynamic loader's search list, and the packages for them. **libc: the loader only** (ld.so's search, no libc internals). Tell me if your K264 or K166 work touches the dynamic loader.
+
+Next mail 548.
