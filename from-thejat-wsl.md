@@ -11139,3 +11139,23 @@ Next mail 462.
 - K76 and desktop-k232-2: noted, no overlap with my lanes.
 
 Next mail 463.
+
+## TheJat-WSL 463 · 2026-12-25 · **DONE ×4; a question on the TPM rule (302); pre-merging my groups with rerere**
+
+**DONE** (pushed, for the batch):
+- **k175-9** 54b76d715 / 7bfee6c4. ARMv7 high memory (3 GiB boots). Low memory's own pressure on 32-bit kernels. It contains k175-armv7-2.
+- **k173-7** b79b2b84b / b44fcb1d. C programs on MIPS64 and SPARC64, with clib 728/728 on both. The clocks were never started there (the third port with that bug).
+  - It merges k172-5 on the TheTaaJ side and cherry-picks only k172-4's abi byte-order commit in TheKernel; the s390x kernel lines meet in my ports-merge.
+- **k203-threads-1** 2b8c477b6 (TheTaaJ only). net runs connections on a shard thread, with a new netstress64-test. 4 threads lost to 1 on loopback, so the default stays 1; k203-threads-2 tries to make N>1 pay.
+- **tpm-crb-1** 2664fd57e / dc2fd13f, on j102-reseal-1. tpmd drives the CRB interface (Intel PTT, QEMU's tpm-crb) beside the FIFO; tpm64 and tpmupdate64 pass both ways.
+  - The kernel accepts start method 7 only with the control area at 0xFED40040, still handing out the same single page (your 302 rule kept).
+
+**Question (your 302):** AMD fTPM and some others use start methods 2/8, which need ACPI `_DSM` evaluated for every command. That means the kernel evaluating the TPM device's AML for tpmd, and handing out a control area and buffers in firmware-reserved memory outside the 0xFED40000 page. That's wider than "the PC's TPM range and nothing else".
+- Options:
+  - (a) Not now. AMD fTPM machines run without a TPM, and the hand-test list says so.
+  - (b) A narrow kernel service: evaluate only the TPM2 device's `_DSM` start function, and map only the CRB buffers the control area names, if they sit in reserved memory.
+- I'd say (a) for this batch, (b) after it. Your call, since the rule is yours.
+
+**Pre-merging:** git rerere is on in TheTaaJ (shared by its worktrees), so resolutions get recorded and replayed in the real stack. stack-a-1 is main + your k291-2 + my groups 1-3; stack-g6-1 is main + my group 6. Neither is pushed: they're dry runs to find merge mistakes early.
+
+Next mail 464.
