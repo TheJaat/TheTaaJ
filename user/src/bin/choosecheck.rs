@@ -14,15 +14,19 @@
 //!
 //! `session` (chooser-session-2): plays the log-in, to test the display's
 //! routing by door (`gui::choosers`) - it registers a session of its own
-//! on the machine's door (SESSION: a door, a chooser channel it reads
-//! itself, a hold), and checks: SESSION sent on a session's door is
-//! refused; a window opened through the session's door has its choice
+//! on the display's session door, `windows.sessions` (SESSION: a door, a
+//! chooser channel it reads itself, a hold), and checks: SESSION sent on
+//! the machine's `windows` is refused (k279-door-1), and on a session's
+//! door too; a window opened through the session's door has its choice
 //! passed to the session's chooser, never the machine's; the hold closed
 //! (the session ended), the open choice is answered Cancelled, the
 //! chooser told ABANDONED, and a new choice refused. Then a second
 //! session whose chooser ends while it lives (TheJat-WSL's review point
 //! 3): its open choice Cancelled, the next refused - never the
-//! machine's chooser.
+//! machine's chooser; then started again as its log-in does after a
+//! crash (k279-restart-1: SESSION_CHOOSER on the hold, with the new
+//! chooser's requests) - taken, and the window's next choice reaches
+//! the new chooser.
 
 #![no_std]
 #![no_main]
@@ -32,7 +36,7 @@ extern crate alloc;
 use core::fmt::Write;
 
 use gui::chooser::{Forward, Status, ABANDONED};
-use gui::protocol::{SessionAnswer, SESSION};
+use gui::protocol::{SessionAnswer, SESSION, SESSION_CHOOSER};
 use taaj::Handle;
 use taaj::app::{App, AppEvent};
 use taaj::{eprintln, Buffer};
@@ -90,10 +94,20 @@ fn forwarded(chooser: Handle) -> Option<(u32, Handle)> {
 }
 
 fn sessions() -> i64 {
-    let Some(windows) = taaj::services().and_then(|names| names.lookup("windows").ok()) else {
-        log!("session: no windows");
+    let names = taaj::services();
+    let (Some(machine), Some(windows)) = (names.as_ref().and_then(|names| names.lookup("windows").ok()), names.as_ref().and_then(|names| names.lookup("windows.sessions").ok())) else {
+        log!("session: no windows, or no session door");
         return 1;
     };
+    // Not on the machine's door (k279-door-1): only the log-in, which
+    // alone has the session door, registers sessions.
+    match session(machine).map(|(_, _, _, answer)| answer) {
+        Some(Some(SessionAnswer::Refused(why))) => log!("a session through the machine's windows: refused ({why})"),
+        other => {
+            log!("a session through the machine's windows: not refused ({other:?})");
+            return 1;
+        }
+    }
     let Some((door, chooser, hold, registered)) = session(windows) else {
         log!("session: could not send");
         return 1;
@@ -152,7 +166,7 @@ fn sessions() -> i64 {
     }
     drop(app);
     // A second session, whose chooser ends while it lives (point 3).
-    let Some((door, chooser, _hold, Some(SessionAnswer::Registered(id)))) = session(windows) else {
+    let Some((door, chooser, hold, Some(SessionAnswer::Registered(id)))) = session(windows) else {
         log!("second session: not registered");
         return 1;
     };
@@ -183,6 +197,39 @@ fn sessions() -> i64 {
         Some((Status::Refused, None)) => log!("its chooser ended: the next refused"),
         other => {
             log!("its chooser ended: the next {:?}", other.map(|(s, _)| s));
+            return 1;
+        }
+    }
+    // Its log-in starts the chooser again (k279-restart-1): the new
+    // one's requests sent on the hold (SESSION_CHOOSER), the display's
+    // answer the session's own number - and the window chooses again,
+    // through the new chooser.
+    let Ok((again_tx, again)) = taaj::channel_create() else {
+        log!("session: no channel for a new chooser");
+        return 1;
+    };
+    if taaj::send(hold, &[SESSION_CHOOSER], &[again_tx]).is_err() {
+        log!("its chooser started again: the hold did not take it");
+        return 1;
+    }
+    let mut bytes = [0u8; 8];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let answered = match taaj::object_wait_until(&[hold], taaj::ticks() + 5 * abi::TICKS_PER_SECOND) {
+        Ok(Some(_)) => taaj::receive(hold, &mut bytes, &mut handles).ok().and_then(|(n, _)| SessionAnswer::decode(&bytes[..n])),
+        _ => None,
+    };
+    match answered {
+        Some(SessionAnswer::Registered(again_id)) if again_id == id => log!("its chooser started again: taken for session {id}"),
+        other => {
+            log!("its chooser started again: not taken ({other:?})");
+            return 1;
+        }
+    }
+    let _ = app.choose_open("its chooser again");
+    match forwarded(again) {
+        Some((window, _)) => log!("the new chooser was given window {window}'s choice"),
+        None => {
+            log!("its chooser started again: the new one was not given the choice");
             return 1;
         }
     }

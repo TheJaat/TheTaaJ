@@ -34,7 +34,7 @@
 #include <string.h>
 
 #define MAGIC "TAAJSYM1"
-#define BLOCK_SIZE (128 * 1024)
+#define BLOCK_SIZE (256 * 1024) /* abi::symbols::BLOCK_SIZE (256 KiB since symbols-256k-1) */
 
 struct function {
     uint64_t address;

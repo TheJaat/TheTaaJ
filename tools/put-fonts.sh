@@ -21,6 +21,24 @@ for font in "$HERE"/fonts/disk/*.ttf; do
     "$TFSTOOL" put "$DISK" "fonts/$name" "$font" > /dev/null || { echo "put-fonts: cannot put $name on $DISK"; exit 1; }
     count=$((count + 1))
 done
+# The proportional families (k235-fonts-2): DejaVu Sans's four faces in
+# /fonts/sans and DejaVu Serif and Serif Bold in /fonts/serif, whole, as
+# fonts-dejavu-core and fonts-dejavu-extra 2.37 ship them
+# (fonts/README.txt) - for programs that ask for a family, NetSurf
+# first (libc's taaj_fonts_load_family). In directories of their own,
+# so that the terminal and the toolkit, which look only at /fonts' own
+# files, are not changed by them. DejaVu's licence goes with each.
+for family in sans serif; do
+    "$TFSTOOL" mkdir "$DISK" "fonts/$family" > /dev/null 2>&1
+    for font in "$HERE"/fonts/"$family"/*.ttf; do
+        name=$(basename "$font")
+        "$TFSTOOL" rm "$DISK" "fonts/$family/$name" > /dev/null 2>&1
+        "$TFSTOOL" put "$DISK" "fonts/$family/$name" "$font" > /dev/null || { echo "put-fonts: cannot put $family/$name on $DISK"; exit 1; }
+        count=$((count + 1))
+    done
+    "$TFSTOOL" rm "$DISK" "fonts/$family/LICENSE-DejaVu.txt" > /dev/null 2>&1
+    "$TFSTOOL" put "$DISK" "fonts/$family/LICENSE-DejaVu.txt" "$HERE/fonts/LICENSE-DejaVu.txt" > /dev/null || { echo "put-fonts: cannot put $family/LICENSE-DejaVu.txt on $DISK"; exit 1; }
+done
 # Their licences with them (term-14): DejaVu's for DejaVu Sans Mono's
 # bold and oblique faces, the OFL for the Noto fonts.
 for licence in LICENSE-DejaVu.txt LICENSE-OFL.txt; do
@@ -34,4 +52,4 @@ for file in unihan.imedict LICENSE-unicode; do
     "$TFSTOOL" rm "$DISK" "fonts/ime/$file" > /dev/null 2>&1
     "$TFSTOOL" put "$DISK" "fonts/ime/$file" "$HERE/imedict/data/$file" > /dev/null || { echo "put-fonts: cannot put $file on $DISK"; exit 1; }
 done
-echo "put-fonts: $count fonts in /fonts, the input methods' dictionary in /fonts/ime"
+echo "put-fonts: $count fonts in /fonts (/fonts/sans and /fonts/serif with them), the input methods' dictionary in /fonts/ime"

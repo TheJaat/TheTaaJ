@@ -124,6 +124,8 @@ fn display_messages_the_shell_writes() {
     assert_eq!(generated(|out| display::Contrast { on: 1 }.encode(out)), [hand::CONTRAST, 1]);
     assert_eq!(generated(|out| display::Zoom { zoom: 3 }.encode(out)), [hand::ZOOM, 3]);
     assert_eq!(generated(|out| display::Reader { on: 1 }.encode(out)), [hand::READER, 1]);
+    // Two bytes after it (desktop-k232-1): `display scale 2 1`.
+    assert_eq!(generated(|out| display::Scale { output: 1, scale: 2 }.encode(out)), [hand::SCALE, 1, 2]);
     // Nothing after it.
     assert_eq!(generated(|out| display::Bench.encode(out)), [hand::BENCH]);
     assert_eq!(generated(|out| display::Read.encode(out)), [hand::READ]);
@@ -135,7 +137,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 26] = [
+    let cases: [(gp::Request, window::Request); 34] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -162,6 +164,14 @@ fn window_requests_are_gui_s() {
         (gp::Request::Choose { save: false, title: "Open", name: "" }, window::Request::Choose(window::Choose { save: 0, title: "Open", name: "" })),
         (gp::Request::Done(true), window::Request::Done(window::Done { kept: 1 })),
         (gp::Request::Done(false), window::Request::Done(window::Done { kept: 0 })),
+        (gp::Request::Frame(1), window::Request::Frame(window::Frame { serial: 1 })),
+        (gp::Request::Frame(u32::MAX), window::Request::Frame(window::Frame { serial: u32::MAX })),
+        (gp::Request::Scaled(1), window::Request::Scaled(window::Scaled { scale: 1 })),
+        (gp::Request::Scaled(3), window::Request::Scaled(window::Scaled { scale: 3 })),
+        (gp::Request::DragFile { writable: false, name: "notes.txt" }, window::Request::DragFile(window::DragFile { writable: 0, name: "notes.txt" })),
+        (gp::Request::DragFile { writable: true, name: "日记" }, window::Request::DragFile(window::DragFile { writable: 1, name: "日记" })),
+        (gp::Request::Drops(true), window::Request::Drops(window::Drops { on: 1 })),
+        (gp::Request::Drops(false), window::Request::Drops(window::Drops { on: 0 })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -183,12 +193,16 @@ fn window_requests_are_gui_s() {
             window::Request::Opacity(m) => m.encode(out),
             window::Request::Choose(m) => m.encode(out),
             window::Request::Done(m) => m.encode(out),
+            window::Request::Frame(m) => m.encode(out),
+            window::Request::Scaled(m) => m.encode(out),
+            window::Request::DragFile(m) => m.encode(out),
+            window::Request::Drops(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
         assert_eq!(window::Request::decode(&real_bytes), Some(described), "{real:?}");
     }
-    assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES), (1, 1));
+    assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES, window::DragFile::HANDLES), (1, 1, 1));
 }
 
 #[test]
@@ -238,7 +252,16 @@ fn window_events_are_gui_s() {
     check(gp::Event::Chosen { status: gui::chooser::Status::Picked, name: "picture.png" }, &|o| window::Chosen { kind: 21, status: 0, name: "picture.png" }.encode(o));
     check(gp::Event::Chosen { status: gui::chooser::Status::Refused, name: "" }, &|o| window::Chosen { kind: 21, status: 3, name: "" }.encode(o));
     assert_eq!(window::Chosen::HANDLES, 1);
+    // The answer to a frame request (window-frames-1): each outcome.
+    for (outcome, byte) in [(gui::frames::Outcome::Throttled, 0), (gui::frames::Outcome::Shown, 1), (gui::frames::Outcome::Discarded, 2)] {
+        check(gp::Event::Shown { serial: 9, outcome, time: 0x0102_0304_0506_0708, refresh: gui::frames::REFRESH_NS }, &|o| window::Shown { kind: 22, serial: 9, shown: byte, time: 0x0102_0304_0506_0708, refresh: 10_000_000 }.encode(o));
+    }
     assert_eq!(window::Paste::HANDLES, 1);
+    // desktop-k232-1: a scale to draw at; a file dropped, with its handle.
+    check(gp::Event::Scale(2), &|o| window::Scale { kind: 23, scale: 2 }.encode(o));
+    check(gp::Event::Dropped { writable: false, name: "notes.txt" }, &|o| window::Dropped { kind: 24, writable: 0, name: "notes.txt" }.encode(o));
+    check(gp::Event::Dropped { writable: true, name: "a b" }, &|o| window::Dropped { kind: 24, writable: 1, name: "a b" }.encode(o));
+    assert_eq!(window::Dropped::HANDLES, 1);
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
     assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));

@@ -1111,5 +1111,52 @@ impl HostSigned {
     }
 }
 
+/// keyring.bluetooth (bt-keyring-1, K219): btd's narrow channel, for its
+/// bond table across boots. The kept keys it reaches are the system
+/// ring's sealing keys whose names start with this, and nothing else.
+pub const BLUETOOTH_PREFIX: &str = "bluetooth.";
+
+/// Whether keyring.bluetooth may open or make the kept key `name` of
+/// `kind`: a valid name after `bluetooth.`, and a sealing key.
+pub fn bluetooth_key_allowed(name: &str, kind: Kind) -> bool {
+    name.len() > BLUETOOTH_PREFIX.len() && name.starts_with(BLUETOOTH_PREFIX) && valid_name(name) && kind == Kind::Seal
+}
+
+/// Why keyd refuses `message` on keyring.bluetooth (bt-keyring-1), or
+/// None if it answers it there - as on keyring.admin, about the system
+/// ring alone: Ping, Version and State; WaitUnlocked for the ring, or for
+/// a Bluetooth key by name; Open of a `bluetooth.*` name (keyd then
+/// refuses a key of another kind, WRONG_KIND); Make of a sealing key by
+/// such a name. Everything else is refused: a key for the moment (Make
+/// with no name), another name or kind, and every other request -
+/// keyring.admin's (List, Forget, Unlock, Lock, Import, the TPM's, Fresh,
+/// the volumes'), and those that reach a user's ring (Session, Join,
+/// Rewrap, Retire, VolumeKey). A key's own requests on it are not a key.
+pub fn bluetooth_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    use protocols::keyring::{Make, Open, Request, WaitUnlocked};
+    match Request::decode(message) {
+        Some(Request::Ping(_) | Request::Version(_) | Request::State(_)) => None,
+        Some(Request::WaitUnlocked(WaitUnlocked { name })) if name.is_empty() || bluetooth_key_allowed(name, Kind::Seal) => None,
+        Some(Request::Open(Open { name })) if bluetooth_key_allowed(name, Kind::Seal) => None,
+        Some(Request::Make(Make { kind, name })) if Kind::from_u8(kind).is_some_and(|kind| bluetooth_key_allowed(name, kind)) => None,
+        Some(Request::WaitUnlocked(_) | Request::Open(_) | Request::Make(_)) => {
+            Some(b"keyring.bluetooth opens, makes and waits for a Bluetooth key alone: a sealing key named bluetooth.*")
+        }
+        _ => Some(b"not a request on keyring.bluetooth: it opens or makes a Bluetooth key, and waits for the ring, alone"),
+    }
+}
+
+/// Why keyd refuses `message` on the channel of a key opened or made on
+/// keyring.bluetooth (bt-keyring-1), or None: it seals and unseals, and
+/// Describe says its kind alone (keyd leaves out whether it is kept).
+/// No Derive, Sign, Public, SignBlock or SignMemory - nor anything else.
+pub fn bluetooth_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    use protocols::keyring::Request;
+    match Request::decode(message) {
+        Some(Request::Seal(_) | Request::Unseal(_) | Request::Describe(_)) => None,
+        _ => Some(b"a key had on keyring.bluetooth seals and unseals alone"),
+    }
+}
+
 #[cfg(test)]
 mod tests;

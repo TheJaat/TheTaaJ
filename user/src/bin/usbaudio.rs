@@ -42,7 +42,7 @@ use abi::audio;
 use alloc::collections::VecDeque;
 use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
-use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER};
+use usb::audio::{packets_for, Pace, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER, QUEUED_MAX};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
 
 taaj::program!(main);
@@ -84,6 +84,7 @@ impl Speaker {
 struct InFlight {
     seq: u32,
     frames: usize,
+    packets: usize,
 }
 
 /// The stream the mixer started.
@@ -128,6 +129,13 @@ struct Driver {
     page: usize,
     /// When the bus last answered (or the first batch went), in ticks.
     heard_at: u64,
+    /// The last sound's, for LATENCY once it has ended (k239-lead-1).
+    last: audio::Latency,
+    /// The frames each batch carries (k240-feedback-1): the speaker's
+    /// rate, or what its feedback endpoint says it wants.
+    pace: Pace,
+    /// The feedback's first rate has been said (once a speaker).
+    feedback_said: bool,
 }
 
 fn answer(to: Handle, reply: &[u8]) {
@@ -140,6 +148,35 @@ impl Driver {
         let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return 0 };
         let ms = (LEAD_MS + LEAD_STEP_MS * u64::from(stream.underruns)).min(LEAD_MOST_MS);
         (u64::from(speaker.sound.rate) * ms / 1000) as usize
+    }
+
+    /// LATENCY's answer for the stream now (k239-lead-1), in
+    /// microseconds; the last sound's if none is playing.
+    fn latency(&self) -> audio::Latency {
+        let (Some(speaker), Some(stream)) = (&self.speaker, &self.stream) else { return self.last };
+        let rate = u64::from(speaker.sound.rate.max(1));
+        let us = |frames: u64| u32::try_from(frames * 1_000_000 / rate).unwrap_or(u32::MAX);
+        let ms_of = |underruns: u32| (LEAD_MS + LEAD_STEP_MS * u64::from(underruns)).min(LEAD_MOST_MS) as u32 * 1000;
+        let a = stream.ahead;
+        let (least, most, average) = if a.3 > 0 { (us(a.0), us(a.1), us(a.2 / a.3)) } else { (0, 0, 0) };
+        audio::Latency {
+            playing: true,
+            // The lead only grows here (one step an underrun).
+            lead: ms_of(stream.underruns),
+            lead_most: ms_of(stream.underruns),
+            underruns: stream.underruns,
+            ahead_least: least,
+            ahead_most: most,
+            ahead_average: average.clamp(least, most),
+            ahead_count: u32::try_from(a.3).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The stream about to end: kept for LATENCY.
+    fn keep_latency(&mut self) {
+        if self.stream.is_some() {
+            self.last = audio::Latency { playing: false, ..self.latency() };
+        }
     }
 
     /// Frames ahead of the speaker: queued here, and in flight.
@@ -157,6 +194,7 @@ impl Driver {
     /// The stream ended (STOP, or the speaker gone): held answers given
     /// `status`. What is in flight goes on, and is answered by the bus.
     fn end(&mut self, status: u8) {
+        self.keep_latency();
         if let Some(stream) = self.stream.take() {
             for held in [stream.held, stream.draining].into_iter().flatten() {
                 answer(held, &[status]);
@@ -184,13 +222,22 @@ impl Driver {
         let lead = self.lead_frames().max(batch_frames);
         loop {
             let in_flight: usize = self.in_flight.iter().map(|b| b.frames).sum();
+            // And no more packets than the bus queues on the endpoint
+            // (k240-uac2-1): at high speed, a packet every microframe, 48
+            // are 6 ms - fewer than the batches the buffer holds.
+            let packets_in_flight: usize = self.in_flight.iter().map(|b| b.packets).sum();
             let Some(stream) = self.stream.as_mut() else { return };
             let draining = stream.draining.is_some();
             let ready = stream.queue.len() >= batch_frames || (draining && !stream.queue.is_empty());
-            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 {
+            if !ready || in_flight >= lead || self.in_flight.len() >= BUFFER / BATCH_SPAN - 1 || packets_in_flight + packets_max > QUEUED_MAX {
                 return;
             }
-            let frames = stream.queue.len().min(batch_frames);
+            // The batch's frames: the pace's (its rate times the batch's
+            // time, the fraction carried), within the packets' room; the
+            // last of a sound, what is left.
+            let room = packets_max * (usize::from(speaker.sound.packet) / speaker.sound.frame_bytes().max(1));
+            let paced = self.pace.frames(packets_max, speaker.sound.interval_us, room.min(BATCH_SPAN / speaker.sound.frame_bytes().max(1)));
+            let frames = stream.queue.len().min(paced);
             // The sound's last batch: made whole packets with silence
             // (less than a packet's time, under a millisecond). QEMU's
             // `usb-audio` takes a packet only if it is exactly its
@@ -232,7 +279,7 @@ impl Driver {
             if self.in_flight.is_empty() {
                 self.heard_at = taaj::ticks();
             }
-            self.in_flight.push_back(InFlight { seq: self.seq, frames });
+            self.in_flight.push_back(InFlight { seq: self.seq, frames, packets });
             stream.flowing = true;
             self.page = (self.page + 1) % (BUFFER / BATCH_SPAN);
         }
@@ -288,6 +335,7 @@ impl Driver {
             };
             println!("[usbaudio] played {} bytes{delay}", stream.given);
             let drained = stream.draining.take();
+            self.keep_latency();
             self.stream = None;
             if let Some(to) = drained {
                 answer(to, &[audio::OK]);
@@ -303,6 +351,13 @@ impl Driver {
             }
         };
         match request.split_first() {
+            Some((&audio::LATENCY, [])) => {
+                if let Some(to) = reply_to {
+                    let mut reply = [0u8; 1 + audio::Latency::BYTES];
+                    reply[1..].copy_from_slice(&self.latency().encode());
+                    answer(to, &reply);
+                }
+            }
             Some((&audio::INFO, [])) => {
                 let text = match &self.speaker {
                     Some(s) => alloc::format!(
@@ -434,9 +489,19 @@ impl Driver {
                         device.vendor, device.product, sound.channels, sound.bits, sound.rate, sound.interval_us
                     );
                     self.speaker = Some(Speaker { slot: device.slot, port: device.port, route: device.route, vendor: device.vendor, product: device.product, sound });
+                    self.pace = Pace::new(sound.rate);
+                    self.feedback_said = false;
                 }
             }
             Message::Detached { slot } if self.speaker.is_some_and(|s| s.slot == slot) => self.lose_speaker("was unplugged"),
+            // Its feedback endpoint's rate (k240-feedback-1), checked
+            // again here: the bus is another program.
+            Message::Feedback { slot, millihertz } if self.speaker.is_some_and(|s| s.slot == slot) => {
+                if self.pace.follow(u64::from(millihertz)) && !self.feedback_said {
+                    self.feedback_said = true;
+                    println!("[usbaudio] the speaker's feedback: it wants {}.{:03} Hz", millihertz / 1000, millihertz % 1000);
+                }
+            }
             Message::Done { seq, result } => self.done(
                 seq,
                 match result {
@@ -503,7 +568,7 @@ fn main() -> i64 {
         println!("[usbaudio] usb is not there");
         return 2;
     }
-    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0 };
+    let mut driver = Driver { link, buffer: None, speaker: None, dither: mix::Dither::new(), stream: None, in_flight: VecDeque::new(), seq: 0, page: 0, heard_at: 0, last: audio::Latency::default(), pace: Pace::new(48_000), feedback_said: false };
     let mut welcomed = false;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];

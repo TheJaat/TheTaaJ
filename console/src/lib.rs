@@ -22,6 +22,13 @@
 mod reflow;
 pub use reflow::Spot;
 
+#[cfg(any(test, feature = "deep"))]
+extern crate alloc;
+#[cfg(any(test, feature = "deep"))]
+mod deep;
+#[cfg(any(test, feature = "deep"))]
+pub use deep::{Deep, DEEP_BUDGET};
+
 pub mod font {
     /// Glyph size in pixels.
     pub const WIDTH: usize = 5;
@@ -115,19 +122,23 @@ const NOWHERE: u32 = u32::MAX;
 /// back with Shift+PageUp and the wheel - a long build's or a test's
 /// output, a long listing. Thousands, as the item asks (xterm keeps 1024
 /// by default, GNOME's terminal 10,000); a bound, so that the history
-/// fits in the memory init keeps for the terminal. 5000 since
-/// k270-scrollback-1 (1000 before): the words below hold that many rows
-/// of 36 characters in one look.
-pub const HISTORY_LINES: usize = 5000;
+/// fits in the memory init keeps for the terminal. 20,000 since
+/// k270-budget-1 (5000 since k270-scrollback-1, 1000 before): the bytes
+/// below hold that many rows of a build's output.
+pub const HISTORY_LINES: usize = 20_000;
 
-/// The words the history is kept in: each row two (its length, its first
-/// look), then one a character up to its last cell written and two for
-/// each change of look (k270-scrollback-1; two a cell before) - so short
-/// and plain lines take little. 192 Ki words, 768 KiB: 5000 rows of 36
-/// plain characters, about 2000 of 96; rows of a wide window filled to
-/// the edge, or a look changing at every cell, are fewer, the oldest
-/// dropped first.
-pub const HISTORY_WORDS: usize = 192 * 1024;
+/// The bytes the history is kept in: each row eight (its length, its
+/// first look), then a byte a cell up to its last cell written (the
+/// character itself when it is ASCII or Latin-1, with four more for any
+/// other), and six for each change of look (k270-budget-1; a word a cell
+/// before, two before k270-scrollback-1): short and plain lines take
+/// little. 960 KiB (768 KiB before k270-budget-1, as much as init's kept
+/// memory has room for beside the other panes' text and its margin, a
+/// check in term.rs): 20,000 rows of a build's 36 characters, about
+/// 11,000 plain rows of 80, 3000 of 80 in Cyrillic or Devanagari; rows
+/// of a wide window filled to the edge, or a look changing at every
+/// cell, are fewer, the oldest dropped first.
+pub const HISTORY_BYTES: usize = 960 * 1024;
 
 /// The most numbers one control sequence carries; more and it is
 /// ignored. 16 is xterm's own limit (and SGR's longest useful form,
@@ -241,8 +252,14 @@ const DIRECT_PROBES: usize = 32;
 /// and room for 5000 of them - a terminal started after an update finds
 /// its old grid unlike its own, and starts empty, once. 12
 /// (k269-margins-1): the left and right margins (DECSLRM), after the
-/// scrolling region's rows.
-pub const LAYOUT: u32 = 0x5447_000C;
+/// scrolling region's rows. 13 (k270-budget-1): the history a byte a
+/// cell, in 960 KiB, with room for 20,000 rows - again a blank screen,
+/// once, after the update. 14 (k270-bmp-1): the rest of the Basic
+/// Multilingual Plane in two bytes, not four (a row's characters outside
+/// Latin-1 in UTF-16, without their columns) - a blank screen, once. 15
+/// (k270-more-1): the link to the terminal's own history past this one
+/// (`Deep`), at the grid's end - a blank screen, once.
+pub const LAYOUT: u32 = 0x5447_000F;
 
 /// The cursor's shape a program asked for (DECSCUSR, `CSI Ps SP q`;
 /// term-27): what `Grid::cursor_style` gives, with whether it blinks.
@@ -326,6 +343,29 @@ impl Colour {
             Colour::Rgb(r, g, b) => (r, g, b),
         }
     }
+}
+
+/// A look as a row keeps it outside the grid (k270-more-1, `Deep`): its
+/// 24-bit colours the nearest of the 256 (their slots are the grid's, and
+/// may name another colour later - `collect_colours` does the same to the
+/// kept history when slots run short), a link plain text in its link's
+/// colour (`forget_link`'s way: the entry may hold another address
+/// later). Everything else - the 256, bold, underline - as it was.
+#[cfg(any(test, feature = "deep"))]
+fn settled(look: u32, direct: &[u32; DIRECT_COLOURS], links: &[LinkEntry; LINKS]) -> u32 {
+    let look = if look & LINK != 0 { (look & !(LINK | COLOUR_MASK)) | (links[(look & COLOUR_MASK) as usize % LINKS].colour & COLOUR_MASK) } else { look };
+    let mut attr = Attr(look);
+    let nearer = |bits: u32| match Colour::decode(bits, direct) {
+        Colour::Rgb(r, g, b) => Colour::Index(nearest(r, g, b)).encode(),
+        _ => 0,
+    };
+    if attr.foreground_bits() & DIRECT != 0 {
+        attr = attr.with_foreground(nearer(attr.foreground_bits()));
+    }
+    if attr.background_bits() & DIRECT != 0 {
+        attr = attr.with_background(nearer(attr.background_bits()));
+    }
+    attr.0
 }
 
 /// The one of the 256 nearest to a colour (term-7): of the cube's and the
@@ -557,73 +597,328 @@ const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOU
 /// times in one write loses the last ones, not the terminal its memory.
 pub const REPLIES_MAX: usize = 128;
 
-/// The lines that scrolled off the top (K270): a ring of words, each row
-/// in the form `put_row` writes - its header, its first look, its
-/// characters, then a (column, look) pair for each cell whose look is not
-/// the one before it - the oldest dropped when there is no room. A row's
-/// look is kept once, not once a cell (k270-scrollback-1): a line of
-/// plain text costs about a word a character, half what it did, and the
-/// same words keep HISTORY_LINES of them. Plain numbers, as the grid:
-/// read through `%` wherever an index comes from memory, so a history
-/// found after a crash is never read outside itself, whatever is in it.
+/// The lines that scrolled off the top (K270): a ring of bytes, each row
+/// in the form `put_row` writes - its header, its first look, a byte a
+/// cell, the characters that have no byte of their own in UTF-16, then a
+/// (column, look) pair for each cell whose look is not the one before
+/// it - the oldest dropped when there is no room. A row's look is kept
+/// once, not once a cell (k270-scrollback-1); a plain character is one
+/// byte, not a word (k270-budget-1): a line of a build's output costs
+/// about a byte a character, and the same memory keeps four times the
+/// rows; any other character of the BMP (Cyrillic, Greek, Devanagari,
+/// CJK, box drawing) is three bytes, not five (k270-bmp-1). Plain numbers, as the grid: read through `%` wherever an index
+/// comes from memory, so a history found after a crash is never read
+/// outside itself, whatever is in it.
 #[repr(C)]
 struct History {
-    words: [u32; HISTORY_WORDS],
-    /// Where each row starts in `words`, a ring from `first`.
+    bytes: [u8; HISTORY_BYTES],
+    /// Where each row starts in `bytes`, a ring from `first`.
     starts: [u32; HISTORY_LINES],
     first: u32,
     count: u32,
-    /// The next free word.
+    /// The next free byte.
     end: u32,
 }
 
 /// In a history row's header: the row goes on in the next one (term-19).
 pub(crate) const CONTINUES: u32 = 1 << 31;
 /// The header's cell count (at most MAX_COLUMNS, read through `min`).
-const LENGTH: u32 = 0xFFFF;
-/// The header's count of look changes, above LENGTH.
-const CHANGES_SHIFT: u32 = 16;
-const CHANGES: u32 = 0x7FFF;
-const _: () = assert!(MAX_COLUMNS as u32 <= CHANGES && CHANGES <= LENGTH);
+const LENGTH: u32 = 0x3FF;
+/// The header's count of the UTF-16 units its escaped characters take
+/// (k270-bmp-1; two a cell at most), above LENGTH; and its count of look
+/// changes (one a cell at most), above that: nine bits, MAX_COLUMNS is
+/// 320.
+const UNITS_SHIFT: u32 = 10;
+const UNITS: u32 = 0x7FF;
+const CHANGES_SHIFT: u32 = 21;
+const COUNT: u32 = 0x1FF;
+/// In a history row's header: one of its escaped characters is a
+/// surrogate pair (k270-bmp-1), so an escaped cell's place in the list is
+/// not the count of those before it - `cell_at` walks the list. Without
+/// it (every row of text in the BMP) the count is the place.
+const PAIRS: u32 = 1 << 30;
+const _: () = assert!(MAX_COLUMNS as u32 <= LENGTH && 2 * MAX_COLUMNS as u32 <= UNITS && MAX_COLUMNS as u32 <= COUNT);
+const _: () = assert!(LENGTH < 1 << UNITS_SHIFT && UNITS < 1 << (CHANGES_SHIFT - UNITS_SHIFT) && COUNT << CHANGES_SHIFT < PAIRS && PAIRS < CONTINUES);
 
-/// A row's shape, from its header: cells, look changes, whether it goes
-/// on. Whatever the header holds, at most MAX_COLUMNS cells and at most
-/// one change a cell.
-fn row_shape(header: u32) -> (usize, usize, bool) {
+/// A cell's byte (k270-budget-1): the character itself when it is ASCII
+/// or Latin-1's letters and signs (U+00A0-00FF) - nearly all of what
+/// programs write; WIDE_BYTE for a wide character's second cell; and for
+/// any other character ESCAPED, the character then the row's next in its
+/// list of escaped characters. 0x82-0x9F (the C1 controls, never a cell's
+/// character) are never written; read from memory after a crash, they
+/// are U+FFFD.
+///
+/// The list is UTF-16 (k270-bmp-1), in column order, without columns: a
+/// character of the BMP is one unit, two bytes - Cyrillic, Devanagari,
+/// CJK and the rest of what a terminal shows outside Latin-1 - and one
+/// past it (an emoji) a surrogate pair, four. Before, each was a word
+/// holding its column and the character (k270-budget-1): five bytes a
+/// cell, now three. The cost: an escaped cell's place in the list is
+/// found by counting the ESCAPED bytes before it (`cell_at`), not by
+/// halving the list. A cell's cost is still its character's alone
+/// (`units_of`), whatever row it is in, so a re-wrap still works in
+/// place (reflow's sizes).
+const WIDE_BYTE: u8 = 0x80;
+const ESCAPED: u8 = 0x81;
+/// What a value that is not a character is kept as - a surrogate's
+/// code point, or one past U+10FFFF: only a grid found after a crash
+/// has one in a cell (or a marked cell whose entry is gone). Read back,
+/// a broken surrogate pair is the same.
+const REPLACEMENT: u32 = 0xFFFD;
+
+/// The byte a cell's character is kept as, if it has one.
+fn byte_of(c: u32) -> Option<u8> {
+    match c {
+        0..=0x7F | 0xA0..=0xFF => Some(c as u8),
+        WIDE => Some(WIDE_BYTE),
+        _ => None,
+    }
+}
+
+/// The UTF-16 units a cell's character takes in its row's list
+/// (k270-bmp-1): none for one with a byte of its own, two past the BMP,
+/// else one (what is not a character is kept as U+FFFD, one). Depends
+/// on the character alone: reflow's sizes need that.
+pub(crate) fn units_of(c: u32) -> usize {
+    match c {
+        _ if byte_of(c).is_some() => 0,
+        0x1_0000..=0x10_FFFF => 2,
+        _ => 1,
+    }
+}
+
+/// The character at unit `i` of a row's list of `units` from `at`, and
+/// the unit after it. Past the list's end, or a surrogate that is not
+/// half of a pair (memory after a crash), U+FFFD - never a read outside
+/// the row's list.
+fn unit_char<S: Store + ?Sized>(bytes: &S, at: usize, units: usize, i: usize) -> (u32, usize) {
+    if i >= units {
+        return (REPLACEMENT, i);
+    }
+    let high = u32::from(get16(bytes, at + 2 * i));
+    match high {
+        0xD800..=0xDBFF if i + 1 < units => match u32::from(get16(bytes, at + 2 * i + 2)) {
+            low @ 0xDC00..=0xDFFF => (0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00), i + 2),
+            _ => (REPLACEMENT, i + 1),
+        },
+        0xD800..=0xDFFF => (REPLACEMENT, i + 1),
+        c => (c, i + 1),
+    }
+}
+
+/// Where history rows are read from (k270-more-1): the kept ring, every
+/// index `%` its size; or a row copied out of it into term's own memory
+/// (`Deep`), a slice it fills - read there with no `%`, and a byte past
+/// the slice is 0 (never, for a row `Deep` took whole), not a panic.
+/// One reading of the form, for both: `cell_in`, `row_in`.
+pub(crate) trait Store {
+    fn byte(&self, at: usize) -> u8;
+    /// How many of the bytes `from..from + len` are `byte`.
+    fn count(&self, from: usize, len: usize, byte: u8) -> usize;
+}
+
+impl Store for [u8; HISTORY_BYTES] {
+    fn byte(&self, at: usize) -> u8 {
+        self[at % HISTORY_BYTES]
+    }
+
+    /// Counted a slice at a time (one, or two where the range wraps), so
+    /// the compiler may count many at once - `cell_in` counts up to a
+    /// row's ESCAPED cells for each escaped cell it reads.
+    fn count(&self, from: usize, len: usize, byte: u8) -> usize {
+        let from = from % HISTORY_BYTES;
+        let len = len.min(HISTORY_BYTES);
+        let first = len.min(HISTORY_BYTES - from);
+        let count = |slice: &[u8]| slice.iter().filter(|&&b| b == byte).count();
+        count(&self[from..from + first]) + count(&self[..len - first])
+    }
+}
+
+impl Store for [u8] {
+    fn byte(&self, at: usize) -> u8 {
+        self.get(at).copied().unwrap_or(0)
+    }
+
+    fn count(&self, from: usize, len: usize, byte: u8) -> usize {
+        let from = from.min(self.len());
+        self[from..from + len.min(self.len() - from)].iter().filter(|&&b| b == byte).count()
+    }
+}
+
+/// A word of the history, four bytes little-endian from `at` (each `%`
+/// the ring, in the ring).
+fn get32<S: Store + ?Sized>(bytes: &S, at: usize) -> u32 {
+    u32::from_le_bytes(core::array::from_fn(|k| bytes.byte(at + k)))
+}
+
+fn put32(bytes: &mut [u8; HISTORY_BYTES], at: usize, value: u32) {
+    for (k, byte) in value.to_le_bytes().into_iter().enumerate() {
+        bytes[(at + k) % HISTORY_BYTES] = byte;
+    }
+}
+
+fn get16<S: Store + ?Sized>(bytes: &S, at: usize) -> u16 {
+    u16::from_le_bytes([bytes.byte(at), bytes.byte(at + 1)])
+}
+
+fn put16(bytes: &mut [u8; HISTORY_BYTES], at: usize, value: u16) {
+    let [low, high] = value.to_le_bytes();
+    (bytes[at % HISTORY_BYTES], bytes[(at + 1) % HISTORY_BYTES]) = (low, high);
+}
+
+/// A row's shape, from its header: cells, the UTF-16 units of its
+/// escaped characters, look changes, whether it goes on. Whatever the
+/// header holds, at most MAX_COLUMNS cells, two units and one change a
+/// cell.
+fn row_shape(header: u32) -> (usize, usize, usize, bool) {
     let n = ((header & LENGTH) as usize).min(MAX_COLUMNS);
-    let changes = (((header >> CHANGES_SHIFT) & CHANGES) as usize).min(n);
-    (n, changes, header & CONTINUES != 0)
+    let units = (((header >> UNITS_SHIFT) & UNITS) as usize).min(2 * n);
+    let changes = (((header >> CHANGES_SHIFT) & COUNT) as usize).min(n);
+    (n, units, changes, header & CONTINUES != 0)
 }
 
-/// The words a row of `n` cells and `changes` look changes takes: the
-/// header, the first look, a word a character, two a change.
-const fn row_words(n: usize, changes: usize) -> usize {
-    2 + n + 2 * changes
+/// The bytes a row of `n` cells, `units` UTF-16 units of escaped
+/// characters and `changes` look changes takes: the header and the first
+/// look, a byte a cell, two a unit, six a change (its column, its look).
+/// Every cell and every change costs the same whichever row it is in, so
+/// a line's bytes are eight a row plus what its cells and changes cost -
+/// they grow and shrink with its rows when it is wrapped again
+/// (reflow's in-place passes need that).
+pub(crate) const fn row_bytes(n: usize, units: usize, changes: usize) -> usize {
+    8 + n + 2 * units + 6 * changes
 }
 
-/// A row of `n` cells, `cell(k)` each (character, look), written into the
-/// ring from `start`: its length in words. `lead`: the row goes on from
-/// the one before it whose last look was this one - a change at column 0
-/// is kept when the row's first look differs from it, so that a line's
-/// changes are the same however its rows are cut (reflow's sizes).
-fn put_row(words: &mut [u32; HISTORY_WORDS], start: usize, n: usize, cell: impl Fn(usize) -> (u32, u32), lead: Option<u32>, more: bool) -> usize {
-    let n = n.min(MAX_COLUMNS);
-    let mut changes = 0;
+/// A row of `n` cells, `cell(k)` each: the units of its escaped
+/// characters and its changes of look, as `put_row` writes them. `lead`:
+/// the look the row goes on from, if it goes on from one.
+fn row_counts(n: usize, cell: &impl Fn(usize) -> (u32, u32), lead: Option<u32>) -> (usize, usize) {
+    let (mut units, mut changes) = (0, 0);
     let mut before = lead;
     for k in 0..n {
         let (c, look) = cell(k);
-        words[(start + 2 + k) % HISTORY_WORDS] = c;
+        units += units_of(c);
+        changes += usize::from(before.is_some_and(|b| b != look));
+        before = Some(look);
+    }
+    (units, changes)
+}
+
+/// A row of `n` cells, `cell(k)` each (character, look), written into the
+/// ring from `start`: its length in bytes. `lead`: the row goes on from
+/// the one before it whose last look was this one - a change at column 0
+/// is kept when the row's first look differs from it, so that a line's
+/// changes are the same however its rows are cut (reflow's sizes).
+fn put_row(bytes: &mut [u8; HISTORY_BYTES], start: usize, n: usize, cell: impl Fn(usize) -> (u32, u32), lead: Option<u32>, more: bool) -> usize {
+    let n = n.min(MAX_COLUMNS);
+    let (units, changes) = row_counts(n, &cell, lead);
+    let (units_at, changes_at) = (start + 8 + n, start + 8 + n + 2 * units);
+    let (mut unit, mut changed, mut pairs) = (0, 0, false);
+    let mut before = lead;
+    for k in 0..n {
+        let (c, look) = cell(k);
+        bytes[(start + 8 + k) % HISTORY_BYTES] = match byte_of(c) {
+            Some(byte) => byte,
+            None => {
+                // UTF-16, as `units_of` counts it.
+                let c = char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER);
+                pairs |= c.len_utf16() == 2;
+                for half in c.encode_utf16(&mut [0; 2]) {
+                    put16(bytes, units_at + 2 * unit, *half);
+                    unit += 1;
+                }
+                ESCAPED
+            }
+        };
         if before.is_some_and(|b| b != look) {
-            words[(start + 2 + n + 2 * changes) % HISTORY_WORDS] = k as u32;
-            words[(start + 3 + n + 2 * changes) % HISTORY_WORDS] = look;
-            changes += 1;
+            let at = changes_at + 6 * changed;
+            bytes[at % HISTORY_BYTES] = k as u8;
+            bytes[(at + 1) % HISTORY_BYTES] = (k >> 8) as u8;
+            put32(bytes, at + 2, look);
+            changed += 1;
         }
         before = Some(look);
     }
-    words[(start + 1) % HISTORY_WORDS] = if n > 0 { cell(0).1 } else { 0 };
-    words[start % HISTORY_WORDS] = n as u32 | (changes as u32) << CHANGES_SHIFT | if more { CONTINUES } else { 0 };
-    row_words(n, changes)
+    put32(bytes, start + 4, if n > 0 { cell(0).1 } else { 0 });
+    put32(bytes, start, n as u32 | (units as u32) << UNITS_SHIFT | (changes as u32) << CHANGES_SHIFT | if pairs { PAIRS } else { 0 } | if more { CONTINUES } else { 0 });
+    row_bytes(n, units, changes)
 }
+
+/// Cell `column` (< its length) of the row that starts at `start` in
+/// `bytes` (the ring, or a row in `Deep`): its character - its byte, or
+/// the next of the row's escaped characters after those of the cells
+/// before it - and its look - the last change at or before it, found by
+/// halving, else the row's first look.
+fn cell_in<S: Store + ?Sized>(bytes: &S, start: usize, column: usize) -> (u32, u32) {
+    let (n, units, changes, _) = row_shape(get32(bytes, start));
+    let c = match bytes.byte(start + 8 + column) {
+        WIDE_BYTE => WIDE,
+        ESCAPED => {
+            // Its place in the list (k270-bmp-1): the escaped cells
+            // before it, counted. In a row without a surrogate pair
+            // each is one unit, and the place is that count; in one
+            // with (PAIRS) the list is walked a character at a time.
+            let before = bytes.count(start + 8, column, ESCAPED);
+            let at = start + 8 + n;
+            if get32(bytes, start) & PAIRS == 0 {
+                unit_char(bytes, at, units, before).0
+            } else {
+                let mut i = 0;
+                for _ in 0..before {
+                    i = unit_char(bytes, at, units, i).1;
+                }
+                unit_char(bytes, at, units, i).0
+            }
+        }
+        0x82..=0x9F => REPLACEMENT,
+        byte => u32::from(byte),
+    };
+    // The changes are in column order: the first one past `column`.
+    let at = start + 8 + n + 2 * units;
+    let (mut low, mut high) = (0, changes);
+    while low < high {
+        let middle = (low + high) / 2;
+        if get16(bytes, at + 6 * middle) as usize <= column {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    let look = if low == 0 { get32(bytes, start + 4) } else { get32(bytes, at + 6 * (low - 1) + 2) };
+    (c, look)
+}
+
+/// Every cell of the row that starts at `start`, in order, to `cell`
+/// (column, (character, look)): what `cell_in` gives each, read in one
+/// walk of the row rather than a halving and a count a cell (a
+/// re-wrap reads every row). The same as `cell_in` for any row this
+/// code wrote; for one whose changes are out of order, or whose list
+/// holds a surrogate pair its header does not say it has (PAIRS) -
+/// memory after a crash - a different look or character, still from
+/// inside the row.
+fn row_in<S: Store + ?Sized>(bytes: &S, start: usize, mut cell: impl FnMut(usize, (u32, u32))) {
+    let (n, units, changes, _) = row_shape(get32(bytes, start));
+    let (units_at, changes_at) = (start + 8 + n, start + 8 + n + 2 * units);
+    let (mut unit, mut change) = (0, 0);
+    let mut look = get32(bytes, start + 4);
+    for column in 0..n {
+        while change < changes && get16(bytes, changes_at + 6 * change) as usize <= column {
+            look = get32(bytes, changes_at + 6 * change + 2);
+            change += 1;
+        }
+        let c = match bytes.byte(start + 8 + column) {
+            WIDE_BYTE => WIDE,
+            ESCAPED => {
+                let (c, next) = unit_char(bytes, units_at, units, unit);
+                unit = next;
+                c
+            }
+            0x82..=0x9F => REPLACEMENT,
+            byte => u32::from(byte),
+        };
+        cell(column, (c, look));
+    }
+}
+
 
 impl History {
     fn clear(&mut self) {
@@ -631,7 +926,7 @@ impl History {
     }
 
     fn sound(&self) -> bool {
-        (self.first as usize) < HISTORY_LINES && self.count as usize <= HISTORY_LINES && (self.end as usize) < HISTORY_WORDS
+        (self.first as usize) < HISTORY_LINES && self.count as usize <= HISTORY_LINES && (self.end as usize) < HISTORY_BYTES
     }
 
     fn len(&self) -> usize {
@@ -641,34 +936,33 @@ impl History {
     /// Where the row `back` rows up (1 the newest; `back` in 1..=len)
     /// starts.
     fn start_back(&self, back: usize) -> usize {
-        self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_WORDS
+        self.starts[(self.first as usize + self.len() - back) % HISTORY_LINES] as usize % HISTORY_BYTES
     }
 
-    /// The row that starts at `start`: its cells, changes and whether it
-    /// goes on.
-    fn shape_at(&self, start: usize) -> (usize, usize, bool) {
-        row_shape(self.words[start % HISTORY_WORDS])
+    /// The row that starts at `start`: its cells, its escaped
+    /// characters' units, changes and whether it goes on.
+    fn shape_at(&self, start: usize) -> (usize, usize, usize, bool) {
+        row_shape(get32(&self.bytes, start))
+    }
+
+    /// Where the changes of the row that starts at `start` begin.
+    fn changes_at(&self, start: usize) -> usize {
+        let (n, units, _, _) = self.shape_at(start);
+        start + 8 + n + 2 * units
     }
 
     /// Cell `column` (< its length) of the row that starts at `start`:
-    /// its character, and its look - the last change at or before it,
-    /// found by halving, else the row's first look.
+    /// its character - its byte, or the next of the row's escaped
+    /// characters after those of the cells before it - and its look - the
+    /// last change at or before it, found by halving, else the row's
+    /// first look.
     fn cell_at(&self, start: usize, column: usize) -> (u32, u32) {
-        let (n, changes, _) = self.shape_at(start);
-        let word = |i: usize| self.words[(start + i) % HISTORY_WORDS];
-        let c = word(2 + column);
-        // The changes are in column order: the first one past `column`.
-        let (mut low, mut high) = (0, changes);
-        while low < high {
-            let middle = (low + high) / 2;
-            if word(2 + n + 2 * middle) as usize <= column {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        let look = if low == 0 { word(1) } else { word(3 + n + 2 * (low - 1)) };
-        (c, look)
+        cell_in(&self.bytes, start, column)
+    }
+
+    /// Every cell of the row that starts at `start`, in order: `row_in`.
+    fn row_into(&self, start: usize, cell: impl FnMut(usize, (u32, u32))) {
+        row_in(&self.bytes, start, cell)
     }
 
     /// The last look of the newest row, if it goes on in the row about to
@@ -681,46 +975,61 @@ impl History {
         }
         let start = self.start_back(1);
         match self.shape_at(start) {
-            (n, _, true) if n > 0 => Some(self.cell_at(start, n - 1).1),
+            (n, _, _, true) if n > 0 => Some(self.cell_at(start, n - 1).1),
             _ => None,
         }
     }
 
     /// A row of `n` cells, `cell(k)` each: the oldest rows dropped until
-    /// there is room for it (and one word more, so that the end never
+    /// there is room for it (and one byte more, so that the end never
     /// catches up with the oldest row's start - then "full" and "empty"
     /// would look the same).
+    #[cfg(test)]
     fn push(&mut self, n: usize, cell: impl Fn(usize) -> (u32, u32)) {
+        self.push_spilling(n, cell, |_, _| {});
+    }
+
+    /// `push`, each row dropped for room first given to `spill` (its
+    /// bytes, where it starts): the terminal's own history takes it
+    /// (k270-more-1).
+    fn push_spilling(&mut self, n: usize, cell: impl Fn(usize) -> (u32, u32), mut spill: impl FnMut(&[u8; HISTORY_BYTES], usize)) {
         let n = n.min(MAX_COLUMNS);
         let lead = self.lead();
-        let mut changes = usize::from(n > 0 && lead.is_some_and(|l| l != cell(0).1));
-        changes += (1..n).filter(|&k| cell(k).1 != cell(k - 1).1).count();
-        let need = row_words(n, changes);
+        let (units, changes) = row_counts(n, &cell, lead);
+        let need = row_bytes(n, units, changes);
         while self.count > 0 {
-            let oldest = self.starts[self.first as usize % HISTORY_LINES] as usize % HISTORY_WORDS;
-            let used = (self.end as usize % HISTORY_WORDS + HISTORY_WORDS - oldest) % HISTORY_WORDS;
-            if self.len() < HISTORY_LINES && HISTORY_WORDS - used > need {
+            let oldest = self.starts[self.first as usize % HISTORY_LINES] as usize % HISTORY_BYTES;
+            let used = (self.end as usize % HISTORY_BYTES + HISTORY_BYTES - oldest) % HISTORY_BYTES;
+            if self.len() < HISTORY_LINES && HISTORY_BYTES - used > need {
                 break;
             }
+            spill(&self.bytes, oldest);
             self.first = ((self.first as usize + 1) % HISTORY_LINES) as u32;
             self.count = (self.len() - 1) as u32;
         }
         // The row it goes on from may have been the one dropped (only
         // when the history held nothing else): then it starts the line.
         let lead = if self.len() > 0 { lead } else { None };
-        let start = self.end as usize % HISTORY_WORDS;
+        let start = self.end as usize % HISTORY_BYTES;
         self.starts[(self.first as usize + self.len()) % HISTORY_LINES] = start as u32;
         self.count = (self.len() + 1) as u32;
-        let wrote = put_row(&mut self.words, start, n, cell, lead, false);
-        self.end = ((start + wrote) % HISTORY_WORDS) as u32;
+        let wrote = put_row(&mut self.bytes, start, n, cell, lead, false);
+        self.end = ((start + wrote) % HISTORY_BYTES) as u32;
+    }
+
+    /// The newest row's header marked as going on in the next (term-19),
+    /// or not.
+    pub(crate) fn set_newest_goes_on(&mut self, more: bool) {
+        if self.len() > 0 {
+            let start = self.start_back(1);
+            let header = get32(&self.bytes, start);
+            put32(&mut self.bytes, start, if more { header | CONTINUES } else { header & !CONTINUES });
+        }
     }
 
     /// The newest row marked as going on in the next (term-19).
     fn mark_newest(&mut self) {
-        if self.len() > 0 {
-            let start = self.start_back(1);
-            self.words[start] |= CONTINUES;
-        }
+        self.set_newest_goes_on(true);
     }
 
     /// Every look of every row changed by `change` (term-7): its first
@@ -728,12 +1037,13 @@ impl History {
     fn map_attrs(&mut self, mut change: impl FnMut(u32) -> u32) {
         for back in 1..=self.len() {
             let start = self.start_back(back);
-            let (n, changes, _) = self.shape_at(start);
-            let first = (start + 1) % HISTORY_WORDS;
-            self.words[first] = change(self.words[first]);
+            let (_, _, changes, _) = self.shape_at(start);
+            let at = self.changes_at(start);
+            let first = get32(&self.bytes, start + 4);
+            put32(&mut self.bytes, start + 4, change(first));
             for k in 0..changes {
-                let at = (start + 3 + n + 2 * k) % HISTORY_WORDS;
-                self.words[at] = change(self.words[at]);
+                let look = get32(&self.bytes, at + 6 * k + 2);
+                put32(&mut self.bytes, at + 6 * k + 2, change(look));
             }
         }
     }
@@ -746,12 +1056,13 @@ impl History {
             return;
         }
         let start = self.start_back(back);
-        let (n, changes, _) = self.shape_at(start);
+        let (n, _, changes, _) = self.shape_at(start);
         if n > 0 {
-            see(self.words[(start + 1) % HISTORY_WORDS]);
+            see(get32(&self.bytes, start + 4));
         }
+        let at = self.changes_at(start);
         for k in 0..changes {
-            see(self.words[(start + 3 + n + 2 * k) % HISTORY_WORDS]);
+            see(get32(&self.bytes, at + 6 * k + 2));
         }
     }
 
@@ -770,7 +1081,7 @@ impl History {
         if back == 0 || back > self.len() {
             return false;
         }
-        self.shape_at(self.start_back(back)).2
+        self.shape_at(self.start_back(back)).3
     }
 
     /// A cell of the row `back` rows up (1 the newest), as stored: a
@@ -1100,7 +1411,30 @@ pub struct Grid {
     /// in the grid itself: the kernel's console has no heap. Any value
     /// is sound (no stops at all: a tab goes to the last column).
     stops: [u64; STOP_WORDS],
+    /// The terminal's own history past the kept one (k270-more-1): the
+    /// `Deep` it lent (`attach`), or none. Kept with the grid by init, but
+    /// never followed after a crash - `adopt` and `reset` forget it - so
+    /// what outlives the terminal is the kept history alone.
+    deep: DeepLink,
 }
+
+/// Where a grid's `Deep` is (k270-more-1): an address in the terminal's
+/// heap, or null. A pointer, not a borrow, because the grid lives in
+/// memory init keeps and is reached through the terminal's own handle to
+/// it, as plain numbers; only `attach`'s caller makes it non-null.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct DeepLink(*mut u8);
+
+impl DeepLink {
+    const NONE: DeepLink = DeepLink(core::ptr::null_mut());
+}
+
+// SAFETY: a grid is used from one thread at a time (the terminal's, or
+// the kernel's console, which never attaches one); the link is followed
+// only through the grid, as `attach` requires.
+unsafe impl Send for DeepLink {}
+unsafe impl Sync for DeepLink {}
 
 const CLIP_NONE: u32 = 0;
 const CLIP_SET: u32 = 1;
@@ -1283,7 +1617,7 @@ impl Grid {
             main_cursor: [0; 3],
             main_size: [0; 2],
             defaults: [0; 2],
-            history: History { words: [0; HISTORY_WORDS], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
+            history: History { bytes: [0; HISTORY_BYTES], starts: [0; HISTORY_LINES], first: 0, count: 0, end: 0 },
             replies: [0; REPLIES_MAX],
             replied: 0,
             direct: [0; DIRECT_COLOURS],
@@ -1306,6 +1640,7 @@ impl Grid {
             clip_state: CLIP_NONE,
             scrolls: 0,
             stops: [0; STOP_WORDS],
+            deep: DeepLink::NONE,
         }
     }
 
@@ -1345,6 +1680,9 @@ impl Grid {
         self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
         self.history.clear();
+        // Whatever the memory held (k270-more-1): a terminal attaches its
+        // own history again.
+        self.deep = DeepLink::NONE;
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -1366,6 +1704,10 @@ impl Grid {
     /// cursor out of the grid is the whole screen or its corner, a
     /// history that cannot be read is emptied.
     pub fn adopt(&mut self, columns: usize, rows: usize) -> bool {
+        // The terminal that lent its history is gone (k270-more-1): what
+        // was kept is the kept history alone. Forgotten whether or not the
+        // grid is carried on with.
+        self.deep = DeepLink::NONE;
         let sound = self.layout == LAYOUT
             && self.columns == columns
             && self.rows == rows
@@ -2100,12 +2442,158 @@ impl Grid {
     }
 
     /// Lines of history to scroll back through (K270): none while the
-    /// alternate screen is shown, as xterm.
+    /// alternate screen is shown, as xterm. The kept history's, then the
+    /// terminal's own past it (k270-more-1), one history to read.
     pub fn history_len(&self) -> usize {
         if self.alternate() {
             0
         } else {
-            self.history.len()
+            self.history.len() + self.deep_len()
+        }
+    }
+
+    /// The terminal's own history past the kept one, lent to this grid
+    /// (k270-more-1): rows leaving the kept history go there instead of
+    /// away, and reading, searching and re-wrapping see both as one. Cut
+    /// again at the width the kept history is wrapped at.
+    ///
+    /// # Safety
+    ///
+    /// `deep` must stay where it is, alive, and touched by nothing but
+    /// this grid until the grid forgets it: `detach`, `reset`, `adopt`,
+    /// or the grid's end. (The terminal keeps it in a `Box` beside the
+    /// pane's grid.)
+    #[cfg(any(test, feature = "deep"))]
+    pub unsafe fn attach(&mut self, deep: *mut Deep) {
+        self.deep = DeepLink(deep.cast());
+        let width = self.history_width();
+        // SAFETY: the caller's.
+        if let Some(deep) = unsafe { deep.as_mut() } {
+            deep.set_width(width);
+        }
+    }
+
+    /// The terminal's history forgotten: the grid reads the kept one
+    /// alone again.
+    pub fn detach(&mut self) {
+        self.deep = DeepLink::NONE;
+    }
+
+    /// The width the kept history's rows are wrapped at: the main
+    /// screen's, aside or not.
+    #[cfg(any(test, feature = "deep"))]
+    fn history_width(&self) -> usize {
+        if self.alternate() && self.main_size[0] != 0 {
+            (self.main_size[0] as usize).clamp(1, MAX_COLUMNS)
+        } else {
+            self.columns
+        }
+    }
+
+    /// The `Deep` attached, if any.
+    #[cfg(any(test, feature = "deep"))]
+    fn deep(&self) -> Option<&Deep> {
+        // SAFETY: `attach`'s contract - alive, and only reached here.
+        unsafe { self.deep.0.cast::<Deep>().as_ref() }
+    }
+
+    /// The `Deep` attached, to change - not borrowed from the grid, so
+    /// that the kept history can be changed beside it.
+    #[cfg(any(test, feature = "deep"))]
+    #[allow(clippy::mut_from_ref)]
+    fn deep_mut<'a>(link: DeepLink) -> Option<&'a mut Deep> {
+        // SAFETY: `attach`'s contract; the caller holds no other
+        // reference to it.
+        unsafe { link.0.cast::<Deep>().as_mut() }
+    }
+
+    /// Rows in the terminal's history past the kept one.
+    fn deep_len(&self) -> usize {
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = self.deep() {
+            return deep.len();
+        }
+        0
+    }
+
+    /// A cell of the history's row `back` up (1 the newest): the kept
+    /// history's rows first, then the terminal's own (k270-more-1).
+    fn history_cell(&self, back: usize, column: usize) -> (u32, u32) {
+        let kept = self.history.len();
+        if back <= kept {
+            return self.history.cell(back, column);
+        }
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = self.deep() {
+            return deep.cell(back - kept, column);
+        }
+        (BLANK, 0)
+    }
+
+    /// Whether the history's row `back` up goes on in the next.
+    fn history_continues(&self, back: usize) -> bool {
+        let kept = self.history.len();
+        if back <= kept {
+            return self.history.continues(back);
+        }
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = self.deep() {
+            return deep.continues(back - kept);
+        }
+        false
+    }
+
+    /// How many cells the history's row `back` up holds.
+    fn history_line_len(&self, back: usize) -> usize {
+        let kept = self.history.len();
+        if back <= kept {
+            return self.history.line_len(back);
+        }
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = self.deep() {
+            return deep.line_len(back - kept);
+        }
+        0
+    }
+
+    /// What takes the kept history's oldest row as it leaves (`History::
+    /// push`, `rewrap`): the attached `Deep`, its looks settled with this
+    /// grid's colours and links; else nothing, and the row is gone.
+    fn spill_to<'a>(link: DeepLink, direct: &'a [u32; DIRECT_COLOURS], links: &'a [LinkEntry; LINKS]) -> impl FnMut(&[u8; HISTORY_BYTES], usize) + use<'a> {
+        #[cfg(any(test, feature = "deep"))]
+        {
+            move |ring: &[u8; HISTORY_BYTES], start: usize| {
+                if let Some(deep) = Grid::deep_mut(link) {
+                    deep.take(ring, start, |look| settled(look, direct, links));
+                }
+            }
+        }
+        #[cfg(not(any(test, feature = "deep")))]
+        {
+            let _ = (link, direct, links);
+            |_: &[u8; HISTORY_BYTES], _: usize| {}
+        }
+    }
+
+    /// The newest line of the history ends (`CSI 2 J`, a re-wrap that
+    /// could not take it with the screen): the kept history's newest row,
+    /// or when it has none the terminal's own newest line.
+    pub(crate) fn end_history_line(&mut self) {
+        self.history.end_newest();
+        #[cfg(any(test, feature = "deep"))]
+        if self.history.len() == 0 {
+            if let Some(deep) = Grid::deep_mut(self.deep) {
+                deep.close();
+            }
+        }
+    }
+
+    /// The whole history dropped (`CSI 3 J`): the terminal's own too.
+    fn clear_history(&mut self) {
+        self.history.clear();
+        #[cfg(any(test, feature = "deep"))]
+        if let Some(deep) = Grid::deep_mut(self.deep) {
+            deep.clear();
         }
     }
 
@@ -2128,7 +2616,7 @@ impl Grid {
         match self.view(back, row) {
             Err(row) => (self.cell(column, row), self.attr(column, row)),
             Ok(line) => {
-                let (v, attr) = self.history.cell(line, column);
+                let (v, attr) = self.history_cell(line, column);
                 let cell = if v == WIDE { Cell::WideTail } else { Cell::Char { c: self.character(v & !MARKED), marks: [' '; MARKS_EACH], count: 0 } };
                 (cell, self.look(attr))
             }
@@ -2147,7 +2635,7 @@ impl Grid {
     pub fn shown_row_is_plain(&self, back: usize, row: usize) -> bool {
         match self.view(back, row) {
             Err(row) => self.row_is_plain(row),
-            Ok(line) => (0..self.columns).all(|column| (0x20..0x7F).contains(&self.history.cell(line, column).0)),
+            Ok(line) => (0..self.columns).all(|column| (0x20..0x7F).contains(&self.history_cell(line, column).0)),
         }
     }
 
@@ -2193,7 +2681,7 @@ impl Grid {
         }
         if line < history {
             let back = history - line;
-            self.history.continues(back).then(|| self.history.line_len(back))
+            self.history_continues(back).then(|| self.history_line_len(back))
         } else {
             let row = line - history;
             (self.wrapped[row] != 0).then(|| (self.wrapped[row] as usize - 1).min(self.columns))
@@ -2647,6 +3135,11 @@ impl Grid {
                         self.modes &= !MARGIN_WRAP;
                         self.reverse_index(damage);
                     }
+                    // Back and forward index (DECBI, DECFI; k269-columns-1):
+                    // a column left or right, or at the margin the columns
+                    // between the margins scroll sideways instead.
+                    b'6' => self.column_index(true, damage),
+                    b'9' => self.column_index(false, damage),
                     // A full reset: as new, but for the history.
                     b'c' => {
                         self.leave_alternate();
@@ -2714,6 +3207,9 @@ impl Grid {
                     // CSI Ps $ p; k269-decrqm-1): the first number only.
                     let private = self.private == u32::from(b'?');
                     let mode_asked = self.escape == CSI && (self.private == 0 || private) && self.intermediate == u32::from(b'$') && byte == b'p';
+                    // Columns in or out (DECIC, CSI Pn ' }; DECDC,
+                    // CSI Pn ' ~; k269-columns-1).
+                    let columns_moved = plain && self.intermediate == u32::from(b'\'') && matches!(byte, b'}' | b'~');
                     self.escape = GROUND;
                     if act {
                         self.csi(byte, damage);
@@ -2734,6 +3230,19 @@ impl Grid {
                         }
                         if mode_asked {
                             self.report_mode(self.params[0], private);
+                        }
+                        if columns_moved {
+                            // Only the first number; 0 or none is 1, as
+                            // xterm. At most the screen's width (no row
+                            // has more columns to move).
+                            // A wrap due ends only if they act: ignored,
+                            // they change nothing, as in xterm.
+                            let n = self.param(0, 1).min(MAX_COLUMNS);
+                            let at = self.last_column();
+                            if self.scroll_sideways(at, at, n, byte == b'}') {
+                                self.wrap_column();
+                                damage(Damage::Scrolled);
+                            }
                         }
                     }
                 }
@@ -2961,11 +3470,11 @@ impl Grid {
                     // 3: the history too, as xterm ("clear" sends it).
                     p => {
                         if p == 3 {
-                            self.history.clear();
+                            self.clear_history();
                         }
                         // The screen's first line no longer goes on from
                         // the history's last (term-19).
-                        self.history.end_newest();
+                        self.end_history_line();
                         (0, rows)
                     }
                 };
@@ -2999,11 +3508,11 @@ impl Grid {
             // Characters in or out: up to the right margin from inside
             // the margins (k269-margins-1), else the screen's edge.
             b'@' => {
-                self.insert_blanks(column, n, if inside { right + 1 } else { columns });
+                self.insert_blanks(self.row, column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'P' => {
-                self.delete_cells(column, n, if inside { right + 1 } else { columns });
+                self.delete_cells(self.row, column, n, if inside { right + 1 } else { columns });
                 damage(Damage::Scrolled);
             }
             b'X' => {
@@ -3399,7 +3908,7 @@ impl Grid {
         }
         let attr = match self.view(back, row) {
             Err(row) => self.attrs[row][column],
-            Ok(line) => self.history.cell(line, column).1,
+            Ok(line) => self.history_cell(line, column).1,
         };
         if attr & LINK == 0 {
             return None;
@@ -3589,6 +4098,85 @@ impl Grid {
         (left..=right).contains(&self.column.min(self.columns - 1)) || self.modes & MARGIN_WRAP != 0
     }
 
+    /// The cursor's column for a sequence that may move it or act at it
+    /// (k269-columns-1): a cursor about to wrap is on its last column -
+    /// the right margin's, or the screen's - as in xterm, which keeps it
+    /// there with a flag; and the wrap is no longer due.
+    fn wrap_column(&mut self) -> usize {
+        let column = self.last_column();
+        self.modes &= !MARGIN_WRAP;
+        self.column = column;
+        column
+    }
+
+    /// The column `wrap_column` puts the cursor on, the cursor left as it is.
+    fn last_column(&self) -> usize {
+        if self.modes & MARGIN_WRAP != 0 {
+            self.column.min(self.margins().1)
+        } else {
+            self.column.min(self.columns - 1)
+        }
+    }
+
+    /// DECBI (`back`, ESC 6) and DECFI (ESC 9), as xterm's
+    /// `xtermColIndex` (k269-columns-1): the cursor a column left (right);
+    /// at the left (right) margin, the columns between the margins move
+    /// right (left) by one instead - a blank column in at the left
+    /// margin, or the left margin's column out and a blank in at the
+    /// right one - in the scrolling region's rows, the cursor staying.
+    /// Exactly at the margin: a cursor outside the margins moves, up to
+    /// the screen's edge, and never scrolls them.
+    fn column_index(&mut self, back: bool, damage: &mut impl FnMut(Damage)) {
+        let column = self.wrap_column();
+        let (left, right) = self.margins();
+        if back {
+            if column == left {
+                if self.scroll_sideways(column, left, 1, true) {
+                    damage(Damage::Scrolled);
+                }
+            } else if column > 0 {
+                self.column = column - 1;
+            }
+        } else if column == right {
+            if self.scroll_sideways(column, left, 1, false) {
+                damage(Damage::Scrolled);
+            }
+        } else if column + 1 < self.columns {
+            self.column = column + 1;
+        }
+    }
+
+    /// `n` blank columns in at column `at` (`insert`), or `n` columns out
+    /// there, in every row of the scrolling region, up to the right margin
+    /// (k269-columns-1): xterm's `xtermColScroll`, which DECIC, DECDC,
+    /// DECBI and DECFI share. Each row as ICH or DCH would do it at `at`,
+    /// so wide characters and marks are kept or cut the same way. Only
+    /// while the cursor (its row, and `column`: its column, a wrap due
+    /// counted as on the last) is inside the region and the margins: from
+    /// outside either, nothing (xterm ignores it). The cursor does not
+    /// move. Returns whether anything moved.
+    fn scroll_sideways(&mut self, column: usize, at: usize, n: usize, insert: bool) -> bool {
+        let (left, right) = self.margins();
+        let (top, bottom) = (self.top as usize, (self.bottom as usize).min(self.rows - 1));
+        // `at` needs no check of its own: it is the cursor's column
+        // (DECIC, DECDC) or the left margin (DECBI, DECFI).
+        if !(top..=bottom).contains(&self.row) || !(left..=right).contains(&column) {
+            return false;
+        }
+        for row in top..=bottom {
+            if insert {
+                self.insert_blanks(row, at, n, right + 1);
+            } else {
+                self.delete_cells(row, at, n, right + 1);
+            }
+            // The rows' text moved apart across them: none goes on into
+            // the next as one line any more, else `reflow` would join a
+            // line with a column cut out of it (as `scroll_columns`).
+            self.wrapped[row] = 0;
+        }
+        true
+    }
+
     fn blank_rows(&mut self, from: usize, to: usize) {
         let attr = self.erase_attr();
         for row in from..to {
@@ -3622,7 +4210,7 @@ impl Grid {
             n -= 1;
         }
         let base = |v: u32| if v & MARKED != 0 && v != WIDE { marks[((v & !MARKED) as usize) % MARK_ENTRIES][0] } else { v };
-        self.history.push(n, |k| (base(cells[k]), attrs[k]));
+        self.history.push_spilling(n, |k| (base(cells[k]), attrs[k]), Grid::spill_to(self.deep, &self.direct, &self.links));
         if more {
             self.history.mark_newest();
         }
@@ -3688,11 +4276,11 @@ impl Grid {
         self.full_margins();
     }
 
-    /// `n` blanks in at `column`, what was there moved right (and off at
-    /// `columns`: the screen's edge, or one past the right margin,
+    /// `n` blanks in at `column` of `row` (the cursor's, or each row of a
+    /// column scroll, k269-columns-1), what was there moved right (and
+    /// off at `columns`: the screen's edge, or one past the right margin,
     /// k269-margins-1).
-    fn insert_blanks(&mut self, column: usize, n: usize, columns: usize) {
-        let row = self.row;
+    fn insert_blanks(&mut self, row: usize, column: usize, n: usize, columns: usize) {
         let n = n.min(columns - column);
         // A wide character the cursor is on the second half of is cut;
         // one that would go off half is blank. The rest move whole, with
@@ -3711,11 +4299,10 @@ impl Grid {
         self.mend(row);
     }
 
-    /// `n` cells out at `column`, what was right of them moved left,
+    /// `n` cells out at `column` of `row`, what was right of them moved left,
     /// blanks in at `columns` (the screen's edge, or the right margin's,
     /// k269-margins-1).
-    fn delete_cells(&mut self, column: usize, n: usize, columns: usize) {
-        let row = self.row;
+    fn delete_cells(&mut self, row: usize, column: usize, n: usize, columns: usize) {
         let n = n.min(columns - column);
         self.clear(column, row);
         self.clear(column + n - 1, row);
@@ -3800,7 +4387,7 @@ impl Grid {
         if self.modes & INSERT != 0 {
             let cells = width.max(1);
             let end = if column <= right { right + 1 } else { self.columns };
-            self.insert_blanks(column, cells.min(end - column), end);
+            self.insert_blanks(row, column, cells.min(end - column), end);
             for c in column + cells..end {
                 damage(Damage::Cell { column: c, row, character: self.at(c, row) });
             }
@@ -5634,11 +6221,11 @@ mod tests {
         // By words: lines filled to the edge of the widest grid.
         let mut g = grid(MAX_COLUMNS, 2);
         let full = "x".repeat(MAX_COLUMNS);
-        for _ in 0..HISTORY_WORDS / MAX_COLUMNS + 20 {
+        for _ in 0..HISTORY_BYTES / MAX_COLUMNS + 20 {
             write(&mut g, &full);
             write(&mut g, "\n");
         }
-        let fits = HISTORY_WORDS / row_words(MAX_COLUMNS, 0);
+        let fits = HISTORY_BYTES / row_bytes(MAX_COLUMNS, 0, 0);
         assert!(g.history_len() <= fits && g.history_len() >= fits - 1, "{} lines of {fits}", g.history_len());
         assert_eq!(g.shown_at(g.history_len(), MAX_COLUMNS - 1, 0), 'x', "the oldest kept is whole");
     }
@@ -5658,6 +6245,13 @@ mod tests {
     /// short ones, a look changing at every cell, at a row's edge and not
     /// - the same every run (a fixed generator).
     fn many_looks(lines: usize, seed: u64) -> String {
+        looks_of(lines, seed, true)
+    }
+
+    /// `many_looks`, with 24-bit colours or without (`direct`): a row the
+    /// terminal's own history takes keeps its 24-bit colours only as the
+    /// nearest of the 256 (k270-more-1, `settled`).
+    fn looks_of(lines: usize, seed: u64, direct: bool) -> String {
         let mut state = seed;
         let mut next = move |n: u64| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -5674,9 +6268,12 @@ mod tests {
                     // Foreground only: a scroll fills the new row with the
                     // pen's background (xterm's), which the tall screen,
                     // never scrolled, has not.
-                    3 => out.push_str(&format!("\x1b[38;2;{};{};{}m", next(256), next(256), next(256))),
+                    3 if direct => out.push_str(&format!("\x1b[38;2;{};{};{}m", next(256), next(256), next(256))),
                     4 => out.push_str(&format!("\x1b[{}m", [1, 3, 4, 7, 22, 23, 24, 27][next(8) as usize])),
                     5 => out.push('中'),
+                    // Latin-1, a byte in the history; Cyrillic and
+                    // Devanagari, a byte and a word (k270-budget-1).
+                    7 => out.push(['é', 'ж', 'क'][next(3) as usize]),
                     6 => {
                         // A look a cell, for a few cells.
                         for k in 0..next(8) {
@@ -5761,11 +6358,11 @@ mod tests {
         // whole.
         let mut g = grid(MAX_COLUMNS, 2);
         let striped: String = (0..MAX_COLUMNS).map(|k| format!("\x1b[{}mx", 31 + k % 2)).collect();
-        for _ in 0..HISTORY_WORDS / MAX_COLUMNS {
+        for _ in 0..HISTORY_BYTES / MAX_COLUMNS {
             write(&mut g, &striped);
             write(&mut g, "\x1b[0m\r\n");
         }
-        let fits = HISTORY_WORDS / row_words(MAX_COLUMNS, MAX_COLUMNS - 1);
+        let fits = HISTORY_BYTES / row_bytes(MAX_COLUMNS, 0, MAX_COLUMNS - 1);
         assert!(g.history_len() <= fits && g.history_len() + 1 >= fits, "{} rows of {fits}", g.history_len());
         assert!(g.history.sound());
         let row = line_cells(&g, 0, MAX_COLUMNS);
@@ -5824,13 +6421,13 @@ mod tests {
                 let (c, _) = g.history.cell(oldest, column);
                 assert!((u32::from(b'a')..=u32::from(b'z')).contains(&c), "oldest row, cell {column} of {n}: {c:#x}");
             }
-            let used = (g.history.end as usize + HISTORY_WORDS - g.history.starts[g.history.first as usize] as usize) % HISTORY_WORDS;
+            let used = (g.history.end as usize + HISTORY_BYTES - g.history.starts[g.history.first as usize] as usize) % HISTORY_BYTES;
             let rows: usize = (1..=oldest).map(|back| {
                 let start = g.history.start_back(back);
-                let (n, changes, _) = g.history.shape_at(start);
-                row_words(n, changes)
+                let (n, escapes, changes, _) = g.history.shape_at(start);
+                row_bytes(n, escapes, changes)
             }).sum();
-            assert_eq!(used, rows, "the ring's words are its rows'");
+            assert_eq!(used, rows, "the ring's bytes are its rows'");
         }
     }
 
@@ -5846,9 +6443,9 @@ mod tests {
             let mut h = unsafe { Box::<Grid>::new_zeroed().assume_init() };
             h.reset(20, 2);
             write(&mut h, "\x1b[31ma\x1b[32mb\x1b[0mc\r\nd\r\ne\r\n");
-            for word in &mut h.history.words[..64] {
+            for byte in &mut h.history.bytes[..256] {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(round);
-                *word = (state >> 16) as u32;
+                *byte = (state >> 16) as u8;
             }
             for back in 0..=h.history_len() + 1 {
                 for column in 0..MAX_COLUMNS + 2 {
@@ -5862,6 +6459,221 @@ mod tests {
             }
         }
         assert_eq!(g.history_len(), 2);
+    }
+
+    #[test]
+    fn every_character_is_kept_as_it_was_put_and_latin_costs_a_byte() {
+        // k270-budget-1: ASCII and Latin-1 a byte a cell; a wide
+        // character's tail a byte. k270-bmp-1: any other character of the
+        // BMP a byte and a UTF-16 unit (two), one past it a byte and a
+        // surrogate pair (four). Read back exactly as put, a look a cell
+        // or not, at every edge of the forms: U+00FF and U+0100, U+FFFF and
+        // U+10000, either side of the surrogates, U+10FFFF. What is not a
+        // character (a surrogate's code point, past U+10FFFF, a marked
+        // cell whose entry is gone: only memory after a crash) is kept
+        // as U+FFFD, one unit - never written as a surrogate.
+        let mut g = grid(30, 2);
+        let used = |g: &Grid| (g.history.end as usize + HISTORY_BYTES - g.history.starts[g.history.first as usize] as usize) % HISTORY_BYTES;
+        let row: [u32; 20] = [
+            u32::from(b'a'), 0x7F, 0xA0, 0xE9, 0xFF, 0x100, 0x80, 0x9F, 0x301, 0x436, 0x4E2D, WIDE, 0xD7FF, 0xE000, 0xFFFF, 0x1_0000, 0x1F600, WIDE, 0x10_FFFF, 0xFFFD,
+        ];
+        // a, DEL, NBSP, é, ÿ, WIDE twice: a byte each. Ā, 0x80, 0x9F, the
+        // lone combining acute, ж, 中, U+D7FF, U+E000, U+FFFF, U+FFFD: a
+        // unit. U+10000, 😀, U+10FFFF: two.
+        let units = 10 + 2 * 3;
+        assert_eq!(row.iter().map(|&c| units_of(c)).sum::<usize>(), units);
+        for striped in [false, true] {
+            g.history.clear();
+            let look = |k: usize| if striped { 31 + k as u32 % 3 } else { 7 };
+            g.history.push(row.len(), |k| (row[k], look(k)));
+            for (k, &c) in row.iter().enumerate() {
+                assert_eq!(g.history.cell(1, k), (c, look(k)), "cell {k}, striped {striped}");
+            }
+            let changes = if striped { row.len() - 1 } else { 0 };
+            assert_eq!(used(&g), row_bytes(row.len(), units, changes));
+            let mut whole = Vec::new();
+            g.history.row_into(g.history.start_back(1), |column, cell| whole.push((column, cell)));
+            assert_eq!(whole, (0..row.len()).map(|k| (k, (row[k], look(k)))).collect::<Vec<_>>(), "read whole, the same");
+            // The changes found past the units (`changes_at`: the colours
+            // in use, `map_attrs`).
+            let mut seen = Vec::new();
+            g.history.looks(1, |l| seen.push(l));
+            assert_eq!(seen, if striped { (0..row.len()).map(look).collect() } else { vec![7] });
+        }
+        // The BMP without a pair in the row: each escaped cell's unit found
+        // by its count alone (`cell_at`'s quick way), at every column.
+        let bmp: Vec<u32> = (0..MAX_COLUMNS as u32).map(|k| if k % 3 == 0 { u32::from(b'a') + k % 26 } else { 0x100 + k * 199 % 0xD700 }).collect();
+        g.history.clear();
+        g.history.push(bmp.len(), |k| (bmp[k], 0));
+        assert!((0..bmp.len()).all(|k| g.history.cell(1, k).0 == bmp[k]));
+        assert_eq!(get32(&g.history.bytes, g.history.start_back(1)) & PAIRS, 0, "no pair: no walk");
+        assert_eq!(used(&g), row_bytes(bmp.len(), bmp.len() - bmp.len().div_ceil(3), 0));
+        // A row across the ring's end, its cells on both sides of it: the
+        // escaped cells before each counted in both slices (`Store::count`).
+        for cut in [1, 5, 9, 12, 13, 30] {
+            g.history.clear();
+            g.history.end = (HISTORY_BYTES - cut) as u32;
+            let mixed: Vec<u32> = (0..24u32).map(|k| if k % 4 == 1 { u32::from(b'a') + k } else { 0x430 + k }).collect();
+            g.history.push(mixed.len(), |k| (mixed[k], 0));
+            let mut whole = Vec::new();
+            g.history.row_into(g.history.start_back(1), |_, (c, _)| whole.push(c));
+            assert_eq!(((0..mixed.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole), (mixed.clone(), mixed.clone()), "{cut} bytes before the end");
+        }
+        // Not characters: U+FFFD, a unit each, read either way.
+        let bad = [0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0x11_0000, 0x1F_FFFF, 0x8000_0005, u32::from(b'x')];
+        g.history.clear();
+        g.history.push(bad.len(), |k| (bad[k], 0));
+        let mut whole = Vec::new();
+        g.history.row_into(g.history.start_back(1), |_, (c, _)| whole.push(c));
+        let kept = [REPLACEMENT; 7].into_iter().chain([u32::from(b'x')]).collect::<Vec<_>>();
+        assert_eq!(((0..bad.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole), (kept.clone(), kept));
+        assert_eq!(used(&g), row_bytes(bad.len(), 7, 0), "never written as a surrogate (or two units)");
+        // A byte no character is written as (memory after a crash): U+FFFD,
+        // read either way.
+        g.history.clear();
+        g.history.push(2, |k| ([u32::from(b'y'), u32::from(b'x')][k], 0));
+        let start = g.history.start_back(1);
+        g.history.bytes[start + 9] = 0x85;
+        let mut whole = Vec::new();
+        g.history.row_into(start, |_, (c, _)| whole.push(c));
+        assert_eq!((g.history.cell(1, 1).0, whole[1]), (REPLACEMENT, REPLACEMENT));
+        // A plain line of a build's output: eight bytes and its characters.
+        g.history.clear();
+        write(&mut g, "plain text\r\n\r\n");
+        assert_eq!(used(&g), row_bytes(10, 0, 0));
+        assert_eq!(row_bytes(10, 0, 0), 18);
+        // Through the screen: a mark's base kept (its marks dropped, as
+        // before), a lone mark its own cell, a wide character's tail.
+        let mut g = grid(30, 2);
+        write(&mut g, "e\u{301}\r\n\u{301}中😀ж\r\n\r\n");
+        assert_eq!(g.history_len(), 2);
+        let line = |back: usize| (0..g.history.line_len(back)).map(|k| g.history.cell(back, k).0).collect::<Vec<_>>();
+        assert_eq!((line(2), line(1)), (vec![u32::from(b'e')], vec![0x301, 0x4E2D, WIDE, 0x1F600, WIDE, 0x436]));
+        assert_eq!(used(&g), row_bytes(1, 0, 0) + row_bytes(6, 5, 0));
+    }
+
+    #[test]
+    fn a_rows_escaped_characters_read_from_any_units_stay_inside() {
+        // k270-bmp-1: the list of a row's escaped characters holds no
+        // columns, and memory after a crash may hold anything in it: a
+        // surrogate without its other half, a pair where the header counts
+        // one unit, fewer units than escaped cells. Each such cell reads
+        // as U+FFFD or as a character of the row's own list; `cell_at`
+        // and `row_into` agree on the rows this code wrote; nothing is read
+        // past the list's units.
+        let mut g = grid(20, 2);
+        let row = [0x436u32, 0x1F600, WIDE, 0x4E2D, WIDE, u32::from(b'z'), 0x10_FFFF];
+        g.history.push(row.len(), |k| (row[k], 0));
+        let start = g.history.start_back(1);
+        let at = start + 8 + row.len();
+        let read = |g: &Grid| {
+            let mut whole = Vec::new();
+            g.history.row_into(start, |_, (c, _)| whole.push(c));
+            ((0..row.len()).map(|k| g.history.cell(1, k).0).collect::<Vec<_>>(), whole)
+        };
+        assert_eq!(read(&g), (row.to_vec(), row.to_vec()), "a pair in the row: the list walked");
+        // The header's PAIRS lost: each escaped cell's place taken as the
+        // count before it - a unit of the row's own list (中 one late, the
+        // low half where 中 was read as U+FFFD), nothing from outside it.
+        let header = get32(&g.history.bytes, start);
+        put32(&mut g.history.bytes, start, header & !PAIRS);
+        assert_eq!(read(&g).0, [0x436, 0x1F600, WIDE, REPLACEMENT, WIDE, u32::from(b'z'), 0x4E2D]);
+        put32(&mut g.history.bytes, start, header);
+        // The units as they are: ж, 😀's two halves, 中, U+10FFFF's two.
+        let units = |g: &Grid| (0..7).map(|i| get16(&g.history.bytes, at + 2 * i)).collect::<Vec<_>>();
+        assert_eq!(units(&g)[..6], [0x436, 0xD83D, 0xDE00, 0x4E2D, 0xDBFF, 0xDFFF]);
+        let fresh = |g: &mut Grid| {
+            g.history.clear();
+            g.history.push(row.len(), |k| (row[k], 0));
+            assert_eq!(g.history.start_back(1), start);
+        };
+        let both = |g: &Grid| {
+            let (one, whole) = read(g);
+            assert_eq!(one, whole, "cell_at and row_into read the same");
+            one
+        };
+        let (z, a) = (u32::from(b'z'), u32::from(b'A'));
+        // 😀's high half alone (its low half made a letter): U+FFFD, and
+        // the letter is the next escaped cell's - the rest move along by
+        // one unit.
+        put16(&mut g.history.bytes, at + 4, 0x41);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, a, WIDE, z, 0x4E2D]);
+        // A low half alone, first: U+FFFD, one unit (the next cell reads
+        // the next unit).
+        fresh(&mut g);
+        put16(&mut g.history.bytes, at + 2, 0xDC00);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, REPLACEMENT, WIDE, z, 0x4E2D]);
+        // The header's units cut short: escaped cells past the list's end
+        // read U+FFFD, never the units after it (here the rest of the row's
+        // own list, in memory after a crash the changes or the next row) -
+        // nor half a pair whose other half is past it.
+        let header = get32(&g.history.bytes, start);
+        assert!(header & PAIRS != 0);
+        let cut = |g: &mut Grid, to: u32| put32(&mut g.history.bytes, start, header & !(UNITS << UNITS_SHIFT) | to << UNITS_SHIFT);
+        fresh(&mut g);
+        cut(&mut g, 3);
+        assert_eq!(both(&g), [0x436, 0x1F600, WIDE, REPLACEMENT, WIDE, z, REPLACEMENT], "中 just past the end");
+        cut(&mut g, 2);
+        assert_eq!(both(&g), [0x436, REPLACEMENT, WIDE, REPLACEMENT, WIDE, z, REPLACEMENT], "😀's low half past the end");
+        // A header whose units say more than two a cell: no more than two
+        // a cell are read.
+        put32(&mut g.history.bytes, start, header | UNITS << UNITS_SHIFT);
+        assert_eq!(g.history.shape_at(start).1, 2 * row.len());
+    }
+
+    #[test]
+    fn clearing_the_screen_ends_the_line_the_history_had_going_on() {
+        // term-19: a long line's first row scrolled into the history goes
+        // on onto the screen; `CSI 2 J` clears the screen, and the
+        // history's last row no longer goes on (k270-budget-1 rewrote how
+        // the header's mark is cleared). A re-wrap then leaves it alone.
+        let mut g = grid(10, 2);
+        write(&mut g, "first\r\n0123456789abcdefghijklm");
+        assert!(g.history.continues(1), "the long line's first row goes on");
+        write(&mut g, "\x1b[2J");
+        assert!(!g.history.continues(1), "cleared: it ends there");
+        assert_eq!(g.history.line_len(1), 10);
+        g.resize(20, 2);
+        assert_eq!((g.history.line_len(1), g.line_at(g.history_len() - 1, 0)), (10, '0'), "not joined with the cleared screen");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // the ring filled: too slow there
+    fn a_full_history_in_every_script_is_wrapped_again_whole() {
+        // k270-budget-1: a character in a word costs the same in any row,
+        // so a line's bytes still move with its rows when it is cut again.
+        // Were it otherwise (a row's characters kept a byte or a word each
+        // by the row), narrowing would shrink some lines' bytes while
+        // their rows grew, and the history - full here, its oldest line
+        // cut - would be thrown away (rewrap's refusal).
+        let mut g = grid(80, 4);
+        let scripts = ["abc", "éñü", "жзи", "कखग", "中文", "😀"];
+        let mut n = 0;
+        while n < 4 * HISTORY_LINES / 3 {
+            let mut line = String::new();
+            for k in 0..(n * 7) % 150 {
+                line.push_str(scripts[(n + k) % scripts.len()]);
+                if k % 5 == 0 {
+                    line.push_str(&format!("\x1b[3{}m", k % 8));
+                }
+            }
+            write(&mut g, &format!("{line}\x1b[0m\r\n"));
+            n += 1;
+        }
+        let used = (g.history.end as usize + HISTORY_BYTES - g.history.starts[g.history.first as usize] as usize) % HISTORY_BYTES;
+        assert!(used + 2 * row_bytes(MAX_COLUMNS, MAX_COLUMNS, MAX_COLUMNS) > HISTORY_BYTES, "full: the oldest rows dropped ({used} bytes used)");
+        let rows = g.history_len();
+        let newest = |g: &Grid, columns: usize| (g.lines() - 300..g.lines()).map(|l| line_cells(g, l, columns)).collect::<Vec<_>>();
+        let before = newest(&g, 80);
+        // Fewer rows only where the oldest lines no longer fit (at 7
+        // columns 20,000 rows hold less than 4131 did at 80, and stay
+        // fewer when widened again); never none, a refusal.
+        for columns in [33, 7, 120, 80] {
+            g.resize(columns, 4);
+            assert!(g.history.sound());
+            assert!(g.history_len() > rows / 4, "at {columns}: kept, not thrown away ({} rows; {rows} at 80 before)", g.history_len());
+        }
+        assert_eq!(newest(&g, 80), before, "the newest lines' text and looks as they were");
     }
 
     #[test]
@@ -6102,6 +6914,191 @@ mod tests {
     }
 
     #[test]
+    fn columns_go_in_and_out_decic_decdc() {
+        // k269-columns-1: DECIC (CSI Pn ' }) and DECDC (CSI Pn ' ~), as
+        // xterm's xtermColScroll: columns in or out at the cursor's, in
+        // every row of the scrolling region, up to the right margin; the
+        // cursor stays. 0 or none is 1.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[1;3H\x1b['}");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["AB CDE".to_string(), "GH IJK".into(), "MN OPQ".into()], (2, 0)));
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[2;3H\x1b[0'~");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ABDEF ".to_string(), "GHJKL ".into(), "MNPQR ".into()], (2, 1)));
+        write(&mut g, "\x1b[2'}");
+        assert_eq!(cells_text(&g), ["AB  DE", "GH  JK", "MN  PQ"]);
+        // A huge count: the rest of each row, no more.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;5H\x1b[4294967295'}");
+        assert_eq!(cells_text(&g), ["ABCD  ", "GHIJ  "]);
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;2H\x1b[99999'~");
+        assert_eq!(cells_text(&g), ["A     ", "G     "]);
+        // At the last column.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;6H\x1b['~");
+        assert_eq!(cells_text(&g), ["ABCDE "]);
+        // Between the margins: their columns only, up to the right one.
+        let mut g = lettered(6, 3);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;3H\x1b['}");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["AB CEF".to_string(), "GH IKL".into(), "MN OQR".into()], (2, 0)));
+        write(&mut g, "\x1b[2'~");
+        assert_eq!(cells_text(&g), ["AB  EF", "GH  KL", "MN  QR"]);
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b['~");
+        assert_eq!(cells_text(&g), ["ACD EF"], "at the left margin");
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;4H\x1b['}");
+        assert_eq!(cells_text(&g), ["ABC EF"], "at the right margin");
+        // Outside the margins, right or left of them: nothing (xterm
+        // ignores it), the cursor where it was.
+        for at in ["\x1b[1;5H", "\x1b[1;1H", "\x1b[1;6H"] {
+            for code in ["\x1b['}", "\x1b['~"] {
+                let mut g = lettered(6, 2);
+                write(&mut g, "\x1b[?69h\x1b[2;4s");
+                write(&mut g, at);
+                let cursor = g.cursor();
+                write(&mut g, code);
+                assert_eq!((cells_text(&g), g.cursor()), (vec!["ABCDEF".to_string(), "GHIJKL".into()], cursor), "{at:?} {code:?}");
+            }
+        }
+        // The scrolling region's rows only; from outside it, nothing.
+        let mut g = lettered(6, 4);
+        write(&mut g, "\x1b[2;3r\x1b[3;2H\x1b['}");
+        assert_eq!(cells_text(&g), ["ABCDEF", "G HIJK", "M NOPQ", "STUVWX"]);
+        write(&mut g, "\x1b[4;2H\x1b['~\x1b[1;2H\x1b['~");
+        assert_eq!(cells_text(&g), ["ABCDEF", "G HIJK", "M NOPQ", "STUVWX"], "from outside the region");
+        // A wrap due at the screen's edge: at the last column, as xterm.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b['~");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("abc ", (3, 0)));
+        write(&mut g, "x");
+        assert_eq!(cells_text(&g), ["abcx", "    "], "the wrap ended: written over, not on the next row");
+        // A wrap due at the right margin: at the margin's column, which is
+        // inside them.
+        let mut g = grid(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2Habc\x1b['}");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), (" ab   ", (3, 0)));
+        // Ignored: a wrap due stays due.
+        let mut g = grid(4, 3);
+        write(&mut g, "\x1b[2;3r\x1b[1;1Habcd\x1b['}x");
+        assert_eq!(cells_text(&g), ["abcd", "x   ", "    "]);
+        // Wide characters move whole, and one the move would cut is blank;
+        // marks stay with their character.
+        let mut g = grid(5, 1);
+        write(&mut g, "\u{4e2d}e\u{301}\x1b[1;1H\x1b['}");
+        assert_eq!((g.at(1, 0), g.at(3, 0)), ('\u{4e2d}', 'e'));
+        assert_eq!(g.cell(3, 0).chars().collect::<String>(), "e\u{301}");
+        write(&mut g, "\x1b[2'}");
+        assert_eq!(cells_text(&g), ["   \u{4e2d} "], "its tail pushed off: blank");
+        let mut g = grid(5, 1);
+        write(&mut g, "a\u{4e2d}bc\x1b[1;3H\x1b['~");
+        assert_eq!(cells_text(&g)[0], "a bc ", "cut at its tail: both halves blank");
+        // A row that went on into the next no longer does.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcdef\x1b[1;2H\x1b['}");
+        assert_eq!((cells_text(&g), g.wrapped[0]), (vec!["a bc".to_string(), "e f ".into()], 0));
+        // What moved is redrawn; nothing, when ignored.
+        let mut g = lettered(6, 2);
+        assert_eq!(write(&mut g, "\x1b[1;2H\x1b['}"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b['~"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;6H\x1b['}\x1b['~"), []);
+        // Near misses: another final, another intermediate, a marker.
+        for code in ["\x1b['|", "\x1b[\"}", "\x1b[?'}", "\x1b[>'~", "\x1b[$~"] {
+            let mut g = lettered(6, 1);
+            write(&mut g, "\x1b[1;3H");
+            write(&mut g, code);
+            assert_eq!(cells_text(&g)[0], "ABCDEF", "{code:?}");
+        }
+        // Cancelled (CAN): the final byte is text.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;3H\x1b['\x18}");
+        assert_eq!(cells_text(&g)[0], "AB}DEF");
+        // Written a byte at a time: the same.
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[1;3H");
+        for b in "\x1b[2'}".bytes() {
+            g.write(b, &mut |_| {});
+        }
+        assert_eq!(cells_text(&g)[0], "AB  CD");
+    }
+
+    #[test]
+    fn back_and_forward_index_decbi_decfi() {
+        // k269-columns-1: DECBI (ESC 6) and DECFI (ESC 9), as xterm's
+        // xtermColIndex: a column left or right; at the left (right)
+        // margin the columns between the margins move right (left) by
+        // one, in the region's rows, and the cursor stays.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[1;4H\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (2, 0)));
+        write(&mut g, "\x1b9\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (4, 0)));
+        // At the screen's edges (the margins while none are set): scrolls.
+        write(&mut g, "\x1b[1;1H\x1b6");
+        assert_eq!((cells_text(&g), g.cursor()), (vec![" ABCDE".to_string(), " GHIJK".into()], (0, 0)));
+        write(&mut g, "\x1b[2;6H\x1b9\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["BCDE  ".to_string(), "HIJK  ".into()], (5, 1)));
+        // A wrap due at the edge: the cursor is on the last column, so
+        // DECFI scrolls, and the wrap is no longer due.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("bcd ", (3, 0)));
+        write(&mut g, "x");
+        assert_eq!(cells_text(&g), ["bcdx", "    "]);
+        // DECBI with a wrap due: from the last column.
+        let mut g = grid(4, 2);
+        write(&mut g, "abcd\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("abcd", (2, 0)));
+        // With margins (columns 2 to 4): scrolls between them only.
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2H\x1b6");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["A BCEF".to_string(), "G HIKL".into()], (1, 0)));
+        let mut g = lettered(6, 2);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[2;4H\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ACD EF".to_string(), "GIJ KL".into()], (3, 1)));
+        // Inside them, away from the margin: a move.
+        write(&mut g, "\x1b[1;3H\x1b9");
+        assert_eq!(g.cursor(), (3, 0));
+        write(&mut g, "\x1b6\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ACD EF", (1, 0)));
+        // A wrap due at the right margin: on its column, so DECFI scrolls.
+        let mut g = grid(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;2Habc\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), (" bc   ", (3, 0)));
+        // Outside the margins: moves, up to the screen's edge, never a
+        // scroll (xterm compares the column with the margin exactly).
+        let mut g = lettered(6, 1);
+        write(&mut g, "\x1b[?69h\x1b[2;4s\x1b[1;1H\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (0, 0)), "left of the left margin, at the edge");
+        write(&mut g, "\x1b9");
+        assert_eq!(g.cursor(), (1, 0), "into the margins");
+        write(&mut g, "\x1b[1;6H\x1b9");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (5, 0)), "right of the right margin, at the edge");
+        write(&mut g, "\x1b6\x1b6");
+        assert_eq!((cells_text(&g)[0].as_str(), g.cursor()), ("ABCDEF", (3, 0)), "back into the margins, no scroll");
+        // The scrolling region's rows only; at the margin from a row
+        // outside the region, nothing at all.
+        let mut g = lettered(6, 4);
+        write(&mut g, "\x1b[2;3r\x1b[2;1H\x1b6");
+        assert_eq!(cells_text(&g), ["ABCDEF", " GHIJK", " MNOPQ", "STUVWX"]);
+        write(&mut g, "\x1b[3;6H\x1b9");
+        assert_eq!(cells_text(&g), ["ABCDEF", "GHIJK ", "MNOPQ ", "STUVWX"]);
+        write(&mut g, "\x1b[4;1H\x1b6\x1b[1;6H\x1b9");
+        assert_eq!((cells_text(&g), g.cursor()), (vec!["ABCDEF".to_string(), "GHIJK ".into(), "MNOPQ ".into(), "STUVWX".into()], (5, 0)));
+        // What moved is redrawn; a move alone, or nothing, is not a scroll.
+        let mut g = lettered(6, 3);
+        assert_eq!(write(&mut g, "\x1b[1;1H\x1b6"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b[1;6H\x1b9"), [Damage::Scrolled]);
+        assert_eq!(write(&mut g, "\x1b6"), []);
+        assert_eq!(write(&mut g, "\x1b[2;3r\x1b[1;1H\x1b6"), []);
+        // Erased columns take the pen's background (bce), as ICH's.
+        let mut g = lettered(3, 1);
+        write(&mut g, "\x1b[44m\x1b[1;1H\x1b6");
+        assert_eq!((g.background(g.attr(0, 0)), g.background(g.attr(1, 0))), (Colour::Index(4), Colour::Default));
+    }
+
+    #[test]
     fn origin_mode_counts_columns_from_the_left_margin() {
         // k269-margins-1: CUP, HVP and CHA name columns from the left
         // margin in origin mode, kept inside the margins; the place is
@@ -6162,4 +7159,413 @@ mod tests {
         write(&mut g, "中b\x1b[1G\x1b[@");
         assert_eq!((g.at(1, 0), g.cell(2, 0), g.at(3, 0)), ('中', Cell::WideTail, 'b'));
     }
+
+    /// A grid with the terminal's own history past the kept one
+    /// (k270-more-1), `budget` bytes: the `Deep` freed with it.
+    struct Deeper {
+        g: Box<Grid>,
+        deep: *mut Deep,
+    }
+
+    impl Drop for Deeper {
+        fn drop(&mut self) {
+            self.g.detach();
+            // SAFETY: made by `Box::into_raw` in `deeper`, and no longer
+            // reached by the grid.
+            drop(unsafe { Box::from_raw(self.deep) });
+        }
+    }
+
+    fn deeper(columns: usize, rows: usize, budget: usize) -> Deeper {
+        let mut g = grid(columns, rows);
+        let deep = Box::into_raw(Box::new(Deep::new(budget)));
+        // SAFETY: `deep` lives until `Deeper` drops it, after detaching.
+        unsafe { g.attach(deep) };
+        Deeper { g, deep }
+    }
+
+    /// Every logical line there is to read - the history's, both parts,
+    /// then the screen's - as (character, look) cells, a wide character's
+    /// tail '\0'; trailing blank lines left out.
+    fn logical(g: &Grid) -> Vec<Vec<(char, u32)>> {
+        let mut out = Vec::new();
+        let mut line_now = Vec::new();
+        for line in 0..g.lines() {
+            let (back, row) = g.view_of(line);
+            let cell = |column: usize| {
+                let (cell, attr) = g.shown(back, column, row);
+                (match cell { Cell::Char { c, .. } => c, Cell::WideTail => '\0' }, attr.0)
+            };
+            match g.goes_on(line) {
+                Some(n) => line_now.extend((0..n).map(cell)),
+                None => {
+                    let mut row: Vec<_> = (0..g.size().0).map(cell).collect();
+                    while row.last() == Some(&(' ', 0)) {
+                        row.pop();
+                    }
+                    line_now.extend(row);
+                    out.push(core::mem::take(&mut line_now));
+                }
+            }
+        }
+        while out.last().is_some_and(|l: &Vec<(char, u32)>| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    /// The text of logical lines, as a string each.
+    fn texts(lines: &[Vec<(char, u32)>]) -> Vec<String> {
+        lines.iter().map(|l| l.iter().map(|&(c, _)| c).filter(|&c| c != '\0').collect()).collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // 50,000 lines: too slow there
+    fn the_history_past_the_kept_one_reads_as_one() {
+        // k270-more-1: rows leaving the kept history go to the terminal's
+        // own; scrolling and search (`lines`, `line_at`, `goes_on`) see one
+        // history, oldest first, with no gap or repeat at the border.
+        let mut d = deeper(80, 4, DEEP_BUDGET);
+        let total = 50_000;
+        for i in 0..total {
+            write(&mut d.g, &format!("\x1b[3{}mline {i}\x1b[0m of the history\r\n", i % 8));
+        }
+        let kept = d.g.history.len();
+        assert_eq!(kept, HISTORY_LINES, "the kept history full");
+        assert!(!d.g.deep().unwrap().is_empty());
+        assert_eq!(d.g.history_len(), total - 3, "every line that scrolled off: none lost");
+        let lines = texts(&logical(&d.g));
+        assert_eq!(lines.len(), total);
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(line, &format!("line {i} of the history"));
+        }
+        // The border itself: the newest of the terminal's own history and
+        // the oldest kept row, next to each other.
+        let border = d.g.history_len() - kept;
+        assert_eq!((&lines[border - 1], &lines[border]), (&format!("line {} of the history", border - 1), &format!("line {border} of the history")));
+        // Looks kept: the colour each line was written in.
+        let (back, row) = d.g.view_of(0);
+        assert_eq!(d.g.foreground(d.g.shown(back, 0, row).1), Colour::Index(0));
+        let (back, row) = d.g.view_of(7);
+        assert_eq!(d.g.foreground(d.g.shown(back, 0, row).1), Colour::Index(7));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // the kept history filled: too slow there
+    fn lines_across_the_border_are_wrapped_again_whole() {
+        // k270-more-1: a resize wraps both histories again - the kept one
+        // in place, the terminal's own by cutting its lines again - and a
+        // line that goes on from one into the other (one in four here is
+        // longer than the width) is moved whole to the terminal's own
+        // first, so no line is cut at the border. Every logical line's
+        // text and looks are what they were, at every width, wide
+        // characters, Latin-1, Cyrillic, Devanagari and all.
+        let mut d = deeper(80, 6, DEEP_BUDGET);
+        let text = looks_of(30_000, 11, false);
+        write(&mut d.g, &text);
+        assert!(d.g.deep().unwrap().len() > 1000, "the terminal's own history used");
+        let before = logical(&d.g);
+        assert!(before.len() > 13_000);
+        for (columns, rows) in [(33, 6), (7, 3), (120, 10), (80, 6), (MAX_COLUMNS, 30)] {
+            d.g.resize(columns, rows);
+            assert!(d.g.history.sound());
+            let after = logical(&d.g);
+            assert_eq!(after.len(), before.len(), "{columns} columns: the same lines");
+            for (i, (a, b)) in after.iter().zip(&before).enumerate() {
+                assert_eq!(a, b, "{columns} columns: logical line {i}");
+            }
+            // Both histories' rows are the width's, cut as `row_end`
+            // cuts: none wider; a row that goes on is full, or one short
+            // where a wide character would have crossed the edge; no row
+            // starts with a wide character's tail. (A line cut where the
+            // two histories meet would leave a short row that goes on.)
+            let all = d.g.history_len();
+            for back in 1..=all {
+                let n = d.g.history_line_len(back);
+                assert!(n <= columns, "{columns} columns, row {back} up: {n} cells");
+                assert!(n == 0 || d.g.history_cell(back, 0).0 != WIDE, "{columns} columns, row {back} up: starts with a tail");
+                if d.g.history_continues(back) && back > 1 {
+                    let wide_next = d.g.history_cell(back - 1, 1).0 == WIDE;
+                    assert!(n == columns || (n + 1 == columns && wide_next), "{columns} columns, row {back} up of {all} ({} kept): {n} cells, and it goes on", d.g.history.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // many lines: too slow there
+    fn the_terminal_history_keeps_to_its_budget() {
+        // k270-more-1: the oldest lines are dropped to stay within the
+        // budget - rows, lines and rows list counted - and what is left is
+        // the newest, whole, in order.
+        for budget in [0, 4096, 64 * 1024, 300 * 1024] {
+            let mut d = deeper(80, 3, budget);
+            let mut filled = false;
+            for i in 0..30_000 {
+                write(&mut d.g, &format!("{i} {}\r\n", "x".repeat(i % 120)));
+                let used = d.g.deep().unwrap().used();
+                assert!(used <= budget, "budget {budget}, line {i}");
+                // Once filled, full: the oldest line goes as a new one
+                // comes, not the whole history (a line is 180 bytes at
+                // most).
+                filled |= budget >= 4096 && used > budget / 2;
+                assert!(!filled || used > budget / 2, "budget {budget}, line {i}: {used}");
+            }
+            // The oldest line may have lost its first rows (the kept
+            // history drops rows, not lines, when nothing takes them).
+            let mut lines = texts(&logical(&d.g));
+            let line = |i: usize| format!("{i} {}", "x".repeat(i % 120)).trim_end().to_string();
+            let first: usize = lines[1].split(' ').next().unwrap().parse::<usize>().unwrap() - 1;
+            assert!(line(first).ends_with(&lines[0]), "budget {budget}: the oldest line's end");
+            lines[0] = line(first);
+            for (k, text) in lines.iter().enumerate() {
+                assert_eq!(text, &line(first + k), "budget {budget}");
+            }
+            assert_eq!(first + lines.len(), 30_000);
+            let deep = d.g.deep().unwrap();
+            // Its budget used, not left empty: a line here is 180 bytes at
+            // most (eight, its cells, 16 a line, 8 a row, two rows).
+            assert!(deep.len() >= budget / 180 / 2, "budget {budget}: {} rows", deep.len());
+            assert!(deep.used() >= 8 * deep.len());
+            if budget == 0 {
+                assert_eq!(d.g.history_len(), d.g.history.len(), "no budget: the kept history alone");
+            }
+            // Narrower: more rows, counted; the oldest lines go to keep
+            // the budget, the rest as they were, in order.
+            d.g.resize(7, 3);
+            let deep = d.g.deep().unwrap();
+            assert!(deep.used() <= budget, "budget {budget}, 7 columns");
+            assert!(deep.used() >= deep.live_bytes() + 8 * deep.len(), "budget {budget}: its rows counted");
+            let narrow = texts(&logical(&d.g));
+            let tail = &lines[lines.len() - narrow.len() + 1..];
+            assert_eq!(&narrow[1..], tail, "budget {budget}, 7 columns: the newest lines");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // many lines: too slow there
+    fn no_memory_drops_the_oldest_lines_not_the_terminal() {
+        // k270-more-1: the allocator saying no (the tests' `refuse_above`,
+        // as `try_reserve` would), or the terminal's guard (its memory
+        // limit), makes the history drop its oldest lines - or, with none
+        // to drop, lose the row, as before it was there. Never a panic.
+        for refuse in [0, 1, 20_000, 200_000] {
+            let mut d = deeper(80, 3, DEEP_BUDGET);
+            Grid::deep_mut(d.g.deep).unwrap().refuse_above = Some(refuse);
+            for i in 0..40_000 {
+                write(&mut d.g, &format!("{i} {}\r\n", "y".repeat(i % 50)));
+            }
+            let deep = d.g.deep().unwrap();
+            assert!(deep.capacity() <= refuse, "refuse {refuse}: {} taken", deep.capacity());
+            let lines = texts(&logical(&d.g));
+            let first: usize = lines[0].split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(first + lines.len(), 40_000, "refuse {refuse}: the newest kept, in order");
+            for (k, line) in lines.iter().enumerate() {
+                assert_eq!(line, &format!("{} {}", first + k, "y".repeat((first + k) % 50)).trim_end());
+            }
+            if refuse < 1000 {
+                assert_eq!(d.g.history_len(), d.g.history.len(), "refuse {refuse}: nothing could be had");
+            } else {
+                assert!(d.g.history_len() > d.g.history.len(), "refuse {refuse}: some kept past the kept history");
+            }
+        }
+        // The guard: a terminal at its memory limit.
+        let mut d = deeper(80, 3, DEEP_BUDGET);
+        Grid::deep_mut(d.g.deep).unwrap().set_guard(|_| false);
+        for i in 0..25_000 {
+            write(&mut d.g, &format!("{i}\r\n"));
+        }
+        assert_eq!((d.g.deep().unwrap().capacity(), d.g.history_len()), (0, HISTORY_LINES), "guarded: nothing taken");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // the kept history filled: too slow there
+    fn a_crash_keeps_the_kept_history_only() {
+        // k270-more-1: the grid is in the memory init keeps; the terminal's
+        // own history is in its heap, gone with it. A new terminal adopts
+        // the grid: the link to the old history is forgotten, never
+        // followed, and the kept history is all there is.
+        let mut d = deeper(80, 3, DEEP_BUDGET);
+        for i in 0..30_000 {
+            write(&mut d.g, &format!("{i}\r\n"));
+        }
+        assert!(d.g.history_len() > HISTORY_LINES);
+        let mut after = grid(1, 1);
+        // SAFETY: Grid is plain numbers and a link; copied as init's
+        // memory keeps it.
+        unsafe { core::ptr::copy_nonoverlapping(&*d.g as *const Grid, &mut *after as *mut Grid, 1) };
+        assert!(!after.deep.0.is_null(), "the dead terminal's link, in the kept memory");
+        assert!(after.adopt(80, 3));
+        assert!(after.deep.0.is_null() && after.deep().is_none());
+        assert_eq!(after.history_len(), HISTORY_LINES);
+        assert_eq!(texts(&logical(&after))[0], format!("{}", 30_000 - 2 - HISTORY_LINES));
+        // A grid that is not carried on with is reset: forgotten too.
+        unsafe { core::ptr::copy_nonoverlapping(&*d.g as *const Grid, &mut *after as *mut Grid, 1) };
+        assert!(!after.adopt(81, 3));
+        after.reset(81, 3);
+        assert!(after.deep().is_none());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // many rows: too slow there
+    fn a_line_longer_than_the_budget_keeps_its_newest_part() {
+        // k270-more-1: a line of more than the budget (output with no
+        // newline) is dropped from its oldest rows, not whole: the
+        // history keeps its newest part, and the budget holds.
+        let budget = 64 * 1024;
+        let mut d = deeper(80, 3, budget);
+        let alphabet = "abcdefghijklmnopqrstuvwxyz";
+        let mut filled = false;
+        for _ in 0..60_000 {
+            write(&mut d.g, alphabet);
+            let used = d.g.deep().unwrap().used();
+            assert!(used <= budget);
+            // Once filled, never much emptier: its oldest chunks go a
+            // quarter of the budget at a time, not all but the last.
+            filled |= used > budget / 2;
+            assert!(!filled || used > budget / 2, "{used} of {budget}");
+        }
+        assert!(d.g.deep().unwrap().len() > 100, "a part kept");
+        let lines = logical(&d.g);
+        assert_eq!(lines.len(), 1, "one line");
+        let text: String = lines[0].iter().map(|&(c, _)| c).collect();
+        assert!(alphabet.repeat(2).contains(&text[..26]), "whole cells from its middle");
+        assert!(text.ends_with(alphabet));
+        // A resize keeps it one line: the newest part of it, as much as
+        // the budget holds at the new width (more rows, more to count).
+        d.g.resize(33, 3);
+        let after = texts(&logical(&d.g));
+        assert_eq!(after.len(), 1);
+        assert!(after[0].len() > budget / 4 && text.ends_with(&after[0]), "{} of {}", after[0].len(), text.len());
+        assert!(d.g.deep().unwrap().used() <= budget);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // a long line: too slow there
+    fn a_kept_history_that_cannot_be_wrapped_again_is_moved_not_lost() {
+        // k270-more-1: a line longer than the scratch (38,400 cells) is
+        // not wrapped again in place (`rewrap` refuses); the kept history
+        // was emptied then. Now it is moved, whole, to the terminal's own
+        // history, which cuts it at the new width.
+        let mut d = deeper(80, 3, DEEP_BUDGET);
+        let long = "0123456789".repeat(4_100);
+        write(&mut d.g, &format!("before\r\n{long}\r\nafter\r\n"));
+        assert!(d.g.deep().unwrap().is_empty() && d.g.history_len() > 400);
+        d.g.resize(81, 3);
+        assert_eq!(d.g.history.len(), 0, "the kept history moved");
+        assert_eq!(texts(&logical(&d.g)), vec![String::from("before"), long, String::from("after")]);
+    }
+
+    #[test]
+    fn a_budget_of_about_a_row_never_panics() {
+        // k270-more-1, found in review: a line that goes on, one row of it
+        // taken, and a budget too small for two - making room drops the
+        // line itself; the next row then starts a line, not goes on in
+        // one that is gone. Every budget from one row to a few.
+        let mut g = grid(80, 3);
+        for k in 0..200 {
+            write(&mut g, &"abcdefghij".repeat(1 + k % 17));
+            if k % 5 == 0 {
+                write(&mut g, "\r\n");
+            }
+        }
+        let rows = g.history.len();
+        for budget in (100..400).step_by(7) {
+            let mut deep = Deep::new(budget);
+            deep.set_width(80);
+            for i in 0..rows {
+                let start = g.history.start_back(rows - i);
+                deep.take(&g.history.bytes, start, |l| l);
+                assert!(deep.used() <= budget, "budget {budget}");
+                for back in 1..=deep.len() {
+                    let n = deep.line_len(back);
+                    assert!(n <= 80 && (0..n).all(|k| deep.cell(back, k).0 >= u32::from(b'a')));
+                }
+            }
+            // Narrower: more rows, the budget kept at once.
+            deep.set_width(7);
+            assert!(deep.used() <= budget, "budget {budget}, 7 columns");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // the kept history filled: too slow there
+    fn a_line_where_the_two_histories_meet_is_moved_whole() {
+        // k270-more-1: a line whose first rows have left the kept history
+        // and whose others have not. At a resize it is moved whole to the
+        // terminal's own history and cut there; cut in two, its part in
+        // the terminal's own would end in a short row that goes on.
+        let mut d = deeper(10, 2, DEEP_BUDGET);
+        for i in 0..HISTORY_LINES {
+            write(&mut d.g, &format!("{}\r\n", i % 10));
+        }
+        write(&mut d.g, &format!("{}\r\n", "abcdefghij".repeat(5)));
+        while !Grid::deep_mut(d.g.deep).unwrap().open() {
+            write(&mut d.g, "x\r\n");
+        }
+        let kept_rows = d.g.history.len();
+        // Wider: the kept history needs fewer rows and drops none, so
+        // only the hand-over moves the line (narrower, the kept history's
+        // overflow would carry it too).
+        d.g.resize(13, 2);
+        assert!(d.g.history.len() < kept_rows + 10, "moved, not kept: {} rows", d.g.history.len());
+        let lines = texts(&logical(&d.g));
+        let long = lines.iter().position(|l| l.starts_with("abcdefghij")).unwrap();
+        assert_eq!(lines[long], "abcdefghij".repeat(5));
+        // Its rows: 13, 13, ... and the last; every one that goes on full.
+        let all = d.g.history_len();
+        for back in 1..=all {
+            if d.g.history_continues(back) {
+                assert_eq!(d.g.history_line_len(back), 13, "row {back} up goes on");
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_the_history_clears_both_and_ends_the_line() {
+        // k270-more-1: `CSI 3 J` drops the terminal's own history too;
+        // `CSI 2 J` ends the line it has going on when the kept history
+        // has no row of it.
+        let mut d = deeper(10, 2, DEEP_BUDGET);
+        write(&mut d.g, "first\r\n0123456789abcdefghijklm");
+        // Moved to the terminal's own: every kept row (as a re-wrap that
+        // hands over a line that goes on would).
+        let link = d.g.deep;
+        while d.g.history.len() > 0 {
+            let start = d.g.history.start_back(d.g.history.len());
+            Grid::deep_mut(link).unwrap().take(&d.g.history.bytes, start, |l| l);
+            d.g.history.drop_oldest();
+        }
+        assert!(Grid::deep_mut(link).unwrap().open(), "its newest line goes on");
+        assert!(d.g.history_continues(1), "the long line goes on from the terminal's own history");
+        write(&mut d.g, "\x1b[2J");
+        assert!(!Grid::deep_mut(link).unwrap().open() && !d.g.history_continues(1), "cleared: it ends there");
+        write(&mut d.g, "\x1b[3J");
+        assert_eq!((d.g.history_len(), d.g.deep().unwrap().len(), d.g.deep().unwrap().used()), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_row_leaving_the_kept_history_keeps_its_looks_settled() {
+        // k270-more-1: the 24-bit colours and links a row names are the
+        // grid's slots; in the terminal's own history the colour is the
+        // nearest of the 256 and the link plain text in its colour.
+        let mut d = deeper(20, 1, DEEP_BUDGET);
+        write(&mut d.g, "\x1b[38;2;250;0;0mred\x1b[0m \x1b]8;;http://x/\x1b\\\x1b[34mlink\x1b]8;;\x1b\\\x1b[0m\r\n");
+        let (_, look) = d.g.history.cell(1, 0);
+        assert!(Attr(look).foreground_bits() & DIRECT != 0, "kept: the slot");
+        let (_, link) = d.g.history.cell(1, 4);
+        assert!(link & LINK != 0);
+        // Its row handed over, as when it leaves for room.
+        let link_to = d.g.deep;
+        let start = d.g.history.start_back(1);
+        Grid::deep_mut(link_to).unwrap().take(&d.g.history.bytes, start, |l| settled(l, &d.g.direct, &d.g.links));
+        d.g.history.drop_oldest();
+        let red = d.g.history_cell(1, 0).1;
+        assert_eq!(d.g.foreground(Attr(red)), Colour::Index(nearest(250, 0, 0)));
+        let link = d.g.history_cell(1, 4).1;
+        assert_eq!((link & LINK, d.g.foreground(Attr(link))), (0, Colour::Index(4)), "plain, in its colour");
+        assert!(d.g.shown_link(1, 4, 0).is_none());
+        assert_eq!(texts(&logical(&d.g))[0], "red link");
+    }
 }
+

@@ -39,6 +39,16 @@
 //! (libc/src/memory.rs), and so are given back then. Everything goes
 //! back when the program exits, with its address space.
 //!
+//! A zeroed allocation (`alloc_zeroed`: calloc, `vec![0; n]`) writes
+//! only where it must (malloc-large-1). Memory a region has never handed
+//! out is zero still, as the kernel gave it (`heap::fresh` follows a mark
+//! per region), so a block cut from there is written nothing but its
+//! first 16 bytes; a big one cut where blocks were before has the kernel
+//! zero its whole pages (MEMORY_DISCARD, ZERO_BY_PAGES) and only its two
+//! ends written. Written whole, a big block's every page was faulted in
+//! and charged, though the program might touch a few of them - and then
+//! written a second time.
+//!
 //! A heap may be swapped (K208): with the switch on - by default since
 //! swap-default-1; `heap_from_swap(false)`, or TAAJ_HEAP=reserved for a
 //! C program, turns it off - and "swap" among the program's names (every
@@ -58,6 +68,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::Lock;
 
+use heap::fresh::Fresh;
 use heap::pieces::{self, Pieces};
 use heap::Heap;
 
@@ -65,6 +76,15 @@ const REGION_MIN: u64 = 1 << 20;
 const REGION_MAX: u64 = 4 << 30;
 /// The smallest free whose pages go back to the kernel.
 const GIVE_BACK_MIN: usize = 64 << 10;
+/// The smallest zeroed block, not fresh, whose whole pages the kernel
+/// zeroes (MEMORY_DISCARD: each zero at its next touch, nothing until
+/// then) rather than this writing them (malloc-large-1). Writing every
+/// page of a big block faults in those the program never touches, and
+/// a page freed with a free of GIVE_BACK_MIN or more is gone already,
+/// so writing it is a fault and a page zeroed twice; one system call
+/// costs less than that from 64 KiB. Below, writing wins. A region that
+/// refuses the discard (a swap piece without ZERO) is written as before.
+const ZERO_BY_PAGES: usize = 64 << 10;
 
 /// The biggest piece of a swapped heap (K208); a block bigger than this
 /// has a piece of its own, its size.
@@ -175,6 +195,10 @@ struct UserHeap {
     /// `heap_usage` counts the blocks, not the pieces around them.
     /// Under `locked` too.
     small: core::cell::UnsafeCell<Small>,
+    /// What of each region has never been handed out, and is zero
+    /// still (malloc-large-1): `alloc_zeroed` writes nothing there.
+    /// Under `locked` too.
+    fresh: core::cell::UnsafeCell<Fresh>,
 }
 
 /// What the pieces hold (j115-11).
@@ -193,6 +217,7 @@ static HEAP: UserHeap = UserHeap {
     swap: core::cell::UnsafeCell::new(SwapSession { session: 0, pager: 0, next_key: 0, off: false, again_at: 0, again_wait: AGAIN_FIRST, late: None }),
     pieces: core::cell::UnsafeCell::new(Pieces::new()),
     small: core::cell::UnsafeCell::new(Small { in_use: 0, pieces: 0 }),
+    fresh: core::cell::UnsafeCell::new(Fresh::new()),
 };
 
 /// A piece's layout: PIECE bytes, aligned to PIECE.
@@ -212,16 +237,19 @@ fn small_class(layout: Layout) -> Option<usize> {
 }
 
 /// A block of `layout` from the list, growing the heap when it has no
-/// room: null if no region can be had.
-fn from_list(heap: &mut Heap, swap: &mut SwapSession, layout: Layout) -> *mut u8 {
+/// room: null if no region can be had. And whether it is fresh - never
+/// handed out before, so zero but for its first UNIT bytes
+/// (malloc-large-1, `heap::fresh`); every block from the list is noted
+/// there, or the marks would be wrong.
+fn from_list(heap: &mut Heap, swap: &mut SwapSession, fresh: &mut Fresh, layout: Layout) -> (*mut u8, bool) {
     loop {
         if let Some(pointer) = heap.allocate(layout) {
-            return pointer;
+            return (pointer, fresh.take(pointer as usize, heap::block_bytes(&layout)));
         }
         // Room for this request even at its worst alignment.
         let needed = layout.size() as u64 + layout.align() as u64;
-        if !grow(heap, swap, needed) {
-            return ptr::null_mut(); // `alloc` turns this into a panic
+        if !grow(heap, swap, fresh, needed) {
+            return (ptr::null_mut(), false); // `alloc` turns this into a panic
         }
     }
 }
@@ -245,10 +273,10 @@ unsafe fn to_list(heap: &mut Heap, pointer: *mut u8, layout: Layout) {
 }
 
 impl UserHeap {
-    fn with_all<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession, &mut Pieces, &mut Small) -> R) -> R {
+    fn with_all<R>(&self, f: impl FnOnce(&mut Heap, &mut SwapSession, &mut Pieces, &mut Small, &mut Fresh) -> R) -> R {
         self.locked.lock();
         // SAFETY: the lock is held, so these are the only references.
-        let result = unsafe { f(&mut *self.heap.get(), &mut *self.swap.get(), &mut *self.pieces.get(), &mut *self.small.get()) };
+        let result = unsafe { f(&mut *self.heap.get(), &mut *self.swap.get(), &mut *self.pieces.get(), &mut *self.small.get(), &mut *self.fresh.get()) };
         self.locked.unlock();
         result
     }
@@ -257,7 +285,7 @@ impl UserHeap {
 /// Makes a new region of at least `bytes` and gives it to `heap`: a
 /// swap piece if the switch is on and one can be had (K208), else
 /// reserved memory.
-fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
+fn grow(heap: &mut Heap, swap: &mut SwapSession, fresh: &mut Fresh, bytes: u64) -> bool {
     let Some(rounded) = bytes.checked_next_multiple_of(crate::page_size()) else { return false };
     let size = rounded.max(heap.total() as u64).clamp(REGION_MIN, REGION_MAX).max(rounded);
     if let Some((start, piece)) = late_piece(swap) {
@@ -265,6 +293,7 @@ fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
         // SAFETY: mapped when it was asked for, writable, `piece` bytes,
         // untouched since (not registered until now); kept for good.
         unsafe { heap.add_region(start as usize, piece as usize) };
+        fresh.add(start as usize, piece as usize);
         if piece >= rounded {
             return true;
         }
@@ -276,6 +305,7 @@ fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
             // SAFETY: just mapped, writable, `piece` bytes, used by
             // nothing else; the mapping lasts as long as the program.
             unsafe { heap.add_region(start as usize, piece as usize) };
+            fresh.add(start as usize, piece as usize);
             return true;
         }
     }
@@ -286,6 +316,7 @@ fn grow(heap: &mut Heap, swap: &mut SwapSession, bytes: u64) -> bool {
     RESERVED_REGIONS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: just reserved, writable, `size` bytes, used by nothing else.
     unsafe { heap.add_region(start as usize, size as usize) };
+    fresh.add(start as usize, size as usize);
     true
 }
 
@@ -488,7 +519,8 @@ fn add_piece(swap: &mut SwapSession, size: u64) -> Result<*mut u8, crate::Error>
             }
         }
     });
-    // The mapping holds the piece (and swapd its copy): the handle is not
+    // The mapping holds the piece (swapd's copy does not: swap-restart-1,
+    // the piece goes with this program): the handle is not
     // needed again. Not registered: not used either - unless late, then
     // kept mapped until swapd says.
     let _ = crate::close(memory);
@@ -536,10 +568,10 @@ fn late_piece(swap: &mut SwapSession) -> Option<(*mut u8, u64)> {
 // caller. `with` keeps two threads out of the heap at once.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with_all(|heap, swap, pieces, small| match small_class(layout) {
+        self.with_all(|heap, swap, pieces, small, fresh| match small_class(layout) {
             Some(class) => {
                 let block = pieces.take(class, || {
-                    let piece = from_list(heap, swap, PIECE_LAYOUT);
+                    let (piece, _) = from_list(heap, swap, fresh, PIECE_LAYOUT);
                     if !piece.is_null() {
                         small.pieces += pieces::PIECE;
                     }
@@ -550,12 +582,45 @@ unsafe impl GlobalAlloc for UserHeap {
                 }
                 block
             }
-            None => from_list(heap, swap, layout),
+            None => from_list(heap, swap, fresh, layout).0,
         })
     }
 
+    /// As `alloc`, all of it zero (calloc, `vec![0; n]`): written only
+    /// where it may not be (malloc-large-1). A block of the list never
+    /// handed out before is zero already, as the kernel gave it, but for
+    /// a free block's header in its first UNIT bytes (`heap::fresh`);
+    /// one that was, of ZERO_BY_PAGES or more, has the kernel zero its
+    /// whole pages (`heap::zero`); the rest is written.
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let (block, fresh) = match small_class(layout) {
+            // SAFETY: GlobalAlloc's contract, passed on.
+            Some(_) => (unsafe { self.alloc(layout) }, false),
+            None => self.with_all(|heap, swap, _, _, fresh| from_list(heap, swap, fresh, layout)),
+        };
+        if block.is_null() {
+            return block;
+        }
+        let size = layout.size();
+        // SAFETY: the block is `size` bytes, this caller's alone; the
+        // pages heap::zero hands MEMORY_DISCARD lie inside it (tested on
+        // the host). Outside the lock: no other thread has these bytes.
+        unsafe {
+            if fresh {
+                block.write_bytes(0, size.min(Fresh::HEADER));
+            } else if size >= ZERO_BY_PAGES {
+                heap::zero(block, size, crate::page_size() as usize, |start, length| {
+                    crate::memory_discard(start as *mut u8, length as u64).is_ok()
+                });
+            } else {
+                block.write_bytes(0, size);
+            }
+        }
+        block
+    }
+
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        self.with_all(|heap, _, pieces, small| match small_class(layout) {
+        self.with_all(|heap, _, pieces, small, _| match small_class(layout) {
             Some(class) => {
                 small.in_use -= pieces::class_size(class);
                 // SAFETY: the caller's promise - `pointer` came from
@@ -609,12 +674,12 @@ pub fn heap_regions() -> (u64, u64, u64) {
 /// A small block counts its class's size; the free room in pieces
 /// (j115-11) is not in use.
 pub fn heap_usage() -> (usize, usize) {
-    HEAP.with_all(|heap, _, _, small| (heap.used() - small.pieces + small.in_use, heap.total()))
+    HEAP.with_all(|heap, _, _, small, _| (heap.used() - small.pieces + small.in_use, heap.total()))
 }
 
 /// How many free blocks the heap's list holds: what each allocation may
 /// walk (first fit). For programs that report it (the file service's
 /// times, smallfiles-3).
 pub fn heap_free_blocks() -> usize {
-    HEAP.with_all(|heap, _, _, _| heap.free_blocks())
+    HEAP.with_all(|heap, _, _, _, _| heap.free_blocks())
 }

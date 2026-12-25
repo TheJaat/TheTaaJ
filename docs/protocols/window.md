@@ -186,6 +186,45 @@ Program to server: the file a save was given is written (`kept` 1), and the choo
 | 0 | (what it is) | u8 = 17 |
 | 1 | kept | u8 |
 
+## Frame (request 18)
+
+Program to server (window-frames-1): tell me when what this window has damaged so far is on the screen - answered by the event Shown with this `serial`, once: after the frame that composes it is drawn and flushed; with no damage waiting, at the display's next tick; a window minimised, or the screen off, at most one a second (throttled, never not at all). One waits a window: a second before the first is answered answers the first at once, discarded (its pixels were drawn over before they were shown). A display that does not know it ignores it - the program then paces itself.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+| 1 | serial | u32 |
+
+## Scaled (request 19)
+
+Program to server (desktop-k232-1): the window's pixels are drawn at this scale from the next Resized on, 1 to 3 of its pixels to each of the desktop's. The first says the program can draw at any scale it is told (the event Scale); until then the window is drawn at 1 and enlarged by the display, as every window was. Each Scale is answered with this, then the Resized that answers the Resize after it. Everything the program says stays in its own pixels.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 19 |
+| 1 | scale | u8 |
+
+## DragFile (request 20)
+
+Program to server, while the user's press in its window is held (desktop-k232-1, K233): a file joins the drag under way from this window, or starts one - its plain name (no '/', not . or .., at most 64 bytes), `writable` 1 if the window it is dropped on may write it. The one handle is the file, opened by this program: read-only unless `writable`. Let go over a window that takes drops (Drops), that window is sent Dropped with the file; over one that does not, the drag's text, if any, is pasted as before and the file given to no one; Escape, nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 20 |
+| 1 | writable | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
+
+## Drops (request 21)
+
+Program to server (desktop-k232-1): files may (1) or may not (0) be dropped on this window; every window starts not taking them.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+| 1 | on | u8 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -210,13 +249,23 @@ Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_
 
 ## Session (a reply)
 
-Log-in to server, on "windows" - the machine's door only (K279, chooser-session-2): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On a session's door, or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
+Log-in to server, on "windows.sessions" - the display's session door, which only the log-in is given (K279, chooser-session-2; its own door since k279-door-1): kind 3 (SESSION), nothing after it, and exactly three handles: the session's door (a channel's receiving end; its programs' "windows"), its own file chooser's requests (a channel's sending end), its hold (one end of a channel; the log-in keeps the other and closes it when the session ends). On the machine's "windows" (refused, 5), on a session's door (refused, 1), or with other handles, all three are closed and nothing is registered. Answered on the hold: SessionRegistered or SessionRefused. A window opened through a session's door has its choices passed to that session's chooser only.
 
 | Byte | Field | Type |
 |---|---|---|
 | 0 | kind | u8 |
 
 Handles, in order: channel, channel, channel.
+
+## SessionChooser (a reply)
+
+Log-in to server, on a session's hold (K279, k279-restart-1): kind 4 (SESSION_CHOOSER), nothing after it, and exactly one handle: the requests (a channel's sending end) of the session's file chooser, started again after the one before ended. Put in its place: a choice the old one had open is answered Cancelled, and the session's windows choose through the new one. Answered on the hold: SessionRegistered (the session's own number) or SessionRefused (3 the handle is the display's already, 4 the session is not live). Anything else on the hold is dropped, its handles closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+Handles, in order: channel.
 
 ## SessionRegistered (a reply)
 
@@ -229,7 +278,7 @@ Server to log-in, on a session's hold: kind 1, registered as this session.
 
 ## SessionRefused (a reply)
 
-Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already.
+Server to log-in, on a session's hold: kind 2, refused - 1 it came through a session's door, 2 SESSIONS_MAX are registered, 3 a handle of it is another session's already, 4 (to SessionChooser) its session is not live, 5 it came on the machine's "windows", not the session door.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -427,6 +476,39 @@ Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) 
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | status | u8 |
+| 2 | name | text |
+
+Handles, in order: file.
+
+## Shown (a reply)
+
+Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its `serial`; `shown` 1 drawn on the screen; 0 not drawn - the window minimised or the screen off, answered throttled; 2 discarded - drawn over by the window's next frame before it was shown; `time` the monotonic clock's nanoseconds (CLOCK_MONOTONIC) when the frame was flushed, or when it was answered if not shown; `refresh` nanoseconds from one of the display's frames to the next (its tick, 10,000,000).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | serial | u32 |
+| 5 | shown | u8 |
+| 6 | time | u64 |
+| 14 | refresh | u32 |
+
+## Scale (a reply)
+
+Server to program, to a window that sent Scaled (desktop-k232-1): kind 23 (SCALE), draw at this scale, 1 to 3 - that of the monitor holding most of the window; sent when it first says Scaled and whenever the scale changes, then a Resize to its size at that scale.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | scale | u8 |
+
+## Dropped (a reply)
+
+Server to program, to a window that takes drops (desktop-k232-1, K233): kind 24 (DROPPED), a file the user dragged from another window and let go over this one's content - its plain name, never a path, and `writable` 1 if the source let it be written. The one handle is that file only, read-only unless `writable`.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | writable | u8 |
 | 2 | name | text |
 
 Handles, in order: file.

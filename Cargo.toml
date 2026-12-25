@@ -82,6 +82,7 @@ exclude = [
     "servicefile",
     "speech",
     "ssh",
+    "swapkeep",
     "syslog",
     "taajfs",
     "tls",

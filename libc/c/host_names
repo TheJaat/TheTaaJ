@@ -114,3 +114,4 @@ if_nametoindex taaj_if_nametoindex
 if_indextoname taaj_if_indextoname
 if_nameindex taaj_if_nameindex
 if_freenameindex taaj_if_freenameindex
+open_memstream taaj_open_memstream

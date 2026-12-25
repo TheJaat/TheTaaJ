@@ -338,6 +338,11 @@ pub const CID_SMP_BREDR: u16 = 0x0007;
 
 /// Links at once (a keyboard, a mouse, a headset, and one more).
 pub const LINKS: usize = 4;
+
+/// The longest PDU the host sends on a fixed channel (`send_fixed`): an
+/// attribute protocol MTU of up to 247, the most one LE data packet of
+/// 251 bytes carries with its L2CAP header.
+pub const FIXED_MAX: usize = 247;
 /// Channels at once, over every link.
 pub const CHANNELS: usize = 16;
 /// Requests of ours waiting for an answer, over every link: a request
@@ -393,6 +398,12 @@ pub enum Out<'a> {
     /// A connection the other side asked for, refused, and why (one of
     /// the RESULT_ codes).
     Refused { handle: u16, psm: u16, result: u16 },
+    /// A PDU on an LE fixed channel for the host's own protocols
+    /// (bt-le-1): the security manager's (`CID_SMP`), on a link where
+    /// pairing is allowed (`allow_pairing`); the attribute protocol's
+    /// (`CID_ATT`) answers, notifications and indications, on a link with
+    /// an attribute client (`att_client`).
+    Fixed { handle: u16, cid: u16, payload: &'a [u8] },
 }
 
 /// What was dropped or refused, counted for the log.
@@ -455,6 +466,12 @@ struct Link {
     le: bool,
     security: Security,
     reassembler: Reassembler,
+    /// The security manager's PDUs go to the host (`Out::Fixed`), not
+    /// refused here: the user asked to pair with this link's device.
+    pairing: bool,
+    /// The attribute protocol's answers and notifications go to the host:
+    /// it reads this link's device's attributes (a keyboard's, HOGP).
+    att_client: bool,
 }
 
 /// What a configuration request's options come to.
@@ -521,7 +538,7 @@ impl Engine {
         }
         match self.links.iter_mut().find(|l| l.is_none()) {
             Some(slot) => {
-                *slot = Some(Link { handle, le, security: Security::None, reassembler: Reassembler::new() });
+                *slot = Some(Link { handle, le, security: Security::None, reassembler: Reassembler::new(), pairing: false, att_client: false });
                 true
             }
             None => false,
@@ -566,6 +583,47 @@ impl Engine {
         }
     }
 
+    /// Whether the security manager's PDUs on LE link `handle` go to the
+    /// host (`Out::Fixed`) or are refused here ("pairing not supported").
+    /// False if there is no such LE link.
+    pub fn allow_pairing(&mut self, handle: u16, on: bool) -> bool {
+        match self.links.iter_mut().flatten().find(|l| l.handle == handle && l.le) {
+            Some(link) => {
+                link.pairing = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the attribute protocol's answers, notifications and
+    /// indications on LE link `handle` go to the host (`Out::Fixed`).
+    /// Requests from the other side are answered here either way (this
+    /// host serves no attributes). False if there is no such LE link.
+    pub fn att_client(&mut self, handle: u16, on: bool) -> bool {
+        match self.links.iter_mut().flatten().find(|l| l.handle == handle && l.le) {
+            Some(link) => {
+                link.att_client = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A PDU of the host's own on LE link `handle`'s fixed channel `cid`
+    /// (`CID_SMP` while pairing is allowed, `CID_ATT` with an attribute
+    /// client), as one frame. False, and nothing sent, for any other
+    /// channel or link, or a PDU longer than `FIXED_MAX`.
+    pub fn send_fixed(&mut self, handle: u16, cid: u16, payload: &[u8], out: &mut dyn FnMut(Out)) -> bool {
+        let Some(link) = self.link(handle) else { return false };
+        let allowed = link.le && ((cid == CID_SMP && link.pairing) || (cid == CID_ATT && link.att_client));
+        if !allowed || payload.is_empty() || payload.len() > FIXED_MAX {
+            return false;
+        }
+        Self::frame(handle, cid, payload, out);
+        true
+    }
+
     /// The link's security as known here.
     pub fn security(&self, handle: u16) -> Option<Security> {
         self.links.iter().flatten().find(|l| l.handle == handle).map(|l| l.security)
@@ -606,6 +664,7 @@ impl Engine {
             (CID_SIGNALLING, false) => self.signalling(handle, payload, now, out),
             (CID_LE_SIGNALLING, true) => self.le_signalling(handle, payload, out),
             (CID_ATT, true) => self.att(handle, payload, out),
+            (CID_SMP, true) if self.link(handle).is_some_and(|l| l.pairing) => out(Out::Fixed { handle, cid, payload }),
             (CID_SMP, true) | (CID_SMP_BREDR, false) => self.smp(handle, cid, payload, out),
             (cid, false) if cid >= CID_DYNAMIC => {
                 let open = self.channels.iter().flatten().any(|c| c.handle == handle && c.local == cid && c.state == State::Open);
@@ -1097,7 +1156,15 @@ impl Engine {
         const CONFIRMATION: u8 = 0x1E;
         const REQUEST_NOT_SUPPORTED: u8 = 0x06;
         let Some(&opcode) = payload.first() else { return };
+        let client = self.link(handle).is_some_and(|l| l.att_client);
         match opcode {
+            // What a client is sent (Core, volume 3, part F, 3.4): the
+            // answers to its requests (each odd), and the server's
+            // notifications and indications - to the host's client, when
+            // there is one. An indication is confirmed by the client.
+            0x01 | 0x03 | 0x05 | 0x07 | 0x09 | 0x0B | 0x0D | 0x0F | 0x11 | 0x13 | 0x17 | 0x19 | 0x1B | 0x1D | 0x21 | 0x23 | 0x25 if client => {
+                out(Out::Fixed { handle, cid: CID_ATT, payload })
+            }
             EXCHANGE_MTU_REQUEST => Self::frame(handle, CID_ATT, &[EXCHANGE_MTU_RESPONSE, 23, 0], out),
             INDICATION => Self::frame(handle, CID_ATT, &[CONFIRMATION], out),
             // The requests a server is asked (Core, volume 3, part F,

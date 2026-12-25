@@ -16,9 +16,14 @@
 //! controller interrupts each time it has read a segment of the ring
 //! (5.8 ms at 44.1 kHz stereo: K239), and the driver looks then - at
 //! where it is, and whether a held SAMPLES now fits. Only `lead` bytes
-//! (20 ms at first) are kept ahead of it, so that a sound is heard soon
-//! after it comes; before K239 the driver looked once a tick and kept
-//! 100 ms. A controller without MSI is polled, once a tick, as before.
+//! (10 ms at first: k239-lead-1; 20 with sound-3) are kept ahead of it,
+//! so that a sound is heard soon after it comes; before K239 the driver
+//! looked once a tick and kept 100 ms. The lead grows 10 ms with each
+//! underrun and steps back after 5 s of steady sound (hda::RELAX_MS).
+//! A controller without MSI is polled, once a tick, as before - its
+//! lead grows past a tick after the first underrun. LATENCY says the
+//! lead, its longest, the underruns and how far ahead of the card the
+//! sound was (`soundlag`).
 
 #![no_std]
 #![no_main]
@@ -136,20 +141,23 @@ fn start(info: &PciDeviceInfo, (base, memory): (*mut u8, *mut u8)) -> Result<Pla
 
 /// What the card is: its codec's vendor:device id, the quirk table's
 /// name for it (K241; empty when it has none), the DAC's largest
-/// sample (K242) - in `describe`, so in the boot log and `audio info`.
-fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8]) -> usize {
+/// sample (K242), and the machine's subsystem id if the codec says one
+/// (k241-codecs-1: what a quirk entry for this machine is keyed by) -
+/// in `describe`, so in the boot log and `audio info`.
+fn describe(player: &Player<Registers>, codec: (u32, &str, u8, u32), text: &mut [u8]) -> usize {
     let (major, minor) = player.controller.version;
     let path = &player.path;
     let mut writer = taaj::Buffer::<159>::new();
     let _ = core::fmt::write(
         &mut writer,
         format_args!(
-            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
+            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
             path.codec,
             codec.0 >> 16,
             codec.0 & 0xFFFF,
             if codec.1.is_empty() { "" } else { ", " },
             codec.1,
+            Subsystem(codec.3),
             path.dac,
             codec.2,
             path.pin,
@@ -165,6 +173,36 @@ fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8])
     let n = bytes.len().min(text.len());
     text[..n].copy_from_slice(&bytes[..n]);
     n
+}
+
+/// LATENCY's answer (k239-lead-1): the player's lead, its longest and
+/// its underruns, and `ahead` (bytes: least, most, sum, count) - all
+/// in microseconds of a stream of `per_second` bytes.
+fn latency(player: &Player<Registers>, ahead: (u64, u64, u64, u64), per_second: u64, playing: bool) -> audio::Latency {
+    let us = |bytes: u64| u32::try_from(bytes * 1_000_000 / per_second.max(1)).unwrap_or(u32::MAX);
+    let (least, most, average) = if ahead.3 > 0 { (us(ahead.0), us(ahead.1), us(ahead.2 / ahead.3)) } else { (0, 0, 0) };
+    audio::Latency {
+        playing,
+        lead: us(u64::from(player.lead())),
+        lead_most: us(u64::from(player.lead_most)),
+        underruns: player.underruns,
+        ahead_least: least,
+        ahead_most: most,
+        ahead_average: average.clamp(least, most),
+        ahead_count: u32::try_from(ahead.3).unwrap_or(u32::MAX),
+    }
+}
+
+/// ", subsystem ssss:dddd", or nothing for 0 (QEMU's codecs say none).
+struct Subsystem(u32);
+
+impl core::fmt::Display for Subsystem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 {
+            return Ok(());
+        }
+        write!(f, ", subsystem {:04x}:{:04x}", self.0 >> 16, self.0 & 0xFFFF)
+    }
 }
 
 fn main() -> i64 {
@@ -222,9 +260,9 @@ fn main() -> i64 {
     let mut text = [0u8; 159];
     let codec = {
         let path = player.path.clone();
-        let id = player.controller.vendor(path.codec).unwrap_or(0);
+        let (id, subsystem) = player.controller.ids(path.codec).unwrap_or((0, 0));
         let name = player.controller.quirk(path.codec).map_or("", |q| q.name);
-        (id, name, player.controller.dac_bits(&path))
+        (id, name, player.controller.dac_bits(&path), subsystem)
     };
     let n = describe(&player, codec, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
@@ -237,6 +275,8 @@ fn main() -> i64 {
     // controller reading it. Bytes: the least, the most, the sum, how
     // many.
     let mut ahead = (u64::MAX, 0u64, 0u64, 0u64);
+    // The last sound's, for LATENCY once it has ended (k239-lead-1).
+    let mut last = audio::Latency::default();
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
@@ -349,7 +389,10 @@ fn main() -> i64 {
                         Ok(()) => {
                             started = true;
                             per_second = u64::from(hda::bytes_per_second(format).unwrap_or(0));
-                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit");
+                            // And what the controller may read ahead of
+                            // where it says it is (audio-r4-1): what is fed
+                            // closer to it than this is an underrun.
+                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit; the card reads up to {} bytes ahead", player.read_ahead());
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,
@@ -408,17 +451,19 @@ fn main() -> i64 {
                 let ms = |bytes: u64| bytes * 1000 / per_second.max(1);
                 let delay = if ahead.3 > 0 {
                     alloc::format!(
-                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s)",
+                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s), at most {} ms",
                         ms(ahead.0),
                         ms(ahead.1),
                         ms(ahead.2 / ahead.3),
                         ms(u64::from(player.lead())),
-                        player.underruns
+                        player.underruns,
+                        ms(u64::from(player.lead_most))
                     )
                 } else {
                     alloc::string::String::new()
                 };
                 println!("[audio] played {played_total} bytes{}{delay}", if drained { "" } else { " (not all of them: the card stopped)" });
+                last = latency(&player, ahead, per_second, false);
                 played_total = 0;
                 ahead = (u64::MAX, 0, 0, 0);
                 if drained { audio::OK } else { audio::DEVICE }
@@ -474,8 +519,18 @@ fn main() -> i64 {
                 Err(_) => audio::DEVICE,
             },
             Some((&audio::STOP, [])) => {
+                if started {
+                    last = latency(&player, ahead, per_second, false);
+                }
                 let _ = player.stop();
                 started = false;
+                ahead = (u64::MAX, 0, 0, 0);
+                audio::OK
+            }
+            Some((&audio::LATENCY, [])) => {
+                let now = if started { latency(&player, ahead, per_second, true) } else { last };
+                reply[1..=audio::Latency::BYTES].copy_from_slice(&now.encode());
+                reply_length += audio::Latency::BYTES;
                 audio::OK
             }
             _ => audio::BAD_REQUEST,

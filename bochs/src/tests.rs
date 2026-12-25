@@ -7,6 +7,10 @@ use super::*;
 struct Qemu {
     regs: [u16; 16],
     writes: Vec<(usize, u16)>,
+    /// The attribute controller (vga.c): its index, and whether the next
+    /// write to 0x3c0 is data (the flip-flop). A reset clears both.
+    ar_index: u8,
+    ar_data_next: bool,
 }
 
 impl Qemu {
@@ -20,7 +24,8 @@ impl Qemu {
         regs[index::BPP] = 32;
         regs[index::VIRT_WIDTH] = 1024;
         regs[index::ENABLE] = ENABLED | LINEAR_FRAMEBUFFER;
-        Qemu { regs, writes: Vec::new() }
+        // The firmware turned the display on.
+        Qemu { regs, writes: Vec::new(), ar_index: vga::AR_ENABLE_DISPLAY, ar_data_next: false }
     }
 }
 
@@ -33,6 +38,28 @@ impl Registers for Qemu {
         if index != index::ID && index != index::VIDEO_MEMORY_64K {
             self.regs[index] = value;
         }
+    }
+    fn vga_read(&mut self, port: u16) -> u8 {
+        if port == vga::IS1_RC {
+            self.ar_data_next = false;
+        }
+        0
+    }
+    fn vga_write(&mut self, port: u16, value: u8) {
+        if port == vga::ATT_W {
+            if !self.ar_data_next {
+                self.ar_index = value & 0x3f;
+            }
+            self.ar_data_next = !self.ar_data_next;
+        }
+    }
+}
+
+impl Qemu {
+    /// What QEMU draws: the display on in the attribute index.
+    fn shows(&self) -> bool {
+        // QEMU's own test (vga.c, `ar_index & 0x20`), not the crate's constant.
+        self.ar_index & 0x20 != 0
     }
 }
 
@@ -81,6 +108,10 @@ fn a_device_that_is_not_bochs_or_does_not_take_the_mode() {
             self.0.read(index)
         }
         fn write(&mut self, _: usize, _: u16) {}
+        fn vga_read(&mut self, port: u16) -> u8 {
+            self.0.vga_read(port)
+        }
+        fn vga_write(&mut self, _: u16, _: u8) {}
     }
     let mut deaf = Dispi::new(Deaf(Qemu::new(16)), 16 << 20).unwrap();
     assert_eq!(deaf.set(800, 600), Err(Refused::NotTaken(Mode { width: 800, height: 600, pitch: 3200 })));
@@ -147,6 +178,48 @@ fn the_modes_offered_with_and_without_the_monitors_edid() {
     assert_eq!(listed(&tiny, None, Some(&monitor)), "640x480 800x600", "1024x768's 3 MiB does not fit in 2");
     // Setting a mode does not need it to be in the list.
     assert!(dispi.set(1280, 720).is_ok());
+}
+
+#[test]
+fn the_screen_asked_for_again_after_a_wake() {
+    // The request is the size as `mode` types it, read back the same.
+    for (w, h) in [(1024, 768), (640, 480), (0, 0), (u32::MAX, 7), (10, 4_000_000_000), (u32::MAX, u32::MAX)] {
+        let request = size_request(w, h);
+        let text = core::str::from_utf8(request.as_bytes()).unwrap();
+        assert_eq!(text, format!("{w}x{h}"));
+        assert_eq!(parse_size(text), Some((w, h)));
+    }
+    // QEMU's wake is a reset: a started-again driver finds no mode (a
+    // new device's registers, all 0) - and init's request brings the
+    // screen back as it was.
+    // The reset also clears the attribute index - the display off - and
+    // may leave the flip-flop at "data next" (suspend-screen-1: QEMU
+    // then drew nothing, a 640x480 placeholder in its screen dump).
+    for data_next in [false, true] {
+        let mut woken = Qemu::new(16);
+        for register in [index::XRES, index::YRES, index::BPP, index::VIRT_WIDTH, index::ENABLE] {
+            woken.regs[register] = 0;
+        }
+        woken.ar_index = 0;
+        woken.ar_data_next = data_next;
+        let mut dispi = Dispi::new(woken, 16 << 20).unwrap();
+        assert_eq!(dispi.current(), None, "after the reset: no mode");
+        assert!(!dispi.registers.shows());
+        let request = size_request(1024, 768);
+        let (w, h) = parse_size(core::str::from_utf8(request.as_bytes()).unwrap()).unwrap();
+        let mode = dispi.set(w, h).unwrap();
+        assert_eq!(dispi.current(), Some(mode));
+        assert_eq!((mode.width, mode.height, mode.pitch), (1024, 768, 4096));
+        assert!(dispi.registers.shows(), "set turns the display on (flip-flop at data next: {data_next})");
+    }
+}
+
+#[test]
+fn the_vga_ports_are_where_qemu_puts_them() {
+    // vga-pci.c: 0x3c0-0x3df at 0x400-0x41f of BAR 2, below DISPI's 0x500.
+    assert_eq!(vga::offset(vga::ATT_W), 0x400);
+    assert_eq!(vga::offset(vga::IS1_RC), 0x41a);
+    assert!(vga::offset(vga::IS1_RC) < DISPI_OFFSET);
 }
 
 /// QEMU's DTA (CTA-861) block, the second 128 of the 384 bytes in BAR 2

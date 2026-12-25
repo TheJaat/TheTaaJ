@@ -1280,7 +1280,9 @@ fn send_options(to: Handle, name: &str, line: &str, machine: &str, first: usize)
     }
     // After the command line's own words: the last counts.
     let chosen = if name == "ahci" && first > 0 { alloc::format!("{line} {}{first}", ahci::FIRST_WORD) } else { alloc::string::String::new() };
-    let mut options = [0u8; abi::MESSAGE_MAX as usize];
+    // On the heap: init's stack is small, and a MESSAGE_MAX array on a
+    // path init takes often broke it once (MaK's bug 13).
+    let mut options = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     let n = devices::driver_options(if chosen.is_empty() { line } else { &chosen }, name, machine, &mut options);
     if n > 0 {
         let _ = taaj::send(to, &options[..n], &[]);
@@ -1693,6 +1695,9 @@ fn main() -> i64 {
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
+    // Intel's Serial IO I2C controllers (i2c-hid-1, K220): each with its
+    // device handle, sent to each `i2chid` that is started.
+    let mut i2c_controllers: Vec<(PciDeviceInfo, Handle)> = Vec::new();
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
     // (Up to 8 handles: with the power button, K15, the event ports and
@@ -1808,7 +1813,9 @@ fn main() -> i64 {
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             (devices::Kind::Console, _) => console_device = Some((Device::Pci(info), kept, 2)),
-                            // Inputs arrive in memory (AArch64), not on PCI.
+                            // A touchpad's I2C controller (i2c-hid-1).
+                            (devices::Kind::Input, _) if name == "i2chid" => i2c_controllers.push((info, handles[0])),
+                            // Virtio inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
                         used = true;
@@ -2230,6 +2237,9 @@ fn main() -> i64 {
     // The input devices' driver: their descriptions and handles, a
     // message each, before it starts; and its pings.
     let Ok((hid_devices_tx, hid_devices_rx)) = keeper.pair("hid.devices.tx") else { return 2 };
+    // The I2C controllers, to i2chid (i2c-hid-1): one message each, as
+    // hid's devices.
+    let Ok((i2chid_devices_tx, i2chid_devices_rx)) = keeper.pair("i2chid.devices.tx") else { return 2 };
     let Ok((hid_ping_tx, hid_ping_rx)) = keeper.pair("hid.ping.tx") else { return 2 };
     let Ok((display_tx, display_rx)) = keeper.pair("display.tx") else { return 2 };
     // With a screen, the keyboard drivers' keys go to the window server,
@@ -2241,6 +2251,16 @@ fn main() -> i64 {
     let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
         keeper.close_end("windows.out", (windows_out, windows_in), 1);
+    }
+    // The display's session door (K279, k279-door-1): where the log-in
+    // registers a user's session (SESSION) - a name of its own,
+    // "windows.sessions", that only init's shell (the log-in) is given,
+    // so that a program holding the machine's "windows" can no longer
+    // register sessions and fill the display's SESSIONS_MAX. Closed as
+    // "windows" is when there is no window server.
+    let Ok((sessions_out, sessions_in)) = keeper.pair("windows.sessions.out") else { return 2 };
+    if serial_terminal {
+        keeper.close_end("windows.sessions.out", (sessions_out, sessions_in), 1);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
@@ -2342,6 +2362,9 @@ fn main() -> i64 {
     // narrow channel to keyd for the machine's sshd instead of any key of
     // its own or keyring.admin.
     let Ok((keyring_host_in, keyring_host_out)) = keeper.pair("keyring.host.in") else { return 2 };
+    // keyring.bluetooth (bt-keyring-1, K219): btd's bond table's sealing
+    // key, a narrow channel to keyd instead of keyring.admin.
+    let Ok((keyring_bluetooth_in, keyring_bluetooth_out)) = keeper.pair("keyring.bluetooth.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -2495,6 +2518,9 @@ fn main() -> i64 {
     // as every service's are; wlan runs only with `wifisim`.
     let Ok((wlan_nic_in, wlan_nic_out)) = keeper.pair("wlan.nic.in") else { return 2 };
     let Ok((wlan_in, wlan_out)) = keeper.pair("wlan.in") else { return 2 };
+    // And its administration (bt-le-1), served as "bluetooth.admin":
+    // pairing and bonds, for what the user runs.
+    let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
     // power's selective suspend policy to usb, the bus (usb-suspend-1):
@@ -2542,7 +2568,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 192] = [
+    let named: [(&str, Handle); 199] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2583,6 +2609,8 @@ fn main() -> i64 {
         ("keyring.volumes.out", keyring_volumes_out),
         ("keyring.host.in", keyring_host_in),
         ("keyring.host.out", keyring_host_out),
+        ("keyring.bluetooth.in", keyring_bluetooth_in),
+        ("keyring.bluetooth.out", keyring_bluetooth_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Logging in over SSH, asked of logind (K185, logind-1).
         ("login.remote.in", login_remote_in),
@@ -2642,15 +2670,19 @@ fn main() -> i64 {
         ("net.ssh.in", net_ssh_in),
         ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
+        ("i2chid.devices.rx", i2chid_devices_rx),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
         ("shell.keys.in", shell_keys_in),
         ("shell.keys.out", shell_keys_out),
         ("windows.in", windows_in),
         ("windows.out", windows_out),
+        ("windows.sessions.in", sessions_in),
+        ("windows.sessions.out", sessions_out),
         // power's requests (and its answers), and how to switch off.
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),
+        ("power.profile", power_profile_tx),
         ("usb.device", usb_device),
         ("usb.dma", usb_dma),
         ("usb.info.rx", usb_info_rx),
@@ -2675,7 +2707,6 @@ fn main() -> i64 {
         ("usb.serial.link", usb_serial_link),
         ("usb.power.rx", usb_power_rx),
         ("usb.power.tx", usb_power_tx),
-        ("power.profile", power_profile_tx),
         ("usbnet.link", usbnet_link),
         ("usbnet.ping.rx", usbnet_ping_rx),
         ("usbnet.ping.tx", usbnet_ping_tx),
@@ -2693,6 +2724,8 @@ fn main() -> i64 {
         ("wlan.nic.out", wlan_nic_out),
         ("wlan.in", wlan_in),
         ("wlan.out", wlan_out),
+        ("bluetooth.admin.in", bluetooth_admin_in),
+        ("bluetooth.admin.out", bluetooth_admin_out),
         ("usbnet.out", usbnet_out),
         ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
@@ -2811,6 +2844,7 @@ fn main() -> i64 {
         "card" => card.is_some(),
         "card2" => card2.is_some(),
         "inputs" => has_inputs,
+        "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         "log" => log_memory != 0,
@@ -2821,6 +2855,9 @@ fn main() -> i64 {
         // The simulated Wi-Fi card and its access point (k218-sim-1):
         // a test's word on the kernel's command line, never a default.
         "wifisim" => line.split(' ').any(|word| word == "wifisim"),
+        // A simulated Bluetooth radio in usbbt's place (bt-sim-1): a
+        // test's word on the kernel's command line, never a default.
+        "btsim" => line.split(' ').any(|word| word == "btsim"),
         _ => false,
     };
 
@@ -3080,6 +3117,28 @@ fn main() -> i64 {
                 }
                 if made < *count || taaj::send(hid_devices_tx, &info.to_bytes(), &copies[..made]).is_err() {
                     for &copy in &copies[..made] {
+                        let _ = taaj::close(copy);
+                    }
+                }
+            }
+        }
+        // i2chid's controllers (i2c-hid-1), as hid's devices above: what
+        // an earlier one left unread thrown away, then each controller's
+        // description with a copy of its handle (i2chid asks it for BAR
+        // 0). A copy that cannot be made or sent is closed; the driver
+        // starts with what came.
+        if service.name == "i2chid" {
+            let mut stale = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[i2chid_devices_rx]) {
+                let Ok((_, count)) = taaj::receive(i2chid_devices_rx, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for (info, device) in &i2c_controllers {
+                if let Ok(copy) = taaj::duplicate(*device, READ | WRITE | TRANSFER) {
+                    if taaj::send(i2chid_devices_tx, &info.to_bytes(), &[copy]).is_err() {
                         let _ = taaj::close(copy);
                     }
                 }
@@ -3733,13 +3792,16 @@ fn main() -> i64 {
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is; anything else, or power not there, and the handle is
+            // is (and I2C_HID, below); anything else, or power not there, and the handle is
             // closed - the program sees its channel close.
             let mut asked = [0u8; 8];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
-            if n == 1 && asked[0] == abi::power::WATCH && count == 1 && running && taaj::send(power_ask, &[abi::power::WATCH], &handles[..1]).is_ok() {
+            // I2C_HID too (i2c-hid-1): the touchpads' driver asking what
+            // the firmware describes, answered by power on its channel.
+            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID);
+            if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
             }
             for &handle in &handles[..count] {
@@ -3905,6 +3967,7 @@ fn main() -> i64 {
                 alive_at = 0;
                 let restarted = restart_after_resume(&mut services, &launch, true);
                 println!("[init] woke from S3: {restarted}");
+                ask_screen_back(&services, screen_now.get(), bochs_requests_out);
                 continue;
             }
             // power asks to hibernate: the lid closed (suspend-1), or the
@@ -4558,7 +4621,10 @@ fn read_enabled(files: Handle) -> Option<(Handle, taaj::thread::JoinHandle)> {
     // keeps the request and its answer on the stack, 16 KiB each, under
     // the reader's own frames - 64 KiB left too little, and one more
     // buffer on that path (the in-place probe) ran this thread past its
-    // stack's end, init killed by a page fault at every boot.
+    // stack's end, init killed by a page fault at every boot. Since
+    // files-heap-1 (K295) those buffers are on the heap
+    // (taaj::message_buffer); the 256 KiB stays until a full test has
+    // shown less is enough.
     match taaj::thread::spawn_with(256 * 1024, move || {
         let said = enabled_text(files);
         let _ = taaj::send(tell, &said, &[]);
@@ -5047,6 +5113,14 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
         match launch(service) {
             Ok(process) => {
                 service.process = process;
+                // stop_service gave it up, so that its end was not taken
+                // as a crash and restarted; running again, it is watched
+                // again (suspend-screen-1). Left given up, every service
+                // restarted here was never restarted after a crash, never
+                // stopped at the poweroff (the file service not told to
+                // finish), and not restarted at the next wake - and
+                // ask_screen_back found no bochs to ask.
+                service.given_up = false;
                 service.started_at = taaj::ticks();
                 service.starts.quick_ends = 0;
                 service.restart_count = 0;
@@ -5064,6 +5138,25 @@ fn restart_after_resume(services: &mut [Service], launch: &dyn Fn(&Service) -> R
     }
     audit(&said);
     said
+}
+
+/// After an S3 wake (screen-after-wake-1, K158): on QEMU's standard VGA
+/// the screen is dark - the wake was a reset, which cleared bochs's
+/// registers, and SeaBIOS does not run the VGA ROM again; the bochs
+/// started again by `restart_after_resume` finds no mode and sets none.
+/// The mode the machine had is init's alone (`screen_now`), so init asks
+/// for it on bochs's request channel, as `mode WxH` does. bochs sets it
+/// and sends the screen back, and the screen's step (`screen_index`)
+/// starts the display and the terminal again on it, once. A virtio GPU
+/// sets its scanout again at its start: nothing to ask. No answer
+/// channel: what bochs does is in its log and in the screen's step.
+fn ask_screen_back(services: &[Service], screen: Option<FramebufferInfo>, bochs: Handle) {
+    let (Some(fb), true) = (screen, services.iter().any(|s| s.name == "bochs" && !s.given_up && !s.absent && s.process != 0)) else { return };
+    let request = ::bochs::size_request(fb.width, fb.height);
+    match taaj::send(bochs, request.as_bytes(), &[]) {
+        Ok(()) => println!("[init] after the wake: the screen ({}x{}) asked of bochs again", fb.width, fb.height),
+        Err(error) => println!("[init] after the wake: bochs could not be asked for the screen ({error:?}) - it stays dark"),
+    }
 }
 
 /// Switches off or resets (K149): every service stopped in the reverse

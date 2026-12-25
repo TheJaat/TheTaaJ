@@ -268,6 +268,7 @@ impl Driver {
             | Message::ClearStall { .. }
             | Message::Reset { .. }
             | Message::Iso { .. }
+            | Message::Feedback { .. }
             | Message::Done { .. }
             | Message::SerialOut { .. }
             | Message::NetIn { .. }

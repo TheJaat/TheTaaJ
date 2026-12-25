@@ -389,12 +389,13 @@ fn bad_counts_and_structures_are_refused_saying_why() {
     // Not audio: the handler changed. Not AAC: the entry's type.
     assert_eq!(mp4::read(&set(b"hdlr", 8, u32::from_be_bytes(*b"vide"))).unwrap_err(), Error::Unsupported("an MP4 file with no audio track"));
     assert_eq!(mp4::read(&set(b"mp4a", -4, u32::from_be_bytes(*b"enca"))).unwrap_err(), Error::Unsupported("an encrypted MP4 audio track"));
-    // Fragmented: a moof at the top, or mvex in moov.
+    // A moof at the top, with no mvex in moov (k238-fmp4-1: a
+    // fragmented file's has one); an mvex with no trex for the track.
     let mut moof = file.clone();
     moof.extend(bx(false, b"moof", &[0; 16]));
-    assert_eq!(mp4::read(&moof).unwrap_err(), Error::Unsupported("fragmented MP4 not supported"));
+    assert_eq!(mp4::read(&moof).unwrap_err(), Error::Malformed("a moof box before the moov, or in a file whose moov has no mvex"));
     let mvex = set(b"mvhd", -4, u32::from_be_bytes(*b"mvex"));
-    assert_eq!(mp4::read(&mvex).unwrap_err(), Error::Unsupported("fragmented MP4 not supported"));
+    assert!(mp4::read(&mvex).is_err());
     // A descriptor size of five bytes.
     let long = m4a(&blocks, &Layout { long_sizes: true, ..l.clone() });
     let mut bad = long.clone();
@@ -656,7 +657,7 @@ fn moov_read_alone_gives_the_samples_at_their_places_in_the_file() {
     let file = m4a(&blocks, &Layout::default());
     let mut moof = bx(false, b"moof", &[0; 8]);
     moof.extend_from_slice(&file);
-    assert_eq!(moov_only(&moof).unwrap_err(), Error::Unsupported("fragmented MP4 not supported"));
+    assert_eq!(moov_only(&moof).unwrap_err(), Error::Malformed("a moof box before the moov, or in a file whose moov has no mvex"));
     let moov_at = body_of(&file, b"moov") - 8;
     assert_eq!(moov_only(&file[..moov_at]).unwrap_err(), Error::Malformed("no moov box: not an MP4 file, or one cut short"));
     assert_eq!(moov_only(&file[..moov_at + 20]).unwrap_err(), Error::Malformed("an MP4 box cut short"));
@@ -731,4 +732,298 @@ fn the_gapless_testdata_m4a_is_made_here_and_trims_both_ends() {
     assert_eq!(play_trimmed(&file).unwrap(), &all[2112..22112]);
     // play's line: (20000 * 1000 + 22050) / 44100 ms.
     assert_eq!((20000u64 * 1000 + 22050) / 44100, 454);
+}
+
+/// How a fragmented test file is laid out (k238-fmp4-1).
+#[derive(Clone)]
+struct Fragments {
+    /// Samples in each fragment, in order; each fragment's in two runs
+    /// if `split` (the second without a data offset: it follows on).
+    groups: Vec<usize>,
+    split: bool,
+    /// The data counted from an absolute base_data_offset in `tfhd`,
+    /// else from the moof (default-base-is-moof).
+    absolute: bool,
+    /// Another track's `traf` first in each fragment (its data first in
+    /// the mdat, its base given), to be passed over.
+    other_first: bool,
+    /// Every sample's size from `tfhd`'s default, none in the runs
+    /// (the samples must all be one size).
+    default_size: bool,
+    /// Runs with the first sample's flags, and per sample a duration
+    /// and flags before and a composition offset after the size, as
+    /// some writers make them.
+    rich: bool,
+}
+
+impl Default for Fragments {
+    fn default() -> Fragments {
+        Fragments { groups: std::vec![7, 7, 8], split: false, absolute: false, other_first: false, default_size: false, rich: false }
+    }
+}
+
+const TRACK: u32 = 1;
+
+/// A fragmented `.m4a` around `samples`: ftyp, a moov whose track has
+/// no samples and whose mvex has its trex, then a moof and mdat per
+/// group.
+fn fmp4(samples: &[Vec<u8>], f: &Fragments) -> Vec<u8> {
+    assert_eq!(f.groups.iter().sum::<usize>(), samples.len());
+    let l = Layout { chunks: std::vec![], ..Layout::default() };
+    let ftyp = bx(false, b"ftyp", &cat(&[b"iso6", &be32(0), b"iso6dashM4A "]));
+    let mut track = trak(&l, b"soun", &[], 0);
+    let tkhd = body_of(&track, b"tkhd");
+    track[tkhd + 12..tkhd + 16].copy_from_slice(&be32(TRACK));
+    let trex = bx(false, b"trex", &full(0, &cat(&[&be32(TRACK), &be32(1), &be32(1024), &be32(0), &be32(0)])));
+    let mut mvhd = [0u8; 96];
+    mvhd[8..12].copy_from_slice(&be32(44100));
+    let moov = bx(false, b"moov", &cat(&[&bx(false, b"mvhd", &full(0, &mvhd)), &track, &bx(false, b"mvex", &trex)]));
+    let mut file = cat(&[&ftyp, &moov]);
+    let mut first = 0;
+    for (sequence, &n) in f.groups.iter().enumerate() {
+        let group = &samples[first..first + n];
+        first += n;
+        let other = [0x55u8; 12];
+        // The moof's length does not depend on the offsets in it.
+        let make = |start: u64, moof_length: u64| {
+            let data_at = moof_length + 8 + if f.other_first { other.len() as u64 } else { 0 };
+            let base = if f.absolute { start } else { 0 };
+            let trun = |part: &[Vec<u8>], offset: Option<u64>| {
+                let mut flags = if f.default_size { 0 } else { 0x200 };
+                if offset.is_some() {
+                    flags |= 0x01;
+                }
+                if f.rich {
+                    flags |= 0x04 | 0x100 | 0x400 | 0x800;
+                }
+                let mut body = cat(&[&be32(flags), &be32(part.len() as u32)]);
+                if let Some(o) = offset {
+                    body.extend_from_slice(&be32(o as u32));
+                }
+                if f.rich {
+                    body.extend_from_slice(&be32(0x0200_0000));
+                }
+                for s in part {
+                    if f.rich {
+                        body.extend_from_slice(&be32(1024));
+                    }
+                    if !f.default_size {
+                        body.extend_from_slice(&be32(s.len() as u32));
+                    }
+                    if f.rich {
+                        body.extend_from_slice(&be32(0x0101_0000));
+                        body.extend_from_slice(&be32(0));
+                    }
+                }
+                bx(false, b"trun", &body)
+            };
+            let runs = if f.split {
+                let half = group.len() / 2;
+                cat(&[&trun(&group[..half], Some(data_at)), &trun(&group[half..], None)])
+            } else {
+                trun(group, Some(data_at))
+            };
+            let mut flags = if f.absolute { 0x01 } else { 0x02_0000 };
+            let mut tfhd = cat(&[&be32(TRACK)]);
+            if f.absolute {
+                tfhd.extend_from_slice(&base.to_be_bytes());
+            }
+            if f.default_size {
+                flags |= 0x10;
+                tfhd.extend_from_slice(&be32(group[0].len() as u32));
+            }
+            let tfhd = bx(false, b"tfhd", &cat(&[&be32(flags), &tfhd]));
+            let mut body = bx(false, b"mfhd", &full(0, &be32(sequence as u32 + 1)));
+            if f.other_first {
+                let their_trun = bx(false, b"trun", &cat(&[&be32(0x201), &be32(1), &be32(0), &be32(other.len() as u32)]));
+                let their_tfhd = bx(false, b"tfhd", &cat(&[&be32(0x01), &be32(TRACK + 1), &(start + moof_length + 8).to_be_bytes()]));
+                body.extend(bx(false, b"traf", &cat(&[&their_tfhd, &their_trun])));
+            }
+            body.extend(bx(false, b"traf", &cat(&[&tfhd, &runs])));
+            bx(false, b"moof", &body)
+        };
+        let start = file.len() as u64;
+        let length = make(start, 0).len() as u64;
+        let moof = make(start, length);
+        assert_eq!(moof.len() as u64, length);
+        let data = if f.other_first { cat(&[&other, &group.concat()]) } else { group.concat() };
+        file.extend(moof);
+        file.extend(bx(false, b"mdat", &data));
+    }
+    file
+}
+
+/// A file read as `play` reads one: by headers, `moov` alone, then the
+/// fragments one `moof` at a time.
+fn reader(file: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Option<usize> + '_ {
+    move |at, buffer| {
+        let from = file.get(at as usize..)?;
+        let n = from.len().min(buffer.len());
+        buffer[..n].copy_from_slice(&from[..n]);
+        Some(n)
+    }
+}
+
+/// Every sample's place, the moov's tables' first, then each fragment's.
+fn fragment_samples(file: &[u8]) -> Result<Vec<(u64, u32)>, Error> {
+    let (at, length) = mp4::locate_moov(file.len() as u64, reader(file))?;
+    let audio = mp4::read_moov(&file[at as usize..(at + length) as usize], file.len() as u64)?;
+    let mut all: Vec<(u64, u32)> = audio.samples().collect::<Result<_, _>>()?;
+    let mut from = at + length;
+    while let Some((start, body, size)) = mp4::locate_moof(file.len() as u64, from, reader(file))? {
+        assert!(start < body && body + size <= file.len() as u64);
+        for sample in audio.fragment(&file[body as usize..(body + size) as usize], start)? {
+            all.push(sample?);
+        }
+        from = body + size;
+    }
+    Ok(all)
+}
+
+#[test]
+fn a_fragmented_file_gives_its_fragments_samples_in_order() {
+    let blocks = tone_blocks(22);
+    let plain = play(&m4a(&blocks, &Layout::default())).unwrap();
+    let layouts = [
+        Fragments::default(),
+        Fragments { split: true, ..Fragments::default() },
+        Fragments { absolute: true, ..Fragments::default() },
+        Fragments { other_first: true, split: true, ..Fragments::default() },
+        Fragments { groups: std::vec![22], absolute: true, other_first: true, ..Fragments::default() },
+        Fragments { groups: std::vec![1; 22], ..Fragments::default() },
+        Fragments { rich: true, split: true, ..Fragments::default() },
+    ];
+    for (i, f) in layouts.iter().enumerate() {
+        let file = fmp4(&blocks, f);
+        let whole = mp4::read(&file).unwrap_or_else(|e| panic!("layout {i}: {e:?}"));
+        assert_eq!(whole.fragmented, Some(mp4::Track { id: TRACK, description: 1, duration: 1024, size: 0 }), "layout {i}");
+        assert_eq!(whole.samples().count(), 0, "layout {i}: none in moov's tables");
+        let places = fragment_samples(&file).unwrap_or_else(|e| panic!("layout {i}: {e:?}"));
+        let read: Vec<Vec<u8>> = places.iter().map(|&(o, n)| file[o as usize..o as usize + n as usize].to_vec()).collect();
+        assert_eq!(read, blocks, "layout {i}");
+        // Decoded: what the same blocks unfragmented decode to.
+        let c = config::read(whole.specific).unwrap();
+        let mut stream = Stream::new();
+        let mut out = Vec::new();
+        for (o, n) in places {
+            stream.decode_raw(&c, &file[o as usize..o as usize + n as usize], &mut out).unwrap();
+        }
+        assert!(out == plain, "layout {i}");
+    }
+    // Every sample one size, from tfhd's default.
+    let same: Vec<Vec<u8>> = (0..12u8).map(|i| std::vec![i; 40]).collect();
+    for rich in [false, true] {
+        let file = fmp4(&same, &Fragments { groups: std::vec![5, 7], default_size: true, split: true, rich, ..Fragments::default() });
+        let read: Vec<Vec<u8>> = fragment_samples(&file).unwrap().iter().map(|&(o, n)| file[o as usize..o as usize + n as usize].to_vec()).collect();
+        assert_eq!(read, same);
+    }
+}
+
+#[test]
+fn a_fragmented_files_bad_structures_are_refused_saying_why() {
+    let blocks = tone_blocks(6);
+    let f = Fragments { groups: std::vec![3, 3], ..Fragments::default() };
+    let file = fmp4(&blocks, &f);
+    let moof_at = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let moov_at = body_of(&file, b"moov") - 8;
+    // A moof before the moov.
+    let mut early = file[..moov_at].to_vec();
+    early.extend_from_slice(&file[moof_at..]);
+    early.extend_from_slice(&file[moov_at..moof_at]);
+    let stray = Error::Malformed("a moof box before the moov, or in a file whose moov has no mvex");
+    assert_eq!(mp4::read(&early).unwrap_err(), stray);
+    assert_eq!(moov_only(&early).unwrap_err(), stray);
+    // A moof in a file whose moov has no mvex.
+    let mut plain = m4a(&blocks, &Layout { chunks: std::vec![6], ..Layout::default() });
+    plain.extend(bx(false, b"moof", &[0; 16]));
+    assert_eq!(mp4::read(&plain).unwrap_err(), stray);
+    // No trex for the track; a track id of 0.
+    let first = |bad: &[u8]| {
+        let (at, length) = moov_only(bad)?;
+        let audio = mp4::read_moov(&bad[at as usize..(at + length) as usize], bad.len() as u64)?;
+        let (start, body, size) = mp4::locate_moof(bad.len() as u64, at + length, reader(bad))?.unwrap();
+        audio.fragment(&bad[body as usize..(body + size) as usize], start)?.collect::<Result<Vec<_>, _>>()
+    };
+    let set = |kind: &[u8; 4], offset: usize, value: u32| {
+        let mut bad = file.clone();
+        let at = file.windows(4).position(|w| w == kind).unwrap() + 4 + offset;
+        bad[at..at + 4].copy_from_slice(&be32(value));
+        bad
+    };
+    assert_eq!(mp4::read(&set(b"trex", 4, TRACK + 1)).unwrap_err(), Error::Malformed("a fragmented MP4 track with no trex"));
+    assert_eq!(mp4::read(&set(b"tkhd", 12, 0)).unwrap_err(), Error::Malformed("an MP4 track whose id is 0"));
+    // A fragment of another track only: no samples.
+    assert_eq!(first(&set(b"tfhd", 4, TRACK + 1)).unwrap(), std::vec![]);
+    // A second sample description.
+    assert_eq!(first(&set(b"trex", 8, 2)).unwrap_err(), Error::Unsupported("an MP4 track with more than one sample description"));
+    // A run's count more than its table; a data offset before the file.
+    assert_eq!(first(&set(b"trun", 4, 4)).unwrap_err(), Error::Malformed("an MP4 table's count is more than its box holds"));
+    let before = set(b"trun", 8, (-(moof_at as i32) - 1) as u32);
+    assert_eq!(first(&before).unwrap_err(), Error::Malformed("a track run's data offset before the file's start"));
+    // Past the file's end.
+    let past = set(b"trun", 8, file.len() as u32);
+    let cut = Error::Malformed("an MP4 sample lies past the end of the file (cut short?)");
+    assert_eq!(first(&past).unwrap_err(), cut);
+    // The error given once, then the walk ends.
+    let (at, length) = moov_only(&past).unwrap();
+    let audio = mp4::read_moov(&past[at as usize..(at + length) as usize], past.len() as u64).unwrap();
+    let (start, body, size) = mp4::locate_moof(past.len() as u64, at + length, reader(&past)).unwrap().unwrap();
+    let walked: Vec<_> = audio.fragment(&past[body as usize..(body + size) as usize], start).unwrap().collect();
+    assert_eq!(walked, std::vec![Err(cut)]);
+    // A run with no sizes and no default size; or a count too big for
+    // the file at the default size.
+    let no_size = set(b"trun", 0, 0x01);
+    assert_eq!(first(&no_size).unwrap_err(), Error::Malformed("a track run whose samples have no size"));
+    let mut huge = fmp4(&[std::vec![1; 10], std::vec![2; 10]], &Fragments { groups: std::vec![2], default_size: true, ..Fragments::default() });
+    let at = huge.windows(4).position(|w| w == b"trun").unwrap() + 8;
+    huge[at..at + 4].copy_from_slice(&be32(u32::MAX));
+    assert_eq!(first(&huge).unwrap_err(), Error::Malformed("an MP4 track says more sample data than the file holds"));
+    // duration-is-empty: no samples.
+    assert_eq!(first(&set(b"tfhd", 0, 0x03_0000)).unwrap(), std::vec![]);
+    // The second traf of a fragment, with no base of its own: refused.
+    let two = fmp4(&blocks, &Fragments { groups: std::vec![6], other_first: true, ..Fragments::default() });
+    let mut ours = two.clone();
+    let at = two.windows(4).rposition(|w| w == b"tfhd").unwrap() + 4;
+    ours[at..at + 4].copy_from_slice(&be32(0));
+    assert_eq!(first(&ours).unwrap_err(), Error::Unsupported("a track fragment whose data follows another track's"));
+}
+
+#[test]
+fn a_fragmented_file_cut_or_changed_anywhere_never_panics() {
+    let blocks = tone_blocks(4);
+    for f in [Fragments { groups: std::vec![2, 2], split: true, ..Fragments::default() }, Fragments { groups: std::vec![4], absolute: true, other_first: true, ..Fragments::default() }] {
+        let file = fmp4(&blocks, &f);
+        for cut in 0..file.len() {
+            if let Ok(all) = fragment_samples(&file[..cut]) {
+                assert!(all.iter().all(|&(o, n)| o + u64::from(n) <= cut as u64));
+            }
+        }
+        for at in 0..file.len() {
+            for change in [0xFFu8, 0x80, 0x01] {
+                let mut bad = file.clone();
+                bad[at] ^= change;
+                if let Ok(all) = fragment_samples(&bad) {
+                    assert!(all.iter().all(|&(o, n)| o + u64::from(n) <= bad.len() as u64));
+                }
+                if let Ok(audio) = mp4::read(&bad) {
+                    let _ = audio.trim(44100);
+                }
+            }
+        }
+    }
+}
+
+/// `aac/testdata/tone441-fragmented.m4a` (k238-fmp4-1): tone441.m4a's
+/// 22 blocks as a fragmented file - three fragments, the second's two
+/// runs - for a boot's audio test: `play` says 511 ms, as tone441.m4a.
+/// Written if missing, else it must be what is made here.
+#[test]
+fn the_fragmented_testdata_m4a_is_made_here() {
+    let file = fmp4(&tone_blocks(22), &Fragments { split: true, ..Fragments::default() });
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tone441-fragmented.m4a");
+    match std::fs::read(path) {
+        Ok(kept) => assert!(kept == file, "{path} is not what the tests make (delete it to write it again)"),
+        Err(_) => std::fs::write(path, &file).unwrap(),
+    }
+    assert_eq!(fragment_samples(&file).unwrap().len(), 22);
 }

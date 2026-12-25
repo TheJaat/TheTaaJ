@@ -60,6 +60,75 @@ slower. No shader parser sits in the process, and nothing is thrown
 away: real GLSL comes with Mesa, next. Not a subset that is neither
 GLSL nor fast.
 
+## Mesa's softpipe behind OSMesa (mesa-1)
+
+The user's decision of 2026-12-24: port Mesa, its software renderer
+first. mesa-1 builds **Mesa 25.0.7** for TheTaaJ (`make mesa64`,
+`ports/mesa`, `tools/build-mesa.sh`): gallium's **softpipe** (Mesa's
+renderer with no JIT), Mesa's desktop-GL front end, the GLSL compiler
+and NIR, behind **OSMesa** - a program draws with real OpenGL into
+memory of its own, no window system needed. All static, by Mesa's own
+Meson build with a cross file for TheTaaJ. Its first program,
+`osmesa-test`, draws a triangle and checks its pixels against the
+picture the same Mesa draws on Linux (`make mesa-host`).
+
+**It runs on TheTaaJ (mesa-2):** `make mesa64-test` and `make
+aarch64-mesa-test` boot osmesa-test, and its picture is the host's to
+the bit on both x86_64 and AArch64 (`make mesa-aarch64`). A 64x64
+frame takes as long as on Linux (37 against ~40 us under KVM); making
+a context takes five times as long (~75 against ~14.5 ms), likely
+TheTaaJ's malloc for blocks over 8 KiB - mesa-2's journal entry has
+the numbers. test64 runs the two boots only where Mesa is built
+(`TEST64_MESA=auto`): its first build is long, the boot is not.
+
+**GL in a window (mesa-3):** `ports/mesa/glwindow.c` (`glwindow.h`,
+`libglwindow.a` beside libOSMesa.a) lets a C program draw with OSMesa
+into a TheTaaJ window (libc's `taaj/window.h`) and present frames:
+`taaj_glwindow_open`, `_present`, `_event`, `_until_frame`. OSMesa
+always draws into softpipe's own texture and copies the finished
+picture into the program's buffer at glFinish; the window's pixels
+*are* that buffer when the screen is 8 bits a channel (XRGB8888, BGRA
+in memory - QEMU's screens), so there is one copy per frame, Mesa's
+own, and never a half-drawn frame in the window. Any other screen
+format gets a buffer of the library's, converted at each present. The
+library answers RESIZE (new pixels, the context put on them,
+glViewport) and REDRAW itself, and paces frames to the display's: each
+present asks the display to say when the frame is on the screen (the
+window protocol's frame request, window-frames-1), and the next frame
+is drawn when it has said - at most once a tick (100 a second), the
+display's rate, and never a frame drawn over unseen. (mesa-3 paced by
+a frame clock of one tick instead; libc keeps it for a display that
+does not answer.) Its demo is
+**`glspin`**, a lit, turning cube through the compatibility profile's
+vertex arrays and fixed-function lighting; `mesa64-test` (and
+`aarch64-mesa-test`) runs it, checks its first frame's every pixel on
+the screen against the same Mesa's on Linux (AArch64's own: one pixel
+differs there, likely fused multiply-adds), resizes it and closes it
+by the window manager's keys. At 640x480 under KVM it draws a frame in
+4-5 ms (about 200-250 a second; Linux: 3.5-5 ms) and shows 100 a second,
+the display's rate (mesa-3's journal entry). `make run64` puts it on
+the run disk where Mesa is built.
+
+Which programs use which:
+
+- **`gl` (ours, Rust):** TheTaaJ's own programs and services - `gldemo`,
+  a compositor's effects - shaders written in Rust and compiled in, no
+  GLSL compiler in the process; small and fast.
+- **Mesa:** ported C and C++ programs written to OpenGL - real GLSL,
+  every GL version softpipe offers (desktop GL 4.x's API in software).
+  Large (osmesa-test is 13 MB), and slower than `gl` per pixel until
+  llvmpipe (below).
+
+Why 25.0.7 and OSMesa: 25.0 is the last Mesa with OSMesa, the shortest
+way to a first picture. The next step moves to a current release and
+an **EGL platform for TheTaaJ** - Mesa's EGL drawing into a window's
+pixels, as its X11 and Wayland software paths do (a "sw winsys"
+presenting into the display service's window buffer) - which is what
+programs written to EGL (or SDL, GLFW over it) need. glwindow (mesa-3)
+is the same idea over OSMesa, for TheTaaJ's own C programs now, and
+what the EGL platform's present will do: draw into the window's
+pixels, damage, and wait for the display's answer (swap interval 1).
+
 ## The paths after it, in order
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs
@@ -128,5 +197,9 @@ Vulkan).
   scene` (gl-2's journal entry: 5.3 ms at 320x240, 70 ns a fragment;
   in TheTaaJ 123 ms while programs were soft float, **6.1 ms** since
   hardfloat-1 built them hard float - the host's speed).
+- `glspin` (mesa-3), Mesa's softpipe in a window: microseconds a
+  frame drawn at 640x480 and frames a second shown (mesa64-test's last
+  line); `glspin --headless --frames 50` the same without a window, on
+  Linux too (`make mesa-host` runs it).
 - Next, when llvmpipe runs: the same scene in both, and glmark2's
   scores against Linux's llvmpipe on the same machine.

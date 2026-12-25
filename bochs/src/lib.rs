@@ -42,6 +42,30 @@ pub const EDID_OFFSET: usize = 0;
 /// DisplayID block that only a screen past 4095 pixels a side gets.
 pub const EDID_SIZE: usize = 384;
 
+/// Where QEMU's standard VGA puts its VGA ports 0x3c0-0x3df in BAR 2
+/// (vga-pci.c's "vga ioports remapped", one byte each): port P at
+/// `VGA_PORTS_OFFSET + P - 0x3c0`. `-device bochs-display` has no VGA
+/// there; QEMU ignores the accesses.
+pub const VGA_PORTS_OFFSET: usize = 0x400;
+
+/// The VGA ports `set` uses (suspend-screen-1), as Linux's bochs
+/// driver's `bochs_hw_blank`.
+pub mod vga {
+    /// The attribute controller's index and data, written in turn.
+    pub const ATT_W: u16 = 0x3c0;
+    /// Input status 1: reading it puts the attribute controller's
+    /// flip-flop back to "index next".
+    pub const IS1_RC: u16 = 0x3da;
+    /// In the attribute index: the display on. Clear, QEMU draws
+    /// nothing whatever DISPI says.
+    pub const AR_ENABLE_DISPLAY: u8 = 0x20;
+
+    /// Where `port` is in BAR 2.
+    pub const fn offset(port: u16) -> usize {
+        super::VGA_PORTS_OFFSET + (port - ATT_W) as usize
+    }
+}
+
 /// The registers, by index (each at `DISPI_OFFSET + 2 * index`).
 pub mod index {
     pub const ID: usize = 0;
@@ -76,6 +100,9 @@ pub const PCI_DEVICE: u16 = 0x1111;
 pub trait Registers {
     fn read(&mut self, index: usize) -> u16;
     fn write(&mut self, index: usize, value: u16);
+    /// A VGA port's byte (`vga`), at `vga::offset(port)` in BAR 2.
+    fn vga_read(&mut self, port: u16) -> u8;
+    fn vga_write(&mut self, port: u16, value: u8);
 }
 
 /// A mode: its size, and the framebuffer's layout in it.
@@ -189,6 +216,15 @@ impl<R: Registers> Dispi<R> {
         r.write(index::X_OFFSET, 0);
         r.write(index::Y_OFFSET, 0);
         r.write(index::ENABLE, ENABLED | LINEAR_FRAMEBUFFER);
+        // The display on (suspend-screen-1): after an S3 wake - a reset
+        // in QEMU, which clears the attribute index, and SeaBIOS does not
+        // run the VGA ROM again - DISPI's mode is set but QEMU draws
+        // nothing (a screen dump showed its 640x480 placeholder). At
+        // boot the firmware had set the bit. Linux's bochs driver does
+        // the same: IS1 read, so the next write is the index, then the
+        // index with the display-on bit.
+        r.vga_read(vga::IS1_RC);
+        r.vga_write(vga::ATT_W, vga::AR_ENABLE_DISPLAY);
         match self.current() {
             Some(now) if now == mode => Ok(mode),
             _ => Err(Refused::NotTaken(mode)),
@@ -237,6 +273,55 @@ impl<R: Registers> Dispi<R> {
             }
         }
         list
+    }
+}
+
+/// The request that asks for a mode by its size, "WxH" - as `mode`
+/// types it, and as `parse_size` reads it. init asks for the screen it
+/// had so after an S3 wake (screen-after-wake-1, K158): QEMU's wake is
+/// a reset, which clears the DISPI registers, and SeaBIOS does not run
+/// the VGA ROM again - the started-again driver finds no mode, and
+/// only init knows which there was.
+pub fn size_request(width: u32, height: u32) -> SizeRequest {
+    let mut request = SizeRequest { bytes: [0; SIZE_REQUEST_MAX], length: 0 };
+    let mut push = |text: &[u8]| {
+        for &byte in text {
+            request.bytes[request.length] = byte;
+            request.length += 1;
+        }
+    };
+    let (mut w, mut h) = ([0u8; 10], [0u8; 10]);
+    push(decimal(width, &mut w));
+    push(b"x");
+    push(decimal(height, &mut h));
+    request
+}
+
+/// Two u32s and an x: at most 21 bytes.
+const SIZE_REQUEST_MAX: usize = 21;
+
+/// `size_request`'s text, without the heap.
+pub struct SizeRequest {
+    bytes: [u8; SIZE_REQUEST_MAX],
+    length: usize,
+}
+
+impl SizeRequest {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// `value`'s decimal digits, in the end of `buffer`.
+fn decimal(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[start..];
+        }
     }
 }
 

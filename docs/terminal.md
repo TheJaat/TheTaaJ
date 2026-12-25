@@ -30,6 +30,7 @@ SSH session's, the name of the client's own terminal (pty-req).
 | `ESC D` | IND | Down a line, scrolling the region at its bottom |
 | `ESC E` | NEL | To the start of the next line, scrolling at the bottom |
 | `ESC M` | RI | Up a line, scrolling the region down at its top |
+| `ESC 6`, `ESC 9` | DECBI, DECFI | Back, forward index (k269-columns-1), as xterm: a column left, right; at the left (right) margin - the screen's edge while no margins are set - the columns between the margins move right (left) by one instead, in the scrolling region's rows: a blank column in at the left margin, or the left margin's column out and a blank one in at the right margin. The cursor stays. Outside the margins only a move, up to the screen's edge; at the margin from a row outside the region, nothing |
 | `ESC c` | RIS | Full reset: the main screen, cleared; colours, modes and region as new. The history stays |
 | `ESC ( B` and `ESC )`, `*`, `+`, `-`, `.`, `/`, `#`, `%`, space with a byte | Character sets, line sizes | Swallowed: one character set, UTF-8 |
 | `ESC ]` ... BEL or `ESC \` | OSC | Never shown. `0` and `2` (term-17): the pane's title, its tab's name in the tabs' bar - control and bidi controls taken out, 64 characters at most. `52`: the clipboard set, **only with the setting `terminal.clipboard-write=allow`** (off by default: any output could put a command there), with a notice on the screen each time; asking what it holds (`?`) is never answered; more than 9 KiB, or not base64, refused. `10;?`, `11;?` (term-22): the terminal's text and background colours told, and `4;N;?` palette entry N's (at most four in one), always as `ESC ] 11 ; rgb:RRRR/GGGG/BBBB ESC \`, made from numbers alone, never from what the program sent, so no question can make the terminal type text back to the shell. Setting colours is not done: they are the user's (theme, high contrast). `7;file://HOST/PATH` (term-23): where the program is, recorded as the pane's directory, for the next start's layout (as the shell's own is, term-18), only for this machine (no host, or `localhost`), %-decoded, and only a path `abi::stream::directory_of` takes (absolute, UTF-8, no control character, 240 bytes at most). Never logged. `8;params;ADDRESS` ... `8;;` (term-24): a link. Its text is drawn underlined, in its colour, and keeps its link as it scrolls into the history. A Ctrl+click on it **shows its whole address** over the pane's bottom rows, inverted, until the next key or click. A second Ctrl+click on the same link within 10 s opens it, only if the address is a file's path: one starting with `/`, or `file:///...` (`file://localhost/...`) %-decoded. It opens the way a path Ctrl+clicked in the text does (the shell's OPEN, the path its own argument). Any other address (`http:`, `mailto:`, another machine's file) is shown and never opened: there is no browser yet. The address is kept cleaned as a title is (no control or bidi characters) and at most 512 bytes; one so changed is shown and never opened. 64 links at once per pane: past them the oldest becomes plain text. The address is never logged. Others (an icon's name): nothing |
@@ -56,6 +57,7 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI n K` | EL | 0 to the end of the line, 1 from its start, 2 all of it |
 | `CSI n L`, `M` | IL, DL | Lines in, out at the cursor's (inside the region); with left and right margins, only from inside them and only their columns, the cursor to the left margin (k269-margins-1) |
 | `CSI n @`, `P`, `X` | ICH, DCH, ECH | Blanks in, characters out, characters blanked at the cursor; from inside the left and right margins, ICH and DCH move the cells up to the right margin only (k269-margins-1) |
+| `CSI n ' }`, `CSI n ' ~` | DECIC, DECDC | n blank columns in, n columns out, at the cursor's column (k269-columns-1), as xterm: in every row of the scrolling region, up to the right margin (the screen's edge while none is set), each row as ICH or DCH would do it; the cursor stays; 0 or none is 1. With the cursor outside the region or the margins, nothing |
 | `CSI n I`, `Z` | CHT, CBT | Forward, back n tab stops (term-25) |
 | `CSI 0 g`, `CSI 3 g` | TBC | The tab stop at the cursor's column cleared, or every one (term-26) |
 | `CSI ? 5 W` | DECST8C | A tab stop every 8 columns again, as at the start (k269-reports-1) |
@@ -117,13 +119,39 @@ on black, whatever colours it asked for; inverse is kept.
 
 ## The history
 
-The last 1000 lines that scrolled off the top of the main screen
-(`console::HISTORY_LINES`), fewer if they are long - they share 768 KiB.
+The last 20,000 lines that scrolled off the top of the main screen
+(`console::HISTORY_LINES`), fewer if they are long - they share 960 KiB
+(`console::HISTORY_BYTES`; k270-budget-1, 768 KiB and 5000 lines
+before). A row costs eight bytes, a byte a character for ASCII and
+Latin-1, two more for any other character of the Basic Multilingual
+Plane (Cyrillic, Greek, Devanagari, Chinese, box drawing; k270-bmp-1,
+four before), four more past it (an emoji), and six bytes a change of
+colour or style: about 20,000 rows of a build's output, 11,000 plain
+rows of 80 characters, 3000 of 320, 5200 of 60 Cyrillic or Devanagari
+letters, 6000 rows of 39 Chinese characters.
 Shift+Page Up and Shift+Page Down move a page (the window's rows less
 one), the wheel three lines a click; any key typed, or any text shown,
-goes back to the bottom. The history is kept through a crash of the
-terminal, with the rest of its text, in the memory init keeps for it.
-The alternate screen has none.
+goes back to the bottom. The alternate screen has none.
+
+**Past that, a second history in the terminal's own memory**
+(k270-more-1, `console::Deep`): the rows that leave the 960 KiB go
+there instead of away - 8 MiB a pane by default, the setting
+`terminal.scrollback` (MiB a pane, 0 for none, 256 at most; read when
+the terminal starts). With it a pane keeps about 135,000 rows of a
+build's output, 87,000 plain rows of 80, 45,000 of 60 Cyrillic letters,
+50,000 of 39 Chinese characters. Scrolling, search, a double click's
+word and a resize see one history: the newest 960 KiB, then the rest,
+oldest at the top. Rows there keep their text; a 24-bit colour becomes
+the nearest of the 256 and a link becomes plain text in its colour (the
+colour and link tables are the screen's). When the terminal is short of
+memory (its memory limit, or the heap says no) the oldest lines go
+first; the terminal never fails for it.
+
+**Through a crash of the terminal only the newest 960 KiB are kept**,
+with the rest of its text, in the memory init keeps for it; the history
+in the terminal's own memory goes with it. Every pane has its own; the
+other panes' text through a crash is what their 64 KiB slots hold, as
+before.
 
 ## A new width: the text wrapped again (term-19)
 
@@ -143,9 +171,10 @@ That holds for the history and for the screen, as in VTE's and kitty's terminals
 - **The cost is bounded:**
   - no memory is taken: the alternate screen's copy of the main one is the scratch space while the main screen is shown;
   - the history is walked a few times, and the screen once;
-  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host);
+  - the worst case, a full history of 319-cell lines, takes about 1 ms (release build, host; 960 KiB since k270-budget-1: 5-20 ms);
   - a window drag that sends many sizes is wrapped again once per batch of events, before drawing, not once per size.
-- **When the history does not fit** at the new width, its oldest lines are dropped. A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the history is emptied instead.
+- **When the history does not fit** at the new width, its oldest lines go to the history in the terminal's own memory (k270-more-1; before, they were dropped). A line longer than the scratch space (38,400 cells), or a history whose lines would grow and shrink at once, is not wrapped again: the kept history is moved there whole instead (before, it was emptied).
+- **The history in the terminal's own memory** is not copied at a resize: each of its lines is kept as the rows it scrolled off as, and only where its rows start at the new width is worked out again - counted for a line with no wide character, walked for one with. A line that goes on from it into the kept history is first moved to it whole, so no line is cut where the two meet. A full 8 MiB history takes about 2-30 ms (host, measured in k270-more-1's journal). A narrower width means more rows, which count against its budget (8 bytes a row): the oldest lines go if they no longer fit, and do not come back when the window widens again.
 
 ## Fonts and zoom (K272)
 
@@ -247,7 +276,9 @@ view, selection and search, and `stty size` in it says its own size.
 Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 
 - **At most four shells** in one window (`PANES_MAX`): a pane's grid
-  with its history is 1.4 MiB, what it shows 0.3 MiB more.
+  with its history is 1.7 MiB (k270-budget-1), what it shows 0.3 MiB
+  more, and its history past that up to `terminal.scrollback` (8 MiB;
+  k270-more-1), taken as it fills.
 - **How a pane's shell is started**: the terminal sends `\0pane\0`
   (`abi::stream::PANE`) on the keys of the shell with the keys, which
   starts a shell as `terminal` does and sends the terminal its screen
@@ -259,11 +290,25 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   text alone before it), wrapped lines wrapped again where they were,
   wide characters and their marks whole - is copied into the rest
   of that memory at most every half second, with the tabs' shapes. A
-  restarted terminal asks its first shell for a new shell for each, puts
-  each one's text back, then a line saying so, and the tabs as they
-  were. The other panes' **shells** do not survive: their screens and
-  keys were the crashed terminal's. Keeping them would need init to hold
-  every pane's channels, as it holds the first's.
+  restarted terminal puts each one's text back, and the tabs as they
+  were. Since k271-crash-1 the other panes' **shells** survive too, and
+  what runs in them: the terminal leaves a copy of each pane's screen
+  and keys with init, in its hold (K146, `grant hold` in
+  `term.service`, as the display leaves its windows), under "pane.N";
+  N is written beside the pane's text. A restarted terminal takes them
+  back and reads on: what the shell wrote meanwhile waits in its
+  channel, and the line discipline starts in its default mode, as the
+  first pane's (a program that wants raw keys asks again). The log
+  says `1 more panes were kept through the crash: 1 with their shells,
+  ...` and `pane 1 put back, its text kept (N bytes), its shell kept`.
+  A pane whose shell is not held (no hold, or init did not answer) gets
+  a new shell, asked of the first, with a line saying so, as before. A
+  shell left with init that no kept pane names (opened after the text
+  was last written down) gets a tab of its own.
+- **A pane closed** (Ctrl+Shift+W) or whose shell ended: its screen and
+  keys are closed, and init's copies let go of (k271-crash-1), so the
+  shell sees the hang-up and ends. If the terminal is given up on by
+  init (too many crashes), init lets them go, and the shells end.
 - **A pane's size changes** (the window resized, a split, a pane
   closed, a line moved, zoom): the terminal sends `\0resized\0` and
   the new columns and rows (`abi::stream::RESIZED`, winch-1) on that

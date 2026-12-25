@@ -1,2 +1,4 @@
 # bt: Bluetooth (K219) from the shell - the radios, a search, what was found.
 uses bluetooth
+# Pairing and bonds (bt-le-1): bt is run by the user, at the shell.
+uses bluetooth.admin

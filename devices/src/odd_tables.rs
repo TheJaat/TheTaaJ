@@ -6,7 +6,7 @@
 
 extern crate std;
 
-use crate::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_pstate, acpi_thermal, hibernate};
+use crate::{acpi_battery, acpi_cstate, acpi_ec, acpi_gpe, acpi_lid, acpi_power, acpi_pstate, acpi_thermal, hibernate, i2c_hid};
 use alloc::string::String;
 use alloc::vec::Vec;
 use aml::{Host, Interpreter, Object};
@@ -117,6 +117,12 @@ fn batteries_that_say_little() {
             "BAT2",
             &[hid(), name("_BIF", package(&[int(1), int(5000), int(4000), int(1), int(12000), int(0), int(0), int(0), int(0), int(7)])), name("_BST", int(0))],
         ),
+        // In mAh with a design voltage of 0 (battery-trip-1): its
+        // capacities unknown, and nothing to turn a trip back with.
+        device("BAT4", &[hid(), name("_BIF", package(&[int(1), int(5000), int(4000), int(1), int(0)]))]),
+        // A power unit that is no number, with a voltage: counted as
+        // mWh (`to_mwh`), so nothing turned into mAh either.
+        device("BAT5", &[hid(), name("_BIF", package(&[string("?"), int(5000), int(4000), int(1), int(11000)]))]),
         // By _BIX (a revision first), in mWh; one field not a number.
         device(
             "BAT3",
@@ -131,7 +137,7 @@ fn batteries_that_say_little() {
         device("DEV0", &[failing("_HID")]),
     ]);
     let host = &mut Nothing;
-    assert_eq!(acpi_battery::batteries(&mut aml, host), ["\\_SB_.BAT0", "\\_SB_.BAT1", "\\_SB_.BAT2", "\\_SB_.BAT3"]);
+    assert_eq!(acpi_battery::batteries(&mut aml, host), ["\\_SB_.BAT0", "\\_SB_.BAT1", "\\_SB_.BAT2", "\\_SB_.BAT3", "\\_SB_.BAT4", "\\_SB_.BAT5"]);
 
     let gone = acpi_battery::read(&mut aml, "\\_SB_.BAT0", host);
     assert_eq!((gone.present, gone.state_text()), (false, "not in its bay"));
@@ -143,9 +149,17 @@ fn batteries_that_say_little() {
 
     let mah = acpi_battery::read(&mut aml, "\\_SB_.BAT2", host);
     assert_eq!((mah.design, mah.full, mah.model.as_str()), (Some(60000), Some(48000), ""), "5000 and 4000 mAh at 12 V");
+    // battery-trip-1: its _BTP trip turned back into mAh at 12 V.
+    assert_eq!(mah.mah_voltage, Some(12000));
+    assert_eq!(acpi_battery::in_own_units(&mah, 24000), 2000);
+    let no_volts = acpi_battery::read(&mut aml, "\\_SB_.BAT4", host);
+    assert_eq!((no_volts.full, no_volts.mah_voltage), (Some(0), None), "0 V: no mAh to turn back into");
+    let no_unit = acpi_battery::read(&mut aml, "\\_SB_.BAT5", host);
+    assert_eq!((no_unit.full, no_unit.mah_voltage), (Some(4000), None));
 
     let low = acpi_battery::read(&mut aml, "\\_SB_.BAT3", host);
     assert_eq!((low.design, low.full, low.rate, low.remaining), (Some(50000), None, Some(9000), Some(1000)));
+    assert_eq!(low.mah_voltage, None, "in mWh");
     assert_eq!(low.state_text(), "discharging, critical");
 
     assert_eq!(acpi_battery::online(&mut aml, "\\_SB_.ADP0", host), None, "a _PSR that is no number");
@@ -1026,4 +1040,90 @@ fn four_fan_states_across_three_active_levels() {
     // Fine grain over the same three levels: 100 x (levels - index) / levels.
     let fine = acpi_thermal::FanSpeeds { fine_grain: true, step: 1, states: Vec::new() };
     assert_eq!([None, Some((2, 3)), Some((1, 3)), Some((0, 3))].map(|d| fine.level(d)), [0, 34, 67, 100]);
+}
+
+fn buffer(bytes: &[u8]) -> Vec<u8> {
+    let mut out = std::vec![0x11];
+    out.extend(sized([int(bytes.len() as u64).as_slice(), bytes].concat()));
+    out
+}
+
+/// `Method (n, args) { Return (value) }`.
+fn returning(n: &str, args: u8, value: Vec<u8>) -> Vec<u8> {
+    let mut out = std::vec![0x14];
+    out.extend(sized([n.as_bytes(), &[args], &[0xA4], &value].concat()));
+    out
+}
+
+/// I2cSerialBusV2 (ADDRESS, ControllerInitiated, 400 kHz, 7- or 10-bit,
+/// CONTROLLER) as the resource template's bytes (ACPI 6.5, 6.4.3.8.2.1).
+fn i2c_bus(address: u16, ten_bit: bool, controller: &str) -> Vec<u8> {
+    let mut d = std::vec![0x8E, 0, 0, 2, 0, 1, 0x02, u8::from(ten_bit), 0, 1, 6, 0];
+    d.extend(400_000u32.to_le_bytes());
+    d.extend(address.to_le_bytes());
+    d.extend(controller.as_bytes());
+    d.push(0);
+    let length = (d.len() - 3) as u16;
+    d[1..3].copy_from_slice(&length.to_le_bytes());
+    d
+}
+
+#[test]
+fn touchpads_the_firmware_describes_by_halves() {
+    // devices-cover-1 (round 4): i2c-hid-1's reasons for leaving a
+    // HID-over-I2C device out, and the _DSM and SSCN answers the fake
+    // SSDT's one good touchpad never gives.
+    let end = [0x79, 0x00];
+    let crs = |parts: &[&[u8]]| name("_CRS", buffer(&[parts.concat().as_slice(), &end].concat()));
+    let pad = |n: &str, resources: Vec<u8>, dsm: Vec<u8>| device(n, &[name("_HID", string("PNP0C50")), resources, returning("_DSM", 4, dsm)]);
+    let seven_bit = i2c_bus(0x2C, false, "\\_SB.I2C2");
+    // An I/O port, no I2cSerialBus.
+    let port = [0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01];
+    let mut aml = firmware(&[
+        // The controller: not on PCI (no _ADR), its SSCN holding a string
+        // where a count goes, its FMCN good.
+        device(
+            "I2C2",
+            &[
+                returning("SSCN", 0, package(&[int(1), string("2"), int(3)])),
+                returning("FMCN", 0, package(&[int(0x6E), int(0xD0), int(0x3E)])),
+            ],
+        ),
+        pad("PADA", crs(&[&port]), int(0x20)),
+        pad("PADB", crs(&[&i2c_bus(0x2C, true, "\\_SB.I2C2")]), int(0x20)),
+        // The register as a buffer of two bytes, as some firmware has it.
+        pad("PADC", crs(&[&port, &seven_bit]), buffer(&[0x20, 0x01])),
+        pad("PADD", crs(&[&seven_bit]), string("0x20")),
+        pad("PADE", crs(&[&seven_bit]), package(&[int(0x20)])),
+        // One byte, but 0: no register.
+        pad("PADF", crs(&[&seven_bit]), buffer(&[0])),
+        // A reference to the controller: neither a number nor data.
+        pad("PADG", crs(&[&seven_bit]), [&[0x71][..], b"I2C2"].concat()),
+    ]);
+    let (found, mut problems) = i2c_hid::find(&mut aml, &mut Nothing);
+    assert_eq!(
+        found,
+        [i2c_hid::Touchpad {
+            path: "\\_SB_.PADC".into(),
+            pci: None,
+            address: 0x2C,
+            speed: 400_000,
+            descriptor_register: 0x120,
+            gpio: None,
+            standard: None,
+            fast: Some((0x6E, 0xD0, 0x3E)),
+        }]
+    );
+    problems.sort();
+    assert_eq!(
+        problems,
+        [
+            "\\_SB_.PADA: no I2cSerialBus in its _CRS",
+            "\\_SB_.PADB: a 10-bit address (0x2c) - not driven",
+            "\\_SB_.PADD: its _DSM gave no HID descriptor register (it answered a string)",
+            "\\_SB_.PADE: its _DSM gave no HID descriptor register (it answered a package)",
+            "\\_SB_.PADF: its _DSM gave no HID descriptor register (it answered a buffer)",
+            "\\_SB_.PADG: its _DSM gave no HID descriptor register (it answered something else)",
+        ]
+    );
 }

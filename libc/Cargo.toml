@@ -24,6 +24,17 @@ gui = { path = "../gui" }
 # TheTaaJ's own cryptography (K176) and the audited libraries beside it
 # (K177): their C names, include/taaj/crypto.h.
 crypto = { path = "../crypto", features = ["c", "audited"] }
+# k235-web-1: their C names - include/taaj/tls.h (TLS 1.3, the server's
+# certificate always checked; src/tls.rs adds the trust's loading and a
+# client with the clock's time), taaj/image.h (PNG and JPEG, every size
+# bounded), taaj/http.h (an answer read as it comes).
+tls = { path = "../tls", features = ["c"] }
+image = { path = "../image", features = ["c"] }
+http = { path = "../http", features = ["c"] }
+# k235-fonts-1: TrueType text for C programs - include/taaj/font.h (the
+# ttf crate's rasteriser, measured as drawn; src/font_files.rs adds the
+# loading of a directory's fonts).
+ttf = { path = "../ttf", features = ["c"] }
 
 # The profiles are in .cargo/config.toml (repro-1): this crate is a
 # member of the workspace at the tree's top (../Cargo.toml says why),

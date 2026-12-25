@@ -104,6 +104,12 @@ int pclose(FILE *stream);
  * fopen's (which must suit how the descriptor was opened; it is not
  * checked). fclose closes the descriptor too. */
 FILE *fdopen(int descriptor, const char *mode);
+/* A stream that writes into memory it grows (POSIX 2008): after each
+ * fflush, and at fclose, *pointer is the bytes written - with a zero
+ * after them - and *size how many (up to where the stream is). Write
+ * only; fseek and ftell work; fileno says EBADF. The memory is the
+ * caller's to free after fclose. NULL with errno if it cannot be made. */
+FILE *open_memstream(char **pointer, size_t *size);
 /* The stream `stream` on the file `path` instead, opened as fopen would
  * with `mode`, keeping its descriptor's number (so freopen of stderr
  * still writes to descriptor 2). What waited is sent first. NULL with

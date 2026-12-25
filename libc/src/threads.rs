@@ -1702,6 +1702,19 @@ impl PthreadMutex {
         };
     }
 
+    /// `sleep` until `deadline`, the monotonic clock's nanoseconds:
+    /// Err(TimedOut) then (pthread_mutex_timedlock, mesa-1). A
+    /// wake that chose this thread is never reported as a timeout (the
+    /// kernel's futex.rs), so a waiter that gives up never takes a wake
+    /// meant for the waiters behind it.
+    fn sleep_until(&self, expected: u32, deadline: u64) -> Result<(), taaj::Error> {
+        if self.shared() {
+            taaj::futex_wait_shared(&self.state, expected, deadline)
+        } else {
+            taaj::futex_wait_ns(&self.state, expected, deadline)
+        }
+    }
+
     fn wake(&self, count: u32) {
         if self.shared() {
             taaj::futex_wake_shared(&self.state, count);
@@ -1808,6 +1821,14 @@ impl PthreadMutex {
 
     /// `acquire_waited`, its pending slot set already if robust.
     fn acquire_waited_now(&self, me: u32) -> c_int {
+        self.acquire_until(me, 0)
+    }
+
+    /// `acquire_waited_now`, giving up at `deadline` (the monotonic
+    /// clock's nanoseconds; 0: never) with ETIMEDOUT. A deadline passed
+    /// while the mutex was free is no failure: it is taken (POSIX: the
+    /// deadline is only for waiting).
+    fn acquire_until(&self, me: u32, deadline: u64) -> c_int {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
@@ -1830,7 +1851,13 @@ impl PthreadMutex {
             {
                 continue;
             }
-            self.sleep(state | WAITING);
+            // Timed out: the mark stays, which costs the next unlock at
+            // most a wake for nobody.
+            if deadline == 0 {
+                self.sleep(state | WAITING);
+            } else if let Err(taaj::Error::TimedOut) = self.sleep_until(state | WAITING, deadline) {
+                return ETIMEDOUT;
+            }
         }
     }
 
@@ -2015,6 +2042,33 @@ pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut PthreadMutex) -> c_int {
         };
     }
     mutex.acquire(me)
+}
+
+/// `pthread_mutex_timedlock(mutex, deadline)` (mesa-1: Mesa's C11
+/// threads, and mtx_timedlock): `pthread_mutex_lock`, but waiting only
+/// until `deadline`, a time of day (CLOCK_REALTIME, as POSIX says),
+/// then ETIMEDOUT. A mutex free now is taken whatever the deadline,
+/// and the deadline is only checked when there is waiting to do
+/// (EINVAL for nanoseconds outside 0..1e9), as POSIX says.
+///
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed; `deadline` must point to a `timespec`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_timedlock(mutex: *mut PthreadMutex, deadline: *const Timespec) -> c_int {
+    // SAFETY: the caller's promise.
+    let answer = unsafe { pthread_mutex_trylock(mutex) };
+    if answer != EBUSY {
+        return answer; // taken (or counted, if recursive), or failed for good
+    }
+    // SAFETY: the caller's promise.
+    let mutex = unsafe { &mut *mutex };
+    let me = me();
+    if mutex.owner() == me {
+        return EDEADLK; // a normal or error-checking one this thread holds
+    }
+    // SAFETY: the caller's promise.
+    let Some(at) = ns_at_realtime(unsafe { &*deadline }) else { return EINVAL };
+    mutex.robustly(|| mutex.acquire_until(me, at))
 }
 
 /// # Safety

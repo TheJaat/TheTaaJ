@@ -235,7 +235,24 @@ fn the_files_init_is_built_with_are_right() {
             "{name} uses keyring.host: only sshd and the machine's shell may"
         );
         assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
+        // keyring.bluetooth (bt-keyring-1): btd's alone - the bond table's
+        // sealing key - and its receiving end keyd's alone. btd never has
+        // keyring.admin, nor any other keyring channel.
+        assert!(*name == "btd" || !read.uses.contains(&"keyring.bluetooth"), "{name} uses keyring.bluetooth: only btd may");
+        assert!(
+            read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.bluetooth") || (*name == "keyd" && grant.handle == "keyring.bluetooth.in")),
+            "{name} is granted a keyring.bluetooth handle: only keyd, its receiving end"
+        );
+        if *name == "btd" {
+            assert_eq!(read.uses, vec!["files", "keyring.bluetooth"], "btd's names");
+            assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
+        }
     }
+    // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
+    let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
+    let keyd = service("keyd", &texts[keyd]).unwrap();
+    assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.bluetooth"), "keyd does not serve keyring.bluetooth");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.bluetooth.in"), Some(7), "keyd looks for keyring.bluetooth at handle 7");
     for serve in &conf.serves {
         all_names.push(serve.name);
     }
@@ -413,6 +430,10 @@ fn the_manifests_the_shell_is_built_with_are_right() {
         for &(mine, given) in &uses {
             if given == "settings.admin" {
                 assert_eq!((program, mine), ("setting", "settings.admin"), "{path:?}: only `setting` is given settings.admin, by that name");
+            }
+            // Pairing (bt-le-1): only `bt`, run by the user, pairs.
+            if given == "bluetooth.admin" {
+                assert_eq!((program, mine), ("bt", "bluetooth.admin"), "{path:?}: only `bt` is given bluetooth.admin, by that name");
             }
         }
         if program == "setting" {

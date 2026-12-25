@@ -1122,6 +1122,22 @@ static int c11_hold(void *unused)
     return 0;
 }
 
+/* Holds timed_mutex for 30 ms, then lets it go: the main thread's
+ * pthread_mutex_timedlock waits for it, and gets it (mesa-1). */
+static pthread_mutex_t timed_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int timed_holding;
+
+static void *timed_hold(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&timed_mutex);
+    __atomic_store_n(&timed_holding, 1, __ATOMIC_RELEASE);
+    struct timespec nap = {0, 30 * 1000000};
+    nanosleep(&nap, NULL);
+    pthread_mutex_unlock(&timed_mutex);
+    return NULL;
+}
+
 static int c11_once_runs;
 static void c11_once(void)
 {
@@ -1219,6 +1235,34 @@ static void more_headers(void)
     mtx_lock(&c11_lock);
     check(cnd_timedwait(&c11_told, &c11_lock, &deadline) == thrd_timedout, "cnd_timedwait times out");
     mtx_unlock(&c11_lock);
+
+    /* pthread_mutex_timedlock (mesa-1): a free mutex is taken at once,
+     * whatever the deadline - even one that is not a time; its owner
+     * gets EDEADLK; a bad deadline is EINVAL when there is waiting to
+     * do; and a mutex let go before the deadline is taken, woken - not
+     * at the deadline. */
+    {
+        struct timespec bad = {0, 2000000000L};
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == 0, "pthread_mutex_timedlock takes a free mutex at once");
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == EDEADLK, "and says EDEADLK to its owner");
+        pthread_mutex_unlock(&timed_mutex);
+        pthread_t holder_thread;
+        check(pthread_create(&holder_thread, NULL, timed_hold, NULL) == 0, "a thread to hold the mutex");
+        while (!__atomic_load_n(&timed_holding, __ATOMIC_ACQUIRE))
+            sched_yield();
+        check(pthread_mutex_timedlock(&timed_mutex, &bad) == EINVAL, "a deadline that is not a time, held: EINVAL");
+        struct timespec begin, later;
+        clock_gettime(CLOCK_REALTIME, &begin);
+        later = begin;
+        later.tv_sec += 5;
+        int taken = pthread_mutex_timedlock(&timed_mutex, &later);
+        struct timespec end;
+        clock_gettime(CLOCK_REALTIME, &end);
+        long took = (end.tv_sec - begin.tv_sec) * 1000 + (end.tv_nsec - begin.tv_nsec) / 1000000;
+        check(taken == 0 && took < 4000, "pthread_mutex_timedlock gets a mutex let go before its deadline");
+        pthread_mutex_unlock(&timed_mutex);
+        pthread_join(holder_thread, NULL);
+    }
 
     /* call_once runs once; a thread's tss value is given to its
      * destructor as the thread ends. */
