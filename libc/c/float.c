@@ -399,7 +399,7 @@ static int read_decimal(const char *text, struct hex *h, int *huge, struct big *
     return 1;
 }
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_PRECISION 64
 #define LONG_DOUBLE_LOWEST (-16445L)
 #else
@@ -525,9 +525,10 @@ float (fabsf)(float x)
 }
 
 /* A long double is the x87's 80-bit number on the PC, its sign in the
- * top bit of byte 9 (the rest of the 16 bytes are padding), and a
- * 128-bit number on AArch64, its sign in the top bit of byte 15. */
-#if defined(__x86_64__)
+ * top bit of byte 9 (the rest of the 16 bytes - 12 on i686 - are
+ * padding), and a 128-bit number on AArch64, its sign in the top bit of
+ * byte 15. */
+#if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_SIGN_BYTE 9
 #else
 #define LONG_DOUBLE_SIGN_BYTE 15

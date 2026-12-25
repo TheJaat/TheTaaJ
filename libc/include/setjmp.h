@@ -19,11 +19,14 @@ extern "C" {
 
 /* What is kept: the registers a call must preserve, and where to go
  * back to - 8 of them on x86_64; 22 on AArch64, which preserves more;
- * 26 on RISC-V 64: s0-s11, ra, sp and fs0-fs11. */
+ * 26 on RISC-V 64: s0-s11, ra, sp and fs0-fs11; 6 on i686 (K175):
+ * ebx, esi, edi, ebp, esp and the return address. */
 #if defined(__aarch64__)
 typedef long jmp_buf[22];
 #elif defined(__riscv)
 typedef long jmp_buf[26];
+#elif defined(__i386__)
+typedef long jmp_buf[6];
 #else
 typedef long jmp_buf[8];
 #endif
@@ -40,10 +43,18 @@ _Noreturn void longjmp(jmp_buf buffer, int value);
 typedef struct {
     jmp_buf jump;
     int saved;
-    unsigned long mask;
+#if __SIZEOF_LONG__ == 4
+    unsigned long long mask; /* a sigset_t (signal.h) */
+#else
+    unsigned long mask; /* a sigset_t (signal.h) */
+#endif
 } sigjmp_buf[1];
 
+#if __SIZEOF_LONG__ == 4
+void __taaj_sigjmp_save(unsigned long long *mask);
+#else
 void __taaj_sigjmp_save(unsigned long *mask);
+#endif
 #define sigsetjmp(buffer, save) \
     ((buffer)->saved = (save) != 0, (save) ? __taaj_sigjmp_save(&(buffer)->mask) : (void)0, setjmp((buffer)->jump))
 _Noreturn void siglongjmp(sigjmp_buf buffer, int value);

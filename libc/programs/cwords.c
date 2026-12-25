@@ -51,12 +51,12 @@ static void no_memory(void)
 /* A number made from the word's bytes, spread so that words alike in
  * spelling are not alike in number (the FNV-1a hash: for each byte,
  * mix it in and multiply by a prime). */
-static unsigned long hash(const char *word)
+static unsigned long long hash(const char *word)
 {
-    unsigned long number = 14695981039346656037ul;
+    unsigned long long number = 14695981039346656037ull;
     for (; *word != '\0'; word++) {
         number ^= (unsigned char)*word;
-        number *= 1099511628211ul;
+        number *= 1099511628211ull;
     }
     return number;
 }

@@ -3647,19 +3647,42 @@ endif
 # without a 32-bit kernel, by building. abi for i686 (its layouts'
 # assertions run in that build: every repr(C) field at its 64-bit place,
 # though i686 aligns a u64 to 4) and for ARMv7-A; user's library checked
-# for i686 (the programs too, but for debug, gs and peek, which need an
-# i686 case - k175-6). The targets are TheTaaJ's own (targets/): Rust
-# has no bare-metal i686 target ready-built. By name only, as
+# for i686. The targets are TheTaaJ's own (targets/): Rust has no
+# bare-metal i686 target ready-built. By name only, as
 # kernel-loongarch64; no 32-bit kernel exists yet to boot.
+# k175-6a: every program of user's checked for i686 (debug, gs and peek
+# have i686 cases now); the C half of libc (every file of LIBC_C_X86:
+# i686's long double is the x87's too) and the C programs compiled for
+# i686 against libc's ILP32 headers - compiled, not linked: the Rust half
+# of libc does not build for i686 yet (the journal entry, k175-6a, says
+# what stops it). The C flags are the x86_64 ones' for i686: SSE2 as the
+# Rust programs' target (pentium4), position-independent, no red zone
+# to switch off (i386's convention has none).
 I686_CHECK_DIR = $(BUILD_DIR)/i686-check
+TAAJ_I686_CFLAGS = --target=i686-unknown-none-elf -march=pentium4 -mfpmath=sse \
+                   -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                   $(TAAJ_STACK_FLAGS) -fPIE \
+                   -nostdlibinc -isystem $(LIBC_DIR)/include
 
 check-i686:
 	cd kernel/abi && RUSTC_BOOTSTRAP=1 cargo build --offline -q --lib -Zbuild-std=core -Zjson-target-spec \
 	    --target $(abspath targets/i686-unknown-none.json) --target-dir $(abspath $(I686_CHECK_DIR))
 	cd kernel/abi && RUSTC_BOOTSTRAP=1 cargo build --offline -q --lib -Zbuild-std=core \
 	    --target armv7a-none-eabi --target-dir $(abspath $(I686_CHECK_DIR))
-	cd user && $(USER_CARGO) check --offline -q --lib -Zjson-target-spec \
+	cd user && $(USER_CARGO) check --offline -q --lib --bins -Zjson-target-spec \
 	    --target ../targets/i686-unknown-none-hardfloat.json --target-dir $(abspath $(I686_CHECK_DIR))
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(I686_CHECK_DIR)/c/libm $(I686_CHECK_DIR)/c/musl $(I686_CHECK_DIR)/c/programs
+	@for part in $(LIBC_C_X86); do \
+	    clang $(TAAJ_I686_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(I686_CHECK_DIR)/c/$$part.o || exit 1; \
+	done
+	@for program in $(C_PROGRAMS); do \
+	    clang $(TAAJ_I686_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(I686_CHECK_DIR)/c/programs/$$program.o || exit 1; \
+	done
+	@echo "check-i686: libc's C half ($(words $(LIBC_C_X86)) files) and $(words $(C_PROGRAMS)) C programs compiled for i686"
+else
+	@echo "Clang or lld not found: libc's C half not compiled for i686 (sudo apt install clang lld)"
+endif
 
 # RISC-V's disk (K169, rv-disk-1): AArch64's test disk made for the
 # third CPU - every program a package (make-test-disk-from), built for

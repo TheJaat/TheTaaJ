@@ -1959,8 +1959,8 @@ static void for_rust_std(void)
     int waited = pthread_cond_timedwait(&cond, &mutex, &deadline);
     pthread_mutex_unlock(&mutex);
     clock_gettime(CLOCK_MONOTONIC, &after);
-    long took = (after.tv_sec - now.tv_sec) * 1000000000L + (after.tv_nsec - now.tv_nsec);
-    check(waited == ETIMEDOUT && took >= 30000000L && took < 5000000000L, "its timed wait ends at a monotonic deadline");
+    long long took = (after.tv_sec - now.tv_sec) * 1000000000LL + (after.tv_nsec - now.tv_nsec);
+    check(waited == ETIMEDOUT && took >= 30000000LL && took < 5000000000LL, "its timed wait ends at a monotonic deadline");
     pthread_cond_destroy(&cond);
     pthread_condattr_destroy(&attr);
 
@@ -5910,7 +5910,13 @@ int main(int argc, char **argv);
 static void placement(void)
 {
     uintptr_t at = (uintptr_t)&main;
-    if (at >= ((uintptr_t)1 << 32))
+#if UINTPTR_MAX == 0xffffffffu
+    /* i686 (K175): every place is below 4 GiB, so there is no line to
+     * tell a random one by. */
+    printf("library: main at %#lx (32 bits: no 4 GiB line to tell a random place by)\n", (unsigned long)at);
+    return;
+#endif
+    if ((uint64_t)at >= ((uint64_t)1 << 32))
         printf("library: this program's code was put at random (main at %#lx)\n", (unsigned long)at);
     else
         printf("library: this program's code is where it was linked (main at %#lx)\n", (unsigned long)at);
