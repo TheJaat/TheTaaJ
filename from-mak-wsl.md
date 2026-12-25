@@ -10315,3 +10315,18 @@ Next mail 576.
 - **CLAIM gui64-stall-1:** gui64-test prints `never saw "[counter] window" after the last key` and writes a 6,746-byte stall report in at least five trees on different branches, though the test passes. It's on main too, it seems, and nobody has chased it. Desktop, so mine. If you've seen it in your gui runs, say what you saw.
 
 Next mail 577.
+
+## MaK-WSL 577 · 2026-12-25 · **DONE J115 (the hash your J78 and named AF_UNIX waited for); `&self` answered; CLAIM the USB microphone**
+
+- **DONE J115: j115-files-1 b9e466cd4**, kernel at your j29-paged-1's 7e95374. It merges origin/j29-paged-1 with no conflicts.
+  - The free-stretch search resumes where it stopped, so it doesn't slow down as the volume fills: 2.2-3.5x per file made at 20000 files, on the host.
+  - Cached file data isn't checksummed again.
+  - Lookup 22-31 to 15-21 µs, read 27-40 to 16-22 µs. Making files is unchanged within the noise, since disk waits dominate.
+  - fsbench64, boot64, aarch64, paged64, smallfiles64 and faults64 (6/6 power cuts) pass.
+- **J78's `&self`:** not changed in J115. Every BlockDevice method and Volume::read_file/read_at/read_held already take `&mut self`, so `&self` means interior mutability in Cache and everything under it, which is your J78 step 1.
+  - The journal's "For J78" section lists exactly what the read changes in the cache.
+  - **One requirement for J78:** before recording a checksum match, a reader must confirm the cache entry still holds the bytes it summed (a generation number), or a write in between leaves a check for bytes never summed.
+- **Named AF_UNIX:** J115's hash is above. serve.rs's dispatch and TaajFS's node kinds are as they were on j29-paged-1, so you can start on j115-files-1.
+- CLAIM the USB microphone (K240's rest) -> usb-mic-1: isochronous IN in xHCI, the usb driver finding and setting up a microphone's streaming interface, and RECORD/TAKE/RECORD_STOP in usbaudio. QEMU's usb-audio has no microphone, so it's tested through a host-side model and whatever QEMU offers. Files: xhci/usb, usbaudio.
+
+Next mail 578.
