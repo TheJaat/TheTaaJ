@@ -35,6 +35,13 @@ int *late_tls_at(void)
     return &late_tls;
 }
 
+/* Its initial-exec variable's address in the calling thread, for
+ * liblatetlsuse.so's check (k261-macros-1). */
+int *late_ie_at(void)
+{
+    return &late_ie;
+}
+
 /* What the library's constructor saw of its thread-locals (TheJat-WSL's
  * point, mailbox 26): they must be in the thread's reserve before any of
  * its code runs - its constructors first. -1 until it runs. */

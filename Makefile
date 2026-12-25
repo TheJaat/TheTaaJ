@@ -6677,9 +6677,11 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
 LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
-# dlopentest loads later (shlib-8), never linked with a program.
-export LIBC_SO_LIBRARIES = tls latedep late latetls
-export LIBC_SO_LATE = latedep late latetls
+# dlopentest loads later (shlib-8), never linked with a program;
+# liblatetlsuse uses the program's and liblatetls's thread-locals
+# (k261-macros-1).
+export LIBC_SO_LIBRARIES = tls latedep late latetls latetlsuse
+export LIBC_SO_LATE = latedep late latetls latetlsuse
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
 	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
