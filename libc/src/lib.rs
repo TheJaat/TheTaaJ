@@ -96,6 +96,9 @@
 //! programs use (user/user.ld), into the same kind of ELF file.
 
 #![no_std]
+// MIPS64 and SPARC64 (K166): the thread pointer is read by inline
+// assembly (threads.rs), not yet stable on those two (as user's syscalls).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 // TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
