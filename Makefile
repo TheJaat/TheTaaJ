@@ -3784,6 +3784,9 @@ run-i686: kernel-i686 i686-disk
 # k175-7: a third boot with the i686 disk on a virtio disk and a virtio
 # network card (PCI): ls, cat and a program from the disk, an address
 # from DHCP, and `poweroff`, through the power service's ACPI.
+# k175-8: two memory boots, -m 3G and -m 8G (`noinit hmem`, with KVM
+# where /dev/kvm opens): all the RAM counted, high memory reached through
+# temporary mappings, hmemcheck programs filling more than the direct map.
 # scripts/i686-test.sh says what each must print.
 HAVE_I686 := $(shell command -v qemu-system-i386 >/dev/null && echo yes)
 i686-test: kernel-i686 i686-disk
