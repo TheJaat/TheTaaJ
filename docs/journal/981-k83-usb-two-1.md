@@ -41,4 +41,4 @@ On this machine, under the test lock:
 
 ## Testing note
 
-`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
+`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb.service's `grant usb$n.power.rx receive` (one file of places since K76 step 2; usb2.service is gone), which must stay eighth (`devices::usb_power::BUS_HANDLE`).

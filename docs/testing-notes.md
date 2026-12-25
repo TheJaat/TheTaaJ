@@ -14312,7 +14312,7 @@ On night-b8, boot64-test's `cexec` check passes. On a base without cexec-path-1 
 [The entry](journal/822-usb-two-1.md)
 
 - Automated: `make usbtwo64-test` (in `make test64`), three machines at once: `both` (twelve devices on the second controller, hubs in a row, a serial and a network adapter, each driver restarted), `silent` (the second driver stopped), `system` (started from a stick on the second). Host: `cd usb && cargo test` (`two_controllers_devices_are_told_apart` has every message), `cd devices && cargo test`.
-- "port 101" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up.
+- "port 51" and up in `[usbhid]`, `[usbstorage]` and `[usbserial]` lines is the second controller's port 1 and up, "port 101" the third's, "port 151" the fourth's (50 apart since K76 step 2, `usb::class::controllers::PORTS`; "port 101" was the second's when there were two).
 - By hand: on a real PC, a keyboard in every port in turn (`docs/milestones/real-pc-list.md`).
 
 ---
@@ -16118,7 +16118,7 @@ Every PC boot now has a virtio console, and logd writes the log there; `TAAJ_VCO
 
 [The entry](journal/981-k83-usb-two-1.md)
 
-`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb2.service's `grant usb2.power.rx receive`, which must stay eighth.
+`usbtwo64-test` fails with "power did not send its policy to the second controller's bus" when power has no handle 5: check power.service's `grant usb2.power.tx send` and that init names `usb2.power.tx` in its table. `cargo test` in `devices` says first if a grant moved. "was not suspended" with both "sent to" lines present means usb2 did not read handle 7: check usb.service's `grant usb$n.power.rx receive` (one file of places since K76 step 2; usb2.service is gone), which must stay eighth (`devices::usb_power::BUS_HANDLE`).
 
 ---
 
