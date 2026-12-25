@@ -14,6 +14,7 @@ pub const OP_CREATE: u8 = 3;
 pub const OP_DESTROY: u8 = 4;
 pub const OP_SUBMIT: u8 = 5;
 pub const OP_TRANSFER: u8 = 6;
+pub const OP_SHARE: u8 = 7;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -284,6 +285,35 @@ impl Transfer {
     }
 }
 
+/// The program's resource `resource` offered to the display as a window's pixels (k229-compose-1, K229 step 3): answered Shared. Only a texture made to be drawn into (a render target, 2D, at most 32768 a side) may be shared. Pass the share's number and its proof to the display with the window (window.idl's Buffer): the display hands both to the driver, which checks the proof and only then lets its own compositor's context read the resource - nothing else ever reaches it, and no other program's context. Shared again: the same number, another proof. Destroyed, or the connection closed, the share is gone and the window shows its memory again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share {
+    pub resource: u32,
+}
+
+impl Share {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.resource)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let resource = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Share { resource })
+    }
+}
+
 /// Open's answer: the context's number, the arena's size in bytes, and - if OK - the arena itself, a memory object to map READ and WRITE; the capset the context speaks (2 VIRGL2, or 1 VIRGL) and its version.
 ///
 /// Its handles, in order: arena.
@@ -403,6 +433,35 @@ impl Done {
     }
 }
 
+/// Share's answer: the share's number and, if OK, its proof - a channel's sending end; the driver keeps the receiving end, and recognises the proof by what arrives there. Statuses: REFUSED (not the program's resource, or not one that can be shared), NO_ROOM (the driver's shares are full).
+///
+/// Its handles, in order: proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shared {
+    pub status: u8,
+    pub share: u32,
+}
+
+impl Shared {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.share)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let share = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Shared { status, share })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -413,6 +472,7 @@ pub enum Request {
     Destroy(Destroy),
     Submit(Submit),
     Transfer(Transfer),
+    Share(Share),
 }
 
 impl Request {
@@ -426,6 +486,7 @@ impl Request {
             Destroy::OP => Destroy::decode(message).map(Request::Destroy),
             Submit::OP => Submit::decode(message).map(Request::Submit),
             Transfer::OP => Transfer::decode(message).map(Request::Transfer),
+            Share::OP => Share::decode(message).map(Request::Share),
             _ => None,
         }
     }
@@ -473,6 +534,11 @@ mod written_tests {
         assert_eq!(Transfer::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Transfer(sent)));
         assert_eq!(Transfer::decode(&out[..n + 1]), None);
+        let sent = Share { resource: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Share::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Share(sent)));
+        assert_eq!(Share::decode(&out[..n + 1]), None);
         let sent = Opened { status: 7, context: 0x1234_5678, bytes: 0x1234_5678_9abc_def0, capset: 0x1234_5678, capset_version: 0x1234_5678 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Opened::decode(&out[..n]), Some(sent));
@@ -488,5 +554,9 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Done::decode(&out[..n]), Some(sent));
         assert_eq!(Done::decode(&out[..n + 1]), None);
+        let sent = Shared { status: 7, share: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Shared::decode(&out[..n]), Some(sent));
+        assert_eq!(Shared::decode(&out[..n + 1]), None);
     }
 }

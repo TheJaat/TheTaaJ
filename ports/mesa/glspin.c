@@ -1,7 +1,7 @@
 /* glspin.c - a turning, lit cube drawn by Mesa in a TheTaaJ window
  * (ports/mesa, K230, mesa-3): the first OpenGL program on the screen.
  *
- *   glspin [--still] [--frames N] [--size WxH] [--tick]
+ *   glspin [--still] [--frames N] [--size WxH] [--tick] [--mark-memory]
  *   glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]
  *
  * In a window (glwindow.c: OSMesa drawing into the window's pixels) of
@@ -18,6 +18,11 @@
  *               and times N more, to compare (window-frames-1)
  *   --tick      paced by the tick (10 ms), as before window-frames-1,
  *               not by the display's answers (which are still counted)
+ *   --mark-memory  (K229, k229-compose-1) once the display composes the
+ *               window from its GPU texture, fill the window's own
+ *               pixels with magenta: a screen showing them by mistake
+ *               shows it (virgl64-test). TAAJ_GLWINDOW_READBACK=1 keeps
+ *               every frame copied back instead (glwindow.c).
  *   --headless  no window: the first frame into memory, its hash said
  *               and, with FILE, written as a PPM; with --frames, N more
  *               drawn and timed. On Linux (make mesa-host) this gives
@@ -370,15 +375,20 @@ static void timed(const char *how, long frames, uint32_t width, uint32_t height,
     taaj_window_frame_stats(taaj_glwindow_window(gw), &now);
     unsigned long long shown = now.shown, discarded = now.discarded;
     long long mean = now.measured > 0 ? (long long)(now.latency_total_ns / now.measured / 1000) : 0;
+    /* How the frames reached the screen (k229-compose-1): drawn on the
+     * CPU, drawn by the GPU and copied back, or kept on the GPU. */
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    int virgl = renderer != NULL && strncmp(renderer, "virgl", 5) == 0;
     say("%s%ld frames, %ux%u: %lld us a frame drawn (%lld a second), %lld frames a second presented, "
-        "%lld shown (%llu shown, %llu discarded); present to screen %lld us, longest %llu us",
+        "%lld shown (%llu shown, %llu discarded); present to screen %lld us, longest %llu us; %s",
         how, frames, width, height, spent / frames, spent > 0 ? frames * 1000000LL / spent : 0,
         wall > 0 ? frames * 1000000LL / wall : 0, wall > 0 ? (long long)shown * 1000000LL / wall : 0, shown, discarded,
-        mean, (unsigned long long)now.latency_max_ns / 1000);
+        mean, (unsigned long long)now.latency_max_ns / 1000,
+        !virgl ? "drawn on the CPU (softpipe)" : taaj_glwindow_on_gpu(gw) ? "virgl, kept on the GPU" : "virgl, copied back");
 }
 
 /* In a window, until it is closed. */
-static int windowed(uint32_t width, uint32_t height, int still, long frames, int tick)
+static int windowed(uint32_t width, uint32_t height, int still, long frames, int tick, int mark)
 {
     long long started = now_us();
     taaj_glwindow *gw = taaj_glwindow_open("glspin", width, height, 16);
@@ -410,7 +420,10 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames, int
         say("still: g goes on");
     unsigned long n = 0;
     long counted = 0;
-    long long spent = 0, since = 0;
+    /* From now when turning from the start: since 0 made the rates per
+     * second the boot's age (k229-compose-1's Bugs 2: "2 frames a second
+     * presented" for 200 frames in 2.4 s). */
+    long long spent = 0, since = now_us();
     /* Whether the display last said a frame was not seen (minimised):
      * each change said once, for the boot test. */
     int unseen = 0;
@@ -444,6 +457,31 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames, int
                     /* The longest of this stretch only, not of the
                      * minimised one before (window-frames-1's Bugs 1). */
                     taaj_window_frame_stats_reset(taaj_glwindow_window(gw));
+                }
+            }
+            /* The display took its frames from the GPU (k229-compose-1),
+             * or stopped. --mark-memory: the window's own pixels filled
+             * with magenta once they are no longer the picture - where
+             * the display showed them by mistake, the screen says so
+             * (virgl64-test). */
+            if (e.kind == TAAJ_WINDOW_BUFFERED) {
+                if (e.u.on == TAAJ_WINDOW_ON_GPU) {
+                    say("kept on the GPU: the display composes its frames from its texture");
+                    if (mark) {
+                        size_t row;
+                        uint32_t *pixels = taaj_window_pixels(taaj_glwindow_window(gw), NULL, NULL, &row);
+                        for (uint32_t y = 0; pixels != NULL && y < height; y++)
+                            for (uint32_t x = 0; x < width; x++)
+                                pixels[(size_t)y * row + x] = 0xFFFF00FF;
+                        /* And the frame presented again - drawn on the
+                         * GPU, nothing copied back: the display draws
+                         * the window anew, from the texture alone. */
+                        draw(n);
+                        taaj_glwindow_present(gw);
+                        say("its memory marked magenta, the frame presented again");
+                    }
+                } else {
+                    say("copied back: the display shows its memory (%d)", e.u.on);
                 }
             }
             if (e.kind == TAAJ_WINDOW_SHOWN) {
@@ -495,7 +533,7 @@ int main(int argc, char **argv)
     /* Its lines say whose they are: "[glspin] ...". */
     openlog(NAME, 0, LOG_USER);
 #endif
-    int still = 0, bad = 0, tick = 0;
+    int still = 0, bad = 0, tick = 0, mark = 0;
     long frames = 0;
     unsigned width = WIDTH, height = HEIGHT;
     const char *file = NULL, *ref = NULL;
@@ -505,6 +543,8 @@ int main(int argc, char **argv)
             still = 1;
         else if (strcmp(argv[i], "--tick") == 0)
             tick = 1;
+        else if (strcmp(argv[i], "--mark-memory") == 0)
+            mark = 1;
         else if (strcmp(argv[i], "--headless") == 0)
             window = 0;
         else if (strcmp(argv[i], "--compare") == 0 && i + 1 < argc)
@@ -521,17 +561,18 @@ int main(int argc, char **argv)
         }
     }
     if (bad || frames < 0 || width == 0 || height == 0) {
-        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH] [--tick]\n"
+        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH] [--tick] [--mark-memory]\n"
                         "       glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]\n");
         return 2;
     }
     if (!window)
         return headless(file, ref, frames);
 #ifdef __TAAJ__
-    return windowed(width, height, still, frames, tick);
+    return windowed(width, height, still, frames, tick, mark);
 #else
     (void)still;
     (void)tick;
+    (void)mark;
     fprintf(stderr, "glspin: no windows on this system: glspin --headless\n");
     return 2;
 #endif

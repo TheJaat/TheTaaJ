@@ -25,6 +25,7 @@
 #define WINDOW_OP_CHOOSE 16
 #define WINDOW_OP_DONE 17
 #define WINDOW_OP_FRAME 18
+#define WINDOW_OP_BUFFER 19
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -247,6 +248,17 @@ static inline size_t window_frame_encode(unsigned char *out, size_t room, uint32
     if (!taaj_put_u8(out, room, &at, 18))
         return 0;
     if (!taaj_put_u32(out, room, &at, serial))
+        return 0;
+    return at;
+}
+
+/* Program to server (k229-compose-1, K229 step 3): this window's pixels are a GPU resource the program draws into with virgl, shared by the GPU's driver (gpu3d.idl's Share) - its number and its proof. The display composes it on the GPU in place of the window's memory, until the window closes, it is resized, or Buffer comes with share 0 (no handle): the memory again. Answered by the event Buffered. Damage, Frame and the rest work as ever; Frame's Shown comes once the host's GPU has drawn the frame. Handles: proof. Its length, or 0 if it does not fit. */
+static inline size_t window_buffer_encode(unsigned char *out, size_t room, uint32_t share)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 19))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, share))
         return 0;
     return at;
 }
@@ -572,6 +584,17 @@ static inline size_t window_shown_encode(unsigned char *out, size_t room, uint8_
     if (!taaj_put_u64(out, room, &at, time))
         return 0;
     if (!taaj_put_u32(out, room, &at, refresh))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 23 (BUFFERED), the answer to Buffer (k229-compose-1) - and said again when the GPU's pixels stop being shown - `status` 0 the window is composed from the GPU resource; 1 the window's memory is shown: the display composes no GPU resources (no 3D device, or another screen), or Buffer came with share 0; 2 refused - not a share, not its proof, or bound to another window; 3 gone - the resource destroyed, or the GPU's driver started again: the window's memory is shown again. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_buffered_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t status)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, status))
         return 0;
     return at;
 }

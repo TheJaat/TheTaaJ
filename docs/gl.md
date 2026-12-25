@@ -174,6 +174,16 @@ GLSL, every GL version to 4.5, the C API programs call.
   Run with `make virgl64-test` (skipped where the host has no
   `virtio-gpu-gl`; `TAAJ_GPU=yes|no` forces it) and `make run64
   TAAJ_GPU=yes`.
+- **Built (k229-compose-1, journal NNN-k229-compose-1):** a window's
+  frames stay on the GPU. glwindow, drawing with virgl, shares OSMesa's
+  colour texture with the display after its first frame
+  (`OSMesaTaajShareFront`, patch 06; `taaj_gpu3d_share` and
+  `taaj_window_buffer` underneath) and, once the display answers that it
+  composes the window from it, stops copying each frame back
+  (`OSMesaTaajKeepOnGpu`; `taaj_glwindow_on_gpu` says so). The GPU
+  driver blits the texture into the screen on the host. glspin's frame
+  went from about 6 ms (drawn, then copied back) to under 1 ms.
+  `TAAJ_GLWINDOW_READBACK=1` keeps the copy, to compare.
 - **venus** (Vulkan over virtio-gpu): the same, for Vulkan; newer, and
   what QEMU's and crosvm's GPU sharing is moving to.
 - **Real GPUs** (Intel, AMD): a driver per family, each the size of a

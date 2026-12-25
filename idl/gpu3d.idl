@@ -47,6 +47,10 @@ request Transfer 6
     stride: u32
     layer_stride: u32
 
+# The program's resource `resource` offered to the display as a window's pixels (k229-compose-1, K229 step 3): answered Shared. Only a texture made to be drawn into (a render target, 2D, at most 32768 a side) may be shared. Pass the share's number and its proof to the display with the window (window.idl's Buffer): the display hands both to the driver, which checks the proof and only then lets its own compositor's context read the resource - nothing else ever reaches it, and no other program's context. Shared again: the same number, another proof. Destroyed, or the connection closed, the share is gone and the window shows its memory again.
+request Share 7
+    resource: u32
+
 # Open's answer: the context's number, the arena's size in bytes, and - if OK - the arena itself, a memory object to map READ and WRITE; the capset the context speaks (2 VIRGL2, or 1 VIRGL) and its version.
 reply Opened
     status: u8
@@ -70,3 +74,9 @@ reply Created
 # The answer to Destroy, Submit and Transfer.
 reply Done
     status: u8
+
+# Share's answer: the share's number and, if OK, its proof - a channel's sending end; the driver keeps the receiving end, and recognises the proof by what arrives there. Statuses: REFUSED (not the program's resource, or not one that can be shared), NO_ROOM (the driver's shares are full).
+reply Shared
+    status: u8
+    share: u32
+    handle proof

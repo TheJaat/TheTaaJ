@@ -33,6 +33,9 @@ pub mod gpu;
 // virtio-gpu's 3D (K229, k229-virgl-1): contexts, 3D resources, and the
 // check of a program's virgl command stream.
 pub mod virgl;
+// The screen composed on the host's GPU (K229, k229-compose-1): a program's
+// shared resource drawn into the screen's in the driver's own context.
+pub mod compose;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.

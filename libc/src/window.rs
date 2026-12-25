@@ -42,6 +42,7 @@ pub mod kind {
     pub const LIGHT: c_int = 10;
     pub const READER: c_int = 11;
     pub const SHOWN: c_int = 12;
+    pub const BUFFERED: c_int = 13;
 }
 
 #[repr(C)]
@@ -339,6 +340,25 @@ pub unsafe extern "C" fn taaj_window_present(window: *mut CWindow, x: i32, y: i3
     window.window.present(Rect { x, y, width, height }.clip(&bounds));
 }
 
+/// The window's pixels a GPU resource (k229-compose-1): taaj/window.h.
+///
+/// # Safety
+/// `window` is NULL or open.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_window_buffer(window: *mut CWindow, share: u32, proof: u64) -> c_int {
+    // SAFETY: the caller's.
+    let Some(window) = (unsafe { window.as_mut() }) else {
+        if proof != 0 {
+            let _ = taaj::close(proof);
+        }
+        return fail(EINVAL, -1);
+    };
+    match window.window.buffer(share, (proof != 0).then_some(proof)) {
+        Ok(()) => 0,
+        Err(error) => fail(system_errno(error), -1),
+    }
+}
+
 /// # Safety
 /// `window` is NULL or open.
 #[no_mangle]
@@ -530,6 +550,11 @@ pub unsafe extern "C" fn taaj_window_event(window: *mut CWindow, event: *mut Win
                 Event::Shown { serial, outcome, time, refresh } => {
                     u.shown = Shown { serial, refresh_ns: refresh, time_low: time as u32, time_high: (time >> 32) as u32, outcome: outcome as u8 };
                     kind::SHOWN
+                }
+                // k229-compose-1: the answer to taaj_window_buffer.
+                Event::Buffered(status) => {
+                    u.on = c_int::from(status);
+                    kind::BUFFERED
                 }
                 _ => kind::OTHER,
             };

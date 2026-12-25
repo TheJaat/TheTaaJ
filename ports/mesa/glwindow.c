@@ -21,6 +21,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Kept on the GPU (K229, k229-compose-1): when Mesa draws with virgl -
+ * on the host's GPU - the picture need not come back at all. After the
+ * first frame at a size, the context's colour texture is shared with
+ * the display (OSMesaTaajShareFront) and handed to the window
+ * (taaj_window_buffer); once the display answers that it composes the
+ * window from it (TAAJ_WINDOW_BUFFERED, TAAJ_WINDOW_ON_GPU), glFinish
+ * stops copying the picture back (OSMesaTaajKeepOnGpu) - the frame is
+ * drawn, composed and shown on the host, and only the commands cross.
+ * Until that answer, and whenever the display says the GPU's pixels
+ * are gone or refused, the picture is copied into the window's memory
+ * as before, so the window always shows the last frame. A resize
+ * shares the new texture after the first frame at the new size, and
+ * copies back meanwhile. TAAJ_GLWINDOW_READBACK=1 in the environment
+ * never shares: the copy back always, to measure one against the other
+ * (glspin's numbers). */
+enum gpu_state {
+    GPU_NO,       /* not virgl, refused, or not wanted: copied back */
+    GPU_TO_SHARE, /* share at the next present */
+    GPU_ASKED,    /* handed to the display, no answer yet: copied back */
+    GPU_ON,       /* the display composes from the texture: nothing copied */
+};
+
 struct taaj_glwindow {
     taaj_window *window;
     OSMesaContext context;
@@ -34,7 +56,16 @@ struct taaj_glwindow {
     uint32_t *own;   /* width * height, when not direct */
     /* A resize left no pixels the context could draw in (taaj_glwindow_event). */
     int broken;
+    /* Kept on the GPU (k229-compose-1). */
+    enum gpu_state gpu;
 };
+
+/* The copy back on (GPU_ON: off). */
+static void gpu_set(taaj_glwindow *gw, enum gpu_state state)
+{
+    gw->gpu = state;
+    OSMesaTaajKeepOnGpu(gw->context, state == GPU_ON);
+}
 
 /* The layout OSMesa can write straight into pixels of `f`, or 0. */
 static GLenum layout_for(const struct taaj_window_format *f)
@@ -118,6 +149,12 @@ taaj_glwindow *taaj_glwindow_open(const char *title, uint32_t width, uint32_t he
         errno = error;
         return NULL;
     }
+    /* Mesa draws with virgl when the machine's GPU has 3D and this
+     * program was given "gpu3d": then its frames may stay there. */
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    const char *readback = getenv("TAAJ_GLWINDOW_READBACK");
+    int wanted = readback == NULL || strcmp(readback, "1") != 0;
+    gw->gpu = wanted && renderer != NULL && strncmp(renderer, "virgl", 5) == 0 ? GPU_TO_SHARE : GPU_NO;
     return gw;
 }
 
@@ -195,10 +232,21 @@ int taaj_glwindow_present(taaj_glwindow *gw)
         errno = EIO;
         return -1;
     }
-    /* OSMesa's copy into the pixels happens here (flush_front). */
+    /* OSMesa's copy into the pixels happens here (flush_front) - none
+     * once the display composes the window from the GPU's texture. */
     glFinish();
-    if (!gw->direct)
+    if (!gw->direct && gw->gpu != GPU_ON)
         convert(gw);
+    /* The first frame at this size drawn: its texture exists now, and is
+     * shared. Refused: copied back, as before (and not asked again). */
+    if (gw->gpu == GPU_TO_SHARE) {
+        GLuint share;
+        unsigned long long proof;
+        if (OSMesaTaajShareFront(gw->context, &share, &proof) && taaj_window_buffer(gw->window, share, proof) == 0)
+            gw->gpu = GPU_ASKED;
+        else
+            gw->gpu = GPU_NO;
+    }
     /* The whole window damaged, and the display asked to say when it is
      * on the screen (window-frames-1): taaj_glwindow_until_frame waits
      * for that answer. mesa-3 paced by a frame clock of one tick
@@ -231,7 +279,13 @@ int taaj_glwindow_event(taaj_glwindow *gw, struct taaj_window_event *event, int 
         /* New pixels, once per RESIZE (the display takes them only when
          * it asked). If libc refuses, the old pixels stay and so does
          * the context's binding: the program draws at the old size. */
-        if (taaj_window_resize(gw->window, event->u.resize.width, event->u.resize.height) == 0 && bind(gw) != 0) {
+        if (taaj_window_resize(gw->window, event->u.resize.width, event->u.resize.height) != 0)
+            break;
+        /* A new texture at the new size, made at its first frame: copied
+         * back until it is shared and taken (k229-compose-1). */
+        if (gw->gpu != GPU_NO)
+            gpu_set(gw, GPU_TO_SHARE);
+        if (bind(gw) != 0) {
             /* The old pixels are gone and the context could not be put
              * on the new ones (no memory, or Mesa refused the size): no
              * context stays current on memory that is no longer the
@@ -241,6 +295,22 @@ int taaj_glwindow_event(taaj_glwindow *gw, struct taaj_window_event *event, int 
             gw->broken = 1;
             errno = error;
             return -1;
+        }
+        break;
+    case TAAJ_WINDOW_BUFFERED:
+        /* The display's answer (k229-compose-1): composed from the
+         * texture - nothing copied back from now on; refused - copied
+         * back for good; gone (the texture destroyed, the GPU's driver
+         * started again) - copied back, and shared again at the next
+         * present. An answer about an earlier texture, after a resize,
+         * changes nothing: that one is asked about anew. */
+        if (gw->gpu == GPU_ASKED || gw->gpu == GPU_ON) {
+            if (event->u.on == TAAJ_WINDOW_ON_GPU)
+                gpu_set(gw, GPU_ON);
+            else if (event->u.on == TAAJ_WINDOW_GPU_GONE)
+                gpu_set(gw, GPU_TO_SHARE);
+            else
+                gpu_set(gw, GPU_NO);
         }
         break;
     case TAAJ_WINDOW_REDRAW:
@@ -253,6 +323,11 @@ int taaj_glwindow_event(taaj_glwindow *gw, struct taaj_window_event *event, int 
         break;
     }
     return 1;
+}
+
+int taaj_glwindow_on_gpu(const taaj_glwindow *gw)
+{
+    return gw != NULL && gw->gpu == GPU_ON;
 }
 
 taaj_window *taaj_glwindow_window(taaj_glwindow *gw)

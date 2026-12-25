@@ -274,6 +274,17 @@ impl Window {
     /// server draws the window, shows it. After `resize`, it hands the
     /// new pixels over first (`Request::Resized`).
     pub fn damage(&self, rect: Rect) {
+        self.hand_over_resize();
+        let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
+        let mut message = [0u8; 16];
+        if let Some(n) = Request::Damage(rect).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// After `resize`, the new pixels handed over (`Request::Resized`),
+    /// once: before the next damage, or the next buffer.
+    fn hand_over_resize(&self) {
         if let Some(seen) = self.resized.take() {
             let mut message = [0u8; 16];
             let sent = Request::Resized { width: self.width, height: self.height }
@@ -283,11 +294,32 @@ impl Window {
                 let _ = crate::close(seen);
             }
         }
-        let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
-        let mut message = [0u8; 16];
-        if let Some(n) = Request::Damage(rect).encode(&mut message) {
-            let _ = crate::send(self.channel, &message[..n], &[]);
+    }
+
+    /// This window's pixels are the GPU resource shared as `share`
+    /// (k229-compose-1, `Request::Buffer`): `proof`, the share's proof
+    /// from the GPU's driver (`gpu3d::Gpu3d::share`), goes with it - it
+    /// leaves this process either way. 0 and None: the window's memory
+    /// again. A resize not yet handed over goes first, so the server
+    /// takes the resource for the new size. Answered by
+    /// `Event::Buffered`: until it says 0, the server shows the memory.
+    pub fn buffer(&self, share: u32, proof: Option<Handle>) -> Result<(), Error> {
+        self.hand_over_resize();
+        let mut message = [0u8; 8];
+        let handles: &[Handle] = match proof.as_ref() {
+            Some(proof) => core::slice::from_ref(proof),
+            None => &[],
+        };
+        let sent = match Request::Buffer(share).encode(&mut message) {
+            Some(n) => crate::send(self.channel, &message[..n], handles),
+            None => Err(Error::InvalidArgument),
+        };
+        if sent.is_err() {
+            if let Some(proof) = proof {
+                let _ = crate::close(proof);
+            }
         }
+        sent
     }
 
     /// A frame drawn: `rect` damaged, and the server asked to say when

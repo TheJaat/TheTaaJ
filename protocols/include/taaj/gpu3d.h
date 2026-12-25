@@ -13,6 +13,7 @@
 #define GPU3D_OP_DESTROY 4
 #define GPU3D_OP_SUBMIT 5
 #define GPU3D_OP_TRANSFER 6
+#define GPU3D_OP_SHARE 7
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t gpu3d_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -133,6 +134,17 @@ static inline size_t gpu3d_transfer_encode(unsigned char *out, size_t room, uint
     return at;
 }
 
+/* The program's resource `resource` offered to the display as a window's pixels (k229-compose-1, K229 step 3): answered Shared. Only a texture made to be drawn into (a render target, 2D, at most 32768 a side) may be shared. Pass the share's number and its proof to the display with the window (window.idl's Buffer): the display hands both to the driver, which checks the proof and only then lets its own compositor's context read the resource - nothing else ever reaches it, and no other program's context. Shared again: the same number, another proof. Destroyed, or the connection closed, the share is gone and the window shows its memory again. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t gpu3d_share_encode(unsigned char *out, size_t room, uint32_t resource)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, resource))
+        return 0;
+    return at;
+}
+
 /* Open's answer: the context's number, the arena's size in bytes, and - if OK - the arena itself, a memory object to map READ and WRITE; the capset the context speaks (2 VIRGL2, or 1 VIRGL) and its version. Handles: arena. Its length, or 0 if it does not fit. */
 static inline size_t gpu3d_opened_encode(unsigned char *out, size_t room, uint8_t status, uint32_t context, uint64_t bytes, uint32_t capset, uint32_t capset_version)
 {
@@ -179,6 +191,17 @@ static inline size_t gpu3d_done_encode(unsigned char *out, size_t room, uint8_t 
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    return at;
+}
+
+/* Share's answer: the share's number and, if OK, its proof - a channel's sending end; the driver keeps the receiving end, and recognises the proof by what arrives there. Statuses: REFUSED (not the program's resource, or not one that can be shared), NO_ROOM (the driver's shares are full). Handles: proof. Its length, or 0 if it does not fit. */
+static inline size_t gpu3d_shared_encode(unsigned char *out, size_t room, uint8_t status, uint32_t share)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, share))
         return 0;
     return at;
 }

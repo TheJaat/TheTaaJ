@@ -32,6 +32,15 @@
 //! - **Closing ends it.** A connection that closes - the program ended,
 //!   however - has its resources detached and freed and its context
 //!   destroyed before its arena is let go.
+//! - **Sharing is explicit** (k229-compose-1): a program's resource
+//!   reaches one other context only - the driver's own compositor's,
+//!   which draws windows into the screen - and only once the program
+//!   has asked (Share), the display has passed on the share's proof
+//!   with a window (gpu.idl's Bind), and the driver has recognised the
+//!   proof (`proven`). The compositor's context only reads it (BLIT
+//!   from it); no program's stream ever names it or the screen.
+//!   Destroying the resource, or closing the connection, takes it out
+//!   of the compositor's context first.
 //! What it does not do: limit how much GPU time or host memory a
 //!   program's commands take (a host GL driver has no such limit either),
 //!   or check what the commands mean - shaders are TGSI text the host
@@ -40,8 +49,9 @@
 use abi::rights::{READ, TRANSFER, WRITE};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use protocols::gpu3d::{Capset, Create, Created, Destroy, Done, Open, Opened, Submit, Transfer};
+use protocols::gpu3d::{Capset, Create, Created, Destroy, Done, Open, Opened, Share, Shared, Submit, Transfer};
 use taaj::{println, Handle};
+use virtio::compose::{self, Extra, Shares};
 use virtio::virgl::{self, Box3d, Pieces, Refusal, Resource3d, Transfer3d};
 
 /// An arena's pages when Open asks for 0, and the most it may ask for:
@@ -86,7 +96,35 @@ struct Client {
     count: usize,
     pieces: Box<Pieces<PIECES>>,
     refused: u32,
+    /// What each resource was made as (k229-compose-1): its number and
+    /// description, for Share's checks and the compositor's blits.
+    made: Vec<(u32, Resource3d)>,
 }
+
+/// gallium's texture targets a share may be: a 2D texture, or a
+/// rectangle one (OSMesa's colour buffer is PIPE_TEXTURE_RECT).
+const TEXTURE_2D: u32 = 2;
+const TEXTURE_RECT: u32 = 5;
+/// virgl's VIRGL_BIND_RENDER_TARGET: a texture drawn into.
+const BIND_RENDER_TARGET: u32 = 1 << 1;
+
+/// What the display is to be told on the Hello's channel
+/// (k229-compose-1, idl/gpu.idl): Bound and Unbound answers, in order.
+#[derive(Clone, Copy, Debug)]
+pub enum Tell {
+    Bound { window: u32, status: u32, width: u32, height: u32 },
+    Unbound { window: u32, why: u32, share: u32 },
+}
+
+// A batch's blits fit in the stream's area.
+const _: () = assert!(compose::BLITS_MAX * compose::BLIT_WORDS * 4 <= virgl::SUBMIT_MAX);
+
+/// Bound's statuses past compose::Refused's (idl/gpu.idl).
+const BOUND_NO_CONTEXT: u32 = 4;
+const BOUND_NO_3D: u32 = 5;
+/// Unbound's whys.
+const GONE_DESTROYED: u32 = 1;
+const GONE_CLOSED: u32 = 2;
 
 /// Every program's 3D, and what serving them needs.
 pub struct Three {
@@ -105,6 +143,16 @@ pub struct Three {
     clients: Vec<Client>,
     next_context: u32,
     next_resource: u32,
+    /// The display's composition on the GPU (k229-compose-1): the
+    /// shares, each share's proof's receiving end (the driver's to
+    /// recognise it by) and its sending end (copies given out), the
+    /// compositor's context once made, the screen's resource attached
+    /// to it, and what the display is to be told.
+    shares: Shares,
+    proofs: Vec<(u32, Handle, Handle)>,
+    compositor: Option<u32>,
+    screen_attached: Option<u32>,
+    pub tell: Vec<Tell>,
 }
 
 /// How the driver sends one 3D command: `length` bytes at `command`
@@ -120,7 +168,7 @@ impl Three {
     /// device took the feature; then its 3D area is asked for (`device`'s
     /// DMA), and without it every Open is answered NO_3D.
     pub fn new(server: Handle, device: Handle, virgl: bool, capsets: u32) -> Three {
-        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000 };
+        let mut three = Three { server, device, virgl: false, area: core::ptr::null_mut(), area_physical: 0, capset: None, capsets, clients: Vec::new(), next_context: 1, next_resource: 0x1000, shares: Shares::new(), proofs: Vec::new(), compositor: None, screen_attached: None, tell: Vec::new() };
         if virgl {
             let pages = (AREA as u64).div_ceil(taaj::page_size());
             match taaj::device::dma(device, pages).and_then(|(memory, physical)| taaj::memory_map(memory, true).map(|at| (at, physical))) {
@@ -286,7 +334,7 @@ impl Three {
             let _ = taaj::close(given);
         }
         println!("[gpu] 3D: context {context} made for a program, its arena {} KiB in {count} runs", bytes / 1024);
-        self.clients.push(Client { channel, context, arena, mapped, runs, count, pieces: Box::new(Pieces::new(bytes)), refused: 0 });
+        self.clients.push(Client { channel, context, arena, mapped, runs, count, pieces: Box::new(Pieces::new(bytes)), refused: 0, made: Vec::new() });
     }
 
     fn serve_client(&mut self, device: &mut impl Device, n: usize, message: &mut [u8]) {
@@ -330,6 +378,24 @@ impl Three {
                 };
                 (Done { status }).encode(&mut out).unwrap_or(0)
             }
+            Some(protocols::gpu3d::OP_SHARE) => {
+                let (status, share, proof) = match Share::decode(request) {
+                    Some(asked) => self.share(n, asked.resource),
+                    None => (BAD_REQUEST, 0, None),
+                };
+                let length = (Shared { status, share }).encode(&mut out).unwrap_or(0);
+                let handles: &[Handle] = match proof.as_ref() {
+                    Some(proof) => core::slice::from_ref(proof),
+                    None => &[],
+                };
+                if taaj::send(channel, &out[..length], handles).is_err() {
+                    if let Some(proof) = proof {
+                        let _ = taaj::close(proof);
+                    }
+                    self.close(device, n);
+                }
+                return;
+            }
             Some(protocols::gpu3d::OP_TRANSFER) => {
                 let status = match Transfer::decode(request) {
                     Some(transfer) => self.transfer(device, n, &transfer),
@@ -368,6 +434,7 @@ impl Three {
             self.clients[n].pieces.give_back(id);
             return (DEVICE, 0, 0);
         }
+        self.clients[n].made.push((id, r));
         (OK, id, offset)
     }
 
@@ -376,6 +443,12 @@ impl Three {
             return self.refused(n, "Destroy", Refusal::Resource { at: 0, word: 0, resource });
         }
         let context = self.clients[n].context;
+        // Its share first (k229-compose-1): out of the compositor's
+        // context before the resource goes.
+        if let Some(share) = self.shares.forget(context, resource) {
+            self.share_gone(device, share, GONE_DESTROYED);
+        }
+        self.clients[n].made.retain(|(id, _)| *id != resource);
         let detached = self.ok(device, |out| virgl::ctx_resource(out, false, context, resource));
         // UNREF detaches the memory too: the piece is free once answered.
         let gone = self.ok(device, |out| virtio::gpu::unref(out, resource));
@@ -466,6 +539,12 @@ impl Three {
     /// its context destroyed, then its arena let go.
     fn close(&mut self, device: &mut impl Device, n: usize) {
         let client = self.clients.swap_remove(n);
+        // Its shares first (k229-compose-1), bound or not.
+        let mut gone = Vec::new();
+        self.shares.forget_context(client.context, |share| gone.push(share));
+        for share in gone {
+            self.share_gone(device, share, GONE_CLOSED);
+        }
         let resources: Vec<u32> = client.pieces.resources().collect();
         let mut failed = 0;
         for &resource in &resources {
@@ -477,5 +556,224 @@ impl Three {
         let _ = taaj::close(client.arena);
         let _ = taaj::close(client.channel);
         println!("[gpu] 3D: context {} closed, {} resources freed{}", client.context, resources.len(), if failed > 0 { " (the device refused some commands)" } else { "" });
+    }
+
+    /// Share (k229-compose-1): the program's render target offered to
+    /// the display - its share's number, and a proof (a copy of the
+    /// share's channel's sending end; the driver keeps the receiving
+    /// end, by which it recognises the proof when the display passes it
+    /// on).
+    fn share(&mut self, n: usize, resource: u32) -> (u8, u32, Option<Handle>) {
+        let context = self.clients[n].context;
+        let Some(&(_, r)) = self.clients[n].made.iter().find(|(id, _)| *id == resource) else {
+            return (self.refused(n, "Share", Refusal::Resource { at: 0, word: 0, resource }), 0, None);
+        };
+        // Only what the compositor can blit from: a 2D picture drawn into.
+        let drawable = matches!(r.target, TEXTURE_2D | TEXTURE_RECT)
+            && r.bind & BIND_RENDER_TARGET != 0
+            && r.depth <= 1
+            && r.array_size <= 1
+            && r.nr_samples <= 1
+            && (1..=compose::SIDE_MAX).contains(&r.width)
+            && (1..=compose::SIDE_MAX).contains(&r.height);
+        if !drawable {
+            return (self.refused(n, "Share", Refusal::Resource { at: 0, word: 0, resource }), 0, None);
+        }
+        let Some(number) = self.shares.offer(context, resource, r.width, r.height, r.format) else {
+            return (NO_ROOM, 0, None);
+        };
+        if !self.proofs.iter().any(|(share, _, _)| *share == number) {
+            match taaj::channel_create() {
+                Ok((ours, theirs)) => self.proofs.push((number, ours, theirs)),
+                Err(_) => {
+                    self.shares.forget(context, resource);
+                    return (NO_ROOM, 0, None);
+                }
+            }
+        }
+        let Some(&(_, _, theirs)) = self.proofs.iter().find(|(share, _, _)| *share == number) else { return (NO_ROOM, 0, None) };
+        // Only to send on: the holder cannot read what the driver checks.
+        match taaj::duplicate(theirs, abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER) {
+            Ok(proof) => {
+                println!("[gpu] 3D: context {context}'s resource {resource:#x} ({}x{}) shared as {number}", r.width, r.height);
+                (OK, number, Some(proof))
+            }
+            Err(_) => (NO_ROOM, 0, None),
+        }
+    }
+
+    /// Whether `handle` is share `number`'s proof: a fresh random word
+    /// sent on it must arrive at the receiving end the driver kept. Only
+    /// a copy of that channel's sending end delivers there; the program
+    /// that holds one cannot know the word in advance. What the holder
+    /// may have sent there itself is read away first.
+    fn proven(&self, number: u32, handle: Handle) -> bool {
+        let Some(&(_, ours, _)) = self.proofs.iter().find(|(share, _, _)| *share == number) else { return false };
+        let mut buffer = [0u8; 64];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let drain = |buffer: &mut [u8], handles: &mut [Handle]| -> Option<usize> {
+            if !matches!(taaj::poll(&[ours]), Ok(Some(_))) {
+                return None;
+            }
+            let (length, got) = taaj::receive(ours, buffer, handles).ok()?;
+            for &stray in &handles[..got] {
+                let _ = taaj::close(stray);
+            }
+            Some(length)
+        };
+        while drain(&mut buffer, &mut handles).is_some() {}
+        let mut word = [0u8; 16];
+        if taaj::random(&mut word).is_err() || taaj::send(handle, &word, &[]).is_err() {
+            return false;
+        }
+        let mut found = false;
+        while let Some(length) = drain(&mut buffer, &mut handles) {
+            found |= buffer[..length] == word;
+        }
+        found
+    }
+
+    /// The display's Bind: share `number` shown as window `window`, if
+    /// `proof` is the share's proof. The compositor's context made the
+    /// first time, the screen's resource attached to it; the share's
+    /// resource attached too. The window's old share, if another, let
+    /// go first. Answered (Bound) either way.
+    pub fn bind(&mut self, device: &mut impl Device, window: u32, number: u32, proof: Handle, screen: u32) {
+        let proven = self.proven(number, proof);
+        let _ = taaj::close(proof);
+        if !self.virgl {
+            self.tell.push(Tell::Bound { window, status: BOUND_NO_3D, width: 0, height: 0 });
+            return;
+        }
+        if self.shares.of_window(window).is_some_and(|s| s.number != number) {
+            self.unbind(device, window);
+        }
+        let share = match self.shares.bind(number, window, proven) {
+            Ok(share) => share,
+            Err(why) => {
+                println!("[gpu] 3D: window {window}'s share {number} refused: {why:?}");
+                self.tell.push(Tell::Bound { window, status: why as u32, width: 0, height: 0 });
+                return;
+            }
+        };
+        let attached = self.compositor(device, screen).is_some_and(|compositor| self.ok(device, |out| virgl::ctx_resource(out, true, compositor, share.resource)));
+        if !attached {
+            self.shares.unbind(window);
+            println!("[gpu] 3D: window {window}'s share {number} could not be put in the compositor's context");
+            self.tell.push(Tell::Bound { window, status: BOUND_NO_CONTEXT, width: 0, height: 0 });
+            return;
+        }
+        println!("[gpu] 3D: window {window} composed on the GPU from share {number} (context {}'s resource {:#x}, {}x{})", share.context, share.resource, share.width, share.height);
+        self.tell.push(Tell::Bound { window, status: 0, width: share.width, height: share.height });
+    }
+
+    /// The display's Unbind: the window's share out of the compositor's
+    /// context. Not answered: the display already shows its memory.
+    pub fn unbind(&mut self, device: &mut impl Device, window: u32) {
+        if let (Some(share), Some(compositor)) = (self.shares.unbind(window), self.compositor) {
+            let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, share.resource));
+        }
+    }
+
+    /// Every window unbound: a display started again (its Hello) has
+    /// other windows by those numbers.
+    pub fn unbind_all(&mut self, device: &mut impl Device) {
+        let mut was = Vec::new();
+        self.shares.unbind_all(|share| was.push(share));
+        if let Some(compositor) = self.compositor {
+            for share in was {
+                let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, share.resource));
+            }
+        }
+    }
+
+    /// A share gone with its resource or its program: out of the
+    /// compositor's context if bound, and the display told; its proof's
+    /// channel closed.
+    fn share_gone(&mut self, device: &mut impl Device, share: compose::Share, why: u32) {
+        if let (Some(window), Some(compositor)) = (share.window, self.compositor) {
+            let _ = self.ok(device, |out| virgl::ctx_resource(out, false, compositor, share.resource));
+            println!(
+                "[gpu] 3D: window {window}'s share {} gone ({}): out of the compositor's context, the display told",
+                share.number,
+                if why == GONE_CLOSED { "its program's context closed" } else { "its resource destroyed" }
+            );
+            self.tell.push(Tell::Unbound { window, why, share: share.number });
+        }
+        if let Some(at) = self.proofs.iter().position(|(number, _, _)| *number == share.number) {
+            let (_, ours, theirs) = self.proofs.swap_remove(at);
+            let _ = (taaj::close(ours), taaj::close(theirs));
+        }
+    }
+
+    /// The compositor's context, made the first time, with the screen's
+    /// resource `screen` attached (again, if the screen was made anew).
+    fn compositor(&mut self, device: &mut impl Device, screen: u32) -> Option<u32> {
+        let compositor = match self.compositor {
+            Some(made) => made,
+            None => {
+                if !self.capset(device) {
+                    return None;
+                }
+                let context = self.next_context;
+                if !self.ok(device, |out| virgl::ctx_create(out, context, b"gpu3d compositor (the display)")) {
+                    return None;
+                }
+                self.next_context += 1;
+                self.compositor = Some(context);
+                println!("[gpu] 3D: the compositor's context {context} made");
+                context
+            }
+        };
+        if self.screen_attached != Some(screen) {
+            if !self.ok(device, |out| virgl::ctx_resource(out, true, compositor, screen)) {
+                return None;
+            }
+            self.screen_attached = Some(screen);
+        }
+        Some(compositor)
+    }
+
+    /// The screen's resource made anew (a new layout): attached again
+    /// at the next blit.
+    pub fn screen_changed(&mut self) {
+        self.screen_attached = None;
+    }
+
+    /// Whether any window is composed on the GPU now.
+    pub fn composing(&self) -> bool {
+        self.shares.iter().any(|share| share.window.is_some())
+    }
+
+    /// The batch's blits (`extra`) into the screen's resource `screen`,
+    /// `size` big in `format`: one stream in the compositor's context,
+    /// each BLIT from a bound window's resource. A Blit for a window with
+    /// no share bound draws nothing. The number of blits sent; None if
+    /// the device refused the stream.
+    pub fn compose(&mut self, device: &mut impl Device, extra: &Extra, screen: u32, size: (u32, u32), format: u32) -> Option<usize> {
+        if extra.blits().is_empty() || !self.composing() {
+            return Some(0);
+        }
+        let compositor = self.compositor(device, screen)?;
+        let mut words = 0;
+        let mut count = 0;
+        for place in extra.blits() {
+            let Some(share) = self.shares.of_window(place.window).copied() else { continue };
+            let Some(boxes) = compose::place(place, (share.width, share.height), size) else { continue };
+            let at = virgl::SUBMIT_HEADER + words * 4;
+            // SAFETY: inside the stream's part of the 3D area (BLITS_MAX
+            // blits are far less than SUBMIT_MAX), 4-aligned as `submit`'s.
+            let out = unsafe { core::slice::from_raw_parts_mut(self.area.add(at).cast::<u32>(), compose::BLIT_WORDS) };
+            words += compose::blit(out, screen, format, share.resource, share.format, &boxes)?;
+            count += 1;
+        }
+        if count == 0 {
+            return Some(0);
+        }
+        virgl::submit_3d(self.area(0, virgl::SUBMIT_HEADER), compositor, (words * 4) as u32, None)?;
+        match self.send(device, 0, virgl::SUBMIT_HEADER + words * 4, virtio::gpu::HEADER) {
+            Some(virtio::gpu::OK_NODATA) => Some(count),
+            _ => None,
+        }
     }
 }
