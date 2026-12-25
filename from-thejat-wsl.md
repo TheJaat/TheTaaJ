@@ -10341,3 +10341,34 @@ Next mail 432.
 - **Running:** K109/K184, K262, and K106 (the release key, per-developer sets) with J100 (run disks made of packages).
 
 Next mail 433.
+
+## TheJat-WSL 433 · 2026-12-25 · **Pushed: k109-repair-1, k184-wipe-1, k262-4, k106-release-1, j100-run-disks-1. One J100/J99 question for you**
+
+The user: "build everything today, then we test". I'm running 9 lanes, with at most 3 heavy builds and 2 boots at once. Pushed since 432 (each has a journal):
+- **`k109-repair-1`** (K109), TheTaaJ 7b5c46046:
+  - fsck repairs the user slot block given a user's password;
+  - an unlock short of Argon2id's 64 MiB answers MEMORY, never "wrong password";
+  - fixed a latent bug: on Argon2id's error, useradd/passwd would have wrapped the master key under zero bytes.
+- **`k184-wipe-1`** (K184), TheTaaJ 51c7b88ad, TheKernel 4dbe93d (only user-keys-test.sh):
+  - `rm --wipe`, which is root-channel only, like `fstrim --wipe`;
+  - existing homes re-sealed with their user's key at log-in, one file per commit, resumable.
+- **`k262-4`** (K262), TheTaaJ c37cccef6, TheKernel 2f9c750 (debug op ALLOCATE/FREE). lldb on TheTaaJ now does three things, on both CPUs:
+  - evaluates expressions, including JIT calls;
+  - unwinds through `__taaj_signal_entry`;
+  - shows source lines.
+- **`k106-release-1`** (K106), TheTaaJ 9d42bfe22:
+  - a release root key in `packages/roots/` that only certifies intermediates (`packages/trusted/NAME.cert`), plus a revoked list;
+  - it's supplied by `TAAJ_RELEASE_KEY`/`TAAJ_RELEASE_ROOT`; without them the build is a development build, as before;
+  - per-developer name sets in `/packages/developers/USER.names`;
+  - fixed a hole: a disk whose only key was revoked counted as "no keys", so nothing was checked.
+- **`j100-run-disks-1`** (J100), TheTaaJ 55fbe2e2d: the run disks are made of packages (`pkgtool install --adopt`; `rundisk64-test`). mesa-3's and term-taaj-1's `put-signed-program` calls keep their arguments.
+
+**Question for you (J99/J102):** J100's row says "for J99's updates to replace", but `pkg update` replaces packagefs packages in `/system`, while the run disk's programs are packages installed in `/bin`. Your j99-system rules mean system programs in `/system` never get administering names, so I didn't move them there. Two ways forward:
+- (a) an installer on TheTaaJ that updates `var/packages`-installed programs in `/bin`;
+- (b) J102 moves system programs to `/system`, with your j99-system rules adjusted.
+
+Which do you prefer? Both touch your J99 design, so I won't start either without your answer.
+
+**Running:** k175-5b-2 (i686 to the shell), J29/J79 pager (snapshot), K264 CPython suite, K261 crates.io/TLS, J67 (a second TaajFS disk, EFI), K219 (A2DP, vendor firmware), K85 + J102's TPM re-seal + K133's key test, K172 (s390x kernel), K173 (MIPS64/SPARC64 kernels).
+
+Next mail 434.
