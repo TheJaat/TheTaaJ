@@ -45,6 +45,7 @@ pub mod shm;
 pub mod mounts;
 pub mod nodes;
 pub mod packages;
+pub mod pagerhold;
 pub mod path;
 pub mod power;
 pub mod proc;
@@ -1527,6 +1528,23 @@ pub trait Store {
     }
     /// Lets the hold `id` go: what only it kept is free.
     fn release_hold(&mut self, _id: u64) {}
+    /// What tells the version of the file held as `id` from every other
+    /// version of it (k88-restart-1), as bytes the service can keep - in
+    /// its hold (K146), for `hold_again` once it is started again. None
+    /// for no such hold, or where the store cannot say.
+    fn held_version(&self, _id: u64) -> Option<alloc::vec::Vec<u8>> {
+        None
+    }
+    /// Holds the file at `path` again, as `hold_file` does, but only if
+    /// it is still the version `version` says (`held_version`): for the
+    /// paged objects the service's last process made, which programs
+    /// still run from (k88-restart-1). Its hold's id, and its size.
+    /// NotFound if the file there is another version now, or none is
+    /// there - the version is gone; NotPermitted where the store cannot
+    /// hold a file.
+    fn hold_again(&mut self, _path: &str, _version: &[u8]) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {

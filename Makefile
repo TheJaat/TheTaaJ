@@ -1043,6 +1043,8 @@ DISK_PROGRAMS += pagecheck swapcheck
 # Programs paged in from their files (J29 part 2): the test, and the big
 # program it starts.
 DISK_PROGRAMS += pagedcheck pagedprog
+# Paged programs through a restart of the file service (k88-restart-1).
+DISK_PROGRAMS += pagerrestart
 # A heap made of swap (K208).
 DISK_PROGRAMS += heapswap
 # The keyring (K182): the program, and its boot test's.
@@ -2303,6 +2305,19 @@ paged64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh x86_64 $(ISO64_IMG) $(PAGED64_LOG).disk $(PAGED64_LOG)
 	@echo "paged64-test passed"
+
+# Paged programs through a restart of their pager (k88-restart-1): a
+# pager of the test's own closed - EFAULT after the wait for a new one,
+# at once when told none will come; then three programs paged from the
+# file service and fs killed: two read on through the restart, every
+# word right, and one whose file was written over before the kill ends
+# by SIGBUS (scripts/pagerrestart-test.sh).
+PAGERRESTART64_LOG = $(BUILD_DIR)/pagerrestart64.log
+.PHONY: pagerrestart64-test
+pagerrestart64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(PAGERRESTART64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	@$(KERNEL64_DIR)/scripts/pagerrestart-test.sh x86_64 $(ISO64_IMG) $(PAGERRESTART64_LOG).disk $(PAGERRESTART64_LOG)
+	@echo "pagerrestart64-test passed"
 
 # No memory left (K86, memory-manager-1): memd ends the program that took
 # it, and no service (scripts/memory-manager-test.sh), on both CPUs.
@@ -8322,6 +8337,7 @@ TEST64_PARTS = \
 	heapswap64-test \
 	memmanager64-test \
 	paged64-test \
+	pagerrestart64-test \
 	aarch64-paged-test \
 	dynpaged64-test \
 	aarch64-dynpaged-test \

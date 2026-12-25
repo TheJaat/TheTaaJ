@@ -396,6 +396,20 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.release_hold(id);
     }
 
+    fn held_version(&self, id: u64) -> Option<Vec<u8>> {
+        self.volume.held_version(id).map(|version| version.to_bytes().to_vec())
+    }
+
+    /// Only the version the live tree still has (k88-restart-1,
+    /// `Volume::hold_version`): an older one's blocks are free on the
+    /// disk, and may be another file's by now.
+    fn hold_again(&mut self, path: &str, version: &[u8]) -> Result<(u64, u64), Status> {
+        let Place::Live(path) = place(check(path)?) else { return Err(Status::NotPermitted) };
+        let version = taajfs::HeldVersion::from_bytes(version).ok_or(Status::BadRequest)?;
+        let id = self.volume.hold_version(path, version).map_err(status)?.ok_or(Status::NotFound)?;
+        Ok((id, self.volume.held_size(id).unwrap_or(0)))
+    }
+
     fn list(
         &mut self,
         directory: &str,
@@ -2162,5 +2176,33 @@ pub(crate) mod tests {
         assert!(s.hold_file("d").is_err());
         assert!(s.hold_file("nothing").is_err());
         assert_eq!(s.hold_file(".clones/x/q"), Err(Status::NotPermitted));
+    }
+
+    /// k88-restart-1: a hold's version, kept as bytes, holds the file
+    /// again in a store mounted anew - while the live tree still has that
+    /// version; NotFound once it is written over or removed.
+    #[test]
+    fn a_held_file_is_held_again_by_its_version_after_a_restart() {
+        let mut s = fresh();
+        let bytes: Vec<u8> = (0..5 * BLOCK_SIZE as u32).map(|n| (n * 7) as u8).collect();
+        s.write("kept", 0, &bytes).unwrap();
+        s.write("written", 0, &bytes).unwrap();
+        s.write("removed", 0, &bytes).unwrap();
+        let ids = ["kept", "written", "removed"].map(|path| s.hold_file(path).unwrap().0);
+        let versions = ids.map(|id| s.held_version(id).unwrap());
+        assert_eq!(s.held_version(999), None);
+        s.write("written", 0, b"new").unwrap();
+        s.remove("removed").unwrap();
+        // The service ends; a new one mounts the disk.
+        let mut s = DiskStore::mount(s.into_device()).unwrap();
+        let (id, size) = s.hold_again("kept", &versions[0]).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        let mut out = vec![0; bytes.len()];
+        assert_eq!(s.read_held(id, 0, &mut out).unwrap(), bytes.len());
+        assert_eq!(out, bytes);
+        assert_eq!(s.hold_again("written", &versions[1]), Err(Status::NotFound), "another version now");
+        assert_eq!(s.hold_again("removed", &versions[2]), Err(Status::NotFound), "not there");
+        assert_eq!(s.hold_again("kept", &versions[0][..15]), Err(Status::BadRequest));
+        assert_eq!(s.hold_again(".clones/x/kept", &versions[0]), Err(Status::NotPermitted));
     }
 }

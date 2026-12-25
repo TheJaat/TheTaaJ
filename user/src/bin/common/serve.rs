@@ -14,6 +14,7 @@ use fileserver::live::Live;
 use fileserver::mapcache::{ceilings, MapCache, MAP_HEADROOM};
 use fileserver::locks::{Locks, Outcome};
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
+use fileserver::pagerhold::KeptPager;
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{Change, Sent, WatchChannels, Watcher, Watchers, What};
 use fileserver::{Access, Nodes, Opened, Store, Stream};
@@ -483,7 +484,17 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
 /// there is one, or one made now, and kept if it may be - its handle
 /// for the answer (to map, read-only or copy-on-write, and to pass on),
 /// and the reply. Otherwise the reply alone: why not.
-fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Pagers, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+#[allow(clippy::too_many_arguments)] // the pagers' hold, for a paged object (k88-restart-1)
+fn map(
+    store: &mut impl Store,
+    nodes: &Nodes,
+    maps: &mut Maps,
+    pagers: &mut Pagers,
+    hold: Option<&taaj::hold::Hold>,
+    node: NodeId,
+    message: &[u8],
+    reply: &mut [u8; MESSAGE_MAX],
+) -> (usize, Option<Handle>) {
     fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
         reply[0] = status as u8;
         (1, None)
@@ -534,7 +545,7 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
     // cannot hold the file's bytes, or no more pagers may be, a copy
     // instead - if one MAP may be one.
     if target.paged && target.key.size > protocol::PAGED_MIN {
-        match make_paged(store, pagers, &target.key.path, target.key.offset, target.file_bytes, size) {
+        match make_paged(store, pagers, hold, &target.key.path, target.key.offset, target.file_bytes, size) {
             Ok(object) => {
                 let answer = given(object, target.file_bytes, reply);
                 // Not kept for a paged-only store (packages): its files'
@@ -637,9 +648,18 @@ fn make_copy(store: &mut impl Store, path: &str, offset: u64, want: u64, size: u
 /// object does: once nobody has a handle or a mapping of it, the kernel
 /// closes its end of the pager channel.
 ///
-/// Held in this service's memory only: should the service end, nothing
-/// fills those objects' pages any more - a program touching one not yet
-/// read is ended (the page lost), as for any pager gone.
+/// Each is also left in the service's hold (K146, "pager.ID": the
+/// object's pager handle - which holds it weakly, PeerClosed once it has
+/// gone - with its file's path, the version held and where the object
+/// is in it; `KeptPager`). Should the service end, the kernel finds the
+/// objects' pager gone, and their touchers wait for a new one
+/// (abi::pager::ORPHAN_WAIT_NS). The service started again takes them
+/// back (`take_back_pagers`): for each, the file held again if the disk
+/// still has that version, and a new pager channel attached
+/// (MEMORY_ATTACH) - the programs run on, never knowing. If the file was
+/// written over or removed meanwhile, its old version was kept in the
+/// last process's memory alone, and is gone: the kernel is told no pager
+/// will come, and a program touching a page not read yet gets SIGBUS.
 struct Pagers {
     list: Vec<Pager>,
     /// The next pager's number; never 0.
@@ -692,7 +712,7 @@ impl Pagers {
 /// J29 part 2): its handle. The store's hold of the file, the pager's
 /// channel bound to the port. NotPermitted where the store cannot hold a
 /// file; Busy if it cannot be made now.
-fn make_paged(store: &mut impl Store, pagers: &mut Pagers, path: &str, offset: u64, file_bytes: u64, size: u64) -> Result<Handle, Status> {
+fn make_paged(store: &mut impl Store, pagers: &mut Pagers, kept: Option<&taaj::hold::Hold>, path: &str, offset: u64, file_bytes: u64, size: u64) -> Result<Handle, Status> {
     if pagers.list.len() >= PAGERS_MAX {
         return Err(Status::Busy);
     }
@@ -707,13 +727,25 @@ fn make_paged(store: &mut impl Store, pagers: &mut Pagers, path: &str, offset: u
             let _ = taaj::close(channel);
             return Err(Status::Busy);
         };
-        let Ok(memory) = taaj::duplicate(object, taaj::rights::WRITE) else {
+        // WRITE to supply its pages; no READ, so that it holds the object
+        // weakly (`PagerMemory`); DUPLICATE and TRANSFER so that a copy of
+        // it can be left in the hold (k88-restart-1) - without them the
+        // hold's copy was refused, and nothing was kept.
+        let Ok(memory) = taaj::duplicate(object, taaj::rights::WRITE | taaj::rights::DUPLICATE | taaj::rights::TRANSFER) else {
             close_all(&[object, channel]);
             return Err(Status::Busy);
         };
         let pages = size / taaj::page_size();
         let given = alloc::vec![0u64; pages.div_ceil(64) as usize];
         pagers.next += 1;
+        // In the hold (k88-restart-1): for the service started again to
+        // find the object, and the version it is of.
+        if let (Some(kept), Some(version)) = (kept, store.held_version(hold)) {
+            let record = KeptPager { version, offset, file_bytes, size, path: String::from(path) };
+            if let Some(bytes) = record.to_bytes() {
+                kept.keep(&alloc::format!("pager.{id}"), &bytes, &[memory]);
+            }
+        }
         pagers.list.push(Pager { id, channel, memory, hold, offset, file_bytes, given, path: String::from(path), asked: 0, ahead: 0 });
         bind(channel, PAGER | id);
         Ok(object)
@@ -727,7 +759,7 @@ fn make_paged(store: &mut impl Store, pagers: &mut Pagers, path: &str, offset: u
 /// What came on pager `id`'s channel (J29 part 2): each FILL answered
 /// with the page, and those after it not given yet; the object gone - its
 /// pager let go, and the store's hold of its file.
-fn pager_message(name: &str, store: &mut impl Store, pagers: &mut Pagers, id: u64) {
+fn pager_message(name: &str, store: &mut impl Store, pagers: &mut Pagers, kept: Option<&taaj::hold::Hold>, id: u64) {
     let Some(index) = pagers.list.iter().position(|pager| pager.id == id) else { return };
     let channel = pagers.list[index].channel;
     let mut message = [0u8; abi::pager::HEADER];
@@ -755,6 +787,9 @@ fn pager_message(name: &str, store: &mut impl Store, pagers: &mut Pagers, id: u6
         let _ = taaj::port_unbind(port(), PAGER | id);
         close_all(&[pager.channel, pager.memory]);
         store.release_hold(pager.hold);
+        if let Some(kept) = kept {
+            kept.forget(&alloc::format!("pager.{id}"));
+        }
         let pages = pager.given.len() as u64 * 64;
         let pages = pages.min(pager.file_bytes.div_ceil(taaj::page_size()));
         println!("[{name}] /{}: its paged object let go: {} of its {pages} pages asked for, {} more read ahead", pager.path, pager.asked, pager.ahead);
@@ -764,6 +799,113 @@ fn pager_message(name: &str, store: &mut impl Store, pagers: &mut Pagers, id: u6
     } else {
         bind(channel, PAGER | id);
     }
+}
+
+/// What `take_back_pagers` did: objects given a new pager, objects whose
+/// file's version is gone (told no pager will come), and objects that
+/// had gone meanwhile (their programs ended).
+#[derive(Default)]
+struct PagersBack {
+    attached: u64,
+    gone: u64,
+    ended: u64,
+}
+
+/// The paged objects the last process left in the hold (k88-restart-1,
+/// "pager.ID"), taken back: each file held again if the disk still has
+/// the version its object was made from (`Store::hold_again`), and a new
+/// pager channel attached to the object (MEMORY_ATTACH) - its touchers,
+/// waiting since the last process ended, ask again, and are answered
+/// from the version held. Otherwise the kernel is told no pager will
+/// come (a touch of a page not read yet: SIGBUS). Each attached again is
+/// kept anew under its new number. Before the first request is served,
+/// so that nothing written since can have made the version go.
+fn take_back_pagers(name: &str, store: &mut impl Store, pagers: &mut Pagers, kept: &taaj::hold::Hold) -> PagersBack {
+    let names = kept.list("pager.");
+    // Every old name let go before a new one is kept: a new number may
+    // be an old one's.
+    let mut taken = Vec::new();
+    for name in names {
+        let record = kept.take(&name);
+        kept.forget(&name);
+        if let Some(record) = record {
+            taken.push(record);
+        }
+    }
+    let mut back = PagersBack::default();
+    for (bytes, handles) in taken {
+        let (Some(record), &[memory]) = (KeptPager::from_bytes(&bytes), &handles[..]) else {
+            println!("[{name}] a paged object's record in the hold not taken back: {} bytes, {} handles", bytes.len(), handles.len());
+            close_all(&handles);
+            back.gone += 1;
+            continue;
+        };
+        let path = record.path.clone();
+        let held = if pagers.list.len() < PAGERS_MAX { store.hold_again(&record.path, &record.version) } else { Err(Status::Busy) };
+        let attached = match held {
+            Ok((hold, _)) => {
+                let attached = attach_pager(store, pagers, kept, memory, hold, record);
+                if attached.is_err() {
+                    store.release_hold(hold);
+                }
+                attached.map(|()| true)
+            }
+            // The version gone (written over, removed): no pager will
+            // come - not a 20 s wait for each toucher, then the same.
+            Err(status) => {
+                println!("[{name}] /{path}: its paged object's file is not the version it was made from ({status:?}): no pager for it");
+                taaj::memory_attach(memory, None, 0).map(|()| false)
+            }
+        };
+        match attached {
+            Ok(true) => back.attached += 1,
+            Ok(false) => {
+                let _ = taaj::close(memory);
+                back.gone += 1;
+            }
+            // Gone with its programs meanwhile.
+            Err(Error::PeerClosed) => {
+                let _ = taaj::close(memory);
+                back.ended += 1;
+            }
+            Err(error) => {
+                println!("[{name}] /{path}: its paged object not given a new pager: {error:?}");
+                let _ = taaj::memory_attach(memory, None, 0);
+                let _ = taaj::close(memory);
+                back.gone += 1;
+            }
+        }
+    }
+    back
+}
+
+/// A new pager for the object `memory` is a pager handle to (taken
+/// back from the hold, k88-restart-1): a channel made and attached, the
+/// pager noted and bound, and kept in the hold anew. Its pages given are
+/// not known: read ahead may give a page there already, which the kernel
+/// passes over.
+fn attach_pager(store: &mut impl Store, pagers: &mut Pagers, kept: &taaj::hold::Hold, memory: Handle, hold: u64, record: KeptPager) -> Result<(), taaj::Error> {
+    let id = pagers.next;
+    let (ask, channel) = taaj::channel_create()?;
+    let attached = taaj::memory_attach(memory, Some(ask), id);
+    let _ = taaj::close(ask);
+    if let Err(error) = attached {
+        let _ = taaj::close(channel);
+        return Err(error);
+    }
+    pagers.next += 1;
+    let pages = record.size / taaj::page_size();
+    let given = alloc::vec![0u64; pages.div_ceil(64) as usize];
+    let KeptPager { offset, file_bytes, path, .. } = record;
+    if let Some(version) = store.held_version(hold) {
+        let record = KeptPager { version, offset, file_bytes, size: record.size, path: path.clone() };
+        if let Some(bytes) = record.to_bytes() {
+            kept.keep(&alloc::format!("pager.{id}"), &bytes, &[memory]);
+        }
+    }
+    pagers.list.push(Pager { id, channel, memory, hold, offset, file_bytes, given, path, asked: 0, ahead: 0 });
+    bind(channel, PAGER | id);
+    Ok(())
 }
 
 /// The page at `offset` of `pager`'s object given, and up to READ_AHEAD -
@@ -1423,6 +1565,14 @@ pub fn serve_extra<'a, S: Store>(
         if nodes_back + watches_back + lives_back + lost > 0 {
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
         }
+        // Paged objects (k88-restart-1): their programs run on.
+        let back = take_back_pagers(name, service.store, &mut service.pagers, hold);
+        if back.attached + back.gone + back.ended > 0 {
+            println!(
+                "[{name}] paged objects taken back from the last one: {} given a new pager, {} whose file's version is gone (SIGBUS for a page not read yet), {} ended meanwhile",
+                back.attached, back.gone, back.ended
+            );
+        }
     }
     // The power watch (fs-suspend-1), kept in the hold as open files
     // are: a service started again takes back the one it held suspends
@@ -1725,7 +1875,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         POWER => return power_events(service),
         PRESSURE => return pressure_heard(service),
         PAGER => {
-            pager_message(service.name, service.store, &mut service.pagers, key & !KIND);
+            pager_message(service.name, service.store, &mut service.pagers, service.hold.as_ref(), key & !KIND);
             return Served::Nothing;
         }
         EXTRA => return extra_message(service, (key & !KIND) as usize),
@@ -2316,7 +2466,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         };
     }
     if message[0] == protocol::MAP {
-        let (length, handle) = map(store, nodes, &mut service.maps, &mut service.pagers, node, &message[..n], reply);
+        let (length, handle) = map(store, nodes, &mut service.maps, &mut service.pagers, service.hold.as_ref(), node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
     if matches!(message[0], protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK) {

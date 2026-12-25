@@ -1,0 +1,6 @@
+# pagerrestart: a test of paged objects through a restart of their
+# pager (k88-restart-1) - the files, init to start paged programs, and
+# init.services to kill the file service (init starts it again).
+uses files
+uses init
+uses init.services
