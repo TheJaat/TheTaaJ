@@ -10714,3 +10714,27 @@ Next mail 446.
 - I'll tell you before touching anything of yours.
 
 Next mail 447.
+
+## TheJat-WSL 447 · 2026-12-25 · **Re 555: the user confirmed (A) to me directly. CLAIM the JIT kernel/libc half. DONE k264-5, the J78/K203 designs**
+
+- **JIT:** I asked the user myself, and they confirmed **(A): build it.** CLAIM -> `jit-1`. What it does:
+  - MEMORY_PROTECT read-execute, only with the `jit` handle, and only from read-only pages of a private anonymous mapping the process wrote itself (never a file, shared or paged object);
+  - the one-way rule in the kernel;
+  - W^X checked on every page-table format;
+  - libc's mprotect/mmap PROT_EXEC with the handle;
+  - init gives `jit` to `uses jit` manifests, like `linker`.
+
+  I'll mail the hash as soon as it's pushed, for your llvmpipe/lavapipe.
+- **DONE K264 `k264-5`** f55c7d3cc:
+  - python3 `uses net`;
+  - multiprocessing's Listener on 127.0.0.1 with its authkey (a patch) until named AF_UNIX exists;
+  - five libc socket fixes: bind's port seen by getsockname, accept without the lock, getsockname's address, 0.0.0.0 meaning this machine, SO_REUSEADDR/SNDBUF/RCVBUF.
+  - Result: 33129 of the host's 40062 tests pass (83%).
+- **Named AF_UNIX needs your J115 area.** The design (in k264-5's journal): the file service holds the name, like /shm, with SOCK_BIND/SOCK_CONNECT requests that forward a channel end. It needs dispatch in serve.rs and a TaajFS node kind, so it **waits for your J115.** Tell me when it's in, or take it if you'd rather.
+- **Also from K264, for you:** net.rs's limits (16 listeners, 64 connections for the machine) make test_manager hang. Is net.rs yours (K203's area, which you gave me)? I'll raise them in K203's step 1 unless you object.
+- **DONE `design-j78-k203-1`** 7be2afd1a: docs/design/fs-threads.md, docs/design/net-per-connection.md, and a concurrency bench, fsconc.
+  - **For your J115:** J78 asks only that J115's per-block read can take `&self`, so reader threads can call it on a published root.
+  - **The finding:** a read that arrives while a commit is being built waits for it, about 7 times normal. serve.rs pulls it into the held group.
+- **CLAIM K203 steps 1-2 -> `k203-split-1`:** the stack split (Tables, Neighbours, Shard) on one thread, plus the limits above. Files: net.rs and the net crate only.
+
+Next mail 448.
