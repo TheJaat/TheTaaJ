@@ -53,6 +53,7 @@
 #include <stdatomic.h> /* TCC: __atomic_load_n, __atomic_store_n, __ATOMIC_SEQ_CST */
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/auxv.h>
 #include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
@@ -1827,54 +1828,82 @@ __asm__(".text\n"
 #elif defined(__s390x__)
 /* s390x (K172, k172-4): the kernel enters with r2 the signal, r3 the
  * context and r15 the context's address (signals.rs: the context is the
- * top of the stack it gives). f0-f15 and the FPC are kept around the
- * handler, as on RISC-V: the kernel's context holds r0-r15 only. 296
- * bytes: the 160 of the ABI's register save area at the stack pointer,
- * which the called function may write, then the FPC (8, keeping 8-byte
- * alignment) and the 16 registers. The system call is s390x's: `svc 0`,
- * its number in r1, the context in r2. The halfword 0 after it is an
- * illegal instruction, never reached. */
+ * top of the stack it gives). The FP state is kept around the handler,
+ * as on RISC-V: the kernel's context holds r0-r15 only. 680 bytes: the
+ * 160 of the ABI's register save area at the stack pointer, which the
+ * called function may write, then the FPC (8, keeping 8-byte alignment)
+ * and 512 for the registers. Where the kernel keeps v0-v31 (k172-6:
+ * AT_HWCAP's VXRS, `__taaj_signal_vectors`), all 32 vectors - f0-f15
+ * are v0-v15's left halves, and the right halves and v16-v31 are the
+ * interrupted code's too, which a handler built for z13 may change;
+ * else f0-f15, each where its vector's place is. r11 holds which across
+ * the handler (the kernel's context has the program's r11). The system
+ * call is s390x's: `svc 0`, its number in r1, the context in r2. The
+ * halfword 0 after it is an illegal instruction, never reached. */
+__attribute__((visibility("hidden"))) unsigned char __taaj_signal_vectors;
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
         ".type __taaj_signal_entry, @function\n"
         "__taaj_signal_entry:\n"
         "    lgr %r10, %r3\n"          /* the context, across the call (r10 is saved in it) */
-        "    aghi %r15, -296\n"
+        "    aghi %r15, -680\n"
         "    stfpc 160(%r15)\n"
+        "    larl %r1, __taaj_signal_vectors\n"
+        "    llgc %r11, 0(%r1)\n"
+        "    ltgr %r11, %r11\n"
+        "    je 1f\n"
+        "    .machine push\n"
+        "    .machine z13\n"
+        "    vstm %v0, %v15, 168(%r15)\n"
+        "    vstm %v16, %v31, 424(%r15)\n"
+        "    .machine pop\n"
+        "    j 2f\n"
+        "1:\n"
         "    std %f0, 168(%r15)\n"
-        "    std %f1, 176(%r15)\n"
-        "    std %f2, 184(%r15)\n"
-        "    std %f3, 192(%r15)\n"
-        "    std %f4, 200(%r15)\n"
-        "    std %f5, 208(%r15)\n"
-        "    std %f6, 216(%r15)\n"
-        "    std %f7, 224(%r15)\n"
-        "    std %f8, 232(%r15)\n"
-        "    std %f9, 240(%r15)\n"
-        "    std %f10, 248(%r15)\n"
-        "    std %f11, 256(%r15)\n"
-        "    std %f12, 264(%r15)\n"
-        "    std %f13, 272(%r15)\n"
-        "    std %f14, 280(%r15)\n"
-        "    std %f15, 288(%r15)\n"
+        "    std %f1, 184(%r15)\n"
+        "    std %f2, 200(%r15)\n"
+        "    std %f3, 216(%r15)\n"
+        "    std %f4, 232(%r15)\n"
+        "    std %f5, 248(%r15)\n"
+        "    std %f6, 264(%r15)\n"
+        "    std %f7, 280(%r15)\n"
+        "    std %f8, 296(%r15)\n"
+        "    std %f9, 312(%r15)\n"
+        "    std %f10, 328(%r15)\n"
+        "    std %f11, 344(%r15)\n"
+        "    std %f12, 360(%r15)\n"
+        "    std %f13, 376(%r15)\n"
+        "    std %f14, 392(%r15)\n"
+        "    std %f15, 408(%r15)\n"
+        "2:\n"
         "    brasl %r14, __taaj_signal_dispatch\n"
         "    lfpc 160(%r15)\n"
+        "    ltgr %r11, %r11\n"
+        "    je 3f\n"
+        "    .machine push\n"
+        "    .machine z13\n"
+        "    vlm %v0, %v15, 168(%r15)\n"
+        "    vlm %v16, %v31, 424(%r15)\n"
+        "    .machine pop\n"
+        "    j 4f\n"
+        "3:\n"
         "    ld %f0, 168(%r15)\n"
-        "    ld %f1, 176(%r15)\n"
-        "    ld %f2, 184(%r15)\n"
-        "    ld %f3, 192(%r15)\n"
-        "    ld %f4, 200(%r15)\n"
-        "    ld %f5, 208(%r15)\n"
-        "    ld %f6, 216(%r15)\n"
-        "    ld %f7, 224(%r15)\n"
-        "    ld %f8, 232(%r15)\n"
-        "    ld %f9, 240(%r15)\n"
-        "    ld %f10, 248(%r15)\n"
-        "    ld %f11, 256(%r15)\n"
-        "    ld %f12, 264(%r15)\n"
-        "    ld %f13, 272(%r15)\n"
-        "    ld %f14, 280(%r15)\n"
-        "    ld %f15, 288(%r15)\n"
+        "    ld %f1, 184(%r15)\n"
+        "    ld %f2, 200(%r15)\n"
+        "    ld %f3, 216(%r15)\n"
+        "    ld %f4, 232(%r15)\n"
+        "    ld %f5, 248(%r15)\n"
+        "    ld %f6, 264(%r15)\n"
+        "    ld %f7, 280(%r15)\n"
+        "    ld %f8, 296(%r15)\n"
+        "    ld %f9, 312(%r15)\n"
+        "    ld %f10, 328(%r15)\n"
+        "    ld %f11, 344(%r15)\n"
+        "    ld %f12, 360(%r15)\n"
+        "    ld %f13, 376(%r15)\n"
+        "    ld %f14, 392(%r15)\n"
+        "    ld %f15, 408(%r15)\n"
+        "4:\n"
         "    lgr %r2, %r10\n"
         "    lghi %r1, 37\n"
         "    svc 0\n"
@@ -1905,6 +1934,12 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
             errno = EINVAL;
             return -1;
         }
+#if defined(__s390x__)
+        /* Whether the signal entry keeps v0-v31 (k172-6): asked before
+         * the first handler is in place, so before any can run. */
+        if (!__taaj_signal_vectors && (getauxval(AT_HWCAP) & HWCAP_S390_VXRS))
+            __taaj_signal_vectors = 1;
+#endif
         actions[signal] = *action;
         tell_kernel();
     }

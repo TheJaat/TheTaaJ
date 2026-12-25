@@ -3859,11 +3859,18 @@ user-s390x: $(CRYPTO_C_DIR)/s390x/libtaaj_audited.a user-files-check
 # and RISC-V), put together into build/c-s390x/libc.a, and every C
 # program linked against it as AArch64's are (user.ld, a static PIE,
 # segments 64 KiB apart).
-C_S390X_BIN      = $(BUILD_DIR)/c-s390x
+# k172-6: S390X_MARCH=z13 builds the C half and the C programs for z13,
+# whose code may use the vector registers (the kernel keeps v0-v31 where
+# the machine has them; libc's signal entry too), in a directory of its
+# own; `make s390x-test S390X_MARCH=z13` then runs the init boot, clib
+# and its vector checks included, on that build. z10 by default: every
+# s390x has what it needs.
+S390X_MARCH     ?= z10
+C_S390X_BIN      = $(BUILD_DIR)/c-s390x$(if $(filter-out z10,$(S390X_MARCH)),-$(S390X_MARCH))
 LIBC_S390X_RUST  = $(LIBC_DIR)/target/s390x-cc/$(USER_S390X_TARGET)/release/libc.a
 LIBC_C_S390X     = $(LIBC_C_A64)
 C_S390X_PROGRAMS = $(C_A64_PROGRAMS)
-TAAJ_S390X_CFLAGS = --target=s390x-unknown-none-elf -march=z10 \
+TAAJ_S390X_CFLAGS = --target=s390x-unknown-none-elf -march=$(S390X_MARCH) \
                     -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
                     $(TAAJ_STACK_FLAGS) -fPIE \
                     -nostdlibinc -isystem $(LIBC_DIR)/include
