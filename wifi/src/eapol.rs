@@ -126,12 +126,18 @@ pub enum Kde<'a> {
     Gtk { id: u8, transmit: bool, key: &'a [u8] },
     /// BIP's group key (IGTK): ID, packet number and key.
     Igtk { id: u16, pn: [u8; 6], key: &'a [u8] },
+    /// Beacon protection's key (BIGTK, k218-wifi-3): ID, packet number and
+    /// key, laid out as the IGTK's.
+    Bigtk { id: u16, pn: [u8; 6], key: &'a [u8] },
     /// An element in the key data (the RSN element in message 3).
     Element(u8, &'a [u8]),
     Other(u8, &'a [u8]),
 }
 
 const OUI: [u8; 3] = [0x00, 0x0f, 0xac];
+/// The KDE data types of the IGTK and of the BIGTK (Table 12-10).
+const IGTK: u8 = 9;
+const BIGTK: u8 = 14;
 
 /// The KDEs and elements in (decrypted) key data. Padding - 0xDD then
 /// zeros - ends it.
@@ -162,11 +168,15 @@ pub fn kdes(data: &[u8]) -> Result<Vec<Kde<'_>>, Error> {
                 let key = rest.get(2..).filter(|key| matches!(key.len(), 16 | 32)).ok_or(Error::Malformed)?;
                 Kde::Gtk { id: flags & 0x03, transmit: flags & 0x04 != 0, key }
             }
-            9 => {
+            IGTK | BIGTK => {
                 let id = crate::u16_le(rest, 0)?;
                 let pn = take(rest, 2, 6)?.try_into().map_err(|_| Error::Truncated)?;
                 let key = rest.get(8..).filter(|key| matches!(key.len(), 16 | 32)).ok_or(Error::Malformed)?;
-                Kde::Igtk { id, pn, key }
+                if kind == IGTK {
+                    Kde::Igtk { id, pn, key }
+                } else {
+                    Kde::Bigtk { id, pn, key }
+                }
             }
             other => Kde::Other(other, rest),
         });
@@ -178,6 +188,27 @@ pub fn kdes(data: &[u8]) -> Result<Vec<Kde<'_>>, Error> {
 pub fn gtk_kde(id: u8, key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(key.len() + 8);
     out.extend_from_slice(&[0xdd, (key.len() + 6) as u8, 0x00, 0x0f, 0xac, 1, (id & 3) | 0x04, 0]);
+    out.extend_from_slice(key);
+    out
+}
+
+/// An IGTK KDE (12.7.2, Figure 12-38): its key ID, the IPN its sender
+/// last used, and the key (k218-wifi-2: the access point's messages 3
+/// and group messages to a station with management frame protection).
+pub fn igtk_kde(id: u16, ipn: u64, key: &[u8]) -> Vec<u8> {
+    management_kde(IGTK, id, ipn, key)
+}
+
+/// A BIGTK KDE (12.7.2, k218-wifi-3): the IGTK KDE's fields, data type 14.
+pub fn bigtk_kde(id: u16, ipn: u64, key: &[u8]) -> Vec<u8> {
+    management_kde(BIGTK, id, ipn, key)
+}
+
+fn management_kde(kind: u8, id: u16, ipn: u64, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(key.len() + 14);
+    out.extend_from_slice(&[0xdd, (key.len() + 12) as u8, 0x00, 0x0f, 0xac, kind]);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&ipn.to_le_bytes()[..6]);
     out.extend_from_slice(key);
     out
 }
@@ -255,6 +286,12 @@ mod tests {
         assert_eq!(found.len(), 2, "the padding ends it: {found:?}");
         let igtk = [&[0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 2, 3, 4, 5, 6][..], &[3; 16]].concat();
         assert_eq!(kdes(&igtk).unwrap(), [Kde::Igtk { id: 4, pn: [1, 2, 3, 4, 5, 6], key: &[3; 16] }]);
+        assert_eq!(igtk_kde(4, 0x0605_0403_0201, &[3; 16]), igtk);
+        // The BIGTK's (k218-wifi-3): the same fields, data type 14; a
+        // 32-byte key (the 256-bit ciphers) too.
+        let bigtk = [&[0xdd, 44, 0x00, 0x0f, 0xac, 14, 6, 0, 9, 0, 0, 0, 0, 0][..], &[5; 32]].concat();
+        assert_eq!(kdes(&bigtk).unwrap(), [Kde::Bigtk { id: 6, pn: [9, 0, 0, 0, 0, 0], key: &[5; 32] }]);
+        assert_eq!(bigtk_kde(6, 9, &[5; 32]), bigtk);
         // An IGTK of no key, a GTK of 3 bytes: malformed.
         assert_eq!(kdes(&[0xdd, 12, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 2, 3, 4, 5, 6]), Err(Error::Malformed));
         assert_eq!(kdes(&[0xdd, 9, 0x00, 0x0f, 0xac, 1, 0, 0, 1, 2, 3]), Err(Error::Malformed));

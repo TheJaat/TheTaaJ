@@ -33,10 +33,12 @@ pub fn parse_header(bytes: &[u8]) -> Result<(u64, u8), Error> {
     Ok((pn, h[3] >> 6))
 }
 
-/// The nonce: the priority (the TID), address 2, the PN high byte first.
+/// The nonce: its flags - the priority (the TID), and bit 4 for a
+/// management frame (802.11w, k218-wifi-2) - address 2, the PN high
+/// byte first.
 fn nonce(header: &Header, pn: u64) -> [u8; 13] {
     let mut nonce = [0u8; 13];
-    nonce[0] = header.tid();
+    nonce[0] = header.tid() | if header.control.kind() == Kind::Management { 0x10 } else { 0 };
     nonce[1..7].copy_from_slice(&header.addr2);
     nonce[7..].copy_from_slice(&pn.to_be_bytes()[2..]);
     nonce
@@ -73,6 +75,18 @@ fn aad(header: &Header) -> Vec<u8> {
     out
 }
 
+/// Whether CCMP takes this frame: a data frame, or a unicast robust
+/// management frame - a Deauthentication, Disassociation or robust
+/// Action frame to one station, once management frame protection was
+/// agreed (802.11w, k218-wifi-2). Group-addressed ones are BIP's.
+fn sealable(header: &Header, body: &[u8]) -> bool {
+    match header.control.kind() {
+        Kind::Data => true,
+        Kind::Management => header.addr1[0] & 1 == 0 && crate::bip::robust(header.control.subtype(), body),
+        _ => false,
+    }
+}
+
 /// A CCMP key (the TK, or a GTK) for sending: it numbers each frame.
 pub struct Sender {
     aes: Aes,
@@ -91,7 +105,7 @@ impl Sender {
     /// `Replay` once the PN would wrap: the key must be replaced first.
     pub fn seal(&mut self, frame: &[u8]) -> Result<Vec<u8>, Error> {
         let mut header = Header::parse(frame)?;
-        if header.control.kind() != Kind::Data {
+        if !sealable(&header, &frame[header.length..]) {
             return Err(Error::Unsupported);
         }
         if self.next > PN_MAX {
@@ -113,21 +127,27 @@ impl Sender {
 
 /// A CCMP key for receiving: it checks each frame's PN is past the last
 /// one of its traffic identifier (16 TIDs, and one more for frames
-/// without QoS - the standard's per-TID replay counters).
+/// without QoS - the standard's per-TID replay counters), and robust
+/// management frames against one of their own (12.5.3.4.4, k218-wifi-2).
 pub struct Receiver {
     aes: Aes,
-    last: [Option<u64>; 17],
+    last: [Option<u64>; SLOTS],
 }
+
+/// The replay counters: 16 TIDs, data without QoS, management frames.
+const SLOTS: usize = 18;
+const SLOT_PLAIN: usize = 16;
+const SLOT_MANAGEMENT: usize = 17;
 
 impl Receiver {
     pub fn new(key: &[u8; 16]) -> Receiver {
-        Receiver { aes: Aes::new(key).expect("a 16-byte key"), last: [None; 17] }
+        Receiver { aes: Aes::new(key).expect("a 16-byte key"), last: [None; SLOTS] }
     }
 
     /// The packet numbers already seen start at `pn` (a group key's RSC
     /// from the handshake): frames numbered at or below it are replays.
     pub fn with_start(key: &[u8; 16], pn: u64) -> Receiver {
-        Receiver { aes: Aes::new(key).expect("a 16-byte key"), last: [Some(pn); 17] }
+        Receiver { aes: Aes::new(key).expect("a 16-byte key"), last: [Some(pn); SLOTS] }
     }
 
     /// Checks and decrypts a protected frame: the plain frame (header
@@ -136,18 +156,28 @@ impl Receiver {
     /// replay counter.
     pub fn open(&mut self, frame: &[u8]) -> Result<(Vec<u8>, Mac), Error> {
         let mut header = Header::parse(frame)?;
-        if header.control.kind() != Kind::Data || !header.control.has(flag::PROTECTED) {
+        let management = header.control.kind() == Kind::Management;
+        if !(header.control.kind() == Kind::Data || management && header.addr1[0] & 1 == 0) || !header.control.has(flag::PROTECTED) {
             return Err(Error::Unsupported);
         }
         let (pn, _key_id) = parse_header(&frame[header.length..])?;
         let body_at = header.length + HEADER;
         let mic_at = frame.len().checked_sub(MIC).filter(|&at| at >= body_at).ok_or(Error::Truncated)?;
-        let slot = if header.qos.is_some() { header.tid() as usize } else { 16 };
+        let slot = match (management, header.qos) {
+            (true, _) => SLOT_MANAGEMENT,
+            (false, Some(_)) => header.tid() as usize,
+            (false, None) => SLOT_PLAIN,
+        };
         if self.last[slot].is_some_and(|last| pn <= last) {
             return Err(Error::Replay);
         }
         let mut body = frame[body_at..mic_at].to_vec();
         crypto::ccm::open(&self.aes, &nonce(&header, pn), &aad(&header), &mut body, &frame[mic_at..]).map_err(|_| Error::Mic)?;
+        // A management frame CCMP does not cover (a beacon, an
+        // authentication) is not taken, even sealed.
+        if management && !crate::bip::robust(header.control.subtype(), &body) {
+            return Err(Error::Unsupported);
+        }
         self.last[slot] = Some(pn);
         header.control.0[1] &= !flag::PROTECTED;
         let mut out = header.to_bytes();
@@ -183,6 +213,44 @@ mod tests {
         assert_eq!(plain, [&plain_header[..], &body].concat());
         assert_eq!(from, header.addr2);
         assert_eq!(parse_header(&expected[24..]), Ok((0xb503_9776_e70c, 0)));
+    }
+
+    #[test]
+    fn unicast_robust_management_frames_under_the_pairwise_key() {
+        // A deauthentication to one station, sealed as 802.11w asks: the
+        // nonce's management bit set, the header unmasked but for Retry,
+        // Power Management and More Data, its own replay counter. The
+        // frame as Python's `cryptography` (AESCCM) seals it (k218-wifi-2).
+        let tk: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let deauth = [&crate::frame::Header::management(crate::frame::subtype::DEAUTH, [2, 0, 0, 0, 0, 9], [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 1], 5).to_bytes()[..], &7u16.to_le_bytes()].concat();
+        let sealed = Sender::new(&tk, 0).seal(&deauth).unwrap();
+        assert_eq!(sealed, hex("c040 0000 020000000009 020000000001 020000000001 5000 0100002000000000 a9b2 e7146448ea456b8a"));
+        let mut receiver = Receiver::new(&tk);
+        assert_eq!(receiver.open(&sealed).unwrap(), (deauth.clone(), [2, 0, 0, 0, 0, 1]));
+        assert_eq!(receiver.open(&sealed).err(), Some(Error::Replay));
+        // Its counter is its own: data numbered lower still comes in.
+        let mut sender = Sender::new(&tk, 0);
+        let data = sender.seal(&frame(None)).unwrap();
+        assert!(receiver.open(&data).is_ok());
+        // The nonce differs from a data frame's of the same PN: the same
+        // keystream is never used for both.
+        let mut as_data = sealed.clone();
+        as_data[0] = 0x08;
+        assert!(Receiver::new(&tk).open(&as_data).is_err());
+        // Not robust (a beacon, authentication, a Public action), or
+        // group-addressed (BIP's): not CCMP's.
+        let mut sender = Sender::new(&tk, 0);
+        let auth = crate::frame::open_auth_request([2, 0, 0, 0, 0, 9], [2, 0, 0, 0, 0, 1], 1);
+        assert_eq!(sender.seal(&auth).err(), Some(Error::Unsupported));
+        let public = [&crate::frame::Header::management(crate::bip::ACTION, [2, 0, 0, 0, 0, 9], [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 1], 5).to_bytes()[..], &[4, 0]].concat();
+        assert_eq!(sender.seal(&public).err(), Some(Error::Unsupported));
+        let broadcast = [&crate::frame::Header::management(crate::frame::subtype::DEAUTH, [0xff; 6], [2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 1], 5).to_bytes()[..], &[7, 0]].concat();
+        assert_eq!(sender.seal(&broadcast).err(), Some(Error::Unsupported));
+        // An authentication frame sealed by someone with the key (its
+        // header made to look protected) is opened but not taken.
+        let mut forged = sealed.clone();
+        forged[0] = 0xb0;
+        assert!(Receiver::new(&tk).open(&forged).is_err());
     }
 
     fn frame(tid: Option<u8>) -> Vec<u8> {

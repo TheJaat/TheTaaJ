@@ -254,6 +254,19 @@ fn the_files_init_is_built_with_are_right() {
             assert_eq!(read.uses, vec!["files", "keyring.bluetooth"], "btd's names");
             assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
         }
+        // keyring.wifi (k218-wifi-1): wlan's alone, the same way - the
+        // kept networks' sealing key - and its receiving end keyd's.
+        assert!(*name == "wlan" || !read.uses.contains(&"keyring.wifi"), "{name} uses keyring.wifi: only wlan may");
+        assert!(
+            read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.wifi") || (*name == "keyd" && grant.handle == "keyring.wifi.in")),
+            "{name} is granted a keyring.wifi handle: only keyd, its receiving end"
+        );
+        if *name == "wlan" {
+            assert_eq!(read.uses, vec!["files", "keyring.wifi"], "wlan's names");
+            assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "wlan is granted a keyring handle");
+            // Its names at handle 2, where wlan looks.
+            assert_eq!(read.grants.iter().position(|grant| grant.handle == "names"), Some(2), "wlan looks for its names at handle 2");
+        }
     }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
@@ -263,6 +276,9 @@ fn the_files_init_is_built_with_are_right() {
     // keyring.kernels (j102-reseal-1), its 9th (startup handle 8).
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.kernels"), "keyd does not serve keyring.kernels");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.kernels.in"), Some(8), "keyd looks for keyring.kernels at handle 8");
+    // And keyring.wifi, its 10th (startup handle 9, k218-wifi-1).
+    assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.wifi"), "keyd does not serve keyring.wifi");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.wifi.in"), Some(9), "keyd looks for keyring.wifi at handle 9");
     // btd serves bluetooth.audio (k219-a2dp-1), its headsets' sound card,
     // from its 8th grant (startup handle 7).
     let btd = names.iter().position(|name| name == "btd").expect("btd.service");

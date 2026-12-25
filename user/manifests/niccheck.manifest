@@ -1,3 +1,6 @@
 # niccheck: the check of the network card's driver: the one program
-# given the card itself.
+# given the card itself - and wlan's, nic.wlan, for `niccheck stall
+# nic.wlan` (k218-wifi-2: init's watchdog watching wlan). Given only
+# where the shell holds it, as every name in a manifest.
 uses nic
+uses nic.wlan

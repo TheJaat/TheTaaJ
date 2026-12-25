@@ -11,3 +11,14 @@ grant wlan.nic.in receive
 grant wlan.in receive
 serves nic.wlan wlan.nic.out send
 serves wlan wlan.out send
+# The networks kept across boots (k218-wifi-1): its names (handle 2) -
+# the files, for /var/wifi/networks, and keyd's narrow keyring.wifi,
+# whose one key, wifi.networks, seals the table. Never keyring.admin.
+grant names send
+uses files keyring.wifi
+# Init's watchdog (k218-wifi-2), as for the wired cards': the card
+# protocol's INFO on nic.wlan, answered each turn of wlan's loop. A wlan
+# stuck (its loop, the keeper's lock) is stopped and started again - the
+# networks kept are read back and joined.
+watch wlan.nic.out nic-info 200
+priority watched

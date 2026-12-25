@@ -113,7 +113,8 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 4 (k182-3): the system ring's copy sealed to the TPM.
     // Version 10 (bt-keyring-1): keyring.bluetooth, no request new.
     // Version 11 (j102-reseal-1): keyring.kernels and TpmNext.
-    assert_eq!(VERSION, 11);
+    // Version 12 (k218-wifi-1): keyring.wifi, no request new.
+    assert_eq!(VERSION, 12);
     assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
     assert_eq!((TpmSeal::OP, TpmForget::OP, TpmUnlock::OP, TpmSeal::HANDLES, TpmForget::HANDLES, TpmUnlock::HANDLES), (28, 29, 30, 1, 1, 1));
     assert_eq!(Request::decode(&[30]), Some(Request::TpmUnlock(TpmUnlock)));

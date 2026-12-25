@@ -34,12 +34,17 @@ grant keyring.bluetooth.in receive
 # handle 8. TpmNext alone, no key reached - for `kernels try`, which puts
 # the kernel in place and holds no other keyring channel.
 grant keyring.kernels.in receive
+# wlan's Wi-Fi networks across boots (k218-wifi-1, K218): handle 9. The
+# same for a kept sealing key named wifi.* - for wlan, whose table of
+# networks and passphrases it seals; wlan holds no other key.
+grant keyring.wifi.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
 serves keyring.host keyring.host.out send
 serves keyring.bluetooth keyring.bluetooth.out send
 serves keyring.kernels keyring.kernels.out send
+serves keyring.wifi keyring.wifi.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.
