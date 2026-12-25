@@ -118,6 +118,11 @@ The first design's (1-3), then the rework's own (4, 5).
 
 **Reviewed:** the rework's diff read as a reviewer before each commit - the kernel's take (mark cleared and page Evicting under one lock before any take-out; the copy only after every mapping's entry is gone and its CPUs told; a failed copy re-marks), the upgrade path (tables lock held from the touch to the new entry, so a take waits for it), `pager_of` on every MEMORY_SUPPLY path including a lose, the DROP's count kept with the STORE's; the service's merge (a byte written only where a taken page differs from the file now), the order of write-back and `written` around every request and stream, `follow` before every lookup, the orphan object on a failed client copy, libc's hold closed after the unmap on every path. Found: the survived mutant (bug 4), the take answer's sign bit (bug 5), and two clib checks of my own that would have been weak (a descriptor count by "the next number", a dup2 from descriptor 0 a child may not have) - rewritten before any boot.
 
+**Boots of the rework, each passed** (kernel 61b3344e; x86_64 under KVM, AArch64 under TCG), one at a time:
+- boot64-test (smp64-test first, 20 CPUs): "library: 762 checks, all passed" (the 6 skipped are long double's, as before), with `shared_mappings_reviewed`; the file service's let-go lines: "/clibshared: ... 67 of its 16384 pages read", "/clibsaved: ... 1 of its 1" and the replaced file's under "/.taaj-removed/0: ... 1 of its 1" (the old file's object followed it there), "/clibappended", "/clibtwo" twice (two objects, 1 of 1 and 2 of 4), "/clibheld".
+- paged64-test and aarch64-paged-test: mmappaged's "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; "/mapped.big: its shared object let go: 256 of its 1543 pages read" (AArch64).
+- fsbench64-test, dynpaged64-test, swap64-test (160 MiB written and read back), quickboot64-test (1.569 s to the shell), aarch64-test ("all passed"; its KERNEL STACK OVERFLOW lines are its fault boots').
+
 **Boots of the first design, each passed** (x86_64 under KVM, AArch64 under TCG):
 - boot64-test (with smp64-test before it): clib's `shared_mappings`, "library: 744 checks, all passed"; the file service's "/clibshared: its shared object let go: 67 of its 16384 pages read" (the 64 MiB object) and "2 of its 2 pages read" (the last child's).
 - paged64-test and aarch64-paged-test, with mmappaged's shared part: "16 pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong"; 256 of 1544 (1543 on AArch64) pages read.
@@ -128,5 +133,7 @@ The first design's (1-3), then the rework's own (4, 5).
 1. `with programs clib`: "library: N checks, all passed" and, from fs, "/clibshared: its shared object let go: (a few dozen) of its 16384 pages read".
 2. `with files mmappaged /bin/pagedprog`: two "0 wrong" lines.
 3. A program that cuts a file (ftruncate) under its own shared mapping of it: the mapping reads zeros past the new end, and the program goes on (clib does it).
+4. In an editor that saves by writing a new file and renaming it over the old one, with the file mapped shared by another program: the saved file has the editor's bytes, and the mapping keeps the old ones (clib's "atomic save").
+5. `echo more >> file` while a program has `file` mapped shared: the mapping shows the line once the file service has taken it in (before it serves anything else), and the file keeps it when the program writes through its mapping again.
 
-Automated: boot64-test (clib), paged64-test and aarch64-paged-test (mmappaged), the host tests in fileserver (`shared::tests`, `nodes`) and kernel64 (`memory::paged::in_place_tests`).
+Automated: boot64-test (clib), paged64-test and aarch64-paged-test (mmappaged), the host tests in fileserver (`shared::tests`, `nodes`), kernel64 (`memory::paged::dirty_tests`, `in_place_tests`, `cap`) and abi (`pager::take_tests`).
