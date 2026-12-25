@@ -25,7 +25,12 @@
 #                   own: below), and so must the window's pixels on the
 #                   screen (two pictures taken, glspin-check.py); g: it
 #                   turns, N frames timed (the frames a second: said,
-#                   not checked); Alt+F8, Left, Enter: the window
+#                   not checked), paced by the display's answers to its
+#                   frame requests (window-frames-1): none drawn over
+#                   unseen; Alt+F9 minimises it - its frames answered
+#                   throttled ("not seen"), Alt+Tab brings it back -
+#                   shown again; t: N more paced by the tick, as before
+#                   window-frames-1 (said, to compare); Alt+F8, Left, Enter: the window
 #                   manager's resize by keys - glspin draws at the new
 #                   size (a picture: the clear colour all round a box
 #                   of that size); Alt+F4: the close event - "[glspin]
@@ -111,6 +116,10 @@ else
 fi
 steps="$steps !screendump,$LOG.1.ppm !screendump,$LOG.1b.ppm"
 steps="$steps $(keys 'g') see~~:[glspin],$FRAMES,frames"
+# window-frames-1: minimised, its frame requests answered throttled;
+# back, shown again; then N frames paced by the tick, to compare.
+steps="$steps alt-f9 see~~:[glspin],not,seen alt-tab see~~:[glspin],seen,again"
+steps="$steps t see~~:[glspin],paced,by,the,tick:,$FRAMES,frames"
 steps="$steps alt-f8 left kp_enter next:[glspin],resized !screendump,$LOG.2.ppm !screendump,$LOG.2b.ppm"
 steps="$steps alt-f4 see~~:[glspin],closed"
 steps="$steps $(keys 'echo done') ret ~"
@@ -153,6 +162,14 @@ python3 -I "$ROOT/ports/mesa/glspin-check.py" "$LOG.1.ppm" 640x480 "$SCREEN_HASH
     || fail "the first frame on the screen: $(cat "$LOG.check")"
 cat "$LOG.check"
 said "\\[glspin\\] $FRAMES frames, 640x480: " "glspin did not turn $FRAMES frames"
+# Paced by the display's answers (window-frames-1): every frame waited
+# for the last to be shown, so none was drawn over unseen; at least one
+# was shown (how many a second is said, not checked).
+said "\\[glspin\\] $FRAMES frames, 640x480: .* \\([1-9][0-9]* shown, 0 discarded\\)" \
+    "glspin's frames were not all shown (paced by the display's answers, none should be discarded)"
+said '\[glspin\] not seen: the display answers its frames throttled' "minimised (Alt+F9), glspin's frames were not answered throttled"
+said '\[glspin\] seen again' "brought back (Alt+Tab), glspin's frames were not shown again"
+said "\\[glspin\\] paced by the tick: $FRAMES frames, 640x480: " "glspin did not turn $FRAMES frames paced by the tick"
 SIZE=$(grep -aoE '\[glspin\] resized [0-9]+x[0-9]+' "$LOG" | tail -n 1 | sed 's/.* //')
 [ -n "$SIZE" ] || fail "glspin was not resized (Alt+F8)"
 said "\\[display\\] window [0-9]+ resized to $SIZE" "the display did not take glspin's new pixels ($SIZE)"
@@ -164,5 +181,7 @@ said '\[glspin\] closed' "glspin did not close its window (Alt+F4)"
 said '"glspin" exited with code 0' "glspin did not exit with 0"
 said '\[shell\] line: "echo done"' "the shell did not get its keys back after glspin"
 glspin=$(grep -a "\\[glspin\\] $FRAMES frames" "$LOG" | head -1 | sed 's/.*\[glspin\] //' | tr -d '\r')
+ticked=$(grep -a "\\[glspin\\] paced by the tick: $FRAMES frames" "$LOG" | head -1 | sed 's/.*\[glspin\] //' | tr -d '\r')
 echo "GL in a window ($ARCH): glspin's first frame on the screen to the pixel (hash $SCREEN_HASH); $glspin"
+echo "  and $ticked"
 exit 0

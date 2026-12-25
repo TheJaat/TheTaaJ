@@ -186,6 +186,15 @@ Program to server: the file a save was given is written (`kept` 1), and the choo
 | 0 | (what it is) | u8 = 17 |
 | 1 | kept | u8 |
 
+## Frame (request 18)
+
+Program to server (window-frames-1): tell me when what this window has damaged so far is on the screen - answered by the event Shown with this `serial`, once: after the frame that composes it is drawn and flushed; with no damage waiting, at the display's next tick; a window minimised, or the screen off, at most one a second (throttled, never not at all). One waits a window: a second before the first is answered answers the first at once, discarded (its pixels were drawn over before they were shown). A display that does not know it ignores it - the program then paces itself.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+| 1 | serial | u32 |
+
 ## Open (a reply)
 
 Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
@@ -440,4 +449,16 @@ Server to program: kind 21 (CHOSEN), the file chooser's answer to Choose (K279) 
 | 2 | name | text |
 
 Handles, in order: file.
+
+## Shown (a reply)
+
+Server to program: kind 22 (SHOWN), the answer to Frame (window-frames-1) - its `serial`; `shown` 1 drawn on the screen; 0 not drawn - the window minimised or the screen off, answered throttled; 2 discarded - drawn over by the window's next frame before it was shown; `time` the monotonic clock's nanoseconds (CLOCK_MONOTONIC) when the frame was flushed, or when it was answered if not shown; `refresh` nanoseconds from one of the display's frames to the next (its tick, 10,000,000).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | serial | u32 |
+| 5 | shown | u8 |
+| 6 | time | u64 |
+| 14 | refresh | u32 |
 

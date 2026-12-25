@@ -135,7 +135,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 26] = [
+    let cases: [(gp::Request, window::Request); 28] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -162,6 +162,8 @@ fn window_requests_are_gui_s() {
         (gp::Request::Choose { save: false, title: "Open", name: "" }, window::Request::Choose(window::Choose { save: 0, title: "Open", name: "" })),
         (gp::Request::Done(true), window::Request::Done(window::Done { kept: 1 })),
         (gp::Request::Done(false), window::Request::Done(window::Done { kept: 0 })),
+        (gp::Request::Frame(1), window::Request::Frame(window::Frame { serial: 1 })),
+        (gp::Request::Frame(u32::MAX), window::Request::Frame(window::Frame { serial: u32::MAX })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -183,6 +185,7 @@ fn window_requests_are_gui_s() {
             window::Request::Opacity(m) => m.encode(out),
             window::Request::Choose(m) => m.encode(out),
             window::Request::Done(m) => m.encode(out),
+            window::Request::Frame(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
@@ -238,6 +241,10 @@ fn window_events_are_gui_s() {
     check(gp::Event::Chosen { status: gui::chooser::Status::Picked, name: "picture.png" }, &|o| window::Chosen { kind: 21, status: 0, name: "picture.png" }.encode(o));
     check(gp::Event::Chosen { status: gui::chooser::Status::Refused, name: "" }, &|o| window::Chosen { kind: 21, status: 3, name: "" }.encode(o));
     assert_eq!(window::Chosen::HANDLES, 1);
+    // The answer to a frame request (window-frames-1): each outcome.
+    for (outcome, byte) in [(gui::frames::Outcome::Throttled, 0), (gui::frames::Outcome::Shown, 1), (gui::frames::Outcome::Discarded, 2)] {
+        check(gp::Event::Shown { serial: 9, outcome, time: 0x0102_0304_0506_0708, refresh: gui::frames::REFRESH_NS }, &|o| window::Shown { kind: 22, serial: 9, shown: byte, time: 0x0102_0304_0506_0708, refresh: 10_000_000 }.encode(o));
+    }
     assert_eq!(window::Paste::HANDLES, 1);
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
