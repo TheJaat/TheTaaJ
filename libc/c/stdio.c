@@ -1070,13 +1070,18 @@ long ftell(FILE *stream)
 }
 
 /* fseek and ftell with an off_t (J40: libc++'s fstream uses them). An
- * off_t is a long on TheTaaJ, so they are the same. */
-int fseeko(FILE *stream, long offset, int whence)
+ * off_t is a long on the 64-bit machines, so they are the same; on i686
+ * (K175) it is 64 bits and a long 32, and stdio's place is a long. */
+int fseeko(FILE *stream, off_t offset, int whence)
 {
-    return fseek(stream, offset, whence);
+    if (offset != (long)offset) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    return fseek(stream, (long)offset, whence);
 }
 
-long ftello(FILE *stream)
+off_t ftello(FILE *stream)
 {
     return ftell(stream);
 }

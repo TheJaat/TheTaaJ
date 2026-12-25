@@ -823,8 +823,9 @@ pub const INLINE_DEPTH: u16 = 0xFF00;
 pub const INDEX8_POINTERS: usize = BLOCK_SIZE / POINTER;
 /// The biggest version-8 file: two levels of index blocks under the
 /// inode's pointers - 334 * 341 * 341 blocks, about 145 GiB. A volume
-/// is smaller (MAX_BLOCKS8), and is the limit first.
-pub const MAX_FILE_SIZE8: u64 = (INODE8_POINTERS * INDEX8_POINTERS * INDEX8_POINTERS * BLOCK_SIZE) as u64;
+/// is smaller (MAX_BLOCKS8), and is the limit first. In u64 (K175): the
+/// product does not fit a 32-bit usize.
+pub const MAX_FILE_SIZE8: u64 = INODE8_POINTERS as u64 * INDEX8_POINTERS as u64 * INDEX8_POINTERS as u64 * BLOCK_SIZE as u64;
 /// A version-8 hashed directory's index, "JAH8": magic, bucket count,
 /// a spare word, the directory's metadata and time (as a first block's,
 /// at the same place), then each bucket's first block as a pointer.

@@ -16,15 +16,25 @@
 //! ```text
 //!  x86_64 (variant II)   [ TLS block ][ TCB: self, record ]
 //!                                     ^ FS base: `mov rax, fs:0` gives it back
+//!  i686 (variant II)     [ TLS block ][ TCB: self, record ]
+//!                                     ^ GS base: `mov eax, gs:0` gives it back
 //!  AArch64 (variant I)   [ TCB: record, 0 ][ padding ][ TLS block ]
 //!                        ^ TPIDR_EL0
 //!  RISC-V (variant I,    [ TCB: record, 0 ][ padding ][ TLS block ]
 //!   no gap)                               ^ tp
 //! ```
 //!
+//! K166's CPUs each take one of those: s390x (access registers a0:a1)
+//! and SPARC64 (%g7) x86's; ARMv7-A (TPIDRURO) AArch64's, its TCB two
+//! 4-byte words; RISC-V 32 (tp) and LoongArch64 ($tp) RISC-V 64's; and
+//! PowerPC64 (r13) and MIPS64 (UserLocal) RISC-V's with tp 0x7000
+//! further on (`TP_BIAS`).
+//!
 //! The TCB (thread control block) is two words. On x86_64 its first
 //! word holds its own address, which the x86_64 ABI asks for at FS:0,
-//! and the second the record's; on AArch64 the first holds the record's
+//! and the second the record's; i686 the same through GS (i386's ABI
+//! asks for the address at GS:0: K175, the k175-6b journal entry says
+//! what the kernel keeps in GS); on AArch64 the first holds the record's
 //! (the ABI keeps both for the system); on RISC-V, whose ABI puts the
 //! block itself at tp (aligned as its address is), the TCB is the two
 //! words below tp, the first the record's. So the running thread finds
@@ -48,7 +58,7 @@
 //!
 //! ```text
 //!  pthread_mutex_t   [kind | depth << 8][owner's id | WAITING]   8 bytes
-//!  pthread_cond_t    [sequence]                                  4 bytes
+//!  pthread_cond_t    [sequence][clock][mutex]                    16 bytes, 12 on i686
 //!  pthread_rwlock_t  [readers, or WRITER][sequence]              8 bytes
 //!  pthread_once_t    [0 not run, 1 running, 2 done]              4 bytes
 //! ```
@@ -313,24 +323,50 @@ struct LateParts {
     free: Option<(i64, i64)>,
 }
 static LATE_PARTS: Mutex<LateParts> = Mutex::new(LateParts { parts: [(0, 0, 0); LATE_PARTS_MAX], count: 0, free: None });
-/// The TCB's size: two words.
-const TCB: usize = 16;
+/// The TCB's size: two words (16 bytes on the 64-bit CPUs, 8 on i686).
+const TCB: usize = 2 * core::mem::size_of::<usize>();
+/// PowerPC64 and MIPS64 (K166): their ABIs put the thread pointer
+/// 0x7000 past the TLS block's start, so that a signed 16-bit offset
+/// from it reaches 60 KiB of thread-locals (lld's "adjusted variant I").
+#[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+const TP_BIAS: usize = 0x7000;
+
+/// A program header's size as the kernel copies them (PROGRAM_HEADERS:
+/// the file's own) - ELF64's 56 bytes, ELF32's 32 on i686 (k175-3).
+const PHENT: usize = if cfg!(target_pointer_width = "32") { 32 } else { 56 };
+
+/// The fields of a program header read here: (p_type, p_vaddr,
+/// p_filesz, p_memsz, p_align). ELF32 has them at other places, each a
+/// word of 4 bytes (p_flags after p_memsz), ELF64 a word of 8. In the
+/// CPU's own byte order: the headers are the file's, and a program's
+/// file is in its machine's order (K166: s390x, SPARC64 and PowerPC64's
+/// big-endian build read theirs big-endian; the same on the others).
+fn header_fields(h: &[u8]) -> (u32, u64, u64, u64, u64) {
+    let kind = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]);
+    if PHENT == 32 {
+        let word = |at: usize| u64::from(u32::from_ne_bytes(h[at..at + 4].try_into().unwrap_or([0; 4])));
+        (kind, word(8), word(16), word(20), word(28))
+    } else {
+        let word = |at: usize| u64::from_ne_bytes(h[at..at + 8].try_into().unwrap_or([0; 8]));
+        (kind, word(16), word(32), word(40), word(48))
+    }
+}
 
 /// Finds PT_TLS among the program's headers (the kernel copies them).
 fn read_template() -> Template {
-    let mut headers = [0u8; 56 * 32];
+    let mut headers = [0u8; PHENT * 32];
     let mut found = Template { address: 0, file_size: 0, memory_size: 0, align: 1, reserve: 0 };
     let Ok(total) = taaj::program_headers(&mut headers) else { return found };
-    let word = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or([0; 8])) as usize;
     let mut reserve = 0;
-    for h in headers[..total.min(headers.len())].chunks_exact(56) {
-        match u32::from_le_bytes(h[0..4].try_into().unwrap_or([0; 4])) {
+    for h in headers[..total.min(headers.len())].chunks_exact(PHENT) {
+        let (kind, address, file_size, memory_size, align) = header_fields(h);
+        match kind {
             PT_TLS => {
                 found = Template {
-                    address: word(h, 16),
-                    file_size: word(h, 32),
-                    memory_size: word(h, 40),
-                    align: word(h, 48).max(1),
+                    address: address as usize,
+                    file_size: file_size as usize,
+                    memory_size: memory_size as usize,
+                    align: (align as usize).max(1),
                     reserve: 0,
                 }
             }
@@ -349,15 +385,25 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // 16) - and with a reserve, RESERVE_ALIGN, so that a late library's
     // part, placed by imaged from the thread pointer, is on its own.
     let align = t.align.max(16).max(if t.reserve > 0 { RESERVE_ALIGN } else { 1 }).next_power_of_two();
-    // x86_64: the block ends where the TCB begins, the thread pointer;
+    // x86_64 and i686: the block ends where the TCB begins, the thread pointer;
     // the linker placed each variable at a negative offset from it of
     // the block's size rounded up to its alignment. AArch64: the block
     // begins after the TCB, at 16 rounded up to its alignment. RISC-V:
     // below.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")))]
     let block = t.memory_size.next_multiple_of(t.align);
-    // The reserve (shlib-9) below the block on x86_64.
-    #[cfg(target_arch = "x86_64")]
+    // The reserve (shlib-9) below the block on x86_64 (and i686).
+    // The block's start is where the template's own address puts it
+    // modulo its alignment, as lld counts for x86 (its getTlsTpOffset:
+    // memsz, plus (-address - memsz) mod align, below tp) - the same as
+    // `block` when the template is on its alignment, as user.ld puts it;
+    // RISC-V's ctls check, built for i686 too (k175-5b-2), puts it 32
+    // past a multiple of 64, and every thread-local was then 32 bytes off.
+    // K166: s390x and SPARC64 are variant II too, laid out as x86's
+    // (lld counts their offsets the same way).
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
     let (size, tp_offset, block_offset) = {
+        let block = t.memory_size + (t.address.wrapping_neg().wrapping_sub(t.memory_size) & (t.align - 1));
         let tp = (block + t.reserve).next_multiple_of(align);
         (tp + TCB, tp, tp - block)
     };
@@ -371,7 +417,8 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // 2026-12-07: "the main thread's thread-locals start as the template
     // says" and three more failed).
     // The reserve (shlib-9) after the block on AArch64.
-    #[cfg(target_arch = "aarch64")]
+    // ARMv7-A (K166) the same, its TCB two 4-byte words as lld counts.
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let (size, tp_offset, block_offset) = {
         let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
         (start + block + t.reserve, 0, start)
@@ -382,10 +429,22 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
     // counts for RISC-V. The TCB goes below tp instead: tp is `align`
     // into the area (at least 16, so the TCB's two words fit before it),
     // and the area is aligned to `align`, so tp is too.
-    #[cfg(target_arch = "riscv64")]
+    // RISC-V 32 and LoongArch64 (K166) the same: lld counts theirs as
+    // RISC-V 64's.
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
     let (size, tp_offset, block_offset) = {
         let start = align + (t.address & (t.align - 1));
         (start + block, align, start)
+    };
+    // PowerPC64 and MIPS64 (K166): RISC-V's area, with the thread
+    // pointer TP_BIAS past where the block's alignment is counted from -
+    // outside the area when the block is smaller than that, which is
+    // only an address: nothing is read or written through tp itself.
+    // The TCB is the two words below that place, as on RISC-V.
+    #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+    let (size, tp_offset, block_offset) = {
+        let start = align + (t.address & (t.align - 1));
+        (start + block, align + TP_BIAS, start)
     };
     (size, align, tp_offset, block_offset)
 }
@@ -400,11 +459,11 @@ fn reserve_range(t: &Template) -> Option<(i64, i64)> {
         return None;
     }
     let (size, _, tp_offset, block_offset) = area_layout(t);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
     let range = Some((-(tp_offset as i64), block_offset as i64 - tp_offset as i64));
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     let range = Some(((size - t.reserve) as i64, size as i64));
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "powerpc64", target_arch = "mips64"))]
     let range = None;
     let _ = (size, tp_offset, block_offset);
     range
@@ -471,7 +530,7 @@ pub(crate) fn add_late_parts(new: &[(i64, usize, usize, usize)]) {
         late.parts[n] = (at, template, bytes);
         late.count += 1;
         if let Some((low, high)) = late.free.as_mut() {
-            if cfg!(target_arch = "x86_64") {
+            if cfg!(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64")) {
                 *high = (*high).min(at);
             } else {
                 *low = (*low).max(at + size as i64);
@@ -500,6 +559,11 @@ pub(crate) fn thread_pointer() -> usize {
     unsafe {
         core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
     };
+    // SAFETY: i686 the same through GS (its base the thread pointer).
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::asm!("mov {}, gs:0", out(reg) tp, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: reading TPIDR_EL0.
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -507,6 +571,62 @@ pub(crate) fn thread_pointer() -> usize {
     };
     // SAFETY: reading tp.
     #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        tp = tp_register();
+    }
+    tp
+}
+
+/// The thread pointer register of K166's CPUs (thread_pointer and
+/// current): LoongArch's $tp (r2), PowerPC64's r13, s390x's access
+/// registers a0 (the high half) and a1, MIPS64's UserLocal (hardware
+/// register 29, read by rdhwr: the kernel enables it, or emulates the
+/// instruction where the CPU has none), SPARC64's %g7, ARMv7-A's
+/// TPIDRURO (user read-only, written by the kernel), RISC-V 32's tp.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+#[inline(always)]
+fn tp_register() -> usize {
+    let tp: usize;
+    // SAFETY: reads a register, nothing else (and so each below).
+    #[cfg(target_arch = "loongarch64")]
+    unsafe {
+        core::arch::asm!("move {}, $tp", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "powerpc64")]
+    unsafe {
+        core::arch::asm!("mr {}, 13", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "s390x")]
+    unsafe {
+        core::arch::asm!("ear {0}, %a0", "sllg {0}, {0}, 32", "ear {0}, %a1", out(reg) tp,
+                         options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "mips64")]
+    unsafe {
+        // Into $3 (v1), the register Linux's emulation of rdhwr is fast
+        // for: a CPU without UserLocal traps here, and its kernel may
+        // emulate only that form.
+        core::arch::asm!("rdhwr $3, $29", out("$3") tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "sparc64")]
+    unsafe {
+        core::arch::asm!("mov %g7, {}", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!("mrc p15, 0, {}, c13, c0, 3", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    // SAFETY: reads a register, nothing else.
+    #[cfg(target_arch = "riscv32")]
     unsafe {
         core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags))
     };
@@ -546,17 +666,22 @@ fn tls_area(record: *mut Thread) -> Option<(*mut u8, Layout, usize)> {
         if t.file_size > 0 {
             ptr::copy_nonoverlapping(t.address as *const u8, area.add(block_offset), t.file_size);
         }
+        // PowerPC64 and MIPS64: the TCB is below the place TP_BIAS
+        // under tp, which is in the area; tp itself may not be.
+        #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+        area.add(tp_offset - TP_BIAS).cast::<usize>().sub(2).write(record as usize);
+        #[cfg(not(any(target_arch = "powerpc64", target_arch = "mips64")))]
         let tp = area.add(tp_offset).cast::<usize>();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "s390x", target_arch = "sparc64"))]
         {
             tp.write(tp as usize);
             tp.add(1).write(record as usize);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tp.write(record as usize);
         // RISC-V: the TCB is the two words below tp; its first says
-        // where the record is.
-        #[cfg(target_arch = "riscv64")]
+        // where the record is. RISC-V 32 and LoongArch64 the same.
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64"))]
         tp.sub(2).write(record as usize);
     }
     Some((area, layout, area as usize + tp_offset))
@@ -652,6 +777,12 @@ pub(crate) fn current() -> *mut Thread {
     unsafe {
         core::arch::asm!("mov {}, fs:8", out(reg) pointer, options(nostack, readonly, preserves_flags))
     };
+    // SAFETY: i686's way of the same: GS's base is the TCB, whose second
+    // word (gs:4) says where the record is.
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::asm!("mov {}, gs:4", out(reg) pointer, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: AArch64's way of the same: TPIDR_EL0 is 0 or a live TCB,
     // whose first word says where the record is.
     #[cfg(target_arch = "aarch64")]
@@ -667,6 +798,24 @@ pub(crate) fn current() -> *mut Thread {
         let tp: usize;
         core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
         pointer = if tp == 0 { 0 } else { *((tp - TCB) as *const usize) };
+    }
+    // SAFETY: K166's CPUs, each as its layout (`tls_area`): tp is 0 or
+    // a live area's - RISC-V 32 and LoongArch64 as RISC-V 64, the TCB
+    // below tp; PowerPC64 and MIPS64 the same TP_BIAS lower; s390x and
+    // SPARC64 as x86 (the TCB at tp, the record its second word);
+    // ARMv7-A as AArch64 (the record the TCB's first word, at tp).
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64")))]
+    unsafe {
+        let tp = tp_register();
+        #[cfg(any(target_arch = "riscv32", target_arch = "loongarch64"))]
+        let tcb = tp.wrapping_sub(TCB);
+        #[cfg(any(target_arch = "powerpc64", target_arch = "mips64"))]
+        let tcb = tp.wrapping_sub(TP_BIAS + TCB);
+        #[cfg(any(target_arch = "s390x", target_arch = "sparc64"))]
+        let tcb = tp + core::mem::size_of::<usize>();
+        #[cfg(target_arch = "arm")]
+        let tcb = tp;
+        pointer = if tp == 0 { 0 } else { *(tcb as *const usize) };
     }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
 }
@@ -1040,12 +1189,13 @@ pub(crate) fn stack_top(top: usize) {
 /// `_start` found (K25; abi::stack::TOP if it did not), and is as big as
 /// the program's PT_GNU_STACK asked (the kernel's rule, abi::stack::size).
 fn main_stack() -> (usize, usize) {
-    let mut headers = [0u8; 56 * 32];
+    let mut headers = [0u8; PHENT * 32];
     let total = taaj::program_headers(&mut headers).unwrap_or(0).min(headers.len());
     let mut wanted = 0;
-    for h in headers[..total].chunks_exact(56) {
-        if u32::from_le_bytes([h[0], h[1], h[2], h[3]]) == 0x6474_e551 {
-            wanted = u64::from_le_bytes(h[40..48].try_into().unwrap_or([0; 8]));
+    for h in headers[..total].chunks_exact(PHENT) {
+        let (kind, _, _, memory_size, _) = header_fields(h);
+        if kind == 0x6474_e551 {
+            wanted = memory_size;
         }
     }
     let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
@@ -2276,7 +2426,7 @@ pub unsafe extern "C" fn pthread_cond_wait(cond: *mut Condition, mutex: *mut Pth
 
 #[repr(C)]
 pub struct Timespec {
-    tv_sec: c_long,
+    tv_sec: crate::system::TimeT,
     tv_nsec: c_long,
 }
 
@@ -2646,7 +2796,23 @@ mod tests {
 fn _sizes() {
     // The sizes pthread.h gives these types.
     const _: () = assert!(core::mem::size_of::<PthreadMutex>() == 8);
-    const _: () = assert!(core::mem::size_of::<Condition>() == 16); // with its mutex (K70)
     const _: () = assert!(core::mem::size_of::<ReadWriteLock>() == 8);
-    const _: () = assert!(core::mem::size_of::<Attributes>() == 56);
+    // pthread_cond_t: two ints and the mutex's pointer (K70) - 16 bytes
+    // on the 64-bit CPUs, 12 on i686 (ILP32). pthread_attr_t: four ints,
+    // two unsigned longs, a pointer and two longs - glibc's 56 bytes on
+    // the 64-bit CPUs, 36 on i686 (glibc's i386 has 36 too).
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(core::mem::size_of::<Condition>() == 16 && core::mem::offset_of!(Condition, mutex) == 8);
+        assert!(core::mem::size_of::<Attributes>() == 56);
+        assert!(core::mem::offset_of!(Attributes, stack_size) == 8 && core::mem::offset_of!(Attributes, guard_size) == 24);
+        assert!(core::mem::offset_of!(Attributes, policy) == 32 && core::mem::offset_of!(Attributes, _spare) == 40);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(core::mem::size_of::<Condition>() == 12 && core::mem::offset_of!(Condition, mutex) == 8);
+        assert!(core::mem::size_of::<Attributes>() == 36);
+        assert!(core::mem::offset_of!(Attributes, stack_size) == 8 && core::mem::offset_of!(Attributes, guard_size) == 16);
+        assert!(core::mem::offset_of!(Attributes, policy) == 20 && core::mem::offset_of!(Attributes, _spare) == 28);
+    };
 }

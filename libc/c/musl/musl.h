@@ -16,7 +16,7 @@
             _taaj_spin_hint();                         \
     } while (0)
 #define UNLOCK(x) __atomic_store_n((x), 0, __ATOMIC_RELEASE)
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define _taaj_spin_hint() __builtin_ia32_pause()
 #elif defined(__riscv)
 /* Zihintpause's `pause`, written as its word: rv64gc's assembler does

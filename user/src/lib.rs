@@ -81,9 +81,14 @@ pub type Handle = u64;
 ///              instruction   number   arguments                  result
 ///   x86_64     syscall       RAX      RDI RSI RDX R10 R8 R9      RAX
 ///   AArch64    svc #0        x8       x0  x1  x2  x3  x4 x5      x0
+///   RISC-V 64  ecall         a7       a0  a1  a2  a3  a4 a5      a0
+///   i686       int 0x80      eax      a block in memory, at ebx  edx:eax
 /// ```
 ///
-/// Everything above this function is the same on both.
+/// A 32-bit CPU (K175) has too few registers for six u64s: the six go
+/// as a block (`abi::Arguments`), the u64 answer in a register pair -
+/// the same values as on the others, so everything above this function
+/// is the same on every CPU.
 #[inline(always)]
 pub fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
     syscall6(number, a, b, c, 0, 0, 0)
@@ -151,6 +156,29 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
              options(nostack));
     }
     result
+}
+
+/// The raw system call with six arguments, on i686 (K175): `int 0x80`,
+/// the number in eax, the six arguments as a block in memory whose
+/// address is in ebx, and the answer in edx:eax (abi::Arguments says
+/// the convention for every 32-bit CPU). The kernel reads the block and
+/// returns every register but eax and edx as it found them. Not
+/// `nomem`: the call may write the memory its arguments point at.
+#[cfg(target_arch = "x86")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let block: abi::Arguments = [a, b, c, d, e, f];
+    let (low, high): (u32, u32);
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error. `block` lives until the call is back.
+    unsafe {
+        asm!("int 0x80",
+             inlateout("eax") number as u32 => low,
+             in("ebx") block.as_ptr(),
+             lateout("edx") high,
+             options(nostack));
+    }
+    u64::from(high) << 32 | u64::from(low)
 }
 
 /// The raw system call with six arguments, on PowerPC64 (K171,
@@ -826,10 +854,11 @@ pub fn interrupt_wait(line: Handle) -> Result<u64, Error> {
 pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
     let at = abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0))?;
     // Where ports are memory (AArch64, K207), the kernel answers where
-    // port 0 would be mapped: the same for every call of a process.
-    #[cfg(not(target_arch = "x86_64"))]
+    // port 0 would be mapped: the same for every call of a process. On
+    // the PC, 64- and 32-bit (K175), the TSS's bitmap is all.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     port::PORTS.store(at, core::sync::atomic::Ordering::Release);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let _ = at;
     Ok(())
 }
@@ -837,8 +866,8 @@ pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
 /// Direct I/O port access - the same instructions the kernel uses, in
 /// ring 3. Allowed only for ports enabled with `ioports_enable`; any
 /// other port is a general protection fault, and the kernel kills the
-/// process.
-#[cfg(target_arch = "x86_64")]
+/// process. The same instructions on i686 (K175).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub mod port {
     use core::arch::asm;
 
@@ -892,7 +921,7 @@ pub mod port {
 /// on a page not mapped faults, and the kernel ends the process, as an
 /// `in` of a port not allowed does on a PC. The same functions as the
 /// PC's, so a driver is written once.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub mod port {
     use core::sync::atomic::{AtomicU64, Ordering};
 

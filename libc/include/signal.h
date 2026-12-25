@@ -84,8 +84,13 @@ typedef void (*sighandler_t)(int);
 #define SIG_IGN ((sighandler_t)1)
 #define SIG_ERR ((sighandler_t)-1)
 
-/* A set of signals: bit n for signal n. */
+/* A set of signals: bit n for signal n - 64 bits, for signals 1 to 63,
+ * on every machine (unsigned long long on i686, K175). */
+#if __SIZEOF_LONG__ == 4
+typedef unsigned long long sigset_t;
+#else
 typedef unsigned long sigset_t;
+#endif
 
 /* A value sent with a signal (sigqueue), or given to a timer's. */
 union sigval {

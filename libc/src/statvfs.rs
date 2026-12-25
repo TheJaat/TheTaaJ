@@ -9,7 +9,8 @@
 //! TaajFS has no fixed table of files: an inode takes a block like
 //! anything else. So f_files and f_ffree say the blocks, as btrfs does:
 //! as many files as there are blocks for. f_fsid is the volume's id's
-//! first eight bytes (volid-1), or 0 for a volume without one: TheTaaJ
+//! first eight bytes (volid-1; four on i686, where it is a 32-bit
+//! unsigned long), or 0 for a volume without one: TheTaaJ
 //! has no device numbers a program could give.
 
 use core::ffi::{c_char, c_int, c_ulong};
@@ -20,22 +21,44 @@ use crate::descriptors::{fail, reason};
 use crate::errno::{EFAULT, ENOSYS};
 use crate::xattr::Target;
 
-/// sys/statvfs.h's `struct statvfs`.
+/// sys/statvfs.h's `fsblkcnt_t` and `fsfilcnt_t`: 64 bits on every
+/// machine (`unsigned long` on the 64-bit ones, `unsigned long long` on
+/// i686), as SPACE's counts are.
+pub type FsCount = u64;
+
+/// sys/statvfs.h's `struct statvfs`: `unsigned long` is 32 bits on
+/// i686 (ILP32), the counts 64.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Statvfs {
     pub f_bsize: c_ulong,
     pub f_frsize: c_ulong,
-    pub f_blocks: c_ulong,
-    pub f_bfree: c_ulong,
-    pub f_bavail: c_ulong,
-    pub f_files: c_ulong,
-    pub f_ffree: c_ulong,
-    pub f_favail: c_ulong,
+    pub f_blocks: FsCount,
+    pub f_bfree: FsCount,
+    pub f_bavail: FsCount,
+    pub f_files: FsCount,
+    pub f_ffree: FsCount,
+    pub f_favail: FsCount,
     pub f_fsid: c_ulong,
     pub f_flag: c_ulong,
     pub f_namemax: c_ulong,
 }
+
+// sys/statvfs.h's layout (clang's for each target, k175-6b): two
+// unsigned longs, six 64-bit counts, three unsigned longs - 88 bytes on
+// the 64-bit machines, 68 on i686 (its counts 4-aligned).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    core::mem::offset_of!(Statvfs, f_blocks) == 16
+        && core::mem::offset_of!(Statvfs, f_fsid) == 64
+        && core::mem::size_of::<Statvfs>() == 88
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    core::mem::offset_of!(Statvfs, f_blocks) == 8
+        && core::mem::offset_of!(Statvfs, f_fsid) == 56
+        && core::mem::size_of::<Statvfs>() == 68
+);
 
 /// `ST_RDONLY`: the file system cannot be changed through this name.
 pub const ST_RDONLY: c_ulong = 1;
@@ -56,7 +79,12 @@ fn from_space(space: &Space) -> Statvfs {
         f_files: space.blocks,
         f_ffree: space.free,
         f_favail: space.available,
-        f_fsid: space.volume_id.map_or(0, |id| c_ulong::from_le_bytes(id[..8].try_into().unwrap_or([0; 8]))),
+        f_fsid: space.volume_id.map_or(0, |id| {
+            const BYTES: usize = core::mem::size_of::<c_ulong>();
+            let mut first = [0; BYTES];
+            first.copy_from_slice(&id[..BYTES]);
+            c_ulong::from_le_bytes(first)
+        }),
         f_flag: ST_NOSUID | if space.flags & SPACE_READ_ONLY != 0 { ST_RDONLY } else { 0 },
         f_namemax: c_ulong::from(space.name_max),
     }

@@ -51,7 +51,9 @@ pub const PIECE_HEADER: usize = 64;
 pub const CLASSES: usize = SMALL_MAX / ALIGNMENT + 12 + 1;
 /// A free block's second word, written there by free: a value no live
 /// block of malloc's has there (it keeps an alignment, a power of two).
-pub const FREED: usize = 0xf8ee_d0d0_f8ee_d0d1;
+/// Written as a u64 and cut to the word (K175): its low half, 0xf8eed0d1,
+/// on a 32-bit CPU - still odd, still no alignment.
+pub const FREED: usize = 0xf8ee_d0d0_f8ee_d0d1_u64 as usize;
 
 /// The class for a block of `whole` bytes (malloc's header included), or
 /// None if it is bigger than the largest.

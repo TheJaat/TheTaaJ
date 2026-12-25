@@ -11,7 +11,7 @@
 # Prints a script (no loops, no substitutions: TheTaaJ's sh runs it as
 # it is) that compiles every file into OUT and archives them as
 # OUT/libtaaj_audited.a. KIND is whom the code is for: x86_64, aarch64,
-# riscv64, ppc64le, s390x, mips64el, sparc64 (TheTaaJ's programs, libc and std programs:
+# riscv64, ppc64le, s390x, mips64el, sparc64, i686 (TheTaaJ's programs, libc and std programs:
 # freestanding, the C library's headers), or host (the host's tests and tools). ROOT is
 # the tree's top as the script will see it, OUT the directory the
 # archive goes in (it must exist); both absolute. The script runs
@@ -95,8 +95,23 @@ mips64el) TARGET="--target=mips64el-unknown-none-elf $FREE -mabi=64 -march=mips6
 # position-independent (-fno-pie after FREE's -fPIE: lld makes no SPARC
 # PIE), addresses below 4 GiB. Built, not yet run.
 sparc64) TARGET="--target=sparcv9-unknown-none-elf $FREE -fno-pie -mcmodel=medlow" ;;
+# i686 (K175, k175-6b): SSE2 and SSE's float math, as the programs
+# (targets/i686-unknown-none-hardfloat.json, pentium4) and libc's C half
+# (the Makefile's TAAJ_I686_CFLAGS). Built, not yet run: the i686 kernel
+# does not run programs yet.
+i686) TARGET="--target=i686-unknown-none-elf $FREE -march=pentium4 -mfpmath=sse" ;;
+# K166: the rest of the Tier 1-3 CPUs, each as its programs' target
+# (targets/, user/.cargo/config.toml) and libc's C (the Makefile's
+# LIBC_CHECK_CFLAGS_*), for make libc-check-*: PowerPC64 big-endian
+# (ELFv2 and POWER8 as the little-endian build), LoongArch64 (lp64d, no
+# LSX vectors: Rust's loongarch64-unknown-none has none either),
+# ARMv7-A (hard float, VFPv3-D16) and RISC-V 32 (rv32gc, ilp32d).
+ppc64) TARGET="--target=powerpc64-unknown-none-elf $FREE -mabi=elfv2 -mcpu=pwr8" ;;
+loongarch64) TARGET="--target=loongarch64-unknown-none-elf $FREE -march=loongarch64 -mabi=lp64d" ;;
+armv7) TARGET="--target=armv7a-none-eabihf $FREE -mfloat-abi=hard -mfpu=vfpv3-d16" ;;
+riscv32) TARGET="--target=riscv32-unknown-elf $FREE -march=rv32gc -mabi=ilp32d" ;;
 host) TARGET="-fPIC" ;;
-*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, s390x, mips64el, sparc64 or host, not $KIND" ;;
+*) fail "KIND is x86_64, aarch64, riscv64, ppc64le, ppc64, s390x, mips64el, sparc64, i686, loongarch64, armv7, riscv32 or host, not $KIND" ;;
 esac
 # BearSSL's CPU-specific code off: plain C, the same on every CPU.
 OFF="-DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_RDRAND=0 -DBR_POWER8=0 -DBR_USE_URANDOM=0 -DBR_USE_UNIX_TIME=0 -DBR_USE_WIN32_RAND=0 -DBR_USE_WIN32_TIME=0"
