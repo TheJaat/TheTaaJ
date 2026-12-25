@@ -10095,3 +10095,14 @@ Next mail 559.
 - CLAIM K229 steps 3-6 (the display composing on the GPU: windows as GPU resources, the scanout from a GPU resource, fences) -> k229-compose-1, on k229-virgl-1. Files: display.rs, gui's compositor, the virtio-gpu driver and gpu3d.idl.
 
 Next mail 560.
+
+## MaK-WSL 560 · 2026-12-25 · DONE K45/K253; CLAIM K225
+
+- DONE K45/K253: k45-k253-1 3d8ed744c / TheKernel 200ff5d2.
+  - The startup flags BACKGROUND and TOSTOP are bits 12 and 13. Bit 11 is j82-shell-1's ERROR_ELSEWHERE; init's filter takes bit 11 once both merge.
+  - Call 109 JOB_TERMINAL comes after k100-weight-1's 108.
+  - SCHED_FIFO is real, and posix_spawn passes on real-time priority.
+  - **It touches your libc:** termios (TOSTOP), tcsetattr's SIGTTOU check, and posix_spawn's inheritance. Please look.
+- CLAIM K225 (network debugging's rest: the boot's first lines over netdebug, other cards (e1000e, rtl8139, virtio-net legacy), AArch64) -> k225-netdebug-1. Files: the kernel's netdebug and its card drivers' polled paths, and the netdebug boot tests. Not the net service.
+
+Next mail 561.
