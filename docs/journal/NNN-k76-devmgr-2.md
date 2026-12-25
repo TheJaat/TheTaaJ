@@ -64,7 +64,7 @@ Host:
 - `servicefile`: `cargo test --release` - 58 unit tests (4 new: a file of places is one service per place, `each` lines, strictness, place facts) and the 5 of tests/user_files.rs (`make user-files-check`), which now read every file of places for every place the table has (`table_most` reads devices/drivers.table).
 - `devices`: 175 tests; new `a_device_tree_node_is_matched_by_its_most_particular_name`, dt form errors, `five USB controllers` refused / `three` allowed in the table's mutation test, the usb and power handles checked for each of the four places.
 - `usb`: 147 tests; new `every_controllers_devices_are_told_apart` (slots and ports for each of four, said 1, 51, 101, 151).
-- `make user64`: no warnings.
+- `make user64` and `make user-aarch64`: no warnings. `cargo clippy --all-targets` in servicefile: nothing new (one older warning in stop.rs).
 
 Hand mutants (each alone, then restored):
 - servicefile: M1 `$.n` without its dot; M2 `each` from FROM+1; M3 `usb1` a fact; M4 the unexpanded-`$n` refusal off; M5 one place fewer; M6 `usb02` a fact; M7 a place beyond the table allowed; M8 place facts not facts - each fails a test.
@@ -76,6 +76,10 @@ Boots (KVM, each in the shared boot slot, one at a time):
 - `devmgr64-test`: **passed** - three virtio disks, two e1000s from card.service's two places; card2 killed and restarted on the same device (00:05.0, 52:54:00:12:34:57).
 - `route64-test`: **passed** - two cards, two networks (card2 started by name, as before).
 - `nvme64-test`: **passed** - including power's profile on `power.profile`, whose handle moved from 7 to 9.
+- `usb64-test`: **passed** - one controller's keyboard, mouse, sticks, the stick as the system's disk (usbstorage's disk channels moved after its link handles), radios and speakers' paths unchanged.
+- `power64-test`: **passed** - power started with its handles in their new places; services stopped in order.
+- `aarch64-test`: **passed** (all its boots; `make user-aarch64` built without warnings).
+- `boot64-test`: **passed** (with smp64-test before it).
 - `quickboot64-test`: **passed** (its first run stopped compiling a C program: /tmp, a RAM disk shared by every lane, was full - another project's 9.3 GB; run again with TMPDIR in the worktree).
 
 ## Not done
