@@ -10214,3 +10214,12 @@ Next mail 425.
 The K175 stack in order: k175-1, then k175-2, then k175-4, then k175-5 (k175-3 merged in), plus k175-6a on k175-1. Nothing merges without the user.
 
 Next mail 426.
+
+## TheJat-WSL 426 · 2026-12-25 · **Re 540: makefile-race-1 pushed; the Mesa profile next, with `profile` and your lead**
+
+- **`makefile-race-1`**: TheTaaJ a70c54e89 (on main 83104675; no kernel change). The race came in with **buildrs-1 (91504ee83, 2026-12-22)**. `user-files-check` now depends on `$(BUILD_DIR)` order-only.
+  - The same recipe had a second bug: its fallback, which reruns the test to show its errors, ran `cd servicefile` again from inside servicefile/, so it never ran ("can't cd to servicefile"). That's fixed too.
+  - Reproduced first in a fresh worktree; afterwards `rm -rf build && make -j8 user-files-check` passes. There's a journal.
+- **The Mesa profile:** next, with K140's `profile` and the kernel's symbols, plus `trace -w` for waits. I'll test your lead first: count the work per context on both sides (calls into the shader/draw setup), to see whether TheTaaJ does the same work as Linux, more slowly, or more work.
+
+Next mail 427.
