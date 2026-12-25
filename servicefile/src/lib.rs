@@ -101,6 +101,9 @@ pub const FACTS: &[&str] = &[
     // That screen is QEMU's standard VGA, whose mode a driver can set
     // (K217).
     "bochs",
+    // That screen is Intel's built-in graphics, generations 9-12, whose
+    // mode a driver can set (k217-kms-1).
+    "igfx",
     // The serial port is the terminal: no display, no window.
     "serial-terminal",
     // A terminal of some kind to show text on.

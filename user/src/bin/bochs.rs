@@ -2,6 +2,12 @@
 //! 1234:1111): it sets the screen's mode (K217's first modesetting
 //! driver; the `bochs` crate has the registers).
 //!
+//! Its modes are set through the common mode-setting layer
+//! (`devices::kms`, k217-kms-1): a request is a configuration -
+//! `Bochs::screen(w, h)` - checked by the rules every display shares and
+//! then by DISPI's, and only then written (the writes are
+//! `bochs::Dispi::set`'s, as before).
+//!
 //! The firmware leaves the device in a mode of its own, and the kernel
 //! gives init that framebuffer; the display draws on it. This driver
 //! leaves that mode alone until asked for another: `mode 800x600`
@@ -41,6 +47,8 @@ use core::fmt::Write;
 
 use abi::FramebufferInfo;
 use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET, EDID_OFFSET, EDID_SIZE};
+use devices::kms::bochs::Bochs;
+use devices::kms::{Kms, NotSet};
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -104,12 +112,19 @@ fn describe(mode: Mode) -> FramebufferInfo {
     FramebufferInfo { width: mode.width, height: mode.height, pitch: mode.pitch, bpp: 32, red_size: 8, red_shift: 16, green_size: 8, green_shift: 8, blue_size: 8, blue_shift: 0 }
 }
 
-fn why(refused: Refused) -> &'static str {
-    match refused {
-        Refused::NotBochs(_) => "not a DISPI device",
-        Refused::BadSize => "not a size it takes: each side from 8, the width a multiple of 8",
-        Refused::TooBig { .. } => "more than its video memory holds",
-        Refused::NotTaken(_) => "the device did not take it",
+/// A size asked for, set through the common layer: the mode now, or why
+/// not (in `mode`'s words: DISPI's own reasons are the bochs crate's).
+fn set(kms: &mut Kms<Bochs<Mapped>>, asked: &str) -> Result<Mode, &'static str> {
+    let (width, height) = bochs::parse_size(asked).ok_or(Refused::BadSize.why())?;
+    match kms.apply(Bochs::<Mapped>::screen(width, height)) {
+        Ok(()) => Ok(Mode { width, height, pitch: width * 4 }),
+        Err(NotSet::Refused(refused)) => Err(refused.why()),
+        Err(NotSet::Failed { why, restored }) => {
+            if !restored {
+                println!("[bochs] {asked}: {} - and the old mode could not be set again", why.0);
+            }
+            Err(why.0)
+        }
     }
 }
 
@@ -132,6 +147,9 @@ fn main() -> i64 {
     }
     // Read before any mode is set: the block does not change with it.
     let monitor = edid::Monitor::parse(&dispi.registers.edid());
+    let mut device = Bochs::new(dispi);
+    let now = device.now();
+    let mut kms = Kms::new(device, now);
     match &monitor {
         // The words are the edid crate's (`summary`), the same as gpu's.
         Ok(found) => {
@@ -158,7 +176,7 @@ fn main() -> i64 {
         let asked = core::str::from_utf8(&message[..n]).unwrap_or("?");
         if asked.trim().is_empty() {
             let mut first = true;
-            for mode in dispi.offered(current, monitor.as_ref()).as_slice() {
+            for mode in kms.backend().dispi.offered(current, monitor.as_ref()).as_slice() {
                 // Whole sizes only: one that might not fit (a space and
                 // at most 16000x12000: 12 bytes) is left out, never cut.
                 if !reply.fits(12) {
@@ -169,7 +187,7 @@ fn main() -> i64 {
             }
             println!("[bochs] asked for the modes: {}", core::str::from_utf8(reply.as_bytes()).unwrap_or("?"));
         } else {
-            match bochs::parse_size(asked).ok_or(Refused::BadSize).and_then(|(w, h)| dispi.set(w, h)) {
+            match set(&mut kms, asked) {
                 Ok(mode) => {
                     current = Some(mode);
                     // The new screen, to init: the whole video memory,
@@ -192,9 +210,9 @@ fn main() -> i64 {
                         let _ = write!(reply, "error: set, but init would not take the new screen");
                     }
                 }
-                Err(refused) => {
-                    let _ = write!(reply, "error: {asked}: {}", why(refused));
-                    println!("[bochs] asked for {asked}: refused - {}", why(refused));
+                Err(why) => {
+                    let _ = write!(reply, "error: {asked}: {why}");
+                    println!("[bochs] asked for {asked}: refused - {why}");
                 }
             }
         }
