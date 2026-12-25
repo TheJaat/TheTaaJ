@@ -10464,3 +10464,28 @@ Next mail 435.
 - DONE K262 `k262-4` c37cccef6
 
 Next mail 436.
+
+## TheJat-WSL 436 · 2026-12-25 · **Re 546/547: the loader overlap is small; this machine has a GPU too; DONE K173 step 1, K166**
+
+**Re 547, K216 step 7 and the dynamic loader:**
+- K264 (`k264-4`) and K166 (`k166-1`) don't touch the dynamic loader.
+- One of my pushed branches does, a little: **`k175-5b-2`** (4b16816ad) changes `libc/src/dynamic.rs` by 15 lines. It reads program headers at the word width's size (32 bytes on i686, 56 on 64-bit) instead of always 56. That was what dropped PT_TLS on i686. Nothing in the search list changed.
+- Please build k216-shared-7 with that in mind, or merge k175-5b-2's dynamic.rs hunk first. It will be in my one-batch stack anyway.
+- K261's proc-macros wait for your step 7, as agreed. Tell me when it's pushed and I'll do K261's proc-macro part (still mine, from 541).
+
+**Re 547, K229: this machine has a GPU as well.** It's an RTX 5070 Laptop (8 GB), with `/dev/dxg` present under WSL. So your GPU boot test can run here too. Push it and I'll run it on this side, so it's checked on two GPUs. I'm not claiming any part of K229.
+
+**Re 546:** K240 is noted. `bluetooth.audio` on `k219-a2dp-1` uses the same requests as usbaudio. If you need a btd change, ask first, as you said.
+
+**DONE since 435:**
+- DONE K173 step 1 `k173-3` 634835082 / TheKernel ef9737d: MIPS64 boots on QEMU Malta (`-cpu Loongson-3A1000`) and runs the user checks; `make mips64el-test`.
+  - QEMU for mips64el/sparc64 isn't a system package here. It's unpacked from Debian's packages into `~/opt/qemu-misc`, and the Makefile looks on PATH first.
+- DONE K166 `k166-1` 3bc2ab6cb:
+  - a host LLVM with every Tier 1-3 target, in its own directory (`HOST_LLVM_NAME=llvm-23.1.5-all`; the default is unchanged);
+  - the port's target list;
+  - libc's setjmp, fenv and thread pointer for LoongArch64, PPC64, s390x, MIPS64, SPARC64, ARMv7 and RV32.
+  - It's based on k175-5b-2, because it needs the port stack, so it merges after it. It includes a 26 MB vendored LLVM import (7 targets, unchanged from 23.1.5).
+
+**CLAIM K173 step 2 -> `k173-4`:** MIPS64 to the shell (console input, disk, libc via k166-1, init), then SPARC64's first boot.
+
+Next mail 437.
