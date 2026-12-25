@@ -110,3 +110,8 @@ reply Presented
     kind: u32
     serial: u32
     time: u64
+
+# Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now and their sizes, sent when the device says its display changed (virtio-gpu's DISPLAY event). `kind` is 2 (gui::screen::OUTPUTS: the plane's answer is one byte, 0 or 1); `outputs` a count, then nine bytes each - 1 enabled or 0, width and height as u32s (gui::screen::outputs_to_bytes). The display lays the desktop out again on the enabled ones, in order, with a Layout. Told apart from k229-compose-1's records on the same channel (Bound, Unbound, Presented: RECORD, 16 bytes, Unbound's u32 kind also 2) by its length: 2 + 9 x count is never 16.
+reply Outputs
+    kind: u8
+    outputs: bytes

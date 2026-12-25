@@ -88,6 +88,12 @@ pub struct Window {
     /// frame is shown, and `until_frame` waits for the answer - which
     /// every event read passes to it (`receive`).
     pacer: Cell<Pacer>,
+    /// The scale its pixels are drawn at (desktop-k232-1): 1 until
+    /// `scales` and the display's `Event::Scale`.
+    scale: Cell<u8>,
+    /// The file that came with the last `Event::Dropped`
+    /// (desktop-k232-1), until `dropped` takes it.
+    dropped: Cell<Option<Handle>>,
 }
 
 /// A notification (K126): `text` shown by the window server for a while,
@@ -141,7 +147,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()) };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None), chosen: Cell::new(None), pacer: Cell::new(Pacer::new()), scale: Cell::new(1), dropped: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -470,6 +476,70 @@ impl Window {
         result
     }
 
+    /// Tells the display this program draws at any scale it is told
+    /// (desktop-k232-1): from now on an `Event::Scale` comes whenever the
+    /// monitor holding most of the window has another, then a `Resize`
+    /// to the window's size at it. Answer each Scale with `scaled`, then
+    /// the Resize as ever (`resize`, drawn, `damage`). Every size, place
+    /// and rectangle stays in the window's own pixels; text drawn `scale`
+    /// times bigger is the same size on the screen, and sharp.
+    pub fn scales(&self) {
+        self.scaled(self.scale.get());
+    }
+
+    /// The answer to `Event::Scale(scale)` (desktop-k232-1): the pixels
+    /// handed over from the next `resize` on are drawn at it. Before
+    /// that `resize`, so the display reads them right.
+    pub fn scaled(&self, scale: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Scaled(scale).encode(&mut message) {
+            if crate::send(self.channel, &message[..n], &[]).is_ok() {
+                self.scale.set(scale);
+            }
+        }
+    }
+
+    /// The scale the window's pixels are drawn at, as last told the
+    /// display (`scaled`): 1 for a program that never said `scales`.
+    pub fn scale(&self) -> u8 {
+        self.scale.get()
+    }
+
+    /// Files may be dropped on this window (desktop-k232-1, K233), or no
+    /// longer: each comes as `Event::Dropped`, its file then `dropped`.
+    pub fn drops(&self, on: bool) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Drops(on).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// A file dragged (desktop-k232-1, K233), with the drag of its path
+    /// `drag` started, or alone: `file` - a channel to that file only, a
+    /// copy this program made of its own (`files::File::share`) - and its
+    /// plain `name`. Dropped on a window that takes drops, that window
+    /// gets the file, able to write it only if `writable` (and only if
+    /// `file` was opened so: the file service decides that, not this);
+    /// dropped on one that does not, the path is pasted, and the file
+    /// given to no one. `file` is given away, sent or not.
+    pub fn drag_file(&self, file: Handle, writable: bool, name: &str) -> Result<(), Error> {
+        let mut message = [0u8; 4 + gui::chooser::NAME_MAX];
+        let Some(n) = (Request::DragFile { writable, name }).encode(&mut message) else {
+            let _ = crate::close(file);
+            return Err(Error::InvalidArgument);
+        };
+        crate::send(self.channel, &message[..n], &[file]).inspect_err(|_| {
+            let _ = crate::close(file);
+        })
+    }
+
+    /// The file the last `Event::Dropped` brought (desktop-k232-1): that
+    /// file only, open to read (to write too only if the event said
+    /// `writable`). Taken once; `files::File::from_handle` reads it.
+    pub fn dropped(&self) -> Option<Handle> {
+        self.dropped.take()
+    }
+
     /// Makes `pixels` (`width` x `height`, in the screen's format, as a
     /// window's are) the desktop's picture (K231), or with `None` takes it
     /// away. The pixels go in a memory object of their own, sealed: the
@@ -702,6 +772,14 @@ impl Window {
             }
             handles = rest;
         }
+        // A dropped file (desktop-k232-1): kept for `dropped`, an older
+        // one not taken let go.
+        if let (Some(Event::Dropped { .. }), [file, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
+            if let Some(old) = self.dropped.replace(Some(*file)) {
+                let _ = crate::close(old);
+            }
+            handles = rest;
+        }
         for &handle in handles {
             let _ = crate::close(handle);
         }
@@ -718,6 +796,9 @@ impl Drop for Window {
             let _ = crate::close(memory);
         }
         if let Some(file) = self.chosen.take() {
+            let _ = crate::close(file);
+        }
+        if let Some(file) = self.dropped.take() {
             let _ = crate::close(file);
         }
         if self.channel != 0 {

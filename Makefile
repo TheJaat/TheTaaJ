@@ -1127,6 +1127,9 @@ APP_PROGRAMS += clock
 APP_PROGRAMS += calendar
 # The app guide's example (K275, toolkit-1): edit-test starts it.
 APP_PROGRAMS += greet
+# A window drawn at its monitor's scale, that takes dropped files
+# (desktop-k232-1): monitors64-test drives it; the app guide's example.
+APP_PROGRAMS += sharp
 # The host's gdb debugging a program (K262, debug-server-1).
 DISK_PROGRAMS += debugserver
 # Indexes and queries (J112): files found by their attributes.
@@ -5126,6 +5129,19 @@ screen64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/screen-test.sh x86_64 $(ISO64_IMG) $(SCREEN64_LOG).disk $(SCREEN64_LOG)
 	@echo "screen64-test passed"
 
+# A scale per monitor, windows drawn sharp at it, placed and moved across
+# monitors, a monitor taken away, and a file dropped on a window as the
+# file itself (K232, K233: desktop-k232-1). One boot, a virtio GPU of two
+# outputs (the first 2560x1440, doubled); `sharp` draws at its monitor's
+# scale and takes dropped files; /k232/note.txt is the file dropped.
+MONITORS64_LOG = $(BUILD_DIR)/monitors64.log
+monitors64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MONITORS64_LOG).disk,,sharp)
+	@printf 'Dropped as a file, K233' > $(MONITORS64_LOG).note && $(TFSTOOL_RS) mkdir $(MONITORS64_LOG).disk k232 > /dev/null \
+	    && $(TFSTOOL_RS) put $(MONITORS64_LOG).disk k232/note.txt $(MONITORS64_LOG).note > /dev/null
+	@$(KERNEL64_DIR)/scripts/monitors-test.sh $(ISO64_IMG) $(MONITORS64_LOG).disk $(MONITORS64_LOG)
+	@echo "monitors64-test passed"
+
 # DISCARD (J117, TRIM) through virtio-blk, NVMe and AHCI: three disks
 # beside the system's, a range discarded on each, the images read back.
 DISCARD64_LOG = $(BUILD_DIR)/discard64.log
@@ -8952,6 +8968,7 @@ TEST64_PARTS = \
 	http64-test \
 	aarch64-http-test \
 	screen64-test \
+	monitors64-test \
 	discard64-test \
 	tfscrypt64-test \
 	aarch64-tfscrypt-test \

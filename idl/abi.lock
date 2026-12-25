@@ -778,5 +778,12 @@ gpu 1 Unbound reply kind:u32 window:u32 why:u32 share:u32
 gpu 1 Presented reply kind:u32 serial:u32 time:u64
 gpu3d 1 Share 7 resource:u32
 gpu3d 1 Shared reply status:u8 share:u32 &proof
-window 1 Buffer 19 share:u32 &proof
+window 1 Buffer 22 share:u32 &proof
 window 1 Buffered reply kind:u8 status:u8
+window 1 Scaled 19 scale:u8
+window 1 DragFile 20 writable:u8 name:text &file
+window 1 Drops 21 on:u8
+window 1 Scale reply kind:u8 scale:u8
+window 1 Dropped reply kind:u8 writable:u8 name:text &file
+display 1 Scale 32 output:u8 scale:u8
+gpu 1 Outputs reply kind:u8 outputs:bytes

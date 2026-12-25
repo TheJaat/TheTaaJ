@@ -81,6 +81,12 @@ pub const CURSOR_COMMAND_SIZE: usize = HEADER + 32;
 
 /// How many scanouts GET_DISPLAY_INFO describes.
 pub const SCANOUTS_MAX: usize = 16;
+
+/// The configuration's events_read bit for a change of the display
+/// (VIRTIO_GPU_EVENT_DISPLAY): a monitor plugged in or out, or resized -
+/// GET_DISPLAY_INFO says what is there now; writing it to events_clear
+/// clears it (desktop-k232-1).
+pub const EVENT_DISPLAY: u32 = 1;
 /// GET_DISPLAY_INFO's answer: the header, then each scanout's rectangle
 /// (x, y, width, height), whether it is enabled, and flags.
 pub const DISPLAY_INFO_SIZE: usize = HEADER + SCANOUTS_MAX * 24;

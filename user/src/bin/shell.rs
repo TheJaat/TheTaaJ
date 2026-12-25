@@ -323,7 +323,7 @@ const HELP: &[(&str, &str)] = &[
     ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
     ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
     ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk fail SECONDS [writes] [at N]   a test: every read and write of the disk, or every write, fails (from the Nth write)\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
-    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
+    ("display", "display layout NAME   the keyboard's layout: us, dvorak, colemak,\n  de, fr, uk, es, it, se, fi, pt, ch, ru, gr, ua\n  (Alt+Shift, pressed and let go alone, switches it to us and back)\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay scale 1|2|3|auto [OUTPUT]   a monitor's scale (0, the first, unless named)\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay reader on|off   the screen reader (Ctrl+Alt+S): said aloud\ndisplay sticky on|off   sticky keys (Shift five times): a modifier held for the next key\ndisplay slowkeys on|off|MS   slow keys (right Shift 8 s): a key counts once held MS ms (300)\ndisplay bouncekeys on|off|MS   bounce keys: a key pressed again within MS ms (300) ignored\ndisplay mousekeys on|off   mouse keys (Shift+Alt+NumLock): the keypad moves the pointer,\n  5 clicks, + twice, / * - left, middle, right, 0 holds, . lets go\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash   a test: the display crashes, the windows come back\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
     ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
     ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
 ];
@@ -1824,6 +1824,26 @@ impl Shell {
                         }
                         (Some(_), None) => self.write(b"no display\n"),
                         (None, _) => say!(self, "usage: display accel LEVEL (0, off, to {})\n", abi::display::ACCEL_MAX),
+                    }
+                }
+                // A monitor's scale (K232, desktop-k232-1): chosen by
+                // hand, 1 to 3, or automatic again - output 0 (the first)
+                // unless another is named.
+                _ if rest.starts_with("scale") => {
+                    let mut words = rest["scale".len()..].split_whitespace();
+                    let scale = match words.next() {
+                        Some("auto") => Some(0),
+                        Some(n) => n.parse::<u8>().ok().filter(|n| (1..=3).contains(n)),
+                        None => None,
+                    };
+                    let output = words.next().map_or(Some(0), |n| n.parse::<u8>().ok().filter(|n| *n < 4));
+                    match (scale, output, words.next(), self.screen) {
+                        (Some(scale), Some(output), None, Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::SCALE, output, scale], &[]);
+                            say!(self, "display: output {output} at scale {}\n", if scale == 0 { "auto" } else { ["", "1", "2", "3"][usize::from(scale)] });
+                        }
+                        (Some(_), Some(_), None, None) => self.write(b"no display\n"),
+                        _ => self.write(b"usage: display scale 1|2|3|auto [OUTPUT 0-3]\n"),
                     }
                 }
                 // High contrast and the magnifier (K127).

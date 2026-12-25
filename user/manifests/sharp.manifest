@@ -1,0 +1,4 @@
+# sharp: a window drawn at its monitor's scale that takes dropped
+# files (desktop-k232-1, K232 and K233). A dropped file comes as its own
+# handle with the drop - no access to files of its own is needed.
+uses windows
