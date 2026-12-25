@@ -351,12 +351,12 @@ impl TheTaaJ {
         let mut actions = Vec::new();
         for redirection in &command.redirections {
             actions.push(match redirection {
-                Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS },
+                Redirection::In { fd, path } => Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: INPUT_FLAGS, mode: 0o666 },
                 Redirection::Out { fd, path, append } => {
-                    Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append) }
+                    Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: output_flags(*append), mode: 0o666 }
                 }
                 Redirection::ReadWrite { fd, path } => {
-                    Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: READ_WRITE_FLAGS }
+                    Action::Open { descriptor: *fd as c_int, path: path.clone(), flags: READ_WRITE_FLAGS, mode: 0o666 }
                 }
                 Redirection::Copy { fd, to } => Action::Dup2 { from: *to as c_int, to: *fd as c_int },
                 Redirection::Close { fd } => Action::Close(*fd as c_int),
@@ -589,13 +589,22 @@ impl System for TheTaaJ {
         }
     }
 
+    /// libc's own (J122): open's and mkdir's modes lose its bits, and
+    /// the programs this shell starts begin with it.
     fn set_umask(&mut self, mask: u32) {
         crate::status::umask(mask);
     }
 
-    /// This shell's own time; its children's is not counted here.
+    /// The mask this shell was started with: its starter's (J122).
+    fn mask_now(&mut self) -> u32 {
+        crate::status::mask_now()
+    }
+
+    /// This shell's own time, and its children's that it waited for
+    /// (J122: libc counts each as waitpid lets it go, spawn.rs) - theirs
+    /// only, not what their own children used.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
-        (Some(taaj::process_cpu_ns()), None)
+        (Some(taaj::process_cpu_ns()), Some(crate::mask::children_ns()))
     }
 
     fn backgrounds(&self) -> bool {

@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_int, c_long, c_void, CStr};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr;
 use core::sync::atomic::Ordering;
 
@@ -243,6 +243,11 @@ impl State {
         while let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) {
             let handle = (count == 1).then_some(handles[0]);
             let entry = Entry::decode(&message[..length]).filter(|entry| entry.has_handle() == handle.is_some());
+            // The parent's umask (J122): this program's from the start.
+            if let Some(Entry::Mask { mask }) = entry {
+                crate::mask::set(u32::from(mask));
+                continue;
+            }
             // One of the parent's mounts: kept for the namespace, below.
             if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
                 if let Ok(directory) = taaj::files::File::from_handle(handle) {
@@ -455,25 +460,39 @@ pub(crate) unsafe fn text<'a>(path: *const c_char) -> Result<&'a str, c_int> {
 /// 17) and its memory store share.
 pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 
-/// `open(path, flags)`: what the C function `open` calls (libc/c/fcntl.c
-/// - it takes `...`, for a third argument nothing here uses).
+/// `open(path, flags)`, a file it makes 0666 less the umask: for this
+/// library's own opens, and C's from before fcntl.c passed the mode.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_open(path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's promise, passed on.
-    unsafe { __taaj_openat(crate::at::AT_FDCWD, path, flags) }
+    unsafe { __taaj_openat_mode(crate::at::AT_FDCWD, path, flags, 0o666) }
 }
 
-/// `openat(dirfd, path, flags)`: open, with `path` taken from the
-/// directory `dirfd` is open on (at.rs) - what the C function `openat`
-/// calls (libc/c/fcntl.c).
+/// `openat(dirfd, path, flags)`: as `__taaj_open`, from `dirfd`.
 ///
 /// # Safety
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { __taaj_openat_mode(dirfd, path, flags, 0o666) }
+}
+
+/// `openat(dirfd, path, flags, mode)`: open, with `path` taken from the
+/// directory `dirfd` is open on (at.rs) - what the C functions `open`
+/// and `openat` call (libc/c/fcntl.c), `mode` their third argument
+/// (read only with O_CREAT). A file made here gets `mode` less the
+/// umask (J122, `mask::plan`): the service makes every file 0644, so a
+/// mode that comes to anything else is set once the file is made - and
+/// only if it was made here, never on one that was there.
+///
+/// # Safety
+/// `path` must be null or point to a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_openat_mode(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
@@ -525,7 +544,7 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
                 },
             }
         };
-        let mut opened = open_as(flags);
+        let mut opened = open_making(flags, mode, &open_as);
         // A directory opened only to read, without O_DIRECTORY, is opened
         // as with it (open-dir-1), as Linux does: POSIX's EISDIR is for
         // opening one to write. CPython's shutil.rmtree, os.fwalk and
@@ -560,6 +579,37 @@ pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags:
         state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
+}
+
+/// `open_as(flags)`, a file made by it given `mode` less the umask (J122,
+/// `mask::plan`) - open's, and posix_spawn's file actions' beyond 2. The
+/// service makes every file 0644: a mode that comes to that asks once,
+/// as before. Another is set once the file is made, and only if it was
+/// made here: with O_EXCL first where O_EXCL was not asked, so that a
+/// file made here is told from one that was there; there already, it is
+/// opened as asked (a second request, only then). Set on the open file,
+/// not by its name (renamed meanwhile, it is still the file); a store
+/// that keeps no modes refusing it does not undo the open - the file is
+/// made, as POSIX's open must leave it. Not for use inside `with` if
+/// the umask may not be taken yet: callers are in it already.
+pub(crate) fn open_making(
+    flags: c_int,
+    mode: c_uint,
+    open_as: impl Fn(c_int) -> Result<(taaj::files::File, String), FileError>,
+) -> Result<(taaj::files::File, String), FileError> {
+    use crate::mask::Plan;
+    let (opened, made_mode) = match crate::mask::plan(flags & O_CREAT != 0, flags & O_EXCL != 0, mode, crate::mask::get()) {
+        Plan::AsAsked => (open_as(flags), None),
+        Plan::Exclusive(mode) => (open_as(flags), Some(mode)),
+        Plan::ExclusiveFirst(mode) => match open_as(flags | O_EXCL) {
+            Err(FileError::Refused(taaj::files::Status::Exists)) => (open_as(flags), None),
+            made => (made, Some(mode)),
+        },
+    };
+    if let (Ok((file, _)), Some(mode)) = (&opened, made_mode) {
+        let _ = file.set_mode(mode);
+    }
+    opened
 }
 
 /// `files.open_reached(name, wanted)`: the file, and where it was opened

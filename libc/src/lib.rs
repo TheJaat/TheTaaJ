@@ -126,6 +126,9 @@ pub mod sched;
 pub mod semaphores;
 /// Named semaphores' deciding (semopen-1): host-tested on its own.
 pub mod named;
+/// The file mode mask and the children's time (J122): host-tested on
+/// its own.
+pub mod mask;
 pub mod spawn;
 pub mod status;
 pub mod statvfs;

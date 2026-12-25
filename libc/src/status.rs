@@ -1,9 +1,9 @@
 //! What files are, and directories: stat, fstat, lstat; mkdir, rmdir,
 //! access; opendir, readdir, closedir, rewinddir; utimensat, futimens,
 //! utime, utimes, which mark a file changed. And the calls about
-//! permissions, which TheTaaJ's files do not have (chmod, fchmod,
-//! umask): sys/stat.h says what each field of `struct stat` can and
-//! cannot say here.
+//! permissions (chmod, fchmod, umask), which TheTaaJ's files keep
+//! (J76) and nothing enforces yet: sys/stat.h says what each field of
+//! `struct stat` can and cannot say here.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -284,7 +284,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
     }
 }
 
-/// `mkdir(path, mode)`: a new, empty directory. The mode is not kept.
+/// `mkdir(path, mode)`: a new, empty directory, with `mode` less the
+/// umask (`mkdirat`).
 ///
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
@@ -306,12 +307,13 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    // With its mode, less umask's 022, where modes are kept (J76) - and
-    // not a second commit for the default.
+    // With its mode, less the umask (J122; a constant 022 before), where
+    // modes are kept (J76) - and not a second commit for the service's
+    // own 0755. The mask is read in `with`: a parent's is taken there,
+    // at the first use of the descriptors' state (descriptors.rs).
     let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
         place.files.make_directory(&place.name).map_err(reason)?;
-        let mode = mode & 0o7777 & !0o022;
-        if mode != 0o755 {
+        if let Some(mode) = crate::mask::directory(mode, crate::mask::get()) {
             place.files.set_mode(&place.name, mode).map_err(reason)?;
         }
         Ok(())
@@ -448,11 +450,23 @@ pub extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
     change_fd(fd, |file| file.set_mode(mode & 0o7777))
 }
 
-/// `umask(mask)`: the permissions new files do not get. There are none
-/// to take away; 022 is what a Unix program expects to hear.
+/// `umask(mask)`: the permissions new files and directories do not get
+/// (J122): open's and mkdir's modes lose these bits, and the programs
+/// this one starts begin with the same mask (spawn.rs hands it down).
+/// Its permission bits are kept; the mask before is returned. (Until
+/// J122's rest it was always 022, and a mask set was forgotten.)
 #[no_mangle]
-pub extern "C" fn umask(_mask: c_uint) -> c_uint {
-    0o022
+pub extern "C" fn umask(mask: c_uint) -> c_uint {
+    mask_now();
+    crate::mask::set(mask)
+}
+
+/// The umask now: the descriptors' state made first, where a parent's
+/// mask is taken (descriptors.rs) - it must not come after, and undo, a
+/// mask set here. Not for use inside `with`.
+pub(crate) fn mask_now() -> u32 {
+    with(|_| ());
+    crate::mask::get()
 }
 
 // ---- directories ----
