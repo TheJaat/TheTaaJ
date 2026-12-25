@@ -1690,14 +1690,16 @@ pub fn cpu_features(which: u64) -> Result<u64, Error> {
 
 /// The size of a page on this machine, in bytes (K161): what memory
 /// objects, reservations and protections are counted in. Asked of the
-/// kernel once, then remembered.
+/// kernel once, then remembered. The one source every program and libc
+/// (sysconf, getpagesize, AT_PAGESZ) reads; always a power of two from
+/// abi::PAGE_SIZE_MIN to abi::PAGE_SIZE_MAX (`abi::page_size_from`).
 pub fn page_size() -> u64 {
     static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
     if known != 0 {
         return known;
     }
-    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    let size = abi::page_size_from(syscall(call::PAGE_SIZE, 0, 0, 0));
     KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
     size
 }

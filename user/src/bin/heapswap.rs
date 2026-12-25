@@ -379,10 +379,15 @@ fn hostile() -> i64 {
     check(taken == 64 && refused == 16, "64 pieces taken in a session, the rest refused");
 
     // 4. A STORE off a page's start, sent on a session's own pager
-    // channel: refused (swapd says so), and swapd goes on.
+    // channel: refused (swapd says so), and swapd goes on. A whole
+    // page's STORE is more than a program's message may hold once the
+    // page is 16 KiB (MESSAGE_MAX: only the kernel sends those), and the
+    // send was refused before swapd saw it (k161-pagesize-2): as much of
+    // one as a message holds, which swapd's offset check reads all the
+    // same. With 4 KiB pages it is the whole STORE, as before.
     if let Some(forged) = session(service) {
         if piece(forged, 1, mib).is_some_and(|(status, _)| status == 0) {
-            let mut store = alloc::vec![0x66u8; abi::pager::HEADER + page as usize];
+            let mut store = alloc::vec![0x66u8; (abi::pager::HEADER + page as usize).min(abi::MESSAGE_MAX as usize)];
             store[..abi::pager::HEADER].copy_from_slice(&abi::pager::encode(abi::pager::STORE, 1, mib - page / 2));
             let _ = taaj::send(forged.1, &store, &[]);
         }
@@ -484,7 +489,8 @@ fn deaf() -> i64 {
     let mut block: Vec<u8> = Vec::with_capacity(8 << 20);
     block.resize(8 << 20, 0x3c);
     let waited = taaj::ticks() - start;
-    let right = block.iter().step_by(4096).all(|&byte| byte == 0x3c);
+    // A byte of each page (K161: this machine's).
+    let right = block.iter().step_by(taaj::page_size() as usize).all(|&byte| byte == 0x3c);
     // Asked again: the switch is off now, no second wait.
     let again = taaj::ticks();
     let second: Vec<u8> = alloc::vec![1; 8 << 20];
@@ -642,7 +648,9 @@ fn zero() -> i64 {
     // Counted from just before the discard, not from `written`: the
     // reader's `join` above unmaps its stack, and the page of it the
     // reader touched is given back then - one page more than the discard
-    // gave (k92-discard-1: "129 of 128" in round 4's heapswap64-test).
+    // gave (k92-discard-1: "129 of 128" in round 4's heapswap64-test;
+    // k161-pagesize-2 found the same with 16 KiB pages). Only the discard
+    // is between this count and the next.
     let kept = taaj::memory_used();
     let discarded = taaj::memory_discard(base, half * page).is_ok();
     let dropped = kept.saturating_sub(taaj::memory_used()) / page;

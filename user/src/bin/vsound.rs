@@ -129,7 +129,7 @@ impl Device {
     /// kernel says the handles are, maps them, starts the modern
     /// interface with its four queues, offers the event buffers.
     fn start(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<(Device, u32, u32), &'static str> {
-        let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+        let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
         let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
         if info.dma_size < DMA_NEEDED as u64 || u64::from(info.registers_size) < u64::from(mmio::CONFIG) + 12 || !fits {
             return Err("no usable device description");
@@ -138,7 +138,7 @@ impl Device {
         let memory = taaj::memory_map(dma, true).map_err(|_| "its DMA memory cannot be mapped")?;
         // SAFETY: the registers' page is mapped and reaches `end`
         // (checked above); `Mapped` keeps every access inside.
-        let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page()), info.registers_size) });
+        let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page(taaj::page_size())), info.registers_size) });
         if place.0.read32(mmio::MAGIC) != mmio::MAGIC_VALUE || place.0.read32(mmio::DEVICE_ID) != mmio::DEVICE_SOUND {
             return Err("these are not a virtio sound device's registers");
         }

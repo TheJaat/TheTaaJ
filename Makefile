@@ -768,7 +768,15 @@ EXPECT_SHELL = \[logind\] ready: logging in over SSH;unknown command: Hi;  PID  
 # (12 directories since users-system-1: /system, the packages in use, which ls is given - m4-all-1's first test64.)
 EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  system/;^ +dir  tmp/;^ +dir  var/;^12 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
-EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
+# `broken` is primes' first 300 bytes. The kernel sees a program file
+# as its memory object, whole pages: past the file's end it reads zeros.
+# Up to 16 KiB pages primes' segments lie past the cut's last page, and
+# the file is refused; in one 64 KiB page all of them fit, the file is
+# started and killed at its first instruction (zeros). The kernel would
+# need the file's length with the image to refuse it there - left
+# (k161-pagesize-2's journal).
+EXPECT_BROKEN = $(if $(filter 64k,$(A64_PAGES)),^broken was killed by the kernel,^error: broken is not a program)
+EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;$(EXPECT_BROKEN);^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^cd: too many arguments;^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
 EXPECT_MOVE  = ^thatched\s*$$;^roof\s*$$;^ln: docs as hut2: is a directory;^ln: hut as tmp/hut: not under the same mount;^cat: hut: no such file;^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
@@ -3397,6 +3405,27 @@ KERNEL_A64_TARGET = aarch64-unknown-none-softfloat
 USER_A64_TARGET   = aarch64-unknown-none
 KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
 KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image
+# A64_PAGES=16k or 64k (K161, k161-pagesize-2): every AArch64 target
+# then builds and boots the kernel with that page size - its own build
+# directory and image, the ones aarch64-test.sh's pages-16k/-64k boots
+# make - so the whole system runs at 16 or 64 KiB pages:
+#   make aarch64-keys-test A64_PAGES=16k
+# The programs are the same files at any page size (entry 350: their
+# segments 64 KiB apart). A cortex-a72 has no 16 KiB pages, so the
+# boots run on QEMU's `max` CPU. Each test keeps its own memory size
+# (a 64 KiB kernel boots in 512 MiB or less: k161-pagesize-2). PAGE_KIB
+# tells the check scripts the page size their counts are in.
+A64_PAGES =
+ifneq ($(A64_PAGES),)
+ifeq ($(filter 16k 64k,$(A64_PAGES)),)
+$(error A64_PAGES is 16k or 64k, not $(A64_PAGES))
+endif
+KERNEL_A64_FEATURES = --features pages-$(A64_PAGES) --target-dir target/aarch64-pages-$(A64_PAGES)
+KERNEL_A64_ELF    = $(KERNEL64_DIR)/target/aarch64-pages-$(A64_PAGES)/$(KERNEL_A64_TARGET)/release/kernel64
+KERNEL_A64_IMAGE  = $(BUILD_DIR)/aarch64/Image-pages-$(A64_PAGES)
+export CPU = max
+export PAGE_KIB = $(patsubst %k,%,$(A64_PAGES))
+endif
 # How the Image is made from the ELF (kernel-aarch64), said once: the
 # self-build's AArch64 driver runs the same (selfbuild-a64-1).
 KERNEL_A64_IMAGE_FLAGS = -O binary
@@ -3471,8 +3500,8 @@ ifeq ($(HAVE_CC),yes)
 endif
 
 kernel-aarch64: user-aarch64 cprogs-aarch64
-	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
-	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/$(KERNEL_A64_TARGET)/release/kernel64
+	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_A64_TARGET) $(KERNEL_A64_FEATURES)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_A64_ELF)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(LLVM_OBJCOPY) $(KERNEL_A64_IMAGE_FLAGS) $(KERNEL_A64_ELF) $(KERNEL_A64_IMAGE).new && mv -f $(KERNEL_A64_IMAGE).new $(KERNEL_A64_IMAGE)
 

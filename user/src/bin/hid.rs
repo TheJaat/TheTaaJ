@@ -139,7 +139,7 @@ impl Device {
     /// against what the kernel says the handles are, maps them, asks
     /// the device what it is, sets up its queue and fills it.
     fn start(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Device, &'static str> {
-        let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+        let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
         let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
         let room = u64::from(mmio::CONFIG) + u64::from(vinput::CONFIG_ANSWER) + vinput::ANSWER_MAX as u64;
         if info.dma_size < DMA_NEEDED || u64::from(info.registers_size) < room || !fits {
@@ -148,7 +148,7 @@ impl Device {
         let page = map(registers, "the device's registers").ok_or("its registers cannot be mapped")?;
         let memory = map(dma, "the DMA memory").ok_or("its DMA memory cannot be mapped")?;
         // SAFETY: inside the mapping (checked above).
-        let registers = unsafe { page.add(info.offset_in_page()) }.cast::<u32>();
+        let registers = unsafe { page.add(info.offset_in_page(taaj::page_size())) }.cast::<u32>();
         if !registers.is_aligned() {
             return Err("no usable device description");
         }

@@ -79,7 +79,9 @@ fn pattern(seed: u8) -> [u8; LENGTH] {
 
 /// LENGTH bytes at `offset` into a mapping of a page or more.
 fn bytes(base: *mut u8, offset: usize) -> &'static mut [u8] {
-    assert!(offset + LENGTH <= 4096);
+    // A page of this machine's (K161): the DMA memory and the program's
+    // memory object are both at least that.
+    assert!(offset + LENGTH <= taaj::page_size() as usize);
     // SAFETY: inside the mapping's first page (checked above), which
     // callers have mapped - the DMA memory, or the program's page.
     unsafe { core::slice::from_raw_parts_mut(base.add(offset), LENGTH) }
@@ -100,7 +102,7 @@ fn checks(edu: &Edu, info: &PciDeviceInfo, dma: *mut u8, device: Handle) -> Resu
 
     // 2. A page of this program's, mapped for the device (K80): the
     // device's addresses are 32 bits (the test machine's dma_mask).
-    let page = taaj::memory_create(4096).map_err(|_| "no memory")?;
+    let page = taaj::memory_create(taaj::page_size()).map_err(|_| "no memory")?;
     let mine = taaj::memory_map(page, true).map_err(|_| "the page would not map")?;
     bytes(mine, 0).copy_from_slice(&pattern(2));
     let (mapping, at) = match taaj::device::dma_map(device, page, 32) {

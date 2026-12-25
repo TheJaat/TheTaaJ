@@ -38,6 +38,8 @@ struct Pretend {
     known: Option<Region>,
     /// Its load bias, if it says one (`Debugee::load_bias`).
     bias: Option<u64>,
+    /// Its page size, if it says one (`Debugee::page_size`).
+    page: Option<u64>,
 }
 
 impl Pretend {
@@ -71,6 +73,7 @@ impl Pretend {
             known: None,
             hardware_refuses: false,
             bias: None,
+            page: None,
         }
     }
 
@@ -207,6 +210,9 @@ impl Debugee for Pretend {
     }
     fn load_bias(&mut self) -> Option<u64> {
         self.bias
+    }
+    fn page_size(&mut self) -> u64 {
+        self.page.unwrap_or(0x1000)
     }
     fn hardware_slots(&mut self) -> Option<Slots> {
         self.hardware.map(|_| Slots { execute: alloc::vec![0, 1, 2, 3], watch: alloc::vec![0, 1, 2, 3] })
@@ -1017,4 +1023,14 @@ fn what_lldb_asks_beyond_gdb() {
     assert_eq!(answer(&mut server, &alloc::format!("qMemoryRegionInfo:{:x}", CODE + 5)), "start:400000;size:1000;permissions:rx;");
     server.debugee.known = Some(Region { start: 0, size: 0x10000, read: false, write: false, execute: false });
     assert_eq!(answer(&mut server, "qMemoryRegionInfo:c"), "start:0;size:10000;", "known and unmapped: no permissions");
+
+    // K161: probed in the debugee's own pages - 16 KiB ones on an AArch64
+    // kernel with bigger pages; a size that is no power of two is not
+    // taken (4 KiB, as before).
+    let mut server = Server::new(Pretend::new(Arch::Aarch64));
+    server.debugee.page = Some(0x4000);
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:123456789"), "start:123454000;size:4000;");
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:3fff"), "start:0;size:4000;");
+    server.debugee.page = Some(0x3000);
+    assert_eq!(answer(&mut server, "qMemoryRegionInfo:123456789"), "start:123456000;size:1000;");
 }

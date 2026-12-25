@@ -145,7 +145,10 @@ pub struct Driver {
     pub name: &'static str,
     pub kind: Kind,
     /// How many pages of DMA memory its device gets. Each driver says in
-    /// its source where in them its queues and buffers lie.
+    /// its source where in them its queues and buffers lie. Pages of
+    /// abi::PAGE_SIZE_MIN, as every `*_PAGES` here, so the layouts are
+    /// known when built; init asks the kernel for as many bytes in the
+    /// machine's own pages (`in_pages_of`, K161).
     pub dma_pages: u64,
     pub matches: Match,
 }
@@ -338,6 +341,15 @@ pub const USB_STICK_BUFFER_PAGES: u64 = usb::storage::BUFFER.div_ceil(4096) as u
 /// each batch of isochronous packets (`usb::audio::BUFFER`).
 pub const USB_SOUND_BUFFER_PAGES: u64 = usb::audio::BUFFER.div_ceil(4096) as u64;
 
+/// `min_pages` pages of abi::PAGE_SIZE_MIN (the tables' unit) in pages
+/// of `page_size` bytes, rounded up (K161): what init asks the kernel for.
+/// The same number with 4 KiB pages; a quarter (rounded up) with 16 KiB
+/// ones - not four times the memory, as the tables' numbers taken as the
+/// machine's pages would have been.
+pub fn in_pages_of(min_pages: u64, page_size: u64) -> u64 {
+    min_pages.saturating_mul(abi::PAGE_SIZE_MIN).div_ceil(page_size.max(abi::PAGE_SIZE_MIN))
+}
+
 /// How many pages of DMA memory `driver`'s device gets: the same for
 /// every row of that driver.
 pub fn dma_pages(driver: &str) -> Option<u64> {
@@ -486,6 +498,25 @@ mod odd_tables;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// K161: the tables' pages are 4 KiB; init asks for as many bytes in
+    /// the machine's pages, never fewer, and the same at 4 KiB.
+    #[test]
+    fn dma_pages_in_the_machines_pages() {
+        for row in DRIVERS {
+            assert_eq!(in_pages_of(row.dma_pages, 4096), row.dma_pages, "{}: unchanged at 4 KiB", row.name);
+            for page in [16u64 << 10, 64 << 10] {
+                let pages = in_pages_of(row.dma_pages, page);
+                assert!(pages * page >= row.dma_pages * 4096, "{} at {page}: room for its layout", row.name);
+                assert!(pages == 0 || (pages - 1) * page < row.dma_pages * 4096, "{} at {page}: no page more than needed", row.name);
+            }
+        }
+        assert_eq!(in_pages_of(BLK_DMA_PAGES, 16 << 10), 265_u64.div_ceil(4));
+        assert_eq!(in_pages_of(1, 64 << 10), 1, "a part of a page is a page");
+        assert_eq!(in_pages_of(0, 16 << 10), 0);
+        assert_eq!(in_pages_of(3, 0), 3, "no page size: the smallest");
+        assert_eq!(in_pages_of(u64::MAX, 4096), u64::MAX / 4096 + 1, "no overflow");
+    }
 
     #[test]
     fn a_driver_gets_only_its_own_words_from_the_command_line() {

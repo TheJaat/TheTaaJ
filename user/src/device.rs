@@ -353,7 +353,7 @@ pub fn claim_mmio(handle: Handle, info: &MmioDeviceInfo, name: &str) -> Result<(
         "[{name}] {:#x} virtio kind {}: registers in the page at {:#x}, {} KiB DMA at {:#x}, {}",
         info.registers,
         info.device,
-        info.registers & !0xFFF,
+        info.registers & !(crate::page_size() - 1),
         info.dma_size / 1024,
         info.dma_physical,
         if interrupt.is_some() { "an interrupt" } else { "no interrupt (polled)" }

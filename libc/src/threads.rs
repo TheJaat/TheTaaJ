@@ -1048,7 +1048,11 @@ fn main_stack() -> (usize, usize) {
             wanted = u64::from_le_bytes(h[40..48].try_into().unwrap_or([0; 8]));
         }
     }
-    let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
+    // Whole pages of the machine's, as the kernel rounds it (elf.rs):
+    // `stack::size` rounds to 4 KiB only, which with 16 or 64 KiB pages
+    // said a stack up to a page smaller than the one mapped
+    // (k161-pagesize-2).
+    let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT).next_multiple_of(taaj::page_size());
     let top = match STACK_TOP.load(Ordering::Relaxed) {
         0 => abi::stack::TOP as usize,
         top => top,

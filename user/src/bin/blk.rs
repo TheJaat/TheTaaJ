@@ -855,7 +855,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
 fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // What must hold for the register accesses to be inside what gets
     // mapped: asked of the kernel, not taken from the description.
-    let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+    let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
     let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
     if info.dma_size < DMA_NEEDED || u64::from(info.registers_size) < u64::from(mmio::CONFIG) + 8 || !fits {
         println!("[blk] no usable device description");
@@ -867,7 +867,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     // on a multiple of four, as the cast needs, or the device is not
     // one - which `start_mapped` finds out from the magic number.
     let mut disk = unsafe {
-        let registers = page.add(info.offset_in_page()).cast::<u32>();
+        let registers = page.add(info.offset_in_page(taaj::page_size())).cast::<u32>();
         if !registers.is_aligned() {
             println!("[blk] no usable device description");
             return Err(2);

@@ -299,7 +299,8 @@ pub struct Region {
     pub execute: bool,
 }
 
-/// The page size `qMemoryRegionInfo` probes by.
+/// The page size `qMemoryRegionInfo` probes by when the debugee does not
+/// say its own (`Debugee::page_size`): the smallest page of both CPUs.
 const PAGE: u64 = 4096;
 
 /// The program being debugged: TheTaaJ's debugging calls in
@@ -340,6 +341,13 @@ pub trait Debugee {
     /// `memory_region`).
     fn region(&mut self, _address: u64) -> Option<Region> {
         None
+    }
+    /// The size of the debugee's pages, a power of two: what an unknown
+    /// region is probed and answered in (K161: 16 or 64 KiB on an AArch64
+    /// kernel with bigger pages, where a 4 KiB answer would cut a page in
+    /// parts that cannot differ).
+    fn page_size(&mut self) -> u64 {
+        PAGE
     }
     /// The hardware slots; None if there are none.
     fn hardware_slots(&mut self) -> Option<Slots> {
@@ -814,12 +822,13 @@ impl<D: Debugee> Server<D> {
             }
             return Reply::Packet(reply.into_bytes());
         }
-        let page = address & !(PAGE - 1);
+        let size = Some(self.debugee.page_size()).filter(|size| size.is_power_of_two()).unwrap_or(PAGE);
+        let page = address & !(size - 1);
         let mut byte = [0u8; 1];
         if self.debugee.read(page, &mut byte) {
             return error();
         }
-        Reply::Packet(format!("start:{page:x};size:{PAGE:x};").into_bytes())
+        Reply::Packet(format!("start:{page:x};size:{size:x};").into_bytes())
     }
 
     /// One packet's answer.

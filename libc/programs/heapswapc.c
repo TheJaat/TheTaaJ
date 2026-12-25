@@ -12,12 +12,14 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 /* libc's (libc/src/memory.rs): swap pieces, reserved regions, sessions. */
 void __taaj_heap_regions(unsigned long long out[3]);
 
 #define BLOCK (256 * 1024)
-#define PAGE 4096
+/* A word on each page of this machine's (K161): asked, not 4096. */
+#define PAGE ((size_t)sysconf(_SC_PAGESIZE))
 
 int main(int argc, char **argv) {
     long mib = argc > 1 ? atol(argv[1]) : 32;

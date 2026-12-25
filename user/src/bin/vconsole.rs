@@ -364,7 +364,7 @@ fn start_mmio(device: Handle, info: MmioDeviceInfo, dma: Handle) -> Result<Conso
     if let Some(line) = interrupt {
         let _ = taaj::close(line);
     }
-    let end = info.offset_in_page() as u64 + u64::from(info.registers_size);
+    let end = info.offset_in_page(taaj::page_size()) as u64 + u64::from(info.registers_size);
     let fits = taaj::memory_size(registers).is_ok_and(|size| end <= size);
     if info.dma_size < DMA_NEEDED || u64::from(info.registers_size) < u64::from(mmio::CONFIG) || !fits {
         return Err("no usable device description");
@@ -373,7 +373,7 @@ fn start_mmio(device: Handle, info: MmioDeviceInfo, dma: Handle) -> Result<Conso
     let memory = taaj::memory_map(dma, true).map_err(|_| "its DMA memory cannot be mapped")?;
     // SAFETY: the registers' page is mapped and reaches `end` (checked
     // above); `Mapped` keeps every access inside.
-    let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page()), info.registers_size) });
+    let mut place = modern::Mmio(unsafe { Mapped::new(page.add(info.offset_in_page(taaj::page_size())), info.registers_size) });
     if place.0.read32(mmio::MAGIC) != mmio::MAGIC_VALUE || place.0.read32(mmio::DEVICE_ID) != mmio::DEVICE_CONSOLE {
         return Err("these are not a virtio console's registers");
     }
