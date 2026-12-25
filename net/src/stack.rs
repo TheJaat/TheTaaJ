@@ -28,9 +28,12 @@
 //!
 //! Time is a number of milliseconds from anywhere, only ever compared.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use crate::sync::{Mutex, RwLock};
 
 use crate::tcp::{Buffers, Connection, State};
 use crate::wire::{arp, ethernet, icmp, ipv4, ipv6, tcp, udp, Bad};
@@ -355,6 +358,14 @@ pub trait Wire {
         hint.finish(&mut copy);
         self.send(&copy);
     }
+
+    /// Something was put on queue `queue` (K203 step 3): shard `queue`'s,
+    /// or the control path's (the last). The thread that serves it is to
+    /// be woken, if that is another than this one. A wire with one
+    /// thread has nobody to wake.
+    fn wake(&mut self, queue: usize) {
+        let _ = queue;
+    }
 }
 
 impl<F: FnMut(&[u8])> Wire for F {
@@ -381,6 +392,10 @@ pub enum Received<'a> {
     /// A piece of a packet (K34), kept until the rest come.
     Piece,
     Dropped(Why),
+    /// For shard .0, served by another thread (K203 step 3): put on its
+    /// queue. Only ever seen inside the stack - `receive_on` says
+    /// `Handled` for it.
+    Passed(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -492,16 +507,21 @@ impl Neighbour {
 }
 
 /// A packet waiting for a card's address: the whole frame, all but
-/// its first six bytes.
+/// its first six bytes, and its HINT for the card (K58).
 struct Held {
-    used: bool,
-    next_hop: Ip,
-    /// The interface it goes out of (K57).
-    on: usize,
-    length: usize,
-    frame: [u8; FRAME_MAX],
-    /// Its HINT for the card (K58).
+    frame: Vec<u8>,
     hint: Option<Hint>,
+}
+
+/// The packets waiting for one address on one interface (K203 step 3):
+/// whoever learns the address - an answer to ARP or Neighbour Discovery,
+/// on the control path - sends them all, in the order they were held,
+/// whichever shard's thread held each.
+struct Wait {
+    ip: Ip,
+    /// The interface they go out of (K57).
+    on: usize,
+    frames: VecDeque<Held>,
 }
 
 enum Route {
@@ -600,11 +620,13 @@ pub struct Tables {
 
 /// Who has which card address (ARP's and Neighbour Discovery's answers),
 /// and the frames held back waiting for one (K203's split): read on
-/// every send, changed when an answer comes or an entry ages - its own
-/// part, to be behind its own short lock once shards are threads.
+/// every send, changed when an answer comes or an entry ages - behind a
+/// reader's lock (`Common`), read by every thread, written by a send
+/// that finds nobody known and by the control path.
 pub struct Neighbours {
     table: [Neighbour; NEIGHBOURS],
-    held: [Held; HELD],
+    /// A wait list for each address being asked for; HELD frames in all.
+    waits: Vec<Wait>,
 }
 
 /// The frame being built, by the control path or by one shard: each has
@@ -637,6 +659,8 @@ impl Frame {
 /// shard's connection is served. One shard, served by the one thread,
 /// is today's stack; several, each a thread, are K203's later steps.
 pub struct Shard {
+    /// Which shard it is.
+    index: usize,
     /// The connections, by their place in this shard.
     slots: Vec<Option<Slot>>,
     /// Each place's ends - its port here, the other's port and address -
@@ -655,69 +679,132 @@ pub struct Shard {
 }
 
 impl Shard {
-    fn new(places: usize) -> Shard {
-        Shard { slots: (0..places).map(|_| None).collect(), ends: alloc::vec![None; places], deferred: Vec::new(), frame: Frame::new(), counters: Counters::default() }
-    }
-
-    /// How many connections it has.
-    fn load(&self) -> usize {
-        self.slots.iter().flatten().count()
+    fn new(index: usize, places: usize) -> Shard {
+        Shard { index, slots: (0..places).map(|_| None).collect(), ends: alloc::vec![None; places], deferred: Vec::new(), frame: Frame::new(), counters: Counters::default() }
     }
 
     fn free_place(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
     }
 
-    /// `slot` in place `place`.
-    fn fill(&mut self, place: usize, slot: Slot) {
+    /// A free place that is not owed to a connection to itself whose SYN
+    /// has not come yet (`Common::promised`): what any new connection
+    /// here may take.
+    fn free_place_leaving(&self, common: &Common) -> Option<usize> {
+        let free = self.slots.iter().filter(|slot| slot.is_none()).count();
+        if free > common.promised[self.index].load(Ordering::Acquire) { self.free_place() } else { None }
+    }
+
+    /// `slot` in place `place` - its port counted as used, and the
+    /// shard's load (K203 step 3: others look at both).
+    fn fill(&mut self, common: &Common, place: usize, slot: Slot) {
+        *common.ports.lock().entry(slot.local_port).or_insert(0) += 1;
+        common.loads[self.index].fetch_add(1, Ordering::Relaxed);
         self.ends[place] = Some((slot.local_port, slot.remote_port, slot.remote));
         self.slots[place] = Some(slot);
     }
 
     /// Place `place` free again.
-    fn empty(&mut self, place: usize) {
+    fn empty(&mut self, common: &Common, place: usize) {
+        if let Some(slot) = self.slots[place].take() {
+            release_port(common, slot.local_port);
+            common.loads[self.index].fetch_sub(1, Ordering::Relaxed);
+        }
         self.ends[place] = None;
-        self.slots[place] = None;
     }
 }
 
-/// Frames this machine sent itself (K33), to be received as if from the
-/// card: a queue for each shard - the segments for its connections - and
-/// one, the last, for the control path - everything else (K203). Each
-/// frame has a number, so that one thread taking them all
-/// (`take_looped`) takes them in the order they were sent, whichever
-/// queue they are on: with one shard, as when there was one queue.
+/// One use of `port` less (`Common::ports`).
+fn release_port(common: &Common, port: u16) {
+    let mut ports = common.ports.lock();
+    if let Some(count) = ports.get_mut(&port) {
+        *count -= 1;
+        if *count == 0 {
+            ports.remove(&port);
+        }
+    }
+}
+
+/// What waits on a queue (K203): a frame - one this machine sent itself
+/// (K33), or one from a card, handed on by the control path to the shard
+/// whose connection it is for - or word for a shard's connections from
+/// the control path.
+enum Item {
+    /// `looped`: sent by this machine to itself (counted against
+    /// LOOPED_MAX, and not yet counted in); else from interface `on`'s
+    /// card, counted in already. `checked`: its TCP or UDP sum known good.
+    Frame { on: usize, frame: Vec<u8>, checked: bool, looped: bool },
+    /// Nobody answered for this next hop: connections by way of it
+    /// will never be made.
+    GaveUp(Ip),
+    /// The port is no longer listened on: connections to it that no
+    /// program took are cut off.
+    Unlisten(u16),
+}
+
+/// How many frames from a card may wait on one shard's queue: past that,
+/// dropped, as a full card drops them, and TCP sends them again.
+const PASSED_MAX: usize = 1024;
+
+/// The queues between the stack's threads (K203): one for each shard -
+/// the segments for its connections - and one, the last, for the control
+/// path - everything else this machine sent itself. Each item has a
+/// number, so that one thread taking from several (`take_looped`) takes
+/// them in the order they were put there: with one thread, as when there
+/// was one queue.
 struct Loopback {
-    queues: Vec<VecDeque<(u64, Vec<u8>, bool)>>,
+    queues: Vec<VecDeque<(u64, Item)>>,
     next: u64,
-    /// Frames on all the queues: LOOPED_MAX at most, for the machine.
+    /// Frames sent to itself on all the queues: LOOPED_MAX at most, for
+    /// the machine.
     count: usize,
+    /// Frames from a card on each queue.
+    passed: Vec<usize>,
 }
 
 impl Loopback {
     fn new(queues: usize) -> Loopback {
-        Loopback { queues: (0..queues).map(|_| VecDeque::new()).collect(), next: 0, count: 0 }
+        Loopback { queues: (0..queues).map(|_| VecDeque::new()).collect(), next: 0, count: 0, passed: alloc::vec![0; queues] }
     }
 
-    /// `frame` onto queue `queue`, with whether its TCP checksum is known
-    /// good. (Whoever pushes looks at `full` first.)
+    /// `frame` sent to this machine itself onto queue `queue`, with
+    /// whether its TCP checksum is known good. (Whoever pushes looks at
+    /// `full` first.)
     fn push(&mut self, queue: usize, frame: Vec<u8>, checked: bool) {
+        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true });
+    }
+
+    /// `item` onto queue `queue`: false if it is a card's frame and the
+    /// queue has PASSED_MAX of those.
+    fn put(&mut self, queue: usize, item: Item) -> bool {
         let queue = queue.min(self.queues.len() - 1);
-        self.queues[queue].push_back((self.next, frame, checked));
+        match item {
+            Item::Frame { looped: true, .. } => self.count += 1,
+            Item::Frame { looped: false, .. } if self.passed[queue] >= PASSED_MAX => return false,
+            Item::Frame { looped: false, .. } => self.passed[queue] += 1,
+            _ => {}
+        }
+        self.queues[queue].push_back((self.next, item));
         self.next += 1;
-        self.count += 1;
+        true
     }
 
-    /// The frame sent first of those waiting, on whichever queue.
-    fn pop(&mut self) -> Option<(Vec<u8>, bool)> {
-        let queue = (0..self.queues.len()).filter_map(|q| self.queues[q].front().map(|(n, _, _)| (*n, q))).min()?.1;
-        let (_, frame, checked) = self.queues[queue].pop_front()?;
-        self.count -= 1;
-        Some((frame, checked))
+    /// The item put first of those waiting on the queues `mine` says
+    /// are this thread's.
+    fn pop(&mut self, mine: &dyn Fn(usize) -> bool) -> Option<Item> {
+        let queue = (0..self.queues.len()).filter(|&q| mine(q)).filter_map(|q| self.queues[q].front().map(|(n, _)| (*n, q))).min()?.1;
+        let (_, item) = self.queues[queue].pop_front()?;
+        match item {
+            Item::Frame { looped: true, .. } => self.count -= 1,
+            Item::Frame { looped: false, .. } => self.passed[queue] -= 1,
+            _ => {}
+        }
+        Some(item)
     }
 
-    fn is_empty(&self) -> bool {
-        self.count == 0
+    /// Whether anything waits on the queues `mine` says are this thread's.
+    fn any(&self, mine: &dyn Fn(usize) -> bool) -> bool {
+        (0..self.queues.len()).any(|q| mine(q) && !self.queues[q].is_empty())
     }
 
     fn full(&self) -> bool {
@@ -725,37 +812,85 @@ impl Loopback {
     }
 }
 
+/// What the stack's threads share (K203 step 3). A `Stack` with every
+/// shard is the whole stack, as on one thread; `Stack::split` hands a
+/// shard to another `Stack`, for another thread, and the two share this.
+///
+/// The locks, and the order they are taken in when one is held while
+/// another is: `listening`, then `neighbours`, then `looped`, then
+/// `ports`, then `tables`. None is held across a send to a `Wire`; a
+/// frame found waiting is taken out under the lock and sent after.
+pub struct Common {
+    /// Read on every send; written when an address is asked for or
+    /// learnt, or ages.
+    neighbours: RwLock<Neighbours>,
+    /// A queue per shard and the control path's.
+    looped: Mutex<Loopback>,
+    /// A number for each IPv4 packet sent (for putting fragments
+    /// together, which matters to others even if not here): an atomic
+    /// of 32 bits, of which a packet takes the low 16 - every target
+    /// TheTaaJ builds for has 32-bit atomics, not all 16-bit ones.
+    identification: AtomicU32,
+    /// The ports listened on; 0 is a free place. Changed at listen and
+    /// unlisten only; read for a SYN.
+    listening: RwLock<[u16; TCP_LISTENERS]>,
+    /// The ports of this machine that connections use, with how many
+    /// (and those set aside for a connection being made on another
+    /// thread, `reserve_port`): what `tcp_port_free` looks at.
+    ports: Mutex<BTreeMap<u16, u32>>,
+    /// Each shard's connections, kept by whoever serves it.
+    loads: [AtomicUsize; SHARDS_MAX],
+    /// Places promised on each shard (k203-threads-1, bug 5): a
+    /// connection from here to a port of its own that is listened on
+    /// counts the place its SYN will take at the other end from the
+    /// connect until that SYN comes - so that two connects in a row do
+    /// not both count one free place, the second's SYN refused.
+    promised: [AtomicUsize; SHARDS_MAX],
+    /// The tables as the control path last made them, and how many
+    /// times it has: a shard's thread takes them when that moves.
+    tables: Mutex<Arc<Tables>>,
+    generation: AtomicU64,
+    /// What each shard served on another thread has counted, as it last
+    /// said (`Stack::publish`).
+    counted: [Mutex<Counters>; SHARDS_MAX],
+}
+
 /// What sending a frame needs besides the frame (K203): the tables to
-/// route by, the neighbours, the loopback queues, the shared packet
-/// number, and the key. The control path and every shard send through
-/// one, each with its own `Frame` and `Counters`.
+/// route by, the neighbours, the queues, the shared packet number and
+/// the key (all in `common`). The control path and every shard send
+/// through one, each with its own `Frame` and `Counters`.
 struct Way<'a> {
     tables: &'a Tables,
     /// The interface a datagram is pinned to (`send_udp_on`), if any.
     pinned: Option<usize>,
-    neighbours: &'a mut Neighbours,
-    looped: &'a mut Loopback,
-    /// A number for each IPv4 packet sent (for putting fragments
-    /// together, which matters to others even if not here).
-    identification: &'a mut u16,
+    common: &'a Common,
     secret: &'a [u8; SECRET],
     /// How many shards there are (`shard_of`).
     shards: usize,
 }
 
 pub struct Stack {
-    /// Read-mostly (K203): see `Tables`.
+    /// Read-mostly (K203): see `Tables`. On a shard's thread, a copy of
+    /// the control path's, taken again when it changes (`refresh`).
     tables: Arc<Tables>,
-    neighbours: Neighbours,
-    /// The TCP connections, in shards (K203): one today.
-    shards: Vec<Shard>,
+    /// What this stack's threads share (K203 step 3).
+    common: Arc<Common>,
+    /// The TCP connections, in shards (K203). None: a shard served by
+    /// another `Stack`, on another thread (`split`).
+    shards: Vec<Option<Shard>>,
     /// How many connections each shard has room for: TCP_CONNECTIONS
     /// shared out. Connection `n` is place `n % places` of shard
     /// `n / places`.
     places: usize,
-    /// Frames sent to this machine itself (K33): a queue per shard, and
-    /// the control path's.
-    looped: Loopback,
+    /// This is the control path's stack, not one shard's (`split`): it
+    /// answers ARP, pings, Neighbour Discovery, and takes the control
+    /// path's queue; its clock asks for addresses and ages them.
+    control: bool,
+    /// Some shard is served on another thread: the tables are published
+    /// for it whenever they change.
+    split: bool,
+    /// The tables' generation this stack has (`Common::generation`).
+    generation: u64,
     /// The control path's own: the frame it builds (ARP, ICMP, UDP,
     /// Neighbour Discovery) and its counters.
     frame: Frame,
@@ -763,13 +898,6 @@ pub struct Stack {
     /// While a datagram is sent out of one interface whatever the routes
     /// say (`send_udp_on`: DHCP, asking a card's network for an address).
     pinned: Option<usize>,
-    /// A number for each packet sent (for putting fragments together,
-    /// which matters to others even if not here). Shared by every
-    /// shard.
-    identification: u16,
-    /// The ports listened on; 0 is a free place. Shared: changed at
-    /// listen and unlisten only.
-    listening: [u16; TCP_LISTENERS],
     /// What the connections' first numbers are made from (`seed`), and
     /// which shard each is on (`shard_of`): a BLAKE2s key.
     secret: [u8; SECRET],
@@ -778,6 +906,42 @@ pub struct Stack {
     wholes: Vec<Option<Whole>>,
     /// K228: frames are being received in a batch (`begin_batch`).
     batching: bool,
+}
+
+/// The tables, being changed by the control path: published for the
+/// shards' threads once the change is made (when the guard goes), if
+/// any shard is on one.
+struct TablesMut<'a> {
+    tables: &'a mut Arc<Tables>,
+    common: &'a Common,
+    split: bool,
+}
+
+impl core::ops::Deref for TablesMut<'_> {
+    type Target = Tables;
+    fn deref(&self) -> &Tables {
+        self.tables
+    }
+}
+
+impl core::ops::DerefMut for TablesMut<'_> {
+    fn deref_mut(&mut self) -> &mut Tables {
+        Arc::make_mut(self.tables)
+    }
+}
+
+impl Drop for TablesMut<'_> {
+    fn drop(&mut self) {
+        if self.split {
+            publish_tables(self.common, self.tables);
+        }
+    }
+}
+
+/// `tables` as the ones the shards' threads are to take.
+fn publish_tables(common: &Common, tables: &Arc<Tables>) {
+    *common.tables.lock() = Arc::clone(tables);
+    common.generation.fetch_add(1, Ordering::Release);
 }
 
 impl Tables {
@@ -917,35 +1081,109 @@ impl Stack {
 
     /// A stack whose connections are spread over `shards` shards (K203
     /// step 2: 1 to SHARDS_MAX), each with TCP_CONNECTIONS / `shards`
-    /// places, all served by whoever calls - one thread today.
+    /// places, all served by whoever calls - until `split` hands one to
+    /// another thread.
     pub fn with_shards(config: Config, shards: usize) -> Stack {
         let shards = shards.clamp(1, SHARDS_MAX);
         let places = TCP_CONNECTIONS / shards;
+        let tables = Arc::new(Tables {
+            learned_gateways: [config.gateway, Ipv4::NONE, Ipv4::NONE, Ipv4::NONE],
+            interfaces: alloc::vec![config],
+            routes: Vec::new(),
+            admin_gateways: [None; INTERFACES_MAX],
+            rules: Vec::new(),
+            offloads: alloc::vec![Offloads::default()],
+            six: alloc::vec![six::Six::default()],
+        });
+        let common = Common {
+            neighbours: RwLock::new(Neighbours { table: [Neighbour::Free; NEIGHBOURS], waits: Vec::new() }),
+            looped: Mutex::new(Loopback::new(shards + 1)),
+            identification: AtomicU32::new(0),
+            listening: RwLock::new([0; TCP_LISTENERS]),
+            ports: Mutex::new(BTreeMap::new()),
+            loads: core::array::from_fn(|_| AtomicUsize::new(0)),
+            promised: core::array::from_fn(|_| AtomicUsize::new(0)),
+            tables: Mutex::new(Arc::clone(&tables)),
+            generation: AtomicU64::new(0),
+            counted: core::array::from_fn(|_| Mutex::new(Counters::default())),
+        };
         Stack {
-            tables: Arc::new(Tables {
-                learned_gateways: [config.gateway, Ipv4::NONE, Ipv4::NONE, Ipv4::NONE],
-                interfaces: alloc::vec![config],
-                routes: Vec::new(),
-                admin_gateways: [None; INTERFACES_MAX],
-                rules: Vec::new(),
-                offloads: alloc::vec![Offloads::default()],
-                six: alloc::vec![six::Six::default()],
-            }),
-            neighbours: Neighbours {
-                table: [Neighbour::Free; NEIGHBOURS],
-                held: core::array::from_fn(|_| Held { used: false, next_hop: Ip::V4(Ipv4::NONE), on: 0, length: 0, frame: [0; FRAME_MAX], hint: None }),
-            },
-            shards: (0..shards).map(|_| Shard::new(places)).collect(),
+            tables,
+            common: Arc::new(common),
+            shards: (0..shards).map(|s| Some(Shard::new(s, places))).collect(),
             places,
-            looped: Loopback::new(shards + 1),
+            control: true,
+            split: false,
+            generation: 0,
             frame: Frame::new(),
             counters: Counters::default(),
             pinned: None,
-            identification: 0,
-            listening: [0; TCP_LISTENERS],
             secret: [0; SECRET],
             wholes: (0..WHOLES).map(|_| None).collect(),
             batching: false,
+        }
+    }
+
+    /// Shard `s` handed to a stack of its own, for another thread to
+    /// serve (K203 step 3): its connections, their timers and its queue
+    /// are that stack's from now on, and this one passes it what is for
+    /// them - a card's segments, ICMP's errors about them, word that a
+    /// port is no longer listened on or a router never answered. The two
+    /// share the neighbours, the queues, the ports, the packet numbers
+    /// and the tables (`Common`); this one keeps the control path - ARP,
+    /// pings, UDP, Neighbour Discovery, the tables' changes. None if `s`
+    /// is not this stack's to give.
+    ///
+    /// The returned stack is asked only what is a shard's: `tcp_*`,
+    /// `serve`, `tick`, `begin_batch` and `end_of_batch`, `next_timer`,
+    /// `refresh` and `publish`.
+    pub fn split(&mut self, s: usize) -> Option<Stack> {
+        let shard = self.shards.get_mut(s)?.take()?;
+        if !self.split {
+            self.split = true;
+            publish_tables(&self.common, &self.tables);
+        }
+        let mut shards: Vec<Option<Shard>> = (0..self.shards.len()).map(|_| None).collect();
+        shards[s] = Some(shard);
+        Some(Stack {
+            tables: Arc::clone(&self.tables),
+            common: Arc::clone(&self.common),
+            shards,
+            places: self.places,
+            control: false,
+            split: true,
+            generation: self.common.generation.load(Ordering::Acquire),
+            frame: Frame::new(),
+            counters: Counters::default(),
+            pinned: None,
+            secret: self.secret,
+            wholes: Vec::new(),
+            batching: false,
+        })
+    }
+
+    /// A shard's stack takes the control path's tables if they have
+    /// changed since it last did (K203 step 3): at the start of each of
+    /// its turns, so that a route changed takes effect at its next batch.
+    pub fn refresh(&mut self) {
+        let generation = self.common.generation.load(Ordering::Acquire);
+        if generation != self.generation {
+            self.tables = Arc::clone(&self.common.tables.lock());
+            self.generation = generation;
+        }
+    }
+
+    /// A shard's stack says what it has counted, for the control path's
+    /// `counters` (K203 step 3).
+    pub fn publish(&self) {
+        let mut sum = self.counters;
+        let mut first = None;
+        for shard in self.shards.iter().flatten() {
+            sum = sum.plus(&shard.counters);
+            first = first.or(Some(shard.index));
+        }
+        if let Some(s) = first {
+            *self.common.counted[s].lock() = sum;
         }
     }
 
@@ -956,37 +1194,23 @@ impl Stack {
     }
 
     /// The tables, to change: the control path's alone. A copy if a
-    /// shard still holds the ones published.
-    fn tables_mut(&mut self) -> &mut Tables {
-        Arc::make_mut(&mut self.tables)
+    /// shard still holds the ones published; published again, for the
+    /// shards' threads, when the change is made.
+    fn tables_mut(&mut self) -> TablesMut<'_> {
+        TablesMut { tables: &mut self.tables, common: &self.common, split: self.split }
     }
 
     /// The control path's way out, its frame and its counters.
     fn control(&mut self) -> (Way<'_>, &mut Frame, &mut Counters) {
-        let way = Way {
-            tables: &self.tables,
-            pinned: self.pinned,
-            neighbours: &mut self.neighbours,
-            looped: &mut self.looped,
-            identification: &mut self.identification,
-            secret: &self.secret,
-            shards: self.shards.len(),
-        };
+        let way = Way { tables: &self.tables, pinned: self.pinned, common: &self.common, secret: &self.secret, shards: self.shards.len() };
         (way, &mut self.frame, &mut self.counters)
     }
 
-    /// Shard `s`, and the way out its frames take.
-    fn shard(&mut self, s: usize) -> (&mut Shard, Way<'_>) {
-        let way = Way {
-            tables: &self.tables,
-            pinned: None,
-            neighbours: &mut self.neighbours,
-            looped: &mut self.looped,
-            identification: &mut self.identification,
-            secret: &self.secret,
-            shards: self.shards.len(),
-        };
-        (&mut self.shards[s], way)
+    /// Shard `s`, and the way out its frames take - None if another
+    /// stack serves it.
+    fn shard(&mut self, s: usize) -> Option<(&mut Shard, Way<'_>)> {
+        let way = Way { tables: &self.tables, pinned: None, common: &self.common, secret: &self.secret, shards: self.shards.len() };
+        Some((self.shards.get_mut(s)?.as_mut()?, way))
     }
 
     /// The loopback queue of the control path.
@@ -994,20 +1218,36 @@ impl Stack {
         self.shards.len()
     }
 
+    /// Whether queue `q` is this stack's to take from: its shards', and
+    /// the control path's if it is the control path's stack.
+    fn mine(&self, q: usize) -> bool {
+        if q == self.shards.len() { self.control } else { self.shards.get(q).is_some_and(Option::is_some) }
+    }
+
+    /// `item` onto queue `queue`, and its thread woken: false if there
+    /// was no room.
+    fn pass(&self, queue: usize, item: Item, wire: &mut dyn Wire) -> bool {
+        let put = self.common.looped.lock().put(queue, item);
+        if put {
+            wire.wake(queue);
+        }
+        put
+    }
+
     /// How many shards the connections are spread over (K203).
     pub fn shards(&self) -> usize {
         self.shards.len()
     }
 
-    /// How many connections shard `s` has now.
+    /// How many connections shard `s` has now, wherever it is served.
     pub fn shard_load(&self, s: usize) -> usize {
-        self.shards.get(s).map_or(0, Shard::load)
+        self.common.loads.get(s).map_or(0, |load| load.load(Ordering::Relaxed))
     }
 
     /// The shard with the fewest connections (the first of those): where
     /// a connection made from here had best be (`shard_of`).
     pub fn least_loaded_shard(&self) -> usize {
-        (0..self.shards.len()).min_by_key(|&s| self.shards[s].load()).unwrap_or(0)
+        (0..self.shards.len()).min_by_key(|&s| self.shard_load(s)).unwrap_or(0)
     }
 
     /// The shard the connection between `local_port` here and
@@ -1019,6 +1259,11 @@ impl Stack {
     /// With one shard, 0 without a hash.
     pub fn shard_of(&self, local_port: u16, remote: Ip, remote_port: u16) -> usize {
         shard_of(&self.secret, self.shards.len(), local_port, remote, remote_port)
+    }
+
+    /// Whether shard `s` is served by this stack.
+    pub fn serves(&self, s: usize) -> bool {
+        self.shards.get(s).is_some_and(Option::is_some)
     }
 
     /// A port for a connection from here to `remote_port` on `remote`
@@ -1042,6 +1287,18 @@ impl Stack {
         first
     }
 
+    /// `port` set aside for a connection another thread is to make
+    /// (K203 step 3): not free (`tcp_port_free`) until `unreserve_port`.
+    pub fn reserve_port(&self, port: u16) {
+        *self.common.ports.lock().entry(port).or_insert(0) += 1;
+    }
+
+    /// What `reserve_port` set aside, let go: the connection is made (and
+    /// counts itself), or was not.
+    pub fn unreserve_port(&self, port: u16) {
+        release_port(&self.common, port);
+    }
+
     /// Connection `n`'s shard and place in it.
     fn locate(&self, n: usize) -> Option<(usize, usize)> {
         let (s, place) = (n / self.places, n % self.places);
@@ -1050,17 +1307,23 @@ impl Stack {
 
     fn slot(&self, n: usize) -> Option<&Slot> {
         let (s, place) = self.locate(n)?;
-        self.shards[s].slots[place].as_ref()
+        self.shards[s].as_ref()?.slots[place].as_ref()
     }
 
     fn slot_mut(&mut self, n: usize) -> Option<&mut Slot> {
         let (s, place) = self.locate(n)?;
-        self.shards[s].slots[place].as_mut()
+        self.shards[s].as_mut()?.slots[place].as_mut()
     }
 
-    /// Every connection's number, in order.
-    fn numbers(&self) -> core::ops::Range<usize> {
-        0..self.shards.len() * self.places
+    /// The shards this stack serves.
+    fn here(&self) -> impl Iterator<Item = &Shard> {
+        self.shards.iter().flatten()
+    }
+
+    /// The numbers of the connections of the shards this stack serves,
+    /// in order.
+    fn numbers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.here().flat_map(|shard| shard.index * self.places..(shard.index + 1) * self.places)
     }
 
     /// A batch of frames begins (K228). Until `end_of_batch`, a TCP
@@ -1083,8 +1346,9 @@ impl Stack {
     pub fn end_of_batch(&mut self, now: u64, wire: &mut dyn Wire) {
         self.batching = false;
         for s in 0..self.shards.len() {
-            let (shard, mut way) = self.shard(s);
-            shard.end_of_batch(&mut way, now, wire);
+            if let Some((shard, mut way)) = self.shard(s) {
+                shard.end_of_batch(&mut way, now, wire);
+            }
         }
     }
 
@@ -1168,7 +1432,7 @@ impl Stack {
     /// router is the lease's only if no admin chose one (K209): an
     /// admin's stays, and the lease's is kept for when it is let go.
     pub fn set_interface(&mut self, n: usize, mut config: Config) {
-        let tables = self.tables_mut();
+        let mut tables = self.tables_mut();
         if n < tables.interfaces.len() {
             tables.learned_gateways[n] = config.gateway;
             if let Some(chosen) = tables.admin_gateways[n] {
@@ -1212,15 +1476,14 @@ impl Stack {
         self.tables_mut().learned_gateways[n] = config.gateway;
         self.tables_mut().offloads[n] = Offloads::default();
         self.tables_mut().routes.retain(|route| route.interface != n);
-        for neighbour in &mut self.neighbours.table {
-            if matches!(*neighbour, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if on == n) {
-                *neighbour = Neighbour::Free;
+        {
+            let mut neighbours = self.common.neighbours.write();
+            for neighbour in &mut neighbours.table {
+                if matches!(*neighbour, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if on == n) {
+                    *neighbour = Neighbour::Free;
+                }
             }
-        }
-        for held in &mut self.neighbours.held {
-            if held.used && held.on == n {
-                held.used = false;
-            }
+            neighbours.waits.retain(|wait| wait.on != n);
         }
         if self.pinned == Some(n) {
             self.pinned = None;
@@ -1268,10 +1531,11 @@ impl Stack {
             return Err(RouteRefused::NotNeighbour);
         }
         let full = self.tables.routes.len() >= ROUTES_MAX;
-        match self.tables_mut().routes.iter_mut().find(|there| there.network == route.network && there.prefix == route.prefix) {
+        let mut tables = self.tables_mut();
+        match tables.routes.iter_mut().find(|there| there.network == route.network && there.prefix == route.prefix) {
             Some(there) => *there = route,
             None if full => return Err(RouteRefused::NoRoom),
-            None => self.tables_mut().routes.push(route),
+            None => tables.routes.push(route),
         }
         Ok(())
     }
@@ -1307,7 +1571,7 @@ impl Stack {
         if n >= self.tables.interfaces.len() {
             return Err(RouteRefused::NoInterface);
         }
-        let tables = self.tables_mut();
+        let mut tables = self.tables_mut();
         tables.admin_gateways[n] = None;
         tables.interfaces[n].gateway = tables.learned_gateways[n];
         Ok(())
@@ -1343,9 +1607,13 @@ impl Stack {
     }
 
     /// What has been counted: the control path's and every shard's,
-    /// added up (K203).
+    /// added up (K203) - those served on another thread as they last
+    /// said (`publish`).
     pub fn counters(&self) -> Counters {
-        self.shards.iter().fold(self.counters, |sum, shard| sum.plus(&shard.counters))
+        (0..self.shards.len()).fold(self.counters, |sum, s| match &self.shards[s] {
+            Some(shard) => sum.plus(&shard.counters),
+            None => sum.plus(&self.common.counted[s].lock()),
+        })
     }
 
     fn is_broadcast(&self, address: Ipv4) -> bool {
@@ -1378,20 +1646,52 @@ impl Stack {
     /// The next frame this machine sent to itself (K33), to be given to
     /// `receive` as one from the card.
     pub fn take_looped(&mut self) -> Option<Vec<u8>> {
-        self.looped.pop().map(|(frame, _)| frame)
+        self.take_looped_checked().map(|(frame, _)| frame)
     }
 
     /// As `take_looped`, with whether the frame's TCP checksum is known
     /// good (K203), for `receive_on`'s `checked`: a segment this stack
     /// sent itself, whose sum it never wrote. A packet put together from
     /// pieces that came from a card (K34) is not: its sum is checked.
+    /// (Only frames are on the queues of a stack that serves all its
+    /// shards; anything else on them is a shard's stack's, `serve`.)
     pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
-        self.looped.pop()
+        loop {
+            let item = self.common.looped.lock().pop(&|q| self.mine(q))?;
+            if let Item::Frame { frame, checked, .. } = item {
+                return Some((frame, checked));
+            }
+        }
     }
 
-    /// Whether frames this machine sent itself wait to be received.
+    /// Whether frames this machine sent itself wait to be received - on
+    /// this stack's queues.
     pub fn has_looped(&self) -> bool {
-        !self.looped.is_empty()
+        self.common.looped.lock().any(&|q| self.mine(q))
+    }
+
+    /// A shard's stack takes what waits on its queue (K203 step 3): the
+    /// frames - this machine's to itself, and a card's handed on by the
+    /// control path - received; word from the control path acted on. At
+    /// most `most`; whether anything was taken. (Within a batch, as the
+    /// control path's frames from a card are.)
+    pub fn serve(&mut self, most: usize, now: u64, wire: &mut dyn Wire) -> bool {
+        self.refresh();
+        let mut any = false;
+        for _ in 0..most {
+            let Some(item) = self.common.looped.lock().pop(&|q| self.mine(q)) else { break };
+            any = true;
+            match item {
+                // (A card's frame was counted in by the control path,
+                // which took it.)
+                Item::Frame { on, frame, checked, looped } => {
+                    self.receive_counted(on, &frame, checked, looped, now, wire);
+                }
+                Item::GaveUp(hop) => self.unreachable_by_way_of(hop),
+                Item::Unlisten(port) => self.cut_waiting(port, now, wire),
+            }
+        }
+        any
     }
 
     /// Where a packet for `to` goes (K57): the longest of the routes
@@ -1434,17 +1734,23 @@ impl Stack {
     }
 
     fn neighbour_on(&self, on: usize, ip: Ip, now: u64) -> Option<Mac> {
-        self.neighbours.known(on, ip, now)
+        self.common.neighbours.read().known(on, ip, now)
     }
 
-    /// When `tick` next has something to do, if ever.
+    /// When `tick` next has something to do, if ever: for a shard's
+    /// stack, its connections'.
     pub fn next_timer(&self) -> Option<u64> {
-        let asking = self.neighbours.table.iter().filter_map(|neighbour| match *neighbour {
-            Neighbour::Asking { next, .. } => Some(next),
-            _ => None,
-        });
-        let connections = self.shards.iter().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
-        asking.chain(connections).chain(self.next_timer6()).min()
+        let asking = if self.control {
+            self.common.neighbours.read().table.iter().filter_map(|neighbour| match *neighbour {
+                Neighbour::Asking { next, .. } => Some(next),
+                _ => None,
+            }).min()
+        } else {
+            None
+        };
+        let connections = self.here().flat_map(|shard| shard.slots.iter().flatten()).filter_map(|slot| slot.connection.next_timer());
+        let six = if self.control { self.next_timer6() } else { None };
+        asking.into_iter().chain(connections).chain(six).min()
     }
 
     fn put(&mut self, on: usize, frame: &[u8], wire: &mut dyn Wire) {
@@ -1468,11 +1774,16 @@ impl Stack {
             return;
         }
         let known = Neighbour::Known { ip, on, mac, until: now + ARP_KEEP_MS };
-        if let Some(slot) = self.neighbours.table.iter().position(|neighbour| neighbour.is(ip, on)) {
-            let was_asking = matches!(self.neighbours.table[slot], Neighbour::Asking { .. });
-            self.neighbours.table[slot] = known;
+        let mut neighbours = self.common.neighbours.write();
+        if let Some(slot) = neighbours.table.iter().position(|neighbour| neighbour.is(ip, on)) {
+            let was_asking = matches!(neighbours.table[slot], Neighbour::Asking { .. });
+            neighbours.table[slot] = known;
             if was_asking {
-                self.release(ip, on, mac, wire);
+                // Every frame that waited for it, whichever thread held
+                // it - taken out under the lock, sent after it.
+                let waiting = neighbours.release(ip, on);
+                drop(neighbours);
+                self.send_held(waiting, on, mac, wire);
             }
             return;
         }
@@ -1486,25 +1797,21 @@ impl Stack {
             Neighbour::Known { until, .. } => Some(until.max(1)),
             Neighbour::Asking { .. } => None,
         };
-        let slot = (0..NEIGHBOURS).filter(|&n| oldest(&self.neighbours.table[n]).is_some()).min_by_key(|&n| oldest(&self.neighbours.table[n]));
+        let slot = (0..NEIGHBOURS).filter(|&n| oldest(&neighbours.table[n]).is_some()).min_by_key(|&n| oldest(&neighbours.table[n]));
         if let Some(slot) = slot {
-            self.neighbours.table[slot] = known;
+            neighbours.table[slot] = known;
         }
     }
 
-    /// Sends every packet that was waiting for `next_hop`'s card on
-    /// interface `on`.
-    fn release(&mut self, next_hop: Ip, on: usize, mac: Mac, wire: &mut dyn Wire) {
-        for n in 0..HELD {
-            if self.neighbours.held[n].used && self.neighbours.held[n].next_hop == next_hop && self.neighbours.held[n].on == on {
-                self.neighbours.held[n].used = false;
-                self.neighbours.held[n].frame[..6].copy_from_slice(&mac);
-                self.counters.frames_out += 1;
-                let frame = &self.neighbours.held[n].frame[..self.neighbours.held[n].length];
-                match self.neighbours.held[n].hint {
-                    Some(hint) => wire.send_hinted_on(on, frame, hint),
-                    None => wire.send_on(on, frame),
-                }
+    /// Sends the packets that were waiting for `mac`'s card on interface
+    /// `on`, in the order they were held.
+    fn send_held(&mut self, waiting: VecDeque<Held>, on: usize, mac: Mac, wire: &mut dyn Wire) {
+        for mut held in waiting {
+            held.frame[..6].copy_from_slice(&mac);
+            self.counters.frames_out += 1;
+            match held.hint {
+                Some(hint) => wire.send_hinted_on(on, &held.frame, hint),
+                None => wire.send_on(on, &held.frame),
             }
         }
     }
@@ -1522,8 +1829,30 @@ impl Stack {
 
     /// As `receive_checked`, from interface `on`'s card (K57).
     pub fn receive_on<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
-        self.counters.frames_in += 1;
+        self.receive_counted(on, frame, checked, true, now, wire)
+    }
+
+    /// As `receive_on`; counted in only if `count`.
+    fn receive_counted<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, count: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+        if count {
+            self.counters.frames_in += 1;
+        }
         let on = on.min(self.tables.interfaces.len() - 1);
+        let received = self.receive_inner(on, frame, checked, now, wire);
+        if let Received::Passed(s) = received {
+            // For a shard another thread serves (K203 step 3): onto its
+            // queue, whole - it is parsed again there, its sum checked
+            // on that thread. Dropped if the queue is full, as a card
+            // drops what it has no room for.
+            if !self.pass(s, Item::Frame { on, frame: frame.to_vec(), checked, looped: false }, wire) {
+                self.counters.undelivered += 1;
+            }
+            return Received::Handled;
+        }
+        received
+    }
+
+    fn receive_inner<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
             Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(frame.payload, checked, now, wire),
@@ -1599,6 +1928,14 @@ impl Stack {
             return Received::Dropped(Why::Filtered);
         }
         let packet = &packet[..header.header_length + payload.len()];
+        // A segment for a connection another thread serves (K203 step
+        // 3): handed on before its sum is checked - that is the shard's
+        // work.
+        if header.protocol == ipv4::PROTOCOL_TCP && !to_everyone {
+            if let Some(s) = self.away(Ip::V4(header.source), payload) {
+                return Received::Passed(s);
+            }
+        }
         match header.protocol {
             ipv4::PROTOCOL_ICMP => {
                 let message = match icmp::parse(payload) {
@@ -1697,13 +2034,13 @@ impl Stack {
         let mut whole = alloc::vec![0u8; udp::HEADER + payload.len()];
         whole[udp::HEADER..].copy_from_slice(payload);
         udp::write(&mut whole, source, to, from_port, to_port, payload.len());
-        self.identification = self.identification.wrapping_add(1);
+        let identification = next_identification(&self.common);
         let mut result = Sent::Sent;
         for (n, piece) in whole.chunks(PIECE_MAX).enumerate() {
             let offset = n * PIECE_MAX;
             self.frame.out[INNER_AT..][..piece.len()].copy_from_slice(piece);
             let more = offset + piece.len() < whole.len();
-            ipv4::write_piece(&mut self.frame.out[IP_AT..], ipv4::PROTOCOL_UDP, source, to, self.identification, piece.len(), offset, more);
+            ipv4::write_piece(&mut self.frame.out[IP_AT..], ipv4::PROTOCOL_UDP, source, to, identification, piece.len(), offset, more);
             match self.dispatch_written(Ip::V4(to), piece.len(), now, wire) {
                 Sent::Sent => {}
                 Sent::Waiting => result = Sent::Waiting,
@@ -1839,12 +2176,12 @@ impl Stack {
         frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
         frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
         self.wholes[n] = None;
-        if self.looped.full() {
+        let mut looped = self.common.looped.lock();
+        if looped.full() {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
-        let queue = self.control_queue();
-        self.looped.push(queue, frame, false);
+        looped.push(self.control_queue(), frame, false);
         Received::Piece
     }
 
@@ -1880,6 +2217,12 @@ impl Stack {
                 Received::UdpError { from_port, to: destination, to_port, refused }
             }
             ipv4::PROTOCOL_TCP => {
+                // (About a connection another thread serves: the whole
+                // message handed on, K203 step 3.)
+                let s = self.shard_of(from_port, destination, to_port);
+                if !self.serves(s) {
+                    return Received::Passed(s);
+                }
                 let sequence = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
                 let ended = self
                     .tcp_find(from_port, destination, to_port)
@@ -1899,38 +2242,16 @@ impl Stack {
     /// waiting for them are dropped, and `gave_up` is told the address
     /// (a next hop: see `next_hop`).
     pub fn tick(&mut self, now: u64, wire: &mut dyn Wire, gave_up: &mut dyn FnMut(Ip)) {
-        self.tick6(now, wire);
-        for n in 0..NEIGHBOURS {
-            match self.neighbours.table[n] {
-                Neighbour::Asking { ip, on, tries, next } if now >= next => {
-                    if tries >= ARP_TRIES {
-                        self.neighbours.table[n] = Neighbour::Free;
-                        for held in self.neighbours.held.iter_mut().filter(|held| held.used && held.next_hop == ip && held.on == on) {
-                            held.used = false;
-                            self.counters.undelivered += 1;
-                        }
-                        // A connection being made to there, or by way
-                        // of there, will never be - on whichever shard.
-                        let tables = &self.tables;
-                        for slot in self.shards.iter_mut().flat_map(|shard| shard.slots.iter_mut().flatten()) {
-                            if matches!(tables.route(slot.remote, None), Route::Via(_, hop) if hop == ip) {
-                                slot.connection.unreachable();
-                            }
-                        }
-                        gave_up(ip);
-                    } else {
-                        self.neighbours.table[n] = Neighbour::Asking { ip, on, tries: tries + 1, next: now + ARP_RETRY_MS };
-                        self.ask(ip, on, wire);
-                    }
-                }
-                Neighbour::Known { until, .. } if now >= until => self.neighbours.table[n] = Neighbour::Free,
-                _ => {}
-            }
+        if self.control {
+            self.tick6(now, wire);
+            self.tick_neighbours(now, wire, gave_up);
         }
         // Each shard's connections, by their own clocks.
+        self.refresh();
         for s in 0..self.shards.len() {
-            let (shard, mut way) = self.shard(s);
-            shard.tick(&mut way, now, wire);
+            if let Some((shard, mut way)) = self.shard(s) {
+                shard.tick(&mut way, now, wire);
+            }
         }
         // Packets whose pieces never all came (K34).
         for whole in self.wholes.iter_mut() {
@@ -1941,10 +2262,77 @@ impl Stack {
         }
     }
 
+    /// The control path's clock for the neighbours (`tick`): questions
+    /// asked again, or given up.
+    fn tick_neighbours(&mut self, now: u64, wire: &mut dyn Wire, gave_up: &mut dyn FnMut(Ip)) {
+        // (What to do once the lock is let go: ask again, or give up.)
+        let mut asks = Vec::new();
+        let mut gone = Vec::new();
+        {
+            let mut neighbours = self.common.neighbours.write();
+            for n in 0..NEIGHBOURS {
+                match neighbours.table[n] {
+                    Neighbour::Asking { ip, on, tries, next } if now >= next => {
+                        if tries >= ARP_TRIES {
+                            neighbours.table[n] = Neighbour::Free;
+                            let dropped = neighbours.release(ip, on);
+                            self.counters.undelivered += dropped.len() as u64;
+                            gone.push(ip);
+                        } else {
+                            neighbours.table[n] = Neighbour::Asking { ip, on, tries: tries + 1, next: now + ARP_RETRY_MS };
+                            asks.push((ip, on));
+                        }
+                    }
+                    Neighbour::Known { until, .. } if now >= until => neighbours.table[n] = Neighbour::Free,
+                    _ => {}
+                }
+            }
+        }
+        for (ip, on) in asks {
+            self.ask(ip, on, wire);
+        }
+        for ip in gone {
+            // A connection being made to there, or by way of there, will
+            // never be - on whichever shard, here or on another thread.
+            self.unreachable_by_way_of(ip);
+            for s in 0..self.shards.len() {
+                if !self.serves(s) {
+                    self.pass(s, Item::GaveUp(ip), wire);
+                }
+            }
+            gave_up(ip);
+        }
+    }
+
+    /// Nobody answered for next hop `hop`: the connections of this
+    /// stack's shards to there, or by way of there, will never be made.
+    fn unreachable_by_way_of(&mut self, hop: Ip) {
+        let tables = &self.tables;
+        for slot in self.shards.iter_mut().flatten().flat_map(|shard| shard.slots.iter_mut().flatten()) {
+            if matches!(tables.route(slot.remote, None), Route::Via(_, via) if via == hop) {
+                slot.connection.unreachable();
+            }
+        }
+    }
+
+    /// The connections to `port` of this stack's shards that no program
+    /// took, cut off: nobody listens there any more.
+    fn cut_waiting(&mut self, port: u16, now: u64, wire: &mut dyn Wire) {
+        for s in 0..self.shards.len() {
+            let Some((shard, mut way)) = self.shard(s) else { continue };
+            for place in 0..shard.slots.len() {
+                if let Some(slot) = shard.slots[place].as_mut().filter(|slot| slot.waiting && slot.local_port == port) {
+                    slot.connection.abort();
+                    shard.flush(&mut way, place, now, wire);
+                }
+            }
+        }
+    }
+
     // TCP.
 
     fn is_listening(&self, port: u16) -> bool {
-        port != 0 && self.listening.contains(&port)
+        is_listening(&self.common, port)
     }
 
     /// The connection between `local_port` here and `remote_port` on
@@ -1952,13 +2340,13 @@ impl Stack {
     /// the ends hash to, and nowhere else.
     fn tcp_find(&self, local_port: u16, remote: Ip, remote_port: u16) -> Option<usize> {
         let s = self.shard_of(local_port, remote, remote_port);
-        self.shards[s].find(local_port, remote, remote_port).map(|place| s * self.places + place)
+        self.shards[s].as_ref()?.find(local_port, remote, remote_port).map(|place| s * self.places + place)
     }
 
     /// Nothing is using `port` on this machine: no connection, and
     /// nobody listening.
     pub fn tcp_port_free(&self, port: u16) -> bool {
-        !self.is_listening(port) && !self.shards.iter().flat_map(|shard| shard.slots.iter().flatten()).any(|slot| slot.local_port == port)
+        !self.is_listening(port) && !self.common.ports.lock().contains_key(&port)
     }
 
     /// Connections to `port` are accepted from now on (`tcp_accept`
@@ -1968,7 +2356,7 @@ impl Stack {
         if port == 0 || !self.tcp_port_free(port) {
             return false;
         }
-        match self.listening.iter_mut().find(|listened| **listened == 0) {
+        match self.common.listening.write().iter_mut().find(|listened| **listened == 0) {
             Some(place) => {
                 *place = port;
                 true
@@ -1979,16 +2367,14 @@ impl Stack {
 
     /// No more connections to `port`; those nobody took are cut off.
     pub fn tcp_unlisten(&mut self, port: u16, now: u64, wire: &mut dyn Wire) {
-        for listened in self.listening.iter_mut().filter(|listened| **listened == port) {
+        for listened in self.common.listening.write().iter_mut().filter(|listened| **listened == port) {
             *listened = 0;
         }
+        self.cut_waiting(port, now, wire);
+        // (And on the shards other threads serve, K203 step 3.)
         for s in 0..self.shards.len() {
-            let (shard, mut way) = self.shard(s);
-            for place in 0..shard.slots.len() {
-                if let Some(slot) = shard.slots[place].as_mut().filter(|slot| slot.waiting && slot.local_port == port) {
-                    slot.connection.abort();
-                    shard.flush(&mut way, place, now, wire);
-                }
+            if !self.serves(s) {
+                self.pass(s, Item::Unlisten(port), wire);
             }
         }
     }
@@ -2019,16 +2405,22 @@ impl Stack {
             return Err(Sent::NoRoute);
         }
         let s = self.shard_of(local_port, remote, remote_port);
-        let place = self.shards[s].free_place().ok_or(Sent::NoRoom)?;
+        let place = self.shards[s].as_ref().ok_or(Sent::NoRoom)?.free_place_leaving(&self.common).ok_or(Sent::NoRoom)?;
         if self.is_mine_ip(remote) && self.is_listening(remote_port) {
+            // (Its load as its thread last counted it, if another
+            // serves it: a SYN that still finds no place is refused, K203.)
             let other = self.shard_of(remote_port, self.source_for(remote), local_port);
-            let free = self.shards[other].slots.iter().filter(|slot| slot.is_none()).count();
+            // (And the places other connects to itself are owed there
+            // until their SYNs come.)
+            let promised = self.common.promised[other].load(Ordering::Acquire);
+            let free = self.places.saturating_sub(self.shard_load(other) + promised);
             if free < 1 + usize::from(other == s) {
                 return Err(Sent::NoRoom);
             }
+            self.common.promised[other].fetch_add(1, Ordering::AcqRel);
         }
         let first = self.first_number(local_port, remote, remote_port, now);
-        let (shard, mut way) = self.shard(s);
+        let Some((shard, mut way)) = self.shard(s) else { return Err(Sent::NoRoom) };
         shard.connect(&mut way, place, first, local_port, remote, remote_port, now, wire);
         Ok(s * self.places + place)
     }
@@ -2048,7 +2440,7 @@ impl Stack {
     /// what a program asks of its connection.
     fn tcp_mut(&mut self, n: usize) -> Option<(&mut Shard, usize, Way<'_>)> {
         let (s, place) = self.locate(n)?;
-        let (shard, way) = self.shard(s);
+        let (shard, way) = self.shard(s)?;
         shard.slots[place].is_some().then_some((shard, place, way))
     }
 
@@ -2118,19 +2510,42 @@ impl Stack {
         self.slot(n).map(|slot| slot.local_port)
     }
 
+    /// The shard another thread serves that the TCP segment `segment`
+    /// (unparsed) from `from` is for (K203 step 3), if it is for one.
+    fn away(&self, from: Ip, segment: &[u8]) -> Option<usize> {
+        if !self.split || segment.len() < 4 {
+            return None;
+        }
+        let from_port = u16::from_be_bytes([segment[0], segment[1]]);
+        let to_port = u16::from_be_bytes([segment[2], segment[3]]);
+        let s = self.shard_of(to_port, from, from_port);
+        (!self.serves(s)).then_some(s)
+    }
+
     /// A segment from `from`: to the shard its ends hash to (K203).
     fn receive_tcp(&mut self, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) {
         // (Nothing held back outlives its batch, K228 - even if a batch
         // was never ended.)
-        if !self.batching && self.shards.iter().any(|shard| !shard.deferred.is_empty()) {
+        if !self.batching && self.here().any(|shard| !shard.deferred.is_empty()) {
             self.end_of_batch(now, wire);
         }
         let s = self.shard_of(segment.destination_port, from, segment.source_port);
-        let listening = self.is_listening(segment.destination_port);
         let batching = self.batching;
-        let (shard, mut way) = self.shard(s);
-        shard.receive(&mut way, from, segment, listening, batching, now, wire);
+        // (Never another thread's: `away` handed those on.)
+        if let Some((shard, mut way)) = self.shard(s) {
+            shard.receive(&mut way, from, segment, batching, now, wire);
+        }
     }
+}
+
+/// Whether `port` is listened on (`Common::listening`).
+fn is_listening(common: &Common, port: u16) -> bool {
+    port != 0 && common.listening.read().contains(&port)
+}
+
+/// The next IPv4 packet number (`Common::identification`).
+fn next_identification(common: &Common) -> u16 {
+    common.identification.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u16
 }
 
 /// Which of `shards` shards the connection between `local_port` here
@@ -2222,7 +2637,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false });
         self.flush(way, place, now, wire);
     }
 
@@ -2311,15 +2726,14 @@ impl Shard {
             way.dispatch(&mut self.frame, &mut self.counters, queue, remote, ipv4::PROTOCOL_TCP, length, now, wire);
         }
         if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
-            self.empty(place);
+            self.empty(way.common, place);
         }
     }
 
-    /// A segment from `from` whose ends hash to this shard. `listening`:
-    /// its port is listened on; `batching`: frames are being received in
-    /// a batch (K228).
+    /// A segment from `from` whose ends hash to this shard. `batching`:
+    /// frames are being received in a batch (K228).
     #[allow(clippy::too_many_arguments)]
-    fn receive(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, listening: bool, batching: bool, now: u64, wire: &mut dyn Wire) {
+    fn receive(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, batching: bool, now: u64, wire: &mut dyn Wire) {
         if let Some(place) = self.find(segment.destination_port, from, segment.source_port) {
             if let Some(slot) = self.slots[place].as_mut() {
                 let had_gap = slot.connection.has_gap();
@@ -2357,9 +2771,14 @@ impl Shard {
         // below), so that its program hears ECONNREFUSED now rather
         // than wait out its SYN's tries (K203).
         let opening = segment.flags & (tcp::SYN | tcp::ACK | tcp::RST | tcp::FIN) == tcp::SYN;
-        if opening && listening {
+        if opening && is_listening(way.common, segment.destination_port) {
+            // A SYN from itself: the place its connect promised is the
+            // one it takes now, or none (and its connect hears so).
+            if way.tables.is_mine_ip(from) {
+                let _ = way.common.promised[self.index].fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            }
             let waiting = self.slots.iter().flatten().filter(|slot| slot.waiting && slot.local_port == segment.destination_port).count();
-            match (self.free_place(), waiting < TCP_BACKLOG) {
+            match (self.free_place_leaving(way.common), waiting < TCP_BACKLOG) {
                 (Some(place), true) => {
                     let first = first_number(way.tables, way.secret, segment.destination_port, from, segment.source_port, now);
                     let mut connection = Connection::accept(first, segment, TCP_BUFFERS);
@@ -2367,7 +2786,7 @@ impl Shard {
                     if matches!(from, Ip::V6(_)) {
                         connection.set_mss_ours(MSS6);
                     }
-                    self.fill(place, Slot {
+                    self.fill(way.common, place, Slot {
                         connection,
                         local_port: segment.destination_port,
                         remote: from,
@@ -2467,8 +2886,8 @@ impl Way<'_> {
                 ipv6::write(&mut frame.out[IP_AT..], protocol, source, to, hop_limit, inner);
             }
             (Ip::V4(to), Ip::V4(source)) => {
-                *self.identification = self.identification.wrapping_add(1);
-                ipv4::write(&mut frame.out[IP_AT..], protocol, source, to, *self.identification, inner);
+                let identification = next_identification(self.common);
+                ipv4::write(&mut frame.out[IP_AT..], protocol, source, to, identification, inner);
             }
             _ => return Sent::NoRoute,
         }
@@ -2494,18 +2913,23 @@ impl Way<'_> {
         let next_hop = match route {
             // To this machine itself (K33): not to the card, but back in.
             Route::Local => {
-                if self.looped.full() {
-                    counters.undelivered += 1;
-                    return Sent::NoRoom;
-                }
                 frame.out[..6].copy_from_slice(&mac);
-                let mut frame = frame.out[..length].to_vec();
+                let mut copy = frame.out[..length].to_vec();
                 if let Some(hint) = hint {
-                    hint.finish(&mut frame);
+                    hint.finish(&mut copy);
                 }
                 // On the queue of the shard whose connection it is for
-                // (`queue`), or the control path's (K203).
-                self.looped.push(queue, frame, unsummed);
+                // (`queue`), or the control path's (K203) - and its thread
+                // woken, if another's (step 3).
+                {
+                    let mut looped = self.common.looped.lock();
+                    if looped.full() {
+                        counters.undelivered += 1;
+                        return Sent::NoRoom;
+                    }
+                    looped.push(queue, copy, unsummed);
+                }
+                wire.wake(queue);
                 return Sent::Sent;
             }
             Route::Everyone(_) | Route::Group(..) => {
@@ -2524,7 +2948,9 @@ impl Way<'_> {
                 return Sent::NoRoute;
             }
         };
-        if let Some(mac) = self.neighbours.known(on, next_hop, now) {
+        // (A reader's lock, let go at once: every send takes it, K203.)
+        let known = self.common.neighbours.read().known(on, next_hop, now);
+        if let Some(mac) = known {
             frame.out[..6].copy_from_slice(&mac);
             counters.frames_out += 1;
             match hint {
@@ -2539,53 +2965,161 @@ impl Way<'_> {
             counters.undelivered += 1;
             return Sent::NoRoom;
         }
-        let Some(place) = self.neighbours.held.iter().position(|held| !held.used) else {
-            counters.undelivered += 1;
-            return Sent::NoRoom;
-        };
-        let held = &mut self.neighbours.held[place];
-        held.used = true;
-        held.next_hop = next_hop;
-        held.on = on;
-        held.length = length;
-        held.frame[..length].copy_from_slice(&frame.out[..length]);
-        held.hint = hint;
-        // Already being asked for? Then the answer will release this
-        // one too. Otherwise ask now - in the place of what was known
-        // of it and is no longer believed, or in a free one.
-        if !self.neighbours.table.iter().any(|neighbour| matches!(neighbour, Neighbour::Asking { ip, on: asked_on, .. } if *ip == next_hop && *asked_on == on)) {
-            let asking = Neighbour::Asking { ip: next_hop, on, tries: 1, next: now + ARP_RETRY_MS };
+        // Held on the address's wait list, and asked for if nobody asks
+        // yet - unless it was learnt meanwhile (another thread's answer),
+        // when it goes now.
+        let held = Held { frame: frame.out[..length].to_vec(), hint };
+        let outcome = self.common.neighbours.write().hold(next_hop, on, held, now);
+        match outcome {
+            Holding::Held { ask: true } => {
+                ask(self.tables, counters, next_hop, on, wire);
+                Sent::Waiting
+            }
+            Holding::Held { ask: false } => Sent::Waiting,
+            Holding::Known(mac, held) => {
+                let mut frame = held.frame;
+                frame[..6].copy_from_slice(&mac);
+                counters.frames_out += 1;
+                match held.hint {
+                    Some(hint) => wire.send_hinted_on(on, &frame, hint),
+                    None => wire.send_on(on, &frame),
+                }
+                Sent::Sent
+            }
+            Holding::NoRoom => {
+                counters.undelivered += 1;
+                Sent::NoRoom
+            }
+        }
+    }
+}
+
+/// What became of a frame `Neighbours::hold` was given.
+enum Holding {
+    /// On its address's wait list; `ask`: nobody was asking for it yet,
+    /// so the question is to be sent.
+    Held { ask: bool },
+    /// The address was learnt meanwhile: the frame back, to send.
+    Known(Mac, Held),
+    /// HELD frames wait already, or NEIGHBOURS addresses are being asked
+    /// for: dropped.
+    NoRoom,
+}
+
+impl Neighbours {
+    /// Frames waiting, for every address.
+    fn held(&self) -> usize {
+        self.waits.iter().map(|wait| wait.frames.len()).sum()
+    }
+
+    /// `held` onto the wait list for `next_hop` on interface `on`, and
+    /// the address asked for - in the place of what was known of it and
+    /// is no longer believed, or in a free one, or in that of the one
+    /// heard of longest ago.
+    fn hold(&mut self, next_hop: Ip, on: usize, held: Held, now: u64) -> Holding {
+        if let Some(mac) = self.known(on, next_hop, now) {
+            return Holding::Known(mac, held);
+        }
+        if self.held() >= HELD {
+            return Holding::NoRoom;
+        }
+        let asking = self.table.iter().any(|neighbour| matches!(neighbour, Neighbour::Asking { ip, on: asked_on, .. } if *ip == next_hop && *asked_on == on));
+        if !asking {
             let slot = self
-                .neighbours
                 .table
                 .iter()
                 .position(|neighbour| neighbour.is(next_hop, on))
-                .or_else(|| self.neighbours.table.iter().position(|neighbour| *neighbour == Neighbour::Free))
+                .or_else(|| self.table.iter().position(|neighbour| *neighbour == Neighbour::Free))
                 .or_else(|| {
-                    // Full: the place of the one heard of longest ago.
                     (0..NEIGHBOURS)
-                        .filter_map(|n| match self.neighbours.table[n] {
+                        .filter_map(|n| match self.table[n] {
                             Neighbour::Known { until, .. } => Some((until, n)),
                             _ => None,
                         })
                         .min()
                         .map(|(_, n)| n)
                 });
-            match slot {
-                Some(slot) => {
-                    self.neighbours.table[slot] = asking;
-                    ask(self.tables, counters, next_hop, on, wire);
-                }
-                // Sixteen addresses being asked for at once: this one
-                // cannot be.
-                None => {
-                    self.neighbours.held[place].used = false;
-                    counters.undelivered += 1;
-                    return Sent::NoRoom;
-                }
+            // NEIGHBOURS addresses being asked for at once: this one
+            // cannot be.
+            let Some(slot) = slot else { return Holding::NoRoom };
+            self.table[slot] = Neighbour::Asking { ip: next_hop, on, tries: 1, next: now + ARP_RETRY_MS };
+            self.waits.retain(|wait| !(wait.ip == next_hop && wait.on == on));
+        }
+        match self.waits.iter_mut().find(|wait| wait.ip == next_hop && wait.on == on) {
+            Some(wait) => wait.frames.push_back(held),
+            None => self.waits.push(Wait { ip: next_hop, on, frames: VecDeque::from([held]) }),
+        }
+        Holding::Held { ask: !asking }
+    }
+
+    /// The wait list for `ip` on interface `on`, taken: every frame that
+    /// waited for it, in the order held.
+    fn release(&mut self, ip: Ip, on: usize) -> VecDeque<Held> {
+        match self.waits.iter().position(|wait| wait.ip == ip && wait.on == on) {
+            Some(n) => self.waits.swap_remove(n).frames,
+            None => VecDeque::new(),
+        }
+    }
+}
+
+/// What the tests of the stack's threads look at (K203 step 3).
+#[cfg(test)]
+impl Stack {
+    /// The oldest frame on any queue, whoever's: for a test that serves
+    /// a control stack and a shard's stack in step, as one would be.
+    pub(crate) fn take_looped_any(&mut self) -> Option<(Vec<u8>, bool)> {
+        loop {
+            let item = self.common.looped.lock().pop(&|_| true)?;
+            if let Item::Frame { frame, checked, .. } = item {
+                return Some((frame, checked));
             }
         }
-        Sent::Waiting
+    }
+
+    /// The number the next item queued will have.
+    pub(crate) fn queued_next(&self) -> u64 {
+        self.common.looped.lock().next
+    }
+
+    /// The items numbered `from` to `until` on this stack's queues, taken
+    /// in order and served (`serve`) - those before and after stay.
+    pub(crate) fn serve_range(&mut self, from: u64, until: u64, now: u64, wire: &mut dyn Wire) {
+        self.refresh();
+        loop {
+            let item = {
+                let mut looped = self.common.looped.lock();
+                let found = (0..looped.queues.len())
+                    .filter(|&q| self.mine(q))
+                    .flat_map(|q| looped.queues[q].iter().enumerate().map(move |(at, (n, _))| (*n, q, at)))
+                    .filter(|&(n, _, _)| (from..until).contains(&n))
+                    .min();
+                let Some((_, q, at)) = found else { break };
+                let (_, item) = looped.queues[q].remove(at).unwrap();
+                match item {
+                    Item::Frame { looped: true, .. } => looped.count -= 1,
+                    Item::Frame { looped: false, .. } => looped.passed[q] -= 1,
+                    _ => {}
+                }
+                item
+            };
+            match item {
+                Item::Frame { on, frame, checked, looped } => {
+                    self.receive_counted(on, &frame, checked, looped, now, wire);
+                }
+                Item::GaveUp(hop) => self.unreachable_by_way_of(hop),
+                Item::Unlisten(port) => self.cut_waiting(port, now, wire),
+            }
+        }
+    }
+
+    /// What is left: connections on this stack's shards, ports in use
+    /// on the machine, items on any queue, frames waiting for an address.
+    pub(crate) fn leftovers(&self) -> (usize, usize, usize, usize) {
+        let connections = self.here().map(|shard| shard.slots.iter().flatten().count()).sum();
+        let ports = self.common.ports.lock().len();
+        let queued = self.common.looped.lock().queues.iter().map(VecDeque::len).sum();
+        let held = self.common.neighbours.read().held();
+        (connections, ports, queued, held)
     }
 }
 
@@ -4275,8 +4809,8 @@ mod tests {
         arp::Packet { operation: arp::REPLY, sender_mac: PEER_MAC, sender_ip: Ipv4([192, 168, 7, 30]), target_mac: SECOND_MAC, target_ip: SECOND }.write(&mut frame[ethernet::HEADER..]);
         stack.receive_on(usb, &frame, false, 0, &mut cards);
         let _ = stack.send_udp(1000, Ipv4([192, 168, 7, 40]), 2000, b"held", 0, &mut cards);
-        assert!(stack.neighbours.table.iter().any(|n| matches!(n, Neighbour::Known { on, .. } if *on == usb)));
-        assert!(stack.neighbours.held.iter().any(|held| held.used && held.on == usb));
+        assert!(stack.common.neighbours.read().table.iter().any(|n| matches!(n, Neighbour::Known { on, .. } if *on == usb)));
+        assert!(stack.common.neighbours.read().waits.iter().any(|wait| !wait.frames.is_empty() && wait.on == usb));
         let groups = stack.generation6();
         let new_mac = [0x52, 0x54, 0, 0x12, 0x34, 0x59];
         stack.reset_interface(usb, Config { mac: new_mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
@@ -4284,8 +4818,8 @@ mod tests {
         assert_eq!(stack.interfaces()[0].address, OURS, "the other interface as it was");
         assert_eq!(stack.routes().len(), 1, "the route through it gone, the other kept");
         assert_eq!(stack.routes()[0].interface, 0);
-        assert!(!stack.neighbours.table.iter().any(|n| matches!(n, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if *on == usb)));
-        assert!(!stack.neighbours.held.iter().any(|held| held.used && held.on == usb));
+        assert!(!stack.common.neighbours.read().table.iter().any(|n| matches!(n, Neighbour::Asking { on, .. } | Neighbour::Known { on, .. } if *on == usb)));
+        assert!(!stack.common.neighbours.read().waits.iter().any(|wait| wait.on == usb));
         assert!(stack.addresses6(usb).is_empty() && stack.groups6(usb).is_empty(), "IPv6 off on it");
         assert!(!stack.addresses6(0).is_empty(), "and on the other still on");
         assert_ne!(stack.generation6(), groups, "the card to be told its groups again");
@@ -4454,7 +4988,9 @@ mod tests {
         // not on its own shard's (K203: one thread takes them all in
         // order; a shard's thread will take its own).
         let (ours, theirs) = (stack.locate(a).unwrap().0, stack.shard_of(9000, to, port));
-        assert_eq!((stack.looped.queues[theirs].len(), stack.looped.queues[ours].len()), (1, 0));
+        let looped = stack.common.looped.lock();
+        assert_eq!((looped.queues[theirs].len(), looped.queues[ours].len()), (1, 0));
+        drop(looped);
         // And eight more beside it, from ports `port_for` chose, each
         // with a little to carry.
         let mut next = 50000u16;
@@ -4611,7 +5147,7 @@ mod tests {
         }
         // The connections from here are spread evenly (the accepted ends
         // hash where they will).
-        let from_here: Vec<usize> = (0..4).map(|s| stack.shards[s].slots.iter().flatten().filter(|slot| slot.remote_port == 9000).count()).collect();
+        let from_here: Vec<usize> = (0..4).map(|s| stack.shards[s].as_ref().unwrap().slots.iter().flatten().filter(|slot| slot.remote_port == 9000).count()).collect();
         assert!(from_here.iter().all(|&count| (8..=12).contains(&count)), "{from_here:?}");
         // One shard: the first port, as before K203.
         let one = sharded(1, 0x11);
@@ -4631,8 +5167,8 @@ mod tests {
         assert!(stack.tcp_listen(9000));
         let to = Ip::V4(Ipv4([127, 0, 0, 1]));
         let mut port = 20000;
-        while stack.shards[0].slots.iter().filter(|slot| slot.is_none()).count() > left {
-            let free = stack.shards[0].slots.iter().filter(|slot| slot.is_none()).count();
+        while stack.shards[0].as_ref().unwrap().slots.iter().filter(|slot| slot.is_none()).count() > left {
+            let free = stack.shards[0].as_ref().unwrap().slots.iter().filter(|slot| slot.is_none()).count();
             if free - left == 1 {
                 // One place too many for a pair: a connection out instead.
                 stack.tcp_connect(port, Ip::V4(PEER), 80, 0, cards).unwrap();
@@ -4668,6 +5204,37 @@ mod tests {
         settle(&mut stack, 0, &mut cards);
         assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
         assert!(stack.tcp_accept(9000).is_some());
+    }
+
+    #[test]
+    fn two_connections_to_itself_do_not_count_one_free_place_twice() {
+        // netstress64-test (k203-threads-1, bug 5): the shard's thread
+        // takes several connects at once before it serves its queue, so
+        // each saw the places free that the SYN of the one before had not
+        // taken yet - and the last SYN found none and was refused, to a
+        // port that was listened on. With three places: the first is
+        // made, the second hears NoRoom at once (and may ask again); so
+        // does a connection to another machine, which would take the
+        // place owed to the first one's SYN.
+        let mut stack = stack();
+        let mut cards = Cards::default();
+        fill(&mut stack, 3, &mut cards);
+        let to = Ip::V4(Ipv4([127, 0, 0, 1]));
+        let n = stack.tcp_connect(30000, to, 9000, 0, &mut cards).unwrap();
+        assert_eq!(stack.tcp_connect(30001, to, 9000, 0, &mut cards), Err(Sent::NoRoom));
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
+        // The promise kept: nothing owed any more.
+        assert_eq!(stack.common.promised[0].load(Ordering::Relaxed), 0);
+        // With two places: the connection to itself takes one and is owed
+        // the other, which a connection to another machine may not take.
+        let mut stack = self::stack();
+        fill(&mut stack, 2, &mut cards);
+        let n = stack.tcp_connect(30000, to, 9000, 0, &mut cards).unwrap();
+        assert_eq!(stack.tcp_connect(30002, Ip::V4(PEER), 80, 0, &mut cards), Err(Sent::NoRoom));
+        settle(&mut stack, 0, &mut cards);
+        assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
+        assert_eq!(stack.common.promised[0].load(Ordering::Relaxed), 0);
     }
 
     #[test]

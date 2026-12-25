@@ -983,7 +983,7 @@ endif
 export TAAJ_COMMIT := $(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_KERNEL_COMMIT := $(or $(shell git -C kernel rev-parse --short HEAD 2>/dev/null),unknown)
 export TAAJ_BUILD_DATE := $(or $(shell TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%d 2>/dev/null),$(if $(SOURCE_DATE_EPOCH),$(shell date -u -d @$(SOURCE_DATE_EPOCH) +%Y-%m-%d 2>/dev/null)),unknown)
-DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo route netbench netstress netfilter timesync service poisoned askoff survive namesurvive memuser netsurvive mail netescape tlsget setting audit logcheck udpecho udpsend udpdrain tcpecho tcpsend httpd counter edit killcheck log top trace profile debug jobcheck
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -4718,6 +4718,19 @@ netbench-parallel64-test: iso64 cprogs64 tfstool-rs
 	@sh tools/netbench-parallel-test.sh $(ISO64_IMG) $(NETBENCH_PAR64_LOG).disk $(NETBENCH_PAR64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETBENCH_MIB),16) "$(or $(NETBENCH_COUNTS),1 4 8)"
 	@echo "netbench-parallel64-test passed"
 
+# Many connections at once through the network service's threads (K203
+# step 3, tools/netstress-test.sh): netstress's 8 threads of 100
+# connections each, half through loopback and half to an echo server on
+# this host through the card, every byte checked, one in eight dropped
+# half sent - and nothing left over once TIME-WAIT has passed; then
+# netinfo says the shards. NETSTRESS_THREADS and NETSTRESS_ROUNDS change
+# how many.
+NETSTRESS64_LOG = $(BUILD_DIR)/netstress64.log
+netstress64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETSTRESS64_LOG).disk)
+	@sh tools/netstress-test.sh $(ISO64_IMG) $(NETSTRESS64_LOG).disk $(NETSTRESS64_LOG) $(KERNEL64_DIR)/scripts $(or $(NETSTRESS_THREADS),8) $(or $(NETSTRESS_ROUNDS),100)
+	@echo "netstress64-test passed"
+
 # K228's step 0: netbench over a tap device, beside a Linux guest in the
 # same QEMU (tools/nettap/tap-bench.sh; the tap is made in a network
 # namespace of this user's own, no root). TheTaaJ and Linux, each with
@@ -8274,6 +8287,7 @@ TEST64_PARTS = \
 	netinfo64-test \
 	aarch64-netinfo-test \
 	lossy64-test \
+	netstress64-test \
 	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
