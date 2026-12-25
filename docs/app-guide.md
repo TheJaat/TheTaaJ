@@ -77,6 +77,51 @@ Note: the shell finds programs in `/` and `/bin`. A program a package carries in
 - **Booted**: a step in a boot test script (TheKernel's `kernel64/scripts/*-test.sh`) that types to it and reads its log lines - `edit64-test` does this for greet:
   `greet &`, `Ada`, Ctrl+J, then it looks for `[greet] Hello, Ada!` and `[greet] closed`.
 
+## In C: libtaajui
+
+A program written in C uses the same widgets through **libtaajui** (K275, `k275-capi-1`): the header `taaj/ui.h` (in the C library's include tree; its comments are the reference) and the static library `build/c/libtaajui.a` (`build/c-aarch64/` for AArch64), built by `make taajui64` / `make taajui-aarch64`. The shape is GTK's; the widgets are TheTaaJ's own, so a C program looks and behaves as the Rust ones do (the themes, high contrast, Tab between widgets). The example is `notes` (`taajui/c/notes.c`): a list of notes, a title field, New and Delete buttons, a text editor, a check box and a drawing area; `gui64-test` and `aarch64-gui-test` start it from the panel menu and drive it.
+
+```c
+#include <stdio.h>
+#include <taaj/ui.h>
+
+static void clicked(taaj_ui_widget *button, const struct taaj_ui_event *event, void *label) {
+    (void)button; (void)event;
+    taaj_ui_label_set_text(label, "Hello!");
+}
+
+int main(void) {
+    taaj_ui_app *app = taaj_ui_app_new("hello");
+    taaj_ui_widget *window = taaj_ui_window_new(app, "hello", 240, 100);
+    if (window == NULL) { /* a serial terminal: no display */
+        fprintf(stderr, "hello: %s\n", taaj_ui_strerror(taaj_ui_last_error()));
+        return 1;
+    }
+    taaj_ui_widget *box = taaj_ui_box_new(app, 1, 8, 12);  /* vertical, gaps 8, margin 12 */
+    taaj_ui_widget *label = taaj_ui_label_new(app, "Press it");
+    taaj_ui_widget *button = taaj_ui_button_new(app, "Greet");
+    taaj_ui_box_add(box, label, 1);
+    taaj_ui_box_add(box, button, 0);
+    taaj_ui_window_set_child(window, box);
+    taaj_ui_signal_connect(button, TAAJ_UI_SIGNAL_CLICKED, clicked, label);
+    int result = taaj_ui_app_run(app);  /* until the window is closed */
+    taaj_ui_app_destroy(app);
+    return result == 0 ? 0 : 1;
+}
+```
+
+Build it as any C program, with libtaajui before libc (the Makefile's `TAAJUI_LDLIBS`): `clang $(TAAJ_CFLAGS) -c hello.c` and `ld.lld $(TAAJ_LDFLAGS) hello.o build/c/libtaajui.a build/c/libc.a -o hello`. Its manifest needs `uses windows`; the rest of "Putting it on the disk" and the menu entry above are the same for a C program.
+
+**What there is:** the app and its loop (`taaj_ui_app_run`, or `taaj_ui_app_iterate` one turn at a time, `taaj_ui_app_quit`); windows (up to 8); vertical and horizontal boxes; a scroll area; label, button, one-line entry, check box, list, multi-line text view, and a drawing area with a small 2D canvas (a colour or the theme's, rectangles filled and stroked, lines, text, RGBA images); signals with a user-data pointer (clicked, toggled, changed, activate, selected, draw, pointer, key, close, destroy); timers; the keyboard focus (Tab, `taaj_ui_widget_grab_focus`). No clipboard yet: the C library's window interface does not pass copy and paste on.
+
+**The rules** (the header says each in full):
+
+- Every object is an opaque handle - never dereferenced, never `free`d. A handle used after its object was destroyed is `TAAJ_UI_ESTALE`, never memory read after it was freed: each handle carries a generation.
+- A widget belongs to the container it is added to; destroying the container destroys it. `taaj_ui_app_destroy` destroys everything left.
+- Strings given are copied; strings asked for are copied out `snprintf`'s way (the whole length returned, a NULL buffer asks it).
+- Every call checks what it is given: a NULL, a stale handle, a widget of the wrong kind, an index out of range is an error code (negative `TAAJ_UI_E*`), or NULL with `taaj_ui_last_error()` for a call that makes an object. Nothing unwinds into C: a bug in the library itself ends the program with `[taajui] panic: ...` on standard error (and `libtaajui panic: ...` in the system log).
+- One thread. Handlers run between events with nothing held, and may call anything but run the loop again or destroy the app (`TAAJ_UI_EBUSY`).
+
 ## What is stable
 
 `gui::toolkit::VERSION` is (major, minor). **Stable** - an application may rely on it within one major version:
@@ -112,4 +157,4 @@ Writing the lock refuses a version that does not fit the change.
 
 - GTK or Qt on the display (K275's last part, after K216 and K230).
 - An entry's icon and category, shown in the menu (the format passes them over today).
-- A C interface to the toolkit, for applications not written in Rust.
+- libtaajui (the C interface, above): the clipboard (needs the C library's window interface to pass copy and paste on), a shared libtaajui.so, the file chooser.

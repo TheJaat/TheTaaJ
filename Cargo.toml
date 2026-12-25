@@ -15,12 +15,13 @@
 # --remap-path-prefix (tools/rustc-remap.sh) cannot help: cargo hashes
 # before rustc runs.
 #
-# The members are the three whose output goes into the image. Their
+# The members are the ones whose output goes into the image (taajui,
+# libtaajui.a, since k275-capi-1: it is linked into C programs). Their
 # release profiles differ (the kernel keeps its symbols; the programs
 # are small, LTO'd and stripped), and a workspace takes profiles from
 # this file only, so each member's profile lives in its own
 # .cargo/config.toml - with `target-dir = "target"`, keeping its build
-# in its own directory as before. One Cargo.lock, here, for all three.
+# in its own directory as before. One Cargo.lock, here, for all four.
 #
 # Every other directory with a crate is excluded, so `cd heap && cargo
 # test` (or tools/mkiso, a port) is its own workspace as before. A new
@@ -29,7 +30,7 @@
 # (make repro64-test checks the list, kernel/kernel64/scripts/repro-test.sh).
 [workspace]
 resolver = "2"
-members = ["kernel/kernel64", "user", "libc"]
+members = ["kernel/kernel64", "user", "libc", "taajui"]
 exclude = [
     "aac",
     "acpi",
