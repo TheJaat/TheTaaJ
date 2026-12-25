@@ -50,4 +50,4 @@ pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume, Wiped};
+pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Scrub, ScrubCounts, Trim, Volume, Wiped};
