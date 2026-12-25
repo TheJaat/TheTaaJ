@@ -300,7 +300,7 @@ int scandir(const char *path, struct dirent ***list, int (*keep)(const struct di
     return (int)count;
 }
 
-/* ---- sendmsg, recvmsg, socketpair (sys/socket.h) -------------------- */
+/* ---- sendmsg, recvmsg (sys/socket.h; socketpair is sockets.rs's) ---- */
 
 /* The bytes of a message's iovecs, how many in all; -1 if they add up
  * past what a ssize_t says. */
@@ -380,15 +380,6 @@ ssize_t recvmsg(int socket, struct msghdr *message, int flags)
     }
     free(all);
     return got;
-}
-
-int socketpair(int domain, int type, int protocol, int sockets[2])
-{
-    (void)type;
-    (void)protocol;
-    (void)sockets;
-    errno = domain == AF_UNIX ? EAFNOSUPPORT : EOPNOTSUPP;
-    return -1;
 }
 
 /* ---- the environment ----------------------------------------------- */

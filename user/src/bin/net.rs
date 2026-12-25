@@ -64,7 +64,7 @@ extern crate alloc;
 use abi::net::{self as protocol, Info, Ping};
 use net::ports::Asker;
 use net::{dhcp, hotplug, ntp};
-use net::stack::{Config, Hint, Offloads, Received, RouteKind, RouteOrigin, RouteRefused, RouteRule, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
+use net::stack::{Config, Hint, Offloads, Received, RouteKind, RouteOrigin, RouteRefused, RouteRule, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS, TCP_LISTENERS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::{Ip, Ipv4, Ipv6};
@@ -83,14 +83,18 @@ const GATEWAY: Ipv4 = Ipv4([10, 0, 2, 2]);
 const TYPES: [u16; 3] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP, net::wire::ipv6::ETHERTYPE];
 
 /// How many UDP ports, and how many TCP ports listened on, there can
-/// be at once. (With the connections, the card and the requests they
-/// are everything this service waits on, and one wait takes at most
-/// `abi::WAIT_HANDLES_MAX` things.)
+/// be at once: the stack's own limit for the second (K203: 64, was 16),
+/// as for the connections (TCP_CONNECTIONS, 256 for the machine, was
+/// 64). Each is a channel this service holds - with the card's, the
+/// requests' and a few more, everything it waits on.
 const SOCKETS: usize = 64;
-const LISTENERS: usize = 16;
+const LISTENERS: usize = TCP_LISTENERS;
 // Every channel is waited on through one port (K55, TheTaaJ net-1): not
 // WAIT_HANDLES_MAX at most, as in one object_wait (10 sockets, 4
-// listeners and 16 connections before), but the service's handles.
+// listeners and 16 connections before), but the service's handles -
+// each connection's stream, each listener's and each socket's channel,
+// and 64 for the rest (cards, requests, the hold, memory while a stream's
+// rings are made): 450 of 1024 since K203.
 const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS + 64 <= abi::HANDLES_MAX);
 const PINGS: usize = 8;
 /// Where ports given out to programs that asked for "any" begin (the
@@ -569,6 +573,18 @@ fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
 /// Listener `listener` left in the hold (K59): under its port, whether
 /// it is IPv6's and how many connections its program will take, and its
 /// channel. Kept again whenever that number changes.
+/// The next port from `next` on that nothing on this machine uses, and
+/// `next` moved past it (`Service::free_tcp_port`).
+fn free_tcp_port(stack: &Stack, next: &mut u16) -> u16 {
+    loop {
+        let port = *next;
+        *next = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
+        if stack.tcp_port_free(port) {
+            return port;
+        }
+    }
+}
+
 fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
     if let Some(hold) = hold {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
@@ -1317,17 +1333,16 @@ impl Service {
     /// asked for any: the next one nothing uses. (There are far more
     /// ports than connections: one is always free.)
     fn free_tcp_port(&mut self) -> u16 {
-        loop {
-            let port = self.next_tcp_port;
-            self.next_tcp_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
-            if self.stack.tcp_port_free(port) {
-                return port;
-            }
-        }
+        free_tcp_port(&self.stack, &mut self.next_tcp_port)
     }
 
     fn connect(&mut self, to: Ip, to_port: u16, reply: Handle, channel: Handle, card: &mut [Nic], now: u64) {
-        let port = self.free_tcp_port();
+        // A free port whose connection lands on the stack's emptiest shard
+        // (K203; with one shard, the next free port, as before).
+        let mut next = self.next_tcp_port;
+        let stack = &self.stack;
+        let port = stack.port_for(to, to_port, &mut || free_tcp_port(stack, &mut next));
+        self.next_tcp_port = next;
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire) {
             // The answer comes when the connection is made, or is

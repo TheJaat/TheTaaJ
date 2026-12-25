@@ -34,7 +34,8 @@
 //! would find room (abi::wait::WRITABLE), without waiting.
 
 use crate::descriptors::{broken_pipe, fail, with, Open};
-use crate::errno::{EAGAIN, EFAULT, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::errno::{EAGAIN, EFAULT, EINTR, EINVAL, EMFILE, EPIPE, EIO, ENFILE};
+use crate::interrupt::Unless;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_int;
@@ -61,7 +62,17 @@ pub(crate) struct Reader {
     held: Mutex<Held>,
     /// O_NONBLOCK, for every descriptor of this end.
     pub(crate) nonblocking: AtomicBool,
+    /// One end of a socketpair (k264-4, sockets.rs): the channel is
+    /// written on too, and a PAIR_SHUT message from the other end is
+    /// the end of what it sends (its shutdown(SHUT_WR)), as a closed
+    /// peer is. A pipe's reader takes no such message from anyone.
+    pair: bool,
 }
+
+/// From one end of a socketpair to the other (k264-4): nothing more
+/// comes - its shutdown(SHUT_WR). One byte, so never a DATA message
+/// (those are two bytes and more); only a pair's reader looks for it.
+pub(crate) const PAIR_SHUT: u8 = 0x53;
 
 struct Held {
     bytes: Vec<u8>,
@@ -75,6 +86,29 @@ impl Reader {
             channel: Channel(channel),
             held: Mutex::new(Held { bytes: Vec::new(), taken: 0, ended: false }),
             nonblocking: AtomicBool::new(false),
+            pair: false,
+        }
+    }
+
+    /// One end of a socketpair (k264-4): read as a pipe's, and ended by
+    /// the other end's PAIR_SHUT as by its closing.
+    pub(crate) fn for_pair(channel: Handle) -> Reader {
+        Reader { pair: true, ..Reader::new(channel) }
+    }
+
+    /// What one receive on the channel brought, taken in: a DATA
+    /// message's bytes held, the end (the peer gone, or a pair's
+    /// PAIR_SHUT) noted; anything else is not part of the stream.
+    fn take_in(&self, held: &mut Held, received: Result<(usize, usize), Error>, message: &[u8]) {
+        match received {
+            Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
+                held.bytes.clear();
+                held.bytes.extend_from_slice(&message[1..length]);
+                held.taken = 0;
+            }
+            Ok((1, _)) if self.pair && message[0] == PAIR_SHUT => held.ended = true,
+            Ok(_) => {} // empty, or not part of the stream
+            Err(_) => held.ended = true,
         }
     }
 
@@ -99,7 +133,7 @@ impl Reader {
     /// `read_now`'s - EAGAIN for nothing there yet.
     pub(crate) fn read_as_asked(&self, out: &mut [u8]) -> isize {
         if !self.nonblocking.load(Ordering::Relaxed) {
-            return self.read(out) as isize;
+            return self.read(out);
         }
         match self.read_now(out) {
             Some(n) => n as isize,
@@ -128,42 +162,36 @@ impl Reader {
                 return None;
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
-            }
+            let received = taaj::receive(self.channel.0, &mut message, &mut []);
+            self.take_in(&mut held, received, &message);
         }
     }
 
     /// Up to `out.len()` bytes, waiting until there are some; 0 at the
-    /// end, when every writer has closed its end and all was read.
-    pub(crate) fn read(&self, out: &mut [u8]) -> usize {
+    /// end, when every writer has closed its end and all was read. -1
+    /// with EINTR if a handler installed without SA_RESTART ran on this
+    /// thread while it waited (eintr-1, interrupt.rs).
+    pub(crate) fn read(&self, out: &mut [u8]) -> isize {
+        let unless = Unless::restartable();
         let mut held = self.held.lock();
         loop {
             if held.taken < held.bytes.len() {
                 let n = out.len().min(held.bytes.len() - held.taken);
                 out[..n].copy_from_slice(&held.bytes[held.taken..held.taken + n]);
                 held.taken += n;
-                return n;
+                return n as isize;
             }
             if held.ended {
                 return 0;
             }
+            // A message or the end, or the handler's EINTR - waited for
+            // in the receive (k264-6: interrupt::receive says why).
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {} // empty, or not part of the stream
-                Err(_) => held.ended = true,
+            let received = crate::interrupt::receive(self.channel.0, &mut message, &unless);
+            if received == Err(Error::Interrupted) {
+                return fail(EINTR);
             }
+            self.take_in(&mut held, received, &message);
         }
     }
 }
@@ -186,15 +214,8 @@ impl Reader {
                 return Some((false, false));
             }
             let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            match taaj::receive(self.channel.0, &mut message, &mut []) {
-                Ok((length, _)) if length > 1 && message[0] == abi::stream::DATA => {
-                    held.bytes.clear();
-                    held.bytes.extend_from_slice(&message[1..length]);
-                    held.taken = 0;
-                }
-                Ok(_) => {}
-                Err(_) => held.ended = true,
-            }
+            let received = taaj::receive(self.channel.0, &mut message, &mut []);
+            self.take_in(&mut held, received, &message);
         }
     }
 }
@@ -226,7 +247,7 @@ pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
     if end.nonblocking.load(Ordering::Relaxed) {
         return write_now(end, bytes, after_some);
     }
-    match taaj::write_to_stream_counted(end.channel.0, bytes) {
+    match crate::interrupt::write_stream(end.channel.0, bytes, &Unless::restartable()) {
         Ok(()) => bytes.len() as isize,
         Err((went, error)) => went_or(went, error, after_some),
     }
@@ -240,10 +261,12 @@ pub(crate) fn write(end: &WriteEnd, bytes: &[u8], after_some: bool) -> isize {
 /// did (k264-1's review, `write_now`). (Linux raises SIGPIPE with the
 /// count too; here it comes with the next write, which a program that
 /// writes on after a short count makes at once.) None went: the reader
-/// gone, `broken_pipe`.
+/// gone, `broken_pipe`; a handler without SA_RESTART run while it waited
+/// for room, EINTR (eintr-1; with bytes gone, their count).
 pub(crate) fn went_or(went: usize, error: Error, after_some: bool) -> isize {
     match error {
         _ if went > 0 => went as isize,
+        Error::Interrupted => fail(EINTR),
         Error::PeerClosed => broken_pipe(!after_some),
         _ => fail(EIO),
     }

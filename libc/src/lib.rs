@@ -112,6 +112,7 @@ pub mod dynamic;
 pub mod loaded;
 pub mod symbols;
 pub mod errno;
+pub mod interrupt;
 pub mod at;
 pub mod memory;
 pub mod stack;

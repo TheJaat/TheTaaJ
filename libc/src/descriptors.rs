@@ -175,8 +175,28 @@ pub(crate) struct State {
 /// holds only this one.
 static INPUT: Mutex<Option<taaj::Input>> = Mutex::new(None);
 
-fn read_input(out: &mut [u8]) -> usize {
-    INPUT.lock().get_or_insert_with(taaj::input).read(out)
+/// Standard input (or /dev/tty) read: up to `out.len()` bytes, waiting
+/// until there are some; 0 at the end. -1 with EINTR if a handler
+/// installed without SA_RESTART ran on this thread while it waited
+/// (eintr-1, interrupt.rs): the wait is made here, on the channel, and
+/// the read only once a read would not wait. (A keyboard is asked for
+/// its line by `ready`, once, as by `read`.)
+fn read_input(out: &mut [u8]) -> isize {
+    let unless = crate::interrupt::Unless::restartable();
+    let mut input = INPUT.lock();
+    let input = input.get_or_insert_with(taaj::input);
+    loop {
+        let (bytes, ended) = input.ready();
+        let channel = input.handle();
+        if bytes || ended || channel.is_none() {
+            return input.read(out) as isize;
+        }
+        if let Some(channel) = channel {
+            if unless.wait_ready(channel) == Err(Error::Interrupted) {
+                return fail(crate::errno::EINTR);
+            }
+        }
+    }
 }
 
 /// Whether reading standard input would not wait - `(bytes, ended)` -
@@ -660,8 +680,8 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     // The table is let go: what is read now may wait (see STATE).
     match open {
-        Open::Input | Open::Terminal => read_input(out) as isize,
-        Open::Socket(socket) => socket.lock().read(out),
+        Open::Input | Open::Terminal => read_input(out),
+        Open::Socket(socket) => crate::sockets::read(&socket, out),
         Open::PipeRead(end) => end.read_as_asked(out),
         Open::File(file) => {
             let mut file = file.lock();
@@ -728,7 +748,7 @@ unsafe fn write_part(fd: c_int, buffer: *const c_void, count: usize, after_some:
         // The socket's lock let go before a broken pipe is said: a
         // SIGPIPE handler may use the socket (k264-2).
         Open::Socket(socket) => {
-            let sent = socket.lock().write(bytes);
+            let sent = crate::sockets::write(&socket, bytes);
             match sent {
                 Ok(count) => count as isize,
                 Err(EPIPE) => broken_pipe(!after_some),
@@ -1409,7 +1429,6 @@ pub extern "C" fn __taaj_flock(fd: c_int, operation: c_int) -> c_int {
 }
 
 extern "C" {
-    fn __taaj_handlers_run() -> core::ffi::c_ulong;
     /// signal.c: 0 a signal's default, 1 ignored, 2 caught or blocked.
     fn __taaj_signal_disposition(signal: c_int) -> c_int;
     fn raise(signal: c_int) -> c_int;
@@ -1457,7 +1476,8 @@ fn output(bytes: &[u8], after_some: bool) -> isize {
     let count = bytes.len() as isize;
     match taaj::stdout() {
         // The reader gone part way through: the count (k264-3).
-        Some(stream) if !taaj::output_is_screen() => match taaj::write_to_stream_counted(stream, bytes) {
+        // A handler without SA_RESTART ends a wait for room (eintr-1).
+        Some(stream) if !taaj::output_is_screen() => match crate::interrupt::write_stream(stream, bytes, &crate::interrupt::Unless::restartable()) {
             Ok(()) => count,
             Err((went, error)) => crate::pipes::went_or(went, error, after_some),
         },
@@ -1465,17 +1485,14 @@ fn output(bytes: &[u8], after_some: bool) -> isize {
     }
 }
 
-/// For a lock's wait (locks-2): whether a signal's handler has run since
-/// the wait began - POSIX's EINTR. A signal that only came, blocked, and
-/// was kept pending (signal.c) interrupts the wait too, but it waits on.
+/// For a lock's wait (locks-2): whether a signal's handler installed
+/// without SA_RESTART has run on this thread since the wait began -
+/// POSIX's EINTR (eintr-1: any handler, before). A signal that only
+/// came, blocked, and was kept pending (signal.c), or whose handler has
+/// SA_RESTART, interrupts the wait too, but it waits on.
 fn handler_ran() -> impl FnMut() -> bool {
-    // SAFETY: signal.c's counter, read atomically there.
-    let before = unsafe { __taaj_handlers_run() };
-    move || {
-        // SAFETY: as above.
-        let now = unsafe { __taaj_handlers_run() };
-        now != before
-    }
+    let unless = crate::interrupt::Unless::restartable();
+    move || unless.ran()
 }
 
 /// This program's key for fcntl's locks (fileserver's `locks`): 64 random
