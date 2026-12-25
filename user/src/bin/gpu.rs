@@ -157,8 +157,9 @@ const SLOT: usize = 64;
 const ANSWER_SLOT: usize = 32;
 const _: () = assert!(2 * gpu::BATCH_MAX * SLOT <= ANSWER_AT && ANSWER_AT + 2 * gpu::BATCH_MAX * ANSWER_SLOT <= COMMAND_AREA as usize);
 // GET_EDID's answer (edid-2), at ANSWER_AT like every single command's:
-// 1056 bytes, over the batch's answer slots - asked only at start,
-// before any batch.
+// 1056 bytes, over the batch's answer slots - asked at start, and
+// (desktop-k232-2, `tell_outputs`) at the display's Hello and when the
+// display changed, between batches: never while one is with the device.
 const _: () = assert!(ANSWER_AT + gpu::EDID_ANSWER_SIZE <= COMMAND_AREA as usize);
 /// The most of a monitor's modes looked at. A base block can name
 /// about a hundred, but in `Edid::modes`' order - detailed, established
@@ -635,33 +636,51 @@ impl Gpu {
         true
     }
 
-    /// Each output's monitor now (GET_DISPLAY_INFO), said in the log and
-    /// told the display on the channel its Hello gave (desktop-k232-1,
-    /// idl/gpu.idl's Outputs): the display lays the desktop out again on
-    /// those enabled, and sends a Layout, which `relayout` shows.
-    fn tell_outputs(&mut self) {
+    /// Each output's monitor now (GET_DISPLAY_INFO) and, from its EDID
+    /// (GET_EDID again: a monitor plugged in is another monitor), its
+    /// size in mm (desktop-k232-2: the display's default scale is its
+    /// dpi's), said in the log and told the display on the channel its
+    /// Hello gave (desktop-k232-1, idl/gpu.idl's Outputs). `kind`:
+    /// gui::screen::OUTPUTS when the device said its display changed -
+    /// the display lays the desktop out again on those enabled, and
+    /// sends a Layout, which `relayout` shows; OUTPUTS_NOW after the
+    /// answer to Hello - only their sizes in mm are taken.
+    fn tell_outputs(&mut self, kind: u8) {
         let Some(all) = gpu::get_display_info(self.page()).and_then(|n| {
             let _ = self.command(n, gpu::DISPLAY_INFO_SIZE)?;
             // SAFETY: the answer, in the command page.
             let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT), gpu::DISPLAY_INFO_SIZE) };
             gpu::displays(answer)
         }) else {
-            println!("[gpu] the display's configuration changed, but GET_DISPLAY_INFO did not answer");
+            println!("[gpu] the display's outputs: GET_DISPLAY_INFO did not answer - not told");
             return;
         };
-        let mut outputs = [(false, 0u32, 0u32); gui::screen::OUTPUTS_MAX];
+        let mut outputs = [gui::screen::Output::default(); gui::screen::OUTPUTS_MAX];
         let count = (self.outputs as usize).min(gui::screen::OUTPUTS_MAX);
-        print!("[gpu] the display's configuration changed:");
+        let changed = kind == gui::screen::OUTPUTS;
+        print!("{}", if changed { "[gpu] the display's configuration changed:" } else { "[gpu] the display's outputs now:" });
         for (n, slot) in outputs.iter_mut().enumerate().take(count) {
-            *slot = all[n].map_or((false, 0, 0), |r| (true, r.width, r.height));
             match all[n] {
                 Some(r) => print!(" output {n} {}x{}", r.width, r.height),
                 None => print!(" output {n} none"),
             }
+            *slot = all[n].map_or(gui::screen::Output::default(), |r| gui::screen::Output { on: true, width: r.width, height: r.height, mm: (0, 0) });
         }
         println!();
-        let mut message = [0u8; 2 + 9 * gui::screen::OUTPUTS_MAX];
-        let length = gui::screen::outputs_to_bytes(&outputs[..count], &mut message);
+        // Each enabled output's size in mm, from its EDID: 0 x 0 if it
+        // has none, or none that says (a projector) - scale 1.
+        for (n, slot) in outputs.iter_mut().enumerate().take(count).filter(|(_, o)| o.on) {
+            let found = if self.edid { monitor(self, n as u32) } else { None };
+            match found.as_ref().and_then(|m| m.edid.size_mm()) {
+                Some((w, h)) => {
+                    slot.mm = (w.min(u32::from(u16::MAX)) as u16, h.min(u32::from(u16::MAX)) as u16);
+                    println!("[gpu] output {n}'s monitor is {w}x{h} mm");
+                }
+                None => println!("[gpu] output {n}'s monitor says no size"),
+            }
+        }
+        let mut message = [0u8; 2 + gui::screen::OUTPUT_SIZE * gui::screen::OUTPUTS_MAX];
+        let length = gui::screen::outputs_to_bytes(kind, &outputs[..count], &mut message);
         match self.answer {
             Some(answer) if taaj::send(answer, &message[..length], &[]).is_ok() => {}
             Some(_) => println!("[gpu] the display took no word of its outputs"),
@@ -695,6 +714,10 @@ impl Gpu {
         } else {
             println!("[gpu] the display asked for the cursor plane: none (no cursor queue) - it draws the arrow");
         }
+        // Then what each output's monitor is (desktop-k232-2): its size
+        // in mm, for the display's default scale - after the plane's
+        // answer, which the display waits for first.
+        self.tell_outputs(gui::screen::OUTPUTS_NOW);
     }
 
     /// Whether the cursor plane is ready: its resource made and given
@@ -1437,7 +1460,7 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             if gpu.config_seen || now >= config_due {
                 config_due = now + CONFIG_EVERY;
                 if gpu.display_changed() {
-                    gpu.tell_outputs();
+                    gpu.tell_outputs(gui::screen::OUTPUTS);
                 }
             }
             // Programs' 3D requests (k229-virgl-1), between batches: the

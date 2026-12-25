@@ -306,8 +306,10 @@ struct Screen {
     arrow_at: Option<Rect>,
     arrow_touched: Vec<Rect>,
     /// What the driver last said of its outputs (desktop-k232-1,
-    /// hot-plug), for the server to lay the desktop out on.
-    outputs: Option<Vec<(bool, u32, u32)>>,
+    /// hot-plug), for the server to lay the desktop out on - or
+    /// (desktop-k232-2, gui::screen::OUTPUTS_NOW) to know their sizes
+    /// in mm by. The message's kind and the outputs.
+    outputs: Option<(u8, Vec<gui::screen::Output>)>,
 }
 
 /// The GPU's cursor plane (k229-1): the channel the driver answers on
@@ -503,10 +505,11 @@ impl Screen {
         let Some(channel) = self.plane_channel() else { return false };
         // Three kinds of message come on it: the plane's one-byte answer;
         // the GPU composition's records (k229-compose-1), RECORD (16)
-        // bytes each; and the outputs (desktop-k232-1), 2 + 9 x count
-        // bytes - never 16, so the length tells them apart (both begin
-        // with a 2 for some: Unbound's u32 kind, OUTPUTS).
-        let mut answer = [0u8; 2 + 9 * gui::screen::OUTPUTS_MAX];
+        // bytes each; and the outputs (desktop-k232-1, -2), 2 +
+        // OUTPUT_SIZE (13) x count bytes - never 16, so the length tells
+        // them apart (Unbound's and Presented's u32 kinds, 2 and 3, begin
+        // as OUTPUTS and OUTPUTS_NOW do).
+        let mut answer = [0u8; 2 + gui::screen::OUTPUT_SIZE * gui::screen::OUTPUTS_MAX];
         let mut stray = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let received = taaj::receive(channel, &mut answer, &mut stray);
         if let Ok((_, count)) = received {
@@ -523,7 +526,8 @@ impl Screen {
                 }
                 true
             }
-            // Its outputs (desktop-k232-1): for the server, after this.
+            // Its outputs (desktop-k232-1), and their sizes in mm
+            // (desktop-k232-2): for the server, after this.
             Ok((n, _)) if n > 1 => {
                 match gui::screen::outputs_from_bytes(&answer[..n]) {
                     Some(outputs) => self.outputs = Some(outputs),
@@ -1265,6 +1269,10 @@ struct Server {
     /// scale`): 1 to 3, or `gui::screen::AUTOMATIC` - by the GPU's
     /// output number, so kept as monitors come and go.
     scales_chosen: [u32; gui::screen::MONITORS_MAX],
+    /// Each output's size in the world as the GPU's driver last said it
+    /// (desktop-k232-2): what its automatic scale is worked out from, by
+    /// its dpi. Unknown until told: the size rule, as before.
+    physical_told: [gui::screen::Physical; gui::screen::MONITORS_MAX],
     /// The windows' animations (K231): opening, minimising, restoring -
     /// drawing only, the windows where they will be and taking input
     /// from the first moment. `animated_at` is the time the frame being
@@ -2976,7 +2984,7 @@ impl Server {
             height = height.max(h);
         }
         let bytes = u64::from(width) * u64::from(height) * 4;
-        let layout = match Monitors::with_scales(&screens[..count], &self.scales_chosen) {
+        let layout = match Monitors::with_physical(&screens[..count], &self.scales_chosen, &self.physical_told) {
             Some(layout) if bytes <= self.screen.bytes => layout,
             _ => {
                 println!("[display] monitors: {count} side by side ({width}x{height}) do not fit in the screen's {} KiB", self.screen.bytes / 1024);
@@ -3098,30 +3106,76 @@ impl Server {
     }
 
     /// The GPU's driver says which outputs have a monitor now
-    /// (desktop-k232-1, hot-plug: virtio-gpu's DISPLAY event): the
-    /// desktop on those, at their sizes. The driver lays out on its
-    /// first `count` scanouts, so the enabled ones are taken in order.
-    fn outputs_told(&mut self, outputs: &[(bool, u32, u32)], mouse: &mut Mouse) {
+    /// (desktop-k232-1, hot-plug: virtio-gpu's DISPLAY event; `kind`
+    /// gui::screen::OUTPUTS): the desktop on those, at their sizes. The
+    /// driver lays out on its first `count` scanouts, so the enabled ones
+    /// are taken in order. With them, each one's size in mm
+    /// (desktop-k232-2), kept for its place in that order: a monitor's
+    /// automatic scale is its dpi's. After the answer to Hello (`kind`
+    /// OUTPUTS_NOW) only the sizes in mm are taken - an output turned on
+    /// here, with Ctrl+Alt+P, the host still says has no monitor, and
+    /// the desktop is not laid out again by that.
+    fn outputs_told(&mut self, kind: u8, outputs: &[gui::screen::Output], mouse: &mut Mouse) {
         let mut sizes = [(0u32, 0u32); gui::screen::MONITORS_MAX];
+        let mut physical = [gui::screen::Physical::Unknown; gui::screen::MONITORS_MAX];
         let mut count = 0;
-        for &(_, w, h) in outputs.iter().filter(|o| o.0 && o.1 > 0 && o.2 > 0).take(gui::screen::MONITORS_MAX) {
-            sizes[count] = (w, h);
+        for o in outputs.iter().filter(|o| o.on && o.width > 0 && o.height > 0).take(gui::screen::MONITORS_MAX) {
+            sizes[count] = (o.width, o.height);
+            physical[count] = o.physical();
             count += 1;
         }
         let now: Vec<(u32, u32)> = self.screen.layout.monitors().iter().map(|m| (m.width, m.height)).collect();
-        print!("[display] the GPU's outputs changed:");
-        for (n, &(on, w, h)) in outputs.iter().enumerate() {
-            print!(" {n} {}", if on { format!("{w}x{h}") } else { String::from("none") });
+        let changed = kind == gui::screen::OUTPUTS;
+        print!("{}", if changed { "[display] the GPU's outputs changed:" } else { "[display] the GPU's outputs:" });
+        for (n, o) in outputs.iter().enumerate() {
+            print!(" {n} {}", if o.on { format!("{}x{}", o.width, o.height) } else { String::from("none") });
         }
         println!();
         if count == 0 {
             println!("[display] no output has a monitor: the desktop stays as it is");
             return;
         }
-        if sizes[..count] == now[..] {
+        self.physical_told = physical;
+        if changed && sizes[..count] != now[..] {
+            self.set_monitors(count, Some(&sizes[..count]), mouse);
+            self.say_scales();
             return;
         }
-        self.set_monitors(count, Some(&sizes[..count]), mouse);
+        // The same monitors: each one's scale chosen again by its size.
+        let layout = self.screen.layout.measured(&self.scales_chosen, &self.physical_told);
+        self.say_scales_of(layout.as_ref().unwrap_or(&self.screen.layout));
+        let Some(layout) = layout.filter(|layout| *layout != self.screen.layout) else { return };
+        let (desk_width, desk_height) = layout.desktop();
+        let Some(back) = Pixels::new(desk_width, desk_height) else {
+            println!("[display] the monitors' sizes: no memory for a {desk_width}x{desk_height} desktop");
+            return;
+        };
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.plane_at = None;
+        self.use_layout(layout, back, mouse);
+    }
+
+    /// Each monitor's scale and why (desktop-k232-2), in the log.
+    fn say_scales(&self) {
+        let layout = self.screen.layout;
+        self.say_scales_of(&layout);
+    }
+
+    fn say_scales_of(&self, layout: &Monitors) {
+        for m in layout.monitors() {
+            let why = match m.physical {
+                gui::screen::Physical::Unknown => String::from("its size not told: by its pixels"),
+                gui::screen::Physical::NoSize => String::from("no size in its EDID"),
+                gui::screen::Physical::Mm(w, h) => match gui::screen::dpi(m.width, m.height, (w, h)) {
+                    Some(dpi) => format!("{w}x{h} mm, {dpi} dpi"),
+                    None => format!("{w}x{h} mm, which do not fit its pixels"),
+                },
+            };
+            let auto = gui::screen::auto_scale(m.width, m.height, m.physical);
+            let by_hand = (1..=gui::screen::MAX).contains(&self.scales_chosen.get(usize::from(m.output)).copied().unwrap_or(0));
+            let hand = if by_hand { format!(", chosen by hand (its own {auto})") } else { String::new() };
+            println!("[display] output {}: {}x{}, {why}: scale {}{hand}", m.output, m.width, m.height, m.scale);
+        }
     }
 
     /// Where a new window goes (desktop-k232-1): with several monitors,
@@ -6051,6 +6105,7 @@ fn main() -> i64 {
         pressed: None,
         drag: None,
         scales_chosen: [gui::screen::AUTOMATIC; gui::screen::MONITORS_MAX],
+        physical_told: [gui::screen::Physical::Unknown; gui::screen::MONITORS_MAX],
         animations: Animations::default(),
         animated_at: 0,
         drawn_tick: u64::MAX,
@@ -6459,8 +6514,8 @@ fn main() -> i64 {
                     // Its answers about windows on the GPU (k229-compose-1).
                     server.gpu_answered();
                     // Its outputs changed (desktop-k232-1, hot-plug).
-                    if let Some(outputs) = server.screen.outputs.take() {
-                        server.outputs_told(&outputs, &mut mouse);
+                    if let Some((kind, outputs)) = server.screen.outputs.take() {
+                        server.outputs_told(kind, &outputs, &mut mouse);
                     }
                     if !same {
                         // Its channel changed: wait again with the new one.

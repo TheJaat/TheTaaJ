@@ -17,3 +17,7 @@ pattern = { path = "../pattern" }
 # on only by the taajui crate (libtaajui.a), never by libc or user/, so
 # no other program carries them. Its host tests: cargo test --features c.
 c = []
+
+[dev-dependencies]
+# Real monitors' EDIDs read in the dpi rule's tests (desktop-k232-2).
+edid = { path = "../edid" }

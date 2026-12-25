@@ -21,6 +21,14 @@
 //! (`shrink`) where it composes in the desktop's pixels. New windows open
 //! on the pointer's monitor (`Layout::place`); a monitor removed sends
 //! its windows to another (`rehome`).
+//!
+//! From its inches (desktop-k232-2, the user's decision of 2026-12-25):
+//! a monitor whose EDID's size the GPU's driver tells the display is
+//! scaled by its dots per inch, not its pixels (`auto_scale`, `dpi`) -
+//! a 27-inch 2560x1440 monitor is 109 dpi and stays at 1, a 13-inch
+//! 2560x1600 laptop is 232 and is doubled. The size rule above is left
+//! for screens nothing says the inches of (the firmware's, the standard
+//! VGA's, an output the driver did not tell).
 
 use alloc::vec::Vec;
 
@@ -52,6 +60,96 @@ pub const MONITORS_MAX: usize = 4;
 /// (desktop-k232-1).
 pub const AUTOMATIC: u32 = 0;
 
+/// What the display knows of a monitor's size in the world
+/// (desktop-k232-2): its scale's default is worked out from it
+/// (`auto_scale`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Physical {
+    /// Nothing told: a screen no GPU driver speaks for (the firmware's,
+    /// the standard VGA's), an output the driver did not say. The size
+    /// rule, as before (`scale`).
+    #[default]
+    Unknown,
+    /// Its driver said, and there is no size: a projector, an EDID that
+    /// gives none, a monitor with no EDID at all. Scale 1.
+    NoSize,
+    /// Its EDID's size, width and height in mm (`edid::Edid::size_mm`).
+    Mm(u32, u32),
+}
+
+/// A monitor this many dots per inch or more is doubled by default
+/// (desktop-k232-2), and this many tripled. The user's decision
+/// (2026-12-25): "about 2x above ~170 dpi, 1x below". Both are where a
+/// screen is equally far, in ratio, from a desktop of about 120 dpi on
+/// either side of the step: 120 x sqrt(1 x 2) = 170 and 120 x sqrt(2 x
+/// 3) = 294, so 300 - a 14-inch 4K laptop (315 dpi) is 105 at 3 and 157
+/// at 2, the first the nearer; a 15.6-inch 4K one (282) stays at 2.
+pub const DPI_DOUBLED: u32 = 170;
+pub const DPI_TRIPLED: u32 = 300;
+/// More dots per inch than this is no screen's: a size in the EDID that
+/// is not one (16 x 9 "mm", an aspect ratio; 1 x 1 cm). Phones are 400
+/// to 570.
+pub const DPI_MOST: u32 = 600;
+/// A monitor's part of the desktop is never made smaller than this by
+/// its dpi (desktop-k232-2): a 1920x1200 10-inch panel (226 dpi) at 2
+/// would be a 960x600 desktop, too small for the terminal and a window
+/// beside it; it stays at 1. A scale chosen by hand may go below.
+pub const DESK_LEAST: (u32, u32) = (1024, 600);
+/// How far the screen's aspect and its pixels' may differ before the
+/// size is not believed (desktop-k232-2), in percent: a quarter. A 16:9
+/// screen's is 1.78, 4:3's 1.33 - a mode that does not fill the screen,
+/// or a size that is not this screen's.
+pub const ASPECT_SLACK: u64 = 25;
+
+/// A `width` x `height` screen's dots per inch when it is `mm` (width,
+/// height) big (desktop-k232-2): the mean of across and down, rounded.
+/// None if the size does not fit the pixels: a side of 0, an aspect a
+/// quarter off the pixels' (turned a quarter - a size given for the
+/// panel's own way up, shown on its side - is tried too), or more than
+/// DPI_MOST.
+pub fn dpi(width: u32, height: u32, mm: (u32, u32)) -> Option<u32> {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let fits = |(mw, mh): (u32, u32)| {
+        let (mw, mh) = (u64::from(mw), u64::from(mh));
+        // width / height against mw / mh, crossed: within ASPECT_SLACK.
+        let (a, b) = (w * mh, h * mw);
+        mw != 0 && mh != 0 && a.max(b) * 100 <= a.min(b) * (100 + ASPECT_SLACK)
+    };
+    let (mw, mh) = [mm, (mm.1, mm.0)].into_iter().find(|&m| fits(m))?;
+    // dots per inch = pixels * 25.4 / mm: in tenths of a mm.
+    let across = w * 254 * 2 / (u64::from(mw) * 10);
+    let down = h * 254 * 2 / (u64::from(mh) * 10);
+    // Each doubled, so the sum's half rounds: (2a + 2d + 2) / 4.
+    let dpi = (across + down + 2) / 4;
+    (dpi <= u64::from(DPI_MOST)).then_some(dpi as u32)
+}
+
+/// A `width` x `height` monitor's scale when none is chosen by hand
+/// (desktop-k232-2): by its dpi if its size is known - 1 below
+/// DPI_DOUBLED, 2 below DPI_TRIPLED, else 3, made smaller while its
+/// part of the desktop would be under DESK_LEAST; 1 if it has no size,
+/// or one that does not fit it (`dpi`); the size rule (`scale`) if
+/// nothing is known.
+pub fn auto_scale(width: u32, height: u32, physical: Physical) -> u32 {
+    let (mw, mh) = match physical {
+        Physical::Unknown => return scale(width, height),
+        Physical::NoSize => return 1,
+        Physical::Mm(mw, mh) => (mw, mh),
+    };
+    let Some(dpi) = dpi(width, height, (mw, mh)) else { return 1 };
+    let mut s = if dpi >= DPI_TRIPLED {
+        3
+    } else if dpi >= DPI_DOUBLED {
+        2
+    } else {
+        1
+    };
+    while s > 1 && (width / s < DESK_LEAST.0 || height / s < DESK_LEAST.1) {
+        s -= 1;
+    }
+    s.min(MAX)
+}
+
 /// A monitor: a rectangle of the framebuffer one screen shows (in the
 /// framebuffer's pixels), the scale its size calls for, and where its
 /// part of the desktop is (in the desktop's pixels).
@@ -71,6 +169,9 @@ pub struct Monitor {
     /// is known by when the layout changes (`rehome`), and what a scale
     /// chosen by hand is kept for (`Layout::with_scales`).
     pub output: u8,
+    /// Its size in the world, as far as it is known (desktop-k232-2):
+    /// what its automatic scale is worked out from.
+    pub physical: Physical,
 }
 
 impl Monitor {
@@ -110,6 +211,13 @@ impl Layout {
     /// a 27-inch 2560x1440 monitor on a desk that wants 1, a 1920x1080
     /// laptop panel that wants 2. Out of range: automatic.
     pub fn with_scales(screens: &[(u32, u32, u32, u32)], chosen: &[u32; MONITORS_MAX]) -> Option<Layout> {
+        Layout::with_physical(screens, chosen, &[Physical::Unknown; MONITORS_MAX])
+    }
+
+    /// As `with_scales`, each output's size in the world known as far as
+    /// `physical` says (desktop-k232-2): an automatic scale is then its
+    /// dpi's (`auto_scale`). One chosen by hand wins.
+    pub fn with_physical(screens: &[(u32, u32, u32, u32)], chosen: &[u32; MONITORS_MAX], physical: &[Physical; MONITORS_MAX]) -> Option<Layout> {
         let mut layout = Layout { monitors: [Monitor::default(); MONITORS_MAX], count: 0 };
         let mut desk_x = 0;
         for (output, &(x, y, width, height)) in screens.iter().enumerate().take(MONITORS_MAX) {
@@ -118,9 +226,9 @@ impl Layout {
             }
             let scale = match chosen[output] {
                 s @ 1..=MAX => s,
-                _ => scale(width, height),
+                _ => auto_scale(width, height, physical[output]),
             };
-            layout.monitors[layout.count] = Monitor { x, y, width, height, scale, desk_x, output: output as u8 };
+            layout.monitors[layout.count] = Monitor { x, y, width, height, scale, desk_x, output: output as u8, physical: physical[output] };
             desk_x += width / scale;
             layout.count += 1;
         }
@@ -130,6 +238,14 @@ impl Layout {
     /// The same monitors, each output's scale chosen again (`chosen` as
     /// `with_scales` takes it).
     pub fn rescaled(&self, chosen: &[u32; MONITORS_MAX]) -> Option<Layout> {
+        let physical: [Physical; MONITORS_MAX] = core::array::from_fn(|n| self.output(n as u8).map_or(Physical::Unknown, |m| m.physical));
+        self.measured(chosen, &physical)
+    }
+
+    /// The same monitors, each output's size in the world as `physical`
+    /// says now (desktop-k232-2: the GPU's driver told it), each scale
+    /// chosen again.
+    pub fn measured(&self, chosen: &[u32; MONITORS_MAX], physical: &[Physical; MONITORS_MAX]) -> Option<Layout> {
         let mut screens = [(0, 0, 0, 0); MONITORS_MAX];
         let mut count = 0;
         for m in self.monitors() {
@@ -137,7 +253,7 @@ impl Layout {
             screens[n] = (m.x, m.y, m.width, m.height);
             count = count.max(n + 1);
         }
-        Layout::with_scales(&screens[..count], chosen)
+        Layout::with_physical(&screens[..count], chosen, physical)
     }
 
     /// The monitor showing output `output`, if one does.
@@ -340,44 +456,79 @@ pub fn logical_of(buffer: (u32, u32), scale: u32) -> (u32, u32) {
 
 /// The GPU's driver to the display, on the channel it answers Hello on
 /// (desktop-k232-1, idl/gpu.idl's Outputs): which outputs have a monitor
-/// now, and their sizes - sent when virtio-gpu says its display changed
-/// (hot-plug). The message's first byte; the cursor plane's answer is
-/// one byte, 0 or 1.
+/// now, their sizes and (desktop-k232-2) their size in mm - sent when
+/// virtio-gpu says its display changed (hot-plug). The message's first
+/// byte; the cursor plane's answer is one byte, 0 or 1.
 pub const OUTPUTS: u8 = 2;
+/// The same, sent once after the answer to Hello (desktop-k232-2): what
+/// each output's monitor is now, for the size of each in mm - the
+/// display lays nothing out again by it (an output it turned on itself,
+/// with Ctrl+Alt+P, QEMU still says has no monitor).
+pub const OUTPUTS_NOW: u8 = 3;
 /// The most outputs told (virtio-gpu's VIRTIO_GPU_MAX_SCANOUTS).
 pub const OUTPUTS_MAX: usize = 16;
+/// Each output's bytes in the message: 1 or 0, the width and height
+/// (u32s), the width and height in mm (u16s, 0 x 0 for none).
+pub const OUTPUT_SIZE: usize = 13;
 
-/// The Outputs message for `outputs` (enabled, width, height): OUTPUTS,
-/// a count, then nine bytes each - 1 or 0, and the size as u32s. Its
-/// length; at most OUTPUTS_MAX of them.
-pub fn outputs_to_bytes(outputs: &[(bool, u32, u32)], out: &mut [u8; 2 + 9 * OUTPUTS_MAX]) -> usize {
-    let count = outputs.len().min(OUTPUTS_MAX);
-    out[0] = OUTPUTS;
-    out[1] = count as u8;
-    for (n, &(on, w, h)) in outputs[..count].iter().enumerate() {
-        let at = 2 + 9 * n;
-        out[at] = u8::from(on);
-        out[at + 1..at + 5].copy_from_slice(&w.to_le_bytes());
-        out[at + 5..at + 9].copy_from_slice(&h.to_le_bytes());
-    }
-    2 + 9 * count
+/// One output as the GPU's driver tells it (desktop-k232-1, -2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Output {
+    /// Whether a monitor is on it.
+    pub on: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Its monitor's size in mm from its EDID (`edid::Edid::size_mm`),
+    /// (0, 0) if none: no EDID, or none that says.
+    pub mm: (u16, u16),
 }
 
-/// The outputs an Outputs message says; None if it is not one - its
-/// length not its count's, an enabled flag not 0 or 1, more than
-/// OUTPUTS_MAX, or none.
-pub fn outputs_from_bytes(bytes: &[u8]) -> Option<Vec<(bool, u32, u32)>> {
-    let (&[OUTPUTS, count], rest) = bytes.split_first_chunk::<2>()? else { return None };
+impl Output {
+    /// What the display knows of its monitor's size in the world.
+    pub fn physical(&self) -> Physical {
+        match self.mm {
+            (0, _) | (_, 0) => Physical::NoSize,
+            (w, h) => Physical::Mm(u32::from(w), u32::from(h)),
+        }
+    }
+}
+
+/// The Outputs message for `outputs` (`kind` OUTPUTS or OUTPUTS_NOW),
+/// a count, then OUTPUT_SIZE bytes each. Its length; at most
+/// OUTPUTS_MAX of them.
+pub fn outputs_to_bytes(kind: u8, outputs: &[Output], out: &mut [u8; 2 + OUTPUT_SIZE * OUTPUTS_MAX]) -> usize {
+    let count = outputs.len().min(OUTPUTS_MAX);
+    out[0] = kind;
+    out[1] = count as u8;
+    for (n, o) in outputs[..count].iter().enumerate() {
+        let at = 2 + OUTPUT_SIZE * n;
+        out[at] = u8::from(o.on);
+        out[at + 1..at + 5].copy_from_slice(&o.width.to_le_bytes());
+        out[at + 5..at + 9].copy_from_slice(&o.height.to_le_bytes());
+        out[at + 9..at + 11].copy_from_slice(&o.mm.0.to_le_bytes());
+        out[at + 11..at + 13].copy_from_slice(&o.mm.1.to_le_bytes());
+    }
+    2 + OUTPUT_SIZE * count
+}
+
+/// The kind (OUTPUTS or OUTPUTS_NOW) and the outputs an Outputs message
+/// says; None if it is not one - another kind, its length not its
+/// count's, an enabled flag not 0 or 1, more than OUTPUTS_MAX, or none.
+pub fn outputs_from_bytes(bytes: &[u8]) -> Option<(u8, Vec<Output>)> {
+    let (&[kind, count], rest) = bytes.split_first_chunk::<2>()?;
     let count = usize::from(count);
-    if count == 0 || count > OUTPUTS_MAX || rest.len() != 9 * count {
+    if !matches!(kind, OUTPUTS | OUTPUTS_NOW) || count == 0 || count > OUTPUTS_MAX || rest.len() != OUTPUT_SIZE * count {
         return None;
     }
-    rest.chunks_exact(9)
+    let outputs = rest
+        .chunks_exact(OUTPUT_SIZE)
         .map(|one| {
             let field = |at: usize| u32::from_le_bytes([one[at], one[at + 1], one[at + 2], one[at + 3]]);
-            (one[0] <= 1).then(|| (one[0] == 1, field(1), field(5)))
+            let half = |at: usize| u16::from_le_bytes([one[at], one[at + 1]]);
+            (one[0] <= 1).then(|| Output { on: one[0] == 1, width: field(1), height: field(5), mm: (half(9), half(11)) })
         })
-        .collect()
+        .collect::<Option<Vec<Output>>>()?;
+    Some((kind, outputs))
 }
 
 /// What of `rect` no rectangle of `covers` lies over (desktop-k232-1):
@@ -711,21 +862,189 @@ mod tests {
 
     #[test]
     fn the_drivers_outputs_travel_as_bytes() {
-        let mut out = [0u8; 2 + 9 * OUTPUTS_MAX];
-        let outputs = [(true, 2560, 1440), (false, 0, 0), (true, 1024, 768)];
-        let n = outputs_to_bytes(&outputs, &mut out);
-        assert_eq!(n, 2 + 27);
-        assert_eq!(outputs_from_bytes(&out[..n]).as_deref(), Some(&outputs[..]));
+        let mut out = [0u8; 2 + OUTPUT_SIZE * OUTPUTS_MAX];
+        let on = |width, height, mm| Output { on: true, width, height, mm };
+        let outputs = [on(2560, 1440, (294, 165)), Output::default(), on(1024, 768, (0, 0))];
+        let n = outputs_to_bytes(OUTPUTS, &outputs, &mut out);
+        assert_eq!(n, 2 + 3 * 13);
+        assert_eq!(outputs_from_bytes(&out[..n]), Some((OUTPUTS, outputs.to_vec())));
+        let n = outputs_to_bytes(OUTPUTS_NOW, &outputs, &mut out);
+        assert_eq!(outputs_from_bytes(&out[..n]), Some((OUTPUTS_NOW, outputs.to_vec())));
         assert_eq!(outputs_from_bytes(&out[..n - 1]), None, "cut short");
         assert_eq!(outputs_from_bytes(&[OUTPUTS, 0]), None, "none");
         assert_eq!(outputs_from_bytes(&[1]), None, "the plane's answer");
         let mut bad = out;
         bad[2] = 2;
         assert_eq!(outputs_from_bytes(&bad[..n]), None, "enabled neither 1 nor 0");
+        bad = out;
+        bad[0] = 4;
+        assert_eq!(outputs_from_bytes(&bad[..n]), None, "not an Outputs");
+        // Each field in its place: the mm are the last four bytes.
+        assert_eq!(&out[2 + 9..2 + 13], &[38, 1, 165, 0]);
+        assert_eq!((outputs[0].physical(), outputs[2].physical()), (Physical::Mm(294, 165), Physical::NoSize));
+        assert_eq!(on(1, 1, (5, 0)).physical(), Physical::NoSize);
         // More than there can be: cut to the most.
-        let many = [(true, 1, 1); OUTPUTS_MAX + 3];
-        let n = outputs_to_bytes(&many, &mut out);
-        assert_eq!(outputs_from_bytes(&out[..n]).map(|o| o.len()), Some(OUTPUTS_MAX));
+        let many = [on(1, 1, (1, 1)); OUTPUTS_MAX + 3];
+        let n = outputs_to_bytes(OUTPUTS, &many, &mut out);
+        assert_eq!(outputs_from_bytes(&out[..n]).map(|o| o.1.len()), Some(OUTPUTS_MAX));
+    }
+
+    // desktop-k232-2's: a monitor's scale from its dpi.
+
+    /// A monitor's EDID 1.4 base block as its maker's numbers make it:
+    /// its name, its size in the base block (cm) and in its preferred
+    /// timing (mm), and that timing's pixels (a CVT reduced-blanking
+    /// timing's blanks, 160 and 30 lines, at a clock that fits 16 bits).
+    fn edid_of(name: &str, cm: (u8, u8), pixels: (u32, u32), mm: (u32, u32)) -> edid::Edid {
+        let mut b = [0u8; 128];
+        b[..8].copy_from_slice(&edid::HEADER);
+        (b[18], b[19], b[20], b[21], b[22], b[24]) = (1, 4, 0xA5, cm.0, cm.1, 0x06);
+        let d = &mut b[54..72];
+        d[..2].copy_from_slice(&50_000u16.to_le_bytes());
+        let (w, h, hb, vb) = (pixels.0, pixels.1, 160u32, 30u32);
+        (d[2], d[3], d[4]) = (w as u8, hb as u8, ((w >> 8) << 4 | hb >> 8) as u8);
+        (d[5], d[6], d[7]) = (h as u8, vb as u8, ((h >> 8) << 4 | vb >> 8) as u8);
+        (d[12], d[13], d[14]) = (mm.0 as u8, mm.1 as u8, ((mm.0 >> 8) << 4 | mm.1 >> 8) as u8);
+        d[17] = 0x18;
+        b[75] = 0xFC;
+        for (k, c) in name.bytes().chain(core::iter::once(b'\n')).take(13).enumerate() {
+            b[77 + k] = c;
+        }
+        let sum = b.iter().fold(0u8, |s, &x| s.wrapping_add(x));
+        b[127] = 0u8.wrapping_sub(sum);
+        edid::Edid::parse(&b).unwrap()
+    }
+
+    /// The scale a monitor of `edid` gets on its own mode, as the
+    /// display gets it: the driver's size_mm, told as Output's mm.
+    fn scale_of(edid: &edid::Edid) -> (Option<u32>, u32) {
+        let t = edid.preferred().unwrap();
+        let mm = edid.size_mm().map_or((0, 0), |(w, h)| (w as u16, h as u16));
+        let physical = Output { on: true, width: t.h_active, height: t.v_active, mm }.physical();
+        let dpi = match physical {
+            Physical::Mm(w, h) => dpi(t.h_active, t.v_active, (w, h)),
+            _ => None,
+        };
+        (dpi, auto_scale(t.h_active, t.v_active, physical))
+    }
+
+    #[test]
+    fn real_monitors_scaled_by_their_dpi() {
+        // (what, its EDID's numbers, its dpi, its scale): the makers'
+        // published sizes (the panel's active area), in cm as their
+        // base blocks round them.
+        let monitors = [
+            ("27-inch 2560x1440 (Dell U2719D)", edid_of("DELL U2719D", (60, 34), (2560, 1440), (597, 336)), Some(109), 1),
+            ("27-inch 4K (LG 27UL850)", edid_of("LG HDR 4K", (60, 34), (3840, 2160), (597, 336)), Some(163), 1),
+            ("14-inch 4K laptop panel", edid_of("LQ140D1", (31, 17), (3840, 2160), (309, 174)), Some(315), 3),
+            ("24-inch 1080p (Dell P2419H)", edid_of("DELL P2419H", (53, 30), (1920, 1080), (527, 296)), Some(93), 1),
+            ("projector, no size (Epson)", edid_of("EPSON PJ", (0, 0), (1920, 1080), (0, 0)), None, 1),
+            // More, for the steps between.
+            ("24-inch 4K (Dell P2415Q)", edid_of("DELL P2415Q", (53, 30), (3840, 2160), (527, 296)), Some(185), 2),
+            ("13.3-inch 2560x1600 laptop", edid_of("Color LCD", (29, 18), (2560, 1600), (286, 179)), Some(227), 2),
+            ("15.6-inch 4K laptop panel", edid_of("LP156UD1", (34, 19), (3840, 2160), (344, 194)), Some(283), 2),
+            ("10.1-inch 1920x1200 tablet: 960x600 is too small", edid_of("TABLET", (22, 14), (1920, 1200), (217, 136)), Some(224), 1),
+            ("13.3-inch 1920x1080 laptop", edid_of("B133HAN", (29, 17), (1920, 1080), (294, 165)), Some(166), 1),
+            ("projector with a timing's size: still none", edid_of("PJ", (0, 0), (1920, 1080), (1600, 900)), None, 1),
+            ("timing in cm, not mm: the base block's", edid_of("ODD", (60, 34), (2560, 1440), (60, 34)), Some(108), 1),
+        ];
+        for (what, edid, want_dpi, want_scale) in monitors {
+            assert_eq!(scale_of(&edid), (want_dpi, want_scale), "{what}");
+        }
+    }
+
+    #[test]
+    fn qemus_monitors_as_the_boots_give_them() {
+        // QEMU's EDID with no size given: 100 dpi, so 2560x1440 is 1.
+        let qemu = Output { on: true, width: 2560, height: 1440, mm: (650, 365) };
+        assert_eq!(dpi(2560, 1440, (650, 365)), Some(100));
+        assert_eq!(auto_scale(2560, 1440, qemu.physical()), 1);
+        // Given a 13.3-inch panel's (monitors-test.sh, `-display dbus`'s
+        // SetUIInfo): 221 dpi, doubled.
+        assert_eq!(dpi(2560, 1440, (294, 165)), Some(221));
+        assert_eq!(auto_scale(2560, 1440, Physical::Mm(294, 165)), 2);
+    }
+
+    #[test]
+    fn the_steps_are_at_170_and_300_dpi() {
+        // 3400x1700 at 508x254 mm: 170 exactly, across and down.
+        assert_eq!(dpi(3400, 1700, (508, 254)), Some(170));
+        assert_eq!(auto_scale(3400, 1700, Physical::Mm(508, 254)), 2);
+        assert_eq!(dpi(3400, 1700, (511, 256)), Some(169));
+        assert_eq!(auto_scale(3400, 1700, Physical::Mm(511, 256)), 1);
+        // 3200x1800 at 271x152 mm: 300 (299.9 and 300.8).
+        assert_eq!(dpi(3200, 1800, (271, 152)), Some(300));
+        assert_eq!(auto_scale(3200, 1800, Physical::Mm(271, 152)), 3);
+        assert_eq!(dpi(3200, 1800, (272, 153)), Some(299));
+        assert_eq!(auto_scale(3200, 1800, Physical::Mm(272, 153)), 2);
+        // Tripled only while a third is at least DESK_LEAST: 3072x1800
+        // is 1024x600, 3071 wide is not - doubled.
+        assert_eq!(auto_scale(3072, 1800, Physical::Mm(200, 117)), 3);
+        assert_eq!(auto_scale(3071, 1800, Physical::Mm(200, 117)), 2);
+        assert_eq!(auto_scale(2048, 1200, Physical::Mm(100, 59)), 2);
+        assert_eq!(auto_scale(2048, 1199, Physical::Mm(100, 59)), 1);
+    }
+
+    #[test]
+    fn a_size_that_does_not_fit_the_pixels_is_no_size() {
+        // An aspect ratio where the mm should be: thousands of dpi.
+        assert_eq!(dpi(1920, 1080, (16, 9)), None);
+        assert_eq!(auto_scale(1920, 1080, Physical::Mm(16, 9)), 1);
+        assert_eq!(auto_scale(3840, 2160, Physical::Mm(10, 10)), 1, "1 x 1 cm: no screen, and no aspect either");
+        // DPI_MOST is the most: 600 taken, 602 not.
+        assert_eq!(dpi(3000, 1500, (128, 63)), Some(600));
+        assert_eq!(dpi(3000, 1500, (127, 63)), None, "600.0 and 604.8: 602");
+        assert_eq!(dpi(3000, 1500, (122, 66)), None, "601");
+        // A 16:9 screen's size on a 4:3 mode (one that does not fill
+        // it), or a 4:3 size on a 16:9 mode: no size - 1, not a guess.
+        assert_eq!(dpi(2048, 1536, (597, 336)), None);
+        assert_eq!(auto_scale(2048, 1536, Physical::Mm(597, 336)), 1);
+        assert_eq!(dpi(3840, 2160, (400, 300)), None);
+        // A quarter off is the most taken: 16:9 pixels, 16:12 mm (1.33)
+        // is 33 % off; 16:10.5 (1.524) is 16.7 % off, taken.
+        assert_eq!(dpi(3840, 2160, (320, 240)), None);
+        assert!(dpi(3840, 2160, (320, 210)).is_some());
+        assert!(dpi(1250, 1000, (100, 100)).is_some(), "25 % off: taken");
+        assert_eq!(dpi(1251, 1000, (100, 100)), None, "just past a quarter");
+        // A panel's size for its own way up, shown on its side.
+        assert_eq!(dpi(1440, 2560, (294, 165)), Some(221));
+        // No side: none; nothing known: the size rule, as before.
+        assert_eq!(dpi(2560, 1440, (0, 165)), None);
+        assert_eq!(auto_scale(2560, 1440, Physical::NoSize), 1);
+        assert_eq!(auto_scale(2560, 1440, Physical::Unknown), 2);
+        assert_eq!(auto_scale(1920, 1080, Physical::Unknown), 1);
+    }
+
+    #[test]
+    fn the_layout_keeps_each_monitors_size_and_a_hand_still_wins() {
+        let screens = [(0, 0, 2560, 1440), (2560, 0, 2560, 1440)];
+        let mut physical = [Physical::Unknown; MONITORS_MAX];
+        // Unknown: the size rule doubles both, as before.
+        let layout = Layout::with_physical(&screens, &[AUTOMATIC; MONITORS_MAX], &physical).unwrap();
+        assert_eq!(layout, Layout::new(&screens).unwrap());
+        // Told: QEMU's 100 dpi on the first, a 13.3-inch panel's on the second.
+        physical[0] = Physical::Mm(650, 365);
+        physical[1] = Physical::Mm(294, 165);
+        let told = layout.measured(&[AUTOMATIC; MONITORS_MAX], &physical).unwrap();
+        assert_eq!((told.monitors()[0].scale, told.monitors()[1].scale), (1, 2));
+        assert_eq!(told.desktop(), (2560 + 1280, 1440));
+        assert_eq!(told.monitors()[1].physical, Physical::Mm(294, 165));
+        // Chosen again by hand: the sizes kept, the hand wins on its output only.
+        let mut chosen = [AUTOMATIC; MONITORS_MAX];
+        chosen[0] = 2;
+        let by_hand = told.rescaled(&chosen).unwrap();
+        assert_eq!((by_hand.monitors()[0].scale, by_hand.monitors()[1].scale), (2, 2));
+        chosen = [AUTOMATIC, 1, 0, 0];
+        let by_hand = told.rescaled(&chosen).unwrap();
+        assert_eq!((by_hand.monitors()[0].scale, by_hand.monitors()[1].scale), (1, 1));
+        // Every scale there is may be chosen: 3 on the first.
+        chosen = [3, AUTOMATIC, 0, 0];
+        assert_eq!(told.rescaled(&chosen).unwrap().monitors()[0].scale, 3);
+        // Automatic again: the dpi's.
+        assert_eq!(by_hand.rescaled(&[AUTOMATIC; MONITORS_MAX]), Some(told));
+        // No size on the second: 1.
+        physical[1] = Physical::NoSize;
+        assert_eq!(told.measured(&[AUTOMATIC; MONITORS_MAX], &physical).unwrap().monitors()[1].scale, 1);
     }
 
     #[test]
