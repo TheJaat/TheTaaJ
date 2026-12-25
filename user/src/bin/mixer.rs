@@ -11,8 +11,10 @@
 //! the driver a block at a time - as 24 bits in 32 if the card takes
 //! them, else 16.
 //!
-//! Startup handles: 0, the driver's requests (send); 1, the programs'
-//! requests (receive).
+//! Startup handles: 0, the cards channel (receive: init's CARD
+//! messages, each a card's name and its requests); 1, the programs'
+//! requests (receive). (Before k240-switch-1, 0 was the one card's
+//! requests.)
 //!
 //! **Pace** (K239). The card's: the sum goes to the driver a block
 //! (`BLOCK_FRAMES`, 5 ms) at a time, one block in flight - the driver
@@ -40,6 +42,25 @@
 //! session, the shared one: a program that never opens one is served
 //! as before. Recording (RECORD, TAKE, RECORD_STOP) and INFO go to the
 //! driver as they are.
+//!
+//! **Cards** (K240, k240-switch-1). init gives this program every
+//! sound card there may be, on its cards channel, by name: the built-in
+//! one (`hda`, or `virtio-sound` on AArch64's and RISC-V's `virt`), a
+//! USB speaker's driver (`usbaudio`), a Bluetooth headset's card
+//! (`bluetooth.audio`, btd's). The sum goes to one of them, chosen by
+//! `hda::cards::Outputs`'s rules: the chosen card (CHOOSE, kept in
+//! settingsd's `audio.output` and put here by `volumed`) while it is
+//! there, else the first card there. A removable card is asked PRESENT
+//! once a second. When the card changes - chosen, unplugged, refusing
+//! the sound - what is playing moves to the new one: the old one is
+//! STOPped, the new one STARTed at the mixer's format, and the next
+//! block goes there. A program notices nothing but a gap of the old
+//! card's lead (about 10 ms); each card's driver makes the mixer's 48
+//! kHz its own rate (usbaudio and btd resample, as before). A card
+//! plugged in does not take the sound unless it is the chosen one, or
+//! the choice says `follow`. CARDS lists them (`sound`). Recording goes
+//! to the card the sound goes to if it has a way in, else to the first
+//! card there that has.
 
 #![no_std]
 #![no_main]
@@ -49,6 +70,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use abi::audio;
+use hda::cards::{Outputs, Presence};
 use hda::mix::{self, Format, Frame, Resampler, CARD_BITS, RATE, TICK_FRAMES};
 use taaj::{println, Error, Handle};
 
@@ -130,9 +152,24 @@ fn answer(to: Handle, reply: &[u8]) {
     let _ = taaj::close(to);
 }
 
-/// The driver, and where the sum is.
+/// One request to a driver (`to`); its whole answer into `reply` (its
+/// length), or the error.
+fn ask(to: Handle, request: &[u8], reply: &mut [u8]) -> Result<usize, Error> {
+    let (answer, theirs) = taaj::channel_create()?;
+    if let Err(error) = taaj::send(to, request, &[theirs]) {
+        let _ = (taaj::close(theirs), taaj::close(answer));
+        return Err(error);
+    }
+    let got = taaj::receive_until(answer, reply, &mut [], taaj::ticks() + PATIENCE);
+    let _ = taaj::close(answer);
+    got.map(|(n, _)| n)
+}
+
+/// The driver the sum goes to, and where the sum is.
 struct Card {
-    driver: Handle,
+    /// The requests of the card the sound goes to now (K240: one of
+    /// `Cards`'s); None while no card is there.
+    driver: Option<Handle>,
     /// The driver has been STARTed at the mixer's format.
     started: bool,
     /// Its sample size: the first of `CARD_BITS` it took (K242).
@@ -163,14 +200,7 @@ impl Card {
     /// One request to the driver; its whole answer into `reply` (its
     /// length), or the error.
     fn ask(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, Error> {
-        let (answer, theirs) = taaj::channel_create()?;
-        if let Err(error) = taaj::send(self.driver, request, &[theirs]) {
-            let _ = (taaj::close(theirs), taaj::close(answer));
-            return Err(error);
-        }
-        let got = taaj::receive_until(answer, reply, &mut [], taaj::ticks() + PATIENCE);
-        let _ = taaj::close(answer);
-        got.map(|(n, _)| n)
+        ask(self.driver.ok_or(Error::NotFound)?, request, reply)
     }
 
     /// A request whose answer is a status alone: OK, or what it was.
@@ -216,8 +246,9 @@ impl Card {
     /// A block of the sum to the driver, not waiting for its answer
     /// (`landed` takes it).
     fn send(&mut self, request: &[u8]) -> Result<(), Error> {
+        let driver = self.driver.ok_or(Error::NotFound)?;
         let (answer, theirs) = taaj::channel_create()?;
-        if let Err(error) = taaj::send(self.driver, request, &[theirs]) {
+        if let Err(error) = taaj::send(driver, request, &[theirs]) {
             let _ = (taaj::close(theirs), taaj::close(answer));
             return Err(error);
         }
@@ -264,11 +295,207 @@ impl Card {
         self.ahead = 0;
         if landed != audio::OK { landed } else { status }
     }
+
+    /// The sum goes to `to` from its next block (K240): the old card's
+    /// block in flight landed and the old card stopped - what was in its
+    /// lead is not heard, the switch's gap - and the new one STARTed by
+    /// the next `pump`. `sent` goes on, so a draining stream's end is
+    /// still counted in the same frames; nothing is ahead on the new
+    /// card yet.
+    fn switch(&mut self, to: Option<Handle>) {
+        if self.driver == to {
+            return;
+        }
+        let _ = self.landed();
+        if self.started {
+            let _ = self.tell(&[audio::STOP]);
+        }
+        self.started = false;
+        self.ahead = 0;
+        self.driver = to;
+    }
+}
+
+/// How often a removable card is asked PRESENT, in ticks: a speaker
+/// plugged in is used (if chosen) within a second, and a second of
+/// asking costs a message each.
+const PROBE_TICKS: u64 = abi::TICKS_PER_SECOND;
+
+/// The cards init gave (K240, k240-switch-1): `outputs` chooses among
+/// them; their requests and their PRESENT in flight, by the same index.
+struct Cards {
+    outputs: Outputs,
+    handles: Vec<Handle>,
+    probes: Vec<Option<Handle>>,
+    /// When the removable cards are next asked.
+    probe_at: u64,
+    /// init's channel: more cards may come on it (a headset's).
+    channel: Option<Handle>,
+    /// The card RECORD went to: TAKE and RECORD_STOP go there too.
+    recording: Option<Handle>,
+}
+
+impl Cards {
+    /// A CARD message from init: its card added (its handle closed if
+    /// it is not one: a bad name, one given already, too many).
+    fn take(&mut self, message: &[u8], handle: Option<Handle>) {
+        let added = match (message.split_first(), handle) {
+            (Some((&kind, name)), Some(handle)) if kind <= audio::CARD_REMOVABLE && audio::card_name_ok(name) => {
+                let name = core::str::from_utf8(name).unwrap_or("?");
+                let added = self.outputs.add(name, kind == audio::CARD_REMOVABLE).is_some();
+                if added {
+                    self.handles.push(handle);
+                    self.probes.push(None);
+                    println!("[mixer] card {}: {name}{}", self.handles.len() - 1, if kind == audio::CARD_REMOVABLE { " (removable)" } else { "" });
+                    // Asked at once, not a second later.
+                    self.probe_at = 0;
+                }
+                added
+            }
+            _ => false,
+        };
+        if !added {
+            if let Some(handle) = handle {
+                let _ = taaj::close(handle);
+            }
+            println!("[mixer] a card that is not one was offered: not used");
+        }
+    }
+
+    /// The card the sound should go to now, as `outputs` says.
+    fn wanted(&self) -> Option<Handle> {
+        self.outputs.current().map(|index| self.handles[index])
+    }
+
+    fn name(&self, index: Option<usize>) -> &str {
+        index.map_or("no card", |i| self.outputs.cards()[i].name.as_str())
+    }
+
+    /// Each removable card asked PRESENT, if its last answer came and
+    /// its time is due: the answer comes on a channel of its own, waited
+    /// on with the rest (a driver that has not started yet - usbaudio
+    /// before usb hands it the bus - keeps it unanswered, and the mixer
+    /// never waits for it).
+    fn probe(&mut self) {
+        let now = taaj::ticks();
+        if now < self.probe_at {
+            return;
+        }
+        self.probe_at = now + PROBE_TICKS;
+        for index in 0..self.handles.len() {
+            if !self.outputs.cards()[index].removable || self.probes[index].is_some() {
+                continue;
+            }
+            let Ok((answer, theirs)) = taaj::channel_create() else { return };
+            match taaj::send(self.handles[index], &[audio::PRESENT], &[theirs]) {
+                Ok(()) => self.probes[index] = Some(answer),
+                Err(_) => {
+                    // Its driver is gone (a closed channel): so is the card.
+                    let _ = (taaj::close(theirs), taaj::close(answer));
+                    self.outputs.presence(index, Presence::Absent);
+                }
+            }
+        }
+    }
+
+    /// The PRESENT answer on `channel` came, if it is one of theirs:
+    /// true then.
+    fn probed(&mut self, channel: Handle) -> bool {
+        let Some(index) = self.probes.iter().position(|p| *p == Some(channel)) else { return false };
+        self.probes[index] = None;
+        let mut reply = [0u8; 8];
+        let presence = match taaj::receive(channel, &mut reply, &mut []) {
+            Ok((2.., _)) if reply[0] == audio::OK => if reply[1] == 1 { Presence::Present } else { Presence::Absent },
+            // A driver from before PRESENT: it does not say.
+            Ok((1.., _)) if reply[0] == audio::BAD_REQUEST => Presence::Unknown,
+            _ => Presence::Absent,
+        };
+        let _ = taaj::close(channel);
+        let card = &self.outputs.cards()[index];
+        if card.presence != presence {
+            let said = match presence {
+                Presence::Present => "is there",
+                Presence::Absent => "is not there",
+                Presence::Unknown => "does not say whether it is there (a driver from before PRESENT): used only when chosen",
+            };
+            println!("[mixer] {} {said}", card.name);
+        }
+        self.outputs.presence(index, presence);
+        true
+    }
+
+    /// CARDS's answer: the choice, then every card with its flags.
+    fn list(&self) -> Vec<u8> {
+        let mut out = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        out[0] = audio::OK;
+        let mut n = 1 + audio::Cards::encode_head(self.outputs.follow(), self.outputs.chosen().unwrap_or(""), &mut out[1..]).unwrap_or(0);
+        for (index, card) in self.outputs.cards().iter().enumerate() {
+            let mut flags = 0;
+            if card.presence == Presence::Present && !card.failed {
+                flags |= audio::CARD_PRESENT;
+            }
+            if self.outputs.current() == Some(index) {
+                flags |= audio::CARD_PLAYING;
+            }
+            if card.removable {
+                flags |= audio::CARD_IS_REMOVABLE;
+            }
+            n += audio::Cards::encode_card(flags, &card.name, &mut out[n..]).unwrap_or(0);
+        }
+        out.truncate(n);
+        out
+    }
+}
+
+/// The sum moved to the card `cards` wants, if it is not the one it
+/// goes to (K240): said, with the streams it moves. No card at all:
+/// every stream ended, as when the one card refused before.
+fn follow_cards(card: &mut Card, cards: &Cards, sessions: &mut [Session], was: Option<usize>) {
+    let to = cards.wanted();
+    if card.driver == to {
+        return;
+    }
+    let playing = sessions.iter().filter(|s| s.playing()).count();
+    println!("[mixer] the sound goes to {} (was {}): {playing} stream(s) moved", cards.name(cards.outputs.current()), cards.name(was));
+    card.switch(to);
+    if to.is_none() {
+        for s in sessions.iter_mut() {
+            s.end(audio::DEVICE);
+        }
+        card.finish(false);
+    }
+}
+
+/// The card the sound goes to refused it (DEVICE, or its channel
+/// closed): the next one takes it, if there is one.
+fn refused(card: &mut Card, cards: &mut Cards, sessions: &mut [Session]) {
+    let was = cards.outputs.current();
+    println!("[mixer] {} did not take the sound", cards.name(was));
+    if let Some(index) = was {
+        cards.outputs.failed(index);
+    }
+    // The block in flight was the old card's: not waited for again.
+    if let Some(answer) = card.in_flight.take() {
+        let _ = taaj::close(answer);
+    }
+    // Its STOP is not sent: it refused already.
+    card.started = false;
+    if cards.outputs.current().is_some() && cards.outputs.current() == was {
+        // No other card: the built-in one is the last resort, asked
+        // again by the next sound - this one ends, as before K240.
+        println!("[mixer] no other card: every stream stopped");
+        for s in sessions.iter_mut() {
+            s.end(audio::DEVICE);
+        }
+        card.finish(false);
+        return;
+    }
+    follow_cards(card, cards, sessions, was);
 }
 
 /// Mixes and sends the next block, if the last has been answered;
 /// answers what is held.
-fn pump(card: &mut Card, sessions: &mut [Session]) {
+fn pump(card: &mut Card, cards: &mut Cards, sessions: &mut [Session]) {
     if !card.flowing {
         // The flow starts with the first samples (not at START: the
         // samples come after it, and silence sent before them would be
@@ -297,6 +524,12 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             card.finish(false);
             return;
         }
+        // The card the sound goes to STARTed, if it has not been: a
+        // card switched to (K240) is started here, with the next block.
+        if !card.started && card.start() != audio::OK {
+            refused(card, cards, sessions);
+            return;
+        }
         let frames = if all_draining { longest.min(BLOCK_FRAMES) } else { BLOCK_FRAMES };
         // The first frames of a stream going to the card: how long they
         // waited here (K239).
@@ -321,11 +554,9 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             &mut message[1..],
         );
         if card.send(&message[..=size * frames]).is_err() {
-            println!("[mixer] the driver did not take the sound: every stream stopped");
-            for s in sessions.iter_mut() {
-                s.end(audio::DEVICE);
-            }
-            card.finish(false);
+            // Its driver gone: the block to the next card, if there is
+            // one (K240); else every stream ended, as before.
+            refused(card, cards, sessions);
             return;
         }
         card.sent += frames as u64;
@@ -350,7 +581,7 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
 }
 
 /// One request from session `n` (`reply`: where to answer).
-fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], reply: Option<Handle>) {
+fn serve(card: &mut Card, cards: &mut Cards, sessions: &mut [Session], n: usize, request: &[u8], reply: Option<Handle>) {
     let give = |status: u8| {
         if let Some(to) = reply {
             answer(to, &[status]);
@@ -364,9 +595,22 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
             let Some(format) = Format::from_start(payload) else { return give(audio::UNSUPPORTED) };
             let Some(resampler) = Resampler::of(format, RATE) else { return give(audio::UNSUPPORTED) };
             let (rate, channels) = (format.rate, format.channels);
-            let status = card.start();
+            // The card the sound goes to; if it refuses, the next (K240)
+            // - each at most once, since a refusal is kept.
+            let mut status = card.start();
+            for _ in 0..hda::cards::CARDS_MAX {
+                if status == audio::OK || card.driver.is_none() {
+                    break;
+                }
+                let before = card.driver;
+                refused(card, cards, sessions);
+                if card.driver == before {
+                    break;
+                }
+                status = card.start();
+            }
             if status != audio::OK {
-                return give(status);
+                return give(if card.driver.is_none() { audio::DEVICE } else { status });
             }
             let s = &mut sessions[n];
             s.end(audio::OK);
@@ -435,10 +679,62 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
                 answer(to, &[audio::OK, card.level, u8::from(card.muted), s.level, u8::from(s.muted)]);
             }
         }
-        // The card's own: INFO, recording, LATENCY (k239-lead-1).
-        Some((&(audio::INFO | audio::RECORD | audio::TAKE | audio::RECORD_STOP | audio::LATENCY), _)) => {
+        // The cards (K240): listed, and one chosen.
+        Some((&audio::CARDS, [])) => {
+            if let Some(to) = reply {
+                answer(to, &cards.list());
+            }
+        }
+        Some((&audio::CHOOSE, [follow, name @ ..])) if *follow <= 1 && (name.is_empty() || audio::card_name_ok(name)) => {
+            let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty());
+            let was = cards.outputs.current();
+            cards.outputs.choose(name, *follow == 1);
+            println!("[mixer] the card chosen: {}{}", name.unwrap_or("automatic"), if *follow == 1 { ", a card plugged in takes over" } else { "" });
+            follow_cards(card, cards, sessions, was);
+            give(audio::OK)
+        }
+        // Recording (K48; K240): from the card the sound goes to if it
+        // has a way in, else from the first card there that has - a USB
+        // headset's microphone with its speaker, the built-in one's
+        // otherwise. TAKE and RECORD_STOP go where RECORD went.
+        Some((&audio::RECORD, _)) => {
+            let mut order: Vec<Handle> = card.driver.into_iter().collect();
+            for (index, c) in cards.outputs.cards().iter().enumerate() {
+                if c.presence == Presence::Present && !c.failed && !order.contains(&cards.handles[index]) {
+                    order.push(cards.handles[index]);
+                }
+            }
             let mut answer_bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-            let n = card.ask(request, &mut answer_bytes).unwrap_or_else(|_| {
+            let mut n = 0;
+            answer_bytes[0] = audio::NO_INPUT;
+            for to in order {
+                n = ask(to, request, &mut answer_bytes).unwrap_or(0);
+                if n >= 1 && answer_bytes[0] == audio::OK {
+                    cards.recording = Some(to);
+                    break;
+                }
+                if !(n >= 1 && answer_bytes[0] == audio::NO_INPUT) {
+                    break;
+                }
+            }
+            if n == 0 {
+                answer_bytes[0] = audio::DEVICE;
+            }
+            if let Some(to) = reply {
+                answer(to, &answer_bytes[..n.max(1)]);
+            }
+        }
+        // The card's own: INFO, the rest of recording, LATENCY
+        // (k239-lead-1). INFO with no card there: the first card's (a
+        // USB speaker's driver says none is plugged in).
+        Some((&(audio::INFO | audio::TAKE | audio::RECORD_STOP | audio::LATENCY), _)) => {
+            let recording = matches!(request[0], audio::TAKE | audio::RECORD_STOP);
+            let to = if recording { cards.recording.or(card.driver) } else { card.driver.or(cards.handles.first().copied()) };
+            if request[0] == audio::RECORD_STOP {
+                cards.recording = None;
+            }
+            let mut answer_bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let n = to.and_then(|to| ask(to, request, &mut answer_bytes).ok()).unwrap_or_else(|| {
                 answer_bytes[0] = audio::DEVICE;
                 1
             });
@@ -451,21 +747,44 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
 }
 
 fn main() -> i64 {
-    let (Some(driver), Some(requests)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
-        println!("[mixer] started without the driver or its requests");
+    let (Some(cards_channel), Some(requests)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
+        println!("[mixer] started without its cards or its requests");
         return 1;
     };
-    let mut card = Card { driver, started: false, bits: 16, flowing: false, sent: 0, in_flight: None, dither: mix::Dither::new(), ahead: 0, level: mix::LEVEL_MAX, muted: false };
+    let mut card = Card { driver: None, started: false, bits: 16, flowing: false, sent: 0, in_flight: None, dither: mix::Dither::new(), ahead: 0, level: mix::LEVEL_MAX, muted: false };
+    let mut cards = Cards { outputs: Outputs::new(), handles: Vec::new(), probes: Vec::new(), probe_at: 0, channel: Some(cards_channel), recording: None };
     // The shared session first, always there.
     let mut sessions: Vec<Session> = alloc::vec![Session::new(None, 0)];
     let mut next_number = 1;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
     println!("[mixer] {} Hz stereo, 24-bit, up to {} streams at once", RATE, SESSIONS_MAX - 1);
+    // The cards init gave before starting this program, before the first
+    // request: a START finds its card.
+    while let Ok(Some(_)) = taaj::poll(&[cards_channel]) {
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(cards_channel, &mut message, &mut handles) {
+            Ok((length, count)) => {
+                for &extra in handles.iter().take(count).skip(1) {
+                    let _ = taaj::close(extra);
+                }
+                cards.take(&message[..length], (count >= 1).then(|| handles[0]));
+            }
+            Err(_) => break,
+        }
+    }
+    follow_cards(&mut card, &cards, &mut sessions, None);
     loop {
         let busy = sessions.iter().any(|s| s.playing());
-        let deadline = if busy { taaj::ticks() + 1 } else { u64::MAX };
+        cards.probe();
+        let was = card_index(&card, &cards);
+        follow_cards(&mut card, &cards, &mut sessions, was);
+        let deadline = if busy { taaj::ticks() + 1 } else if cards.outputs.cards().iter().any(|c| c.removable) { cards.probe_at } else { u64::MAX };
         let mut watched: Vec<Handle> = alloc::vec![requests];
         watched.extend(sessions.iter().filter_map(|s| s.channel));
+        let programs = watched.len();
+        // Then init's cards channel and the PRESENT answers (K240).
+        watched.extend(cards.channel);
+        watched.extend(cards.probes.iter().flatten());
         // Last: the driver's answer to the block in flight - room on the
         // card for the next (K239).
         watched.extend(card.in_flight);
@@ -475,12 +794,32 @@ fn main() -> i64 {
         };
         if ready.is_some_and(|index| card.in_flight == Some(watched[index])) {
             if card.landed() != audio::OK {
-                println!("[mixer] the driver did not take the sound: every stream stopped");
-                for s in sessions.iter_mut() {
-                    s.end(audio::DEVICE);
-                }
-                card.finish(false);
+                // The card refused the block (a speaker unplugged): the
+                // sound to the next card, if there is one (K240).
+                refused(&mut card, &mut cards, &mut sessions);
             }
+        } else if let Some(index) = ready.filter(|&index| index >= programs) {
+            let channel = watched[index];
+            let was = card_index(&card, &cards);
+            if !cards.probed(channel) {
+                // init's cards channel: a card more, or init gone (it
+                // keeps the channel; an init started again finds it).
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(channel, &mut message, &mut handles) {
+                    Ok((length, count)) => {
+                        for &extra in handles.iter().take(count).skip(1) {
+                            let _ = taaj::close(extra);
+                        }
+                        cards.take(&message[..length], (count >= 1).then(|| handles[0]));
+                    }
+                    Err(Error::PeerClosed) => {
+                        let _ = taaj::close(channel);
+                        cards.channel = None;
+                    }
+                    Err(_) => {}
+                }
+            }
+            follow_cards(&mut card, &cards, &mut sessions, was);
         } else if let Some(index) = ready {
             let channel = watched[index];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -514,7 +853,7 @@ fn main() -> i64 {
                         // The shared channel is session 0; the others in
                         // the order watched.
                         let n = if index == 0 { 0 } else { sessions.iter().position(|s| s.channel == Some(channel)).unwrap_or(0) };
-                        serve(&mut card, &mut sessions, n, request, reply);
+                        serve(&mut card, &mut cards, &mut sessions, n, request, reply);
                     }
                 }
                 Err(Error::PeerClosed) if index == 0 => return 0,
@@ -529,6 +868,12 @@ fn main() -> i64 {
                 Err(_) => {}
             }
         }
-        pump(&mut card, &mut sessions);
+        pump(&mut card, &mut cards, &mut sessions);
     }
+}
+
+/// The index of the card the sum goes to now (for what is said when it
+/// moves).
+fn card_index(card: &Card, cards: &Cards) -> Option<usize> {
+    card.driver.and_then(|driver| cards.handles.iter().position(|&h| h == driver))
 }

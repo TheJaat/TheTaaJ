@@ -50,8 +50,9 @@ pub fn log_line(name: &str, value: &str) -> String {
 /// A setting that weakens the log-in, keys, updates or the packet filter
 /// must be named under one of these, or this list given its prefix. The
 /// rest - every name in use besides `ssh.admins` (terminal.*, desktop.*,
-/// audio.volume, speech.*, power.*, test.*) - says how the machine looks,
-/// sounds or behaves for whoever is at it, and stays on settings.change.
+/// audio.volume, audio.output, speech.*, power.*, test.*) - says how the
+/// machine looks, sounds or behaves for whoever is at it, and stays on
+/// settings.change.
 pub const GUARDED_PREFIXES: &[&str] = &["ssh."];
 
 /// Whether a change to `name` is taken only on "settings.admin"

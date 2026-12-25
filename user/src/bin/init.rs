@@ -1194,10 +1194,23 @@ fn give_audio_priority(name: &str, process: Handle) {
     }
 }
 
-/// Starts the audio service (K47's `mixer`): it sends to the driver on
-/// `card`, and serves programs' `requests`.
-fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
-    let grants = [(card, SEND), (requests, RECEIVE)];
+/// A sound card offered to the audio service (K240, k240-switch-1): its
+/// kind (abi::audio::CARD_BUILT_IN or CARD_REMOVABLE), its name and its
+/// requests' sending end (given away), on the mixer's cards channel.
+fn offer_card(cards: Handle, kind: u8, name: &str, card: Handle) {
+    let mut message = alloc::vec![kind];
+    message.extend_from_slice(name.as_bytes());
+    if taaj::send(cards, &message, &[card]).is_err() {
+        println!("[init] the sound card {name} could not be offered to the audio service");
+        let _ = taaj::close(card);
+    }
+}
+
+/// Starts the audio service (K47's `mixer`): it takes its cards from
+/// `cards` (K240: init's CARD messages), and serves programs'
+/// `requests`.
+fn start_mixer(launcher: Handle, cards: Handle, requests: Handle) {
+    let grants = [(cards, RECEIVE), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
         Ok(process) => {
             give_audio_priority("mixer", process);
@@ -1206,7 +1219,7 @@ fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
         }
         Err(_) => println!("[init] the audio service would not start"),
     }
-    for handle in [card, requests] {
+    for handle in [cards, requests] {
         let _ = taaj::close(handle);
     }
 }
@@ -2213,12 +2226,16 @@ fn main() -> i64 {
     // Between them, the audio service (K47's `mixer`): programs' "audio"
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
-    // A USB speaker's driver (K240), usbaudio, is the mixer's card when
-    // there is no HD Audio card: the mixer sends to `usbaudio.card`,
-    // which usbaudio (a service, `when usb`) is granted. With an HD
-    // Audio card too, that card is the mixer's and a speaker is not
-    // used - choosing between cards is K240's next step.
+    // A USB speaker's driver (K240), usbaudio, is one of the mixer's
+    // cards: the mixer sends to `usbaudio.card`, which usbaudio (a
+    // service, `when usb`) is granted.
     let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
+    // The mixer's cards (K240, k240-switch-1): each offered on this
+    // channel by name (abi::audio's CARD message) - the built-in card,
+    // usbaudio's, and later a Bluetooth headset's (below, once its
+    // channel is made). The mixer chooses among them. Kept, so that an
+    // init started again (K147) still holds the sending end.
+    let Ok((audio_cards, audio_cards_out)) = keeper.pair("audio.cards") else { return 2 };
     // Whether the audio service runs here: the `audio` fact (K237's
     // volumed), taken before the card's handles are handed out below.
     let audio_runs = audio_device.is_some() || usb_controller.is_some();
@@ -2226,12 +2243,22 @@ fn main() -> i64 {
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
     }
+    // The built-in card first: the mixer's first choice when none is
+    // made (hda::cards).
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {
             Ok((card_in, card_out)) => {
+                let name = match info {
+                    Device::Pci(_) => "hda",
+                    Device::Mmio(_) => "virtio-sound",
+                };
                 start_audio(launcher, &info, device, dma, card_in);
-                start_mixer(launcher, card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_BUILT_IN, name, card_out);
+                if usb_controller.is_some() {
+                    offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                }
+                start_mixer(launcher, audio_cards, audio_in);
             }
             Err(_) => {
                 keeper.close_end("audio.in", (audio_in, audio_out), 0);
@@ -2239,7 +2266,8 @@ fn main() -> i64 {
         },
         None if usb_controller.is_some() => {
             if !recovering {
-                start_mixer(launcher, usbaudio_card_out, audio_in);
+                offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "usbaudio", usbaudio_card_out);
+                start_mixer(launcher, audio_cards, audio_in);
             }
         }
         None => {
@@ -2824,6 +2852,20 @@ fn main() -> i64 {
         "fb.memory" => Some(fb_memory_now.get()),
         _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
     };
+    // A Bluetooth headset's card (K240): btd serves its headsets as
+    // "bluetooth.audio" (K219's k219-a2dp-1), on the requests channel
+    // this table names `bluetooth.audio.out` once that branch is in. A
+    // copy is offered to the mixer, a removable card it asks PRESENT -
+    // nothing here names btd's requests, so either branch works without
+    // the other. Not again by an init started again: the mixer has it.
+    if audio_runs && !recovering {
+        if let Some(headset) = handle("bluetooth.audio.out").filter(|&h| h != 0) {
+            match taaj::duplicate(headset, taaj::rights_of(headset)) {
+                Ok(copy) => offer_card(audio_cards_out, abi::audio::CARD_REMOVABLE, "bluetooth.audio", copy),
+                Err(error) => println!("[init] the headsets' card could not be offered to the audio service: {error:?}"),
+            }
+        }
+    }
 
     // Which program drives the disk: the virtio one, the SATA one, the
     // NVMe one or the SD card's (K220). All speak abi::block, on the same channels; nobody
