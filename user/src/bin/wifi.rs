@@ -29,6 +29,17 @@
 //!                              NAME|ADDRESS DBM|off - an access point
 //!                              heard so, or out of range (roaming,
 //!                              k218-wifi-3)
+//!   wifi enterprise SSID IDENTITY SERVER CA-FILE [CHAIN-FILE KEY]
+//!                              joins an Enterprise network (802.1X,
+//!                              EAP-TLS - k218-eap-1) as IDENTITY: its
+//!                              server's certificate must be for SERVER
+//!                              and chain to CA-FILE's certificates;
+//!                              CHAIN-FILE the client certificate (its
+//!                              own first), KEY its key's name in the
+//!                              keyring (wifi.eap.NAME, an Ed25519 key
+//!                              imported with `keyring import sign`).
+//!                              The files DER or PEM, read here, with
+//!                              this user's rights - never by wlan
 //!
 //! `wifi scan` while connected scans without leaving (k218-wifi-3);
 //! wlan roams by itself to a stronger access point of the network.
@@ -51,7 +62,7 @@
 
 extern crate alloc;
 
-use protocols::wlan::{Answer, Forget, Join, JoinKeep, JoinOpen, Kept, Leave, Scan, Simulate, Status};
+use protocols::wlan::{Answer, Forget, Join, JoinEnterprise, JoinKeep, JoinOpen, Kept, Leave, Scan, Simulate, Status};
 use taaj::{eprintln, print, Handle};
 
 taaj::program!(main);
@@ -167,6 +178,74 @@ fn join(service: Handle, ssid: &str, shown: bool, keep: bool) -> i64 {
     code
 }
 
+/// A certificate file, whole: at most 8 KiB (certificates are a
+/// kilobyte or two).
+fn read_file(files: &taaj::files::Files, path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let mut out = alloc::vec::Vec::new();
+    let mut long = false;
+    let read = files.read(path, |piece| {
+        if out.len() + piece.len() > 8192 {
+            long = true;
+        } else {
+            out.extend_from_slice(piece);
+        }
+    });
+    match read {
+        Ok(_) if long => {
+            eprintln!("wifi: {path} is longer than a certificate file (8 KiB)");
+            None
+        }
+        Ok(_) => Some(out),
+        Err(error) => {
+            eprintln!("wifi: {path}: {}", error.describe());
+            None
+        }
+    }
+}
+
+/// `wifi enterprise` (k218-eap-1): the files read, checked to be
+/// certificates, and the join asked.
+fn enterprise(service: Handle, ssid: &str, identity: &str, server: &str, ca: &str, client: Option<(&str, &str)>) -> i64 {
+    if ssid.is_empty() || ssid.len() > 32 || identity.is_empty() || identity.len() > 253 || server.is_empty() || server.len() > 253 {
+        eprintln!("wifi: a network's name is 1 to 32 bytes; an identity and a server name 1 to 253");
+        return 2;
+    }
+    let Some(files) = taaj::file_service() else {
+        eprintln!("wifi: no file service: the certificate files cannot be read");
+        return 1;
+    };
+    let Some(ca_bytes) = read_file(&files, ca) else { return 1 };
+    let Some(ca_certificates) = wifi::eap::certificates(&ca_bytes) else {
+        eprintln!("wifi: {ca} holds no certificate that reads (DER or PEM)");
+        return 1;
+    };
+    let mut certificates: alloc::vec::Vec<u8> = ca_certificates.concat();
+    let ca_length = certificates.len();
+    let mut key = "";
+    if let Some((chain, name)) = client {
+        let Some(chain_bytes) = read_file(&files, chain) else { return 1 };
+        let Some(chain_certificates) = wifi::eap::certificates(&chain_bytes) else {
+            eprintln!("wifi: {chain} holds no certificate that reads (DER or PEM)");
+            return 1;
+        };
+        certificates.extend(chain_certificates.concat());
+        key = name;
+    }
+    let Ok(ca_length) = u16::try_from(ca_length) else {
+        eprintln!("wifi: the CA certificates are too long");
+        return 1;
+    };
+    let mut request = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    match (JoinEnterprise { ssid: ssid.as_bytes(), identity, server_name: server, key, ca_length, certificates: &certificates }).encode(&mut request) {
+        // A scan, then EAP-TLS and the 4-way handshake: some seconds.
+        Some(n) => ask(service, &request[..n], 60 * abi::TICKS_PER_SECOND),
+        None => {
+            eprintln!("wifi: the request did not fit");
+            1
+        }
+    }
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
@@ -198,8 +277,10 @@ fn main() -> i64 {
         ["join", ssid, "shown"] => join(service, ssid, true, false),
         ["join", ssid, "keep"] => join(service, ssid, false, true),
         ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
+        ["enterprise", ssid, identity, server, ca] => enterprise(service, ssid, identity, server, ca, None),
+        ["enterprise", ssid, identity, server, ca, chain, key] => enterprise(service, ssid, identity, server, ca, Some((chain, key))),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | forget SSID | kept | leave | status | sim forge-deauth|forge-beacon|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | join SSID open [keep] | enterprise SSID IDENTITY SERVER CA-FILE [CHAIN-FILE KEY] | forget SSID | kept | leave | status | sim forge-deauth|forge-beacon|deauth-all NAME | sim drop NAME SECONDS | sim signal NAME|ADDRESS DBM|off");
             2
         }
     }

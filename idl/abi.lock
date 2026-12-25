@@ -809,3 +809,15 @@ keyring 12 Fresh 37 h:bytes &answer
 keyring 12 SignMemory 38 length:u64 &answer &memory
 keyring 12 WaitUnlocked 24 name:text8 &answer
 keyring 12 Answer reply status:u8 data:bytes
+wlan 4 Version 0 version:u16 &answer
+wlan 4 Scan 1 &answer
+wlan 4 Join 2 ssid:bytes8 passphrase:bytes &answer
+wlan 4 Leave 3 &answer
+wlan 4 Status 4 &answer
+wlan 4 Answer reply status:u8 text:text
+wlan 4 JoinKeep 5 ssid:bytes8 passphrase:bytes &answer
+wlan 4 Forget 6 ssid:bytes8 &answer
+wlan 4 Kept 7 &answer
+wlan 4 JoinOpen 8 ssid:bytes8 keep:u8 &answer
+wlan 4 Simulate 9 action:text &answer
+wlan 4 JoinEnterprise 10 ssid:bytes8 identity:text8 server_name:text8 key:text8 ca_length:u16 certificates:bytes &answer

@@ -1,8 +1,8 @@
 # The `wlan` protocol
 
-*Version 3. Written by `tools/idl` from `idl/wlan.idl`.*
+*Version 4. Written by `tools/idl` from `idl/wlan.idl`.*
 
-Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal.
+Wi-Fi (K218, k218-sim-1), served by wlan, the station, on "wlan": networks found, joining one, leaving, and what it is doing. Its Ethernet frames go to the network service as any card's, on "nic.wlan". Answers are text, a line each; statuses: 0 OK, 1 NOT_FOUND (no network of that name answered), 2 WRONG_KEY (the 4-way handshake failed: the passphrase is probably wrong), 3 FAILED (the reason is the text), 4 BUSY (a scan or join is already running), 5 REFUSED (no request of this protocol, or a passphrase WPA2 does not allow). The passphrase is never said back or logged, and kept only when asked (JoinKeep), sealed by the keyring. Version 2 (k218-wifi-1): WPA3-Personal (SAE) networks are joined too, and networks are kept across boots - JoinKeep, Forget and Kept - in /var/wifi/networks, sealed with keyring.wifi's key wifi.networks; wlan joins the strongest network kept that it hears when it starts, or once the ring is unlocked. Version 3 (k218-wifi-2): open networks, joined only when asked for as open (JoinOpen), and the simulated radio's tests (Simulate); a connection that ends by itself is joined again, and 802.11w's management frame protection is used where the network offers it (Status says). Still version 3 (k218-wifi-3, no message changed): a Scan while connected scans without leaving; wlan roams by itself to a stronger access point of the network joined; beacon protection (BIGTK) is used where the network offers it; Simulate's actions forge-beacon and signal. Version 4 (k218-eap-1): WPA2/WPA3-Enterprise networks with EAP-TLS (JoinEnterprise) - the network's CA and server name pinned, the station's client certificate signed for by keyd (keyring.wifi's key wifi.eap.NAME), never seen by wlan.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -121,6 +121,22 @@ Since version 3: the simulated radio's tests (the kernel's `wifisim` only; REFUS
 |---|---|---|
 | 0 | (what it is) | u8 = 9 |
 | 1 | action | text |
+
+Handles, in order: answer.
+
+## JoinEnterprise (request 10)
+
+Since version 4 (k218-eap-1): joins the Enterprise network `ssid` (802.1X, EAP-TLS with TLS 1.3) as `identity` (an NAI, user@realm). The network's server must show a certificate for `server_name` that chains to one of the CA certificates given: neither is optional - no Enterprise network is joined without both. `key`: the name of the client certificate's Ed25519 key in the keyring (wifi.eap.NAME, imported with `keyring import sign`), opened on keyring.wifi when the server asks for a certificate - empty for none. `certificates`: DER certificates one after another - the first `ca_length` bytes the CA's, the rest the client's chain (its own certificate first; none if `key` is empty). Answered Answer as Join: OK; NOT_FOUND; FAILED with why (the server not the one pinned, the client certificate refused or wanted, EAP not finished); REFUSED for settings that pin nothing. Not kept across boots, not joined again by itself.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 10 |
+| 1 | ssid | bytes8 |
+| after | identity | text8 |
+| after | server_name | text8 |
+| after | key | text8 |
+| after | ca_length | u16 |
+| after | certificates | bytes |
 
 Handles, in order: answer.
 

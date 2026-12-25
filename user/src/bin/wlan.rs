@@ -60,6 +60,19 @@
 //! same network, the same address. The simulated card has a second
 //! access point of TheTaaJ-sim3 (channel 3, the same network behind
 //! it), out of range until `wifi sim signal` brings it in.
+//!
+//! Enterprise networks (k218-eap-1, `wifi::eap`): 802.1X with EAP-TLS
+//! (TLS 1.3, RFC 9190), asked with JoinEnterprise - the network's CA
+//! certificates and its server's name pinned in the request, never "any
+//! server"; the station's client certificate given there too, and its
+//! key named: an Ed25519 key in the system ring, `wifi.eap.NAME`, which
+//! wlan opens on keyring.wifi when the server asks for a certificate and
+//! has sign TLS's CertificateVerify - the key itself stays in keyd. The
+//! MSK EAP-TLS exports becomes the PMK; the 4-way handshake follows.
+//! Enterprise networks are not kept, nor joined again by themselves.
+//! The simulated card's fifth access point, "TheTaaJ-eap" on channel 9,
+//! is one: its EAP-TLS server's certificates are tls/tests/certs' test
+//! chain (server name taaj.test), its client CA their root.
 
 #![no_std]
 #![no_main]
@@ -79,6 +92,11 @@ use wifi::roam::{self, Roamer};
 use wifi::sim::{AccessPoint, Lan, Security, SimRadio};
 use wifi::station::{Failure, Network, Phase, Station};
 use wifi::Mac;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use taaj::keyring::{Key, Keyring};
+use wifi::eap::{Credentials as EapCredentials, Enterprise};
 
 taaj::program!(main);
 
@@ -114,6 +132,76 @@ const AP3B_INDEX: usize = 3;
 const SIM_SSID: &[u8] = b"TheTaaJ-sim";
 const SIM_CHANNEL: u8 = 6;
 const SIM_PASSPHRASE: &[u8] = b"taaj-wifi-test";
+/// The Enterprise one (k218-eap-1): EAP-TLS, its server's certificates
+/// tls/tests/certs' (test certificates: they guard nothing).
+const AP_EAP: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa5];
+const EAP_SSID: &[u8] = b"TheTaaJ-eap";
+const EAP_CHANNEL: u8 = 9;
+
+/// Seconds since 1970, for certificates' validity: the wall clock.
+fn wall() -> i64 {
+    (taaj::realtime_ns() / 1_000_000_000) as i64
+}
+
+/// An Enterprise network's client certificate: its chain, and its key
+/// in keyd - opened on keyring.wifi for each TLS handshake that asks for
+/// it, closed after.
+struct KeyCredentials {
+    chain: Vec<Vec<u8>>,
+    key: String,
+    ring: Option<Rc<Keyring>>,
+}
+
+/// keyd's key as TLS's signer: Ed25519, its signature made in keyd.
+struct KeydSigner(Key);
+
+impl tls::Signer for KeydSigner {
+    fn scheme(&self) -> u16 {
+        tls::scheme::ED25519
+    }
+
+    fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>> {
+        self.0.sign(content).ok().map(|signature| signature.to_vec())
+    }
+}
+
+/// The signer of a key that could not be opened: TLS then ends the
+/// handshake, and the join says why (`Why::Certificate`).
+struct NoKey;
+
+impl tls::Signer for NoKey {
+    fn scheme(&self) -> u16 {
+        tls::scheme::ED25519
+    }
+
+    fn sign(&mut self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+impl EapCredentials for KeyCredentials {
+    fn identity(&mut self) -> Option<tls::ClientIdentity> {
+        if self.key.is_empty() {
+            return None;
+        }
+        let signer: Box<dyn tls::Signer> = match self.ring.as_ref().map(|ring| ring.open(&self.key)) {
+            Some(Ok(key)) => Box::new(KeydSigner(key)),
+            Some(Err(error)) => {
+                println!("[wlan] the client certificate's key {} could not be opened: {}", self.key, error.describe());
+                Box::new(NoKey)
+            }
+            None => {
+                println!("[wlan] no keyring.wifi: the client certificate's key {} cannot be used", self.key);
+                Box::new(NoKey)
+            }
+        };
+        Some(tls::ClientIdentity { chain: self.chain.clone(), signer })
+    }
+
+    fn now(&self) -> i64 {
+        wall()
+    }
+}
 
 /// The time in ms, as the station counts it.
 fn now() -> u64 {
@@ -183,6 +271,9 @@ struct Wlan {
     /// (k218-wifi-3).
     roamer: Roamer,
     roaming: bool,
+    /// keyring.wifi, for Enterprise networks' client certificates' keys
+    /// (k218-eap-1): looked up at the start, apart from the keeper's.
+    eap_ring: Option<Rc<Keyring>>,
 }
 
 /// The networks kept, as the rejoin round takes them.
@@ -295,7 +386,7 @@ impl Wlan {
                 }
                 // A join asked while the rejoin round is at it: the round
                 // gives way (k218-wifi-2).
-                Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
+                Some(Request::Join(_) | Request::JoinKeep(_) | Request::JoinOpen(_) | Request::JoinEnterprise(_)) if self.waiting.is_none() && self.rejoin.is_active() => {
                     // (The network the round was joining is remembered: if
                     // this join fails, the round goes on - k218-wifi-3.)
                     self.rejoin.hand_join();
@@ -313,6 +404,7 @@ impl Wlan {
                 Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
                 Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
                 Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
+                Some(Request::JoinEnterprise(join)) => self.start_enterprise(&join, reply),
                 None => answer(reply, REFUSED, "not a request of this protocol"),
             }
         }
@@ -352,6 +444,57 @@ impl Wlan {
         }
         if started.is_err() {
             self.back_to_the_network_left();
+        }
+    }
+
+    /// An Enterprise network's join asked (JoinEnterprise, k218-eap-1):
+    /// its settings read - the CA and server name pinned, the client
+    /// certificate and its key's name together or neither - and started,
+    /// or refused at once. Not kept; the rejoin round forgets the network
+    /// joined before (an Enterprise network is not joined again by
+    /// itself, nor the one it replaced).
+    fn start_enterprise(&mut self, join: &protocols::wlan::JoinEnterprise, reply: Handle) {
+        let split = usize::from(join.ca_length);
+        let (Some(ca), Some(chain)) = (join.certificates.get(..split), join.certificates.get(split..)) else {
+            return answer(reply, REFUSED, "the CA certificates' length is longer than the certificates");
+        };
+        let Some(ca) = wifi::eap::certificates(ca) else {
+            return answer(reply, REFUSED, "refused: no CA certificate that reads - an Enterprise network is joined only with its CA pinned");
+        };
+        let chain = if chain.is_empty() { Some(Vec::new()) } else { wifi::eap::certificates(chain) };
+        let Some(chain) = chain else {
+            return answer(reply, REFUSED, "the client certificate chain does not read");
+        };
+        if chain.is_empty() != join.key.is_empty() {
+            return answer(reply, REFUSED, "a client certificate and its key's name are given together, or neither");
+        }
+        if !join.key.is_empty() && !join.key.starts_with(keyring::WIFI_EAP_PREFIX) {
+            return answer(reply, REFUSED, "the client certificate's key is named wifi.eap.NAME in the keyring");
+        }
+        if taaj::random(&mut [0u8; 1]).is_err() {
+            return answer(reply, FAILED, "no random numbers from the kernel: nothing is joined");
+        }
+        let credentials = KeyCredentials { chain, key: String::from(join.key), ring: self.eap_ring.clone() };
+        let enterprise = Enterprise {
+            identity: join.identity.as_bytes().to_vec(),
+            ca,
+            server_name: String::from(join.server_name),
+            credentials: Box::new(credentials),
+            connect: wifi::eap::connect::<crypto::Chosen>,
+        };
+        let name = wifi::station::printable(join.ssid);
+        match self.station.join_enterprise(join.ssid, enterprise, now()) {
+            Ok(()) => {
+                println!("[wlan] joining {name}, an Enterprise network (EAP-TLS) as {}, its server {} pinned", wifi::station::printable(join.identity.as_bytes()), join.server_name);
+                self.joining = true;
+                self.auto_scan = false;
+                self.rejoin.left();
+                self.pending = None;
+                self.to_keep = None;
+                self.waiting = Some((Waiting::Join, reply));
+            }
+            Err(why @ Failure::NotPinned) => answer(reply, REFUSED, &why.describe()),
+            Err(_) => answer(reply, REFUSED, "a network's name is 1 to 32 bytes"),
         }
     }
 
@@ -400,7 +543,7 @@ impl Wlan {
                 }
                 (_, Some(Failure::NotFound)) => answer(reply, NOT_FOUND, &Failure::NotFound.describe()),
                 (_, Some(why @ (Failure::Handshake | Failure::Password))) => answer(reply, WRONG_KEY, &why.describe()),
-                (_, Some(why @ (Failure::Open | Failure::Encrypted))) => answer(reply, REFUSED, &why.describe()),
+                (_, Some(why @ (Failure::Open | Failure::Encrypted | Failure::Enterprise | Failure::NotEnterprise))) => answer(reply, REFUSED, &why.describe()),
                 (_, Some(why)) => answer(reply, FAILED, &why.describe()),
                 _ => answer(reply, FAILED, "stopped"),
             },
@@ -598,6 +741,7 @@ impl Wlan {
             Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) => self.start_join(ssid, passphrase, false, reply),
             Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => self.start_join(ssid, passphrase, true, reply),
             Some(Request::JoinOpen(protocols::wlan::JoinOpen { ssid, keep })) => self.start_join(ssid, b"", keep == 1, reply),
+            Some(Request::JoinEnterprise(join)) => self.start_enterprise(&join, reply),
             _ => answer(reply, REFUSED, "not a request of this protocol"),
         }
     }
@@ -772,6 +916,9 @@ fn main() -> i64 {
             AccessPoint::open(OPEN_SSID, OPEN_CHANNEL, AP_OPEN, random)?.with_lan(Lan::on([192, 168, 52])),
         ))
     });
+    // (Its certificates' validity is checked against the wall clock: the
+    // test chain's years.)
+    let eap = AccessPoint::enterprise(EAP_SSID, wifi::sim::eap_test::server(wall()), EAP_CHANNEL, AP_EAP, random).map(|ap| ap.with_lan(Lan::on([192, 168, 53])));
     let made = made.and_then(|(ap, ap3, open)| {
         let ap3b = AccessPoint::with_security(SIM3_SSID, SIM_PASSPHRASE, Security::Wpa3, SIM3B_CHANNEL, AP3B, random)?.sharing_lan_with(&ap3);
         Ok((ap, ap3, open, ap3b))
@@ -805,8 +952,19 @@ fn main() -> i64 {
     radio.add(open);
     radio.add(ap3b);
     radio.set_signal(AP3B_INDEX, None);
+    match eap {
+        Ok(eap) => {
+            println!("[wlan] and \"{}\" {} on channel {}, {}: its server taaj.test, the test certificates' (tls/tests/certs)", wifi::station::printable(EAP_SSID), Address(AP_EAP), EAP_CHANNEL, eap.security().name());
+            radio.add(eap);
+        }
+        Err(error) => println!("[wlan] the simulated Enterprise access point: {error:?}"),
+    }
+    // keyring.wifi for Enterprise networks' client keys (k218-eap-1):
+    // looked up before the keeper thread takes the names channel, so that
+    // the two never ask the registry at once.
+    let eap_ring = taaj::startup_handle(2).map(taaj::services::Services::new).and_then(|services| Keyring::wifi_in(&services)).map(Rc::new);
     // The networks kept (k218-wifi-1): its names, startup handle 2.
     let keeping = Keeping::new(taaj::startup_handle(2));
-    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, beacons_seen: 0, unreadable_seen: 0, roamer: Roamer::new(), roaming: false };
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None, rejoin: Rejoin::new(), pending: None, forged_seen: 0, queries_seen: 0, beacons_seen: 0, unreadable_seen: 0, roamer: Roamer::new(), roaming: false, eap_ring };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }
