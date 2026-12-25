@@ -148,7 +148,7 @@ fn scan(fds: &mut [PollFd], wait_on: &mut alloc::vec::Vec<[taaj::Handle; 2]>) ->
 
 /// When `milliseconds` from now is, on the CPU's counter (nanoseconds
 /// since boot); None for no timeout (negative).
-fn deadline(milliseconds: c_long) -> Option<u64> {
+fn deadline(milliseconds: i64) -> Option<u64> {
     u64::try_from(milliseconds).ok().map(|ms| taaj::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000)))
 }
 
@@ -284,7 +284,7 @@ unsafe fn poll_unless(fds: *mut PollFd, count: c_ulong, timeout: c_int, unless: 
         // SAFETY: the caller's promise.
         unsafe { core::slice::from_raw_parts_mut(fds, count as usize) }
     };
-    wait(fds, deadline(c_long::from(timeout)), unless)
+    wait(fds, deadline(i64::from(timeout)), unless)
 }
 
 /// sys/select.h's fd_set: a bit for each of FD_SETSIZE descriptors, as
@@ -307,9 +307,11 @@ impl FdSet {
     }
 }
 
+/// sys/time.h's `struct timeval`: a time_t (64 bits everywhere) and a
+/// long.
 #[repr(C)]
 pub struct TimeVal {
-    tv_sec: c_long,
+    tv_sec: crate::system::TimeT,
     tv_usec: c_long,
 }
 
@@ -374,7 +376,7 @@ unsafe fn select_unless(
     let milliseconds = match timeout {
         None => -1,
         Some(t) if t.tv_sec < 0 || !(0..1_000_000).contains(&t.tv_usec) => return fail(EINVAL),
-        Some(t) => t.tv_sec.saturating_mul(1000).saturating_add((t.tv_usec + 999) / 1000),
+        Some(t) => t.tv_sec.saturating_mul(1000).saturating_add(i64::from((t.tv_usec + 999) / 1000)),
     };
     let mut fds = alloc::vec::Vec::new();
     for fd in 0..count {

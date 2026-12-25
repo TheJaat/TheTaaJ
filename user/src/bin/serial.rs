@@ -5,7 +5,9 @@
 //! out: a serial port, an Arm PL011. RISC-V's `virt` (K169) has a
 //! 16550 instead - the PC's kind, its registers in memory, a byte each -
 //! and the same driver speaks to it (`Port`, by the CPU: each machine
-//! QEMU makes for one has the one kind). What is typed at the terminal on
+//! QEMU makes for one has the one kind). The 32-bit PC (K175, k175-5b-2)
+//! has the PC's own: COM1, a 16550 at I/O port 0x3F8, its ports handed
+//! over instead of memory. What is typed at the terminal on
 //! its other end arrives there a byte at a time; what the system says
 //! leaves through it. So one program does here what two do on the PC -
 //! `kbd` and `display` - and speaks both their protocols, so that init,
@@ -13,7 +15,7 @@
 //!
 //! Startup handles, from init:
 //!   1  the port's interrupt line (it may wait on it, nothing more)
-//!   2  the memory its registers are in
+//!   2  the memory its registers are in (on the 32-bit PC, its ports)
 //!   3  a channel to send terminal bytes on - the keys
 //!   4  a channel of display messages (abi::display): TEXT to show,
 //!      SIZE to answer (K44), MODE and READ for the line discipline
@@ -54,9 +56,9 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x", target_arch = "x86")))]
 use pl011::Port;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
 use ns16550::Port;
 #[cfg(target_arch = "s390x")]
 use sclp::Port;
@@ -68,7 +70,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "s390x", target_arch = "x86")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -132,8 +134,11 @@ mod pl011 {
 /// A 16550 (RISC-V's `virt`, "ns16550a"; K169): one byte a register.
 /// The firmware set the speed; the kernel writes its log through the
 /// transmit register, polling, and never touches the others - so the
-/// interrupts are this driver's alone.
-#[cfg(target_arch = "riscv64")]
+/// interrupts are this driver's alone. The 32-bit PC's COM1 (K175) the
+/// same, its registers I/O ports from 0x3F8: the kernel set the line up
+/// and writes its log there polling, leaving the interrupts to this
+/// driver (its ISA IRQ 4 is the line init hands on).
+#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -151,8 +156,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
+    #[cfg(target_arch = "riscv64")]
     pub struct Port(*mut u8);
 
+    #[cfg(target_arch = "riscv64")]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)
@@ -169,6 +176,35 @@ mod ns16550 {
             // SAFETY: as for `read`.
             unsafe { self.0.add(register).write_volatile(value) }
         }
+    }
+
+    /// The 32-bit PC's: COM1's ports, from its base.
+    #[cfg(target_arch = "x86")]
+    pub struct Port(u16);
+
+    #[cfg(target_arch = "x86")]
+    impl Port {
+        /// COM1's first port.
+        pub const COM1: u16 = 0x3F8;
+
+        pub fn new(base: u16) -> Port {
+            Port(base)
+        }
+
+        fn read(&self, register: usize) -> u8 {
+            // SAFETY: a port of the 16550 this process was given, enabled
+            // (`ioports_enable`). Reading the data port takes a byte out
+            // of the queue.
+            unsafe { taaj::port::in8(self.0 + register as u16) }
+        }
+
+        fn write(&self, register: usize, value: u8) {
+            // SAFETY: as for `read`.
+            unsafe { taaj::port::out8(self.0 + register as u16, value) }
+        }
+    }
+
+    impl Port {
 
         /// The next byte that has arrived, if any.
         pub fn next(&self) -> Option<u8> {
@@ -273,7 +309,16 @@ fn main() -> i64 {
     // On s390x the console's device handle: nothing to map (k172-3).
     #[cfg(target_arch = "s390x")]
     let port = Port::new(registers);
-    #[cfg(not(target_arch = "s390x"))]
+    // The 32-bit PC (K175): COM1's ports, not memory.
+    #[cfg(target_arch = "x86")]
+    let port = match taaj::ioports_enable(registers) {
+        Ok(()) => Port::new(Port::COM1),
+        Err(error) => {
+            println!("[serial] cannot use the port's registers: {error:?}");
+            return 2;
+        }
+    };
+    #[cfg(not(any(target_arch = "s390x", target_arch = "x86")))]
     let port = match taaj::memory_map(registers, true) {
         Ok(page) => Port::new(page.cast()),
         Err(error) => {

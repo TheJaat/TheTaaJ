@@ -46,20 +46,18 @@ rm -f "$PORT/libc/src/__support/ryu_long_double_constants.h"
 # from third-party/ (one header).
 copy third-party/siphash
 
-# LLVM: every library, but of the targets only X86 and AArch64 (and the
-# files common to all), and the .td files of ARM, PowerPC and RISC-V -
-# the TargetParser is written from ARM.td, PPC.td and RISCV.td whatever
-# the targets.
+# LLVM: every library, but of the targets only the Tier 1-3 CPUs'
+# (K166: docs/port-contract.md; the Makefile's LLVM_ALL_TARGETS) and the
+# files common to all. Until K166 only X86 and AArch64, with the .td
+# files of ARM, PowerPC and RISC-V that the TargetParser is written from.
 copy llvm/include llvm/lib llvm/tools/llc llvm/tools/llvm-mc llvm/tools/llvm-ar llvm/tools/llvm-objcopy llvm/tools/llvm-nm \
     llvm/utils/TableGen llvm/LICENSE.TXT
 for target in "$PORT"/llvm/lib/Target/*/; do
     case $(basename "$target") in
-    X86 | AArch64) ;;
-    ARM | PowerPC | RISCV) find "$target" -type f ! -name '*.td' -delete ;;
+    X86 | AArch64 | ARM | RISCV | LoongArch | PowerPC | SystemZ | Mips | Sparc) ;;
     *) rm -rf "$target" ;;
     esac
 done
-find "$PORT/llvm/lib/Target/ARM" "$PORT/llvm/lib/Target/PowerPC" "$PORT/llvm/lib/Target/RISCV" -type d -empty -delete
 
 # Clang: the libraries the clang program is made of - not the static
 # analyser, the interpreter, CIR, the directory watcher, the other

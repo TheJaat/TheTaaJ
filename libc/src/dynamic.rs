@@ -39,8 +39,10 @@ use core::ptr;
 use crate::errno::{ENOENT, errno};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-/// One ELF program header's size, as the kernel copies them.
-const PHENT: usize = 56;
+/// One ELF program header's size, as the kernel copies them: ELF64's
+/// 56, or ELF32's 32 on i686 (K175, k175-5b-2: the kernel copies the
+/// file's own headers, as threads.rs's PHENT says).
+const PHENT: usize = if cfg!(target_pointer_width = "32") { 32 } else { 56 };
 
 /// The program's headers, copied once: (address, count).
 static HEADERS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
@@ -85,13 +87,20 @@ const PT_TLS: u32 = 7;
 /// imaged's table of the image's objects (imaged/link.rs, shlib-6).
 const PT_TAAJ_OBJECTS: u32 = 0x6000_7a03;
 
-/// One program header's word at byte `field`.
+/// Program header `n`'s p_vaddr: ELF64's 8 bytes at 16, or ELF32's 4
+/// at 8.
 ///
 /// # Safety
 /// `phdr` holds at least `n + 1` headers.
-unsafe fn field(phdr: *const u8, n: usize, field: usize) -> u64 {
+unsafe fn address(phdr: *const u8, n: usize) -> u64 {
     // SAFETY: the caller's promise.
-    unsafe { phdr.add(n * PHENT + field).cast::<u64>().read_unaligned() }
+    unsafe {
+        if PHENT == 32 {
+            u64::from(phdr.add(n * PHENT + 8).cast::<u32>().read_unaligned())
+        } else {
+            phdr.add(n * PHENT + 16).cast::<u64>().read_unaligned()
+        }
+    }
 }
 
 /// `dl_iterate_phdr(callback, data)`: calls `callback` for each loaded
@@ -318,7 +327,7 @@ impl Image {
         let kind = |n: usize| unsafe { phdr.add(n * PHENT).cast::<u32>().read_unaligned() };
         let n = (0..count).find(|&n| kind(n) == PT_TAAJ_OBJECTS)?;
         // SAFETY: the header's (moved) address.
-        Some(unsafe { Image::at(field(phdr, n, 16) as *const u8) })
+        Some(unsafe { Image::at(address(phdr, n) as *const u8) })
     }
 
     /// The image whose table is at `table`.

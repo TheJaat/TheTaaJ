@@ -10,7 +10,12 @@
 extern "C" {
 #endif
 
+/* The ELF class of the program's own headers: ELF32 on i686 (K175). */
+#if __SIZEOF_POINTER__ == 4
+#define ElfW(type) Elf32_##type
+#else
 #define ElfW(type) Elf64_##type
+#endif
 
 struct dl_phdr_info {
     ElfW(Addr) dlpi_addr;          /* load bias: what to add to p_vaddr (0 for one object) */

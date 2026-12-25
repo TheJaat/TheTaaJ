@@ -76,6 +76,20 @@ rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/x86_64",
 [target.x86_64-unknown-none-hardfloat.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
 
+# i686 (K175, k175-5b-2), asked for by name (`make user-i686`):
+# ../targets/i686-unknown-none-hardfloat.json, SSE2 and the SysV float
+# ABI (the kernel saves x87 and SSE for every program thread: FXSAVE in
+# arch/x86/context.rs). Position-independent as x86_64's: the linker
+# makes a static PIE by itself for this target, with R_386_RELATIVE in
+# .rel.dyn (user.ld's rodata takes it).
+[target.i686-unknown-none-hardfloat]
+rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/i686", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for i686, as libc's
+# (k175-6b read it: the same lines as x86_64's).
+[target.i686-unknown-none-hardfloat.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"', "mem_unaligned"]
+
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none --bin hello ...
 # Hard float (hardfloat-1): Rust's aarch64-unknown-none is, ready-built

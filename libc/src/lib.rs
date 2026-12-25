@@ -96,6 +96,9 @@
 //! programs use (user/user.ld), into the same kind of ELF file.
 
 #![no_std]
+// MIPS64 and SPARC64 (K166): the thread pointer is read by inline
+// assembly (threads.rs), not yet stable on those two (as user's syscalls).
+#![cfg_attr(any(target_arch = "mips64", target_arch = "sparc64"), feature(asm_experimental_arch))]
 
 extern crate alloc;
 // TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
@@ -318,13 +321,46 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// i686 (K175, k175-6b): the kernel starts the program as if `_start` had
+// been called with two u64 arguments (i386's convention: on the stack) -
+// [esp] a return address of 0, [esp+4] the startup handles, [esp+12] the
+// argument, esp+4 16-byte aligned (the k175-6b journal entry says the
+// kernel's side). `_start` keeps that stack pointer, ends the frame chain
+// (ebp zero, as glibc's and musl's i386 crt1), aligns the stack and
+// calls `__taaj_c_start` with the two u64s and the pointer pushed again:
+// 12 bytes of padding and 20 of arguments keep the call 16-aligned.
+#[cfg(target_arch = "x86")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined eip",
+    "mov eax, esp",
+    "xor ebp, ebp",
+    "and esp, -16",
+    "sub esp, 12",
+    "push eax",
+    "push dword ptr [eax + 16]",
+    "push dword ptr [eax + 12]",
+    "push dword ptr [eax + 8]",
+    "push dword ptr [eax + 4]",
+    "call __taaj_c_start",
+    "ud2",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 /// What the kernel leaves between the stack pointer it starts a program
 /// with and what is above (TheKernel's ENTRY_STACK_GAP): the return
 /// address's room on x86_64, 16 bytes for the 16-byte alignment on the
-/// others.
+/// others but i686, where it is the return address's 4 and the two
+/// arguments' 16 (see i686's `_start`).
 #[cfg(target_arch = "x86_64")]
 const ENTRY_GAP: usize = 8;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "x86")]
+const ENTRY_GAP: usize = 20;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 const ENTRY_GAP: usize = 16;
 
 /// What C calls crt0, "C runtime, part zero": the code that runs before
