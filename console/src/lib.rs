@@ -1643,8 +1643,24 @@ impl DeepLink {
 
 // SAFETY: a grid is used from one thread at a time (the terminal's, or
 // the kernel's console, which never attaches one); the link is followed
-// only through the grid, as `attach` requires.
+// only through the grid, as `attach` requires. Sent with its grid, the
+// Deep's one user moves with it: nothing is left behind that reaches it.
 unsafe impl Send for DeepLink {}
+// SAFETY: a DeepLink is a plain address (Copy, never written through by
+// itself): what sharing it would share is the `Deep` behind it, and the
+// grid reaches that only as `attach`'s caller allows. Through a shared
+// grid only `Grid::deep` follows it, for reading - but `Deep` is not
+// Sync (`Deep::hint`, a Cell, changes on reads), so two threads reading
+// one attached grid at once would race. What makes this sound is the
+// rule `attach` states and its one caller keeps: the attached grid is
+// the terminal's (user/src/bin/term.rs, a `static mut` its main thread
+// alone touches; its voice thread never sees the grid), touched by
+// nothing but that grid, so no `&Grid` with a Deep behind it is ever
+// on two threads. Every other grid's link is null (`DeepLink::NONE`:
+// the kernel's console, init's kept copy after `adopt` or `reset`),
+// and `deep` then reads nothing. Grid needs Sync only to stay what it
+// was before k270-more-1 gave it this pointer (plain data, Send and
+// Sync), not to be shared while attached.
 unsafe impl Sync for DeepLink {}
 
 const CLIP_NONE: u32 = 0;
