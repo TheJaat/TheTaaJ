@@ -157,6 +157,12 @@ impl Keyring {
         Keyring::named("keyring.bluetooth")
     }
 
+    /// "keyring.kernels" (j102-reseal-1, J102), if this program was given
+    /// it - `kernels`: TpmNext alone, once an update's kernel is in place.
+    pub fn kernels() -> Option<Keyring> {
+        Keyring::named("keyring.kernels")
+    }
+
     /// keyring.bluetooth through a registry channel given to the program
     /// as a startup handle of its own (btd's 6), not the SERVICES slot.
     pub fn bluetooth_in(services: &crate::services::Services) -> Option<Keyring> {
@@ -283,6 +289,18 @@ impl Keyring {
         let mut message = [0u8; 4];
         let length = protocol::TpmSeal.encode(&mut message).unwrap_or(1);
         ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
+    /// keyring.admin's and keyring.kernels's (j102-reseal-1): the TPM's
+    /// copy sealed again for this start, and a second one for the next,
+    /// whose kernel - put in place to be tried - has SHA-256 `kernel`.
+    /// True if a copy for the next start was sealed; false if the next
+    /// start's PCRs are this one's (PCR 9 not measured). NO_SUCH if no
+    /// TPM copy is kept, LOCKED while the ring is.
+    pub fn tpm_next(&self, kernel: &[u8; 32]) -> Result<bool, KeyError> {
+        let mut message = [0u8; 48];
+        let length = protocol::TpmNext { kernel }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        ask(self.channel, &message[..length], None).map(|(_, data)| data == b"next")
     }
 
     /// keyring.admin's (k182-3): the TPM's copy removed (NO_SUCH if none).

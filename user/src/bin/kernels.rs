@@ -4,6 +4,7 @@
 //! ```text
 //!   kernels              which kernels there are, which is good, which is being tried
 //!   kernels try FILE     FILE becomes the other kernel, tried once at the next start
+//!                        (and the keyring's TPM copy is sealed for it, j102-reseal-1)
 //!   kernels good a|b     that kernel came up: it is the good one now (init runs this)
 //! ```
 //!
@@ -209,7 +210,32 @@ fn try_kernel(file: &str) -> Result<(), String> {
         if signed { "signed" } else { "not signed: under Secure Boot it will not start" },
         slot_name(state.good)
     );
+    seal_for(&data);
     Ok(())
+}
+
+/// The keyring's TPM copy sealed for the kernel just put in place
+/// (j102-reseal-1, J102): keyd (keyring.kernels' TpmNext) seals it again
+/// to the PCRs as they are, and a second copy to those the new kernel's
+/// first start will have - its PCR 9 is the new kernel's measurement -
+/// so that start unlocks the ring without the passphrase, and a start
+/// that falls back to this kernel does too. Said only where it matters:
+/// a machine whose ring is not kept by the TPM hears nothing.
+fn seal_for(kernel: &[u8]) {
+    use taaj::keyring::{KeyError, Keyring, LOCKED, NO_SUCH};
+    let Some(keyring) = Keyring::kernels() else { return };
+    match keyring.tpm_next(&crypto::sha2::sha256(kernel)) {
+        Ok(true) => println!("kernels: the keyring's TPM copy sealed for it too: its first start unlocks the ring without the passphrase"),
+        Ok(false) => println!("kernels: the keyring's TPM copy unlocks its first start as it is (this start's PCR 9 is not measured)"),
+        Err(KeyError::Refused(NO_SUCH, _)) => {}
+        Err(KeyError::Refused(LOCKED, _)) => {
+            println!("kernels: the keyring is locked, so its TPM copy was not sealed for the new kernel: its first start asks for the passphrase once")
+        }
+        Err(error) => println!(
+            "kernels: the keyring's TPM copy was not sealed for the new kernel ({}): its first start asks for the passphrase once",
+            error.describe()
+        ),
+    }
 }
 
 fn mark_good(slot: u8) -> Result<(), String> {

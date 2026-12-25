@@ -28,7 +28,10 @@ use crate::{println, Handle};
 /// - `efi` (j67-taajfs-1): changes the system disk's EFI system
 ///   partition - its kernels, boot.state, menu.cfg: what the machine
 ///   starts.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi"];
+/// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
+///   kernel of the caller's choosing - with `kernels`, which writes the
+///   boot partition, an administrator's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

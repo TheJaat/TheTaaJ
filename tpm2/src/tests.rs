@@ -235,3 +235,66 @@ fn a_sealed_secret_survives_a_restart_and_is_refused_by_another_tpm() {
     tpm.startup().unwrap();
     assert!(matches!(tpm.unseal(&sealed), Err(Error::Tpm(_))));
 }
+
+#[test]
+fn an_extend_is_computed_here_as_the_tpm_does_it() {
+    // From zeros, with the digest of "abc": SHA-256(32 zeros || digest).
+    let digest = crypto::sha2::sha256(b"abc");
+    let mut joined = [0u8; 64];
+    joined[32..].copy_from_slice(&digest);
+    assert_eq!(extended(&[0; 32], &digest), crypto::sha2::sha256(&joined));
+    assert_ne!(extended(&[0; 32], &digest), extended(&[1; 32], &digest), "the old value counts");
+    let Some(swtpm) = swtpm("extend") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    let before = tpm.pcr_read(&[16]).unwrap()[0];
+    tpm.pcr_extend(16, &digest).unwrap();
+    assert_eq!(tpm.pcr_read(&[16]).unwrap()[0], extended(&before, &digest));
+}
+
+/// j102-reseal-1: a secret sealed to PCRs as they will be after the next
+/// measurement - predicted, not read - is refused now and unseals once
+/// the measurement is made; one sealed to the PCRs as they are now is
+/// refused after it. As an update's next kernel measured into PCR 9.
+#[test]
+fn sealed_to_the_pcrs_predicted_it_unseals_after_the_measurement() {
+    let Some(swtpm) = swtpm("predicted") else { return };
+    let mut tpm = swtpm.tpm();
+    tpm.startup().unwrap();
+    let secret = b"the keyring's wrapping key".to_vec();
+    let pcrs = [0u8, 7, 16];
+    let now = tpm.pcr_read(&pcrs).unwrap();
+    let kernel = crypto::sha2::sha256(b"the next kernel's bytes");
+    let mut next = now.clone();
+    next[2] = extended(&now[2], &kernel);
+    let current = tpm.seal(&secret, &pcrs).unwrap();
+    let predicted = tpm.seal_to(&secret, &pcrs, &next).unwrap();
+    assert_eq!(predicted.pcrs, [0, 7, 16]);
+    assert_eq!(tpm.unseal(&current).unwrap(), secret);
+    assert_eq!(tpm.unseal(&predicted), Err(Error::Tpm(RC_POLICY_FAIL)), "not before the measurement");
+    tpm.pcr_extend(16, &kernel).unwrap();
+    assert_eq!(tpm.unseal(&predicted).unwrap(), secret, "the prediction was the TPM's value");
+    assert_eq!(tpm.unseal(&current), Err(Error::Tpm(RC_POLICY_FAIL)));
+    // Values given in another order than the PCRs': the selection is
+    // sorted, and the values must be given sorted too - a count that
+    // does not match is refused.
+    assert!(matches!(tpm.seal_to(&secret, &pcrs, &next[..2]), Err(Error::Argument(_))));
+    assert!(matches!(tpm.seal_to(&[0; 129], &pcrs, &next), Err(Error::Argument(_))));
+}
+
+#[test]
+fn the_next_kernels_pcr_9_is_predicted_as_the_loader_measures() {
+    let kernel = crypto::sha2::sha256(b"an update's kernel");
+    let mut joined = [0u8; 64];
+    joined[32..].copy_from_slice(&kernel);
+    let measured = crypto::sha2::sha256(&joined);
+    // Measured at this start (any value but zero): the next start's is
+    // the new kernel's measurement from zero, whatever this one's was.
+    assert_eq!(next_kernel_pcr(&[0x5A; 32], &kernel), measured);
+    assert_eq!(next_kernel_pcr(&measured, &kernel), measured, "the same kernel again: the same PCR");
+    // Not measured (a BIOS start): it stays zero.
+    assert_eq!(next_kernel_pcr(&[0; 32], &kernel), [0; 32]);
+    let mut almost = [0u8; 32];
+    almost[31] = 1;
+    assert_eq!(next_kernel_pcr(&almost, &kernel), measured, "one bit set is a measured start");
+}

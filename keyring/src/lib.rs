@@ -557,6 +557,13 @@ fn argon2_key<S: Suite>(passphrase: &[u8], ring: &RingFile, info: &[u8]) -> Resu
 
 /// The TPM's copy of the system ring's master key (k182-3): its file.
 pub const TPM_FILE: &str = "var/keys/ring.tpm";
+/// The TPM's copy for the next start (j102-reseal-1, J102): the same
+/// master key, wrapped under another random key the TPM sealed to the
+/// PCRs predicted for an update's kernel - written when the update puts
+/// the kernel in place, tried after TPM_FILE. TPM_FILE is sealed again
+/// to the PCRs as they are at the same moment, so the kernel running
+/// then (the one an update falls back to) still unlocks the ring too.
+pub const TPM_NEXT_FILE: &str = "var/keys/ring.tpm.next";
 const TPM_MAGIC: &[u8; 8] = b"TAAJTPM1";
 const TPM_AAD: &[u8] = b"TheTaaJ keyring tpm 1";
 /// The most a TPM's sealed object may take in the copy's file: tpm2's
@@ -725,6 +732,18 @@ impl Ring {
     /// written to TPM_FILE, replacing an older copy. The system ring only
     /// (WRONG_KIND for a user's), unlocked.
     pub fn keep_tpm_copy<S: Suite>(&self, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        self.keep_tpm_in::<S>(TPM_FILE, key, sealed, storage, random)
+    }
+
+    /// The copy for the next start (j102-reseal-1): as `keep_tpm_copy`,
+    /// `sealed` to the PCRs an update's kernel will give, written to
+    /// TPM_NEXT_FILE - replacing an older one. The system ring only,
+    /// unlocked.
+    pub fn keep_tpm_next<S: Suite>(&self, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
+        self.keep_tpm_in::<S>(TPM_NEXT_FILE, key, sealed, storage, random)
+    }
+
+    fn keep_tpm_in<S: Suite>(&self, file: &str, key: &Secret, sealed: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<(), Error> {
         if !self.is_system() {
             return Err(Error::WrongKind);
         }
@@ -733,7 +752,7 @@ impl Ring {
             return Err(Error::Length);
         }
         let wrapped = seal::<S>(key, &tpm_aad::<S>(sealed), master.bytes(), random)?;
-        storage.write(TPM_FILE, &TpmCopy { sealed: sealed.to_vec(), wrapped }.encode())
+        storage.write(file, &TpmCopy { sealed: sealed.to_vec(), wrapped }.encode())
     }
 
     /// The TPM's copy, if there is one: None for a user's ring, or with
@@ -745,14 +764,38 @@ impl Ring {
         storage.read(TPM_FILE)?.map(|bytes| TpmCopy::decode(&bytes)).transpose()
     }
 
-    /// The TPM's copy removed (a damaged one too): false if there was
-    /// none. The system ring only.
+    /// The copy for the next start (j102-reseal-1), if there is one: as
+    /// `tpm_copy`, from TPM_NEXT_FILE.
+    pub fn tpm_next(&self, storage: &mut dyn Storage) -> Result<Option<TpmCopy>, Error> {
+        if !self.is_system() {
+            return Ok(None);
+        }
+        storage.read(TPM_NEXT_FILE)?.map(|bytes| TpmCopy::decode(&bytes)).transpose()
+    }
+
+    /// The copy for the next start removed: false if there was none. The
+    /// system ring only.
+    pub fn forget_tpm_next(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
+        if !self.is_system() {
+            return Err(Error::WrongKind);
+        }
+        if storage.read(TPM_NEXT_FILE)?.is_none() {
+            return Ok(false);
+        }
+        storage.remove(TPM_NEXT_FILE)?;
+        Ok(true)
+    }
+
+    /// The TPM's copies removed (a damaged one too), the next start's
+    /// with it (j102-reseal-1): false if there was none. The system ring
+    /// only.
     pub fn forget_tpm_copy(&self, storage: &mut dyn Storage) -> Result<bool, Error> {
         if !self.is_system() {
             return Err(Error::WrongKind);
         }
+        let next = self.forget_tpm_next(storage)?;
         if storage.read(TPM_FILE)?.is_none() {
-            return Ok(false);
+            return Ok(next);
         }
         storage.remove(TPM_FILE)?;
         Ok(true)

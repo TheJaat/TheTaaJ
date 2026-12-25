@@ -281,6 +281,32 @@ pub fn policy_pcr_digest(pcrs: &[u8], values: &[[u8; 32]]) -> Result<[u8; 32], E
     Ok(h.finish())
 }
 
+/// A SHA-256 PCR's value after it held `from` and was extended with
+/// `digest` (Part 1, 17.3: new = H(old || digest)). From all zeros - a
+/// PCR at reset - with SHA-256 of a kernel, this is PCR 9 after
+/// TheTaaJBoot measured that kernel (boot-4: `HashLogExtendEvent`, the
+/// one measurement into PCR 9).
+pub fn extended(from: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    let mut h = crypto::sha2::Sha256::new();
+    h.update(from);
+    h.update(digest);
+    h.finish()
+}
+
+/// TheTaaJ's PCR 9 at the next start (j102-reseal-1), its kernel's
+/// SHA-256 `kernel`, from PCR 9 `now` at this one: the same loader
+/// measures the next kernel as it measured this one - once, from a PCR
+/// at zero (boot-4) - so `extended(zeros, kernel)` if `now` is not zero.
+/// A zero PCR 9 is a start no loader measured (a BIOS boot): the next
+/// one, by the same loader, measures nothing either, and it stays zero.
+pub fn next_kernel_pcr(now: &[u8; 32], kernel: &[u8; 32]) -> [u8; 32] {
+    if *now == [0; 32] {
+        [0; 32]
+    } else {
+        extended(&[0; 32], kernel)
+    }
+}
+
 /// A secret sealed: the object's private part (encrypted by the TPM
 /// under its storage key) and public part, and the PCRs it is sealed
 /// to - all it takes to unseal it on the same machine in the same
@@ -472,7 +498,23 @@ impl<T: Transport> Tpm<T> {
         }
         let pcrs = sorted(pcrs);
         let values = self.pcr_read(&pcrs)?;
-        let policy = policy_pcr_digest(&pcrs, &values)?;
+        self.seal_to(secret, &pcrs, &values)
+    }
+
+    /// `secret` sealed to `pcrs` having `values` (one each, in ascending
+    /// PCR order) - not necessarily what they are now: what they will be
+    /// at the next start, predicted (j102-reseal-1: an update's kernel,
+    /// measured into PCR 9, `extended`). Nothing is read from the PCRs:
+    /// the policy is computed here as the TPM would from those values.
+    pub fn seal_to(&mut self, secret: &[u8], pcrs: &[u8], values: &[[u8; 32]]) -> Result<Sealed, Error> {
+        if secret.len() > SECRET_MAX {
+            return Err(Error::Argument("a secret longer than 128 bytes"));
+        }
+        let pcrs = sorted(pcrs);
+        if values.len() != pcrs.len() {
+            return Err(Error::Argument("one value for each PCR"));
+        }
+        let policy = policy_pcr_digest(&pcrs, values)?;
         let parent = self.primary()?;
         let result = self.create(parent, secret, &policy);
         self.flush(parent);
