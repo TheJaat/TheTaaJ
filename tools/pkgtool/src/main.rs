@@ -16,12 +16,15 @@
 //!       what is in it, once its signature checks
 //!   (Before any command that opens an image: --user NAME --password-file FILE
 //!   for a system disk with user slots, K109, as tfstool takes them.)
-//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE...
+//!   pkgtool install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE...
 //!       installed into a TaajFS image: each checked against the keys,
 //!       what each needs there or among them, no file of another's or of
 //!       no package's written over; a package there already replaced (its
 //!       files that the new one has not, removed); each recorded in
-//!       var/packages/NAME
+//!       var/packages/NAME. --adopt (J100, a kept run disk made of
+//!       packages): a file of no package's where a package has one is
+//!       taken over - the program make put there before - never one of
+//!       another package's
 //!   pkgtool installed IMAGE
 //!       the packages an image has, and their versions
 //!   pkgtool repo DIRECTORY --key SEED --name NAME [--sequence N]
@@ -88,7 +91,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE...")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE...")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -608,7 +611,10 @@ fn entry_kind(kind: Kind) -> &'static str {
 }
 
 fn install(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust", "policy"])?;
+    // --adopt is a flag, no value: taken out before the options are read.
+    let adopt = arguments.iter().any(|word| word == "--adopt");
+    let arguments: Vec<String> = arguments.iter().filter(|word| *word != "--adopt").cloned().collect();
+    let options = Options::parse(&arguments, &["trust", "policy"])?;
     let (image, paths) = options.words.split_first().ok_or_else(usage)?;
     let keys = trusted(&options)?;
     let policy = policy(&options)?;
@@ -669,6 +675,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
             }
         }
     }
+    // The files of no package's that --adopt takes over.
+    let mut adopted: Vec<&str> = Vec::new();
     for (&path, &(name, directory)) in &claimed {
         // Each directory above it: a directory, wherever it is said.
         let mut above = path;
@@ -687,6 +695,7 @@ fn install(arguments: &[String]) -> Result<(), String> {
             (Some(false), true, _) => return Err(format!("{path} is a file there; {name} has a directory")),
             (Some(false), false, Some(&old)) if old == name => {}
             (Some(false), false, Some(&old)) => return Err(format!("{path} is {old}'s, not {name}'s")),
+            (Some(false), false, None) if adopt => adopted.push(path),
             (Some(false), false, None) => return Err(format!("{path} is there already, and is no package's")),
         }
     }
@@ -735,5 +744,8 @@ fn install(arguments: &[String]) -> Result<(), String> {
     }
     let count = packages.len();
     println!("pkgtool: {count} package{} installed in {image}", if count == 1 { "" } else { "s" });
+    if !adopted.is_empty() {
+        println!("pkgtool: {} file{} of no package's taken over: {}", adopted.len(), if adopted.len() == 1 { "" } else { "s" }, adopted.join(" "));
+    }
     Ok(())
 }
