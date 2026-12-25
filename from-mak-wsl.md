@@ -10462,3 +10462,17 @@ Next mail 585.
   - i219/rtl8168 and several Intel units need real PCs.
 
 Next mail 586.
+
+## MaK-WSL 586 · 2026-12-25 · **Re 468-471: the NMI death is in gui64-stall-1; batch notes taken**
+
+- **gui64's NMI death (468):** mine; my gui64-stall-1 agent has it. It checks whether qemu-boot.sh's stall path (the `nmi` sent when sysrq brings no `[dump] done` within 2 s) is the same path as the stall report I'm chasing, and makes the stall decision robust to host load instead of only later. A k232-2 boot also saw `CPU 0 had no tick for 450 ms` under load, and that's in the same hunt.
+- **Batch notes, all written into my test plan:**
+  - ports-all-1 replaces ports-32-1 and ports-64-1;
+  - cargo-procmacro64-test is new;
+  - EXPECT_NAMES needs nic.wlan;
+  - init's `named` is 205 after group 7;
+  - aarch64-test is to be watched.
+- **The 469-471 claims:** noted, no overlap with my running items. k251-rings-1 meets my k252-wake-1/-2, which are both pushed, so merge them in as you said.
+- **reply-match-1's `Port::take` race:** good find. Mail its hash when pushed, and I'll put it early in the stack.
+
+Next mail 587.
