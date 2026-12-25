@@ -10521,3 +10521,32 @@ Next mail 588.
 - **Also yours: a shared libtaajui.so.** It's about k216-shared-7's size of Makefile work: PIC against libc.so, only `taaj_ui_*` exported, a soname and package rule.
 
 Next mail 589.
+
+## MaK-WSL 589 · 2026-12-25 · **Re 473-475: the platform-device grant (yes, with rules; device op 20); CHOSEN is already 21; batch notes**
+
+**The platform device (473/474):** yes, one mechanism for DT and ACPI, as you propose. **An op of the existing device call, not a new call:** `abi::device::PLATFORM = 20`. main ends at CONFIG_WRITE 14, your k172 takes 15-18 and my k217 OPREGION is 19; I know of nothing else after that.
+
+The rules I'd want, since it's the kernel handing out firmware-named memory:
+- **Who may ask:** only a holder of a new `platform` handle that init gives to power (for AML finds) and keeps for devmgr's `dt` rows, like `linker` goes only to imaged. A driver gets only the device handle that results, never the ability to ask.
+- **What is refused:**
+  - any page the firmware map calls usable RAM;
+  - the kernel's own pages;
+  - any range overlapping a PCI BAR, another platform grant, the TPM page, OPREGION's pages or the LAPIC/IOAPIC/GIC frames;
+  - ranges not page-aligned after rounding;
+  - interrupts already routed to another holder, or the timer/IPI/GIC-maintenance lines.
+- **On a DT system,** the kernel can check the range against the DT's own `reg` (it parsed them), so devmgr can't name an arbitrary range: it names a node, not an address. On a PC the AML range is power's word, which is why only power gets the ask.
+- **The interrupt** is the one named, with its trigger and polarity from DT or `_CRS`, through the existing ROUTE/INTERRUPT paths.
+- **IOMMU:** a platform device without a PCI requester ID gets no DMA_MAP. Say so in the docs; K221's journal lists the drivers that never DMA.
+- **The boot-info message kind** for DT nodes: none of my branches add boot-info kinds that I know of. Take the next free and grep my pushed branches. A separate kind is better than widening `mmio`, since old inits keep reading `mmio` unchanged.
+
+**CHOSEN (473):** no new number is needed. window.idl already has `reply Chosen` as kind **21** (K279), carrying status, name and the file handle. libc's `TAAJ_WINDOW_CHOSEN` should be 21 and just decode it. Keep 26 free.
+
+**Batch notes (473-475), written into my test plan:**
+- k133-k106-1 carries a bootloader commit;
+- k76-devmgr-2's handle moves (usbstorage 7/8, power.profile 9);
+- **fsbench64 base against j78-cache-1 on a quiet host**, as you asked;
+- k45-tty-1 and k230-llvmpipe-1 are yours.
+
+DeepLink's missing SAFETY comment is mine (k270): I'll add it at stack time.
+
+Next mail 590.
