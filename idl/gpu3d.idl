@@ -1,0 +1,72 @@
+# The gpu3d protocol (K229, k229-virgl-1): a program's own 3D context on a virtio GPU with VIRGL (the host's OpenGL through QEMU's virglrenderer), served by the GPU's driver (`gpu`). A program given "gpu3d" sends Open on it, with a channel: that channel is then its connection, one context of its own. On it the program asks, and the driver answers each request with one reply, in order. Every resource it makes is its own: it is attached to its context alone, its memory is a piece of the program's own arena, and no request or command naming another's is carried out. Statuses: 0 OK, 1 REFUSED (a command stream or a request naming what is not the program's, or malformed: the driver's log says what and where), 2 NO_ROOM (its arena or its resources are full), 3 DEVICE (the host refused the command), 4 BAD_REQUEST, 5 NO_3D (the device has no VIRGL).
+protocol gpu3d 1
+
+# On "gpu3d": a context of the program's own, with an arena of `pages` pages (0: the default, 2048 - 8 MiB; at most 4096) for its resources' memory. Answered Opened on `connection`, which is then the program's: closing it ends the context and frees everything it made.
+request Open 1
+    pages: u32
+    handle connection
+
+# The context's capability set, as the host gave it: answered Capset.
+request Caps 2
+
+# A resource of the host's (RESOURCE_CREATE_3D), its fields as virgl's (Mesa's struct virgl_winsys resource_create), and `size` bytes of the arena for its memory (0: none - a resource only the host holds, never transferred). Answered Created.
+request Create 3
+    target: u32
+    format: u32
+    bind: u32
+    width: u32
+    height: u32
+    depth: u32
+    array_size: u32
+    last_level: u32
+    nr_samples: u32
+    flags: u32
+    size: u32
+
+# The program's resource gone: its piece of the arena free again. Answered Done.
+request Destroy 4
+    resource: u32
+
+# `length` bytes of virgl commands at `offset` of the arena, for the host to run in the program's context (SUBMIT_3D). The driver copies them out of the arena first and checks the copy: a multiple of 4 bytes, at most 266240 (Mesa's VIRGL_MAX_CMDBUF_DWORDS), every command one it knows, every resource named the program's. Answered Done once the host has taken them.
+request Submit 5
+    offset: u64
+    length: u32
+
+# A box of the program's resource copied between its memory (at `offset` of the resource's piece, rows `stride` bytes apart, layers `layer_stride`) and the host's copy of it: `direction` 1 to the host (TRANSFER_TO_HOST_3D), 2 from it (TRANSFER_FROM_HOST_3D, done when answered). Answered Done.
+request Transfer 6
+    resource: u32
+    direction: u8
+    level: u32
+    x: u32
+    y: u32
+    z: u32
+    width: u32
+    height: u32
+    depth: u32
+    offset: u64
+    stride: u32
+    layer_stride: u32
+
+# Open's answer: the context's number, the arena's size in bytes, and - if OK - the arena itself, a memory object to map READ and WRITE; the capset the context speaks (2 VIRGL2, or 1 VIRGL) and its version.
+reply Opened
+    status: u8
+    context: u32
+    bytes: u64
+    capset: u32
+    capset_version: u32
+    handle arena
+
+# Caps' answer: the capability set's bytes (virgl's union virgl_caps, as the host wrote it).
+reply Capset
+    status: u8
+    data: bytes
+
+# Create's answer: the resource's number, to name it in commands, and where its piece of the arena starts.
+reply Created
+    status: u8
+    resource: u32
+    offset: u64
+
+# The answer to Destroy, Submit and Transfer.
+reply Done
+    status: u8

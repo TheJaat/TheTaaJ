@@ -1427,6 +1427,10 @@ struct GpuDriver {
     /// init's copy of the flushes' receiving end: kept open across a
     /// restart, so the display's sending end stays good.
     flushes: Handle,
+    /// And of "gpu3d"'s (k229-virgl-1): programs' 3D contexts. A
+    /// restarted driver serves the same channel; the contexts the old
+    /// one made are gone with it (their connections closed).
+    gpu3d: Handle,
     /// When it was started again lately (ticks).
     restarts: Vec<u64>,
     /// How many times it has been started again, all told.
@@ -1443,7 +1447,7 @@ const GPU_RESTART_WINDOW: u64 = 10 * TICKS_PER_SECOND;
 /// for one started again, the screens it shows (`again`: the pieces
 /// message, the memory, the layout). The process, and the channel it
 /// tells init on.
-fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
+fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, flushes_rx: Handle, gpu3d_rx: Handle, again: Option<(&[u8], Handle, &[u8], u32)>) -> Option<(Handle, Handle)> {
     let (info_tx, info_rx) = taaj::channel_create().ok()?;
     let Ok((told_tx, told_rx)) = taaj::channel_create() else {
         let _ = (taaj::close(info_tx), taaj::close(info_rx));
@@ -1469,6 +1473,9 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
         (info_rx, RECEIVE),
         (told_tx, SEND),
         (flushes_rx, RECEIVE),
+        // Startup handle 5 (k229-virgl-1): "gpu3d", programs' requests
+        // for 3D contexts.
+        (gpu3d_rx, RECEIVE),
     ];
     let started = if ok { start(launcher, "gpu", &grants, 0).ok() } else { None };
     for handle in [info_tx, info_rx, told_tx] {
@@ -1489,13 +1496,13 @@ fn launch_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handl
 /// in pieces, what init needs to start it again (desktop-8). None if it
 /// made none - then there is no screen, and the terminal is the serial
 /// port.
-fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, gpu3d: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>, Option<GpuDriver>)> {
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     // The screens' memory (K232) is asked for by the driver itself, with
     // the device's handle, once it knows how many outputs the device has
     // and their sizes - so that one monitor costs one screen's memory,
     // not two (desktop-7).
-    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, None) else {
+    let Some((process, told_rx)) = launch_gpu(launcher, info, device, dma, flushes_rx, gpu3d, None) else {
         println!("[init] the GPU's driver would not start");
         let _ = (taaj::close(flushes_tx), taaj::close(flushes_rx));
         return None;
@@ -1536,7 +1543,7 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     let driver = match (told, screens) {
         (Some(n), Some(screens)) => {
             pieces.truncate(n);
-            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, restarts: Vec::new(), again: 0 })
+            Some(GpuDriver { process, info: *info, device, dma, screens, pieces, layout: layout.clone(), told: told_rx, flushes: flushes_rx, gpu3d, restarts: Vec::new(), again: 0 })
         }
         (_, screens) => {
             if let Some(screens) = screens {
@@ -1582,7 +1589,7 @@ fn restart_gpu(launcher: Handle, driver: &mut GpuDriver) -> bool {
     driver.restarts.push(now);
     driver.again += 1;
     println!("[init] the GPU's driver ended: starting it again ({}), on the same screen", driver.again);
-    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
+    match launch_gpu(launcher, &driver.info, driver.device, driver.dma, driver.flushes, driver.gpu3d, Some((&driver.pieces, driver.screens, &driver.layout, driver.again))) {
         Some((process, told)) => {
             let _ = taaj::close(driver.told);
             (driver.process, driver.told) = (process, told);
@@ -2075,6 +2082,13 @@ fn main() -> i64 {
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
+    // "gpu3d" (k229-virgl-1, idl/gpu3d.idl): programs' 3D contexts,
+    // served by the GPU's driver. Its receiving end is closed below when
+    // no driver started, so a program's Open fails at once (Mesa then
+    // draws on the CPU) instead of waiting for an answer that never
+    // comes.
+    let Ok((gpu3d_out, gpu3d_in)) = keeper.pair("gpu3d.out") else { return 2 };
+    let mut gpu3d_served = recovering;
     if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
         let fb = data.get(..FramebufferInfo::SIZE).and_then(FramebufferInfo::from_bytes);
         if let (Some(fb), &[memory, flushes]) = (fb, &handles[..]) {
@@ -2084,7 +2098,8 @@ fn main() -> i64 {
             monitors = data[FramebufferInfo::SIZE..].to_vec();
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
-        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma) {
+        if let Some((fb, memory, flushes, layout, driver)) = start_gpu(launcher, &info, device, dma, gpu3d_in) {
+            gpu3d_served = true;
             gpu_driver = driver;
             // Its pin, if it has no MSI-X: routed once power answers,
             // with the services held below (K14, gpu-pin-2).
@@ -2097,6 +2112,9 @@ fn main() -> i64 {
             keeper.keep("gpu", &kept, &[memory, flushes]);
             monitors = layout;
         }
+    }
+    if !gpu3d_served && gpu3d_in != 0 {
+        keeper.close_end("gpu3d.out", (gpu3d_out, gpu3d_in), 1);
     }
     // The other disks' drivers (K12; several since K76), each started
     // once and not watched: only the installer uses them, by the names
@@ -2570,7 +2588,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 200] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2793,6 +2811,9 @@ fn main() -> i64 {
         ("bochs.requests.in", bochs_requests_in),
         ("bochs.requests.out", bochs_requests_out),
         ("bochs.told.tx", bochs_told_tx),
+        // Programs' 3D contexts on the GPU (k229-virgl-1): its driver
+        // receives on the other end.
+        ("gpu3d.out", gpu3d_out),
     ];
     // The screen, as it is now: the firmware's (or a GPU's) at first;
     // another when the display driver changes the mode (K217) - then the

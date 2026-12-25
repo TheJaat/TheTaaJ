@@ -80,6 +80,12 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+// Programs' 3D contexts (K229, k229-virgl-1): the gpu3d protocol.
+#[path = "gpu/three.rs"]
+mod three;
+
 use abi::{FramebufferInfo, PciDeviceInfo};
 use devices::pin_retry::{Failed, PinRetry};
 use taaj::{print, println, Handle};
@@ -186,6 +192,13 @@ struct Gpu {
     /// Where the display's Hello is answered (k229-1): kept while this
     /// driver runs - its closing tells the display the plane is gone.
     answer: Option<Handle>,
+    /// Whether it took VIRGL (k229-virgl-1), and how many capability
+    /// sets it has (its configuration's `num_capsets`).
+    virgl: bool,
+    capsets: u32,
+    /// Programs' 3D contexts (k229-virgl-1), served between the
+    /// display's flushes: None for a driver started without "gpu3d".
+    three: Option<three::Three>,
 }
 
 /// The cursor plane (k229-1): the cursor queue and what it shows.
@@ -454,6 +467,22 @@ impl Gpu {
     }
 }
 
+/// The 3D side's commands (k229-virgl-1): on the control queue, in
+/// the 3D area's own pages, waited for as every control command - the
+/// driver does one thing at a time, so a program's command never
+/// interleaves with the display's batch.
+impl three::Device for Gpu {
+    fn exchange(&mut self, command: u64, length: usize, answer: u64, answer_size: usize) -> bool {
+        let command = Buffer { physical: command, length: length as u32, device_writes: false };
+        let answer = Buffer { physical: answer, length: answer_size as u32, device_writes: true };
+        if self.queue.submit(&[command, answer]).is_none() {
+            return false;
+        }
+        self.notify();
+        self.wait(1)
+    }
+}
+
 impl Gpu {
     /// The display's Hello (k229-1): `answer` kept (an older one let
     /// go - a display started again asks anew), the cursor hidden until
@@ -615,6 +644,8 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
     // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
     let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
+    // And num_capsets (k229-virgl-1): the 3D capability sets, with VIRGL.
+    let capsets = structures.device.and_then(region).map_or(0, |mut config| config.read32(12));
     // No MSI-X: its ISR, as its own capability says - read on its pin,
     // now or once routed. None: the pin would stay up, so it is let go
     // (or never asked for), and the GPU polls.
@@ -711,8 +742,9 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
     let edid = accepted & gpu::FEATURE_EDID != 0;
+    let virgl = accepted & virtio::virgl::FEATURE_VIRGL != 0;
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
-    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None }, memory))
+    Ok((Gpu { queue, notify, common: modern::Pci(common), interrupt, isr, isr_place, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, shown: [(0, Rect::default()); MONITORS_MAX], outputs, edid, cursor, answer: None, virgl, capsets, three: None }, memory))
 }
 
 fn main() -> i64 {
@@ -776,6 +808,12 @@ fn main() -> i64 {
             return 3;
         }
     };
+    // "gpu3d"'s receiving end (k229-virgl-1), startup handle 5: programs'
+    // 3D contexts. Served even without VIRGL - then each Open is
+    // answered NO_3D at once, and Mesa draws on the CPU.
+    if let Some(server) = taaj::startup_handle(5) {
+        gpu.three = Some(three::Three::new(server, device, gpu.virgl, gpu.capsets));
+    }
     // The display's own size, then the biggest size that fits.
     let enabled = gpu::get_display_info(gpu.page()).and_then(|n| {
         let _ = gpu.command(n, gpu::DISPLAY_INFO_SIZE)?;
@@ -1163,6 +1201,8 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
     // Big enough for a cursor's picture (k229-1, Shape), the biggest
     // message the display sends.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    // What the first wait of a batch waits on (k229-virgl-1).
+    let mut waiting: alloc::vec::Vec<Handle> = alloc::vec::Vec::new();
     loop {
         let mut batch = Batch::default();
         let mut report = None;
@@ -1171,6 +1211,28 @@ fn flushes_loop(mut gpu: Gpu, (mut width, mut height): (u32, u32), flushes: Hand
             // none after a report, which closes what came before it.
             if report.is_some() || (!batch.is_empty() && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
+            }
+            // Programs' 3D requests (k229-virgl-1), between batches: the
+            // first wait is for a flush or one of them; each served here
+            // in turn, then the wait again.
+            if batch.is_empty() && gpu.three.is_some() {
+                waiting.clear();
+                waiting.push(flushes);
+                if let Some(three) = gpu.three.as_ref() {
+                    three.handles(&mut waiting);
+                }
+                let deadline = if retry.waiting() { retry.wake(u64::MAX) } else { u64::MAX };
+                match taaj::object_wait_until(&waiting, deadline) {
+                    Ok(Some(n)) if n > 0 => {
+                        if let Some(mut three) = gpu.three.take() {
+                            three.serve(&mut gpu, n - 1, &mut message);
+                            gpu.three = Some(three);
+                        }
+                        continue;
+                    }
+                    // A flush, or the pin's time (below).
+                    _ => {}
+                }
             }
             // While the pin is still to be asked for, the first wait
             // ends at the next ask.

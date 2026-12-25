@@ -773,18 +773,25 @@ mod tests {
     #[test]
     fn a_gpu_takes_the_edid_feature_only_when_offered() {
         // edid-2: the GPU's driver asks for `gpu::WANTED`. Offered
-        // (QEMU's `edid=on`, its default, with VIRGL and others it does
-        // not want): VERSION_1 and EDID accepted, nothing else.
+        // (QEMU's `edid=on`, its default, with VIRGL - wanted since
+        // k229-virgl-1 - and others it does not want, 3: blobs):
+        // VERSION_1, EDID and VIRGL accepted, nothing else.
         let queues = [Wanted { index: 0, physical: 0x20_0000, room: 0x2000, vector: None }];
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
         let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID | 1 << 0 | 1 << 3, ..device() });
         let accepted = start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap();
-        assert_eq!(accepted, FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID);
+        assert_eq!(accepted, FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID | crate::virgl::FEATURE_VIRGL);
         assert_eq!(pci.0.accepted, accepted);
         // Not offered (`edid=off`, an older device): not accepted, and
-        // the device set up as before.
+        // the device set up as before. A 2D device (virtio-gpu-pci)
+        // offers no VIRGL: neither is taken.
         let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | 1 << 0, ..device() });
         let accepted = start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap();
+        assert_eq!(accepted, FEATURE_VERSION_1 | crate::virgl::FEATURE_VIRGL);
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID, ..device() });
+        assert_eq!(start(&mut pci, crate::gpu::WANTED, &queues, &mut given).unwrap(), FEATURE_VERSION_1 | crate::gpu::FEATURE_EDID);
+        let mut pci = Pci(Device { offered: FEATURE_VERSION_1 | 1 << 0, ..device() });
+        let accepted = start(&mut pci, crate::gpu::FEATURE_EDID, &queues, &mut given).unwrap();
         assert_eq!(accepted, FEATURE_VERSION_1);
         assert_eq!(accepted & crate::gpu::FEATURE_EDID, 0);
         assert!(pci.0.enabled[0]);

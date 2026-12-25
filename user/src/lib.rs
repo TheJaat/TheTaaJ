@@ -50,6 +50,8 @@ pub mod pool;
 pub mod pty;
 pub mod thread;
 pub mod window;
+// A program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
 pub mod wav;
 /// What every application with a window does (K121).
 pub mod app;

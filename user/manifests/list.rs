@@ -135,6 +135,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("udpsend", include_str!("udpsend.manifest")),
     ("video", include_str!("video.manifest")),
     ("view", include_str!("view.manifest")),
+    ("virglcheck", include_str!("virglcheck.manifest")),
     ("volume", include_str!("volume.manifest")),
     ("wc", include_str!("wc.manifest")),
     ("wifi", include_str!("wifi.manifest")),

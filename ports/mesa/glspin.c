@@ -2,7 +2,7 @@
  * (ports/mesa, K230, mesa-3): the first OpenGL program on the screen.
  *
  *   glspin [--still] [--frames N] [--size WxH] [--tick]
- *   glspin --headless [--frames N] [FILE.ppm]
+ *   glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]
  *
  * In a window (glwindow.c: OSMesa drawing into the window's pixels) of
  * 640x480 unless --size says, until its close box, Alt+F4, q or Esc. It
@@ -22,6 +22,11 @@
  *               and, with FILE, written as a PPM; with --frames, N more
  *               drawn and timed. On Linux (make mesa-host) this gives
  *               the hash TheTaaJ's first frame must have.
+ *   --compare REF.ppm  (K229, k229-virgl-1) the first frame against a
+ *               picture of the same size written by --headless before:
+ *               how many pixels differ, and by how much at most - the
+ *               GPU's frame (virgl) against softpipe's
+ *               (GALLIUM_DRIVER=softpipe glspin --headless REF.ppm)
  *
  * The first frame is made to be the same on every machine to the bit:
  * its cube's turn is a fixed matrix written out below, not sinf and
@@ -223,8 +228,79 @@ static int fail(const char *what)
     return 1;
 }
 
+/* --compare: the first frame (BGRA words) against REF, a PPM of the
+ * same size (RGB bytes, rows from the top, as headless writes them).
+ * Says how many pixels differ in any channel, the most any channel
+ * differs by, and how many of the differing pixels lie on an edge of
+ * REF's picture - a 4-neighbour more than 32 away in some channel:
+ * where the cube meets the background or one face meets another, so a
+ * pixel one rasteriser counts inside and the other outside (OpenGL
+ * leaves that to the implementation) - and the most a pixel elsewhere
+ * differs by, which is rounding only. 0 when compared, 1 when REF could
+ * not be read. */
+static int compare(const uint32_t *picture, const char *ref)
+{
+    FILE *in = fopen(ref, "rb");
+    if (in == NULL)
+        return fail("cannot read the picture to compare with");
+    int w = 0, h = 0, top = 0;
+    if (fscanf(in, "P6 %d %d %d", &w, &h, &top) != 3 || w != WIDTH || h != HEIGHT || top != 255 || fgetc(in) != '\n') {
+        fclose(in);
+        return fail("the picture to compare with is not a 640x480 PPM");
+    }
+    size_t bytes = (size_t)WIDTH * HEIGHT * 3;
+    unsigned char *theirs = malloc(bytes);
+    if (theirs == NULL) {
+        fclose(in);
+        return fail("no memory for the picture to compare with");
+    }
+    size_t got = fread(theirs, 1, bytes, in);
+    fclose(in);
+    if (got != bytes) {
+        free(theirs);
+        return fail("the picture to compare with is cut short");
+    }
+    long differ = 0, on_edges = 0;
+    int most = 0, most_inside = 0;
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < WIDTH; x++) {
+            size_t i = (size_t)y * WIDTH + x;
+            const unsigned char *rgb = theirs + i * 3;
+            const int mine[3] = {(int)((picture[i] >> 16) & 0xff), (int)((picture[i] >> 8) & 0xff), (int)(picture[i] & 0xff)};
+            int off = 0;
+            for (int c = 0; c < 3; c++) {
+                int d = abs(mine[c] - rgb[c]);
+                if (d > off)
+                    off = d;
+            }
+            if (off == 0)
+                continue;
+            differ++;
+            if (off > most)
+                most = off;
+            static const int step[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            int edge = 0;
+            for (int n = 0; n < 4 && !edge; n++) {
+                int nx = x + step[n][0], ny = y + step[n][1];
+                if (nx < 0 || ny < 0 || nx >= WIDTH || ny >= HEIGHT)
+                    continue;
+                const unsigned char *other = theirs + ((size_t)ny * WIDTH + nx) * 3;
+                for (int c = 0; c < 3; c++)
+                    edge |= abs(other[c] - rgb[c]) > 32;
+            }
+            on_edges += edge;
+            if (!edge && off > most_inside)
+                most_inside = off;
+        }
+    }
+    free(theirs);
+    say("compared with %s: %ld of %d pixels differ, by at most %d; %ld of them on an edge, the rest by at most %d", ref,
+        differ, WIDTH * HEIGHT, most, on_edges, most_inside);
+    return 0;
+}
+
 /* No window: drawn into memory (OSMESA_BGRA, as a window's). */
-static int headless(const char *file, long frames)
+static int headless(const char *file, const char *ref, long frames)
 {
     uint32_t *picture = calloc((size_t)WIDTH * HEIGHT, 4);
     if (picture == NULL)
@@ -245,8 +321,12 @@ static int headless(const char *file, long frames)
     long long first = now_us();
     if (glGetError() != GL_NO_ERROR)
         return fail("glGetError says an error");
+    /* Who drew it (K229): softpipe, or virgl on the host's GPU. */
+    say("headless renderer: %s", (const char *)glGetString(GL_RENDERER));
     say("headless %dx%d: first frame hash %016llx", WIDTH, HEIGHT,
         (unsigned long long)picture_hash(picture, WIDTH, HEIGHT, WIDTH));
+    if (ref != NULL && compare(picture, ref) != 0)
+        return 1;
     if (file != NULL) {
         FILE *out = fopen(file, "wb");
         if (out == NULL)
@@ -418,7 +498,7 @@ int main(int argc, char **argv)
     int still = 0, bad = 0, tick = 0;
     long frames = 0;
     unsigned width = WIDTH, height = HEIGHT;
-    const char *file = NULL;
+    const char *file = NULL, *ref = NULL;
     int window = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--still") == 0)
@@ -427,6 +507,8 @@ int main(int argc, char **argv)
             tick = 1;
         else if (strcmp(argv[i], "--headless") == 0)
             window = 0;
+        else if (strcmp(argv[i], "--compare") == 0 && i + 1 < argc)
+            ref = argv[++i];
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             frames = strtol(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc && sscanf(argv[i + 1], "%ux%u", &width, &height) == 2)
@@ -440,11 +522,11 @@ int main(int argc, char **argv)
     }
     if (bad || frames < 0 || width == 0 || height == 0) {
         fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH] [--tick]\n"
-                        "       glspin --headless [--frames N] [FILE.ppm]\n");
+                        "       glspin --headless [--frames N] [--compare REF.ppm] [FILE.ppm]\n");
         return 2;
     }
     if (!window)
-        return headless(file, frames);
+        return headless(file, ref, frames);
 #ifdef __TAAJ__
     return windowed(width, height, still, frames, tick);
 #else

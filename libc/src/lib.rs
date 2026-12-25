@@ -144,6 +144,8 @@ pub mod fsquery;
 pub mod xattr;
 /// taaj/window.h: windows for C programs (c-window-1).
 pub mod window;
+/// taaj/gpu3d.h: a program's own 3D context on the GPU (K229, k229-virgl-1).
+pub mod gpu3d;
 /// taaj/tls.h's two calls that need the machine: the trust's loading
 /// from a directory, and a client with the clock's time and the
 /// kernel's random bytes (k235-web-1; the rest are the tls crate's).
