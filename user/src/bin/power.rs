@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -2268,7 +2268,27 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
     let mut said: alloc::vec::Vec<acpi_pstate::PStates> = alloc::vec::Vec::new();
     let mut tables: alloc::vec::Vec<Result<(alloc::vec::Vec<u8>, u64), alloc::string::String>> = alloc::vec::Vec::new();
     let mut software = false;
+    let mut dependencies: alloc::vec::Vec<(alloc::string::String, acpi_pstate::Dependency)> = alloc::vec::Vec::new();
+    let mut cppc_said: alloc::vec::Vec<acpi_cppc::Cppc> = alloc::vec::Vec::new();
+    let mut cppc_with = 0;
     for path in &cpus {
+        // CPPC (m7-power-1, K157): a processor's `_CPC`, read and said
+        // (AArch64's P-states; x86's HWP machines give it too). Nothing
+        // handed to the kernel: acpi_cppc's note.
+        match acpi_cppc::read(&mut f.aml, path, &mut f.machine) {
+            Some(Ok(c)) => {
+                cppc_with += 1;
+                if !cppc_said.contains(&c) {
+                    println!("[power] CPPC of {path}: {}", acpi_cppc::describe(&c));
+                    cppc_said.push(c);
+                }
+            }
+            Some(Err(why)) => {
+                cppc_with += 1;
+                println!("[power] CPPC of {path}: could not be read ({why})");
+            }
+            None => {}
+        }
         match acpi_pstate::read(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
                 if !said.contains(&states) {
@@ -2277,12 +2297,12 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
                 }
                 tables.push(acpi_pstate::kernel_table(&states));
                 // pss-2: a domain coordinated by software (SW_ALL,
-                // SW_ANY) needs one request for all its CPUs - a later
-                // step; a `_PSD` that cannot be read is treated so too.
+                // SW_ANY) needs one request for all its CPUs - since
+                // m7-power-1 the kernel's SHARED speed; a `_PSD` that
+                // cannot be read is treated so too.
                 match acpi_pstate::read_psd(&mut f.aml, path, &mut f.machine) {
                     None => {}
-                    Some(Ok(d)) if d.per_cpu() => {}
-                    Some(Ok(_)) => software = true,
+                    Some(Ok(d)) => dependencies.push((path.clone(), d)),
                     Some(Err(why)) => {
                         println!("[power] P-states of {path}: {why}");
                         software = true;
@@ -2293,9 +2313,23 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
             None => without += 1,
         }
     }
+    if cppc_with > 0 && cppc_with < cpus.len() {
+        println!("[power] CPPC: {} of {} processors have no _CPC", cpus.len() - cppc_with, cpus.len());
+    }
     if without > 0 {
         println!("[power] P-states: {without} of {} processors have no _PSS", cpus.len());
     }
+    // The domains (m7-power-1): each coordinated by software said, and
+    // what the processors' `_PSD`s disagree on - a domain in doubt is
+    // software's.
+    let (domains, odd) = acpi_pstate::domains(&dependencies);
+    for line in &odd {
+        println!("[power] P-states: _PSD {line} - taken as coordinated by software");
+    }
+    for d in domains.iter().filter(|d| d.software()) {
+        println!("[power] P-states: {} - coordinated by software", acpi_pstate::describe_domain(d));
+    }
+    software |= !odd.is_empty() || domains.iter().any(acpi_pstate::Domain::software);
     // pss-2: handed to the kernel - one table for every CPU, the same
     // in every processor's `_PSS`, coordinated by the hardware.
     let Some(first) = tables.first() else { return };
@@ -2310,13 +2344,15 @@ fn say_pstates(f: &mut Firmware, system: Option<Handle>) {
         println!("[power] P-states: the processors' _PSS differ - none handed to the kernel (one table per CPU is a later step)");
         return;
     }
-    if software {
-        println!("[power] P-states: software-coordinated domains (_PSD) - a later step; not handed over");
-        return;
-    }
     let Some(system) = system else { return };
-    match taaj::perf_states(system, table, *limit) {
+    // Software-coordinated domains (m7-power-1): one speed for every
+    // CPU, the fastest any wants (abi::perf::SHARED) - right for any
+    // grouping; per-domain speeds need the processors matched to the
+    // kernel's CPUs, a later step.
+    let domain = if software { abi::perf::SHARED } else { abi::perf::ALL_CPUS };
+    match taaj::perf_states_for(system, domain, table, *limit) {
         Ok(n) if n & abi::perf::HWP != 0 => println!("[power] P-states: the CPU chooses its own speed (HWP) - _PSS not used; _PPC made its maximum (ratio {})", n & 0xFF),
+        Ok(n) if software => println!("[power] P-states: the kernel took {n} states, one speed for every CPU (software-coordinated domains), the fastest allowed {limit}"),
         Ok(n) => println!("[power] P-states: the kernel took {n} states for every CPU, the fastest allowed {limit}"),
         Err(taaj::Error::NotFound) => println!("[power] P-states: not handed over - the kernel cannot set this CPU's speed (not Intel's EIST, or a virtual machine)"),
         Err(taaj::Error::AccessDenied) => println!("[power] P-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
@@ -2357,9 +2393,9 @@ fn say_tstates(f: &mut Firmware, why: Option<&str>) {
 /// What `say_tstates` says, as lines; the speed cap `_TPC` asks for
 /// (energy-cap-1) - the lowest of the processors', 100 none; and the
 /// table for the kernel (tstates-apply-1): one for every CPU, so only
-/// where every processor with a `_TSS` has the same one, read whole,
-/// coordinated by the hardware (a software `_TSD` domain needs one
-/// request per domain - a later step, as `_PSD`'s).
+/// where every processor with a `_TSS` has the same one, read whole. A
+/// software `_TSD` domain needs one request for its CPUs: the kernel's
+/// one state for every CPU is that (m7-power-1), so it is only said.
 fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelTable>) {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
@@ -2369,7 +2405,6 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
     let mut said: alloc::vec::Vec<acpi_pstate::TStates> = alloc::vec::Vec::new();
     let mut tables: alloc::vec::Vec<KernelTable> = alloc::vec::Vec::new();
     let mut unread = false;
-    let mut software = false;
     for path in &cpus {
         match acpi_pstate::read_tstates(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) => {
@@ -2384,11 +2419,9 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
                     None => {}
                     Some(Ok(d)) if d.per_cpu() => {}
                     Some(Ok(d)) => {
-                        software = true;
-                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software)", d.domain, d.processors);
+                        let _ = writeln!(out, "[power] T-states of {path}: throttled with its domain {} ({} processors, coordinated by software) - the kernel's one state for every CPU keeps it together", d.domain, d.processors);
                     }
                     Some(Err(why)) => {
-                        software = true;
                         let _ = writeln!(out, "[power] T-states of {path}: {why}");
                     }
                 }
@@ -2404,21 +2437,21 @@ fn tstates_text(f: &mut Firmware) -> (alloc::string::String, u64, Option<KernelT
     if with > 0 && with < cpus.len() {
         let _ = writeln!(out, "[power] T-states: {} of {} processors have no _TSS", cpus.len() - with, cpus.len());
     }
-    (out, cap, kernel_tstates(&tables, unread, software))
+    (out, cap, kernel_tstates(&tables, unread))
 }
 
 /// The one table for every CPU (tstates-apply-1), from the processors'
 /// own: None without any `_TSS`; why not, where one could not be read,
-/// two differ, a domain is coordinated by software, or the first is
-/// not the kernel's to write.
-fn kernel_tstates(tables: &[KernelTable], unread: bool, software: bool) -> Option<KernelTable> {
+/// two differ, or the first is not the kernel's to write. A domain
+/// coordinated by software (`_TSD`) is no reason (m7-power-1): the
+/// kernel's T-state is one for every CPU (kernel64::throttle), so every
+/// domain is kept together.
+fn kernel_tstates(tables: &[KernelTable], unread: bool) -> Option<KernelTable> {
     let first = tables.first()?;
     Some(if unread {
         Err(alloc::string::String::from("a processor's T-states could not be read"))
     } else if tables.iter().any(|t| t != first) {
         Err(alloc::string::String::from("the processors' _TSS differ (one table per CPU is a later step)"))
-    } else if software {
-        Err(alloc::string::String::from("software-coordinated domains (_TSD) - a later step"))
     } else {
         first.clone()
     })

@@ -33,6 +33,7 @@ pub mod igd_opregion;
 pub mod acpi_battery;
 pub mod acpi_cstate;
 pub mod acpi_pstate;
+pub mod acpi_cppc;
 pub mod acpi_notify;
 pub mod idle_stats;
 pub mod acpi_ec;

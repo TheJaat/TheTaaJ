@@ -85,3 +85,9 @@ constants (`_TC1` 4, `_TC2` 3, `_TSP` 20), and a lid whose third `_LID`
 warms the zone to 62 °C and does `Notify (\_TZ.TZ00, 0x80)`:
 
     python3 tools/fake-ssdt.py devices/testdata/ssdt-thermal-notify.aml --tmp 50 --crt 100 --psv 60 --tz-notify 3,62
+
+For `acpi_cppc` (m7-power-1, K157): the processor `\_SB.CPX0` with a
+revision 3 `_CPC` - performance 40/30/12/8, its controls the CPU's MSRs,
+800 and 3000 MHz its lowest and nominal frequencies:
+
+    python3 tools/fake-ssdt.py devices/testdata/ssdt-cppc.aml --cpc 1

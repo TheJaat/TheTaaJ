@@ -49,12 +49,50 @@ and then 82, 76, 70 ... every `_TSP` (2 s) while the zone stays 2 K over `_PSV`,
 - devices: `cargo test acpi_thermal`: 12 passed.
 - Hand mutants: the zone's Notify value 0x80 dropped from `acpi_notify::sort`'s zone kinds - the new test fails; `_TZP 600` polled at the 2 s default - fails. Both restored.
 
+## K157: CPPC, _PSD/_TSD domains, one shared speed
+
+### Why
+
+K157's row left: per-domain coordination (`_PSD` for P-states, `_TSD` for T-states), CPPC (`_CPC`, the firmware's description of performance levels that AArch64 laptops and newer PCs give instead of, or beside, `_PSS`), and `top`'s C-state column. The column is done (top-idle-1, entry 1241: `idle: C1 N entries; C2 ...`); nothing more here.
+
+power refused a P-state table whose `_PSD` says SW_ALL/SW_ANY (the firmware asks the OS to keep a domain's CPUs together) and the T-state table on any software `_TSD`; the kernel's governor chose a speed per CPU, which is wrong for a software-coordinated domain - Linux's acpi-cpufreq then writes one speed for every CPU of the domain, the fastest any of them needs.
+
+### What changed
+
+- **devices::acpi_cppc (new):** `_CPC` revisions 2 (21 entries) and 3 (23) parsed - each entry an Integer, a Register (a Generic Register buffer: space, width, offset, address; FFH for the CPU's own MSRs) or absent (a null register); count and revision checked, a short or odd package refused with why. `mhz` maps a performance level to MHz as Linux's `cppc_perf_to_khz` (through lowest/nominal frequency, linear between); `levels` lists highest, nominal, lowest nonlinear, lowest; `describe` is the log line; `read` runs `_CPC` through the interpreter. Host tests on the bits and on devices/testdata/ssdt-cppc.aml (`fake-ssdt.py --cpc 1`: revision 3, levels 40/30/12/8, the desired/minimum/maximum registers in FFH MSRs 0x774-0x777, autonomous selection on, 800/3000 MHz).
+- **devices::acpi_pstate `domains`:** processors grouped by `_PSD` domain; a domain's coordination named (SW_ALL 0xFC, SW_ANY 0xFD, HW_ALL 0xFE); its stated processor count checked against the processors that name it (`domain 0: 2 processors by its count, 1 name it`); `describe_domain`.
+- **power:** reads each processor's `_CPC` and says it (`[power] CPPC of \_SB_.CPX0: performance 8-40 (nominal 30, lowest nonlinear 12), 800-4000 MHz (nominal 3000 MHz); desired, minimum and maximum through the CPU's MSRs; autonomous selection on`), and how many processors have none. `_PSD` domains are said; a software domain no longer refuses the table - it is handed over with `abi::perf::SHARED` (`perf_states_for`). T-states: a software `_TSD` is accepted - the kernel's T-state is already one machine-wide state written by every CPU, which keeps any domain together (said so).
+- **TheKernel:** `abi::perf::SHARED` (`u64::MAX - 1`) for PERF_STATES' domain; ipc.rs takes ALL_CPUS or SHARED and sets the governor's shared mode; governor.rs keeps each CPU's wanted state and, shared, applies the fastest any CPU wants (`fastest_wanted`; wanted states reset on a new table); host test `a_shared_speed_is_the_fastest_any_cpu_wants`.
+- **thermal-test.sh boot 3:** the processor SSDT now also has `--cpc 1 --psd 1`; the boot requires the CPPC line, the count of processors without `_CPC`, the `_PSD` count disagreement, and the domain line.
+
+### Seen in the boot (boot 3)
+
+```text
+[power] CPPC of \_SB_.CPX0: performance 8-40 (nominal 30, lowest nonlinear 12), 800-4000 MHz (nominal 3000 MHz); desired, minimum and maximum through the CPU's MSRs; autonomous selection on
+[power] CPPC: 4 of 5 processors have no _CPC
+[power] P-states: _PSD domain 0: 2 processors by its count, 1 name it - taken as coordinated by software
+[power] P-states: domain 0: SW_ALL, 1 processor (\_SB_.CPX0) - coordinated by software
+[power] P-states: not handed over - the kernel cannot set this CPU's speed (not Intel's EIST, or a virtual machine)
+```
+
+### K157 tests
+
+- `make thermal64-test` passed (boot 3's four new lines).
+- Host: devices `acpi_cppc` 4, `acpi_pstate` 10; kernel64 `perf::governor` 11 (`cargo test --lib --target x86_64-unknown-linux-gnu`).
+- Hand mutants (each alone, restored): 10. Killed: `fastest_wanted`'s min made max; its version filter dropped; the shared flag ignored; `domains` grouping by coordination instead of domain; the count check made `declared == 0`; revision 3's 23 entries made 21; `mhz`'s offset from the lowest level dropped. Two survived at first and were killed by tests added: the wanted state not reset on a new table (the shared test now has the other CPU take the new table too) and `levels` without its de-duplication (a scale whose highest is its nominal). One equivalent: `mhz`'s `perf <= nominal` made `<` (both formulas give the nominal frequency there).
+
+### K157 left
+
+- Writing CPPC's desired performance (the kernel sets P-states through `_PSS` only; CPPC's registers are said, not driven) - with autonomous selection the CPU chooses anyway (HWP on Intel, which the kernel uses).
+- Per-CPU tables (processors with differing `_PSS`), `_CSD` (C-state domains), HW_ALL handled as the hardware's (nothing to do).
+- Real hardware: an AMD or Arm laptop with `_CPC` - `[power] CPPC of ...` lines; a PC with SW_ALL `_PSD` - `the kernel took N states, one speed for every CPU (software-coordinated domains)`.
+
 ## Bugs
 
-None yet.
+None found.
 
 ## Testing note
 
-- `make thermal64-test` (boot 10 is new: a zone that notifies, its passive formula capping the CPU at 94 %).
-- Host: `cd devices && cargo test acpi_thermal`.
-- By hand (real hardware, K17/K243): on a laptop whose firmware notifies its zones (most do, through the EC), `[power] thermal: <zone>: the firmware notifies it` appears when the machine warms under load, and a zone with `_TZP` is read at its own period (said once after its first line).
+- `make thermal64-test` (boot 10 new: a zone that notifies; boot 3 also: CPPC, `_PSD`).
+- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor).
+- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157).

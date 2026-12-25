@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1] [--tz-notify N,C]
+"""fake-ssdt.py OUT [--tmp C] [--crt C] [--hot C] [--psv C] [--ac0 C] [--battery STATE,REMAINING,FULL,RATE] [--drain MWH,FLOOR] [--ac 0|1] [--ec 1] [--lid-closes-after N] [--cst 1] [--pss 1] [--tss 1] [--pts 1] [--touchpad 1] [--backlight 1] [--tz-notify N,C] [--cpc 1] [--psd 1]
 
 An SSDT for tests (K243 thermal-1, K17/K246 battery-1): QEMU has no
 thermal zones, no battery and no AC adapter, so the tests give it some
@@ -52,6 +52,15 @@ chooses them by making the table:
               0x18, 0x14: bit 4 and the duty cycle in eighths; 4000,
               3000, 2000 and 1000 mW, 5 us), and _TPC a method returning
               1 (at most 75 %).
+  \\_SB.CPX0   with --cpc 1 (m7-power-1, K157) too: _CPC revision 3 -
+              performance 40 highest, 30 nominal, 12 lowest nonlinear,
+              8 lowest; desired, minimum and maximum the CPU's MSRs
+              (IA32_HWP_REQUEST 0x774, as Intel's tables say them),
+              the counters APERF/MPERF, autonomous selection 1, and
+              800 and 3000 MHz the lowest and nominal frequencies.
+  \\_SB.CPX0   with --psd 1 (m7-power-1, K157) and --pss 1: _PSD -
+              domain 0, SW_ALL, 2 processors (only CPX0 names it: a
+              count that disagrees, as firmware gets wrong).
   \\_SB.PCI0.I2C1  with --touchpad 1 (i2c-hid-1, K220): an I2C
               controller on PCI (_ADR 0x00150001: 00:15.1, as Intel's
               first Serial IO I2C is), its counts in FMCN and SSCN, and
@@ -274,6 +283,16 @@ def pct():
     return package([buffer(generic_register(fixed, 0, 0, 0, 0)), buffer(generic_register(fixed, 0, 0, 0, 0))])
 
 
+def cpc():
+    # m7-power-1 (K157): _CPC revision 3, 23 entries (ACPI 6.5, 8.4.6.1).
+    ffh = lambda msr: buffer(generic_register(0x7F, 64, 0, 4, msr))
+    none = lambda: buffer(generic_register(0, 0, 0, 0, 0))
+    i = integer
+    return package([i(23), i(3), i(40), i(30), i(12), i(8),
+                    ffh(0x771), ffh(0x774), ffh(0x774), ffh(0x774), none(), none(), i(0),
+                    ffh(0xE7), ffh(0xE8), ffh(0x777), none(), i(1), none(), ffh(0x774), i(30), i(800), i(3000)])
+
+
 def if_(predicate, body):
     return b"\xA0" + pkg_length(len(predicate) + len(body)) + predicate + body
 
@@ -339,7 +358,7 @@ def touchpads():
     return scope("\\_SB.PCI0", device("I2C1", controller))
 
 
-def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None, tz_notify=None):
+def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=None, ec=None, lid_closes_after=None, device_power=None, cst=None, pss=None, tss=None, pts=None, drain=None, touchpad=None, backlight=None, tz_notify=None, cpc_=None, psd=None):
     sb = b""
     if backlight:
         # Device (GFX0) { Name (_ADR, 0x00020000)  Device (LCD0) {
@@ -350,7 +369,7 @@ def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=Non
         lcd = (name("_ADR", integer(0x400)) + name("BLVL", integer(70)) + name("_BCL", bcl)
                + method("_BCM", 1, store(ARG0, "BLVL")) + method("_BQC", 0, ret(namestring("BLVL"))))
         sb += device("GFX0", name("_ADR", integer(0x00020000)) + device("LCD0", lcd))
-    if cst or pss or tss:
+    if cst or pss or tss or cpc_:
         cpu = name("_HID", string("ACPI0007")) + name("_UID", integer(0))
         if cst:
             cpu += name("_CST", cst_states())
@@ -364,10 +383,15 @@ def build(tmp=None, crt=None, hot=None, psv=None, ac0=None, battery=None, ac=Non
             # processor's _PPC (0x80) or _CST (0x81) changed; the host
             # test runs it.
             cpu += method("NTFY", 1, b"\x86" + namestring("\\_SB.CPX0") + ARG0)
+            if psd:
+                # m7-power-1: Package { Package { 5, 0, domain 0, SW_ALL, 2 } }
+                cpu += name("_PSD", package([package([integer(5), integer(0), integer(0), integer(0xFC), integer(2)])]))
         if tss:
             # tstates-apply-1: _PTC (the MSRs, as _PCT), _TSS, and _TPC
             # a method saying 1 - the full clock not allowed.
             cpu += name("_PTC", pct()) + name("_TSS", tss_states()) + method("_TPC", 0, ret(integer(1)))
+        if cpc_:
+            cpu += name("_CPC", cpc())
         sb += device("CPX0", cpu)
     if device_power:
         # devpower-2: a PCI function's ACPI companion (_ADR 5.0) with
@@ -509,6 +533,10 @@ def main(argv):
             kw["pss"] = int(v)
         elif k == "--tss":
             kw["tss"] = int(v)
+        elif k == "--psd":
+            kw["psd"] = int(v)
+        elif k == "--cpc":
+            kw["cpc_"] = int(v)
         elif k == "--touchpad":
             kw["touchpad"] = int(v)
         elif k == "--pts":
