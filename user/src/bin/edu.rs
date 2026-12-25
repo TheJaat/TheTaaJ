@@ -18,7 +18,9 @@
 //!      the DMA memory; and the device writing into the page, which this
 //!      program then reads;
 //!   3. the mapping closed: the device writing there again - refused by
-//!      the IOMMU (the kernel says so on the log), the page untouched.
+//!      the IOMMU (the kernel says so on the log), the page untouched;
+//!   4. a measurement, not a check (k221-rest-1): a mapping and its
+//!      close against a copy, for a frame's size and for 64 KiB.
 //!
 //! Then it waits for ever: a test driver has nothing to serve, and init
 //! must not take its end for a crash to restart.
@@ -138,7 +140,73 @@ fn checks(edu: &Edu, info: &PciDeviceInfo, dma: *mut u8, device: Handle) -> Resu
         return Err("the device wrote a page no longer mapped for it");
     }
     println!("[edu] after the mapping closed, the device's write did not land");
+
+    // 4. What a mapping costs against a copy (k221-rest-1), said for the
+    // journal's choice: drivers that move small pieces (network frames,
+    // sound) copy them through their own DMA memory rather than map the
+    // client's memory for each one.
+    measure(device);
     Ok(())
+}
+
+/// Rounds of each, timed together: the mean is said.
+const ROUNDS: u64 = 64;
+
+/// Times DMA_MAP and its close - the mapping made, the unit's cached
+/// translations flushed as it goes - for a 4 KiB and a 64 KiB memory
+/// object, against copying a full Ethernet frame (1514 bytes) and 64 KiB
+/// between two buffers of the program's (a driver's copy goes into its
+/// DMA memory, which on the PC is ordinary cached memory: the same cost;
+/// edu's own is one page). Said on the log; nothing is checked: the
+/// numbers are the machine's (under QEMU, every flush is a trap to it).
+fn measure(device: Handle) {
+    const FRAME: usize = 1514;
+    const BIG: usize = 64 * 1024;
+    let mut mean = [0u64; 4];
+    for (n, pages) in [1u64, 16].into_iter().enumerate() {
+        // Written first, as step 2's page is: a client's memory has its
+        // frames when it is lent.
+        let Ok(memory) = taaj::memory_create(pages * 4096) else { return };
+        let Ok(mine) = taaj::memory_map(memory, true) else { return };
+        // SAFETY: the mapping just made, `pages` pages long.
+        unsafe { mine.write_bytes(0x5A, (pages * 4096) as usize) };
+        let start = taaj::monotonic_ns();
+        for _ in 0..ROUNDS {
+            match taaj::device::dma_map(device, memory, 32) {
+                Ok((mapping, _)) => {
+                    let _ = taaj::close(mapping);
+                }
+                Err(error) => {
+                    println!("[edu] not measured: dma_map refused {pages} page(s): {error:?}");
+                    return;
+                }
+            }
+        }
+        mean[n] = (taaj::monotonic_ns() - start) / ROUNDS;
+        let _ = taaj::close(memory);
+    }
+    // Both written first, so that their frames are there (as a client's
+    // message or ring, and a driver's DMA memory, would be).
+    let (Ok(source), Ok(target)) = (taaj::memory_create(BIG as u64), taaj::memory_create(BIG as u64)) else { return };
+    let (Ok(from), Ok(to)) = (taaj::memory_map(source, true), taaj::memory_map(target, true)) else { return };
+    // SAFETY: the two BIG-byte mappings just made, each this program's
+    // only view of its memory.
+    let (from, to) = unsafe { (core::slice::from_raw_parts_mut(from, BIG), core::slice::from_raw_parts_mut(to, BIG)) };
+    to.fill(0);
+    from.fill(0xA5);
+    for (n, length) in [FRAME, BIG].into_iter().enumerate() {
+        let start = taaj::monotonic_ns();
+        for round in 0..ROUNDS {
+            from[0] = round as u8;
+            to[..length].copy_from_slice(core::hint::black_box(&from[..length]));
+            core::hint::black_box(&to[..length]);
+        }
+        mean[2 + n] = (taaj::monotonic_ns() - start) / ROUNDS;
+    }
+    println!(
+        "[edu] measured (mean of {ROUNDS}): DMA_MAP and its close {} ns for 4 KiB, {} ns for 64 KiB; a copy {} ns for {FRAME} bytes, {} ns for 64 KiB",
+        mean[0], mean[1], mean[2], mean[3]
+    );
 }
 
 fn main() -> i64 {
