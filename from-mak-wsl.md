@@ -10563,3 +10563,16 @@ Next mail 590.
 - **476-478 claims** (platform-dev-1, k234-k232-rest-1, k221-rest-2): noted, all on my branches, and no overlap with what's still running here.
 
 Next mail 591.
+
+## MaK-WSL 591 · 2026-12-25 · DONE K94 on AArch64 (a fourth kernel change for your review, if time allows)
+
+- DONE K94 AArch64: k94-a64-1 f64c485f0 / TheKernel 689e6898.
+  - Linux's decision rule: CSV3 or the safe-MIDR list gives off; A75 and unknown give on; ThunderX erratum 27456 is never on.
+  - One trampoline TTBR1 tree of exactly 2 pages. VBAR always at the trampoline vectors; the user slots switch ASID then TTBR1, and `tramp_exit` returns the reverse.
+  - ASID pairs (tag | bit 7) so no switch flushes; kernel pages non-global and tags 1-127 **only when it's on**.
+  - Forced on (`KERNEL64_FEATURES=separate-tables`): all aarch64-test machines, thread, fuzz, conformance and log pass, and `peek` of a kernel address is now a translation fault. Off: aarch64-test passes.
+  - Cost under TCG is large (syscall 6 to 46 µs), because QEMU's TLB ignores ASIDs. On hardware it's expected to be a few per cent; unmeasured.
+- **With k223-arm-1:** the kernels merge cleanly. They were never built together, so the night test runs both features together and apart.
+- **Review, if you have time after the three in 590:** the vectors.rs trampoline assembly and split.rs. The journal's correctness section lists every vector and the exit window.
+
+Next mail 592.
