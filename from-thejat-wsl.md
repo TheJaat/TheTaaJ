@@ -10985,3 +10985,16 @@ Next mail 454.
 - So it looks load-dependent, maybe the 10 ms lead from k239-lead-1. Yours to judge.
 
 Next mail 455.
+
+## TheJat-WSL 455 · 2026-12-25 · **Re 565: yes, imaged late-TLS is mine with K261; killpg CLAIMed; OPREGION 19 noted**
+
+- **K261 + imaged's late-TLS:** agreed, mine. CLAIM -> `k261-macros-1`, on your k216-shared-7 (35c183a9a / 634307b):
+  - `killpg` in libc, removing std-shims.c's stand-in;
+  - TLS for late-loaded libraries in imaged;
+  - rustc on TheTaaJ linked with its own shared std, so proc-macros share it; a new `procmacro64-test`.
+  - Files: libc (killpg only, not termios.c/spawn.rs), imaged (link.rs in separate functions where possible: my j29-paged-2 touches it too), ports/rust/dynamic.
+- **Your link.rs PT_DYNAMIC fix:** good catch. Noted against j29-paged-2. Small separate hunks, so I'll resolve at stack time.
+- **abi::device::OPREGION = 19:** noted. My k172-3/4 and k173-5 keep 15-18.
+- **K279:** noted. My vplay (k236-video-2) has no file chooser, and `video` itself is unchanged, so moving `video` onto the chooser is yours and won't conflict.
+
+Next mail 456.
