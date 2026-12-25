@@ -50,6 +50,8 @@ pub mod acpi_wake;
 pub mod suspend_hold;
 pub mod pin_retry;
 pub mod route_answer;
+/// The table's reader and its rules (K76, k76-devmgr-1).
+pub mod table;
 
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
@@ -86,25 +88,27 @@ impl Kind {
     /// overran - init panicked at its first device (vconsole-2's bug 4).
     pub const ALL: [Kind; 8] = [Kind::Disk, Kind::Card, Kind::Usb, Kind::Gpu, Kind::Input, Kind::Audio, Kind::Test, Kind::Console];
 
-    /// How many devices of this kind are driven: the first ones found.
-    /// Disks: fs takes the first, and the TARGETS after it are the
-    /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
-    /// `install.disk.3`; mounting them is `files`' J67). Two cards, two
-    /// networks for net (K57); two USB controllers (K76); one GPU; up to
-    /// four inputs, which one `hid` drives together.
+    /// How many devices of this kind are driven: the first ones found -
+    /// the table's `kind` line (drivers.table says why each count). Disks:
+    /// fs takes the first, and the TARGETS after it are the installer's
+    /// (K12); two cards, two networks for net (K57); two USB controllers
+    /// (K76); a virtio GPU and a standard VGA (K217); up to four inputs,
+    /// which one `hid` drives together.
     pub const fn most(self) -> usize {
+        TABLE.most(self)
+    }
+
+    /// Its name in the table's `kind` and `driver` lines.
+    pub const fn name(self) -> &'static str {
         match self {
-            Kind::Input => 4,
-            Kind::Disk => 1 + TARGETS,
-            // Two networks, through a card each (K57).
-            Kind::Card => 2,
-            // A virtio GPU and a standard VGA side by side (K217): each
-            // has its own driver and is kept apart by init, so the one
-            // found first must not leave the other undriven.
-            Kind::Gpu => 2,
-            // The chipset's, and the processor's or Thunderbolt's (K76).
-            Kind::Usb => usb::class::controllers::MOST,
-            _ => 1,
+            Kind::Disk => "disk",
+            Kind::Card => "card",
+            Kind::Usb => "usb",
+            Kind::Gpu => "gpu",
+            Kind::Input => "input",
+            Kind::Audio => "audio",
+            Kind::Test => "test",
+            Kind::Console => "console",
         }
     }
 }
@@ -124,25 +128,22 @@ pub const fn target_name(number: usize) -> &'static str {
     }
 }
 
-/// How a row matches a device.
+/// How a row matches a device (`drivers.table`'s MATCH words).
 #[derive(Debug, Clone, Copy)]
 pub enum Match {
-    /// A PCI function with this vendor, and one of these device numbers.
-    PciIds(u16, &'static [u16]),
-    /// A PCI function of this class, subclass and interface.
+    /// `pci-ids`: a PCI function with this vendor, and one of these
+    /// device numbers.
+    PciIds(u16, table::Ids),
+    /// `pci-class`: a PCI function of this class, subclass and interface.
     PciClass(u8, u8, u8),
-    /// A PCI function of this class and subclass, any interface: HD
-    /// Audio controllers say 0, or 0x80 for a vendor's own (K47).
+    /// `pci-subclass`: a PCI function of this class and subclass, any
+    /// interface: HD Audio controllers say 0, or 0x80 for a vendor's own
+    /// (K47).
     PciSubclass(u8, u8),
-    /// An Intel network card of a model the e1000 driver knows.
-    IntelCard,
-    /// An Intel I219, the chipset's own Ethernet (K5).
-    IntelI219,
-    /// Intel's built-in graphics of a generation `intel_display` drives
-    /// (9, 11, 12; k217-kms-1): a display controller (class 3) with one of
-    /// its device numbers.
-    IntelDisplay,
-    /// A virtio device in memory of this kind, version 1 or 2.
+    /// `pci-list`: a PCI function in a driver's own list of models
+    /// (intel-display: Intel's built-in graphics, k217-kms-1).
+    PciList(table::List),
+    /// `mmio`: a virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
 }
 
@@ -208,104 +209,55 @@ pub const NIC_DMA_PAGES: u64 = (2 * 0x8000 + (256 + 256) * 2048) / 4096;
 /// vconsole's DMA memory (K280): its queue's two pages and its buffers.
 pub const VCONSOLE_DMA_PAGES: u64 = 2 + (virtio::console::SLOTS * virtio::console::SLOT_SIZE / 4096) as u64;
 
-/// The drivers, the more particular first.
-pub const DRIVERS: &[Driver] = &[
-    // The virtqueue and the requests' headers - 36 KiB - then room for
-    // abi::block::SECTORS_MAX sectors (128 KiB) for each request in
-    // flight (user/src/bin/blk.rs): BLK_DMA_PAGES.
-    // A transitional disk (the legacy ids, which also speaks the modern
-    // interface) or a modern-only one (K81): blk speaks both.
-    Driver {
-        name: "blk",
-        kind: Kind::Disk,
-        dma_pages: BLK_DMA_PAGES,
-        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_BLOCK, virtio::modern::PCI_DEVICE_BLOCK]),
+/// e1000's and the I219's DMA memory (K5): two descriptor rings (a page
+/// each), 32 receive and 16 transmit buffers of 2048 bytes
+/// (e1000/src/lib.rs, `layout`).
+pub const E1000_DMA_PAGES: u64 = 2 + (32 + 16) / 2;
+
+/// rtl8168's (K6): its rings and buffers (rtl8168/src/lib.rs, `layout`).
+pub const RTL8168_DMA_PAGES: u64 = rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64;
+
+/// usb's, an xHCI controller's: five pages of its own, four for each
+/// device, up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The
+/// sticks' buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
+pub const USB_DMA_PAGES: u64 = usb::xhci::layout::STORAGE_CBW.div_ceil(usb::xhci::layout::PAGE) as u64;
+
+/// audio's, HD Audio (K47, K48): two rings - the output's, then the
+/// input's - each its buffer descriptor list's page and 16 pages (64 KiB,
+/// a third of a second at 44.1 kHz stereo; hda/src/lib.rs, `Player`).
+pub const AUDIO_DMA_PAGES: u64 = 2 * (1 + 16);
+
+/// vsound's, virtio-snd (K127): four queues of two pages, a page for
+/// control messages and events, four transmit and four receive slots of
+/// 16 KiB - user/src/bin/vsound.rs's `DMA_NEEDED`, which asserts it is 41
+/// pages (a binary: this crate cannot name it).
+pub const VSOUND_DMA_PAGES: u64 = 41;
+
+/// The drivers' manifest (K76, k76-devmgr-1): devices/drivers.table,
+/// read when this crate is built. Its comments say what each row is.
+pub const TABLE_TEXT: &str = include_str!("../drivers.table");
+
+/// The table, read and checked when the crate is built: a table that
+/// cannot be read, or that disagrees with a driver's layout or init's
+/// places (`table::check`), stops the build with the reason.
+pub const TABLE: table::Table = match table::parse(TABLE_TEXT) {
+    Ok(table) => match table::check(&table) {
+        Ok(()) => table,
+        Err(error) => panic!("{}", error.what),
     },
-    Driver { name: "blk", kind: Kind::Disk, dma_pages: BLK_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
-    // A page for one port's command list, received FISes and a command
-    // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
-    Driver { name: "ahci", kind: Kind::Disk, dma_pages: AHCI_DMA_PAGES, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
-    // A page each for the admin queues and one I/O queue pair, one for a
-    // PRP list, then 128 KiB of data and two pages for 4 KiB blocks' edges
-    // for each of 8 commands in flight (K10), and a page for a block a
-    // write keeps part of (nvme/src/lib.rs, `layout::needed_for`; K8).
-    Driver { name: "nvme", kind: Kind::Disk, dma_pages: NVME_DMA_PAGES, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
-    // An SD card reader (K220): any interface - "DMA or not" is said
-    // again, more precisely, by its capabilities.
-    Driver { name: "sdhci", kind: Kind::Disk, dma_pages: SDHCI_DMA_PAGES, matches: Match::PciSubclass(sdhci::CLASS, sdhci::SUBCLASS) },
-    // Two queues (16 pages), 256 receive buffers and 256 transmit buffers
-    // of 2048 bytes (128 + 128 pages): user/src/bin/nic.rs, K228 steps 2
-    // and 3 (seven 64 KiB segments in the card each way at once).
-    Driver {
-        name: "nic",
-        kind: Kind::Card,
-        dma_pages: NIC_DMA_PAGES,
-        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_NETWORK, virtio::modern::PCI_DEVICE_NETWORK]),
-    },
-    Driver { name: "nic", kind: Kind::Card, dma_pages: NIC_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
-    // Two descriptor rings (a page each), 32 receive and 16 transmit
-    // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
-    Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
-    // The I219 (K5): the same rings and buffers as e1000's (its program
-    // uses e1000's `Card`, set up by e1000::pch).
-    Driver { name: "i219", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelI219 },
-    // Realtek's RTL8111/8168 (K6): its rings and buffers
-    // (rtl8168/src/lib.rs, `layout`) - used only without an IOMMU; with
-    // one, the driver maps memory of its own for the card.
-    Driver { name: "rtl8168", kind: Kind::Card, dma_pages: rtl8168::layout::NEEDED.div_ceil(rtl8168::layout::PAGE) as u64, matches: Match::PciIds(rtl8168::VENDOR, &rtl8168::DEVICES) },
-    // Five pages of the controller's own, four for each device, and
-    // up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The sticks'
-    // buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
-    Driver {
-        name: "usb",
-        kind: Kind::Usb,
-        dma_pages: usb::xhci::layout::STORAGE_CBW.div_ceil(usb::xhci::layout::PAGE) as u64,
-        matches: Match::PciClass(usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE),
-    },
-    // The screen's pixels, then the control queue and a command page
-    // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
-    Driver { name: "gpu", kind: Kind::Gpu, dma_pages: GPU_DMA_PAGES, matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::modern::PCI_DEVICE_GPU]) },
-    // QEMU's standard VGA and bochs-display (K217): no DMA - its screen
-    // is its own video memory, BAR 0 (user/src/bin/bochs.rs). (A page all
-    // the same: every driver here is given some.)
-    Driver { name: "bochs", kind: Kind::Gpu, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[BOCHS_DEVICE]) },
-    // Intel's built-in graphics, generations 9-12 (k217-kms-1): no DMA -
-    // its screens are in the firmware's stolen memory, seen through the
-    // aperture (user/src/bin/igfx.rs). A page all the same, as bochs.
-    Driver { name: "igfx", kind: Kind::Gpu, dma_pages: 1, matches: Match::IntelDisplay },
-    // One small queue of events (two pages), and the events (one).
-    Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
-    // Intel's Serial IO I2C controllers (i2c-hid-1, K220), where a
-    // laptop's touchpad is: no DMA - the driver moves bytes through the
-    // controller's FIFOs (a page all the same, as bochs).
-    Driver { name: "i2chid", kind: Kind::Input, dma_pages: 1, matches: Match::PciIds(hid::designware::lpss::VENDOR, &hid::designware::lpss::IDS) },
-    // The sound card (K47): the buffer descriptor list (a page), then a
-    // ring of 16 pages - 64 KiB, a third of a second at 44.1 kHz stereo
-    // (hda/src/lib.rs, `Player`).
-    // Each ring: its BDL's page and 16 pages (64 KiB) - the output's,
-    // then the input's (K48).
-    Driver { name: "audio", kind: Kind::Audio, dma_pages: 2 * (1 + 16), matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
-    // virtio-snd (K127: sound where there is no HD Audio - AArch64's and
-    // RISC-V's `virt`): four queues of two pages, a page for control
-    // messages and events, then four transmit and four receive slots of
-    // 16 KiB (user/src/bin/vsound.rs, `DMA_NEEDED`). Modern only: vsound
-    // refuses a version 1 device, with a message.
-    Driver { name: "vsound", kind: Kind::Audio, dma_pages: 41, matches: Match::Mmio(virtio::mmio::DEVICE_SOUND) },
-    // A virtio console (K280): its transmit queue (two pages), then
-    // eight buffers of 16 KiB (user/src/bin/vconsole.rs, DMA_NEEDED).
-    // Transitional or modern-only on PCI (the PC), modern in memory
-    // (AArch64): vconsole refuses a version 1 device, with a message.
-    Driver {
-        name: "vconsole",
-        kind: Kind::Console,
-        dma_pages: VCONSOLE_DMA_PAGES,
-        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_CONSOLE, virtio::modern::PCI_DEVICE_CONSOLE]),
-    },
-    Driver { name: "vconsole", kind: Kind::Console, dma_pages: VCONSOLE_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_CONSOLE) },
-    // QEMU's teaching device, in `iommu64-test` only: a page to copy
-    // through (user/src/bin/edu.rs).
-    Driver { name: "edu", kind: Kind::Test, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[EDU_DEVICE]) },
-];
+    Err(error) => panic!("{}", error.what),
+};
+
+// A row that cannot be read: the build stops twice, once on the reason
+// (TABLE, above) and once here on the line itself.
+const _: () = if let Err(error) = table::parse(TABLE_TEXT) {
+    if error.line > 0 {
+        panic!("{}", table::line_of(TABLE_TEXT, error.line));
+    }
+};
+
+/// The drivers, the more particular first: the table's rows.
+pub const DRIVERS: &[Driver] = TABLE.rows();
 
 /// QEMU's "edu" device (hw/misc/edu.c).
 pub const EDU_VENDOR: u16 = 0x1234;
@@ -316,12 +268,13 @@ pub const BOCHS_DEVICE: u16 = 0x1111;
 impl Match {
     fn pci(&self, pci: &Pci) -> bool {
         match *self {
-            Match::PciIds(vendor, ids) => pci.vendor == vendor && ids.contains(&pci.device),
+            Match::PciIds(vendor, ids) => pci.vendor == vendor && ids.contains(pci.device),
             Match::PciClass(class, subclass, interface) => (pci.class, pci.subclass, pci.interface) == (class, subclass, interface),
             Match::PciSubclass(class, subclass) => (pci.class, pci.subclass) == (class, subclass),
-            Match::IntelCard => e1000::model(pci.vendor, pci.device).is_some(),
-            Match::IntelI219 => e1000::pch::i219(pci.vendor, pci.device).is_some(),
-            Match::IntelDisplay => pci.class == 3 && intel_display::generation(pci.vendor, pci.device).is_some(),
+            Match::PciList(table::List::IntelCard) => e1000::model(pci.vendor, pci.device).is_some(),
+            Match::PciList(table::List::IntelI219) => e1000::pch::i219(pci.vendor, pci.device).is_some(),
+            Match::PciList(table::List::LpssI2c) => pci.vendor == hid::designware::lpss::VENDOR && hid::designware::lpss::IDS.contains(&pci.device),
+            Match::PciList(table::List::IntelDisplay) => pci.class == 3 && intel_display::generation(pci.vendor, pci.device).is_some(),
             Match::Mmio(_) => false,
         }
     }

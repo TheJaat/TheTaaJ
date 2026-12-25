@@ -184,7 +184,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager: several disks (entry 290), two USB controllers (822) done; left: more controllers (init's loop, TheJat-WSL), a manager program |
+| K76 | 1 | The device manager: several disks (entry 290), two USB controllers (822) done; the table as data, drivers.table (k76-devmgr-1, not merged); left: one place per (kind, number) in init instead of card/card2, usb/usb2 (step 2), more controllers with it |
 | K283 | 2 | The screen's memory write-combining on the PC: step 1 `fb-wc-1`, step 2 `fb-wc-2` (a card's named video memory BAR, after a mode change) (2026-12-17, unmerged; the real PC's measure on part B's list); left: each modesetting driver's card (K217) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
