@@ -8,7 +8,9 @@
 //! Which packages are taken is the caller's (`pkg system update`): the
 //! release key's alone (taaj::signed::release_trusted), each newer than
 //! the version installed, and the release's list of programs among them
-//! (`LIST_PACKAGE`). This is how they are put in place:
+//! (`LIST_PACKAGE`) - and a program the release adds, a package not yet
+//! installed whose programs that list names (`plan` says which may
+//! be). This is how they are put in place:
 //!
 //! ```text
 //!   var/sysupdate/
@@ -51,6 +53,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::programs::Programs;
 use crate::switch::Disk;
 use crate::{valid_path, Header, Kind, Version, RECORDS};
 
@@ -71,6 +74,12 @@ pub const BACK: &str = "var/sysupdate/back";
 pub const TRIED: &str = "var/sysupdate/boot.tried";
 pub const CAME_UP: &str = "var/sysupdate/boot.good";
 pub const CAME_UP_NEW: &str = "var/sysupdate/boot.good.new";
+/// The TaajFS snapshot taken before the update kept, if the volume
+/// could take one: its name, one line (`pkg system update` writes it,
+/// `pkg system confirm` deletes the snapshot and it, a rollback leaves
+/// the snapshot and says so).
+pub const SNAPSHOT: &str = "var/sysupdate/snapshot";
+pub const SNAPSHOT_NEW: &str = "var/sysupdate/snapshot.new";
 
 /// A plan's first line.
 pub const MAGIC: &str = "TheTaaJ system update 1";
@@ -85,6 +94,54 @@ pub fn staged(n: usize) -> String {
 /// What the Nth file replaced or dropped, while the update is kept.
 pub fn previous(n: usize) -> String {
     alloc::format!("{PREVIOUS}/{n}")
+}
+
+/// A snapshot's name for a system update: `sysupdate-SEQUENCE-WHEN`
+/// (the index's sequence, the time in seconds) - the file service's
+/// names are a-z, 0-9, '-', '.', '_' (snap-3), as pkg update's
+/// `pkg-update-...` are.
+pub fn snapshot_name(sequence: u64, when: u64) -> String {
+    alloc::format!("sysupdate-{sequence}-{when}")
+}
+
+/// The snapshot `SNAPSHOT` names, if it names one that may be a
+/// snapshot's name (anything else is not passed on to the file service).
+pub fn snapshot<D: Disk + ?Sized>(disk: &mut D) -> Result<Option<String>, String> {
+    let Some(bytes) = disk.read(SNAPSHOT)? else { return Ok(None) };
+    let name = core::str::from_utf8(&bytes).ok().and_then(|text| text.strip_suffix('\n')).unwrap_or("");
+    let fits = !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b));
+    if !fits {
+        return Err(alloc::format!("/{SNAPSHOT} does not name a snapshot"));
+    }
+    Ok(Some(String::from(name)))
+}
+
+/// `name` written as the snapshot taken before the update (one RENAME).
+pub fn snapshot_taken<D: Disk + ?Sized>(disk: &mut D, name: &str) -> Result<(), String> {
+    disk.write(SNAPSHOT_NEW, alloc::format!("{name}\n").as_bytes())?;
+    disk.rename(SNAPSHOT_NEW, SNAPSHOT)
+}
+
+/// The note of the snapshot let go (not the snapshot: the caller's).
+pub fn snapshot_forgotten<D: Disk + ?Sized>(disk: &mut D) -> Result<(), String> {
+    remove_if_there(disk, SNAPSHOT_NEW)?;
+    remove_if_there(disk, SNAPSHOT)
+}
+
+/// Whether the release adds the package `name`, which the index offers
+/// and the disk has not: the update's list names a program `name`, no
+/// package installed is called that or has `bin/NAME`, and nothing is
+/// at `bin/NAME` (a file a user or make put there is left, and the
+/// program not added). `plan` then checks the package's own files.
+pub fn release_adds(name: &str, installed: &[Record], list: &Programs, what_is: WhatIs) -> Result<bool, String> {
+    if name == LIST_PACKAGE || list.find(name).is_none() || installed.iter().any(|record| record.header.name == name) {
+        return Ok(false);
+    }
+    let path = alloc::format!("bin/{name}");
+    if installed.iter().any(|record| record.owned().any(|owned| owned == path)) {
+        return Ok(false);
+    }
+    Ok(what_is(&path)?.is_none())
 }
 
 /// A package's record, from the disk's root.
@@ -289,13 +346,57 @@ pub struct Offered<'a> {
 /// (Some(false)), nothing (None).
 pub type WhatIs<'a> = &'a mut dyn FnMut(&str) -> Result<Option<bool>, String>;
 
+/// A package new to the disk (not the list's), as a release may add
+/// one: programs alone, each named by the update's list, none there
+/// now, its directories there already. Why not, if not.
+fn adds(name: &str, entries: &[(Kind, String)], list: &Programs, what_is: WhatIs) -> Result<(), String> {
+    let mut programs = 0;
+    for (kind, path) in entries {
+        match kind {
+            Kind::Directory => {
+                if what_is(path)? != Some(true) {
+                    return Err(alloc::format!("{name} is new to the disk and makes a directory, {path}: a package a system update adds brings programs into /bin alone"));
+                }
+            }
+            Kind::Link => return Err(alloc::format!("{name} has a link, {path}: a system update takes files and directories")),
+            Kind::File => {
+                let Some(program) = path.strip_prefix("bin/").filter(|program| !program.contains('/')) else {
+                    return Err(alloc::format!("{name} is new to the disk and has {path}: a package a system update adds brings programs into /bin alone"));
+                };
+                if list.find(program).is_none() {
+                    return Err(alloc::format!("{name} is not installed, and the update's list does not name its {path}: a system update adds only the programs the release's list names"));
+                }
+                programs += 1;
+            }
+        }
+    }
+    if programs == 0 {
+        return Err(alloc::format!("{name} is not installed and brings no program: a system update adds only the programs the release's list names"));
+    }
+    Ok(())
+}
+
 /// The plan of an update: `offered` in place of what `installed` says
-/// is on the disk. Refused, before anything is written, if:
+/// is on the disk, `list` the update's list of programs (the list's
+/// package's `bin/signed`, opened with the release key). Refused, before
+/// anything is written, if:
 ///
-///   - a package is not installed (only the list's package may be new);
+///   - a package is not installed and is not one the release adds: a
+///     package new to the disk (the list's package aside) must be
+///     programs alone - each of its files `bin/NAME`, a program the
+///     update's list names (with its size and SHA-256, which the caller
+///     checks), none there now, and no directory not there already - so
+///     that what it adds runs with names only through the release's
+///     list, and a rollback leaves nothing of it;
 ///   - a version is not newer than the one installed: an update never
 ///     goes back, nor does the same version again;
-///   - a package has a link (the run disks' have none);
+///   - a package has a link: a step here is a file - copied to
+///     previous/ (a copy follows a link: it would keep the target's
+///     bytes, not the link), written under new/ and RENAMEd - and the
+///     disks the plan runs on (pkg's, pkgboot's) make no link, nor read
+///     one back; the signed list names files in /bin, so a link there
+///     would run with no names anyway. The run disks' and a release's
+///     packages have none;
 ///   - a file would write over another package's, or over a file no
 ///     package has (save the list, `bin/signed`, which the build puts
 ///     and the list's package then takes over), or two packages of the
@@ -305,7 +406,7 @@ pub type WhatIs<'a> = &'a mut dyn FnMut(&str) -> Result<Option<bool>, String>;
 ///
 /// Each package's record is one of the plan's files too: replaced, or
 /// added for a package new to the disk.
-pub fn plan(installed: &[Record], offered: &[Offered], what_is: WhatIs) -> Result<Plan, String> {
+pub fn plan(installed: &[Record], offered: &[Offered], list: &Programs, what_is: WhatIs) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let mut claimed: Vec<(&str, &str)> = Vec::new();
     for package in offered {
@@ -314,8 +415,10 @@ pub fn plan(installed: &[Record], offered: &[Offered], what_is: WhatIs) -> Resul
             return Err(alloc::format!("{name} is offered twice"));
         }
         let old = installed.iter().find(|record| record.header.name == name);
+        if old.is_none() && name != LIST_PACKAGE {
+            adds(name, package.entries, list, what_is)?;
+        }
         match old {
-            None if name != LIST_PACKAGE => return Err(alloc::format!("{name} is not installed: a system update replaces what is there, and adds nothing")),
             Some(old) if package.header.version <= old.header.version => {
                 return Err(alloc::format!(
                     "{name} {} is not newer than {} installed: an update never goes back to an older version, nor puts the same one again",

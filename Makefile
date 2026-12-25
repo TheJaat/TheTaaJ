@@ -4959,21 +4959,54 @@ release64-disk:
 # its cat and ls updated on TheTaaJ by `pkg system update` from
 # repositories the script puts on the disk - the release key's packages
 # alone taken, rolled back by hand and by pkgboot, whole after a cut
-# (tools/sysupdate-test.sh: eight boots). pkg goes on as one of the
-# disk's packages too.
+# (tools/sysupdate-test.sh: ten boots - a program the release's list
+# adds too - and one of a development disk, which refuses a system
+# update as no release-built disk). pkg goes on as one of the disk's
+# packages too.
 SYSUPDATE64_LOG  = $(BUILD_DIR)/sysupdate64.log
 SYSUPDATE64_KEYS = $(BUILD_DIR)/sysupdate64.keys
-.PHONY: sysupdate64-test sysupdate64-disk
+.PHONY: sysupdate64-test sysupdate64-disk sysupdate64-devdisk
 sysupdate64-test: iso64 cprogs64 tfstool-rs
 	@rm -rf $(SYSUPDATE64_KEYS) && mkdir -p $(SYSUPDATE64_KEYS)
 	@for name in root line line2 dev; do $(PKGTOOL) key $(SYSUPDATE64_KEYS)/$$name > /dev/null || exit 1; done
 	@for name in line line2; do $(PKGTOOL) certify $(SYSUPDATE64_KEYS)/$$name.cert --key $(SYSUPDATE64_KEYS)/root.seed --line test $(SYSUPDATE64_KEYS)/$$name.pub > /dev/null || exit 1; done
 	@$(MAKE) --no-print-directory sysupdate64-disk TAAJ_RELEASE_KEY=$(SYSUPDATE64_KEYS)/line TAAJ_RELEASE_ROOT=$(SYSUPDATE64_KEYS)/root.pub
-	@sh tools/sysupdate-test.sh $(ISO64_IMG) $(SYSUPDATE64_LOG).disk $(SYSUPDATE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE64_KEYS)
-	@rm -rf $(SYSUPDATE64_KEYS)
+	@$(MAKE) --no-print-directory sysupdate64-devdisk TAAJ_RELEASE_KEY= TAAJ_RELEASE_ROOT=
+	@sh tools/sysupdate-test.sh $(ISO64_IMG) $(SYSUPDATE64_LOG).disk $(SYSUPDATE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE64_KEYS) $(SYSUPDATE64_LOG).devdisk
+	@rm -rf $(SYSUPDATE64_KEYS) $(SYSUPDATE64_LOG).devdisk*
 	@echo "sysupdate64-test passed"
 sysupdate64-disk:
 	$(call make-test-disk,$(SYSUPDATE64_LOG).disk,,pkg)
+# A development disk (the tree's own key, as `make run64`'s), for the
+# refusal "system updates need a release-built disk" (j100-updater-2).
+sysupdate64-devdisk:
+	$(call make-test-disk,$(SYSUPDATE64_LOG).devdisk,,pkg)
+
+# sysupdate64-test's on AArch64 (j100-updater-2): the same script, booted
+# through tools/on-aarch64.sh (qemu-boot.sh's interface on
+# aarch64-boot.sh; the shim given to the script as its SCRIPTS).
+SYSUPDATE_A64_LOG  = $(BUILD_DIR)/aarch64/sysupdate.log
+SYSUPDATE_A64_KEYS = $(BUILD_DIR)/aarch64/sysupdate.keys
+.PHONY: aarch64-sysupdate-test aarch64-sysupdate-disk aarch64-sysupdate-devdisk
+aarch64-sysupdate-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@rm -rf $(SYSUPDATE_A64_KEYS) && mkdir -p $(SYSUPDATE_A64_KEYS)
+	@for name in root line line2 dev; do $(PKGTOOL) key $(SYSUPDATE_A64_KEYS)/$$name > /dev/null || exit 1; done
+	@for name in line line2; do $(PKGTOOL) certify $(SYSUPDATE_A64_KEYS)/$$name.cert --key $(SYSUPDATE_A64_KEYS)/root.seed --line test $(SYSUPDATE_A64_KEYS)/$$name.pub > /dev/null || exit 1; done
+	@$(MAKE) --no-print-directory aarch64-sysupdate-disk TAAJ_RELEASE_KEY=$(SYSUPDATE_A64_KEYS)/line TAAJ_RELEASE_ROOT=$(SYSUPDATE_A64_KEYS)/root.pub
+	@$(MAKE) --no-print-directory aarch64-sysupdate-devdisk TAAJ_RELEASE_KEY= TAAJ_RELEASE_ROOT=
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-sysupdate $(CURDIR)/tools/sysupdate-test.sh $(KERNEL_A64_IMAGE) \
+	    $(SYSUPDATE_A64_LOG).disk $(SYSUPDATE_A64_LOG) $(BUILD_DIR)/aarch64/shim-sysupdate $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE_A64_KEYS) $(SYSUPDATE_A64_LOG).devdisk
+	@rm -rf $(SYSUPDATE_A64_KEYS) $(SYSUPDATE_A64_LOG).devdisk*
+	@echo "aarch64-sysupdate-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+aarch64-sysupdate-disk:
+	$(call make-test-disk-from,$(SYSUPDATE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),,pkg)
+aarch64-sysupdate-devdisk:
+	$(call make-test-disk-from,$(SYSUPDATE_A64_LOG).devdisk,$(A64_USER_BIN),$(C_A64_BIN),,pkg)
 
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)

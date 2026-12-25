@@ -133,10 +133,26 @@ fn offered() -> Vec<(Header, Vec<(Kind, String)>)> {
     ]
 }
 
+/// The update's list of programs: each name, any size and hash (the
+/// caller, pkg, checks those against the packages).
+fn list(names: &[&str]) -> Programs {
+    let programs = names.iter().map(|name| crate::programs::Program { name: name.to_string(), size: 1, sha256: [0; 32] }).collect();
+    Programs::new(programs).unwrap()
+}
+
+/// The release's list: the disk's programs, and two it adds.
+fn release_list() -> Programs {
+    list(&["cat", "cat2", "ls", "mine", "sshd", "top"])
+}
+
 fn plan_for(disk: &Memory, installed: &[Record], offered: &[(Header, Vec<(Kind, String)>)]) -> Result<Plan, String> {
+    plan_with(disk, installed, offered, &release_list())
+}
+
+fn plan_with(disk: &Memory, installed: &[Record], offered: &[(Header, Vec<(Kind, String)>)], programs: &Programs) -> Result<Plan, String> {
     let offered: Vec<Offered> = offered.iter().map(|(header, entries)| Offered { header, entries }).collect();
     let mut look = what_is(disk);
-    plan(installed, &offered, &mut look)
+    plan(installed, &offered, programs, &mut look)
 }
 
 /// What the new version of each file holds.
@@ -266,7 +282,7 @@ fn the_plan_replaces_adds_and_drops() {
 }
 
 #[test]
-fn an_update_never_goes_back_nor_adds() {
+fn an_update_never_goes_back() {
     let (disk, installed) = disk();
     let mut older = offered();
     older[1].0.version = v("0.0.9");
@@ -275,9 +291,11 @@ fn an_update_never_goes_back_nor_adds() {
     let mut same = offered();
     same[0].0.version = v("0.1.0");
     assert!(plan_for(&disk, &installed, &same).unwrap_err().contains("cat 0.1.0 is not newer"));
+    // A package new to the disk whose program the list does not name.
     let mut new = offered();
-    new[1].0.name = String::from("sshd");
-    assert!(plan_for(&disk, &installed, &new).unwrap_err().contains("sshd is not installed"));
+    new[1].0.name = String::from("httpd");
+    new[1].1 = vec![(Kind::Directory, String::from("bin")), (Kind::File, String::from("bin/httpd"))];
+    assert!(plan_for(&disk, &installed, &new).unwrap_err().contains("httpd is not installed, and the update's list does not name its bin/httpd"));
     let mut twice = offered();
     twice[1] = twice[0].clone();
     assert!(plan_for(&disk, &installed, &twice).unwrap_err().contains("offered twice"));
@@ -477,4 +495,143 @@ fn a_commit_needs_every_new_file_written() {
     assert_eq!(seen(&disk), Seen::Old);
     // What it left is cleaned before the next.
     assert_eq!(clean(&mut disk).unwrap(), 6);
+}
+
+/// sshd 0.2.0, a program the release adds: new to the disk, named by
+/// the update's list.
+fn with_sshd() -> Vec<(Header, Vec<(Kind, String)>)> {
+    let mut offered = offered();
+    offered.insert(2, (header("sshd", "0.2.0"), vec![(Kind::Directory, String::from("bin")), (Kind::File, String::from("bin/sshd"))]));
+    offered
+}
+
+#[test]
+fn a_program_the_release_adds_is_one_more_step_of_the_plan() {
+    let (disk, installed) = disk();
+    let plan = plan_for(&disk, &installed, &with_sshd()).unwrap();
+    assert_eq!(plan.packages[2], Change { name: String::from("sshd"), from: None, to: v("0.2.0") });
+    assert_eq!(plan.shown(), "cat 0.1.0 -> 0.2.0, ls 0.1.0 -> 0.2.0, sshd 0.2.0, system-list 0.2.0");
+    let steps: Vec<(Step, &str)> = plan.steps.iter().map(|(step, path)| (*step, path.as_str())).collect();
+    assert_eq!(&steps[6..8], [(Step::Add, "bin/sshd"), (Step::Add, "var/packages/sshd")]);
+    assert_eq!(Plan::parse(&plan.text()).unwrap(), plan);
+}
+
+#[test]
+fn a_program_is_added_only_as_the_release_list_says() {
+    let (disk, installed) = disk();
+    let refused = |change: &dyn Fn(&mut Vec<(Header, Vec<(Kind, String)>)>), programs: &Programs, why: &str| {
+        let mut offered = with_sshd();
+        change(&mut offered);
+        let said = plan_with(&disk, &installed, &offered, programs).unwrap_err();
+        assert!(said.contains(why), "{said} (wanted {why})");
+    };
+    let release = release_list();
+    // Not in the list.
+    refused(&|_| {}, &list(&["cat", "cat2", "ls"]), "sshd is not installed, and the update's list does not name its bin/sshd");
+    // A file outside /bin, or deeper in it, or a directory not there.
+    refused(&|offered| offered[2].1.push((Kind::File, String::from("etc/sshd.conf"))), &release, "sshd is new to the disk and has etc/sshd.conf");
+    refused(&|offered| offered[2].1.push((Kind::File, String::from("bin/x/sshd"))), &release, "sshd is new to the disk and has bin/x/sshd");
+    refused(&|offered| offered[2].1.push((Kind::Directory, String::from("bin/sshd.d"))), &release, "sshd is new to the disk and makes a directory, bin/sshd.d");
+    refused(&|offered| offered[2].1.push((Kind::Link, String::from("bin/ssh"))), &release, "sshd has a link, bin/ssh");
+    // Nothing in it.
+    refused(&|offered| offered[2].1.truncate(1), &release, "sshd is not installed and brings no program");
+    // A program of another package's, or a file there already. (Two
+    // programs the list names, both new: taken, one package.)
+    let mut two = with_sshd();
+    two[2].1.push((Kind::File, String::from("bin/top")));
+    assert!(plan_with(&disk, &installed, &two, &release).is_ok());
+    refused(&|offered| offered[2].1[1].1 = String::from("bin/ls"), &release, "bin/ls is in both ls and sshd");
+    refused(&|offered| { offered.remove(1); offered[1].1[1].1 = String::from("bin/ls"); }, &release, "bin/ls is ls's, not sshd's");
+    refused(&|offered| offered[2].1[1].1 = String::from("bin/mine"), &release, "bin/mine is there already, and is no package's");
+}
+
+#[test]
+fn the_release_adds_what_its_list_names_and_nothing_there() {
+    let (mut disk, installed) = disk();
+    let release = release_list();
+    let adds = |disk: &Memory, name: &str| {
+        let mut look = what_is(disk);
+        release_adds(name, &installed, &release, &mut look).unwrap()
+    };
+    assert!(adds(&disk, "sshd"));
+    assert!(adds(&disk, "top"));
+    // Installed, the list's package, not in the list, a file there.
+    assert!(!adds(&disk, "cat") && !adds(&disk, LIST_PACKAGE) && !adds(&disk, "httpd") && !adds(&disk, "mine"));
+    // Installed under that name, with no bin/NAME of its own: not new.
+    let mut named = installed.clone();
+    named.push(record("sshd", "0.1.0", &["bin/sshd-keygen"]));
+    {
+        let mut look = what_is(&disk);
+        assert!(!release_adds("sshd", &named, &release, &mut look).unwrap());
+    }
+    // A package of another name has bin/sshd.
+    let mut owned = installed.clone();
+    owned[1].entries.push((Kind::File, String::from("bin/sshd")));
+    {
+        let mut look = what_is(&disk);
+        assert!(!release_adds("sshd", &owned, &release, &mut look).unwrap());
+    }
+    disk.files.insert(String::from("bin/top"), b"a user's".to_vec());
+    assert!(!adds(&disk, "top"));
+}
+
+#[test]
+fn a_program_added_is_removed_by_a_rollback() {
+    let (whole, installed) = disk();
+    let plan = plan_for(&whole, &installed, &with_sshd()).unwrap();
+    let mut disk = whole.clone();
+    update(&mut disk, &plan).unwrap();
+    assert_eq!(disk.get("bin/sshd"), Some("bin/sshd 0.2.0"));
+    assert_eq!(disk.get("var/packages/sshd"), Some("var/packages/sshd 0.2.0"));
+    let mut by_hand = disk.clone();
+    rollback(&mut by_hand).unwrap();
+    assert!(!by_hand.files.contains_key("bin/sshd") && !by_hand.files.contains_key("var/packages/sshd"));
+    assert_eq!(seen(&by_hand), Seen::Old);
+    // By pkgboot, after a start that never came up.
+    let mut boot = disk.clone();
+    assert!(matches!(at_boot(&mut boot).unwrap(), Boot::Trying { .. }));
+    assert!(matches!(at_boot(&mut boot).unwrap(), Boot::RolledBack(_)));
+    assert!(!boot.files.contains_key("bin/sshd") && !boot.files.contains_key("var/packages/sshd"));
+    // Cut anywhere: sshd there exactly when the rest is new.
+    let mut total = whole.clone();
+    update(&mut total, &plan).unwrap();
+    for left in 0..total.steps {
+        let mut cut = whole.clone();
+        cut.left = Some(left);
+        assert!(update(&mut cut, &plan).is_err());
+        let mut cut = cut.restarted();
+        at_boot(&mut cut).unwrap();
+        let added = cut.files.contains_key("bin/sshd") && cut.files.contains_key("var/packages/sshd");
+        match seen(&cut) {
+            Seen::New => assert!(added, "cut after {left}: new without sshd"),
+            Seen::Old => assert!(!cut.files.contains_key("bin/sshd") && !cut.files.contains_key("var/packages/sshd"), "cut after {left}: sshd with the old"),
+        }
+    }
+    // And confirmed, it stays.
+    confirm(&mut disk).unwrap();
+    assert_eq!(disk.get("bin/sshd"), Some("bin/sshd 0.2.0"));
+}
+
+#[test]
+fn the_snapshot_taken_is_noted_strictly() {
+    let (mut disk, _) = disk();
+    assert_eq!(snapshot(&mut disk).unwrap(), None);
+    let name = snapshot_name(7, 1_700_000_000);
+    assert_eq!(name, "sysupdate-7-1700000000");
+    snapshot_taken(&mut disk, &name).unwrap();
+    assert_eq!(snapshot(&mut disk).unwrap(), Some(name));
+    assert!(!disk.files.contains_key(SNAPSHOT_NEW));
+    for bad in ["", "\n", "Up\n", "a/b\n", "../x\n", "x"] {
+        disk.files.insert(SNAPSHOT.to_string(), bad.as_bytes().to_vec());
+        assert!(snapshot(&mut disk).is_err(), "{bad:?}");
+    }
+    // Neither a clean, a rollback nor a start lets the note go: only
+    // pkg, once the snapshot itself is deleted or said.
+    snapshot_taken(&mut disk, "sysupdate-1-2").unwrap();
+    clean(&mut disk).unwrap();
+    at_boot(&mut disk).unwrap();
+    assert_eq!(snapshot(&mut disk).unwrap().as_deref(), Some("sysupdate-1-2"));
+    snapshot_forgotten(&mut disk).unwrap();
+    assert_eq!(snapshot(&mut disk).unwrap(), None);
+    snapshot_forgotten(&mut disk).unwrap();
 }

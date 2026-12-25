@@ -194,6 +194,12 @@ fn system_at_boot(files: &Files) -> bool {
         }
         Ok(system::Boot::RolledBack(plan)) => {
             println!("[pkgboot] the start before tried the system update and never came up (or its rollback was cut off): the versions before are back ({})", plan.shown());
+            // Its snapshot left, as `pkg system rollback` leaves it: said,
+            // and its note let go (j100-updater-2).
+            if let Ok(Some(name)) = system::snapshot(&mut OnDisk(files)) {
+                println!("[pkgboot] the disk from before the system update is still kept as snapshot {name}: snap delete {name} once it is not needed");
+            }
+            let _ = system::snapshot_forgotten(&mut OnDisk(files));
             false
         }
         Ok(system::Boot::Unreadable(why)) => {
