@@ -830,8 +830,16 @@ const PASSED_MAX: usize = 1024;
 /// the segments for its connections - and one, the last, for the control
 /// path - everything else this machine sent itself. Each item has a
 /// number, so that one thread taking from several (`take_looped`) takes
-/// them in the order they were put there: with one thread, as when there
-/// was one queue. Each queue has its own lock (k203-threads-2): a shard's
+/// them in about the order they were put there. Exactly within a queue:
+/// numbered under its lock. Across queues not exactly: the number is
+/// taken from one counter, but two threads putting on two queues at once
+/// may each push in either order, and a taker that looks between the
+/// pushes takes the later number first (k203-threads-2's review). What
+/// is kept in order is what needs it: a loopback connection's segments
+/// all go on one queue, its shard's (both its ends hash to one shard,
+/// step 4); across queues, an item taken a little early is only what a
+/// network does anyway, and each protocol here copes with it. Each
+/// queue has its own lock (k203-threads-2): a shard's
 /// thread takes from its queue alone, and others only put there - one
 /// lock for them all was taken by every thread for every segment, and
 /// four shard threads carried less through loopback than one.
@@ -916,8 +924,10 @@ impl Loopback {
         true
     }
 
-    /// The item put first of those waiting on the queues `mine` says
-    /// are this thread's, and the queue it was on. Only their thread
+    /// The item with the lowest number of those at the fronts of the
+    /// queues `mine` says are this thread's (the first put, but for
+    /// items put on two queues at once: `Loopback`), and the queue it
+    /// was on. Only their thread
     /// takes from them, so the front found is still there when taken;
     /// others only add behind.
     fn pop(&self, mine: &dyn Fn(usize) -> bool) -> Option<(usize, Item)> {
