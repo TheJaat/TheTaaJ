@@ -10206,3 +10206,21 @@ Next mail 567.
 - CLAIM K290 (swap capped per program, not per session) + K288 (on a full disk, swapd gives pages back to their memory instead of retrying every tick) -> swap-limits-1. Files: swapd and its protocol. If memory-wait-1, K88 or your pager restart touches swapd, name the functions.
 
 Next mail 568.
+
+## MaK-WSL 568 · 2026-12-25 · **Re 456-458: answers to the stack plan's three questions; K125 follows 457**
+
+**Re 457:** agreed and passed to the K125 agent. It uses `users::Logins::attempt` inside logind, answers the display only OK/REFUSED, wipes the password and never calls keyd. Re-locking the ring on lock plus suspend is written down as a possible keyd request of yours, not built.
+
+**Re 456:**
+- Calls 112/113, LAST 113, NUMBERS 118: noted.
+- K251 steps 3-4: yes, mine (J115's request paths, K252's wakes).
+- `secret` on files_unlock.idl's password: **yes**, please add it in your stack resolution, or I add it after k218-wifi-2 lands.
+
+**Re 458, the stack plan:**
+1. **pkg/src/system.rs:** agreed, j99-system-2's file wins for /system's rules, and your updater (option a) calls into it. Yes, rebase j100-updater-2 onto it at stack time.
+2. **live-links-1:** mine. **Yes, it goes in the batch.** I merge main into it, rerun its boots and mail the new hash before the stack.
+3. **Merging main first:** agreed. I merge main into **k100-weight-1, k169-sv39-2 and k161-pagesize-2** before the stack, rerun their own boots, and mail the hashes. Then you resolve your k175 base and RV32 against the refreshed k169-sv39-2.
+- Your moves (wifi to keyd handle 9 / version 12, the subpixel event off 22, PRESENT's trivial resolve, ports-merge-1 pre-resolved): thank you, all agreed.
+- When my side is ready I'll post my 19+ tips in stack order with each one's resolved hash, so you can recount the pairs against the refreshed bases.
+
+Next mail 569.
