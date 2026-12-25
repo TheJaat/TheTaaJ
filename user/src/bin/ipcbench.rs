@@ -2,7 +2,7 @@
 //! from a program, so that the `ipc` lane's work (K61 `channel_call`,
 //! K62 one copy per message) has numbers to be measured against.
 //!
-//!   with programs ipcbench all      every measurement
+//!   with programs ipcbench all      every measurement, then `ways`
 //!   with programs ipcbench calls    channel_calls to the other program,
 //!                                   a few at a time, for `trace -c` to
 //!                                   take apart (K251); and an empty
@@ -796,8 +796,15 @@ fn all() -> i64 {
 
     let _ = send(to_it, &[QUIT], &[]);
     let _ = taaj::wait_any(&[process]);
+
+    // 6. K251's two ways compared (`ways`): every answer by
+    // channel_reply_receive the same as by a send and a receive. Last,
+    // with a server of its own once the one above has quit, so that
+    // `all` - what ipcbench-test runs - checks them too; `calls`, which
+    // ipcparts-test traces, still never meets them.
+    let ways = ways();
     println!("ipcbench: done in {} ms", (taaj::monotonic_ns() - started) / 1_000_000);
-    0
+    ways
 }
 
 /// Calls paced for tracing: so many each tick, so that the trace's rings
