@@ -186,13 +186,13 @@ Program to server: the file a save was given is written (`kept` 1), and the choo
 | 0 | (what it is) | u8 = 17 |
 | 1 | kept | u8 |
 
-## Fullscreen (request 18)
+## Fullscreen (request 23)
 
 Program to server: cover the whole screen, panel and all (`on` 1), or not any more (0) - K125, k125-lock-1. Allowed only to a program whose manifest says `fullscreen` (its door's permission, Program below), and only while its window has the focus; else answered Fullscreen with 2 (refused). The user's Super+F does it for any window. Leaving is always allowed; Super+F and Ctrl+Alt+Delete always leave.
 
 | Byte | Field | Type |
 |---|---|---|
-| 0 | (what it is) | u8 = 18 |
+| 0 | (what it is) | u8 = 23 |
 | 1 | on | u8 |
 
 ## Open (a reply)
@@ -487,7 +487,7 @@ Server to program, to the terminal only: kind 19 (SPEAK_AFTER), the focused wind
 
 ## FullscreenState (a reply)
 
-Server to program: kind 22 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
 
 | Byte | Field | Type |
 |---|---|---|

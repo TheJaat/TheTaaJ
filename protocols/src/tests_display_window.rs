@@ -243,8 +243,8 @@ fn window_events_are_gui_s() {
     check(gp::Event::Chosen { status: gui::chooser::Status::Refused, name: "" }, &|o| window::Chosen { kind: 21, status: 3, name: "" }.encode(o));
     assert_eq!(window::Chosen::HANDLES, 1);
     // Full screen's answers (K125, k125-lock-1).
-    check(gp::Event::Fullscreen(gp::FULL_ON), &|o| window::FullscreenState { kind: 22, state: 1 }.encode(o));
-    check(gp::Event::Fullscreen(gp::FULL_REFUSED), &|o| window::FullscreenState { kind: 22, state: 2 }.encode(o));
+    check(gp::Event::Fullscreen(gp::FULL_ON), &|o| window::FullscreenState { kind: 27, state: 1 }.encode(o));
+    check(gp::Event::Fullscreen(gp::FULL_REFUSED), &|o| window::FullscreenState { kind: 27, state: 2 }.encode(o));
     assert_eq!(window::Paste::HANDLES, 1);
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();

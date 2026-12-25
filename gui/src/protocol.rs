@@ -352,7 +352,7 @@ const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
-const FULLSCREEN_STATE: u8 = 22;
+const FULLSCREEN_STATE: u8 = 27;
 
 /// `Event::Fullscreen`'s values (k125-lock-1).
 pub const FULL_OFF: u8 = 0;
@@ -664,7 +664,7 @@ const DRAG: u8 = 14;
 const OPACITY: u8 = 15;
 pub(crate) const CHOOSE: u8 = 16;
 const DONE: u8 = 17;
-const FULLSCREEN: u8 = 18;
+const FULLSCREEN: u8 = 23;
 
 /// The most text one `Request::Say` carries (K127's screen reader): a
 /// line or two - what is said is the latest, and a long text would only

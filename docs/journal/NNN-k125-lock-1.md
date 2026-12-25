@@ -63,6 +63,8 @@ Otherwise the program is told FULL_REFUSED. Never for the terminal, the chooser,
 
 9. **AArch64's typer has no `next~~:`** (aarch64-gui-test, first run). Evidence: `qmp-type: input-send-event: Parameter 'data' does not accept value 'next~~:wait,after,a,wrong,one,is,over'`, then `FAIL: the passphrase did not unlock the screen`. Cause: `qmp-type.py` knows `next:` and `see~~:`, not `next~~:` (qemu-boot.sh knows all four), so it sent the token as a key. Fix: gui-test waits with `next:` (10 s: the waits there are 4 s at most); chooser-test, the PC's only, keeps `next~~:` for the log-in's Argon2id. Proof: the next aarch64-gui-test (below).
 
+10. **Its window numbers clashed with other unmerged branches** (the coordinator's check before pushing). Evidence: request 18 is window-frames-1's `Frame`; event kind 22 is `SHOWN`; requests 19-22 (desktop-k232's Scaled, DragFile, Drops; k229's Buffer) and events 23-26 (SCALE, DROPPED, SUBPIXEL, BUFFERED) are taken too. Cause: the numbers were the next free ones on origin/main, not across the unmerged branches. Fix: request `Fullscreen` is 23, event `FULLSCREEN_STATE` 27 (`gui::protocol`, `idl/window.idl`, `idl/abi.lock`, written out again by tools/idl; the session door's PROGRAM 5 and CHECKER 6 stay). Proof: `make idl-check`, gui's and protocols' host tests, `make user64 user-aarch64` with no warnings, and gui64-test again (below).
+
 Seen, not caused here: every gui64-test run printed `qemu-boot: never saw "[counter] window" after the last key` for one of the two older `next:[counter],window` steps (the panel's click, or `counter attention 2`), though counter's window does open in each log; it fails nothing (`next:` only waits). Not chased in this branch.
 
 ## Tests
@@ -89,6 +91,7 @@ Boots (one at a time, `flock /tmp/taaj-test64.lock nice -n 19 make ...`, KVM for
 | `make aarch64-gui-test`, run 2 | **passed** - the same lines as the PC's (window 12 covers the screen) |
 | `make users64-test` | **passed** |
 | `make gui64-test`, run 6 (the final scripts: `next:` for the waits) | **passed** |
+| `make gui64-test`, run 7 (after bug 10's renumbering) | **passed** - full screen refused, then by Super+F, left by Ctrl+Alt+Delete, as before |
 
 Each run printed `never saw "[counter] window" after the last key` (see "Seen, not caused here"); aarch64-gui-test also `never saw 'reading 2 keys'`, `'reading 1 keys'` and `'raw: 1b 5b 4d 43'` from the terminal's raw-mode steps (term-8), which this branch does not touch - and it passed.
 

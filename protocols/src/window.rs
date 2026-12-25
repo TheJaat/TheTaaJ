@@ -25,7 +25,7 @@ pub const OP_DRAG: u8 = 14;
 pub const OP_OPACITY: u8 = 15;
 pub const OP_CHOOSE: u8 = 16;
 pub const OP_DONE: u8 = 17;
-pub const OP_FULLSCREEN: u8 = 18;
+pub const OP_FULLSCREEN: u8 = 23;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -588,7 +588,7 @@ pub struct Fullscreen {
 }
 
 impl Fullscreen {
-    pub const OP: u8 = 18;
+    pub const OP: u8 = 23;
     pub const HANDLES: usize = 0;
 
     /// Written into `out`: its length, or None if it does not fit.
@@ -1456,7 +1456,7 @@ impl<'a> SpeakAfter<'a> {
     }
 }
 
-/// Server to program: kind 22 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
+/// Server to program: kind 27 (FULLSCREEN_STATE), K125, k125-lock-1 - `state` 1 the window covers the screen now (a Resize to the screen's size comes too), 0 it no longer does (and a Resize back), 2 its Fullscreen was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FullscreenState {
     pub kind: u8,
