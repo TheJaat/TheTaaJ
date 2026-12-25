@@ -980,18 +980,22 @@
 +jobserver = { path = "../patched/jobserver-0.1.34" }
 --- a/src/src/compiler/build_context/target_info.rs
 +++ b/src/src/compiler/build_context/target_info.rs
-@@ -703,6 +703,14 @@
+@@ -703,6 +703,18 @@
          (line.contains("unsupported crate type") || line.contains("unknown crate type"))
              && line.contains(&format!("crate type `{}`", crate_type))
      });
-+    // TheTaaJ (ports/cargo): no dynamic libraries there, so rustc drops
-+    // these three - and says so on its standard error, which a rustc
-+    // linked with a C library from before K261's (fd 2 a pipe, libc's
-+    // spawn.rs) cannot hand back. Only when nothing came back.
++    // TheTaaJ (ports/cargo): a rustc whose target has no dynamic libraries
++    // (before k261-macros-2) drops these three - and says so on its
++    // standard error, which a rustc linked with a C library from before
++    // K261's (fd 2 a pipe, libc's spawn.rs) cannot hand back. So when
++    // nothing came back, dropped - unless rustc named a shared library's
++    // file for it (k261-cargo-1: the dynamic rustc drops none, says
++    // nothing, and builds proc-macros).
 +    #[cfg(target_os = "taaj")]
 +    let not_supported = not_supported
 +        || (error.trim().is_empty()
-+            && matches!(crate_type, CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro));
++            && matches!(crate_type, CrateType::Dylib | CrateType::Cdylib | CrateType::ProcMacro)
++            && !lines.clone().next().is_some_and(|line| line.trim().ends_with("___.so")));
      if not_supported {
          return Ok(None);
      }

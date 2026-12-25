@@ -6718,8 +6718,9 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
 # codecheck (k261-macros-2) loads libunsigned.so, in no package, by its
-# path with build-code.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice codecheck
+# path with build-code; codecarry (k261-cargo-1) carries build-code, as
+# cargo does, and hands it to the signed /bin/rustc alone.
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice codecheck codecarry
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program;
 # liblatetlsuse uses the program's and liblatetls's thread-locals
@@ -8291,14 +8292,18 @@ PROCMACRO_LIB  = $(BUILD_DIR)/procmacro/lib
 rustc-dynamic64: libc-shared64 cxx-package64
 	@sh tools/build-rustc.sh
 	@tools/build-rustc-dynamic.sh
-procmacro64-test: TEST_LIBC_PACKAGE = yes
-procmacro64-test: iso64 cprogs64 libc-shared64 tfstool-rs cxx-package64
+# What both proc-macro boots put on their disks: std's files, and what
+# programs and libraries are linked with.
+.PHONY: procmacro-files
+procmacro-files: iso64 cprogs64 libc-shared64 tfstool-rs cxx-package64
 	@[ -x $(RUSTC_DYN) ] || { echo "FAIL: no $(RUSTC_DYN) (make rustc-dynamic64)" >&2; exit 1; }
 	@rm -rf $(RUSTC_DYN_STD) && mkdir -p $(PROCMACRO_LIB) $(RUSTC_DYN_STD)
 	@tr '\0' '\n' < $(RUSTC_DYN_STAMP) | sed 's/^[a-z]//' | xargs cp -f -t $(RUSTC_DYN_STD)
 	@cp -f $(C_BIN)/libc.a user/cxx.ld $(C_BIN)/libc.so $(C_BIN)/libc_nonshared.a $(C_BIN)/pic/library_note.o $(CXX_X86_DIR)/shared/libunwind.so $(PROCMACRO_LIB)/
 	@$(LLVM_AR) rcs $(PROCMACRO_LIB)/libunwind.a.new $(CXX_X86_DIR)/obj/unwind/*.o && mv -f $(PROCMACRO_LIB)/libunwind.a.new $(PROCMACRO_LIB)/libunwind.a
 	@for l in m rt pthread util dl; do [ -f $(PROCMACRO_LIB)/lib$$l.a ] || $(LLVM_AR) rc $(PROCMACRO_LIB)/lib$$l.a; done
+procmacro64-test: TEST_LIBC_PACKAGE = yes
+procmacro64-test: procmacro-files
 	$(call make-test-disk,$(PROCMACRO64_LOG).disk,147456)
 	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
 	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBCXX_PKG_X86),libc++)
@@ -8306,6 +8311,27 @@ procmacro64-test: iso64 cprogs64 libc-shared64 tfstool-rs cxx-package64
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(PROCMACRO64_LOG).disk $(PROCMACRO64_LOG) \
 	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
 	@echo "procmacro64-test passed"
+
+# cargo with proc-macros (k261-cargo-1, the user's choice: cargo carries
+# build-code and hands it to the rustc it starts alone): procmacro64-test's
+# disk and steps, and cargo (make cargo64; signed, run by name, its
+# manifest says `carries build-code`) building a derive crate - whose
+# build script's own rustc is refused the macro - and serde with its
+# derive from a local mirror (tools/cargo-mirror.py of the release's
+# vendored crates); then cargo with nothing to carry, refused. 768 MiB:
+# cargo, the mirror and two projects' target/ more.
+CARGO_PROCMACRO64_LOG = $(BUILD_DIR)/cargo-procmacro64.log
+.PHONY: cargo-procmacro64-test
+cargo-procmacro64-test: TEST_LIBC_PACKAGE = yes
+cargo-procmacro64-test: procmacro-files cargo64
+	$(call make-test-disk,$(CARGO_PROCMACRO64_LOG).disk,196608)
+	$(call put-store-package,$(CARGO_PROCMACRO64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(CARGO_PROCMACRO64_LOG).disk,$(LIBCXX_PKG_X86),libc++)
+	$(call sign-disk-for,$(CARGO_PROCMACRO64_LOG).disk,rustc=$(RUSTC_DYN) cargo=$(CARGO_DIR)/cargo)
+	@TFSTOOL=$(TFSTOOL_RS) CARGO=$(CARGO_DIR)/cargo MIRROR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) \
+	    $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(CARGO_PROCMACRO64_LOG).disk $(CARGO_PROCMACRO64_LOG) \
+	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
+	@echo "cargo-procmacro64-test passed"
 
 # Every layer: host unit tests, a normal boot (BIOS and UEFI) with its
 # self-tests, the fault boots, and the AArch64 kernel.

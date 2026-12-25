@@ -228,6 +228,55 @@ pub fn unsigned_refusal(name: &str, size: u64, process_has: bool, in_system_lib:
     }
 }
 
+// ---- Carried names (k261-cargo-1) ---------------------------------------
+//
+// The user's choice for cargo: it carries build-code without using it,
+// and hands it only to the rustc processes it starts. The shell gives a
+// program whose manifest says `carries build-code` the name
+// `carried.build-code`, which the registry never answers a lookup of
+// (registry::protocol::CARRIED_PREFIX). posix_spawn, in a program holding
+// one, gives each program it starts a namespace of its own: every name
+// it has but the carried ones, and a carried one - under the name it
+// carries - only to the program CARRIED_TO names, and only if that
+// program is signed (its image, the bytes that will run, checked against
+// /bin/signed as the shell checks a program it runs by name). Build
+// scripts, test programs and anything else are not that program: they
+// never get it, neither to use nor to carry.
+
+/// A carried name's prefix: the registry's.
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// Who each carried name is handed to: the program, as a path from the
+/// root (as posix_spawn resolves it, no `/` in front). build-code goes to
+/// the system's rustc alone - a project naming a "rustc" of its own
+/// (RUSTC, `build.rustc`, a wrapper) gets nothing, nor does /bin/rustc
+/// if it is not the signed one.
+pub const CARRIED_TO: &[(&str, &str)] = &[(CODE_NAME, "bin/rustc")];
+
+/// Whether `name` is a carried name.
+pub fn is_carried(name: &str) -> bool {
+    name.starts_with(CARRIED_PREFIX)
+}
+
+/// Whether some carried name may go to `program` (a path from the root,
+/// as CARRIED_TO's): only then is its signature worth checking.
+pub fn carried_to(program: &str) -> bool {
+    CARRIED_TO.iter().any(|&(_, to)| to == program)
+}
+
+/// What a carrier's name `name` is for the program it starts, `program`
+/// (a path from the root), `signed` or not: (its name there, the
+/// carrier's), or None - not given. A name that is not carried is given
+/// as it is; a carried one only to its CARRIED_TO program when signed,
+/// as the name it carries.
+pub fn handed_on<'a>(name: &'a str, program: &str, signed: bool) -> Option<(&'a str, &'a str)> {
+    let Some(carried) = name.strip_prefix(CARRIED_PREFIX) else {
+        return Some((name, name));
+    };
+    let to = CARRIED_TO.iter().any(|&(what, to)| what == carried && to == program);
+    (to && signed).then_some((carried, name))
+}
+
 /// LoadFile (idl/imaged.idl, version 4), written into `out`: its length.
 /// As `load`, for the unsigned library file named `name`.
 pub fn load_file(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option<usize> {
@@ -759,6 +808,26 @@ mod tests {
         assert!(unsigned_refusal("libd.so", 0, false, false).unwrap().contains("empty"));
         assert!(unsigned_refusal("libd.so", UNSIGNED_MAX + 1, false, false).unwrap().contains("128 MiB"));
         assert_eq!(unsigned_refusal("libd.so", UNSIGNED_MAX, false, false), None);
+    }
+
+    /// k261-cargo-1: a carrier's names for what it starts - build-code
+    /// to the signed /bin/rustc alone.
+    #[test]
+    fn a_carried_name_goes_to_the_signed_rustc_alone() {
+        let rustc = "bin/rustc";
+        assert_eq!(handed_on("carried.build-code", rustc, true), Some(("build-code", "carried.build-code")));
+        assert_eq!(handed_on("carried.build-code", rustc, false), None, "an unsigned /bin/rustc");
+        for other in ["target/debug/build/hello-1a2b/build-script-build", "target/debug/deps/hello-1a2b", "home/ann/rustc", "rustc", "bin/rustc2", "bin/rustcx", "bin/cargo", "/bin/rustc", "system/bin/rustc", "bin/sh"] {
+            assert_eq!(handed_on("carried.build-code", other, true), None, "{other}");
+            assert_eq!(handed_on("files", other, true), Some(("files", "files")), "{other}: its other names as they are");
+        }
+        assert_eq!(handed_on("carried.files", rustc, true), None, "only what CARRIED_TO says");
+        assert_eq!(handed_on("carried.", rustc, true), None);
+        assert_eq!(handed_on("build-code", "bin/sh", false), Some(("build-code", "build-code")), "not carried: inherited as before");
+        assert!(carried_to(rustc));
+        assert!(!carried_to("bin/cargo") && !carried_to("target/debug/build/x/build-script-build"));
+        assert!(is_carried("carried.build-code") && !is_carried("build-code"));
+        assert_eq!(CARRIED_PREFIX, "carried.", "the registry's and servicefile's");
     }
 
     /// LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text

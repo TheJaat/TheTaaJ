@@ -1282,6 +1282,12 @@ fn start(
         // In its own tree, it starts at its root.
         Ok((file, directory, memory, size)) => {
             let directory = if root.is_some() { String::new() } else { directory };
+            // k261-cargo-1: a carrier hands its carried name to one
+            // program alone, if signed - checked here, on the image that
+            // will run, before imaged is handed it; and only for that
+            // program in a carrier (rustc started by cargo), never for
+            // any other start.
+            let signed = root.is_none() && crate::imaged::carried_to(&file) && carrier() && program_signed(&file, memory, size);
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
             let image = match prepared(&file, memory, size) {
@@ -1293,7 +1299,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some());
+            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), exec, level.is_some(), signed);
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1566,6 +1572,72 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
     })
 }
 
+/// Whether this program carries a name to hand on (k261-cargo-1: its
+/// manifest says `carries build-code`, cargo's): asked of the registry
+/// once - a program's names never change - and kept. 0 not asked yet,
+/// 1 no, 2 yes.
+static CARRIES: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn carrier() -> bool {
+    match CARRIES.load(Ordering::Relaxed) {
+        0 => {
+            let carries = taaj::services()
+                .and_then(|services| services.list().ok())
+                .is_some_and(|names| names.iter().any(|name| crate::imaged::is_carried(name)));
+            CARRIES.store(if carries { 2 } else { 1 }, Ordering::Relaxed);
+            carries
+        }
+        known => known == 2,
+    }
+}
+
+/// Whether the program `file` (a path from the root) read into `memory`
+/// (sealed, `size` bytes) is signed (K106), as the shell asks before it
+/// gives a program its manifest's names: the bytes that will run, hashed
+/// and checked against /bin/signed. A disk with no key trusted checks
+/// nothing, as the shell's: whatever could write /bin could write a key.
+fn program_signed(file: &str, memory: Handle, size: u64) -> bool {
+    with(|state| {
+        let files: &taaj::files::Files = state.files()?;
+        let trust = taaj::signed::Trust::load(files, "");
+        Some(matches!(trust.check(file, memory, size), taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked))
+    })
+    .unwrap_or(false)
+}
+
+/// The registry handed to a program this one starts: a copy of this
+/// program's own, the same names - or, from a carrier (k261-cargo-1),
+/// a namespace of the child's own: every name but the carried ones, and
+/// a carried one as what it carries only to its program, `signed`
+/// (`imaged::handed_on`). None if it cannot be given (as before: the
+/// program then has no names).
+fn child_registry(services: &taaj::services::Services, name: &str, file: &str, signed: bool) -> Result<Option<Handle>, c_int> {
+    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
+    if !carrier() {
+        return Ok(taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok());
+    }
+    let names = services.list().map_err(|_| EPERM)?;
+    let kept: Vec<(&str, &str)> = names.iter().filter_map(|listed| crate::imaged::handed_on(listed, file, signed)).collect();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    services.narrow(&registry_label(name), &kept).map(Some).map_err(|_| EPERM)
+}
+
+/// A namespace's label for the registry's log, from the program's name,
+/// as the shell makes one: the last part of a path, each character a
+/// name may not have (registry::protocol::valid_name) as '-' - a label
+/// the registry refuses would refuse the start.
+fn registry_label(name: &str) -> String {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let label: String = last
+        .chars()
+        .take(32) // registry::protocol::NAME_MAX
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' { c } else { '-' })
+        .collect();
+    if label.is_empty() { String::from("program") } else { label }
+}
+
 /// A registry for a program in a tree of its own: this program's names,
 /// each meaning what it means here, but the file services - "files",
 /// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
@@ -1575,11 +1647,17 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
 /// nothing is left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
-    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).map(|name| (name, name)).collect();
+    // Nor a carried name (k261-cargo-1): a box is never handed one.
+    let kept: Vec<(&str, &str)> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages") && !crate::imaged::is_carried(name))
+        .map(|name| (name, name))
+        .collect();
     if kept.is_empty() {
         return Ok(None);
     }
-    services.narrow(name, &kept).map(Some).map_err(|_| EPERM)
+    services.narrow(&registry_label(name), &kept).map(Some).map_err(|_| EPERM)
 }
 
 /// The request to init, with the image and the handles handed down
@@ -1632,6 +1710,7 @@ fn ask_init(
     root: Option<&taaj::files::File>,
     exec: bool,
     stopped: bool,
+    signed: bool,
 ) -> Result<Handle, c_int> {
     use abi::startup::{KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1653,10 +1732,17 @@ fn ask_init(
         standard.close();
         return Err(EPERM); // not given the right to start programs
     };
-    // A copy to hand down, which the new program may hand down again.
-    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
+    // A copy to hand down, which the new program may hand down again -
+    // or, from a carrier, a namespace of the child's own (k261-cargo-1).
     let registry = match root {
-        None => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+        None => match child_registry(&services, name, file, signed) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
+                return Err(code);
+            }
+        },
         // In a tree of its own: every name this program has, but the
         // files. None at all if those were all.
         Some(_) => match sandbox_registry(&services, name) {
