@@ -58,7 +58,7 @@ use crate::format::{
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
-    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, Quota,
+    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, WIPE_OWED_FILE, RESEAL_OWED_FILE, Quota,
     FEATURE_COMPRESSION, FEATURE_INLINE, VERSION_INLINE, FEATURE_VOLUME_ID, VERSION_VOLUME_ID, VOLUME_ID_SIZE, FEATURE_ENCRYPTED, FEATURE_USER_KEYS, VERSION_ENCRYPTED, INLINE_MAX, INLINE_DEPTH, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
@@ -838,6 +838,49 @@ pub enum Wiped {
     Sealed,
 }
 
+/// What `Volume::delete_wiped_begin` did (k184-wipe-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WipeBegun {
+    /// Removed, and the wipe of the free space owed: its record is on the
+    /// disk. `still_reached`: another name of the file or a snapshot
+    /// still reaches its bytes, which no wipe of the free space reaches.
+    Owed { still_reached: bool },
+    /// Removed only, by design: an encrypted volume's free blocks hold
+    /// nothing but what its key sealed.
+    Sealed,
+}
+
+/// A home's files being sealed with their user's key (K184, k184-wipe-1):
+/// begun by `Volume::reseal_begin`, a file or directory a step
+/// (`reseal_step`), between other work.
+#[derive(Debug)]
+pub struct Reseal {
+    user: u16,
+    home: String,
+    /// What is still to be looked at, deepest last.
+    pending: Vec<String>,
+    /// Files written again, sealed with the user's key.
+    pub files: u64,
+    /// Files and directories left as they were, sealed with another
+    /// user's key: not this user's to take.
+    pub others: u64,
+}
+
+impl Reseal {
+    /// Whose key the files are being sealed with.
+    pub fn user(&self) -> u16 {
+        self.user
+    }
+
+    /// The directory whose files are being sealed.
+    pub fn home(&self) -> &str {
+        &self.home
+    }
+}
+
+/// The bytes a read and a write of a file's re-seal take at a time.
+const RESEAL_CHUNK: usize = 64 * BLOCK_SIZE;
+
 /// Whether an error says the disk holds something damaged - not a
 /// failure to reach it.
 fn damage(error: &Error) -> bool {
@@ -1507,6 +1550,202 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::NotEmpty);
         }
         self.set_meta(path, true, |meta, _, _| meta.key = user)
+    }
+
+    /// The directory `path` and what is under it sealed with `user`'s key
+    /// (K184, k184-wipe-1): a home made before per-user keys reached it
+    /// (k184-2 for users, k184-rest-3 for administrators), which `set_key`
+    /// does not take - it is not empty. The directory takes the key at
+    /// once, so what is made in it from now on is sealed with it; what is
+    /// already there is written again a file a step (`reseal_step`), its
+    /// key and its new data in one commit, so a crash leaves each file
+    /// either as it was or sealed whole.
+    ///
+    /// Crash-safe by a record (`RESEAL_OWED_FILE`), written in the same
+    /// commit as the directory's key and taken out when the walk ends: a
+    /// directory whose key is `user`'s and which the record does not name
+    /// is done (None, nothing written). One the record names is walked
+    /// again from its top; files already sealed with the key are passed
+    /// over. A directory or file under it sealed with another user's key
+    /// is left as it is (`Reseal::others`).
+    ///
+    /// Needs `user`'s key loaded (Locked if not). Refused for the root,
+    /// for a directory with another user's key (Exists), in a clone, and
+    /// on a volume made without per-user keys. A caller holding changes
+    /// (J71) has those committed first, and still holds after.
+    pub fn reseal_begin(&mut self, path: &str, user: u16) -> Result<Option<Reseal>> {
+        if !self.has_user_keys() {
+            return Err(Error::Corrupt(String::from("this volume has no per-user keys (made without them)")));
+        }
+        self.not_in_clone()?;
+        let home = components(path)?.join("/");
+        if user == 0 || home.is_empty() {
+            return Err(Error::BadSize);
+        }
+        let meta = self.metadata(&home)?;
+        if meta.kind != TYPE_DIR {
+            return Err(Error::NotDirectory);
+        }
+        if meta.key != 0 && meta.key != user {
+            return Err(Error::Exists);
+        }
+        if self.device.user_key(user) != Some(true) {
+            return Err(Error::Locked);
+        }
+        let mut owed = self.reseals_owed()?;
+        let listed = owed.iter().any(|(u, p)| *u == user && *p == home);
+        if meta.key == user && !listed {
+            return Ok(None);
+        }
+        if !listed {
+            owed.push((user, home.clone()));
+        }
+        self.held_alone(|v| {
+            if meta.key != user {
+                v.set_meta(&home, false, |meta, _, _| meta.key = user)?;
+            }
+            if !listed {
+                v.change(|v| v.write_reseal_record(&owed))?;
+            }
+            Ok(())
+        })?;
+        Ok(Some(Reseal { user, home: home.clone(), pending: alloc::vec![home], files: 0, others: 0 }))
+    }
+
+    /// The re-seal's next file or directory: whether it is done. A
+    /// directory takes the key (if it has none) and its entries are
+    /// looked at next; a file with none is written again sealed with it.
+    /// Once nothing is left, the directory goes out of the record. Locked
+    /// if the user's key was let go meanwhile (their last session ended):
+    /// the record keeps it for their next log-in.
+    pub fn reseal_step(&mut self, reseal: &mut Reseal) -> Result<bool> {
+        if self.device.user_key(reseal.user) != Some(true) {
+            return Err(Error::Locked);
+        }
+        let Some(path) = reseal.pending.pop() else {
+            let mut owed = self.reseals_owed()?;
+            let before = owed.len();
+            owed.retain(|(user, path)| !(*user == reseal.user && *path == reseal.home));
+            if owed.len() != before {
+                self.held_alone(|v| v.change(|v| v.write_reseal_record(&owed)))?;
+            }
+            return Ok(true);
+        };
+        let meta = match self.metadata(&path) {
+            Ok(meta) => meta,
+            // Removed since it was listed.
+            Err(Error::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match meta.kind {
+            TYPE_DIR => {
+                if meta.key != reseal.user {
+                    if meta.key != 0 {
+                        reseal.others += 1;
+                        return Ok(false);
+                    }
+                    self.held_alone(|v| v.set_meta(&path, false, |meta, _, _| meta.key = reseal.user))?;
+                }
+                for entry in self.list_in(&path)? {
+                    reseal.pending.push(entry.path);
+                }
+            }
+            TYPE_FILE if meta.key == reseal.user => {}
+            TYPE_FILE if meta.key != 0 => reseal.others += 1,
+            TYPE_FILE => {
+                let user = reseal.user;
+                self.held_alone(|v| v.reseal_file(&path, user, &meta))?;
+                reseal.files += 1;
+            }
+            // A symbolic link: its target is in its inode, under the
+            // volume's key as every name is.
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// The file at `path`, its key made `user`'s and its data written
+    /// again a chunk at a time - sealed with that key, as `write_at`
+    /// seals a file's blocks with its key - its modified time kept.
+    fn reseal_file(&mut self, path: &str, user: u16, meta: &Metadata) -> Result<()> {
+        self.set_meta(path, false, |meta, _, _| meta.key = user)?;
+        if meta.size == 0 {
+            return Ok(());
+        }
+        let file = self.lookup(path)?;
+        let mut buffer = vec![0u8; RESEAL_CHUNK.min(usize::try_from(meta.size).unwrap_or(RESEAL_CHUNK))];
+        let mut offset = 0u64;
+        while offset < meta.size {
+            let got = self.read_file(&file, offset, &mut buffer)?;
+            if got == 0 {
+                break;
+            }
+            self.write_at(path, offset, &buffer[..got])?;
+            offset += got as u64;
+        }
+        self.set_times(path, None, Some(meta.modified))
+    }
+
+    /// `work`'s changes committed together, apart from any the caller
+    /// holds (J71: those are committed first, and holding goes on after),
+    /// or none of them: a failure drops what it held.
+    fn held_alone(&mut self, work: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        self.commit_held_first()?;
+        let was_holding = core::mem::replace(&mut self.holding, false);
+        self.hold();
+        let result = match work(self) {
+            Ok(()) => self.commit_held(),
+            Err(error) => {
+                if self.pending.is_some() && self.lost.is_none() {
+                    self.lost = Some(Error::Corrupt("a re-seal's change that failed".into()));
+                }
+                let _ = self.commit_held();
+                Err(error)
+            }
+        };
+        self.holding = was_holding;
+        result
+    }
+
+    /// The homes whose re-seal is owed (`RESEAL_OWED_FILE`): user and
+    /// path, as begun. An entry that does not read ends the list.
+    fn reseals_owed(&mut self) -> Result<Vec<(u16, String)>> {
+        let Some(entry) = self.find_in(self.whole_root(), RESEAL_OWED_FILE)? else {
+            return Ok(Vec::new());
+        };
+        let bytes = self.read_whole(&entry)?;
+        let mut owed = Vec::new();
+        let mut at = 0;
+        while let Some(head) = bytes.get(at..at + 4) {
+            let user = u16::from_le_bytes([head[0], head[1]]);
+            let length = usize::from(u16::from_le_bytes([head[2], head[3]]));
+            let Some(Ok(path)) = bytes.get(at + 4..at + 4 + length).map(core::str::from_utf8) else { break };
+            owed.push((user, String::from(path)));
+            at += 4 + length;
+        }
+        Ok(owed)
+    }
+
+    /// The record of re-seals owed made `owed`, in the tree being
+    /// changed: removed when it is empty.
+    fn write_reseal_record(&mut self, owed: &[(u16, String)]) -> Result<()> {
+        let root = if owed.is_empty() {
+            if self.find_in(self.root(), RESEAL_OWED_FILE)?.is_none() {
+                return Ok(());
+            }
+            self.rewrite_path_from(self.root(), &[], RESEAL_OWED_FILE, None)?
+        } else {
+            let mut bytes = Vec::new();
+            for (user, path) in owed {
+                let length = u16::try_from(path.len()).map_err(|_| Error::Name)?;
+                bytes.extend_from_slice(&user.to_le_bytes());
+                bytes.extend_from_slice(&length.to_le_bytes());
+                bytes.extend_from_slice(path.as_bytes());
+            }
+            let entry = self.write_whole(RESEAL_OWED_FILE, &bytes)?;
+            self.rewrite_path_from(self.root(), &[], RESEAL_OWED_FILE, Some(entry))?
+        };
+        self.commit(root)
     }
 
     /// A block read through a pointer: checked against the CRC32 the
@@ -3186,7 +3425,7 @@ impl<D: BlockDevice> Volume<D> {
                 Some(new) => self.entries(new)?.into_iter().filter(|e| e.inode != 0).collect(),
                 None => Vec::new(),
             };
-            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE].iter().any(|name| entry.is_named(name));
+            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE, RESEAL_OWED_FILE].iter().any(|name| entry.is_named(name));
             for entry in after {
                 let old = before.remove(&entry.name);
                 if skip(&entry) {
@@ -3934,12 +4173,36 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.commit_held_first()?;
         let was_holding = core::mem::replace(&mut self.holding, false);
-        let result = self.delete_wiped_now(path);
+        let result = self.delete_wiped_now(path).and_then(|still_reached| {
+            let wiped = self.wipe_owed()?.unwrap_or(0);
+            Ok(if still_reached { Wiped::StillReached(wiped) } else { Wiped::Blocks(wiped) })
+        });
         self.holding = was_holding;
         result
     }
 
-    fn delete_wiped_now(&mut self, path: &str) -> Result<Wiped> {
+    /// `delete_wiped`'s first half (k184-wipe-1): the removal and the
+    /// record committed together, the wipe left owed - for a caller that
+    /// steps it between other work (`wipe_owed_start`, then `trim_step`
+    /// and `wipe_owed_end`): the file service, for `rm --wipe`. After it,
+    /// a crash leaves the record, and the next mount wipes. The same
+    /// refusals, and the same holding kept, as `delete_wiped`.
+    pub fn delete_wiped_begin(&mut self, path: &str) -> Result<WipeBegun> {
+        self.not_in_clone()?;
+        if self.encrypted() {
+            self.delete(path)?;
+            return Ok(WipeBegun::Sealed);
+        }
+        self.commit_held_first()?;
+        let was_holding = core::mem::replace(&mut self.holding, false);
+        let result = self.delete_wiped_now(path);
+        self.holding = was_holding;
+        result.map(|still_reached| WipeBegun::Owed { still_reached })
+    }
+
+    /// The removal and the record in one commit: whether another name of
+    /// the file, or a snapshot, still reaches its bytes after it.
+    fn delete_wiped_now(&mut self, path: &str) -> Result<bool> {
         let other_names = self.metadata(path)?.links > 1;
         let snapshots = match self.snapshots_dir(self.root())? {
             Some(dir) => !self.entries(dir)?.is_empty(),
@@ -3959,8 +4222,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(error);
         }
         self.commit_held()?;
-        let wiped = self.wipe_owed()?.unwrap_or(0);
-        Ok(if other_names || snapshots { Wiped::StillReached(wiped) } else { Wiped::Blocks(wiped) })
+        Ok(other_names || snapshots)
     }
 
     /// The record of a wipe owed, saying the block it has reached
@@ -5974,7 +6236,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE].iter().any(|name| entry.is_named(name)) {
+            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE, WIPE_OWED_FILE, RESEAL_OWED_FILE].iter().any(|name| entry.is_named(name)) {
                 continue;
             }
             // A name in the inode table: its number, before `resolve`
@@ -14731,6 +14993,51 @@ mod tests {
         assert!(matches!(v.delete_wiped("disk.key").unwrap(), Wiped::StillReached(_)));
         assert!(device_holds(&v.device, &KEY), "the snapshot keeps it");
         clean(v);
+    }
+
+    #[test]
+    fn a_wiped_removal_begun_leaves_the_wipe_owed_for_its_steps() {
+        // k184-wipe-1: the removal and the record now, the wipe stepped by
+        // the caller (the file service, between requests).
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.put("disk.key", &KEY).unwrap();
+        v.hold();
+        v.put("held", b"h").unwrap();
+        assert_eq!(v.delete_wiped_begin("disk.key").unwrap(), WipeBegun::Owed { still_reached: false });
+        assert!(v.lookup("disk.key").is_err());
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_some(), "the record, with the removal");
+        assert!(device_holds(&v.device, &KEY), "not wiped yet");
+        let generation = v.superblock().generation;
+        v.put("after", b"a").unwrap();
+        assert_eq!(v.superblock().generation, generation, "the caller still holds");
+        v.commit_held().unwrap();
+        // A crash now: the record is on the disk, so a mount owes the wipe.
+        let mut again = mounted(&v.device);
+        assert!(again.wipe_owed_start().unwrap().is_some());
+        // Stepped to its end, then the record removed.
+        let mut wipe = v.wipe_owed_start().unwrap().expect("owed");
+        let mut steps = 0;
+        while !v.trim_step(&mut wipe, 16).unwrap() {
+            steps += 1;
+        }
+        assert!(steps > 2);
+        v.wipe_owed_end().unwrap();
+        assert!(!device_holds(&v.device, &KEY), "no copy of the key on the raw device");
+        assert!(v.find_in(v.root(), WIPE_OWED_FILE).unwrap().is_none());
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "held"), b"h");
+        assert_eq!(read(&mut v, "after"), b"a");
+        // Still reached: another name.
+        v.put("k2", &KEY).unwrap();
+        v.link("k2", "k3").unwrap();
+        assert_eq!(v.delete_wiped_begin("k2").unwrap(), WipeBegun::Owed { still_reached: true });
+        // The refusals: what is not there, a clone.
+        assert!(matches!(v.delete_wiped_begin("none"), Err(Error::NotFound)));
+        v.snapshot("s").unwrap();
+        v.clone_snapshot("s", "c").unwrap();
+        assert!(matches!(v.in_clone("c", |v| v.delete_wiped_begin("k3")), Err(Error::InClone(_))));
     }
 
     #[test]

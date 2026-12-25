@@ -70,8 +70,10 @@ pub struct Who<'a> {
 /// A user's home, made if it is not there: owned by their number, mode
 /// 700 - one rule for every user, administrators too - and, on a disk
 /// made with per-user keys (K184), sealed with their own key while
-/// empty. One that is there is left as it is (an administrator may have
-/// changed it).
+/// empty. One that is there keeps its owner and mode (an administrator
+/// may have changed them); one made before per-user keys reached the
+/// disk is sealed with their key from now on (k184-wipe-1,
+/// `home_resealed`), the log-in having given it first.
 pub fn make_home(files: &Files, who: Who, log: &str) -> Result<(), &'static str> {
     let home = format!("/{}", who.home);
     // A disk with no /home yet: the first home makes it.
@@ -81,8 +83,30 @@ pub fn make_home(files: &Files, who: Who, log: &str) -> Result<(), &'static str>
             home_keyed(files, &home, who.number, log);
             files.set_owner(&home, who.number, who.number).and_then(|()| files.set_mode(&home, 0o700)).map_err(|_| "its owner and mode could not be set")
         }
-        Err(FileError::Refused(Status::Exists)) => Ok(()),
+        Err(FileError::Refused(Status::Exists)) => {
+            home_resealed(files, &home, who.number, log);
+            Ok(())
+        }
         Err(_) => Err("the home could not be made"),
+    }
+}
+
+/// Per-user keys (k184-wipe-1): a home that is there, on a disk made with
+/// them, given its user's key - their key loaded, at their log-in. If it
+/// has files sealed with the disk's key (made before per-user keys, or
+/// before k184-rest-3 for an administrator), the file service seals them
+/// with it one by one between requests, and says so in its log when done.
+/// Already theirs: nothing. Silent where nothing can change: a plain
+/// disk, their key not loaded (a session without their ring), a home an
+/// administrator gave another user's key.
+pub fn home_resealed(files: &Files, home: &str, number: u32, log: &str) {
+    let Ok(user) = u16::try_from(number) else { return };
+    match files.user_key_set(home, user) {
+        Ok(true) => println!("[{log}] user {number}'s home: its files are being sealed with their own key"),
+        // Done before: empty and given it now, or theirs already.
+        Ok(false) => {}
+        Err(FileError::Refused(Status::NotSupported | Status::Locked | Status::Exists)) => {}
+        Err(error) => println!("[{log}] user {number}'s home: not sealed with their key: {}", error.describe()),
     }
 }
 
@@ -92,7 +116,7 @@ pub fn make_home(files: &Files, who: Who, log: &str) -> Result<(), &'static str>
 pub fn home_keyed(files: &Files, home: &str, number: u32, log: &str) {
     let Ok(user) = u16::try_from(number) else { return };
     match files.user_key_set(home, user) {
-        Ok(()) => println!("[{log}] user {number}'s home is sealed with their own key"),
+        Ok(_) => println!("[{log}] user {number}'s home is sealed with their own key"),
         Err(FileError::Refused(Status::NotSupported)) => {}
         Err(error) => println!("[{log}] user {number}'s home: their key not set: {}", error.describe()),
     }

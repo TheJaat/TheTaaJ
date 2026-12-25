@@ -370,6 +370,12 @@ impl<K: Sticks> Store for Mounts<K> {
         self.on(name, true, |s, rest| s.remove(rest))
     }
 
+    /// On the base or a stick mounted to be written: its owed wipe is
+    /// stepped with the others' (`owed_wipe_step`).
+    fn remove_wiped(&mut self, name: &str) -> Result<u8, Status> {
+        self.on(name, true, |s, rest| s.remove_wiped(rest))
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         match self.both(from, to)? {
             None => self.base.rename(from, to),
@@ -540,8 +546,16 @@ impl<K: Sticks> Store for Mounts<K> {
         self.base.user_key_remove(user)
     }
 
-    fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {
+    fn user_key_set(&mut self, path: &str, user: u16) -> Result<bool, Status> {
         self.base.user_key_set(path, user)
+    }
+
+    fn reseal_owed(&self) -> bool {
+        self.base.reseal_owed()
+    }
+
+    fn reseal_step(&mut self) -> Option<crate::ResealStep> {
+        self.base.reseal_step()
     }
 
     fn user_key_volume(&mut self) -> Result<[u8; 16], Status> {

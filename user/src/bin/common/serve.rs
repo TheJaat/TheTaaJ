@@ -1255,7 +1255,7 @@ pub fn serve_extra<'a, S: Store>(
         }
         // A scrub under way (J116) goes on while nothing else is asked:
         // the wait gives up at once, and a step is taken.
-        let wait = (service.scrub.is_some() || service.trim.is_some() || service.store.owed_wipe()).then(taaj::ticks);
+        let wait = (service.scrub.is_some() || service.trim.is_some() || service.store.owed_wipe() || service.store.reseal_owed()).then(taaj::ticks);
         // (The top of the loop is counted to the request before.)
         service.times.lap(TOP);
         if service.times.on && service.times.count + 1 >= TIMES_EVERY {
@@ -1302,6 +1302,7 @@ pub fn serve_extra<'a, S: Store>(
                 }
                 scrub_step(&mut service);
                 trim_step(&mut service);
+                reseal_step(&mut service);
                 continue;
             }
             Err(error) => {
@@ -1430,6 +1431,7 @@ pub fn serve_extra<'a, S: Store>(
         // finishes it. So does a trim.
         scrub_step(&mut service);
         trim_step(&mut service);
+        reseal_step(&mut service);
         // The test of a service that stops answering: answered - so
         // the one who asked is not the one kept waiting - then silence.
         if let Some(ticks) = stall {
@@ -2140,14 +2142,31 @@ fn scrub_step<S: Store>(service: &mut Service<S>) {
     }
 }
 
-/// One step of a wipe owed since a crash (k184-rest-4), if one is under
-/// way: begun at the mount, from where its record says it reached, and
+/// One step of a wipe owed since a crash (k184-rest-4), or by a wiped
+/// removal just now (REMOVE_WIPED, k184-wipe-1), if one is under way:
+/// begun at the mount or the removal, from where its record says, and
 /// stepped as a wipe asked for is, so requests are answered meanwhile.
 fn owed_wipe_step<S: Store>(service: &mut Service<S>) {
     match service.store.owed_wipe_step(WIPE_BUDGET) {
         None => {}
         Some(Ok(blocks)) => println!("[{}] the wipe a key file's removal owed is done: {blocks} blocks written with zeroes", service.name),
         Some(Err(status)) => println!("[{}] the wipe a key file's removal owed stopped: {}; again at the next mount", service.name, status.describe()),
+    }
+}
+
+/// One file of a home being sealed with its user's key (k184-wipe-1,
+/// begun by the log-in's USER_KEY_SET on a home made before per-user
+/// keys), if one is: requests are answered between its steps.
+fn reseal_step<S: Store>(service: &mut Service<S>) {
+    match service.store.reseal_step() {
+        None => {}
+        Some(fileserver::ResealStep::Done { user, files, others }) => {
+            let left = if others > 0 { alloc::format!("; {others} left with another user's key") } else { alloc::string::String::new() };
+            println!("[{}] user {user}'s home sealed with their own key: {files} files written again{left}", service.name);
+        }
+        Some(fileserver::ResealStep::Stopped { user, status }) => {
+            println!("[{}] user {user}'s home: sealing it with their key stopped: {}; again at their next log-in", service.name, status.describe())
+        }
     }
 }
 

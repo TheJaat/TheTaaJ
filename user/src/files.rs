@@ -1461,11 +1461,17 @@ impl Files {
         self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_REMOVE, &user.to_le_bytes(), &mut reply).map(|_| ())
     }
 
-    /// The empty directory `path` given `user`'s key (0: none): what is
-    /// made in it takes it.
-    pub fn user_key_set(&self, path: &str, user: u16) -> Result<(), FileError> {
+    /// The directory `path` given `user`'s key (0: none, an empty one
+    /// only): what is made in it takes it. One with files in it (a home
+    /// made before per-user keys, k184-wipe-1) is sealed with the key file
+    /// by file by the file service, which needs the key loaded: true if
+    /// that was begun (or is under way). A service from before answers
+    /// nothing: false.
+    pub fn user_key_set(&self, path: &str, user: u16) -> Result<bool, FileError> {
         let mut reply = MessageBuffer::zeroed();
-        self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_SET, &user.to_le_bytes(), &mut reply).map(|_| ())
+        let n = self.call_with(protocol::USER_KEY, path, protocol::USER_KEY_SET, &user.to_le_bytes(), &mut reply)?;
+        // n counts the payload, after the status byte.
+        Ok(n >= 1 && reply[1] == 1)
     }
 
     /// A writable clone `name` of the snapshot `snapshot` (snap-3).
@@ -1696,6 +1702,45 @@ impl Files {
         let mut reply = MessageBuffer::zeroed();
         self.call(protocol::REMOVE, name, 0, &[], &mut reply).map(|_| ())
     }
+
+    /// Removes the file `name` and wipes its bytes (k184-wipe-1, `rm
+    /// --wipe`, for key material): the file service writes zeroes over
+    /// the free space in steps from now on, and a crash leaves that owed
+    /// to the next mount. What was done; `Wipe::NotWiped` from a file
+    /// service that only removed it (one from before this).
+    pub fn remove_wiped(&self, name: &str) -> Result<Wipe, FileError> {
+        let (_, _, mount) = self.route(name);
+        if mount {
+            return Err(FileError::Refused(Status::MountPoint));
+        }
+        let mut reply = MessageBuffer::zeroed();
+        let n = self.call(protocol::REMOVE, name, protocol::REMOVE_WIPED, &[], &mut reply)?;
+        // n counts the payload, after the status byte: WIPED, then one.
+        if n < 9 || reply[1..9] != protocol::WIPED.to_le_bytes() {
+            return Ok(Wipe::NotWiped);
+        }
+        Ok(match reply[9] {
+            protocol::WIPE_OWED => Wipe::Owed,
+            protocol::WIPE_STILL_REACHED => Wipe::StillReached,
+            protocol::WIPE_SEALED => Wipe::Sealed,
+            _ => Wipe::NotWiped,
+        })
+    }
+}
+
+/// What a wiped removal did (`Files::remove_wiped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wipe {
+    /// Removed; the free space being written with zeroes.
+    Owed,
+    /// Removed and the wipe begun, but another name of the file or a
+    /// snapshot still holds its bytes: the wipe does not reach them.
+    StillReached,
+    /// Removed only, on an encrypted disk: its free blocks hold nothing
+    /// readable without the disk's key.
+    Sealed,
+    /// Removed, not wiped: the file service did not say it wiped.
+    NotWiped,
 }
 
 /// Closes each of `handles`, for when they are not wanted any more and

@@ -36,7 +36,8 @@
 # put on the system disk as disk.key. The third boot: mnt waits for the
 # key ring, /mnt absent; the ring is made (`keyring unlock < pass`), the
 # key taken in (`keyring import seal disk /disk.key`) and the file
-# removed; /mnt appears, and is written. The fourth: the ring locked at
+# removed; /mnt appears, and is written; a second key file taken away
+# by `rm --wipe` (k184-wipe-1), its bytes wiped with it. The fourth: the ring locked at
 # the start, mnt waiting, /mnt absent until the passphrase is given;
 # then there, with what the third wrote. Read back here; the key file
 # nowhere on the system disk.
@@ -160,6 +161,12 @@ echo "tfscrypt: the encrypted volume mounted at /mnt by mnt with the key in /etc
 # file but /disk.key - and the wipe must leave no copy of either.
 "$TFSTOOL" rm "$DISK" tfscrypt.key > /dev/null || fail "/tfscrypt.key could not be removed"
 "$TFSTOOL" put "$DISK" disk.key "$KEY" > /dev/null || fail "the key could not be put on the system disk"
+# Another key file, for `rm --wipe` (k184-wipe-1), written twice: an
+# older copy in blocks freed, which the wipe must reach too.
+KEY2="$LOG.key2"
+python3 -I -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(32))' "$KEY2"
+"$TFSTOOL" put "$DISK" other.key "$KEY2" > /dev/null || fail "the second key could not be put on the system disk"
+"$TFSTOOL" put "$DISK" other.key "$KEY2" > /dev/null || fail "the second key could not be put on the system disk again"
 printf 'tfscrypt-passphrase\n' > "$LOG.pass"
 "$TFSTOOL" put "$DISK" pass "$LOG.pass" > /dev/null || fail "the passphrase's file could not be put on the system disk"
 rm -f "$LOG.pass"
@@ -201,12 +208,16 @@ holds_key() {
     python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' "$DISK" "$KEY"
 }
 holds_key || fail "the key's bytes are not on the system disk before the boot: the wipe's check would prove nothing"
+holds_key2() {
+    python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[2], "rb").read() in open(sys.argv[1], "rb").read() else 1)' "$DISK" "$KEY2"
+}
+holds_key2 || fail "the second key's bytes are not on the system disk before the boot"
 
 LOG3="$LOG.keyd"
 echo "Booting $ARCH on two CPUs: the key taken into the key ring, its file removed and the free space wiped (log: $LOG3)..."
 boot "$LOG3" "see:[shell],ready see:[keyd],ready $(names 'ls /mnt') ret ~ \
 $(names 'keyring unlock < pass') ret see~~:keyring:,unlocked $(names 'keyring import seal disk /disk.key') ret ~ $(names 'rm /disk.key') ret ~ \
-$(names 'fstrim --wipe /') ret ~ \
+$(names 'fstrim --wipe /') ret ~ $(names 'rm --wipe /other.key') ret see~~:removal,owed,is,done: \
 $(names 'echo 00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF | keyring import seal piped -') ret ~ \
 $(names 'echo 0123 | keyring import seal short -') ret ~ $(names 'ls /mnt') ret ~ $(names 'cat /mnt/hello.txt') ret ~ $(names 'write /mnt/keyd.txt sealed by the key ring') ret ~ \
 $(names 'cat /mnt/keyd.txt') ret ~ $(names 'echo == end ==') ret ~"
@@ -224,6 +235,13 @@ has "$LOG3" '^sealed by the key ring' "keyd.txt was not written and read back"
 # anywhere on the system disk, older copies copy-on-write left included.
 has "$LOG3" '^fstrim: /: [0-9]+ free blocks written with zeroes' "fstrim --wipe did not wipe the system disk's free space"
 ! holds_key || fail "the key's bytes are still on the system disk after rm /disk.key and fstrim --wipe"
+# rm --wipe (k184-wipe-1), after fstrim's wipe: the removal and the wipe
+# owed in one commit, the wipe stepped by the file service, done before
+# the poweroff - and no copy of the second key left, its older one too.
+has "$LOG3" '^rm: /other\.key: removed; its bytes are being wiped' "rm --wipe did not say it removed and wiped /other.key"
+has "$LOG3" "^$PROMPT\[[a-z.]+\] the wipe a key file's removal owed is done: [0-9]+ blocks written with zeroes" "the file service did not finish rm --wipe's wipe"
+! holds_key2 || fail "the second key's bytes are still on the system disk after rm --wipe /other.key"
+"$TFSTOOL" get "$DISK" other.key > /dev/null 2>&1 && fail "the key ring's: /other.key was not removed"
 # A key from standard input, as hex (k184-rest-1): no file at all; and
 # one too short refused, nothing kept.
 has "$LOG3" '^keyring: imported piped, a seal key, from standard input$' "keyring import NAME - did not take a key piped in as hex"
@@ -321,6 +339,6 @@ echo "tfscrypt: mkvol made an encrypted volume through keyd (a keyd-volume slot,
 python3 -I -c 'import sys; k = open(sys.argv[1], "rb").read(); d = open(sys.argv[2], "rb").read(); sys.exit(1 if len(k) != 32 or k in d else 0)' "$KEY" "$LOG4.kept" || fail "the key ring's: the kept key's file holds the volume's key in the clear"
 rm -f "$LOG4.kept"
 grep -aqF 'sealed by the key ring' "$VOLUME" && fail "the key ring's: keyd.txt is on the disk in the clear"
-rm -f "$KEY" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs" "$LOG.options" "$LOG.rekey"
+rm -f "$KEY" "$KEY2" "$VOLUME" "$MADE" "$LOG.hello" "$LOG.mkfs" "$LOG.options" "$LOG.rekey"
 echo "tfscrypt: the key taken into the key ring (keyd:disk); mnt waited for the ring, /mnt absent until it was unlocked, then mounted with keyd's key - on two CPUs, after the import and after a locked start; read back here, clean, the key kept sealed"
 exit 0

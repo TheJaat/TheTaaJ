@@ -361,6 +361,12 @@ impl Nodes {
         if matches!(request.op, protocol::CRASH | protocol::STALL | protocol::MKINDEX | protocol::RMINDEX) && self.get(id).is_some_and(|node| node.view.is_some()) {
             return Err(Status::NotPermitted);
         }
+        // A wiped removal (k184-wipe-1) writes over the whole disk's free
+        // space, as TRIM's wipe, which only the root channel may ask: not
+        // a user's view's to ask.
+        if request.op == protocol::REMOVE && request.number == protocol::REMOVE_WIPED && self.get(id).is_some_and(|node| node.view.is_some()) {
+            return Err(Status::NotPermitted);
+        }
         let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
@@ -431,6 +437,7 @@ impl Nodes {
         let path = String::from(path);
         let request = *request;
         match request.op {
+            protocol::REMOVE if request.number == protocol::REMOVE_WIPED => self.remove_wiped(store, &path, out),
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
@@ -946,6 +953,19 @@ impl Nodes {
         store.remove(path)?;
         self.forget(path);
         Ok(())
+    }
+
+    /// REMOVE with REMOVE_WIPED `path` (k184-wipe-1): a file nobody has
+    /// open - an open one's reader keeps its bytes, which no wipe then
+    /// reaches (Busy) - removed and its bytes wiped (`Store::remove_wiped`).
+    /// The answer: WIPED, then what was done.
+    fn remove_wiped(&mut self, store: &mut impl Store, path: &str, out: &mut [u8]) -> Result<usize, Status> {
+        if store.stat(path)?.0 == Kind::File && self.file_open(path) {
+            return Err(Status::Busy);
+        }
+        let length = crate::remove_wiped(store, path, out)?;
+        self.forget(path);
+        Ok(length)
     }
 
     /// Nodes on `path`, which is not there any more, find nothing.
@@ -1609,6 +1629,44 @@ mod tests {
         DiskStore::mount(device).unwrap()
     }
 
+    /// REMOVE with REMOVE_WIPED (k184-wipe-1): refused for a file open
+    /// (its reader keeps the bytes) and a directory; else removed, and
+    /// answered WIPED then WIPE_OWED, the wipe owed to the store's steps.
+    #[test]
+    fn a_wiped_removal_is_answered_as_one_and_refused_for_an_open_file_or_a_directory() {
+        const KEY: &[u8] = b"k184-wipe-1: a key rm --wipe takes";
+        let holds = |store: &DiskStore<MemDevice>| store.device().blocks.iter().any(|b| b.windows(KEY.len()).any(|w| w == KEY));
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "k", KEY), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        let reading = open_node(&mut nodes, &mut store, ROOT, "k", open::READ).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]).0, Status::Busy);
+        assert_eq!(read(&mut nodes, &mut store, reading, ""), Ok(KEY.to_vec()), "not removed");
+        nodes.close(&mut store, reading);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d", protocol::REMOVE_WIPED, &[]).0, Status::IsDirectory);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "none", protocol::REMOVE_WIPED, &[]).0, Status::NotFound);
+        let (status, payload) = ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "k", protocol::REMOVE_WIPED, &[]);
+        assert_eq!(status, Status::Ok);
+        let mut said = protocol::WIPED.to_le_bytes().to_vec();
+        said.push(protocol::WIPE_OWED);
+        assert_eq!(payload, said);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::STAT, "k", 0, &[]).0, Status::NotFound);
+        assert!(holds(&store), "the wipe is owed, not done yet");
+        assert!(store.owed_wipe());
+        while store.owed_wipe() {
+            if let Some(done) = store.owed_wipe_step(64) {
+                assert!(done.unwrap() > 0);
+            }
+        }
+        assert!(!holds(&store), "no copy of the key left");
+        // A plain REMOVE still answers nothing (no WIPED).
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "plain", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "plain", 0, &[]), (Status::Ok, Vec::new()));
+        assert!(!store.owed_wipe());
+    }
+
     #[test]
     fn modes_owners_and_times_are_kept_and_said() {
         let mut store = disk();
@@ -2148,6 +2206,10 @@ mod tests {
         let int32 = u64::from(taajfs::format::attribute_type::INT32);
         assert_eq!(ask(nodes, store, ann, protocol::MKINDEX, "home/ann", int32, b"rating").0, Status::NotPermitted);
         assert_eq!(ask(nodes, store, ann, protocol::RMINDEX, "home/ann/mine", int32, b"rating").0, Status::NotPermitted);
+        // Nor the whole free space written over by a wiped removal
+        // (k184-wipe-1): her file stays.
+        assert_eq!(ask(nodes, store, ann, protocol::REMOVE, "home/ann/again", protocol::REMOVE_WIPED, &[]).0, Status::NotPermitted);
+        assert_eq!(read(nodes, store, ROOT, "home/ann/again").map(|_| ()), Ok(()));
         // Bob's things are as they were.
         assert_eq!(read(nodes, store, ROOT, "home/bob/notes"), Ok(b"bob's".to_vec()));
         assert_eq!(read(nodes, store, ROOT, "etc/hosts"), Ok(b"hosts".to_vec()));

@@ -2290,7 +2290,7 @@ pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
 /// directories - the inode table, the indexes, the snapshots - not a
 /// user's.
 pub fn hidden_in_root(name: &str) -> bool {
-    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE || name == WIPE_OWED_FILE
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR || name == QUOTAS_FILE || name == WIPE_OWED_FILE || name == RESEAL_OWED_FILE
 }
 
 /// The record that a wipe of the free space is owed (k184-rest-4,
@@ -2299,6 +2299,16 @@ pub fn hidden_in_root(name: &str) -> bool {
 /// mount that finds it wipes first (`Volume::wipe_owed`). Hidden as the
 /// other names; older code sees a file of its own name and nothing else.
 pub const WIPE_OWED_FILE: &str = "\x7fwipe-owed";
+
+/// The record of homes whose files are being sealed with their user's
+/// key (K184, k184-wipe-1: `Volume::reseal_begin`): one entry for each,
+/// the user's number (u16) and the path's length (u16) and bytes, made in
+/// the same commit as the home's own key and taken out once every file
+/// under it is sealed so. A home the record names is not done, though
+/// its key is its user's, and its walk is begun again at their next
+/// log-in. Hidden as the other names; older code sees a file of its own
+/// name and nothing else.
+pub const RESEAL_OWED_FILE: &str = "\x7freseal-owed";
 
 /// The quotas' file in the root (version 18, J117): DEL first, as the
 /// other hidden names.

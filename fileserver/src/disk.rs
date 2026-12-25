@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, Kind, Status};
-use crate::{names, valid_directory, valid_path, Store};
+use crate::{names, valid_directory, valid_path, ResealStep, Store};
 
 /// The directory a volume's writable clones are reached by, at the root
 /// (j114-rest-1): `.clones/NAME/...` is the clone NAME's tree.
@@ -92,6 +92,11 @@ pub struct DiskStore<D: BlockDevice> {
     /// logged in on two terminals who logs out of one keeps their files
     /// on the other.
     sessions: alloc::collections::BTreeMap<u16, u32>,
+    /// Homes being sealed with their user's key (k184-wipe-1), one per
+    /// user at most: stepped between requests (`reseal_step`), dropped
+    /// when the user's last session ends (the volume's record keeps it
+    /// owed for their next log-in).
+    reseals: Vec<taajfs::Reseal>,
     /// Each clone a file's identity was asked in (j114-rest-1), and the
     /// number that tells its files from the live tree's and another
     /// clone's: a clone's inode table numbers its own files from 1 too.
@@ -201,7 +206,7 @@ impl<D: BlockDevice> DiskStore<D> {
         };
         // A volume with no id (volid-1) gets one at its first change, from
         // the source the service gives (`set_volume_id_source`); not now.
-        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), clone_ids: BTreeMap::new() })
+        Ok(DiskStore { volume, scrub: None, trim: None, owed, owed_failed, owed_steps: 0, resting: None, sessions: alloc::collections::BTreeMap::new(), reseals: Vec::new(), clone_ids: BTreeMap::new() })
     }
 
     /// Where a volume without an id gets one, at its first change
@@ -689,6 +694,34 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.on_named(check(name)?, |v, path| v.delete(path))
     }
 
+    /// The removal and the record of the wipe owed in one commit, then
+    /// the wipe begun from the free space's first block, stepped as an
+    /// owed wipe is (`owed_wipe_step`). One under way already starts
+    /// again from the first block: the new removal freed blocks it may
+    /// have passed. In a clone: NotSupported (the record is the whole
+    /// volume's).
+    fn remove_wiped(&mut self, name: &str) -> Result<u8, Status> {
+        if self.trim.is_some() {
+            return Err(Status::Busy);
+        }
+        let begun = self.on_named(check(name)?, |v, path| v.delete_wiped_begin(path))?;
+        let still_reached = match begun {
+            taajfs::WipeBegun::Sealed => return Ok(protocol::WIPE_SEALED),
+            taajfs::WipeBegun::Owed { still_reached } => still_reached,
+        };
+        self.owed_steps = 0;
+        self.owed_failed = None;
+        match self.volume.wipe_owed_start() {
+            Ok(owed) => self.owed = owed,
+            // Said by the next step, the record kept for the next mount.
+            Err(error) => {
+                self.owed = None;
+                self.owed_failed = Some(status(error));
+            }
+        }
+        Ok(if still_reached { protocol::WIPE_STILL_REACHED } else { protocol::WIPE_OWED })
+    }
+
     fn hold(&mut self) {
         self.volume.hold();
     }
@@ -967,22 +1000,70 @@ impl<D: BlockDevice> Store for DiskStore<D> {
                 self.sessions.remove(&user);
             }
         }
+        // Their home's re-seal stops with their key; the volume's record
+        // keeps it owed, and their next log-in begins it again.
+        self.reseals.retain(|reseal| reseal.user() != user);
         self.volume.device_mut().flush().map_err(|_| Status::DiskError)?;
         self.volume.device_mut().forget_cached();
         self.volume.device_mut().drop_user_key(user);
         Ok(true)
     }
 
-    fn user_key_set(&mut self, path: &str, user: u16) -> Result<(), Status> {
+    /// An empty directory takes the key at once (`set_key`); one that is
+    /// not (a home made before per-user keys, k184-wipe-1) is sealed with
+    /// it file by file between requests (`reseal_begin`, `reseal_step`),
+    /// which needs the user's key loaded. One already done, or under way,
+    /// begins nothing.
+    fn user_key_set(&mut self, path: &str, user: u16) -> Result<bool, Status> {
         if !self.volume.has_user_keys() {
             return Err(Status::NotSupported);
         }
         // A clone's files keep the keys they were sealed with: a key is
         // given to the live tree's directories.
-        match place(path) {
-            Place::Live(path) => self.changed()?.set_key(path, user).map_err(status),
-            Place::Clones => Err(Status::NotPermitted),
-            Place::Clone { .. } => Err(Status::NotSupported),
+        let path = match place(path) {
+            Place::Live(path) => path,
+            Place::Clones => return Err(Status::NotPermitted),
+            Place::Clone { .. } => return Err(Status::NotSupported),
+        };
+        match self.changed()?.set_key(path, user) {
+            Ok(()) => return Ok(false),
+            Err(Error::NotEmpty) if user != 0 => {}
+            Err(error) => return Err(status(error)),
+        }
+        if self.reseals.iter().any(|reseal| reseal.user() == user) {
+            return Ok(true);
+        }
+        match self.volume.reseal_begin(path, user).map_err(status)? {
+            Some(reseal) => {
+                self.reseals.push(reseal);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Not while changes are refused (`rest_while`), as an owed wipe.
+    fn reseal_owed(&self) -> bool {
+        !self.reseals.is_empty() && !self.resting.is_some_and(|resting| resting())
+    }
+
+    /// The first re-seal's next step; it is over when done or when a step
+    /// fails (the volume's record keeps it owed).
+    fn reseal_step(&mut self) -> Option<ResealStep> {
+        if self.resting.is_some_and(|resting| resting()) || self.reseals.is_empty() {
+            return None;
+        }
+        let mut reseal = self.reseals.remove(0);
+        let user = reseal.user();
+        match self.changed().map(|v| v.reseal_step(&mut reseal)) {
+            Ok(Ok(false)) => {
+                // By turns, if several users' homes are being sealed.
+                self.reseals.push(reseal);
+                None
+            }
+            Ok(Ok(true)) => Some(ResealStep::Done { user, files: reseal.files, others: reseal.others }),
+            Ok(Err(error)) => Some(ResealStep::Stopped { user, status: status(error) }),
+            Err(status) => Some(ResealStep::Stopped { user, status }),
         }
     }
 
