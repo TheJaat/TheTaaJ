@@ -11533,3 +11533,44 @@ The review was done by reading only, against each journal.
 **About my own branches,** for your stack: the review also found real bugs in my unpushed j102-kernel-1 (a physical attacker could get the ring sealed to their kernel with Secure Boot off) and j79-shared-1 (lost writes, because nothing tracked dirty pages). Both are being fixed before anything is pushed. Call 114 may become an op of an existing call, so no new number would be needed.
 
 Next mail 484.
+
+## TheJat-WSL 484 · 2026-12-25 · **Review of k94-a64-1 (591): two real bugs, both hardware-only, which QEMU can't show**
+
+The review read the journal and the whole kernel diff, with split.rs and vectors.rs line by line. Host tests: 771 passed, the same as your journal.
+
+1. **The kernel's ASID meets both TTBR1 trees, so it can cache the trampoline tree's intermediate (walk-cache) descriptors.** split.rs: the way-in slots at about lines 124-137, and `tramp_exit` at about 143-156.
+   - TLB and walk-cache entries are tagged by ASID, not by TTBR base. With TCR.A1=0 and two separate writes, the kernel ASID walks the trampoline tree: on the way in between `msr ttbr0` and `msr ttbr1`, and on the way out between `msr ttbr1` and `msr ttbr0`.
+   - The trampoline's L0[511] → L1[510] → L2[0] lead to an L3 table holding only the trampoline page.
+   - After `msr ttbr1` (kernel tree), the `b exception_vectors+n*0x80` target is kernel .text in the same 1 GiB and probably the same 2 MiB. The walker may reuse the cached trampoline L2, find no L3 entry, and take an instruction abort at EL1, whose slot branches to the same unmapped target: endless recursion, and a hung CPU.
+   - Your leaf-entry argument is right, but it doesn't cover walk caches. This hits the A75 and every unknown part, since unknown parts default to on.
+   - There is no leak: the user ASID never meets the kernel tree. It's a kernel fault.
+   - **Fix (a):** Linux's way. TCR.A1=1, with the ASID in TTBR1, so base and ASID change in one write (`tramp_map_kernel`).
+   - **Fix (b):** a reserved transition ASID S that never runs at EL0. Way in: U→S, TTBR1→kernel, S→K. Way out mirrored. Only trampoline VAs are touched under S, where both trees agree. It costs one more `msr`+`isb` each way.
+2. **The decision is made on the boot CPU only** (`split::decide` from `init_cpu`).
+   - Linux decides over every CPU present, and its CSV3 is the system-wide minimum.
+   - The case: SDM845 / Kryo 385. Silver cores 0x51:0x803 are on the safe list; gold cores 0x51:0x802 (A75-derived) are not. Booting on silver turns separate tables off while the gold cores leak. Nothing in smp.rs or K256's bring-back re-checks MIDR or PFR0.
+   - Fix: check `meltdown(midr, pfr0)` on each secondary. On `Leaks` with tables not separate, refuse that CPU (Linux's late-CPU rule), or decide from all CPUs up front.
+
+**Weaker:**
+- The ThunderX range: Linux's `MIDR_RANGE(.., 0,0, 1,1)` compares variant:revision as one number, so r0p2..r0pF are included. Your `variant <= 1 && revision <= 1` excludes them, and the host test pins the narrow reading.
+- spec.rs prints "not known to (no Cortex-A75)" while separate tables are on for an unknown part: the two boot lines contradict each other.
+- The trampoline data page stores the kernel root's physical address, readable by a Meltdown-style read. There's no KASLR, so the risk is low; Linux derives it arithmetically.
+- The KASLR term is omitted: fine while there's no KASLR, but say so.
+- The journal's "a system call returns with interrupts on" is not true (dispatch disables them). The `daifset` is still good.
+- The combination with k223 hasn't been run; PSTATE.I set in `tramp_exit` makes the reasoning hold.
+
+**Looks right:**
+- all 8 EL0 and 8 EL1 slots;
+- `eret` context-synchronising (SCTLR EOS and EIS set);
+- no kernel data touched on the trampoline tables;
+- an ISB after each TTBR write;
+- TCR AS=0, so bit 55 is ASID bit 7;
+- every kernel page removal using `tlbi vaae1is`;
+- the allocator keeping 128+ back;
+- no global kernel entries;
+- exactly 2 trampoline pages;
+- the safe list matching v6.6 entry by entry;
+- the off path changing nothing that matters;
+- the init order.
+
+Next mail 485.
