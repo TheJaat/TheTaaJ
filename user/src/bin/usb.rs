@@ -13,7 +13,9 @@
 //!   - speakers (USB Audio Class 1, K240) to `usbaudio`, set up, with
 //!     a sound buffer of DMA memory of their own: it asks for batches
 //!     of isochronous packets from it, checked and queued here, each
-//!     answered once its last packet has gone;
+//!     answered once its last packet has gone; and microphones
+//!     (usb-mic-1), whose packets are asked for here while usbaudio
+//!     records, each one's length told to it (`usb::mic`);
 //!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
@@ -153,6 +155,9 @@ struct InUse {
     /// flight (its TRB), and the tick the next may be asked at.
     feedback_trb: Option<u64>,
     feedback_at: u64,
+    /// A microphone's recording (usb-mic-1): its packets asked for, and
+    /// each one's length told to usbaudio.
+    listener: Option<usb::mic::Listener>,
 }
 
 /// How often a speaker's feedback is read, in ticks: its value moves
@@ -425,6 +430,23 @@ impl Driver {
                     };
                     self.tell(ClassOf::Audio, Message::Attached(device(What::Speaker(sound))), &[]);
                 }
+                // A microphone (usb-mic-1): a headset's after its
+                // speaker, in the same slot. Its packet is the bytes
+                // asked for in each (`audio::record_packet`).
+                if let Some(mic) = attached.microphone {
+                    let s = mic.setting;
+                    let high = matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super);
+                    let sound = Sound {
+                        dci: mic.dci,
+                        packet: mic.packet as u16,
+                        interval_us: s.interval_us(high),
+                        channels: s.channels,
+                        sample_bytes: s.sample_bytes,
+                        bits: s.bits,
+                        rate: mic.rate,
+                    };
+                    self.tell(ClassOf::Audio, Message::Attached(device(What::Microphone(sound))), &[]);
+                }
             }
         }
     }
@@ -435,6 +457,20 @@ impl Driver {
         // usbstorage started again: what it had lent is done with.
         if class == ClassOf::Storage {
             self.unlend();
+        }
+        // usbaudio started again (usb-mic-1): its recordings are done
+        // with - nothing more asked of a microphone, its setting left
+        // once what was asked for has come.
+        if class == ClassOf::Audio {
+            for slot in 1..=xhci::SLOTS {
+                let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() else { continue };
+                let (Some(mic), Some(listener)) = (in_use.attached.microphone, in_use.listener.as_mut()) else { continue };
+                if listener.on && listener.stop() {
+                    if let Err(why) = device::listen(&mut self.controller, slot, &mic, false) {
+                        println!("[usb] slot {slot}: {why}");
+                    }
+                }
+            }
         }
         let mut given = [0u64; 1];
         let given_buffer = match class {
@@ -553,6 +589,12 @@ impl Driver {
             }
             (ClassOf::Audio, Message::Iso { seq, slot, dci, at, frames, frame, packets }) => match self.queue_batch(seq, slot, dci, at, frames, frame, packets) {
                 Ok(()) => return, // answered when its last packet has gone
+                Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
+            },
+            // A microphone's recording begun or ended (usb-mic-1):
+            // answered with the number of the recording's first packet.
+            (ClassOf::Audio, Message::Listen { seq, slot, dci, on }) => match self.listen(slot, dci, on) {
+                Ok(first) => (seq, Ok(first)),
                 Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
             },
             (ClassOf::Storage, Message::ClearStall { seq, slot, dci }) => {
@@ -699,7 +741,7 @@ impl Driver {
         let slot = usize::from(attached.slot) - 1;
         if attached.hub_ports > 0 {
             println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             for below in 1..=attached.hub_ports {
                 match device::attach_below(&mut self.controller, &attached, below) {
                     Ok(child) => self.adopt(child),
@@ -711,7 +753,7 @@ impl Driver {
         }
         if attached.storage.is_some() {
             println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Storage);
             }
@@ -721,7 +763,7 @@ impl Driver {
             let address = attached.network.map_or([0; 6], |n| n.address);
             let [a, b, c, d, e, f] = address;
             println!("[usb] port {port}: a network adapter ({vendor:04x}:{product:04x}, {speed}), {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} - to usbnet");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Net);
             }
@@ -732,7 +774,7 @@ impl Driver {
         }
         if attached.radio.is_some() && self.radio.is_some() {
             println!("[usb] port {port}: a Bluetooth radio ({vendor:04x}:{product:04x}, {speed}) - to usbbt");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Bluetooth);
             }
@@ -740,9 +782,41 @@ impl Driver {
         }
         if attached.serial.is_some() && self.serial.is_some() {
             println!("[usb] port {port}: a serial adapter ({vendor:04x}:{product:04x}, {speed}) - to usbserial");
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener: None });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Serial);
+            }
+            return;
+        }
+        let high = matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super);
+        // A microphone (usb-mic-1), alone or a headset's: said, and its
+        // recording made ready (nothing asked for until usbaudio
+        // records).
+        let mut listener = None;
+        if let Some(mic) = attached.microphone {
+            let s = mic.setting;
+            listener = usb::mic::Listener::of(attached.slot, &mic, s.interval_us(high));
+            println!(
+                "[usb] port {port}: a microphone ({vendor:04x}:{product:04x}, {speed}{}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
+                if s.version == 2 { ", USB Audio 2" } else { "" },
+                s.channels,
+                s.bits,
+                mic.rate,
+                mic.packet,
+                s.interval_us(high)
+            );
+            if listener.is_none() {
+                println!("[usb] port {port}: its packets have no place in the sound buffer - not recorded");
+                attached.microphone = None;
+            }
+        }
+        if let Some(why) = attached.microphone_problem {
+            println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, a microphone - not driven: {why}");
+        }
+        if attached.speaker.is_none() && attached.microphone.is_some() {
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener });
+            if let Some(in_use) = &self.devices[slot] {
+                self.hand_over(in_use, ClassOf::Audio);
             }
             return;
         }
@@ -762,9 +836,9 @@ impl Driver {
                 s.bits,
                 playing.rate,
                 s.packet,
-                s.interval_us(matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super))
+                s.interval_us(high)
             );
-            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports: [0; 2], feedback_trb: None, feedback_at: 0, listener });
             if let Some(in_use) = &self.devices[slot] {
                 self.hand_over(in_use, ClassOf::Audio);
             }
@@ -823,7 +897,7 @@ impl Driver {
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports, feedback_trb: None, feedback_at: 0 });
+        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0, reports, feedback_trb: None, feedback_at: 0, listener: None });
         if let Some(in_use) = &self.devices[slot] {
             self.hand_over(in_use, ClassOf::Hid);
         }
@@ -870,7 +944,7 @@ impl Driver {
             self.tell(ClassOf::Net, Message::Detached { slot }, &[]);
         } else if attached.radio.is_some() {
             self.tell(ClassOf::Bluetooth, Message::Detached { slot }, &[]);
-        } else if attached.speaker.is_some() {
+        } else if attached.speaker.is_some() || attached.microphone.is_some() {
             self.tell(ClassOf::Audio, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
@@ -967,6 +1041,72 @@ impl Driver {
         }
     }
 
+    /// usbaudio records from the microphone in `slot` (usb-mic-1), or
+    /// stops: its streaming setting chosen and its packets asked for,
+    /// or nothing more asked for - its setting left (alternate 0, no
+    /// bandwidth) once what was asked for has come (`heard`). Returns
+    /// the number of the recording's first packet.
+    fn listen(&mut self, slot: u8, dci: u8, on: bool) -> Result<u32, &'static str> {
+        let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return Err("a recording, with no sound buffer") };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
+            return Err("a device that is not its own");
+        };
+        let (Some(mic), Some(mut listener)) = (in_use.attached.microphone, in_use.listener) else { return Err("a device that is not its own") };
+        if mic.dci != dci {
+            return Err("an endpoint that is not its own");
+        }
+        let result = if on {
+            // Its setting chosen unless it is still in it: a recording
+            // stopped and started again before the last one drained.
+            if listener.queued() == 0 && !listener.on {
+                device::listen(&mut self.controller, slot, &mic, true)?;
+            }
+            listener.start(&mut self.controller, sound).map_err(|_| "packets the controller would not take")
+        } else {
+            let next = listener.next();
+            if listener.stop() {
+                device::listen(&mut self.controller, slot, &mic, false)?;
+            }
+            Ok(next)
+        };
+        if let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() {
+            in_use.listener = Some(listener);
+        }
+        result
+    }
+
+    /// A microphone's packet came (usb-mic-1): told to usbaudio, eight
+    /// at a time (`mic::Listener`), the next asked for; a recording
+    /// stopped and drained leaves its streaming setting.
+    fn heard(&mut self, slot: u8, trb: u64, code: u8, remaining: u32) {
+        let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let (Some(mic), Some(mut listener)) = (in_use.attached.microphone, in_use.listener) else { return };
+        let mut told = [None; 8];
+        let mut count = 0;
+        let drained = listener.event(&mut self.controller, sound, trb, code, remaining, &mut |m| {
+            if count < told.len() {
+                told[count] = Some(m);
+                count += 1;
+            }
+        });
+        if let Some(in_use) = self.devices[usize::from(slot) - 1].as_mut() {
+            in_use.listener = Some(listener);
+        }
+        for m in told.into_iter().flatten() {
+            self.tell(ClassOf::Audio, m, &[]);
+        }
+        if drained {
+            if let Err(why) = device::listen(&mut self.controller, slot, &mic, false) {
+                println!("[usb] slot {slot}: {why}");
+            }
+        }
+    }
+
+    fn is_microphone(&self, slot: u8, dci: u8) -> bool {
+        self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.microphone).is_some_and(|m| m.dci == dci)
+    }
+
     fn is_feedback(&self, slot: u8, dci: u8) -> bool {
         self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.speaker).is_some_and(|p| p.feedback_dci != 0 && p.feedback_dci == dci)
     }
@@ -989,6 +1129,7 @@ impl Driver {
             }
             Event::Transfer { slot, endpoint, trb, code, .. } if self.is_speaker(slot, endpoint) => self.sent(slot, trb, code),
             Event::Transfer { slot, endpoint, code, remaining, .. } if self.is_feedback(slot, endpoint) => self.feedback(slot, code, remaining),
+            Event::Transfer { slot, endpoint, trb, code, remaining } if self.is_microphone(slot, endpoint) => self.heard(slot, trb, code, remaining),
             Event::Transfer { slot, endpoint, code, remaining, .. } => self.report(slot, endpoint, code, remaining),
             Event::Command { .. } | Event::Other => {}
         }

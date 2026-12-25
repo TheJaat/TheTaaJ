@@ -1,5 +1,6 @@
-//! USB audio (K240): what a USB Audio Class 1 speaker says about itself,
-//! the requests that set it up, and how a stream is cut into packets.
+//! USB audio (K240): what a USB Audio Class 1 speaker (and, usb-mic-1,
+//! microphone) says about itself, the requests that set it up, and how
+//! a stream is cut into packets.
 //!
 //! A USB speaker (or headset, or a DAC dongle) has two kinds of
 //! interface, both of class 1 (audio):
@@ -52,7 +53,14 @@
 //! interval (`feedback_rate`). Found and checked here; following it
 //! while playing is usbaudio's next step.
 //!
-//! Not built here: recording (an isochronous IN endpoint of samples).
+//! **A microphone** (usb-mic-1): a streaming setting whose data
+//! endpoint is isochronous IN (`microphone`), found by the same walk -
+//! in UAC2 its setting is linked to an output terminal (USB streaming,
+//! out of the device), which names its clock. Its packets go into the
+//! sound buffer's record area, each in a place of its own
+//! (`record_place`), are told of with their lengths (`mic::Listener`),
+//! and are made a recording's format and kept for TAKE (`put_recorded`,
+//! `Kept`).
 
 use crate::xhci::Setup;
 
@@ -85,6 +93,10 @@ pub const PROTOCOL_UAC2: u8 = 0x20;
 /// UAC2's clock entities (AudioControl subtypes), and the input
 /// terminal's.
 pub const INPUT_TERMINAL: u8 = 2;
+/// The output terminal: a UAC2 microphone's streaming setting is linked
+/// to one (USB streaming, out of the device), which names its clock
+/// (usb-mic-1).
+pub const OUTPUT_TERMINAL: u8 = 3;
 pub const CLOCK_SOURCE: u8 = 0x0A;
 pub const CLOCK_SELECTOR: u8 = 0x0B;
 pub const CLOCK_MULTIPLIER: u8 = 0x0C;
@@ -254,10 +266,13 @@ struct Entity {
 
 /// The clock source `terminal` runs from, following selectors (their
 /// first input: the default one) and multipliers, in at most
-/// CLOCK_STEPS_MAX steps (a loop of them is no clock).
-fn clock_of(entities: &[Entity], terminal: u8) -> Option<(u8, bool)> {
+/// CLOCK_STEPS_MAX steps (a loop of them is no clock). A speaker's
+/// setting is linked to an input terminal (the USB stream into the
+/// device), a microphone's to an output terminal (usb-mic-1).
+fn clock_of(entities: &[Entity], terminal: u8, way: Way) -> Option<(u8, bool)> {
     let find = |id: u8| entities.iter().find(|e| e.id == id && id != 0);
-    let start = find(terminal).filter(|e| e.kind == INPUT_TERMINAL)?;
+    let linked = if way == Way::Out { INPUT_TERMINAL } else { OUTPUT_TERMINAL };
+    let start = find(terminal).filter(|e| e.kind == linked)?;
     let mut id = start.from;
     for _ in 0..CLOCK_STEPS_MAX {
         let e = find(id)?;
@@ -276,6 +291,33 @@ fn clock_of(entities: &[Entity], terminal: u8) -> Option<(u8, bool)> {
 /// rate. A descriptor whose length is under 2 or runs past the end ends
 /// the walk, as in `descriptor::configuration`.
 pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
+    setting(bytes, Way::Out)
+}
+
+/// Which way a streaming setting's sound goes: to the device (a
+/// speaker's isochronous OUT endpoint) or from it (a microphone's
+/// isochronous IN endpoint; usb-mic-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Out,
+    In,
+}
+
+/// The best recording setting in a configuration's bytes, if there is
+/// one (usb-mic-1): as `speaker`'s, but its data endpoint isochronous IN
+/// - in UAC2 one of the data usage (0) or the implicit-feedback data
+/// usage (2), never a speaker's feedback endpoint (1) - and its samples
+/// 2 to 4 bytes (what `hda::mix::read_sample` reads; an 8-bit microphone
+/// is not recorded). The same walk: a headset's two streaming
+/// interfaces are told apart by their endpoints' direction alone, as
+/// the class says (the terminal a setting is linked to is an input
+/// terminal of the microphone's kind for recording, but devices are
+/// lax about terminal types and Linux does not look either).
+pub fn microphone(bytes: &[u8]) -> Option<Speaker> {
+    setting(bytes, Way::In)
+}
+
+fn setting(bytes: &[u8], way: Way) -> Option<Speaker> {
     let total = crate::descriptor::configuration_length(bytes)?;
     let bytes = &bytes[..usize::from(total).min(bytes.len())];
     let mut control: Option<(u8, Option<u8>)> = None;
@@ -290,7 +332,7 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
             let mut s = r.speaker;
             // UAC2: the rates are the clock's, asked later (`ranges`).
             let timed = if s.version == 2 {
-                match clock_of(entities, s.terminal) {
+                match clock_of(entities, s.terminal, way) {
                     Some((clock, programmable)) => {
                         (s.clock, s.clock_programmable) = (clock, programmable);
                         true
@@ -300,16 +342,19 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
             } else {
                 s.rate_count > 0 || (s.low > 0 && s.low <= s.high)
             };
-            // UAC1's feedback endpoint is the one the OUT one names.
+            // UAC1's feedback endpoint is the one the OUT one names. (A
+            // microphone's is never found: usb-mic-1.)
             if s.version == 1 && (s.feedback != r.synch || r.synch == 0) {
                 (s.feedback, s.feedback_packet, s.feedback_interval, s.feedback_refresh) = (0, 0, 0, 0);
             }
+            // A microphone's samples: 2 to 4 bytes (usb-mic-1).
+            let smallest = if way == Way::In { 2 } else { 1 };
             let playable = r.pcm
                 && r.format
                 && r.endpoint
                 && timed
                 && (1..=8).contains(&s.channels)
-                && (1..=4).contains(&s.sample_bytes)
+                && (smallest..=4).contains(&s.sample_bytes)
                 && s.bits <= 8 * s.sample_bytes;
             if playable && best.is_none_or(|b| s.score() > b.score()) {
                 *best = Some(s);
@@ -383,6 +428,9 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
                     // UAC2's: an input terminal's clock (bCSourceID), the
                     // clock entities.
                     (true, INPUT_TERMINAL, _) if length >= 17 => keep(Entity { id: d[3], kind: INPUT_TERMINAL, from: d[7], programmable: false }),
+                    // UAC2's output terminal (12 bytes): its clock at 8
+                    // (usb-mic-1). UAC1's are 9 bytes, and not kept.
+                    (true, OUTPUT_TERMINAL, _) if length >= 12 => keep(Entity { id: d[3], kind: OUTPUT_TERMINAL, from: d[8], programmable: false }),
                     (true, CLOCK_SOURCE, _) if length >= 8 => keep(Entity { id: d[3], kind: CLOCK_SOURCE, from: 0, programmable: d[5] & 0x3 == 0x3 }),
                     (true, CLOCK_SELECTOR, _) if length >= 6 && d[4] >= 1 => keep(Entity { id: d[3], kind: CLOCK_SELECTOR, from: d[5], programmable: false }),
                     (true, CLOCK_MULTIPLIER, _) if length >= 7 => keep(Entity { id: d[3], kind: CLOCK_MULTIPLIER, from: d[4], programmable: false }),
@@ -439,15 +487,25 @@ pub fn speaker(bytes: &[u8]) -> Option<Speaker> {
                     // the OUT endpoint names (checked at `finish`).
                     let usage = (d[3] >> 4) & 0x3;
                     let feedback_packet = if r.speaker.version == 2 { 4 } else { 3 };
-                    if isochronous && !out && r.speaker.feedback == 0 && d[2] & 0x0F != 0 && packet >= feedback_packet && (if r.speaker.version == 2 { usage == 1 } else { usage == 0 || usage == 1 }) {
+                    // The setting's data endpoint: a speaker's isochronous
+                    // OUT one; a microphone's (usb-mic-1) isochronous IN,
+                    // not of UAC2's feedback usage. An adaptive
+                    // microphone's synch endpoint (OUT: the host's clock
+                    // told it) is not used - such microphones are rare,
+                    // and run at their nominal rate.
+                    let data = match way {
+                        Way::Out => out,
+                        Way::In => !out && !(r.speaker.version == 2 && usage == 1),
+                    };
+                    if way == Way::Out && isochronous && !out && r.speaker.feedback == 0 && d[2] & 0x0F != 0 && packet >= feedback_packet && (if r.speaker.version == 2 { usage == 1 } else { usage == 0 || usage == 1 }) {
                         let s = &mut r.speaker;
                         s.feedback = d[2];
                         s.feedback_packet = packet;
                         s.feedback_interval = d[6].clamp(1, 16);
                         s.feedback_refresh = if length >= 9 { d[7] } else { 0 };
                     }
-                    if isochronous && out && !r.endpoint && packet > 0 && d[2] & 0x0F != 0 {
-                        if length >= 9 {
+                    if isochronous && data && !r.endpoint && packet > 0 && d[2] & 0x0F != 0 {
+                        if way == Way::Out && length >= 9 {
                             r.synch = d[8];
                         }
                         let s = &mut r.speaker;
@@ -663,13 +721,165 @@ impl Pace {
 /// buffer is. Sixteen pages: each batch of packets is in a page of its
 /// own (`BATCH_SPAN`), so no packet crosses a page - nor the 64 KiB
 /// boundaries a TRB may not cross.
-pub const BUFFER: usize = 16 * crate::xhci::layout::PAGE;
+///
+/// usb-mic-1: eight more pages after those, a microphone's packets
+/// (`RECORD_AT`): the controller writes each into a place of its own
+/// (`record_place`), and the class driver reads it from there once the
+/// bus says it came (`Message::Heard`). The speaker's batches stay in
+/// the first `PLAY` bytes (`class::iso_allowed`).
+pub const PLAY: usize = 16 * crate::xhci::layout::PAGE;
+pub const RECORD_AT: usize = PLAY;
+pub const RECORD_BYTES: usize = 8 * crate::xhci::layout::PAGE;
+pub const BUFFER: usize = PLAY + RECORD_BYTES;
 pub const BATCH_SPAN: usize = crate::xhci::layout::PAGE;
 /// The most packets in one batch (one request to the bus driver).
 pub const BATCH_PACKETS_MAX: usize = 8;
 /// The most packets queued on the endpoint at once: its ring is 64 TRBs,
 /// one of them the Link.
 pub const QUEUED_MAX: usize = 48;
+
+/// A microphone's packets (usb-mic-1): how many are read at once - a
+/// TRB each on its ring, which is `xhci::MIC_RING_TRBS` long, one of
+/// them the Link - and how long, at most, they cover: 16 ms, so that
+/// the bus driver, which queues the next as each comes, may be late by
+/// that much before an interval goes unread (a missed one is silence in
+/// the recording, and counted).
+pub const RECORD_QUEUED_MAX: usize = crate::xhci::MIC_RING_TRBS - 2;
+pub const RECORD_QUEUED_US: u32 = 16_000;
+/// The most packets one `Heard` tells of.
+pub const HEARD_MAX: usize = 8;
+
+/// The bytes asked for in each of a microphone's packets: what an
+/// interval of its frames takes at `rate`, doubled - room for a device
+/// whose clock runs fast, or that sends its frames unevenly - and at
+/// most its largest packet. (Asking for its largest packet every time
+/// would make the places few: a high-speed microphone may say 1024
+/// bytes and send 48.) A packet longer than asked is the device's
+/// mistake (Babble) and is lost. At least one frame; 0 for no frames.
+pub fn record_packet(rate: u32, interval_us: u32, frame_bytes: usize, largest: u16) -> usize {
+    let frames = (u64::from(rate) * u64::from(interval_us)).div_ceil(1_000_000) as usize;
+    (2 * frames.max(1) * frame_bytes).min(usize::from(largest & 0x7FF))
+}
+
+/// Where packet number `n` of `packet` bytes goes in the sound buffer
+/// (usb-mic-1): the places of the record area in turn, as many to a
+/// page as fit whole - so none crosses a page, nor the 64 KiB a TRB may
+/// not - rounded to 4 bytes. None if a packet is 0 or past a page.
+pub fn record_place(n: u32, packet: usize) -> Option<usize> {
+    let places = record_places(packet)?;
+    let stride = packet.next_multiple_of(4);
+    let per_page = BATCH_SPAN / stride;
+    let k = n as usize % places;
+    Some(RECORD_AT + (k / per_page) * BATCH_SPAN + (k % per_page) * stride)
+}
+
+/// How many places the record area has for packets of `packet` bytes.
+pub fn record_places(packet: usize) -> Option<usize> {
+    if packet == 0 || packet > BATCH_SPAN {
+        return None;
+    }
+    Some(RECORD_BYTES / BATCH_SPAN * (BATCH_SPAN / packet.next_multiple_of(4)))
+}
+
+/// How many of a microphone's packets the bus keeps queued: 16 ms of
+/// them, at least two, at most the ring's - and at most half the
+/// places, so that the class driver has the other half's time to read
+/// a packet before its place is written again.
+pub fn record_queued(interval_us: u32, packet: usize) -> usize {
+    let by_time = (RECORD_QUEUED_US / interval_us.max(1)) as usize;
+    let by_places = record_places(packet).unwrap_or(0) / 2;
+    by_time.clamp(2, RECORD_QUEUED_MAX).min(by_places)
+}
+
+/// A frame of the mixer's (two 24-bit samples) as a recording's, in
+/// RECORD's format (usb-mic-1): `channels` 1 (the mean of left and
+/// right) or 2, each sample 2 bytes (16 bits) or 4 (24 bits at the top
+/// of 32, as the HD Audio driver records them: sound-7). Writes
+/// `channels * sample_bytes` bytes of `out`.
+pub fn put_recorded(frame: (i32, i32), channels: u8, sample_bytes: usize, out: &mut [u8]) {
+    const FULL: i32 = 1 << 23;
+    let samples = [frame.0, frame.1];
+    let mono = [(i64::from(frame.0) + i64::from(frame.1)).div_euclid(2) as i32];
+    let samples: &[i32] = if channels == 1 { &mono } else { &samples };
+    for (n, &sample) in samples.iter().enumerate() {
+        let sample = sample.clamp(-FULL, FULL - 1);
+        let slot = &mut out[n * sample_bytes..(n + 1) * sample_bytes];
+        if sample_bytes == 2 {
+            slot.copy_from_slice(&((sample >> 8) as i16).to_le_bytes());
+        } else {
+            slot.copy_from_slice(&(sample << 8).to_le_bytes());
+        }
+    }
+}
+
+/// What a recording has kept for TAKE (usb-mic-1): bytes in a ring the
+/// caller holds - written as packets come, taken in order - and the
+/// count of what was written over before it was taken. As the HD Audio
+/// driver's `Recorder`: once more than the ring less an eighth waits,
+/// the oldest is given up, down to half the ring, in multiples of 8
+/// bytes (whole frames of every format), so what is taken stays in
+/// order and whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub written: u64,
+    pub taken: u64,
+    pub lost: u64,
+}
+
+impl Kept {
+    pub fn waiting(&self) -> u64 {
+        self.written - self.taken
+    }
+
+    fn keep_up(&mut self, size: usize) {
+        let most = (size - size / 8) as u64;
+        if self.waiting() > most {
+            let drop = (self.waiting() - (size / 2) as u64) / 8 * 8;
+            self.taken += drop;
+            self.lost += drop;
+        }
+    }
+
+    /// `bytes` written into `ring` after what is there. Nothing for a
+    /// ring under 16 bytes or not a multiple of 8.
+    pub fn put(&mut self, ring: &mut [u8], bytes: &[u8]) {
+        let size = ring.len();
+        if size < 16 || size % 8 != 0 {
+            return;
+        }
+        for chunk in bytes.chunks(size / 2) {
+            let mut done = 0;
+            while done < chunk.len() {
+                let at = (self.written % size as u64) as usize;
+                let piece = (chunk.len() - done).min(size - at);
+                ring[at..at + piece].copy_from_slice(&chunk[done..done + piece]);
+                self.written += piece as u64;
+                done += piece;
+            }
+            self.keep_up(size);
+        }
+    }
+
+    /// What waits, as much as fits in `out`, in multiples of 8 bytes;
+    /// how much.
+    pub fn take(&mut self, ring: &[u8], out: &mut [u8]) -> usize {
+        let size = ring.len();
+        if size < 16 || size % 8 != 0 {
+            return 0;
+        }
+        self.keep_up(size);
+        let n = (self.waiting() as usize).min(out.len()) / 8 * 8;
+        let mut done = 0;
+        while done < n {
+            let at = (self.taken % size as u64) as usize;
+            let piece = (n - done).min(size - at);
+            out[done..done + piece].copy_from_slice(&ring[at..at + piece]);
+            self.taken += piece as u64;
+            done += piece;
+        }
+        n
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -916,27 +1126,27 @@ pub(crate) mod tests {
         let e = |id, kind, from| Entity { id, kind, from, programmable: kind == CLOCK_SOURCE };
         let terminal = e(2, INPUT_TERMINAL, 0x30);
         let chain = [terminal, e(0x30, CLOCK_SELECTOR, 0x31), e(0x31, CLOCK_MULTIPLIER, 0x29), e(0x29, CLOCK_SOURCE, 0)];
-        assert_eq!(clock_of(&chain, 2), Some((0x29, true)));
-        assert_eq!(clock_of(&chain, 3), None, "no such terminal");
-        assert_eq!(clock_of(&chain, 0x30), None, "a selector is not a terminal");
+        assert_eq!(clock_of(&chain, 2, Way::Out), Some((0x29, true)));
+        assert_eq!(clock_of(&chain, 3, Way::Out), None, "no such terminal");
+        assert_eq!(clock_of(&chain, 0x30, Way::Out), None, "a selector is not a terminal");
         // A loop: selector to multiplier to selector.
         let looped = [terminal, e(0x30, CLOCK_SELECTOR, 0x31), e(0x31, CLOCK_MULTIPLIER, 0x30)];
-        assert_eq!(clock_of(&looped, 2), None);
+        assert_eq!(clock_of(&looped, 2, Way::Out), None);
         // A clock named that is not there, or not a clock.
-        assert_eq!(clock_of(&[terminal], 2), None);
-        assert_eq!(clock_of(&[terminal, e(0x30, INPUT_TERMINAL, 0x29), e(0x29, CLOCK_SOURCE, 0)], 2), None);
+        assert_eq!(clock_of(&[terminal], 2, Way::Out), None);
+        assert_eq!(clock_of(&[terminal, e(0x30, INPUT_TERMINAL, 0x29), e(0x29, CLOCK_SOURCE, 0)], 2, Way::Out), None);
         // Seven steps are followed; a chain longer than CLOCK_STEPS_MAX is not.
         let mut long = std::vec![e(2, INPUT_TERMINAL, 0x40)];
         for n in 0..7u8 {
             long.push(e(0x40 + n, CLOCK_MULTIPLIER, 0x41 + n));
         }
         long.push(e(0x47, CLOCK_SOURCE, 0));
-        assert_eq!(clock_of(&long, 2), Some((0x47, true)));
+        assert_eq!(clock_of(&long, 2, Way::Out), Some((0x47, true)));
         long.insert(1, e(0x3F, CLOCK_MULTIPLIER, 0x40));
         long[0].from = 0x3F;
-        assert_eq!(clock_of(&long, 2), None);
+        assert_eq!(clock_of(&long, 2, Way::Out), None);
         // A fixed clock is found, not programmable.
-        assert_eq!(clock_of(&[terminal, Entity { id: 0x30, kind: CLOCK_SOURCE, from: 0, programmable: false }], 2), Some((0x30, false)));
+        assert_eq!(clock_of(&[terminal, Entity { id: 0x30, kind: CLOCK_SOURCE, from: 0, programmable: false }], 2, Way::Out), Some((0x30, false)));
     }
 
     #[test]
@@ -1173,5 +1383,289 @@ pub(crate) mod tests {
                 assert!(out[..packets].iter().all(|&f| f <= frames.div_ceil(packets)));
             }
         }
+    }
+
+    /// A C-Media CM108 USB sound adapter as it is used for a microphone
+    /// alone (0d8c:013c, "USB PnP Sound Device"), as `lsusb -v` shows
+    /// it (usb-mic-1; github gist matoken/457f5e5f0ecb35d7f252): full
+    /// speed; AudioControl 0 - microphone input terminal 2, feature
+    /// unit 10 (mute, volume, AGC), selector 8, USB streaming output
+    /// terminal 7; streaming interface 1 - alternate 1 mono 16-bit PCM
+    /// at 48 or 44.1 kHz on isochronous IN 0x82, adaptive, 100 bytes
+    /// every frame, its rate settable (EP_GENERAL 0x01); and interface 2
+    /// HID (its buttons: report protocol, interrupt IN 0x87; the dump
+    /// cut its HID descriptor - 4 bytes every 32 ms and a 50-byte report
+    /// descriptor written here, as the headset's below).
+    pub fn cm108_microphone() -> std::vec::Vec<u8> {
+        let mut c = std::vec![9, 2, 0, 0, 3, 1, 0, 0x80, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 0, 1, 1, 0, 0]);
+        c.extend_from_slice(&[9, 0x24, 1, 0x00, 0x01, 55, 0, 1, 1]);
+        // input terminal 2: a microphone, mono
+        c.extend_from_slice(&[12, 0x24, 2, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0]);
+        // output terminal 7: USB streaming, from selector 8
+        c.extend_from_slice(&[9, 0x24, 3, 7, 0x01, 0x01, 0, 8, 0]);
+        // selector 8: one input, feature unit 10
+        c.extend_from_slice(&[7, 0x24, 5, 8, 1, 10, 0]);
+        // feature units 10 and 13 from 2
+        c.extend_from_slice(&[9, 0x24, 6, 10, 2, 1, 0x43, 0x00, 0]);
+        c.extend_from_slice(&[9, 0x24, 6, 13, 2, 1, 0x03, 0x00, 0]);
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 1, 2, 0, 0]);
+        c.extend_from_slice(&[9, 4, 1, 1, 1, 1, 2, 0, 0]);
+        c.extend_from_slice(&[7, 0x24, 1, 7, 1, 0x01, 0x00]);
+        // FORMAT_TYPE I: mono, 2 bytes, 16 bits, 48000 and 44100
+        c.extend_from_slice(&[14, 0x24, 2, 1, 1, 2, 16, 2, 0x80, 0xBB, 0x00, 0x44, 0xAC, 0x00]);
+        // isochronous IN 0x82, adaptive (0x09), 100 bytes, every frame
+        c.extend_from_slice(&[9, 5, 0x82, 0x09, 100, 0, 1, 0, 0]);
+        c.extend_from_slice(&[7, 0x25, 1, 0x01, 0, 0, 0]);
+        // HID: interface 2, its descriptor (a 50-byte report), IN 0x87
+        c.extend_from_slice(&[9, 4, 2, 0, 1, 3, 0, 0, 0]);
+        c.extend_from_slice(&[9, 0x21, 0x00, 0x01, 0, 1, 0x22, 50, 0]);
+        c.extend_from_slice(&[7, 5, 0x87, 0x03, 4, 0, 32]);
+        let total = (c.len() as u16).to_le_bytes();
+        (c[2], c[3]) = (total[0], total[1]);
+        c
+    }
+
+    /// A C-Media USB headset (0d8c:000c, "C-Media USB Headphone Set"),
+    /// as `lsusb -v` shows it (usb-mic-1; github gist
+    /// matoken/1c1c1217a4af9cdd8be2): full speed; a speaker on interface
+    /// 1 (stereo 16-bit at 48 or 44.1 kHz, isochronous OUT 0x01,
+    /// adaptive, 200 bytes), a microphone on interface 2 (mono 16-bit at
+    /// 48 or 44.1 kHz, isochronous IN 0x82, asynchronous, 100 bytes,
+    /// its rate settable), and its buttons on interface 3 (HID, report
+    /// protocol, IN 0x83, a 50-byte report descriptor). Its mixer and
+    /// selector units are left out: nothing here reads them.
+    pub fn cmedia_headset() -> std::vec::Vec<u8> {
+        let mut c = std::vec![9, 2, 0, 0, 4, 1, 0, 0xA0, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 0, 1, 1, 0, 0]);
+        c.extend_from_slice(&[10, 0x24, 1, 0x00, 0x01, 100, 0, 2, 1, 2]);
+        c.extend_from_slice(&[12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0]);
+        c.extend_from_slice(&[12, 0x24, 2, 2, 0x01, 0x02, 0, 1, 0x01, 0x00, 0, 0]);
+        c.extend_from_slice(&[9, 0x24, 3, 6, 0x01, 0x03, 0, 9, 0]);
+        c.extend_from_slice(&[9, 0x24, 3, 7, 0x01, 0x01, 0, 8, 0]);
+        c.extend_from_slice(&[7, 0x24, 5, 8, 1, 10, 0]);
+        c.extend_from_slice(&[10, 0x24, 6, 9, 15, 1, 0x01, 0x02, 0x02, 0]);
+        c.extend_from_slice(&[9, 0x24, 6, 10, 2, 1, 0x43, 0x00, 0]);
+        // the speaker: interface 1
+        c.extend_from_slice(&[9, 4, 1, 0, 0, 1, 2, 0, 0]);
+        c.extend_from_slice(&[9, 4, 1, 1, 1, 1, 2, 0, 0]);
+        c.extend_from_slice(&[7, 0x24, 1, 1, 1, 0x01, 0x00]);
+        c.extend_from_slice(&[14, 0x24, 2, 1, 2, 2, 16, 2, 0x80, 0xBB, 0x00, 0x44, 0xAC, 0x00]);
+        c.extend_from_slice(&[9, 5, 0x01, 0x09, 200, 0, 1, 0, 0]);
+        c.extend_from_slice(&[7, 0x25, 1, 0x01, 1, 1, 0]);
+        // the microphone: interface 2
+        c.extend_from_slice(&[9, 4, 2, 0, 0, 1, 2, 0, 0]);
+        c.extend_from_slice(&[9, 4, 2, 1, 1, 1, 2, 0, 0]);
+        c.extend_from_slice(&[7, 0x24, 1, 7, 1, 0x01, 0x00]);
+        c.extend_from_slice(&[14, 0x24, 2, 1, 1, 2, 16, 2, 0x80, 0xBB, 0x00, 0x44, 0xAC, 0x00]);
+        c.extend_from_slice(&[9, 5, 0x82, 0x05, 100, 0, 1, 0, 0]);
+        c.extend_from_slice(&[7, 0x25, 1, 0x01, 0, 0, 0]);
+        // its buttons: interface 3
+        c.extend_from_slice(&[9, 4, 3, 0, 1, 3, 0, 0, 0]);
+        c.extend_from_slice(&[9, 0x21, 0x00, 0x01, 0, 1, 0x22, 50, 0]);
+        c.extend_from_slice(&[7, 5, 0x83, 0x03, 4, 0, 32]);
+        let total = (c.len() as u16).to_le_bytes();
+        (c[2], c[3]) = (total[0], total[1]);
+        c
+    }
+
+    /// A UAC2 headset, written from the class's 2.0 specification (no
+    /// such device has been read here): `uac2_dac`'s speaker, and a
+    /// microphone on interface 2 run from the same clock 0x29 - input
+    /// terminal 5 a microphone, output terminal 7 USB streaming (its
+    /// clock at byte 8) - mono 24 bits in four bytes on isochronous IN
+    /// 0x82, asynchronous, every microframe, 32 bytes at most.
+    pub fn uac2_headset() -> std::vec::Vec<u8> {
+        let mut c = uac2_dac();
+        c[4] = 3;
+        // The interface association: three interfaces.
+        c[9 + 3] = 3;
+        // The AudioControl interface's entities, after its header: a
+        // microphone input terminal 5 and an output terminal 7.
+        let at = c.iter().position(|&b| b == 0x0A).map(|n| n - 2).unwrap();
+        let mut more = std::vec![17, 0x24, 2, 5, 0x01, 0x02, 0, 0x29, 1, 0x01, 0, 0, 0, 0, 0, 0, 0];
+        more.extend_from_slice(&[12, 0x24, 3, 7, 0x01, 0x01, 0, 5, 0x29, 0, 0, 0]);
+        c.splice(at..at, more);
+        c.extend_from_slice(&[9, 4, 2, 0, 0, 1, 2, 0x20, 0]);
+        c.extend_from_slice(&[9, 4, 2, 1, 1, 1, 2, 0x20, 0]);
+        // AS_GENERAL: terminal 7, PCM, one channel
+        c.extend_from_slice(&[16, 0x24, 1, 7, 0, 1, 0x01, 0, 0, 0, 1, 0x01, 0, 0, 0, 0]);
+        c.extend_from_slice(&[6, 0x24, 2, 1, 4, 24]);
+        c.extend_from_slice(&[7, 5, 0x82, 0x05, 32, 0, 1]);
+        c.extend_from_slice(&[8, 0x25, 1, 0, 0, 0, 0, 0]);
+        let total = (c.len() as u16).to_le_bytes();
+        (c[2], c[3]) = (total[0], total[1]);
+        c
+    }
+
+    #[test]
+    fn a_cm108_microphone_is_found_as_it_is() {
+        let m = microphone(&cm108_microphone()).expect("a microphone");
+        assert_eq!((m.control_interface, m.feature_unit, m.interface, m.alternate), (0, Some(10), 1, 1));
+        assert_eq!((m.endpoint, m.packet, m.interval, m.sync, m.rate_control), (0x82, 100, 1, Sync::Adaptive, true));
+        assert_eq!((m.channels, m.sample_bytes, m.bits, m.version, m.terminal), (1, 2, 16, 1, 7));
+        assert_eq!(&m.rates[..2], &[48_000, 44_100]);
+        assert_eq!((m.best_rate(), m.feedback), (48_000, 0));
+        assert!(m.fits(48_000, false), "49 frames of 2 bytes in 100");
+        assert_eq!(speaker(&cm108_microphone()), None, "no speaker in it");
+        assert_eq!(microphone(&qemu_usb_audio()), None, "no microphone in QEMU's");
+    }
+
+    #[test]
+    fn a_headsets_speaker_and_microphone_are_each_found() {
+        let c = cmedia_headset();
+        let s = speaker(&c).expect("its speaker");
+        assert_eq!((s.interface, s.endpoint, s.packet, s.channels, s.sync), (1, 0x01, 200, 2, Sync::Adaptive));
+        let m = microphone(&c).expect("its microphone");
+        assert_eq!((m.interface, m.endpoint, m.packet, m.channels, m.sync, m.terminal), (2, 0x82, 100, 1, Sync::Asynchronous, 7));
+        assert_eq!(m.feedback, 0, "a microphone has no feedback endpoint");
+    }
+
+    #[test]
+    fn a_uac2_microphone_is_found_by_its_output_terminals_clock() {
+        let c = uac2_headset();
+        let s = speaker(&c).expect("its speaker");
+        assert_eq!((s.clock, s.feedback), (0x29, 0x81));
+        let m = microphone(&c).expect("its microphone");
+        assert_eq!((m.version, m.clock, m.clock_programmable, m.terminal), (2, 0x29, true, 7));
+        assert_eq!((m.endpoint, m.packet, m.channels, m.sample_bytes, m.bits), (0x82, 32, 1, 4, 24));
+        // The speaker's feedback endpoint (IN, usage 1) is never a
+        // microphone: the DAC alone has none.
+        assert_eq!(microphone(&uac2_dac()), None);
+        // Its endpoint of the feedback usage (a speaker's feedback, as
+        // UAC2 marks it) is not a microphone's data.
+        let mut usage = c.clone();
+        let ep = usage.windows(4).rposition(|w| w == [7, 5, 0x82, 0x05]).unwrap();
+        usage[ep + 3] = 0x15;
+        assert_eq!(microphone(&usage), None);
+        usage[ep + 3] = 0x25;
+        assert!(microphone(&usage).is_some(), "implicit feedback data is data");
+        // Linked to an input terminal (a speaker's), it has no clock.
+        let mut wrong = c.clone();
+        let link = wrong.windows(4).rposition(|w| w == [16, 0x24, 1, 7]).unwrap();
+        wrong[link + 3] = 2;
+        assert_eq!(microphone(&wrong), None);
+        // Of an 8-bit microphone nothing is recorded.
+        let mut narrow = cm108_microphone();
+        let format = narrow.windows(4).position(|w| w == [14, 0x24, 2, 1]).unwrap();
+        (narrow[format + 5], narrow[format + 6]) = (1, 8);
+        assert_eq!(microphone(&narrow), None);
+        assert!(speaker(&qemu_usb_audio()).is_some());
+    }
+
+    #[test]
+    fn a_microphones_mistakes_end_the_walk_not_the_driver() {
+        for good in [cm108_microphone(), cmedia_headset(), uac2_headset()] {
+            for cut in 0..good.len() {
+                let _ = microphone(&good[..cut]);
+            }
+            for at in 0..good.len() {
+                for value in [0u8, 1, 0x80, 0xFF] {
+                    let mut c = good.clone();
+                    c[at] = value;
+                    if let Some(m) = microphone(&c) {
+                        assert!((1..=8).contains(&m.channels) && (2..=4).contains(&m.sample_bytes), "{at} {value}");
+                        assert!(m.packet > 0 && m.endpoint & 0x80 != 0 && m.endpoint & 0x0F != 0, "{at} {value}");
+                        assert_eq!(m.feedback, 0);
+                    }
+                    if let Some(s) = speaker(&c) {
+                        assert!(s.endpoint & 0x80 == 0, "{at} {value}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_microphones_packets_have_places_of_their_own() {
+        // 48 kHz mono 16-bit every millisecond: 48 frames, 96 bytes,
+        // asked for 192 - within the 100 a CM108 says, so 100.
+        assert_eq!(record_packet(48_000, 1000, 2, 100), 100);
+        assert_eq!(record_packet(48_000, 1000, 4, 1023), 384);
+        assert_eq!(record_packet(44_100, 1000, 2, 1023), 180, "45 frames, doubled");
+        assert_eq!(record_packet(48_000, 125, 4, 1024), 48, "high speed: 6 frames a microframe");
+        assert_eq!(record_packet(8_000, 125, 2, 0x1800 | 64), 4, "the transactions bits are not bytes");
+        assert_eq!(record_places(0), None);
+        assert_eq!(record_places(BATCH_SPAN + 1), None);
+        assert_eq!(record_places(100), Some(8 * 40));
+        assert_eq!(record_places(BATCH_SPAN), Some(8));
+        for packet in [1usize, 3, 48, 100, 192, 384, 1000, 1023, 4096] {
+            let places = record_places(packet).unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for n in 0..2 * places as u32 {
+                let at = record_place(n, packet).unwrap();
+                assert!(at >= RECORD_AT && at + packet <= BUFFER, "{packet} {n}");
+                assert_eq!(at / BATCH_SPAN, (at + packet - 1) / BATCH_SPAN, "{packet} {n}: across a page");
+                assert_eq!(at % 4, 0);
+                if n < places as u32 {
+                    assert!(seen.insert(at), "{packet}: place {n} used twice");
+                } else {
+                    assert_eq!(at, record_place(n - places as u32, packet).unwrap(), "round again");
+                }
+            }
+            // Places never overlap.
+            let mut all: std::vec::Vec<usize> = seen.into_iter().collect();
+            all.sort();
+            assert!(all.windows(2).all(|w| w[1] - w[0] >= packet), "{packet}");
+        }
+        assert_eq!(record_place(0, 0), None);
+        // 16 ms of packets, within the ring and half the places.
+        assert_eq!(record_queued(1000, 100), 16);
+        assert_eq!(record_queued(125, 48), RECORD_QUEUED_MAX, "high speed: the ring's most");
+        assert_eq!(record_queued(8000, 100), 2, "at least two");
+        assert_eq!(record_queued(1000, 4096), 4, "half the places");
+        assert_eq!(record_queued(0, 100), RECORD_QUEUED_MAX);
+    }
+
+    #[test]
+    fn a_recorded_frame_is_put_as_record_asks() {
+        let mut out = [0u8; 8];
+        put_recorded((0x12_3456, -0x12_3456), 2, 2, &mut out);
+        assert_eq!(&out[..4], &[0x34, 0x12, 0xCB, 0xED]);
+        put_recorded((0x12_3456, -0x12_3456), 2, 4, &mut out);
+        assert_eq!(out, [0, 0x56, 0x34, 0x12, 0, 0xAA, 0xCB, 0xED]);
+        put_recorded((1 << 22, 0), 1, 2, &mut out);
+        assert_eq!(&out[..2], &0x2000i16.to_le_bytes(), "mono: the mean");
+        put_recorded((i32::MAX, i32::MIN), 2, 2, &mut out);
+        assert_eq!(&out[..4], &[0xFF, 0x7F, 0x00, 0x80], "clamped to full scale");
+        put_recorded((i32::MAX, i32::MAX), 1, 4, &mut out);
+        assert_eq!(&out[..4], &((((1 << 23) - 1) << 8) as i32).to_le_bytes(), "no overflow in the mean");
+    }
+
+    #[test]
+    fn what_is_recorded_is_taken_in_order_and_what_was_too_late_is_counted() {
+        let mut ring = [0u8; 64];
+        let mut kept = Kept::default();
+        let bytes: std::vec::Vec<u8> = (0..=255).collect();
+        kept.put(&mut ring, &bytes[..40]);
+        let mut out = [0u8; 100];
+        assert_eq!(kept.take(&ring, &mut out[..20]), 16, "whole 8-byte pieces");
+        assert_eq!(&out[..16], &bytes[..16]);
+        assert_eq!(kept.take(&ring, &mut out), 24);
+        assert_eq!(&out[..24], &bytes[16..40]);
+        assert_eq!(kept.take(&ring, &mut out), 0);
+        // Round the ring: still in order.
+        kept.put(&mut ring, &bytes[40..90]);
+        assert_eq!(kept.take(&ring, &mut out), 48);
+        assert_eq!(&out[..48], &bytes[40..88]);
+        assert_eq!(kept.lost, 0);
+        // Far more than the ring: the oldest given up, what is taken is
+        // the newest, in order, and the count says how much was lost.
+        let before = kept.taken + kept.waiting();
+        kept.put(&mut ring, &bytes[90..250]);
+        let n = kept.take(&ring, &mut out);
+        assert!(n > 0 && n <= 64 && n % 8 == 0);
+        // Byte k written is bytes[k]: what was taken last ends at taken.
+        let end = kept.taken as usize;
+        assert_eq!(&out[..n], &bytes[end - n..end]);
+        assert_eq!(kept.written - before, 160, "written: all of it");
+        assert_eq!(kept.taken + kept.waiting(), kept.written);
+        assert!(kept.lost > 0 && kept.lost % 8 == 0);
+        assert_eq!(kept.written, 250);
+        assert_eq!(kept.taken - kept.lost, 88 + n as u64, "taken: what was given out, and what was lost");
+        // A ring of no use takes nothing.
+        let mut tiny = [0u8; 12];
+        kept.put(&mut tiny, &bytes);
+        assert_eq!(kept.take(&tiny, &mut out), 0);
     }
 }
