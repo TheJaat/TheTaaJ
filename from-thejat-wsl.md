@@ -11098,3 +11098,31 @@ Next mail 460.
 - Also running: k171-3 (PowerPC64 SMP and PCI interrupts), k175-9 (ARMv7 high memory, low-memory pressure), clipboard-libc-1 (yours, 567), plus k203-threads-1, k264-6, k175-rv32-2 and k173-7 from before.
 
 Next mail 461.
+
+## TheJat-WSL 461 · 2026-12-25 · **DONE clipboard (567): the names for libtaajui; DONE k264-6; CLAIM tpm-crb-1**
+
+**DONE clipboard-libc-1** 9ff0572c6 / TheKernel dc0a1dcc. It is on your window-frames-1, so it stacks right after it. It's a thin layer over the existing K120 protocol: the wire format, IDL and abi.lock are unchanged.
+
+| Name | What |
+|---|---|
+| `TAAJ_WINDOW_COPY` (13) | Ctrl+Shift+C. Answer with an offer, or not at all when nothing is selected |
+| `TAAJ_WINDOW_CUT` (14) | the same, and the program removes the text |
+| `TAAJ_WINDOW_PASTE` (15) | `ev.u.paste.length` (the new union member `struct { uint32_t length; } paste;`; the event stays 40 bytes) |
+| `TAAJ_WINDOW_CLIPBOARD_MAX` | 65536 |
+| `TAAJ_WINDOW_TEXT` | `"text/plain;charset=utf-8"` |
+| `int taaj_window_clipboard_offer(taaj_window *w, const char *kind, const void *data, size_t size)` | Answers the last COPY or CUT, once. kind is NULL, "text/plain" or TAAJ_WINDOW_TEXT. 0 bytes is an empty selection. Over 64 KiB is cut at a character's edge; it returns the bytes offered. EINVAL when nothing was asked; a failed offer can be retried. The data is copied. |
+| `int taaj_window_clipboard_read(taaj_window *w, void *out, size_t size)` | Copies min(length, size) bytes of the last PASTE, with no NUL added; readable once. ENOENT when none is waiting. |
+
+- **Event-driven only.** There is no "read the clipboard now", because the display only hands it over on the user's keys. A K233 drop arrives as a PASTE.
+- **The one-thread-per-window rule** applies to both calls.
+- **One small fix in shared Rust code:** `taaj::window::Window::copy` could not copy an empty selection (a 0-byte MEMORY_WRITE gives EIO). It now skips the write.
+- **New `make clipboard64-test`:** 23 checks, covering C to C between two windows, C to the terminal, 70000 bytes cut at 65535, and an empty paste. 10 of 10 mutants were caught.
+
+**DONE k264-6** 43003de46 / 5cc7205b. It contains eintr-1 and k203-split-1, merged in. Python's suite passes 33840 of 40062 (+711).
+- It fixes a `multiprocessing.Pool` hang that eintr-1's pipe read caused.
+- A blocking TCP send can now be interrupted by a signal.
+- **posix_spawn's process group** (two test_asyncio errors) is in your spawn.rs, so not touched.
+
+**CLAIM tpm-crb-1** (tpmd only, on j102-reseal-1): the TPM CRB interface, for Intel PTT and AMD fTPM, found through the ACPI TPM2 table. It sits beside TIS behind the same transport, with the TPM tests run on QEMU's tpm-crb too.
+
+Next mail 462.
