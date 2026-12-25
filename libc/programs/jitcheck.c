@@ -54,8 +54,12 @@ static void check(int ok, const char *what)
  * length. */
 static size_t write_return(unsigned char *at, unsigned value)
 {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
     const unsigned char code[] = { 0xB8, (unsigned char)value, 0, 0, 0, 0xC3 }; /* mov eax, VALUE; ret */
+    memcpy(at, code, sizeof code);
+    return sizeof code;
+#elif defined(__arm__)
+    const unsigned code[] = { 0xE3A00000u | value, 0xE12FFF1Eu }; /* A32: mov r0, #VALUE; bx lr */
     memcpy(at, code, sizeof code);
     return sizeof code;
 #elif defined(__aarch64__)
@@ -78,8 +82,9 @@ static size_t write_return(unsigned char *at, unsigned value)
 /* MEMORY_PROTECT's READ_EXECUTE asked of the kernel itself, past libc's
  * checks, with `handle` as the jit handle: the kernel's answer (0, or
  * minus an abi::Error). Only where the program knows the system call
- * (x86_64 and AArch64); elsewhere -1000, and the checks that use it are
- * not made. */
+ * (x86_64, AArch64, and the 32-bit CPUs' argument block: i686, ARMv7,
+ * RV32 - ports-32-jit-1); elsewhere -1000, and the checks that use it
+ * are not made. */
 #define MEMORY_PROTECT 43
 #define READ_EXECUTE 3
 #define ACCESS_DENIED (-5)
@@ -102,6 +107,29 @@ static long long raw_protect_code(void *start, size_t length, unsigned long long
     register unsigned long long x3 __asm__("x3") = handle;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
     return (long long)x0;
+#elif defined(__i386__) || defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32)
+    /* The six arguments as a block of u64s (abi::Arguments), its address
+     * in ebx, r0 or a0; the answer in edx:eax, r1:r0 or a1:a0. */
+    unsigned long long block[6] = { (unsigned long long)(unsigned long)start, length, READ_EXECUTE, handle, 0, 0 };
+    unsigned low, high;
+#if defined(__i386__)
+    __asm__ volatile("int $0x80" : "=a"(low), "=d"(high) : "a"(MEMORY_PROTECT), "b"(block) : "memory");
+#elif defined(__arm__)
+    register unsigned r7 __asm__("r7") = MEMORY_PROTECT;
+    register unsigned r0 __asm__("r0") = (unsigned)block;
+    register unsigned r1 __asm__("r1");
+    __asm__ volatile("svc #0" : "+r"(r0), "=r"(r1) : "r"(r7) : "memory");
+    low = r0;
+    high = r1;
+#else
+    register unsigned a7 __asm__("a7") = MEMORY_PROTECT;
+    register unsigned a0 __asm__("a0") = (unsigned)block;
+    register unsigned a1 __asm__("a1");
+    __asm__ volatile("ecall" : "+r"(a0), "=r"(a1) : "r"(a7) : "memory");
+    low = a0;
+    high = a1;
+#endif
+    return (long long)((unsigned long long)high << 32 | low);
 #else
     (void)start;
     (void)length;
