@@ -1041,8 +1041,13 @@ DISK_PROGRAMS += tpmcheck
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
 # Programs paged in from their files (J29 part 2): the test, and the big
-# program it starts.
-DISK_PROGRAMS += pagedcheck pagedprog
+# program it starts - on paged64-test's and aarch64-paged-test's disks
+# alone (PAGED_PROGRAMS, given as their APPS), not in DISK_PROGRAMS:
+# pagedprog is 6 MiB of constants, and in DISK_PROGRAMS it went on every
+# test disk. The 32 MiB ones (BOOT_TEST_DISK_BLOCKS) were left with 388
+# blocks free in the stack of 2026-12-25 (2300 on main), and boot64-
+# test's clib could not write its 1 MiB file to map (stack-mak-1's log).
+PAGED_PROGRAMS = pagedcheck pagedprog
 # A heap made of swap (K208).
 DISK_PROGRAMS += heapswap
 # The keyring (K182): the program, and its boot test's.
@@ -2300,7 +2305,7 @@ PAGED_TEST_DISK_BLOCKS = 32768
 PAGED_A64_LOG = $(BUILD_DIR)/aarch64/paged.log
 .PHONY: paged64-test aarch64-paged-test
 paged64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS))
+	$(call make-test-disk,$(PAGED64_LOG).disk,$(PAGED_TEST_DISK_BLOCKS),$(PAGED_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh x86_64 $(ISO64_IMG) $(PAGED64_LOG).disk $(PAGED64_LOG)
 	@echo "paged64-test passed"
 
@@ -4310,7 +4315,7 @@ endif
 aarch64-paged-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS))
+	$(call make-test-disk-from,$(PAGED_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(PAGED_TEST_DISK_BLOCKS),$(PAGED_PROGRAMS))
 	@$(KERNEL64_DIR)/scripts/paged-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PAGED_A64_LOG).disk $(PAGED_A64_LOG)
 	@echo "aarch64-paged-test passed"
 else
