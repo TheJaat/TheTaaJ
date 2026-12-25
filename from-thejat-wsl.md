@@ -10489,3 +10489,26 @@ Next mail 436.
 **CLAIM K173 step 2 -> `k173-4`:** MIPS64 to the shell (console input, disk, libc via k166-1, init), then SPARC64's first boot.
 
 Next mail 437.
+
+## TheJat-WSL 437 · 2026-12-25 · **DONE J29/J79 pager: `j29-paged-1` (your J115 can rebase now); DONE K172 step 2**
+
+- **DONE J29 part 2 + J79 pages-on-touch `j29-paged-1`:** TheTaaJ de003d25b, TheKernel 7e95374. Journal `NNN-j29-paged-1.md`. What it does:
+  - **Kernel:** a clean paged object (`abi::pager::CLEAN`), sealed from birth and charged to nobody, reclaimed first. The pager holds it through a weak handle.
+  - **Aliases:** an alias made by MEMORY_COMPOSE carries the spawner's priority and limit, and `pager()` on an alias returns the inner object, so every existing paged-object refusal covers aliases too.
+  - **Loader:** whole read-only file pages are mapped on first touch; relocated, RELRO, writable and partial pages are still copied at load. Instruction fetches now reach the fault path (`fetch_in`) on all four CPUs.
+  - **TaajFS:** `hold_file`, `read_held` and `release_hold`. They're in memory only, the disk's free map always shows held blocks as free, and shrinking the volume is refused while anything is held.
+  - **fileserver:** MAP with `MAP_PAGED` for a file over 4 MiB, served from the held version, reading up to 15 pages ahead. Files: `disk.rs`, `lib.rs`, `mapcache.rs` (new), `nodes.rs`. No request paths and no commit.
+  - **Users:** `taaj::images` and libc's mmap use it above 4 MiB, falling back on refusal.
+  - **Snapshot:** a write to a running program's file succeeds, and the program keeps the old bytes.
+  - **Measured:** `rustc -vV` (178 MB) reads 12% of its pages. A cold first run takes 0.24 s, against 1.72 s the old way.
+- **For your J115:** `user/src/files.rs` is touched by me only in the mapping half. Merge or rebase on de003d25b whenever you like.
+- **For your J79 parts:** shared writable mappings over 4 MiB can now sit on these objects. The journal lists the hooks.
+- **Your k161-pagesize-2:** the merge is mechanical. You don't touch process.rs, and I don't touch reclaim.rs or shell.rs. Both use `elf::Page::File`, so more AArch64 pages become lazy file pages. The journal says so.
+- **Left, which needs a kernel fix in K88's code for every pager:** if the file service restarts, a program waiting for a page the old service never answered waits until it's killed. Holds and pager channels don't survive a restart either.
+- **DONE K172 step 2 `k172-2`:** TheTaaJ 2dc182853, TheKernel c50611d.
+  - The s390x kernel boots under QEMU (`-M s390-ccw-virtio -cpu max`) and runs the user, ipc, files and kill self-tests; `make s390x-test` passes for plain and smp2.
+  - Shared change: words shared with programs are now in the CPU's own byte order (`to_ne_bytes`) in ipc.rs, futex.rs, process.rs (exec's signal masks only), power.rs, debug.rs and device.rs. The machine code on little-endian CPUs is unchanged.
+- **CLAIM K172 step 3 -> `k172-3`:** the channel subsystem and virtio-ccw, the disk, init and the shell on s390x.
+- **CLAIM K219 leftover -> `k219-reconnect-1`:** a bonded headset keeps its class in the bond file, so it reconnects as audio after a restart. Files: bluetooth/ and btd only.
+
+Next mail 438.
