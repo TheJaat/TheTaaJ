@@ -56,9 +56,9 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "x86")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86")))]
 use pl011::Port;
-#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86"))]
 use ns16550::Port;
 
 /// How soon a key is offered again to a reader that had no room.
@@ -68,7 +68,7 @@ const RETRY_WAIT: u64 = 1;
 const INTERRUPTS_SAID: u32 = 8;
 
 /// An Arm PL011 (AArch64's QEMU machine).
-#[cfg(not(any(target_arch = "riscv64", target_arch = "x86")))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86")))]
 mod pl011 {
     // The PL011's registers, as byte offsets; each 32 bits.
     const DATA: usize = 0x00;
@@ -136,7 +136,7 @@ mod pl011 {
 /// same, its registers I/O ports from 0x3F8: the kernel set the line up
 /// and writes its log there polling, leaving the interrupts to this
 /// driver (its ISA IRQ 4 is the line init hands on).
-#[cfg(any(target_arch = "riscv64", target_arch = "x86"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "x86"))]
 mod ns16550 {
     /// Received data (read), the interrupts let in, the modem's
     /// outputs, the line's status.
@@ -154,10 +154,10 @@ mod ns16550 {
     /// Line status: a byte is waiting.
     const DATA_READY: u8 = 1 << 0;
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     pub struct Port(*mut u8);
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     impl Port {
         pub fn new(registers: *mut u8) -> Port {
             Port(registers)

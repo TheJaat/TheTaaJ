@@ -25,7 +25,7 @@ fn main() -> i64 {
         core::arch::asm!("msr daifset, #2")
     };
     // SAFETY: none - this is meant to fault.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     unsafe {
         core::arch::asm!("csrci sstatus, 2")
     };

@@ -38,7 +38,7 @@ taaj::program!(main);
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_X86_64;
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_AARCH64;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const BREAKPOINT: &[u8] = &abi::debug::BREAKPOINT_RISCV64;
 // i686 (K175, k175-6a): `int3` is the same byte as on x86_64.
 #[cfg(target_arch = "x86")]
@@ -56,7 +56,7 @@ const REGISTERS: [&str; 31] = [
     "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
 ];
 // RISC-V (K169): x1 to x31 by their ABI names; x2 is `sp`, shown with pc.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 const REGISTERS: [&str; 31] = [
     "ra", "", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
     "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",

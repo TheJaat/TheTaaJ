@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 kernel-armv7 run-armv7 armv7-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3806,6 +3806,46 @@ ifeq ($(HAVE_ARM),yes)
 	$(KERNEL64_DIR)/scripts/armv7-test.sh $(KERNEL_ARMV7_ELF) $(BUILD_DIR)/armv7
 else
 	@echo "qemu-system-arm not found: the ARMv7 kernel was built, its boots are not run (sudo apt install qemu-system-arm)"
+endif
+
+# RISC-V 32 (K175, k175-rv32-1): the 32-bit RISC-V kernel for QEMU's
+# `virt` under OpenSBI (QEMU's own, fw_dynamic) - S-mode, Sv32 with the
+# 2/2 split, the PLIC and the SBI's timer. Its programs: user/ for
+# targets/riscv32gc-unknown-none-elf.json (k166-1's, ilp32d), core and
+# alloc from rust-src; crypto's audited C by the system's clang, as
+# RISC-V 64's. The kernel: targets/riscv32imac-unknown-none.json (soft
+# float, as riscv64imac). Both say max-atomic-width 64: the 64-bit
+# atomics are calls to locked ones (abi::atomic64 - the user's "RV32
+# with locks"). QEMU loads the ELF file itself (-kernel), at 4 MiB into
+# the RAM, where OpenSBI jumps.
+USER_RV32_TARGET   = riscv32gc-unknown-none-elf
+USER_RV32_BINS    := $(filter-out kbd port gs,$(patsubst user/src/bin/%.rs,%,$(wildcard user/src/bin/*.rs)))
+KERNEL_RV32_TARGET = riscv32imac-unknown-none
+KERNEL_RV32_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_RV32_TARGET)/release/kernel64
+RV32_QEMU          = qemu-system-riscv32 -M virt -m 1G -nographic -no-reboot
+
+user-riscv32 kernel-riscv32: PATH := $(SYSTEM_PATH)
+user-riscv32: $(CRYPTO_C_DIR)/riscv32/libtaaj_audited.a user-files-check
+	cd user && $(USER_CARGO) build --release -Zjson-target-spec --target ../targets/$(USER_RV32_TARGET).json $(addprefix --bin ,$(USER_RV32_BINS))
+
+kernel-riscv32: user-riscv32
+	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_RV32_TARGET).json)
+	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_RV32_ELF)
+
+run-riscv32: kernel-riscv32
+	$(RV32_QEMU) -kernel $(KERNEL_RV32_ELF)
+
+# The RV32 kernel's boots, as armv7-test's: `noinit` - the kernel's
+# checks and the programs' (user mode, IPC, files, kill) - then the SBI
+# switches the machine off. scripts/riscv32-test.sh says what it must
+# print.
+HAVE_RISCV32 := $(shell command -v qemu-system-riscv32 >/dev/null && echo yes)
+riscv32-test: kernel-riscv32
+ifeq ($(HAVE_RISCV32),yes)
+	$(KERNEL64_DIR)/scripts/riscv32-test.sh $(KERNEL_RV32_ELF) $(BUILD_DIR)/riscv32
+else
+	@echo "qemu-system-riscv32 not found: the RV32 kernel was built, its boots are not run (sudo apt install qemu-system-misc)"
 endif
 
 # PowerPC64 little-endian's programs (K171, k171-1): the user/ crate
