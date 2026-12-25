@@ -16,6 +16,8 @@ fn main() -> i64 {
         "at exception level 0"
     } else if cfg!(any(target_arch = "riscv64", target_arch = "mips64")) {
         "in user mode"
+    } else if cfg!(target_arch = "powerpc64") {
+        "in problem state"
     } else {
         "in ring 3"
     };

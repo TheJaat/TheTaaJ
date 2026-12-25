@@ -45,6 +45,13 @@ fn main() -> i64 {
         let mut mask = 0u8;
         core::arch::asm!("stnsm 0({}), 0xfc", in(reg_addr) &raw mut mask)
     };
+    // SAFETY: none - this is meant to fault. PowerPC64 (K171): writing
+    // the MSR - here its EE bit off - is privileged (a program
+    // interrupt in problem state).
+    #[cfg(target_arch = "powerpc64")]
+    unsafe {
+        core::arch::asm!("li {0}, 0", "mtmsrd {0}, 1", out(reg) _)
+    };
     taaj::println!("[cli] FAILED: interrupts are off");
     0
 }
