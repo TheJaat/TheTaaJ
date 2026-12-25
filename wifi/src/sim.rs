@@ -303,6 +303,8 @@ pub struct AccessPoint {
     eap: Option<eap::server::Config>,
     /// The identity and certificate of the last station EAP let in.
     last_eap: Option<(Vec<u8>, Vec<u8>)>,
+    /// The AKM of the last station EAP let in (1 or 5).
+    last_akm: Option<Akm>,
 }
 
 impl Drop for AccessPoint {
@@ -371,6 +373,7 @@ impl AccessPoint {
             counters: Counters::default(),
             eap: None,
             last_eap: None,
+            last_akm: None,
         })
     }
 
@@ -394,6 +397,11 @@ impl AccessPoint {
     /// server let in.
     pub fn last_eap(&self) -> Option<&(Vec<u8>, Vec<u8>)> {
         self.last_eap.as_ref()
+    }
+
+    /// The AKM the last station EAP let in associated with.
+    pub fn last_akm(&self) -> Option<Akm> {
+        self.last_akm
     }
 
     /// An open network `ssid` on `channel` (k218-wifi-2): no passphrase,
@@ -1213,6 +1221,7 @@ impl AccessPoint {
                 self.last_eap = Some((identity, certificate));
                 self.send_eapol(mac, &frame);
                 let Some((akm, theirs)) = self.clients[at].eap_akm.take() else { return };
+                self.last_akm = Some(akm);
                 let mut pmk = msk.pmk();
                 drop(msk);
                 if let Some(igtk) = self.group.igtk.as_mut() {

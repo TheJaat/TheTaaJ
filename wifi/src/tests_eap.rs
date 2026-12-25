@@ -314,6 +314,28 @@ fn fragments_are_counted_and_bounded() {
         }
     }
     assert_eq!(refused, Some((eap::FRAGMENTS_MAX, crate::Error::Malformed)));
+    // Pieces without a length, each large, past MESSAGE_MAX in all.
+    let mut peer = Peer::new(good(), random);
+    start(&mut peer);
+    let piece = [&[eap::FLAG_MORE][..], &[0; 30_000]].concat();
+    assert!(peer.receive(&request(2, eap::TLS, &piece)).is_ok());
+    assert!(peer.receive(&request(3, eap::TLS, &piece)).is_ok());
+    assert_eq!(peer.receive(&request(4, eap::TLS, &piece)), Err(crate::Error::Malformed), "past MESSAGE_MAX");
+}
+
+#[test]
+fn a_request_again_is_answered_as_before() {
+    // The server did not hear the answer and asks again, the same
+    // identifier: the same answer - not a new TLS start (a new
+    // ClientHello, another random).
+    let mut peer = Peer::new(good(), random);
+    let start = request(7, eap::TLS, &[eap::FLAG_START]);
+    let first = response(peer.receive(&start));
+    let again = response(peer.receive(&start));
+    assert_eq!(first, again);
+    // A new identifier is a new request.
+    let next = response(peer.receive(&request(8, eap::TLS, &[0])));
+    assert_ne!(next.3, first.3, "the ClientHello's next piece");
 }
 
 #[test]
@@ -379,7 +401,9 @@ fn the_station_joins_an_enterprise_network() {
     assert_eq!((station.phase(), station.failure()), (Phase::Connected, None));
     assert!(station.is_enterprise());
     assert!(radio.access_point().is_connected(STA));
-    // 802.1X-SHA256, with management frame protection.
+    // 802.1X-SHA256 (AKM 5) chosen over AKM 1, with management frame
+    // protection.
+    assert_eq!(radio.access_point().last_akm(), Some(crate::keys::Akm::Ieee8021xSha256));
     assert!(station.is_protected());
     let counters = radio.access_point().counters();
     assert_eq!((counters.eap_succeeded, counters.eap_failed, counters.joined), (1, 0, 1));
