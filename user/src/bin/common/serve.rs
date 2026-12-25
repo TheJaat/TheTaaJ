@@ -500,7 +500,10 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
             Err(_) => refused(reply, Status::Busy),
         }
     }
-    if !store.shares_maps() {
+    // A store that keeps no copies but can hold its files (j29-paged-2:
+    // packages) answers MAP_PAGED of a big file only - paged, never a copy.
+    let paged_only = !store.shares_maps();
+    if paged_only && !store.holds_files() {
         return refused(reply, Status::NotPermitted);
     }
     // What changed in this group before this request, forgotten first.
@@ -509,6 +512,14 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
         Ok(target) => target,
         Err(length) => return (length, None),
     };
+    if paged_only && !target.paged {
+        return refused(reply, Status::NotPermitted);
+    }
+    // Not NotPermitted, which the client takes as "no MAPs here" for a
+    // while (`Files::map`): a big file's MAP_PAGED may still be answered.
+    if paged_only && target.key.size <= protocol::PAGED_MIN {
+        return refused(reply, Status::BadRequest);
+    }
     if target.cache {
         if let Some((object, file_bytes)) = maps.cache.find(&target.key) {
             return given(object, file_bytes, reply);
@@ -526,7 +537,11 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
         match make_paged(store, pagers, &target.key.path, target.key.offset, target.file_bytes, size) {
             Ok(object) => {
                 let answer = given(object, target.file_bytes, reply);
-                if target.cache && answer.1.is_some() && maps.may_keep() {
+                // Not kept for a paged-only store (packages): its files'
+                // changes are new trees, which the cache never hears of -
+                // a kept object would hold its old package's version for
+                // nobody. Its asker (imaged) keeps what it uses.
+                if target.cache && !paged_only && answer.1.is_some() && maps.may_keep() {
                     let_go(maps.cache.insert_paged(target.key, target.file_bytes, object));
                 } else {
                     let _ = taaj::close(object);
@@ -535,8 +550,8 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
             }
             // Not NotPermitted, which a client takes as "no MAPs here" for
             // a while (`Files::map`): copies may still be had.
-            Err(Status::NotPermitted) if target.key.length > protocol::MAP_MAX => return refused(reply, Status::TooBig),
-            Err(status) if target.key.length > protocol::MAP_MAX => return refused(reply, status),
+            Err(Status::NotPermitted) if target.key.length > protocol::MAP_MAX || paged_only => return refused(reply, Status::TooBig),
+            Err(status) if target.key.length > protocol::MAP_MAX || paged_only => return refused(reply, status),
             Err(_) => {}
         }
     }
