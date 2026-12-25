@@ -27,8 +27,9 @@
 //! for the command itself), so a TPM that stops answering is an error,
 //! never a program that hangs.
 //!
-//! Not here: interrupts (the waits poll), the CRB interface (MaK-WSL's
-//! 299: later), and localities other than 0.
+//! Not here: interrupts (the waits poll), the CRB interface (`crb`,
+//! tpm-crb-1: the same `Registers`, the same `Transport`), and
+//! localities other than 0.
 
 use alloc::format;
 use alloc::string::String;

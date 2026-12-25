@@ -116,6 +116,14 @@ TERM
         # elements, coupled, and PS - so the fuzzer starts inside SBR.
         cp "$ROOT"/aac/testdata/he/*.aac "$2"/ 2>/dev/null
         ;;
+    tpm_crb)
+        # QEMU's tpm-crb page as SeaBIOS left it (tpm-crb-1), idle and
+        # ready, then a 20-byte response for the buffer at 0x80.
+        python3 -I -c '
+import sys
+page = bytes.fromhex("83000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000011580200141000000000000000000000000000000000000000000000000000000000000000000000800f00008000d4fe00000000800f00008000d4fe0000000000000000000000000000000000000000")
+open(sys.argv[1] + "/qemu", "wb").write(page + bytes([0x80, 1, 0, 0, 0, 20]) + bytes(14))' "$2"
+        ;;
     mp4)
         # The aac crate's MP4 test files: plain, gapless (moov first,
         # an edit list) and fragmented (k238-fmp4-1: moofs after moov).

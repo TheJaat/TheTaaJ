@@ -2365,6 +2365,9 @@ fn main() -> i64 {
     // keyring.bluetooth (bt-keyring-1, K219): btd's bond table's sealing
     // key, a narrow channel to keyd instead of keyring.admin.
     let Ok((keyring_bluetooth_in, keyring_bluetooth_out)) = keeper.pair("keyring.bluetooth.in") else { return 2 };
+    // keyring.kernels (j102-reseal-1, J102): the keyring's TPM copy sealed
+    // for an update's kernel, a narrow channel to keyd for `kernels`.
+    let Ok((keyring_kernels_in, keyring_kernels_out)) = keeper.pair("keyring.kernels.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -2614,6 +2617,8 @@ fn main() -> i64 {
         ("keyring.host.out", keyring_host_out),
         ("keyring.bluetooth.in", keyring_bluetooth_in),
         ("keyring.bluetooth.out", keyring_bluetooth_out),
+        ("keyring.kernels.in", keyring_kernels_in),
+        ("keyring.kernels.out", keyring_kernels_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Logging in over SSH, asked of logind (K185, logind-1).
         ("login.remote.in", login_remote_in),

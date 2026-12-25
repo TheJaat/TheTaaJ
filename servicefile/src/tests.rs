@@ -243,6 +243,13 @@ fn the_files_init_is_built_with_are_right() {
             read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.bluetooth") || (*name == "keyd" && grant.handle == "keyring.bluetooth.in")),
             "{name} is granted a keyring.bluetooth handle: only keyd, its receiving end"
         );
+        // keyring.kernels (j102-reseal-1): the machine's shell's, for
+        // `kernels`, and its receiving end keyd's alone.
+        assert!(*name == "shell" || !read.uses.contains(&"keyring.kernels"), "{name} uses keyring.kernels: only the machine's shell may");
+        assert!(
+            read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.kernels") || (*name == "keyd" && grant.handle == "keyring.kernels.in")),
+            "{name} is granted a keyring.kernels handle: only keyd, its receiving end"
+        );
         if *name == "btd" {
             assert_eq!(read.uses, vec!["files", "keyring.bluetooth"], "btd's names");
             assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
@@ -253,6 +260,9 @@ fn the_files_init_is_built_with_are_right() {
     let keyd = service("keyd", &texts[keyd]).unwrap();
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.bluetooth"), "keyd does not serve keyring.bluetooth");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.bluetooth.in"), Some(7), "keyd looks for keyring.bluetooth at handle 7");
+    // keyring.kernels (j102-reseal-1), its 9th (startup handle 8).
+    assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.kernels"), "keyd does not serve keyring.kernels");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.kernels.in"), Some(8), "keyd looks for keyring.kernels at handle 8");
     // btd serves bluetooth.audio (k219-a2dp-1), its headsets' sound card,
     // from its 8th grant (startup handle 7).
     let btd = names.iter().position(|name| name == "btd").expect("btd.service");

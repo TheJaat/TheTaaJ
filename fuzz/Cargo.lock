@@ -122,6 +122,7 @@ dependencies = [
  "ssh",
  "taajfs",
  "tls",
+ "tpm2",
  "ttf",
  "usb",
  "virtio",
@@ -243,6 +244,13 @@ version = "0.1.0"
 
 [[package]]
 name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "tpm2"
 version = "0.1.0"
 dependencies = [
  "crypto",

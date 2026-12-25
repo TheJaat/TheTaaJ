@@ -25,7 +25,10 @@ use crate::{println, Handle};
 ///   sshd and the machine's shell (for keycheck) have it; a user with it
 ///   could make sshd's proof for any host it pretends to be (TheJat-WSL's
 ///   keycheck-host-1, the condition of mail 490).
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host"];
+/// - `keyring.kernels` (j102-reseal-1): seals the keyring's TPM copy to a
+///   kernel of the caller's choosing - with `kernels`, which writes the
+///   boot partition, an administrator's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "keyring.kernels"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

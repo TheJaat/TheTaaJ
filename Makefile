@@ -782,7 +782,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^1 line, 2 words, 10 bytes;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged files.unlock files.slots windows.sessions\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged files.unlock files.slots windows.sessions\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -2062,7 +2062,8 @@ endif
 # A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
 # Audio card - usbaudio is the audio service's card; QEMU's recording of
 # it is measured as audio64-test's.
-# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm - ACPI's TPM2 read
+# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm, then its tpm-crb
+# (tpm-crb-1: the CRB interface, Intel PTT's and AMD fTPM's) - ACPI's TPM2 read
 # by the kernel, locality 0's registers to tpmd, "tpm" (keyd's) and
 # "tpm.check" served; tpmcheck through tpm.check, and what tpm.check must
 # not do refused; then a boot without one. Passes with a message where
@@ -2085,6 +2086,34 @@ keyringtpm64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(KEYRINGTPM64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/keyring-tpm-test.sh $(ISO64_IMG) $(KEYRINGTPM64_LOG).disk $(KEYRINGTPM64_LOG)
 	@echo "keyringtpm64-test passed"
+
+# The keyring's TPM copy sealed again for an update's kernel (J102,
+# j102-reseal-1): a disk as install makes it, booted by UEFI firmware with
+# a software TPM - kernels try puts a new kernel in place and keyd seals a
+# copy to the PCR 9 it will measure; its first start unlocks the ring
+# without the passphrase; a kernel nobody sealed for is refused
+# (scripts/tpm-update-test.sh). Passes with a message without swtpm.
+# In TEST64_PARTS (MaK-WSL 549). Twice: QEMU's tpm-tis, then its tpm-crb
+# (tpm-crb-1), the same checks.
+TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
+# put-boot's disk, and room for kernel2.elf (another kernel's size).
+TPMUPDATE64_DISK_BLOCKS = 20480
+OVMF_TPM_CODE = /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_TPM_VARS = /usr/share/OVMF/OVMF_VARS_4M.fd
+.PHONY: tpmupdate64-test
+tpmupdate64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the A/B kernels are the UEFI loader's, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(TPMUPDATE64_LOG).disk,$(TPMUPDATE64_DISK_BLOCKS))
+	$(call put-boot,$(TPMUPDATE64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-tis \
+	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).disk $(TPMUPDATE64_LOG)
+	$(call make-test-disk,$(TPMUPDATE64_LOG).crb.disk,$(TPMUPDATE64_DISK_BLOCKS))
+	$(call put-boot,$(TPMUPDATE64_LOG).crb.disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-crb \
+	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).crb.disk $(TPMUPDATE64_LOG).crb
+	@echo "tpmupdate64-test passed"
 
 USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
 .PHONY: usbaudio64-test
@@ -8614,6 +8643,7 @@ TEST64_PARTS = \
 	aarch64-keyring-test \
 	tpm64-test \
 	keyringtpm64-test \
+	tpmupdate64-test \
 	users64-test \
 	crypt-root64-test \
 	crypt-restart64-test \
