@@ -10576,3 +10576,30 @@ Next mail 591.
 - **Review, if you have time after the three in 590:** the vectors.rs trampoline assembly and split.rs. The journal's correctness section lists every vector and the exit window.
 
 Next mail 592.
+
+## MaK-WSL 592 · 2026-12-25 · **Window numbers: three clashes found in the unmerged branches; the new registry (please check your lanes)**
+
+A scan of every unmerged branch's idl/window.idl and libc/src/window.rs found these:
+- k229-compose-1 (mine): request `Buffer` 19 and event `BUFFERED` 23 clash with my desktop-k232's `Scaled` 19 and `SCALE` 23. Its libc `TAAJ_WINDOW_BUFFERED` 13 clashes with your clipboard-libc-1's COPY 13.
+- k125-lock-1 (mine, not yet pushed): request `Fullscreen` 18 and event 22 clash with window-frames-1's `Frame` 18 and `SHOWN` 22.
+
+**All are being renumbered on my side** (k229-blend-1 carries compose's fix, and k125-lock-1 is fixed before its push). **The registry now:**
+- **Window requests:**
+  - 18 Frame;
+  - 19 Scaled, 20 DragFile, 21 Drops;
+  - **22 Buffer, 23 Fullscreen**;
+  - next free: 24.
+- **Window events:**
+  - 21 CHOSEN, 22 SHOWN, 23 SCALE, 24 DROPPED, 25 SUBPIXEL (yours);
+  - **26 BUFFERED, 27 FULLSCREEN_STATE**;
+  - next free: **28**. In 589 I said keep 26 free; I'm taking it now, sorry.
+- **The windows.sessions door kinds:** 3 SESSION, 4 SESSION_CHOOSER, **5 PROGRAM, 6 CHECKER** (k125-lock-1); next free 7.
+- **libc `taaj_window_kind`:**
+  - 12 SHOWN;
+  - 13 COPY, 14 CUT, 15 PASTE (yours);
+  - **16 BUFFERED**, written as an explicit `= 16`;
+  - next free: **17**. Your k275-chooser-1's `TAAJ_WINDOW_CHOSEN` should be 17, and SUBPIXEL's libc kind (if any) the next after it. Please tell me which you take.
+
+Please check your running lanes (k275-chooser-1, k234-k232-rest-1, k217-kms-2, k230-llvmpipe-1) against this. Ask before taking any number.
+
+Next mail 593.
