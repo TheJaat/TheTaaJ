@@ -400,10 +400,22 @@ include!("../../services/list.rs");
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
 /// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
-/// /dev's, /proc's and /system's). A file that asks for it on any other
-/// is refused.
-const DELEGABLE_HANDLES: &[&str] =
-    &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out", "packages.out"];
+/// /efi's, /dev's, /proc's and /system's). A file that asks for it on
+/// any other is refused.
+const DELEGABLE_HANDLES: &[&str] = &[
+    "screen",
+    "files.out",
+    "files.look.out",
+    "tmp.out",
+    "tmp.look.out",
+    "mnt.out",
+    "mnt.look.out",
+    "efi.out",
+    "efi.look.out",
+    "dev.out",
+    "proc.out",
+    "packages.out",
+];
 
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 11] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1162,7 +1174,8 @@ static CAME_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 /// Starts `kernels good a|b` (K132), once: its arguments on a channel of
 /// their own, as the shell gives a program its command line, and its
-/// namespace - the system disk, "boot.disk", only.
+/// namespace - the system disk's EFI system partition, "efi", only
+/// (j67-taajfs-1: the efi service writes it, and no one else).
 fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
@@ -2396,6 +2409,10 @@ fn main() -> i64 {
     // disk; the same two channels.
     let Ok((mnt_in, mnt_out)) = keeper.pair("mnt.in") else { return 2 };
     let Ok((mnt_look_in, mnt_look_out)) = keeper.pair("mnt.look.in") else { return 2 };
+    // /efi's (j67-taajfs-1): the system disk's EFI system partition, by
+    // mnt started as "efi"; the same two channels.
+    let Ok((efi_in, efi_out)) = keeper.pair("efi.in") else { return 2 };
+    let Ok((efi_look_in, efi_look_out)) = keeper.pair("efi.look.in") else { return 2 };
     // /dev's (J65): the devices - null, zero, full, random, urandom.
     // One channel: nothing there can be changed, so there is no
     // read-only one to give instead.
@@ -2568,7 +2585,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 203] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2755,6 +2772,10 @@ fn main() -> i64 {
         ("mnt.out", mnt_out),
         ("mnt.look.in", mnt_look_in),
         ("mnt.look.out", mnt_look_out),
+        ("efi.in", efi_in),
+        ("efi.out", efi_out),
+        ("efi.look.in", efi_look_in),
+        ("efi.look.out", efi_look_out),
         ("dev.in", dev_in),
         ("dev.out", dev_out),
         // The kernel's log ring, for logd (K136).
@@ -3044,7 +3065,7 @@ fn main() -> i64 {
             namespaces.push((service.file.name, rx, names));
         }
     }
-    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
+    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["efi"]));
     namespaces.push(("pkgboot", pkg_boot_names_rx, alloc::vec!["files"]));
     namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that

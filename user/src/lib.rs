@@ -2145,11 +2145,20 @@ pub fn file_service() -> Option<files::Files> {
 /// - /tmp (J64): another file service, its files in memory. Without
 ///   it, /tmp is whatever the disk has there.
 /// - /mnt (J67): the FAT volume on the disk, by the mnt service.
+/// - /efi (j67-taajfs-1): the system disk's EFI system partition, by the
+///   efi service - given to `kernels` and the machine's shell to change,
+///   to ls and cat to read; no other program names it.
 /// - /dev (J65): the devices' service.
 /// - /system (J99): the packages in use, by the packages service.
 /// - /proc (J66): the kernel's numbers.
-pub const MOUNTS: [(&str, &str, &str); 5] =
-    [("/tmp", "tmp", "tmp.look"), ("/mnt", "mnt", "mnt.look"), ("/dev", "dev", "dev"), ("/system", "packages", "packages"), ("/proc", "proc", "proc")];
+pub const MOUNTS: [(&str, &str, &str); 6] = [
+    ("/tmp", "tmp", "tmp.look"),
+    ("/mnt", "mnt", "mnt.look"),
+    ("/efi", "efi", "efi.look"),
+    ("/dev", "dev", "dev"),
+    ("/system", "packages", "packages"),
+    ("/proc", "proc", "proc"),
+];
 
 /// `files` with every service of MOUNTS that `lookup` finds mounted
 /// where it goes - the read-only ones for `look`. Every program's file

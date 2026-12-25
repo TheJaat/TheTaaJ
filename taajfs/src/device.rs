@@ -470,6 +470,179 @@ impl<D: BlockDevice> BlockDevice for Look<D> {
     }
 }
 
+/// How much of each superblock's block `Watched` compares: its first
+/// sector, which holds every field (as mnt's look at an installed disk).
+pub const WATCHED_BYTES: usize = 512;
+
+/// The two superblocks a volume on someone else's disk was last seen
+/// with (j67-taajfs-1): as mounted, then as this side itself wrote them.
+/// Shared by the `Guard` that writes and whoever asks, between writes,
+/// whether the volume is still the one mounted (mnt's listing). Once
+/// they differ from the medium's - the installer wrote the disk, or
+/// mkvol, or another machine - it is "replaced" for good: nothing more
+/// is written, as what this side knows of the volume would land on
+/// whatever is there now.
+#[derive(Clone)]
+pub struct Watched(alloc::rc::Rc<core::cell::RefCell<Option<[[u8; WATCHED_BYTES]; 2]>>>);
+
+impl Watched {
+    pub fn new(supers: [[u8; WATCHED_BYTES]; 2]) -> Watched {
+        Watched(alloc::rc::Rc::new(core::cell::RefCell::new(Some(supers))))
+    }
+
+    /// Whether `now`, the superblocks' first sectors as the medium holds
+    /// them, are the ones last seen. No: replaced, from now on.
+    pub fn still(&self, now: &[[u8; WATCHED_BYTES]; 2]) -> bool {
+        let mut seen = self.0.borrow_mut();
+        let same = seen.as_ref() == Some(now);
+        if !same {
+            *seen = None;
+        }
+        same
+    }
+
+    pub fn replaced(&self) -> bool {
+        self.0.borrow().is_none()
+    }
+
+    /// Superblock `slot` written by this side: what it is seen with now.
+    fn wrote(&self, slot: usize, block: &[u8]) {
+        if let Some(seen) = self.0.borrow_mut().as_mut() {
+            seen[slot].copy_from_slice(&block[..WATCHED_BYTES]);
+        }
+    }
+}
+
+/// A device on a disk someone else may write meanwhile (j67-taajfs-1:
+/// a second TaajFS disk at /mnt/disk, which the installer and mkvol may
+/// take): before the first write after each flush - a commit's first -
+/// and before each write of a superblock - its last, the one that makes
+/// it count - the medium's superblocks are read and must be the ones
+/// `Watched` last saw. Else the write is refused, and every one after.
+/// A commit begun before an install and ended after it is refused at its
+/// superblock: what it wrote before lands in blocks the new volume does
+/// not yet hold as its own only if the install has not got to them.
+pub struct Guard<D> {
+    pub device: D,
+    watched: Watched,
+    /// Looked at since the last flush.
+    checked: bool,
+}
+
+const REPLACED: DeviceError = DeviceError::new("the volume on the disk is not the one mounted (written by another): nothing written");
+
+impl<D: BlockDevice> Guard<D> {
+    /// `device`, its superblocks read now as the ones to keep finding.
+    pub fn new(mut device: D) -> Result<(Guard<D>, Watched), DeviceError> {
+        let watched = Watched::new(Guard::supers(&mut device)?);
+        Ok((Guard { device, watched: watched.clone(), checked: false }, watched))
+    }
+
+    fn supers(device: &mut D) -> Result<[[u8; WATCHED_BYTES]; 2], DeviceError> {
+        let mut supers = [[0u8; WATCHED_BYTES]; 2];
+        let mut block = empty_block();
+        for (slot, number) in [crate::format::SUPER_A, crate::format::SUPER_B].into_iter().enumerate() {
+            device.read_medium(number, &mut block)?;
+            supers[slot].copy_from_slice(&block[..WATCHED_BYTES]);
+        }
+        Ok(supers)
+    }
+
+    /// Before blocks `first` to `first + count - 1` are written.
+    fn before(&mut self, first: u32, count: usize) -> Result<(), DeviceError> {
+        if self.watched.replaced() {
+            return Err(REPLACED);
+        }
+        let superblock = count > 0 && first <= crate::format::SUPER_B;
+        if !self.checked || superblock {
+            let now = Guard::supers(&mut self.device)?;
+            if !self.watched.still(&now) {
+                return Err(REPLACED);
+            }
+            self.checked = true;
+        }
+        Ok(())
+    }
+
+    /// After `buffer` was written from block `first` on.
+    fn after(&mut self, first: u32, buffer: &[u8]) {
+        for (n, block) in buffer.chunks_exact(crate::format::BLOCK_SIZE).enumerate() {
+            let number = first as usize + n;
+            if number <= crate::format::SUPER_B as usize {
+                self.watched.wrote(number, block);
+            }
+        }
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Guard<D> {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.device.read_block(number, buffer)
+    }
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        self.before(number, 1)?;
+        self.device.write_block(number, buffer)?;
+        self.after(number, buffer);
+        Ok(())
+    }
+    fn write_checked_block(&mut self, number: u32, buffer: &Block, check: u32) -> Result<(), DeviceError> {
+        self.before(number, 1)?;
+        self.device.write_checked_block(number, buffer, check)?;
+        self.after(number, buffer);
+        Ok(())
+    }
+    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
+        self.before(first, buffer.len() / crate::format::BLOCK_SIZE)?;
+        self.device.write_blocks(first, buffer)?;
+        self.after(first, buffer);
+        Ok(())
+    }
+    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+        let lowest = runs.iter().filter(|(_, buffer)| !buffer.is_empty()).map(|&(first, _)| first).min();
+        if let Some(lowest) = lowest {
+            self.before(lowest, 1)?;
+        }
+        self.device.write_runs(runs)?;
+        for &(first, buffer) in runs {
+            self.after(first, buffer);
+        }
+        Ok(())
+    }
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        self.before(first, count as usize)?;
+        self.device.discard(first, count)
+    }
+    fn discards(&mut self) -> bool {
+        self.device.discards()
+    }
+    /// The next write is a new commit's: looked at again.
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.checked = false;
+        self.device.flush()
+    }
+    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.device.read_blocks(first, buffer)
+    }
+    fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.device.read_checked_block(number, buffer, check)
+    }
+    fn blocks(&mut self) -> Option<u32> {
+        self.device.blocks()
+    }
+    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.device.read_medium(number, buffer)
+    }
+    fn cache_counts(&self) -> Option<(u64, u64)> {
+        self.device.cache_counts()
+    }
+    fn cache_held(&self) -> usize {
+        self.device.cache_held()
+    }
+    fn cache_limit(&mut self, blocks: Option<usize>) -> usize {
+        self.device.cache_limit(blocks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
