@@ -693,7 +693,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     }
 
     /// `read_blocks`, each block checked as `read_checked_block` checks
-    /// one (j115-14): from memory, a check kept for its bytes answers
+    /// one (j115-files-1): from memory, a check kept for its bytes answers
     /// without summing them; else they are summed, here or as they come
     /// from the device, and a match is kept with the block. A block that
     /// does not match keeps no check - read again, it is summed again.
@@ -815,18 +815,6 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
             self.forget(number);
         }
         self.device.discard(first, count)
-    }
-
-    /// The runs' blocks forgotten here, as `discard` forgets them, then
-    /// the runs told to the device all together.
-    fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
-        for &(first, count) in runs {
-            let gone: Vec<u32> = self.blocks.range(first..first.saturating_add(count)).map(|(&number, _)| number).collect();
-            for number in gone {
-                self.forget(number);
-            }
-        }
-        self.device.discard_runs(runs)
     }
 
     fn discards(&mut self) -> bool {
@@ -973,55 +961,6 @@ mod tests {
 
     fn filled(byte: u8) -> Block {
         [byte; BLOCK_SIZE]
-    }
-
-    /// A disk in memory that counts the batches of discards it is asked
-    /// for (j115-14: `discard_runs`).
-    struct Batches {
-        inner: MemDevice,
-        batches: usize,
-    }
-
-    impl BlockDevice for Batches {
-        fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
-            self.inner.read_block(number, buffer)
-        }
-        fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
-            self.inner.write_block(number, buffer)
-        }
-        fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
-            self.inner.discard(first, count)
-        }
-        fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
-            self.batches += 1;
-            runs.iter().filter(|&&(first, count)| self.inner.discard(first, count).is_ok()).map(|&(_, count)| count).sum()
-        }
-        fn flush(&mut self) -> Result<(), DeviceError> {
-            self.inner.flush()
-        }
-    }
-
-    #[test]
-    fn runs_discarded_together_are_forgotten_here_and_told_in_one_call() {
-        // j115-14: as `discard`, for several runs at once.
-        let mut cache = Cache::new(Batches { inner: MemDevice::new(8), batches: 0 }, 8);
-        for n in 0..8 {
-            cache.write_block(n, &filled(n as u8 + 1)).unwrap();
-        }
-        cache.flush().unwrap();
-        let mut block = empty_block();
-        for n in [1, 2, 5] {
-            cache.read_block(n, &mut block).unwrap();
-        }
-        assert_eq!(cache.discard_runs(&[(1, 2), (5, 1)]), 3);
-        assert_eq!(cache.device().batches, 1);
-        // MemDevice fills a discarded block: read from the device now.
-        for n in [1, 2, 5] {
-            cache.read_block(n, &mut block).unwrap();
-            assert_eq!(block, [crate::device::DISCARDED; BLOCK_SIZE], "block {n}");
-        }
-        cache.read_block(3, &mut block).unwrap();
-        assert_eq!(block, filled(4));
     }
 
     #[test]
@@ -1614,7 +1553,7 @@ mod tests {
 
     #[test]
     fn a_run_read_checked_keeps_a_check_only_for_the_bytes_it_matched() {
-        // j115-14: a file's data, read in runs. Blocks 2, 3, 4 on the
+        // j115-files-1: a file's data, read in runs. Blocks 2, 3, 4 on the
         // device, not in the cache; a data share of 8.
         let mut cache = Cache::with_data_share(Counting::new(16), 16, 8);
         let blocks = [filled(2), filled(3), filled(4)];
@@ -1654,7 +1593,7 @@ mod tests {
 
     #[test]
     fn a_run_let_go_is_summed_again_from_what_the_device_holds() {
-        // j115-14: data read and checked, kept with its check; damaged on
+        // j115-files-1: data read and checked, kept with its check; damaged on
         // the device; let go - read again, it is summed again and fails.
         let mut cache = Cache::with_data_share(Counting::new(16), 4, 2);
         let good = [filled(5), filled(6)];

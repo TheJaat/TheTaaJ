@@ -128,7 +128,7 @@ pub trait BlockDevice {
     /// whose bytes do not sum to its check - None if all do. A device
     /// that keeps blocks (`Cache`) answers a block it saw match that
     /// check, its bytes unchanged since, without summing it again
-    /// (j115-14: a file's data was summed on every read, ~2 us a block
+    /// (j115-files-1: a file's data was summed on every read, ~2 us a block
     /// from memory on TheTaaJ, where `read_checked_block` already spared
     /// metadata that since j115-5).
     fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
@@ -168,21 +168,6 @@ pub trait BlockDevice {
     fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
         let _ = (first, count);
         Ok(())
-    }
-
-    /// Several runs discarded (j115-14), each `(first, count)` as
-    /// `discard` takes it: how many blocks were told (a run whose discard
-    /// failed is not counted - a hint, not an error). One at a time
-    /// unless a device can do better: a disk sends them all before it
-    /// waits for the first answer (`fs`'s, `user/src/disk.rs`).
-    fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
-        let mut told = 0;
-        for &(first, count) in runs {
-            if self.discard(first, count).is_ok() {
-                told += count;
-            }
-        }
-        told
     }
 
     /// Whether `discard` tells the medium anything (fstools-1): a disk

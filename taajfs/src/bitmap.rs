@@ -36,7 +36,7 @@ pub(crate) struct Bitmap {
     /// begins: the first free block of a half-full terabyte is 16 MiB of
     /// bits away, and every block given out was searched for from there.
     full_below: Cell<usize>,
-    /// What searches for stretches learned (j115-14, `free_run`): a few
+    /// What searches for stretches learned (j115-files-1, `free_run`): a few
     /// (from, want, mark), each saying that no stretch of `want` free
     /// blocks starts at or past `from` and below `mark`. A commit's
     /// stretch (META_RUN, always from the start of the data) passed the
@@ -212,7 +212,7 @@ impl Bitmap {
     /// enough, the longest of those (shorter than `want`). None if
     /// nothing is free there.
     ///
-    /// j115-14: what a search from `from` for `want` passed is kept
+    /// j115-files-1: what a search from `from` for `want` passed is kept
     /// (`runs`): every stretch it found shorter than `want` and ended by
     /// a block in use - not by `below`, which another search may set
     /// further on. The next search from the same place for as many starts
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_search_that_starts_where_the_last_one_stopped_finds_what_a_full_one_would() {
-        // j115-14: the same few searches again and again (a commit's
+        // j115-files-1: the same few searches again and again (a commit's
         // stretch from the start of the data, files' data), with blocks
         // taken and freed between them - singly, in clumps, and the bits
         // of a page replaced. Each answer against the model's full
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_stretch_cut_short_by_below_is_looked_at_again_by_a_search_that_goes_further() {
-        // j115-14: blocks 10 to 29 free, the rest in use. A search below
+        // j115-files-1: blocks 10 to 29 free, the rest in use. A search below
         // 20 sees 10 of them, cut by `below` - not passed: a search for
         // as many from the same place, below the end, finds all 16 from
         // block 10.

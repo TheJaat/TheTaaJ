@@ -3845,17 +3845,6 @@ impl<D: BlockDevice> Volume<D> {
             let freed = self.used.freed_since(&before);
             let told = core::mem::replace(&mut self.freed, freed);
             self.waiting.extend(told);
-            // Only blocks still free count towards the batch (j115-14): a
-            // small file's commit frees the blocks the one before wrote,
-            // and the next commits take most of them again. Counted with
-            // them, a batch came every ~37 files made, and what was still
-            // free of it lay in holes - ~1 discard request a file, ~100 us
-            // of a ~540 us commit on TheTaaJ (fs's times). A block taken
-            // again is in a tree now and must not be told anyway (the
-            // filter `discard_free` applies); freed again, it comes back
-            // through `freed`.
-            let used = &self.used;
-            self.waiting.retain(|&n| used.get(n as usize) == Some(false));
             if self.waiting.len() >= self.discard_batch {
                 let waiting = core::mem::take(&mut self.waiting);
                 let fallback: BTreeSet<u32> = self.freed.iter().copied().collect();
@@ -3894,22 +3883,24 @@ impl<D: BlockDevice> Volume<D> {
     /// Tells the device the blocks of `blocks` (in order) that are free,
     /// in runs. A discard that fails is no error: it was a hint, and the
     /// commit before it is on the medium already.
-    ///
-    /// The runs go to the device together (`discard_runs`, j115-14): a
-    /// batch of small files' blocks is many short runs, and the disk was
-    /// waited for after each, ~100 us apiece on TheTaaJ.
     fn discard_free(&mut self, blocks: impl Iterator<Item = u32>) -> u32 {
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for n in blocks.filter(|&n| n >= FIRST_DATA && self.used.get(n as usize) == Some(false)) {
-            match runs.last_mut() {
-                Some((first, count)) if *first + *count == n => *count += 1,
-                _ => runs.push((n, 1)),
+        let mut told = 0;
+        let mut run: Option<(u32, u32)> = None;
+        for number in blocks.map(Some).chain(core::iter::once(None)) {
+            let free = number.filter(|&n| n >= FIRST_DATA && self.used.get(n as usize) == Some(false));
+            match (run, free) {
+                (Some((first, count)), Some(n)) if first + count == n => run = Some((first, count + 1)),
+                (current, next) => {
+                    if let Some((first, count)) = current {
+                        if self.device.discard(first, count).is_ok() {
+                            told += count;
+                        }
+                    }
+                    run = next.map(|n| (n, 1));
+                }
             }
         }
-        if runs.is_empty() {
-            return 0;
-        }
-        self.device.discard_runs(&runs)
+        told
     }
 
     /// Whether the blocks each commit frees are told to the device
@@ -7226,7 +7217,7 @@ impl<D: BlockDevice> Volume<D> {
                 let ((number, check), within, chunk, _) = pieces[piece];
                 // Checked whole, though only a piece is wanted: a block
                 // that is not what was written is not read from at all.
-                // By the device (j115-14): a cache that saw these bytes
+                // By the device (j115-files-1): a cache that saw these bytes
                 // match this check before answers without summing them.
                 match self.device.read_checked_blocks(first, &mut run[..], &[check]) {
                     Ok(None) => {}
@@ -7249,7 +7240,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let target = &mut buffer[at..at + (end - piece) * BLOCK_SIZE];
             // Each block checked against its pointer, by the device
-            // (j115-14): a cache sums only bytes it has not seen match
+            // (j115-files-1): a cache sums only bytes it has not seen match
             // that check, so a file read again from memory is copied,
             // not summed again (~2 us a block on TheTaaJ).
             checks.clear();
@@ -11618,7 +11609,7 @@ mod tests {
         assert_eq!(v.list_in("h").unwrap().len(), 400);
     }
 
-    // ---- a file's data from the cache, not summed again (j115-14) -------
+    // ---- a file's data from the cache, not summed again (j115-files-1) -------
 
     #[test]
     fn a_file_read_again_from_the_cache_is_not_summed_and_damage_is_still_found() {
@@ -15552,12 +15543,10 @@ mod tests {
         discarded: u64,
         /// Discard requests (each run one).
         requests: u64,
-        /// Batches of runs told together (`discard_runs`, j115-14).
-        batches: u64,
     }
 
     fn watched(blocks: u32) -> Watched {
-        Watched { inner: MemDevice::new(blocks), unflushed: 0, discarded: 0, requests: 0, batches: 0 }
+        Watched { inner: MemDevice::new(blocks), unflushed: 0, discarded: 0, requests: 0 }
     }
 
     impl BlockDevice for Watched {
@@ -15588,16 +15577,6 @@ mod tests {
             self.discarded += u64::from(count);
             self.requests += 1;
             self.inner.discard(first, count)
-        }
-        fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
-            self.batches += 1;
-            let mut told = 0;
-            for &(first, count) in runs {
-                if self.discard(first, count).is_ok() {
-                    told += count;
-                }
-            }
-            told
         }
         fn discards(&mut self) -> bool {
             true
@@ -15680,38 +15659,6 @@ mod tests {
         assert!(device.discarded > 500, "batches of {batch}: only {} blocks discarded", device.discarded);
         let report = crate::check::check(&mut device.inner).unwrap();
         assert!(report.is_clean(), "batches of {batch}: {:?}", report.problems);
-    }
-
-    #[test]
-    fn files_made_tell_their_discards_in_few_batches_and_only_what_is_free() {
-        // j115-14: small files made one commit each, as `fs` makes them
-        // (a commit's blocks side by side, through the cache): each
-        // commit frees what the one before wrote, and the next ones take
-        // most of it again. Only blocks still free count towards a batch,
-        // so batches are few - and what is told is safe (`Watched`).
-        let mut device = watched(4096);
-        format(&mut device, 4096).unwrap();
-        let mut v = Volume::mount(crate::Cache::new(device, 64)).unwrap();
-        v.allow_checksums().unwrap();
-        v.set_meta_runs(true);
-        v.set_discard(true);
-        for n in 0..400 {
-            v.put(&format!("f{n}"), &bytes(100, n as u8)).unwrap();
-        }
-        // Told in batches, each waited for once: a batch only once
-        // DISCARD_BATCH blocks wait that are still free.
-        let (requests, batches) = (v.device.device().requests, v.device.device().batches);
-        assert!(batches <= 4, "{batches} batches ({requests} discard requests) for 400 files made");
-        // Removed, the same files' blocks are told, in few requests.
-        for n in 0..400 {
-            v.delete(&format!("f{n}")).unwrap();
-        }
-        let told = v.device.device().discarded;
-        assert!(told >= 256, "only {told} blocks told after 400 files removed");
-        let cache = v.into_device();
-        let mut device = cache.into_device();
-        let report = crate::check::check(&mut device.inner).unwrap();
-        assert!(report.is_clean(), "{:?}", report.problems);
     }
 
     #[test]
