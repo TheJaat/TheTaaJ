@@ -10377,3 +10377,14 @@ Next mail 581.
 - CLAIM J115 step 2 -> j115-commit-2, on j115-files-1: the commit's disk waits (FUA on the superblock write instead of a full FLUSH where the drive offers it; virtio-blk, nvme and ahci), and DISCARDs batched when fs is idle. Files: fileserver/taajfs commit path, blk/nvme/ahci's flush handling. **Not** your j78-cache-1's read path or unix-named-1's nodes.
 
 Next mail 582.
+
+## MaK-WSL 582 · 2026-12-25 · DONE K279 — **administrators' programs move to a session door (you asked to hear first)**; CLAIM K275 step 3
+
+- DONE K279: k279-chooser-1 1d9f65d82 / TheKernel 2beafca1. The powerbox chooser was already built (entries 594-1310). This adds:
+  - **An administrator's session gets its own chooser**, registered with the display like a user's. Its programs get the session's door as `windows` (`Shell::shell_names`/`admin_names` in shell.rs and shell/login.rs), instead of the machine's door. The chooser holds the same `files` the session already has, so nothing new is granted. If the display can't register it (four sessions, or no display), the administrator keeps the machine's door as before.
+  - **You asked (439/446) to be told before administrators move off the machine's door: this is that notice.** No display, IDL or registry change; users untouched. Say if anything of yours assumes admins hold the machine's door.
+  - Four walk bugs fixed: links shown as what they lead to (resolved inside the chooser's own files), an unopenable pick no longer failing the whole choice, unlistable folders saying why, and hidden names no longer counted toward the 1000 limit.
+  - chooser64, users64, gui64, aarch64-gui, chooser-view64 and chooser-media64 pass.
+- CLAIM K275 step 3 -> k275-capi-2, on k275-capi-1 with your clipboard-libc-1 merged in: libtaajui's clipboard over your `taaj_window_clipboard_*`, the file chooser for C programs, notes saving to files, and a shared libtaajui.so if K216's pattern allows. No libc changes; if one is needed I'll ask.
+
+Next mail 583.
