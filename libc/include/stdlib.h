@@ -15,6 +15,8 @@ extern "C" {
 /* As glibc's does: programs written on Linux use off_t, pid_t and
  * time_t having included no more than stdlib.h (LLVM, for one). */
 #include <sys/types.h>
+/* alloca, as glibc's and musl's stdlib.h give it (alloca.h). */
+#include <alloca.h>
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1

@@ -548,7 +548,7 @@ SH_KEYS      = e c h o spc p i p e d spc shift-backslash spc w h i l e spc r e a
 C_TOOLS      = head tail sort grep find diff xargs sed tar awk patch
 ROOT_FILES   = 4
 C_KEYS       = $(SH_KEYS) $(CTTY_KEYS) $(LESS_KEYS) c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret ~~ c l i b spc a s s e r t ret c l i b spc s m a s h ret c e x e c ret e c h o spc p i p e d spc shift-backslash spc c e x e c ret c e x e c spc t y p e d ret h e l l o spc k e y s ret c e x e c spc t y p e d spc c l o s e ret c e x e c spc t y p e d spc c l o e x e c ret e c h o spc p i p e d spc shift-backslash spc c e x e c spc t y p e d ret e c h o spc p i p e d spc shift-backslash spc c e x e c spc t y p e d spc c l o e x e c ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
-EXPECT_C     = ;^got piped\s*$$;^bgecho\s*$$;^waited 0\s*$$;^bgstatus 1\s*$$;^unknown 127\s*$$;^jobs a\s*$$;^dot dotted\s*$$;\.: \./nodot: ;^nodot failed\s*$$;^ctty: a terminal: in 1 out 1 err 1\s*$$;^ctty: size [0-9]+ [0-9]+\s*$$;^ctty: found: canonical echo signals\s*$$;^ctty: keys 61 03 09\s*$$;^ctty: back: canonical echo signals\s*$$;less: long: lines 1-[0-9]+ of 300;less: long: lines 150-[0-9]+ of 300;less: long: lines [0-9]+-300 of 300 \(END\);^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 49 checks, all passed;^cfile: welcome: this program was not given that;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given that;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given that;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;^library: this program.s code was put at random;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed, after a pipe\s*$$;^cexec typed \(kept\): a terminal 1, read: hello keys\s*$$;^cexec typed \(close\): a terminal 0, no input\s*$$;^cexec typed \(cloexec\): a terminal 0, no input\s*$$;^cexec typed \(kept after a pipe\): a terminal 0, read: piped\s*$$;^cexec typed \(cloexec after a pipe\): a terminal 0, no input\s*$$;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
+EXPECT_C     = ;^got piped\s*$$;^bgecho\s*$$;^waited 0\s*$$;^bgstatus 1\s*$$;^unknown 127\s*$$;^jobs a\s*$$;^dot dotted\s*$$;\.: \./nodot: ;^nodot failed\s*$$;^ctty: a terminal: in 1 out 1 err 1\s*$$;^ctty: size [0-9]+ [0-9]+\s*$$;^ctty: found: canonical echo signals\s*$$;^ctty: keys 61 03 09\s*$$;^ctty: back: canonical echo signals\s*$$;less: long: lines 1-[0-9]+ of 300;less: long: lines 150-[0-9]+ of 300;less: long: lines [0-9]+-300 of 300 \(END\);^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 49 checks, all passed;^cfile: welcome: this program was not given that;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given that;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given that;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 23 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;^library: this program.s code was put at random;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed;^cexec: [0-9]+ checks, all passed, after a pipe\s*$$;^cexec typed \(kept\): a terminal 1, read: hello keys\s*$$;^cexec typed \(close\): a terminal 0, no input\s*$$;^cexec typed \(cloexec\): a terminal 0, no input\s*$$;^cexec typed \(kept after a pipe\): a terminal 0, read: piped\s*$$;^cexec typed \(cloexec after a pipe\): a terminal 0, no input\s*$$;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
 else
 C_PROGRAMS   =
 ROOT_FILES   = 4
@@ -1431,6 +1431,12 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
 	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
 	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
+	@# glspin (K230, mesa-3): Mesa's OpenGL in a window, a turning cube
+	@# (`glspin` in a terminal). 13 MB, static: only if Mesa is built
+	@# already (make mesa64), as NetSurf - its first build is long.
+	@if [ -f $(MESA_X86_DIR)/glspin ]; then \
+	    $(call put-signed-program,$(RUN_DISK),glspin,$(MESA_X86_DIR)/glspin) || exit 1; \
+	else echo "run-disk: Mesa not built (make mesa64): glspin left out"; fi
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -4982,6 +4988,23 @@ else
 	@echo "FAIL: cwindow needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# clipboard64-test (clipboard-libc-1): copy and paste from C - libc's
+# taaj/window.h through clipcheck (libc/programs/clipcheck.c, built for
+# this test alone): an empty clipboard pasted, an empty cut, 70000 bytes
+# cut to the clipboard's 65535 at a character's edge, text from one
+# window to another, then to the terminal's shell (clipboard-test.sh).
+CLIPBOARD64_LOG = $(BUILD_DIR)/clipboard64.log
+.PHONY: clipboard64-test
+clipboard64-test: iso64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(LIBC_DIR)/programs/clipcheck.c -o $(C_BIN)/clipcheck.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/clipcheck.o $(LIBC_A) -o $(C_BIN)/clipcheck
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/clipboard-test.sh $(ISO64_IMG) $(CLIPBOARD64_LOG).disk $(CLIPBOARD64_LOG) $(C_BIN)/clipcheck
+	@echo "clipboard64-test passed"
+else
+	@echo "FAIL: clipcheck needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 LONGNAMES64_LOG = $(BUILD_DIR)/longnames64.log
 longnames64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -5607,6 +5630,68 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-cmake-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 cmake boot is not run"
+endif
+
+# Mesa 25.0.7 (ports/mesa, K230, mesa-1): OpenGL by Mesa's software
+# renderer, softpipe, behind OSMesa (drawing into a program's memory),
+# built static by Mesa's own Meson build with a cross file for TheTaaJ
+# - downloaded once into host-tools/ with Meson and Mako, each checked by
+# its SHA-256, and changed by ports/mesa/patches. Makes libOSMesa.a and
+# Mesa's libraries under it, and the first program, osmesa-test (a
+# triangle drawn and checked); and (mesa-3) glspin, a cube turning in a
+# window, through libglwindow.a (ports/mesa/glwindow.c). mesa-host
+# builds the same for this machine and runs osmesa-test and glspin
+# --headless there: the pictures TheTaaJ's must equal.
+# tools/build-mesa.sh says how. mesa-aarch64 (mesa-2) is the same for
+# AArch64. Mesa's build is long (878 steps, ~900 MB) but is done once:
+# again only when ports/mesa's patches or taaj-cc change (the whole
+# tree), or the C library does (configured again, little recompiled).
+.PHONY: mesa64 mesa-aarch64 mesa-host mesa64-test aarch64-mesa-test
+MESA_X86_DIR  = $(BUILD_DIR)/mesa/x86_64
+MESA_A64_DIR  = $(BUILD_DIR)/mesa/aarch64
+MESA_HOST_DIR = $(BUILD_DIR)/mesa/host
+MESA64_LOG    = $(BUILD_DIR)/mesa64.log
+MESA_A64_LOG  = $(BUILD_DIR)/aarch64/mesa.log
+mesa64: cxx64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
+else
+	@echo "Clang or lld not found: no Mesa (sudo apt install clang lld)"
+endif
+
+mesa-aarch64: cxx-aarch64
+ifeq ($(HAVE_CC),yes)
+	@tools/build-mesa.sh aarch64 $(MESA_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_CXXFLAGS)" "$(TAAJ_A64_LDFLAGS)" "$(TAAJ_A64_CXX_LDFLAGS)" $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a
+else
+	@echo "Clang or lld not found: no Mesa for AArch64 (sudo apt install clang lld)"
+endif
+
+mesa-host: host-llvm
+	@tools/build-mesa.sh host $(MESA_HOST_DIR)
+
+# Mesa on TheTaaJ (mesa-2): osmesa-test run in a boot, its picture's
+# hash the host's (ports/mesa/mesa-test.sh); then (mesa-3) glspin, GL in
+# a window: its first frame on the screen the host's to the pixel,
+# turned, resized and closed by the window manager's keys. Not in
+# test64 by default: Mesa's first build is long (17 minutes on one
+# core, 4 on four), so, as for LLVM and rustc for AArch64, test64 runs
+# these only where Mesa is built already (TEST64_MESA below); the boot
+# itself is short.
+mesa64-test: iso64 mesa64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh x86_64 $(ISO64_IMG) $(MESA64_LOG).disk $(MESA64_LOG) $(MESA_X86_DIR)/osmesa-test $(MESA_X86_DIR)/glspin
+	@echo "mesa64-test passed"
+else
+	@echo "FAIL: Mesa needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-mesa-test: kernel-aarch64 mesa-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MESA_A64_LOG).disk $(MESA_A64_LOG) $(MESA_A64_DIR)/osmesa-test $(MESA_A64_DIR)/glspin
+	@echo "aarch64-mesa-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Mesa boot is not run"
 endif
 
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
@@ -8260,6 +8345,7 @@ TEST64_PARTS = \
 	rustc64-test \
 	llvm64-test \
 	$(TEST64_A64_TOOL_PARTS) \
+	$(TEST64_MESA_PARTS) \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -8276,6 +8362,7 @@ TEST64_PARTS = \
 	aarch64-git-ssh-test \
 	paths-check \
 	cwindow64-test \
+	clipboard64-test \
 	netsurf64-test \
 	netsurf-window64-test \
 	netsurf-web64-test \
@@ -8461,6 +8548,8 @@ TEST64_PARTS = \
 # others (smp64-test included), and what failed is written down for
 # make test64-again, which runs only that (journal entry 137).
 test64:
+	@$(if $(TEST64_MESA_X86),,echo "test64: mesa64-test skipped: Mesa is not built (make mesa64, or TEST64_MESA=yes)")
+	@$(if $(TEST64_MESA_A64),,echo "test64: aarch64-mesa-test skipped: Mesa for AArch64 is not built (make mesa-aarch64, or TEST64_MESA=yes)")
 	@$(if $(TEST64_A64_LLVM),,echo "test64: aarch64-clang-test and aarch64-llvm-test skipped: LLVM for AArch64 is not built (make llvm-aarch64, or TEST64_A64_TOOLS=yes)")
 	@$(if $(TEST64_A64_RUSTC),,echo "test64: aarch64-rustc-test skipped: rustc for AArch64 is not built (make rustc-aarch64, or TEST64_A64_TOOLS=yes)")
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh
@@ -8501,9 +8590,17 @@ TEST64_A64_TOOLS ?= auto
 TEST64_A64_LLVM = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(LLVM_A64_DIR)/bin/clang),yes)))
 TEST64_A64_RUSTC = $(if $(filter yes,$(TEST64_A64_TOOLS)),yes,$(if $(filter auto,$(TEST64_A64_TOOLS)),$(if $(wildcard $(RUSTC_TAAJ_A64)),yes)))
 TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-test) $(if $(TEST64_A64_RUSTC),aarch64-rustc-test)
+# Mesa's boots (mesa-2), the same way: run where Mesa is built already
+# (a first build is 4-17 minutes per machine, and ~900 MB each); then
+# only what changed is built. TEST64_MESA=yes builds and runs them
+# anyway, =no leaves them out.
+TEST64_MESA ?= auto
+TEST64_MESA_X86 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_X86_DIR)/osmesa-test),yes)))
+TEST64_MESA_A64 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_A64_DIR)/osmesa-test),yes)))
+TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_A64),aarch64-mesa-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64)
 
 test64-shared: $(TEST64_SHARED)
 

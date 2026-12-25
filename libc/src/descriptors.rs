@@ -1340,6 +1340,23 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
     }
 }
 
+/// `sync()`: what was written put on the disk (mesa-1: Mesa's ddebug
+/// driver calls it after writing a dump). What this program wrote is
+/// at the file services already but for what a service holds of a file
+/// still open (smallfiles-3, above), so every file open here is asked
+/// as fsync asks one; other programs' files are theirs to fsync. POSIX
+/// lets sync return before the writing is done, and gives it no
+/// failure to report: a file that cannot say is passed over.
+#[no_mangle]
+pub extern "C" fn sync() {
+    let files: Vec<_> = with(|state| {
+        state.table.iter().filter_map(|open| if let Some(Open::File(file)) = open { Some(file.clone()) } else { None }).collect()
+    });
+    for file in files {
+        let _ = file.lock().file.stat();
+    }
+}
+
 // fcntl's commands and flags (fcntl.h).
 const F_DUPFD: c_int = 0;
 const F_GETFD: c_int = 1;

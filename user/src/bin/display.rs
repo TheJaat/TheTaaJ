@@ -82,6 +82,7 @@ use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::animation::{self, Animations, Kind};
 use gui::desktop::{Damage, Desktop, Id, Part, Power, PowerEvent, Response, BORDER, LEFT, SHADOW, TITLE_HEIGHT, WINDOWS_MAX};
+use gui::frames::{self, Outcome};
 use gui::gesture::{self, Gestures, Pointing};
 use gui::glyphs::Glyphs;
 use gui::screen::Layout as Monitors;
@@ -701,6 +702,10 @@ struct Client {
     /// only the user's own keys and clicks reach it - no input method's
     /// text, nothing dropped on it.
     chooser: bool,
+    /// Its frame request waiting for an answer (window-frames-1,
+    /// `gui::frames`): one at most - a second answers the first,
+    /// discarded.
+    frame: Option<frames::Asked>,
 }
 
 /// A request for a file (K279) passed to the chooser: the window that
@@ -758,6 +763,9 @@ const WAITS: usize = FIXED + WINDOWS_MAX + CHOICES_MAX + SESSION_WAITS;
 // Every wait in one list: the kernel takes at most WAIT_HANDLES_MAX
 // (many-windows-1: WINDOWS_MAX may grow only as far as this allows).
 const _: () = assert!(WAITS <= abi::WAIT_HANDLES_MAX as usize);
+// Frame requests are answered in the display's ticks (window-frames-1):
+// gui::frames counts in the same.
+const _: () = assert!(frames::TICKS_PER_SECOND == abi::TICKS_PER_SECOND);
 // The chooser's answer is display message 27 (abi), as gui's chooser
 // writes it.
 const _: () = assert!(abi::display::CHOSEN == gui::chooser::CHOSEN);
@@ -994,6 +1002,10 @@ struct Server {
     drawn_tick: u64,
     frames: u64,
     held: u64,
+    /// The windows' frame requests answered (window-frames-1): shown,
+    /// throttled (not seen), discarded (drawn over first) - `display
+    /// bench` says them.
+    frames_answered: [u64; 3],
     /// Reduce motion (`abi::display::REDUCE_MOTION`): no animations.
     /// Kept in the machine's settings (`desktop.reduce-motion`), and held
     /// on from the start until settingsd says otherwise: a user who
@@ -3154,7 +3166,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -3282,6 +3294,21 @@ impl Server {
             // A file asked for (K279): passed to the chooser.
             Some(Request::Choose { save, title, name }) => self.choose(id, save, title, name),
             Some(Request::Done(kept)) => self.choice_done(id, kept),
+            // Tell the program when what it has damaged so far is shown
+            // (window-frames-1): answered after the batch that draws it
+            // (`answer_frames`). Its damage came before on this channel,
+            // so it is in `self.damage` already.
+            Some(Request::Frame(serial)) => {
+                let now = taaj::ticks();
+                if let Some(client) = self.clients[slot].as_mut() {
+                    if let Some(old) = frames::ask(&mut client.frame, serial, now) {
+                        // Drawn over before it was shown: said at once, so
+                        // that a program counting its frames knows.
+                        client.send(Event::Shown { serial: old.serial, outcome: Outcome::Discarded, time: taaj::monotonic_ns(), refresh: frames::REFRESH_NS });
+                        self.frames_answered[Outcome::Discarded as usize] += 1;
+                    }
+                }
+            }
             // An input method's window (K234): one at a time.
             Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
                 Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
@@ -3805,7 +3832,7 @@ impl Server {
             }
             self.desktop.set_motion(id, motion);
             self.desktop.set_opacity(id, opacity);
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false };
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None, chooser: false, frame: None };
             // Told the display's state, as a new window is after
             // `Opened` - every one, on or off: the program may have had
             // it on with the old display, and this one's may differ if
@@ -4475,6 +4502,8 @@ impl Server {
             took[0] / 1000
         );
         println!("[display] since it started: {} batches drew the screen, {} had a window's damage wait for the next tick (display-frame-1)", self.frames, self.held);
+        let [throttled, shown, discarded] = self.frames_answered;
+        println!("[display] frame requests answered: {shown} shown, {throttled} throttled (not seen), {discarded} discarded (window-frames-1)");
         // On a virtio GPU, what those cost the driver: each composition
         // is the whole screen copied to the host.
         self.screen.report(1);
@@ -5160,6 +5189,7 @@ fn main() -> i64 {
         drawn_tick: u64::MAX,
         frames: 0,
         held: 0,
+        frames_answered: [0; 3],
         reduce_motion: false,
         reduce_setting: None,
         blank_setting: None,
@@ -5426,6 +5456,10 @@ fn main() -> i64 {
         let due = server.access_setting.as_ref().and_then(|watched| watched.retry_at()).map_or(due, |at| due.min(at));
         // And a finger held still, for its long press (K232).
         let due = server.touch_due().map_or(due, |at| due.min(at));
+        // And a window's frame request with nothing left to draw for it,
+        // or one not seen (window-frames-1): only while one waits, so a
+        // display with no request waiting is not woken by them.
+        let due = server.frames_due().map_or(due, |at| due.min(at));
         let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
@@ -5684,10 +5718,14 @@ fn main() -> i64 {
         }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
         let drawn = server.screen.arrow_drawn(&mouse.arrow);
+        // Whether this batch drew the screen: the windows' frame requests
+        // waiting are answered by it (window-frames-1).
+        let mut drew = false;
         // The screen off (K244): nothing drawn; waking draws it all.
         if server.blanker.blank() {
             batch.moved = false;
         } else if !damage.is_empty() || batch.moved {
+            drew = true;
             server.drawn_tick = now;
             server.frames += 1;
             server.screen.hide_arrow(&mut mouse.arrow);
@@ -5704,6 +5742,9 @@ fn main() -> i64 {
         }
         // A virtio GPU's screen (K123): what was drawn, shown.
         server.screen.flush();
+        // The windows that asked when their frame is shown, told: those
+        // this batch drew, and those whose time has come (`gui::frames`).
+        server.answer_frames(drew);
         // What an animation's frame cost, from its time to the screen:
         // logged when the last ends (the measure the frames are kept to).
         if let Some(at) = animated {
@@ -5884,6 +5925,43 @@ impl Server {
         let mut reports = Reports::default();
         self.gestures.tick(now_ms(), &mut |p| reports.push(p));
         self.gestured(&reports, mouse, batch);
+    }
+
+    /// The windows' frame requests (window-frames-1, `gui::frames`)
+    /// answered whose answer is due: after a batch that drew the screen
+    /// (`drew`), every window seen; with no damage held, a seen window
+    /// that asked in an earlier tick; a window not seen (minimised, or
+    /// the screen off), throttled, a second after it asked. `time` is
+    /// now, just after the flush: when the frame went to the screen.
+    fn answer_frames(&mut self, drew: bool) {
+        let now = taaj::ticks();
+        let time = taaj::monotonic_ns();
+        let damage_waiting = !self.damage.is_empty();
+        let blank = self.blanker.blank();
+        for client in self.clients.iter_mut().flatten() {
+            let Some(asked) = client.frame else { continue };
+            let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
+            if let Some(outcome) = frames::answer(asked, now, drew, seen, damage_waiting) {
+                client.frame = None;
+                client.send(Event::Shown { serial: asked.serial, outcome, time, refresh: frames::REFRESH_NS });
+                self.frames_answered[outcome as usize] += 1;
+            }
+        }
+    }
+
+    /// The tick by which a waiting frame request must be looked at again,
+    /// if any waits.
+    fn frames_due(&self) -> Option<u64> {
+        let blank = self.blanker.blank();
+        self.clients
+            .iter()
+            .flatten()
+            .filter_map(|client| {
+                let asked = client.frame?;
+                let seen = !blank && self.desktop.window(client.id).is_some_and(|window| !window.hidden());
+                Some(frames::due(asked, seen))
+            })
+            .min()
     }
 
     /// The tick the gestures want to be looked at by, if any.
