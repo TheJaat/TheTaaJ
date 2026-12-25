@@ -111,6 +111,10 @@ pub enum Error {
     Parameters,
     /// Not here: a build the CPU cannot run (`audited::set_backend`).
     Unsupported,
+    /// The memory the work takes could not be had (Argon2's): nothing
+    /// was computed. Not the caller's input - asked again once there is
+    /// room, it may succeed.
+    Memory,
 }
 
 /// A hash function, for HMAC and HKDF to be built on.

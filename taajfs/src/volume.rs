@@ -1434,6 +1434,25 @@ impl<D: BlockDevice> Volume<D> {
         self.commit_as(self.committed_root(), self.sb.version)
     }
 
+    /// The device's user slot block written again at both its places
+    /// (K109: `tfstool fsck --repair`), by commits of nothing but the
+    /// superblock - two at most (`seal::Sealed::rewrite_user_slots`).
+    /// False, and nothing written, on a device that keeps none. A cut
+    /// between the commits leaves what the slot change rule leaves: the
+    /// older state or the newer, each opened by the same passwords.
+    pub fn rewrite_user_slots(&mut self) -> Result<bool> {
+        if !self.device.rewrite_own_slots() {
+            return Ok(false);
+        }
+        for _ in 0..2 {
+            self.commit_superblock()?;
+            if !self.device.own_slots_pending() {
+                return Ok(true);
+            }
+        }
+        Err(Error::Corrupt(String::from("the user slot block is still not written after two commits")))
+    }
+
     // ---- block helpers ----------------------------------------------
 
     fn read(&mut self, number: u32) -> Result<Block> {

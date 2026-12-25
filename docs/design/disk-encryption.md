@@ -51,6 +51,10 @@ So K109 is not a second layer of encryption under TaajFS (the item's first wordi
 
 **The two places** are taken out of the allocator by mkfs, and lie outside the seal tree's region. grow, shrink-2, fsck and `tfstool check` know them: a shrink never moves past them, and a check reports a block of theirs used for anything else (TheJat-WSL's point 7).
 
+**fsck's repair** (k109-repair-1): `tfstool fsck --repair` with a user's password writes the slot block again at both its places, by the slot change rule above - the other superblock caught up first if it names another copy, then a new copy where neither names one - so that both superblocks are rewritten and both copies they name are sound. What it mends: the older superblock's copy damaged, zeroed, or put under another key, and the older superblock's binding unreadable or naming a newer copy than the newest. Without a key it repairs nothing (exit 2): each copy and each superblock carries a MAC under the volume's key. A newest copy damaged under a superblock whose MAC holds is not mended: no password opens such a disk, so nothing can write it (the fallback above covers a newest *superblock* gone bad, not its copy).
+
+**Argon2id's 64 MiB at an unlock** (k109-repair-1): the run's memory is asked for, not assumed (`crypto::Error::Memory`). A run that finds none answers MEMORY (status 11), never WRONG: the log-in says to try again, and nothing is opened, or written in a slot, with a key that was not derived. Before, the memory was taken with `vec!`, whose failure panics: fs ended mid-unlock, and init started it again, locked. And the run's error path gave all zeros, which an unlock took as a wrong password and a slot change (useradd, passwd) would have wrapped the master key under.
+
 | Bytes | What |
 |---|---|
 | 0 | magic `TaajSlot`, version (u32), generation (u64), slots in use (u32) |

@@ -1426,8 +1426,25 @@ mod tests {
         fs::write(&image.0, &bytes).unwrap();
         assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
         assert_eq!(run(&["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(2));
+        assert_eq!(fs::read(&image.0).unwrap(), bytes, "not repaired without the key: nothing written");
         fs::write(&image.0, &saved).unwrap();
         assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        // The older superblock's copy damaged: opened by bob, repaired (1),
+        // then clean with no key and with it (k109-repair-1). First a slot
+        // change, so that the older superblock is from after the shrink.
+        by("bob", &ann, &["slot-add", &image.0, "bob", &ann.0]).unwrap();
+        let changed = fs::read(&image.0).unwrap();
+        let sb = |n: usize| tfstool::format::Superblock::parse(&changed[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE]);
+        let newer = usize::from(sb(1).generation > sb(0).generation);
+        let older = taajfs::seal::user_slot_binding(&changed[(1 - newer) * BLOCK_SIZE..(2 - newer) * BLOCK_SIZE]).unwrap();
+        let mut bytes = changed.clone();
+        bytes[older.place() as usize * BLOCK_SIZE + 30] ^= 1;
+        fs::write(&image.0, &bytes).unwrap();
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::from(1));
+        assert_eq!(by("bob", &ann, &["fsck", &image.0, "--repair"]).unwrap(), ExitCode::from(1));
+        assert_eq!(run(&["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(by("bob", &ann, &["fsck", &image.0]).unwrap(), ExitCode::SUCCESS);
         sealed::set_user("bob", b"ann's pass".to_vec());
         let mut v = open(&image.0).unwrap();
         let file = v.lookup("note").unwrap();

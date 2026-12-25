@@ -856,7 +856,8 @@ impl Unlocking {
 
 /// One Argon2id run, whatever the name (64 MiB of this service's
 /// memory, for the time it takes), then the password wiped. The name is
-/// not logged.
+/// not logged. If the 64 MiB cannot be had then, the answer is MEMORY
+/// (k109-repair-1): the log-in says to try again, and nothing opens.
 fn unlock_with(device: DiskDevice, name: &str, mut password: Vec<u8>) -> Opened {
     let started = taaj::monotonic_ns();
     let opened = lock::unlock(device, TaajCrypto, name, &password, taaj::sealed::derive);

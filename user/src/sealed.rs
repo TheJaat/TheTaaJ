@@ -74,12 +74,19 @@ pub fn wrap(key: &[u8; 32], volume_id: &[u8; 16], master: &[u8; 32]) -> Option<[
 /// vectors), as users-3 checks passwords with; the costs are bounded by
 /// TaajFS before they get here (64 MiB for a new slot, 256 MiB at most),
 /// and the memory is the caller's - the file service's, at a log-in.
-/// All zeros if that memory cannot be had: it then opens nothing.
-pub fn derive(password: &[u8], costs: &taajfs::slots::Costs, salt: &[u8; 16]) -> [u8; 32] {
+/// None if that memory cannot be had at that moment (k109-repair-1): the
+/// caller answers MEMORY, and opens and writes nothing with it. Before,
+/// the memory's failure panicked (fs ended mid-unlock), and this error
+/// path gave all zeros, which a slot change would have wrapped the disk's
+/// master key under.
+pub fn derive(password: &[u8], costs: &taajfs::slots::Costs, salt: &[u8; 16]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     let params = crypto::argon2::Params { passes: costs.passes, memory: costs.memory, lanes: costs.lanes };
-    if crypto::argon2::argon2id(params, password, salt, &[], &[], &mut out).is_err() {
-        out = [0; 32];
+    match crypto::argon2::argon2id(params, password, salt, &[], &[], &mut out) {
+        Ok(()) => Some(out),
+        Err(_) => {
+            out.fill(0);
+            None
+        }
     }
-    out
 }

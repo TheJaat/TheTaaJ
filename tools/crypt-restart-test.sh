@@ -23,7 +23,13 @@
 #           refused and ann's unlocking it; what was written after each
 #           restart is there.
 #   host    fsck with ann's password: the disk clean; what was written
-#           read back; no password in any log.
+#           read back; no password in any log. Then fsck's repair of the
+#           slot block (k109-repair-1): a slot for bob (so the older
+#           superblock names a copy of its own), that older copy damaged,
+#           found by fsck with no key and with ann's password, repaired
+#           with ann's password, then clean with no key and with it.
+#   third   the repaired disk on TheTaaJ: ann's password unlocks it, and
+#           the files are there.
 
 set -u
 ARCH=$1
@@ -116,7 +122,36 @@ hasnt "$L" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] fs ended 
 # Here, with ann's password: the disk clean, the files as written.
 "$TFSTOOL" fsck "$DISK" > "$LOG.fsck" 2>&1 || { cat "$LOG.fsck"; fail "fsck found the disk damaged (log: $LOG.fsck)"; }
 [ "$("$TFSTOOL" get "$DISK" killed.txt)" = "written after the kill" ] || fail "killed.txt is not on the disk as written"
-for log in "$LOG.first" "$LOG.second" "$LOG.fsck"; do
+
+# fsck's repair of the slot block (k109-repair-1). Bob's slot first: a slot
+# change, so that the older superblock names a copy of its own (the disk
+# made for the test has never changed its slots: both name one copy).
+printf 'sesame-bob-3\n' > "$LOG.bob"
+"$TFSTOOL" slot-add "$DISK" bob "$LOG.bob" > "$LOG.repair" 2>&1 || { cat "$LOG.repair"; fail "bob's slot was not added (log: $LOG.repair)"; }
+rm -f "$LOG.bob"
+# The copy the older superblock names: fsck's line without "the one
+# log-ins read" (the image is the volume itself: no partition).
+OLDER=$(TFSTOOL_USER= "$TFSTOOL" fsck "$DISK" | sed -n 's/^fsck: user slots: superblock [AB] names the copy at \([0-9]*\) (generation [0-9]*)$/\1/p')
+[ -n "$OLDER" ] || fail "fsck did not say where the older superblock's copy is"
+printf '\377' | dd of="$DISK" bs=1 seek=$((OLDER * 4096 + 30)) conv=notrunc status=none
+st() { "$@" >> "$LOG.repair" 2>&1; echo $?; }
+[ "$(st env TFSTOOL_USER= "$TFSTOOL" fsck "$DISK")" -eq 1 ] || fail "fsck with no key did not find the damaged copy (log: $LOG.repair)"
+[ "$(st env TFSTOOL_USER= "$TFSTOOL" fsck "$DISK" --repair)" -eq 2 ] || fail "fsck with no key did not refuse to repair (log: $LOG.repair)"
+[ "$(st "$TFSTOOL" fsck "$DISK")" -eq 1 ] || fail "fsck with ann's password did not find the damaged copy (log: $LOG.repair)"
+[ "$(st "$TFSTOOL" fsck "$DISK" --repair)" -eq 1 ] || fail "fsck --repair did not repair the slot block (log: $LOG.repair)"
+has "$LOG.repair" '^fsck: repaired: the user slot block written again at both its places' "fsck did not say it repaired the slot block"
+[ "$(st env TFSTOOL_USER= "$TFSTOOL" fsck "$DISK")" -eq 0 ] || fail "the slot block is not clean with no key after the repair (log: $LOG.repair)"
+[ "$(st "$TFSTOOL" fsck "$DISK")" -eq 0 ] || fail "the disk is not clean after the repair (log: $LOG.repair)"
+
+boot "$LOG.third" 400 "$(unlock ann $ANN) $LONG:ready,-,type,a,command \
+$(line 'cat /killed.txt') $(keys 'poweroff') ret"
+L=$LOG.third
+[ "$(count "$L" '^\[fs\] a log-in unlocked the disk')" -eq 1 ] || fail "$L: ann's password did not unlock the repaired disk"
+has "$L" '^written after the kill$' "a file is not on the repaired disk"
+hasnt "$L" 'the disk.s user slots:' "fs found the repaired slot block damaged"
+hasnt "$L" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[init\] fs ended .* giving up' "something failed"
+
+for log in "$LOG.first" "$LOG.second" "$LOG.fsck" "$LOG.repair" "$LOG.third"; do
     hasnt "$log" 'sesame' "a password is in the log"
 done
-echo "crypt-restart ($ARCH): one log-in unlocked the disk; fs restarted and killed, and each time opened it again with the key in its hold, no log-in asked, files read and written; locked again after a power-off; clean"
+echo "crypt-restart ($ARCH): one log-in unlocked the disk; fs restarted and killed, and each time opened it again with the key in its hold, no log-in asked, files read and written; locked again after a power-off; clean; a damaged slot block copy repaired by fsck, the disk unlocked after"

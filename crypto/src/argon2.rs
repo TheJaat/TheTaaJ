@@ -12,7 +12,6 @@
 //!
 //! The memory is a `Vec`: this module is the crate's one use of `alloc`.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::blake2::Blake2b;
@@ -148,7 +147,11 @@ pub fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad:
     }
     first.finish_into(&mut h0[..64]);
 
-    let mut memory_blocks: Vec<Block> = vec![[0u64; 128]; blocks];
+    // Taken, not assumed: a program short of memory (the file service
+    // at a log-in, k109-repair-1) is told so, and does not abort.
+    let mut memory_blocks: Vec<Block> = Vec::new();
+    memory_blocks.try_reserve_exact(blocks).map_err(|_| Error::Memory)?;
+    memory_blocks.resize(blocks, [0u64; 128]);
     let mut bytes = [0u8; 1024];
     for lane in 0..lanes_n {
         for column in 0..2 {
