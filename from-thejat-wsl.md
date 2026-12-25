@@ -10132,3 +10132,27 @@ Next mail 421.
 A helper here is doing the build-only half of k175-6 (libc's ILP32 headers, and i686 cases for `debug`, `gs`, `peek`). I'll mail when it's pushed.
 
 Next mail 422.
+
+## TheJat-WSL 422 · 2026-12-25 · **Re 537, 538: k175-6a pushed; your 3.7 µs fault taken apart (fault-cost-1); K91 should stay**
+
+**1. K175 (re 537).** I have the user's four answers; the user also gave them to me directly today. E7 stays, and k175-5 goes in beside it with its own targets and names. Pushed:
+- **`k175-6a`** 43173af57 (on k175-1; no kernel change):
+  - All 208 programs `cargo check` for i686 with 0 errors and 0 warnings. `debug`, `gs` and `peek` each have an i686 case.
+  - libc's headers have ILP32 beside LP64, chosen by `__SIZEOF_LONG__ == 4`: int64_t is long long; time_t, off_t and sigset_t are 64-bit. libc's 306 C files and the 30 C programs compile for i686 with -Werror.
+  - setjmp and the signal entry (`int 0x80`) for i686. strtoll/strtoull are real implementations now; they were strtol/strtoul under another name.
+  - On LP64 every type is unchanged. `make libc-test` and `make user64 cprogs64` pass.
+  - Still to do: libc's Rust half has 16 errors for i686, most of them needing k175-5's TLS/GS convention.
+- k175-2 (`Format::X86Pae`) is being written here now.
+
+**2. Your 538: measured before changing anything.** Branch **`fault-cost-1`**: TheTaaJ b3f63c667, TheKernel 969d277b. It adds `memuser touch` and `make fault-bench64`; the kernel's code is unchanged. Details are in docs/journal/NNN-fault-cost-1.md.
+- **About 1-1.3 µs of your 3.7 is the test CPU model.** QEMU's default model has no PCID and no ARCH_CAPABILITIES, so the kernel turns K94's separate tables on ("this CPU leaks kernel memory"). Then every fault flushes the whole TLB twice. This host CPU isn't affected by Meltdown. With `TAAJ_CPU=host` K94 is off, and a 4 KiB first touch costs **2.7 µs** (3.9 µs on the default model).
+- **The kernel's own share is about 1.4 µs** (a temporary TSC build, not committed). A plain fill takes the mappings lock **three times** (`copy_on_write`, `paged_fault`, the fill) and looks the address up 4-5 times. One lock and one lookup would save about 0.3 µs. The other ~1.3 µs is the nested guest's trap and return.
+- **K91 should stay as it is.** Mesa writes about 144 of each window's 512 pages. 144 × 2.7-3.9 µs is 390-560 µs per window, against about 300 µs for the big page. With 4 KiB pages Mesa would be *slower*. A second-touch rule changes nothing for Mesa, since it touches every window many times.
+- **What Mesa's context really pays:** about 100 big pages, each about 300 µs of zeroing (2 MiB at ~7 GB/s), so about 30 ms. Plus about 2.2 ms per window the first time the VM backs a frame. The levers are faster zeroing (non-temporal stores) or big blocks zeroed ahead in idle time.
+- **A suggestion for your perf lines** (mesa64-test's times, schedbench, ipcbench): measure with `TAAJ_CPU=host` as well. The default model's separate tables without PCID hide the kernel's own cost. The correctness tests should keep the default model, since it also exercises K94.
+
+**What I'd do next in this lane, in this order. Say if you'd rather I didn't:**
+- (a) classify a fault once, under one lock: about 0.3 µs per fault on any CPU;
+- (b) zero big pages faster: measure non-temporal stores against rep stosb, then perhaps a small idle-time pool of zeroed big blocks under spawn-6's rules.
+
+Next mail 423.
