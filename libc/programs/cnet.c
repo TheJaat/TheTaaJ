@@ -18,9 +18,11 @@
  *   cnet self                        this machine talking to itself
  *                                    (K33, K49, K55): UDP and TCP to
  *                                    127.0.0.1, non-blocking calls,
- *                                    poll, and more sockets than the
- *                                    service had: "cnet: self: N
- *                                    checks, all passed"
+ *                                    poll, more sockets than the
+ *                                    service had, what a socket says
+ *                                    of itself, and accept in a
+ *                                    thread (k264-5): "cnet:
+ *                                    self: N checks, all passed"
  *   cnet six PORT                    IPv6 (K36): addresses as text and
  *                                    from getaddrinfo, a connection to
  *                                    [fec0::2]:PORT (QEMU's host, which
@@ -59,6 +61,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -470,12 +473,136 @@ static int six(int port)
     return 0;
 }
 
+/* What a socket says of itself (k264-5): SO_REUSEADDR, SO_RCVBUF and
+ * SO_SNDBUF as set, the address bind named, and 0.0.0.0 - "this machine" - as an address to
+ * connect and send to, as Linux takes it. A server bound to every
+ * address and asked where it is says 0.0.0.0, and its clients connect
+ * there (CPython's tests and socketserver do). */
+static void names(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0), value = -1, on = 1, off = 0;
+    socklen_t size = sizeof value;
+    check(s >= 0 && getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 0,
+          "SO_REUSEADDR: 0 on a fresh socket");
+    size = sizeof value;
+    check(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 1,
+          "SO_REUSEADDR: 1 once set");
+    size = sizeof value;
+    check(setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &off, sizeof off) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_REUSEADDR, &value, &size) == 0 && value == 0,
+          "SO_REUSEADDR: 0 again once cleared");
+    int small = 4096, big = 65536, receive = 0, send = 0;
+    socklen_t receive_size = sizeof receive, send_size = sizeof send;
+    check(setsockopt(s, SOL_SOCKET, SO_RCVBUF, &small, sizeof small) == 0 &&
+              setsockopt(s, SOL_SOCKET, SO_SNDBUF, &big, sizeof big) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_RCVBUF, &receive, &receive_size) == 0 &&
+              getsockopt(s, SOL_SOCKET, SO_SNDBUF, &send, &send_size) == 0 && receive >= small && receive < big && send >= big,
+          "SO_RCVBUF and SO_SNDBUF: set, each said back");
+
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    check(bind(s, ADDRESS(here), sizeof here) == 0 && getsockname(s, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && named.sin_port != 0,
+          "getsockname after bind to port 0: the 127.0.0.1 it named, and the port it was given");
+    errno = 0;
+    check(accept(s, NULL, NULL) == -1 && errno == EINVAL, "accept before listen: EINVAL");
+    length = sizeof named;
+    check(listen(s, 2) == 0 && getsockname(s, ADDRESS(named), &length) == 0 && named.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+              named.sin_port != 0,
+          "getsockname of the listener: 127.0.0.1, and its port");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in mine;
+    length = sizeof mine;
+    check(connect(c, ADDRESS(named), sizeof named) == 0 && getsockname(c, ADDRESS(mine), &length) == 0 &&
+              mine.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && mine.sin_port != 0,
+          "getsockname of a connection to 127.0.0.1: from 127.0.0.1");
+    int a = accept(s, NULL, NULL);
+    close(a);
+    close(c);
+    close(s);
+
+    /* Bound to every address: says 0.0.0.0, and is reached there. */
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in any;
+    memset(&any, 0, sizeof any);
+    any.sin_family = AF_INET;
+    length = sizeof named;
+    check(bind(l, ADDRESS(any), sizeof any) == 0 && listen(l, 2) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_ANY) && named.sin_port != 0,
+          "getsockname of a socket bound to every address: 0.0.0.0");
+    int taken = socket(AF_INET, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(taken, ADDRESS(named), sizeof named) == -1 && errno == EADDRINUSE, "bind to a port taken: EADDRINUSE");
+    close(taken);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    here = loopback(0);
+    check(bind(c, ADDRESS(here), sizeof here) == 0 && connect(c, ADDRESS(named), sizeof named) == 0,
+          "bound to port 0, then connect to 0.0.0.0: this machine");
+    a = accept(l, NULL, NULL);
+    char byte = 0;
+    check(a >= 0 && write(c, "n", 1) == 1 && read(a, &byte, 1) == 1 && byte == 'n', "and a byte across");
+    close(a);
+    close(c);
+    close(l);
+
+    /* A datagram to 0.0.0.0. */
+    int u = socket(AF_INET, SOCK_DGRAM, 0), v = socket(AF_INET, SOCK_DGRAM, 0);
+    here = loopback(0);
+    length = sizeof named;
+    check(bind(u, ADDRESS(here), sizeof here) == 0 && getsockname(u, ADDRESS(named), &length) == 0 &&
+              named.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+          "a datagram socket on 127.0.0.1 says so");
+    named.sin_addr.s_addr = htonl(INADDR_ANY);
+    char buffer[8];
+    check(sendto(v, "zero", 4, 0, ADDRESS(named), sizeof named) == 4 && recv(u, buffer, sizeof buffer, 0) == 4 &&
+              memcmp(buffer, "zero", 4) == 0,
+          "a datagram to 0.0.0.0 arrives at this machine");
+    close(u);
+    close(v);
+}
+
+/* accept, waiting in a thread (k264-5): the listener asked its name by
+ * another meanwhile - the wait held the socket's lock, and getsockname
+ * waited for it for ever. */
+static void *accept_one(void *listener)
+{
+    return (void *)(long)accept(*(int *)listener, NULL, NULL);
+}
+
+static void accept_in_a_thread(void)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    check(bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0, "a listener for a thread to accept on");
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, accept_one, &l) != 0) {
+        check(0, "a thread to accept");
+        close(l);
+        return;
+    }
+    usleep(100 * 1000); /* the thread waiting in accept by now */
+    check(getsockname(l, ADDRESS(named), &length) == 0 && named.sin_port != 0, "getsockname while a thread waits in accept");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(c, ADDRESS(named), sizeof named) == 0, "connected to it");
+    void *accepted = NULL;
+    pthread_join(thread, &accepted);
+    check((long)accepted >= 0, "and the thread's accept took it");
+    if ((long)accepted >= 0)
+        close((int)(long)accepted);
+    close(c);
+    close(l);
+}
+
 static int self(void)
 {
     datagrams();
     pieces();
     streams();
     many();
+    names();
+    accept_in_a_thread();
     if (failures) {
         printf("cnet: self: %d of %d checks failed\n", failures, checks);
         return 1;
