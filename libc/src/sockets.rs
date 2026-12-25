@@ -281,18 +281,7 @@ impl Socket {
                 Err(NetError::Refused(abi::net::RESET)) => Err(EPIPE),
                 Err(error) => Err(reason(error)),
             },
-            Is::Connected { stream, .. } => match stream.write_counted(bytes) {
-                Ok(()) => Ok(bytes.len()),
-                // Part of it went, then the connection failed: the count,
-                // as Linux's send says (k264-3; TheJat-WSL's review, mail
-                // 369) - it was -1, as if nothing had gone. The stream
-                // keeps the failure: the next send says it (EPIPE, and
-                // SIGPIPE as broken_pipe decides).
-                Err((went, _)) if went > 0 => Ok(went),
-                // Cut off, or ended: on Unix that is EPIPE too.
-                Err((_, NetError::Refused(abi::net::RESET))) => Err(EPIPE),
-                Err((_, error)) => Err(reason(error)),
-            },
+            Is::Connected { stream, .. } => stream_send(stream, bytes),
             Is::Datagram { socket, peer } => {
                 let Some((ip, port)) = to.or(*peer) else { return Err(EDESTADDRREQ) };
                 let most = if self.six { abi::net::DATAGRAM6_MAX } else { abi::net::DATAGRAM_MAX };
@@ -432,6 +421,58 @@ fn pair_write(channel: Handle, bytes: &[u8], dont_wait: bool) -> Result<usize, c
         return if written > 0 { Ok(written) } else { Err(code) };
     }
     Ok(written)
+}
+
+/// A blocking send on a TCP connection (k264-6): all of `bytes`, each
+/// piece handed to the service as there is room for it - or, after a
+/// handler installed without SA_RESTART ran on this thread while it
+/// waited for room, EINTR if nothing went, else the count (POSIX's rule,
+/// as a pipe's write: eintr-1). It went on for ever (the stream's own
+/// `write_counted` waits for room itself), so a SIGALRM could not break
+/// off a send to a peer that reads nothing (CPython's
+/// test_sendall_interrupted). Part of it went and then the connection
+/// failed: the count, as Linux's send says (k264-3) - the stream keeps
+/// the failure, and the next send says it (EPIPE, SIGPIPE as
+/// broken_pipe decides). Cut off or ended, nothing gone: EPIPE.
+fn stream_send(stream: &mut TcpStream, bytes: &[u8]) -> Result<usize, c_int> {
+    let unless = crate::interrupt::Unless::restartable();
+    let mut went = 0;
+    let mut idle = false;
+    loop {
+        match stream.try_write(&bytes[went..]) {
+            Ok(count) => {
+                idle &= count == 0;
+                went += count;
+            }
+            Err(_) if went > 0 => return Ok(went),
+            Err(NetError::Refused(abi::net::RESET)) => return Err(EPIPE),
+            Err(error) => return Err(reason(error)),
+        }
+        if went == bytes.len() {
+            return Ok(went);
+        }
+        // No room: `writable` asks the service to say when there is
+        // (the ring's doorbell) - or there is room by now.
+        if stream.writable() {
+            continue;
+        }
+        // Messages come in on the same channel (what was received, the
+        // doorbell): taken in so that they do not keep it READY. One
+        // that cannot be (bytes held, unread) may: then the wait is
+        // made again at most every millisecond, not at once. The
+        // doorbell may be among those taken: room is looked for again
+        // after, or the wait would be for a doorbell already rung.
+        let _ = stream.readable();
+        if stream.writable() {
+            continue;
+        }
+        let deadline = if idle { Some(taaj::monotonic_ns().saturating_add(1_000_000)) } else { None };
+        match unless.wait(&[[stream.channel(), stream.write_wait()]], deadline) {
+            Err(Error::Interrupted) => return if went > 0 { Ok(went) } else { Err(EINTR) },
+            Ok(Some(_)) => idle = !stream.writable(),
+            _ => {}
+        }
+    }
 }
 
 /// A socketpair's end and whether it is non-blocking, if `socket` is

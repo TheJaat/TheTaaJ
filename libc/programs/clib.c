@@ -6174,6 +6174,153 @@ static int eintr_stdin_child(void)
     return got >= 0 ? 1 : 2;
 }
 
+/* One pipe read by several programs in turn, each taking a lock first -
+ * CPython's multiprocessing.Pool's pattern: its workers share the task
+ * pipe's read end and a named semaphore, read a length and then what it
+ * says, and the parent reads the answers in a thread while another
+ * polls (k264-6). Pool.map hung with eintr-1's pipe read (a wait for
+ * the next message, then the receive); this C version of the pattern
+ * passed with it too - python-test.sh's Pool line is what catches that
+ * (k264-6's journal) - and is kept as the pattern's own check. The
+ * parent keeps a copy of the read end, as Pool's does. */
+#define SHARED_READERS 3
+#define SHARED_TASKS 40
+
+static int shared_reader_child(void)
+{
+    sem_t *lock = sem_open("/clib-readers", 0);
+    if (lock == SEM_FAILED)
+        return 2;
+    for (;;) {
+        /* As multiprocessing's Connection reads: a 4-byte length, then
+         * what it says, in two reads of one message. */
+        int length = 0, task = -1;
+        sem_wait(lock);
+        ssize_t got = read(10, &length, sizeof length);
+        if (got == (ssize_t)sizeof length && length == (int)sizeof task)
+            got = read(10, &task, sizeof task);
+        sem_post(lock);
+        if (got != (ssize_t)sizeof task || task < 0)
+            return 0;
+        task *= 2;
+        if (write(11, &task, sizeof task) != (ssize_t)sizeof task)
+            return 3;
+    }
+}
+
+static volatile sig_atomic_t readers_late;
+
+static void on_readers_late(int signal)
+{
+    (void)signal;
+    readers_late = 1;
+}
+
+/* Pool's parent: its answers read by a thread of their own, while
+ * another polls the children's ends (Pool's worker handler). */
+struct readers_answers { int fd; int answered; long sum; };
+
+static void *read_answers(void *argument)
+{
+    struct readers_answers *answers = argument;
+    while (answers->answered < SHARED_TASKS && !readers_late) {
+        int answer;
+        if (read(answers->fd, &answer, sizeof answer) != (ssize_t)sizeof answer)
+            break;
+        answers->sum += answer;
+        answers->answered++;
+    }
+    return NULL;
+}
+
+static volatile int readers_polling;
+
+static void *poll_others(void *argument)
+{
+    int fd = *(int *)argument;
+    while (readers_polling) {
+        struct pollfd other = {fd, POLLIN, 0};
+        poll(&other, 1, 100);
+    }
+    return NULL;
+}
+
+static void shared_readers(void)
+{
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int tasks[2], answers[2];
+    sem_unlink("/clib-readers");
+    sem_t *lock = sem_open("/clib-readers", O_CREAT | O_EXCL, 0600, 1);
+    if (named <= 0 || lock == SEM_FAILED || pipe(tasks) != 0 || pipe(answers) != 0) {
+        check(0, "a pipe for several readers: made");
+        return;
+    }
+    self[named] = '\0';
+    pid_t children[SHARED_READERS];
+    int started = 0;
+    for (int n = 0; n < SHARED_READERS; n++) {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, tasks[0], 10);
+        posix_spawn_file_actions_adddup2(&actions, answers[1], 11);
+        char *argv[] = {self, "shared-reader", NULL};
+        if (posix_spawn(&children[n], self, &actions, NULL, argv, environ) == 0)
+            started++;
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(answers[1]);
+    check(started == SHARED_READERS, "a pipe for several readers: the readers started");
+    /* A first task alone, answered; then the rest at once. */
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_readers_late;
+    sigaction(SIGALRM, &action, &old);
+    readers_late = 0;
+    alarm(10);
+    long want = 0;
+    struct readers_answers got = {answers[0], 0, 0};
+    int quiet[2];
+    pipe(quiet);
+    readers_polling = 1;
+    pthread_t reader, poller;
+    int reading = pthread_create(&reader, NULL, read_answers, &got) == 0;
+    int polling = pthread_create(&poller, NULL, poll_others, &quiet[0]) == 0;
+    for (int task = 1; task <= SHARED_TASKS; task++) {
+        want += 2 * task;
+        int message[2] = {(int)sizeof task, task};
+        if (write(tasks[1], message, sizeof message) != (ssize_t)sizeof message)
+            break;
+        if (task == 1)
+            usleep(100 * 1000);
+    }
+    if (reading)
+        pthread_join(reader, NULL);
+    readers_polling = 0;
+    if (polling)
+        pthread_join(poller, NULL);
+    close(quiet[0]);
+    close(quiet[1]);
+    long sum = got.sum;
+    int answered = got.answered;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(answered == SHARED_TASKS && sum == want, "a pipe read by three programs in turn: every task taken once, each answered");
+    if (answered != SHARED_TASKS)
+        printf("clib: %d of %d tasks answered\n", answered, SHARED_TASKS);
+    for (int n = 0; n < SHARED_READERS; n++) {
+        int stop[2] = {(int)sizeof(int), -1};
+        (void)!write(tasks[1], stop, sizeof stop);
+    }
+    for (int n = 0; n < started; n++)
+        waitpid(children[n], NULL, 0);
+    close(tasks[0]);
+    close(tasks[1]);
+    close(answers[0]);
+    sem_close(lock);
+    sem_unlink("/clib-readers");
+}
+
 static void interrupted_calls(void)
 {
     struct sigaction old_usr1, old_chld, old_winch, old_urg;
@@ -6259,6 +6406,39 @@ static void interrupted_calls(void)
         printf("clib: the interrupted write said %ld (errno %d)\n", (long)got, errno);
     close(ends[0]);
     close(ends[1]);
+
+    /* A socketpair's end (k264-6: k264-4's pairs and eintr-1 merged):
+     * its read and its write wait as a pipe's do, and end as theirs. */
+    int pair[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+    eintr_handler(SIGUSR1, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = read(pair[0], &byte, 1);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a socketpair's read, a handler without SA_RESTART: -1, EINTR");
+    eintr_handler(SIGUSR1, SA_RESTART);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 3, pair[1]);
+    got = recv(pair[0], &byte, 1, 0);
+    eintr_finish(&poker);
+    check(got == 1 && byte == 'w' && eintr_caught == 3, "a socketpair's recv, the handler with SA_RESTART: goes on, and reads");
+    eintr_handler(SIGUSR1, 0);
+    fcntl(pair[1], F_SETFL, O_NONBLOCK);
+    while (write(pair[1], lots, 4096) > 0) {
+    }
+    fcntl(pair[1], F_SETFL, 0);
+    eintr_caught = 0;
+    eintr_start(&poker, SIGUSR1, 40, -1);
+    errno = 0;
+    got = send(pair[1], lots, 4096, 0);
+    got_errno = errno;
+    eintr_finish(&poker);
+    check(got == -1 && got_errno == EINTR && eintr_caught > 0, "a full socketpair's send, a handler without SA_RESTART: -1, EINTR");
+    close(pair[0]);
+    close(pair[1]);
 
     /* nanosleep: EINTR and the time left, with SA_RESTART too. */
     eintr_handler(SIGUSR1, SA_RESTART);
@@ -6420,6 +6600,13 @@ int main(int argc, char **argv)
         printf("clib: wrote past an array on the stack, and nobody saw\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "shared-reader") == 0)
+        return shared_reader_child();
+    if (argc > 1 && strcmp(argv[1], "readers") == 0) {
+        shared_readers();
+        printf("clib readers: %d checks, %d failed\n", checks, failures);
+        return failures != 0;
+    }
     if (argc > 2 && strcmp(argv[1], "lock-child") == 0) {
         if (argc > 4) {
             probe_start = atol(argv[3]);
@@ -6492,6 +6679,7 @@ int main(int argc, char **argv)
     many_handed();
     masked_wait_race();
     interrupted_calls();
+    shared_readers();
     shared_memory();
     for_lldb();
     if (failures == 0)

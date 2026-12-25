@@ -65,8 +65,10 @@
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static int usage(void)
@@ -595,6 +597,184 @@ static void accept_in_a_thread(void)
     close(l);
 }
 
+/* A blocking send to a peer that reads nothing, and a SIGALRM (k264-6):
+ * with a handler installed without SA_RESTART it ends - the count of
+ * what went, or -1 with EINTR if nothing could - as POSIX has it; with
+ * SA_RESTART it goes on until all went (a thread reads, later). It went
+ * on for ever either way: CPython's test_sendall_interrupted. */
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int signal)
+{
+    (void)signal;
+    alarms++;
+}
+
+static void alarm_in(int ms, int flags)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_alarm;
+    action.sa_flags = flags;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, NULL);
+    struct itimerval timer;
+    memset(&timer, 0, sizeof timer);
+    timer.it_value.tv_usec = ms * 1000;
+    setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+#define SENT_BIG (16 << 20)
+
+struct reader { int fd; long got; };
+
+static void *read_later(void *argument)
+{
+    struct reader *reader = argument;
+    static char buffer[65536];
+    /* The alarm is the sending thread's to take. */
+    sigset_t alarm_only;
+    sigemptyset(&alarm_only);
+    sigaddset(&alarm_only, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm_only, NULL);
+    usleep(400 * 1000); /* after the alarm, while send waits for room */
+    for (;;) {
+        ssize_t n = read(reader->fd, buffer, sizeof buffer);
+        if (n <= 0)
+            break;
+        reader->got += n;
+    }
+    return NULL;
+}
+
+static void interrupted_send(void)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    int a = -1;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0, "a connection whose other end reads nothing");
+    char *big = calloc(1, SENT_BIG);
+    if (a < 0 || big == NULL) {
+        free(big);
+        return;
+    }
+    alarms = 0;
+    alarm_in(200, 0);
+    ssize_t n = send(c, big, SENT_BIG, 0);
+    check(alarms == 1 && n > 0 && n < SENT_BIG, "a blocking send, a handler without SA_RESTART: the count of what went");
+    /* Until there is no room at all (Linux grows its buffers a while):
+     * each send cut short, and then one that moved nothing, EINTR. */
+    int shorts = 0;
+    for (int round = 0; round < 16; round++) {
+        alarm_in(200, 0);
+        errno = 0;
+        n = send(c, big, SENT_BIG, 0);
+        if (n <= 0 || n >= SENT_BIG)
+            break;
+        shorts++;
+    }
+    check(alarms == 2 + shorts && n == -1 && errno == EINTR, "and once nothing has room: -1, EINTR");
+    /* With SA_RESTART, on a new connection: the send goes on past the
+     * handler until a reader has made room for all of it. */
+    close(a);
+    close(c);
+    close(l);
+    l = socket(AF_INET, SOCK_STREAM, 0);
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    a = -1;
+    here = loopback(0);
+    length = sizeof named;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    pthread_t thread;
+    struct reader reader = { a, 0 };
+    if (a < 0 || pthread_create(&thread, NULL, read_later, &reader) != 0) {
+        check(0, "a second connection, and a thread to read it later");
+    } else {
+        alarms = 0;
+        alarm_in(200, SA_RESTART);
+        n = send(c, big, SENT_BIG, 0);
+        /* Here all of it (the wait goes on, as a pipe's write: eintr-1);
+         * Linux says what went by then, SA_RESTART or not. */
+#ifdef __linux__
+        check(alarms == 1 && n > 0, "a blocking send, a handler with SA_RESTART: it returns once read");
+#else
+        check(alarms == 1 && n == SENT_BIG, "a blocking send, a handler with SA_RESTART: all of it, once read");
+#endif
+        shutdown(c, SHUT_WR);
+        pthread_join(thread, NULL);
+        check(reader.got == n, "and what it said went came");
+    }
+    /* accept, waiting with no lock held (k264-5), ends the same way
+     * (eintr-1): -1, EINTR. */
+    int quiet = socket(AF_INET, SOCK_STREAM, 0);
+    here = loopback(0);
+    alarms = 0;
+    if (bind(quiet, ADDRESS(here), sizeof here) == 0 && listen(quiet, 1) == 0) {
+        alarm_in(200, 0);
+        errno = 0;
+        int none = accept(quiet, NULL, NULL);
+        check(alarms == 1 && none == -1 && errno == EINTR, "accept with nobody coming, a handler without SA_RESTART: -1, EINTR");
+    } else {
+        check(0, "a listener for accept to wait on");
+    }
+    close(quiet);
+    signal(SIGALRM, SIG_DFL);
+    free(big);
+    if (a >= 0)
+        close(a);
+    close(c);
+    close(l);
+}
+
+/* Writing on to a peer that closed its end (asyncio's test_drain_raises,
+ * k264-6): the writes fail before long - EPIPE or ECONNRESET - blocking
+ * or not; they must not be taken for ever. */
+static void peer_gone(int nonblocking, int unread)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = loopback(0), named;
+    socklen_t length = sizeof named;
+    int a = -1;
+    if (bind(l, ADDRESS(here), sizeof here) == 0 && listen(l, 1) == 0 && getsockname(l, ADDRESS(named), &length) == 0 &&
+        connect(c, ADDRESS(named), sizeof named) == 0)
+        a = accept(l, NULL, NULL);
+    check(a >= 0, nonblocking ? "a connection for a non-blocking writer" : "a connection for a writer");
+    if (a < 0) {
+        close(c);
+        close(l);
+        return;
+    }
+    /* Bytes the other end never reads, there as it closes (asyncio's
+     * test: its client wrote before the server's thread closed). */
+    if (unread) {
+        check(send(c, "early\n", 6, MSG_NOSIGNAL) == 6, "bytes sent before the other end closes, never read");
+        usleep(50 * 1000);
+    }
+    close(a);
+    if (nonblocking)
+        fcntl(c, F_SETFL, O_NONBLOCK);
+    int failed = 0, code = 0;
+    for (int round = 0; round < 400 && !failed; round++) {
+        if (send(c, "foo\n", 4, MSG_NOSIGNAL) < 0 && errno != EAGAIN) {
+            failed = 1;
+            code = errno;
+        }
+        usleep(5 * 1000);
+    }
+    char what[128];
+    snprintf(what, sizeof what, "%s to a peer that closed%s: EPIPE or ECONNRESET within 2 s (said %d)",
+             nonblocking ? "non-blocking writes" : "writes", unread ? " with bytes unread" : "", failed ? code : 0);
+    check(failed && (code == EPIPE || code == ECONNRESET), what);
+    close(c);
+    close(l);
+}
+
 static int self(void)
 {
     datagrams();
@@ -603,6 +783,11 @@ static int self(void)
     many();
     names();
     accept_in_a_thread();
+    interrupted_send();
+    peer_gone(0, 0);
+    peer_gone(1, 0);
+    peer_gone(0, 1);
+    peer_gone(1, 1);
     if (failures) {
         printf("cnet: self: %d of %d checks failed\n", failures, checks);
         return 1;
@@ -744,6 +929,23 @@ static int loop_by_name(const char *name)
 
 int main(int argc, char **argv)
 {
+    /* The interrupted sends alone, ten times over (a lost wake-up is
+     * not there every time). */
+    if (argc == 2 && strcmp(argv[1], "sends") == 0) {
+        for (int n = 0; n < 10; n++) {
+            interrupted_send();
+            printf("cnet: sends %d: %d checks, %d failed\n", n, checks, failures);
+        }
+        return failures != 0;
+    }
+    /* The writes to a peer that closed alone, each said as it ends. */
+    if (argc == 2 && strcmp(argv[1], "gone") == 0) {
+        for (int n = 0; n < 4; n++) {
+            peer_gone(n & 1, n >> 1);
+            printf("cnet: gone %d: %d checks, %d failed\n", n, checks, failures);
+        }
+        return failures != 0;
+    }
     if (argc == 2 && strcmp(argv[1], "self") == 0)
         return self();
     if (argc == 3 && strcmp(argv[1], "six") == 0)

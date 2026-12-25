@@ -184,13 +184,13 @@ impl Reader {
             if held.ended {
                 return 0;
             }
-            // A message or the end there, or the handler's EINTR. (An
-            // error of the wait: the receive below says it.)
-            if unless.wait_ready(self.channel.0) == Err(Error::Interrupted) {
+            // A message or the end, or the handler's EINTR - waited for
+            // in the receive (k264-6: interrupt::receive says why).
+            let mut message = [0u8; abi::MESSAGE_MAX as usize];
+            let received = crate::interrupt::receive(self.channel.0, &mut message, &unless);
+            if received == Err(Error::Interrupted) {
                 return fail(EINTR);
             }
-            let mut message = [0u8; abi::MESSAGE_MAX as usize];
-            let received = taaj::receive(self.channel.0, &mut message, &mut []);
             self.take_in(&mut held, received, &message);
         }
     }

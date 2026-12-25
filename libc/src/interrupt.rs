@@ -152,6 +152,30 @@ mod waits {
         }
     }
 
+    /// A message from `channel`, waiting for one in the receive itself
+    /// (k264-6) - Ok((bytes, handles)) as taaj::receive - or, after a
+    /// handler that ends the call (`unless`), Err(Interrupted): one run
+    /// before the receive began, with nothing there to take; or one
+    /// that broke the receive off. A receive broken off by any other
+    /// wake-up is made again. Not `wait_ready` and then a receive: a
+    /// pipe read by several programs in turn (multiprocessing.Pool's
+    /// task pipe, its workers taking a lock first) lost its messages
+    /// to that - Pool.map hung after its first task. Any other error is
+    /// the kernel's (the peer gone: PeerClosed).
+    pub(crate) fn receive(channel: Handle, buffer: &mut [u8], unless: &Unless) -> Result<(usize, usize), Error> {
+        loop {
+            if unless.ran() && !matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+                return Err(Error::Interrupted);
+            }
+            let packed = abi::decode(taaj::syscall5(abi::call::CHANNEL_RECEIVE, channel, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0, 0));
+            match packed {
+                Err(Error::Interrupted) => {}
+                Err(error) => return Err(error),
+                Ok(packed) => return Ok(((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as usize)),
+            }
+        }
+    }
+
     /// Stream DATA messages of `bytes` on `channel` (a pipe's write end,
     /// standard output), waiting for room as taaj::write_to_stream_counted
     /// does - but a handler that ends the call (`unless`) ends the wait:
