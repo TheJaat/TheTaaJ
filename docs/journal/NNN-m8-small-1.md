@@ -10,7 +10,7 @@ Every item's row, its journals and its branches were read first (`git branch -r`
 - **K231** (left: "subpixel text and its setting"): nothing on any branch. `ttf::Render` already had an LCD filter (RGB only), with no setting and nothing using it.
 - **K271** (left: "links' addresses through a crash; a pane's half-typed line and raw mode (asked again, as the first pane's)"): k271-notice-1 (entry 1298) and k271-crash-1 (entry 1319) are merged. k271-crash-1 kept the other panes' text and shells. Its journal names this as what was left. term-taaj-1 (K269, unmerged) does not touch the kept memory. The line discipline (input/src/discipline.rs) is MaK's claim (K45/K253): only its public API is used here, and the file is not changed.
 - **K127** (left: "voice settings, indicators and spoken latches, mouse keys' acceleration setting"): k127-settings-1 (entry 1309) is merged; it added `desktop.access` and the Keyboard access page. voice-1 (entry 552) is merged. It already reads, clamps and watches `speech.rate`, `speech.pitch` and `speech.volume` in the speaker. So "voice settings" here is only their place in the settings window. Nothing showed or said sticky keys' latches, and mouse keys had X's acceleration fixed.
-- Message numbers: a scan of all 736 remote TheKernel branches found no other `abi::display` constant at 32 or 33. `gui::protocol` event 22 was free then; the stack plan later found MaK-WSL's window-frames-1 (stacked earlier) using 22 for SHOWN, so SUBPIXEL is event 23, free across origin/main, window-frames-1 and MaK's other unmerged branches (their `gui/src/protocol.rs` and `idl/window.idl`); display messages 32 and 33 were checked again on every TheKernel branch and kept.
+- Message numbers: a scan of all 736 remote TheKernel branches found no other `abi::display` constant at 32 or 33. `gui::protocol` event 22 was free then; the stack plan later found MaK-WSL's window-frames-1 (stacked earlier) using 22 for SHOWN, and desktop-k232-1 (MaK-WSL 569, stacked earlier) using 23 Scale, 24 Dropped and display message 32 SCALE, so SUBPIXEL is window event 25 and the display messages are SUBPIXEL 33 and MOUSE_KEYS_SPEED 34 (MaK-WSL 570 agreed 25).
 
 ## K238: HE-AAC - SBR and PS
 
@@ -47,7 +47,7 @@ Every item's row, its journals and its branches were read first (`git branch -r`
 **What changed:**
 - `ttf::Render.bgr`: after the LCD filter, red and blue are swapped in each pixel. The filter is symmetric, so this is exactly BGR rendering.
 - `gui::subpixel` (new): the setting `desktop.text`, `grey`, `rgb` or `bgr`, read untrusted (`gray` accepted, surrounding spaces trimmed, anything else refused).
-- The display reads and watches it (`taaj::settings::Watched`), as the theme. `abi::display::SUBPIXEL` (32) sets it from the shell (`display text grey|rgb|bgr`), the settings window's new "Text" row, or the search ("text bgr"). The display's own glyphs (notices) use it. Every window is told (`gui::protocol::Event::Subpixel`, event 23): a new window if not grey, a window taken back after a display restart always.
+- The display reads and watches it (`taaj::settings::Watched`), as the theme. `abi::display::SUBPIXEL` (33) sets it from the shell (`display text grey|rgb|bgr`), the settings window's new "Text" row, or the search ("text bgr"). The display's own glyphs (notices) use it. Every window is told (`gui::protocol::Event::Subpixel`, event 23): a new window if not grey, a window taken back after a display restart always.
 - `taaj::app::App` keeps it and sets it on its glyphs before each draw. The terminal, the editor and the IME draw with it; the counter ignores it (bitmap font).
 - gui-test (TheKernel) turns it to BGR and back, and checks that the display and the terminal were told.
 
@@ -82,7 +82,7 @@ Every item's row, its journals and its branches were read first (`git branch -r`
 | 4 | 10 | 60 | fastest |
 
 - Each level keeps X's 160 ms delay and 40 ms interval. `MouseKeys::set_speed` moves a move under way to as far along the new curve as it was along the old one.
-- `abi::display::MOUSE_KEYS_SPEED` (33) sets it from the shell (`display mousekeys speed N`), the search ("mouse keys fastest"), or a new "Mouse speed" row on the Keyboard access page.
+- `abi::display::MOUSE_KEYS_SPEED` (34) sets it from the shell (`display mousekeys speed N`), the search ("mouse keys fastest"), or a new "Mouse speed" row on the Keyboard access page.
 - It is kept in `desktop.access` as `mousespeed-N` after the other items. It is written only when it is not 2, so each state has exactly one value, and it is kept while mouse keys is off too. Read untrusted like the rest: one digit, 0 to 4, not 2, in its place.
 
 **The voice.** settings has a "Voice" page beside "Volume and mute", with speed (slow 90, normal 130, fast 200, fastest 300), pitch (low 85, normal 115, high 160) and loudness (quiet 40, normal 80, loud 100). Each button writes `speech.rate`, `speech.pitch` or `speech.volume` on settings.change (unguarded, so no manifest change). The speaker already watches those (voice-1): the next words are in the new voice, and it is the voice at the next start. The page shows what is kept, read through `speech::Voice::take` as the speaker reads it. A compile-time check keeps every button inside the speaker's ranges, with the middle ones the defaults.

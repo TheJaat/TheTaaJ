@@ -261,8 +261,8 @@ const INPUT_METHOD_ON: u8 = 18;
 const SPEAK_AFTER: u8 = 19;
 const REDRAW: u8 = 20;
 const CHOSEN: u8 = 21;
-// 22 is SHOWN (MaK-WSL's window-frames-1, merged before this branch).
-const SUBPIXEL: u8 = 23;
+// 22 is SHOWN (window-frames-1), 23 Scale and 24 Dropped (desktop-k232-1): both MaK-WSL's, stacked earlier.
+const SUBPIXEL: u8 = 25;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -349,7 +349,7 @@ pub enum Event<'a> {
     /// `glyphs::Glyphs::set_render`). Sent as `Light` is: to every
     /// window when it changes, and to a new one after `Opened` while it
     /// is not grey. A program that does not know it draws grey. Window
-    /// event 23 (22 is window-frames-1's Shown).
+    /// event 25 (22-24 are MaK-WSL's Shown, Scale and Dropped).
     Subpixel(crate::subpixel::Subpixel),
     /// To the input method's window only (K234, `Request::InputMethod`):
     /// it was turned on (Ctrl+Space) - the keys meant for the window
@@ -997,9 +997,9 @@ mod tests {
             b"\x15\x00",                         // CHOSEN: picked, with no name
             b"\x15\x00a/b",                      // CHOSEN: a path
             b"\x15\x01x",                        // CHOSEN: cancelled, with a name
-            b"\x17\x03",                         // SUBPIXEL: no such way
-            b"\x17",                             // SUBPIXEL cut short
-            b"\x17\x01\x01",                     // SUBPIXEL with more after it
+            b"\x19\x03",                         // SUBPIXEL: no such way
+            b"\x19",                             // SUBPIXEL cut short
+            b"\x19\x01\x01",                     // SUBPIXEL with more after it
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
