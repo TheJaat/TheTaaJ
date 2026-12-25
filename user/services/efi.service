@@ -19,4 +19,7 @@ uses boot.disk
 serves efi efi.out send delegable
 serves efi.look efi.look.out send delegable
 # Watched (K145), as fs and mnt are: "what does this channel allow?"
-watch efi.look.out files-access 200
+# fs's longer patience too: `kernels try` writes ~14 MiB to /efi through
+# it, waiting on the disk's driver, and a busy machine took over 2 s
+# (stack-a-1: init stopped efi during tpmupdate64 and ab64 at load ~20).
+watch efi.look.out files-access 400
