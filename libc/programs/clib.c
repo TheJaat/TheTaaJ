@@ -1576,7 +1576,9 @@ static void for_python(void)
     check(tick > 0 && end - start >= tick / 10 - 1 && end - start <= tick / 5, "times: the ticks since it was last asked");
     check(after.tms_utime - before.tms_utime >= tick / 20 && after.tms_utime - before.tms_utime <= tick / 10 + 2,
           "times: the processor time used busy");
-    check(after.tms_stime == 0 && after.tms_cutime == 0 && after.tms_cstime == 0, "times: no system or children's time kept");
+    /* tms_cutime is what the children waited for used (J122): this
+     * program has waited for some by now, so only its sign is known. */
+    check(after.tms_stime == 0 && after.tms_cutime >= 0 && after.tms_cstime == 0, "times: no system time kept, children's time not negative");
     check(times(NULL) >= end, "times(NULL)");
 
     check(strcmp(nl_langinfo(CRNCYSTR), "-") == 0 && strcmp(nl_langinfo(YESEXPR), "^[yY]") == 0 &&
@@ -4431,8 +4433,11 @@ static void for_cmake(void)
     check(after.ru_stime.tv_sec == 0 && after.ru_stime.tv_usec == 0 && after.ru_maxrss == 0, "getrusage: ru_stime and the counts 0");
     struct rusage children;
     memset(&children, 0xff, sizeof children);
-    check(getrusage(RUSAGE_CHILDREN, &children) == 0 && children.ru_utime.tv_sec == 0 && children.ru_utime.tv_usec == 0
-              && children.ru_nivcsw == 0, "getrusage RUSAGE_CHILDREN: all 0");
+    /* ru_utime is the children's time (J122): whatever they used, a
+     * proper timeval; the rest is 0. */
+    check(getrusage(RUSAGE_CHILDREN, &children) == 0 && children.ru_utime.tv_sec >= 0 && children.ru_utime.tv_usec >= 0
+              && children.ru_utime.tv_usec < 1000000 && children.ru_stime.tv_sec == 0 && children.ru_stime.tv_usec == 0
+              && children.ru_nivcsw == 0, "getrusage RUSAGE_CHILDREN: the children's time, the rest 0");
     errno = 0;
     check(getrusage(7, &children) == -1 && errno == EINVAL, "getrusage of something else: EINVAL");
 
