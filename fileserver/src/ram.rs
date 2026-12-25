@@ -27,6 +27,9 @@ pub const BYTES_MAX: usize = 8 << 20;
 enum Node {
     File(Vec<u8>),
     Directory,
+    /// A socket's name (unix-named-1): nothing in it. Its listener is
+    /// the service's to keep, not the store's.
+    Socket,
 }
 
 #[derive(Default)]
@@ -79,7 +82,7 @@ impl RamStore {
         for (at, _) in key.match_indices('/') {
             match self.nodes.get(&key[..at]) {
                 None => return Err(Status::NotFound),
-                Some(Node::File(_)) => return Err(Status::NotDirectory),
+                Some(Node::File(_) | Node::Socket) => return Err(Status::NotDirectory),
                 Some(Node::Directory) => {}
             }
         }
@@ -90,6 +93,8 @@ impl RamStore {
         match self.nodes.get(&self.place(path)?) {
             None => Err(Status::NotFound),
             Some(Node::Directory) => Err(Status::IsDirectory),
+            // A socket's name holds no bytes.
+            Some(Node::Socket) => Err(Status::NotSupported),
             Some(Node::File(file)) => Ok(file),
         }
     }
@@ -113,6 +118,7 @@ impl RamStore {
         let old = match self.nodes.get(&key) {
             Some(Node::File(file)) => Some(file.len()),
             Some(Node::Directory) => return Err(Status::IsDirectory),
+            Some(Node::Socket) => return Err(Status::NotSupported),
             None => None,
         };
         if old.is_none() && self.nodes.len() == FILES_MAX {
@@ -162,7 +168,7 @@ impl Store for RamStore {
         if !prefix.is_empty() {
             match self.nodes.get(&self.place(directory)?) {
                 None => return Err(Status::NotFound),
-                Some(Node::File(_)) => return Err(Status::NotDirectory),
+                Some(Node::File(_) | Node::Socket) => return Err(Status::NotDirectory),
                 Some(Node::Directory) => {}
             }
             prefix.push('/');
@@ -179,6 +185,7 @@ impl Store for RamStore {
             let (kind, size) = match node {
                 Node::File(file) => (Kind::File, file.len() as u64),
                 Node::Directory => (Kind::Directory, 0),
+                Node::Socket => (Kind::Socket, 0),
             };
             if !each(&path[prefix.len()..], kind, size) {
                 break;
@@ -195,12 +202,13 @@ impl Store for RamStore {
             None => Err(Status::NotFound),
             Some(Node::Directory) => Ok((Kind::Directory, 0)),
             Some(Node::File(file)) => Ok((Kind::File, file.len() as u64)),
+            Some(Node::Socket) => Ok((Kind::Socket, 0)),
         }
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
         match self.stat(path)? {
-            (Kind::Directory | Kind::Symlink, _) => Ok(0),
+            (Kind::Directory | Kind::Symlink | Kind::Socket, _) => Ok(0),
             (Kind::File, _) => Ok(self.stamps.get(&key(path)).copied().unwrap_or(0)),
         }
     }
@@ -208,6 +216,20 @@ impl Store for RamStore {
     fn touch(&mut self, name: &str) -> Result<(), Status> {
         self.file(name)?;
         self.changed(key(name));
+        Ok(())
+    }
+
+    /// A socket's name (unix-named-1): counted as a file is. No mode is
+    /// kept here (none is for any node in memory): it says 0o755.
+    fn make_socket(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
+        let key = self.place(path)?;
+        if names(path).next().is_none() || self.nodes.contains_key(&key) {
+            return Err(Status::Exists);
+        }
+        if self.nodes.len() == FILES_MAX {
+            return Err(Status::Full);
+        }
+        self.nodes.insert(key, Node::Socket);
         Ok(())
     }
 
@@ -317,7 +339,7 @@ impl Store for RamStore {
         let directory = match self.nodes.get(&old) {
             None => return Err(Status::NotFound),
             Some(Node::Directory) => true,
-            Some(Node::File(_)) => false,
+            Some(Node::File(_) | Node::Socket) => false,
         };
         if new == old {
             return Ok(()); // it is there already
@@ -353,7 +375,7 @@ impl Store for RamStore {
         match self.nodes.get(&new) {
             None => {}
             Some(Node::Directory) if !directory => return Err(Status::IsDirectory),
-            Some(Node::File(_)) if directory => return Err(Status::NotDirectory),
+            Some(Node::File(_) | Node::Socket) if directory => return Err(Status::NotDirectory),
             Some(Node::Directory) if self.has_children(&new) => return Err(Status::NotEmpty),
             Some(_) => {
                 if let Some(Node::File(file)) = self.nodes.remove(&new) {

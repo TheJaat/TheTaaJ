@@ -483,7 +483,7 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
 /// there is one, or one made now, and kept if it may be - its handle
 /// for the answer (to map, read-only or copy-on-write, and to pass on),
 /// and the reply. Otherwise the reply alone: why not.
-fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Pagers, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
     fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
         reply[0] = status as u8;
         (1, None)
@@ -517,6 +517,32 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, mes
     let Some(size) = target.key.length.checked_next_multiple_of(taaj::page_size()) else {
         return refused(reply, Status::BadRequest);
     };
+    // A big file, a paged object welcome (J29 part 2): one made now,
+    // none of it read - each page from the file as it is now, when
+    // touched. Kept as a copy is, counted as no bytes. Where the store
+    // cannot hold the file's bytes, or no more pagers may be, a copy
+    // instead - if one MAP may be one.
+    if target.paged && target.key.size > protocol::PAGED_MIN {
+        match make_paged(store, pagers, &target.key.path, target.key.offset, target.file_bytes, size) {
+            Ok(object) => {
+                let answer = given(object, target.file_bytes, reply);
+                if target.cache && answer.1.is_some() && maps.may_keep() {
+                    let_go(maps.cache.insert_paged(target.key, target.file_bytes, object));
+                } else {
+                    let _ = taaj::close(object);
+                }
+                return answer;
+            }
+            // Not NotPermitted, which a client takes as "no MAPs here" for
+            // a while (`Files::map`): copies may still be had.
+            Err(Status::NotPermitted) if target.key.length > protocol::MAP_MAX => return refused(reply, Status::TooBig),
+            Err(status) if target.key.length > protocol::MAP_MAX => return refused(reply, status),
+            Err(_) => {}
+        }
+    }
+    if target.key.length > protocol::MAP_MAX {
+        return refused(reply, Status::TooBig);
+    }
     // A copy now: within the service's ceiling - room made, if need be,
     // by letting go of every copy kept (those nobody else has go).
     if !maps.room_for(size, store.cache_bytes(), target.program) {
@@ -584,6 +610,198 @@ fn make_copy(store: &mut impl Store, path: &str, offset: u64, want: u64, size: u
     }
 }
 
+/// The paged objects this service made for MAP_PAGED (J29 part 2,
+/// J79). Each is a clean paged object (`abi::pager::CLEAN`): sealed from
+/// the start, its pages counted against nobody, given back by the kernel
+/// when memory is short and asked for again if touched again. Its pages
+/// come from the file as it was when the object was made: the store
+/// holds that version (`Store::hold_file`) - written, cut, removed or
+/// replaced since, the object's pages are still the old bytes, so a
+/// program paged from a file keeps running when the file is written
+/// over, and the next start gets the new file. The hold goes when the
+/// object does: once nobody has a handle or a mapping of it, the kernel
+/// closes its end of the pager channel.
+///
+/// Held in this service's memory only: should the service end, nothing
+/// fills those objects' pages any more - a program touching one not yet
+/// read is ended (the page lost), as for any pager gone.
+struct Pagers {
+    list: Vec<Pager>,
+    /// The next pager's number; never 0.
+    next: u64,
+    /// Where pages are read to before they are given.
+    buffer: Vec<u8>,
+}
+
+struct Pager {
+    id: u64,
+    /// Our end of the channel the kernel sends FILLs on.
+    channel: Handle,
+    /// The object, through a handle that may supply its pages and does
+    /// not keep it alive (no READ: `Object::PagerMemory`).
+    memory: Handle,
+    /// The store's hold of the file as it was (`Store::hold_file`).
+    hold: u64,
+    /// Where in the file the object starts, and how many of its bytes
+    /// are the file's (the rest zeros).
+    offset: u64,
+    file_bytes: u64,
+    /// The pages given once, a bit each: read ahead only into those not
+    /// given yet. A page given and taken back by the kernel is asked for
+    /// again on its own.
+    given: Vec<u64>,
+    /// The file's path when the object was made, and the FILLs answered
+    /// and the pages read ahead with them: said when it goes (the boot
+    /// test counts them, J29 part 2).
+    path: String,
+    asked: u64,
+    ahead: u64,
+}
+
+/// The most paged objects at once: each holds a channel, a port binding
+/// and a version of a file.
+const PAGERS_MAX: usize = 256;
+/// Pages read and given at once for a FILL (J29 part 2): the one asked
+/// for and those after it never given yet - a program's code is touched
+/// mostly in runs, and one read of 64 KiB costs less than sixteen.
+const READ_AHEAD: u64 = 16;
+
+impl Pagers {
+    fn new() -> Pagers {
+        Pagers { list: Vec::new(), next: 1, buffer: Vec::new() }
+    }
+}
+
+/// A clean paged object of `size` bytes for `file_bytes` bytes of the
+/// file at `path` from `offset`, as it is now, and zeros after (MAP_PAGED,
+/// J29 part 2): its handle. The store's hold of the file, the pager's
+/// channel bound to the port. NotPermitted where the store cannot hold a
+/// file; Busy if it cannot be made now.
+fn make_paged(store: &mut impl Store, pagers: &mut Pagers, path: &str, offset: u64, file_bytes: u64, size: u64) -> Result<Handle, Status> {
+    if pagers.list.len() >= PAGERS_MAX {
+        return Err(Status::Busy);
+    }
+    let (hold, _) = store.hold_file(path)?;
+    let made = (|| {
+        let id = pagers.next;
+        let (ask, channel) = taaj::channel_create().map_err(|_| Status::Busy)?;
+        let object = taaj::memory_paged_flags(size, ask, id, abi::pager::CLEAN);
+        // The kernel's end is the object's: gone with it, which tells us.
+        let _ = taaj::close(ask);
+        let Ok(object) = object else {
+            let _ = taaj::close(channel);
+            return Err(Status::Busy);
+        };
+        let Ok(memory) = taaj::duplicate(object, taaj::rights::WRITE) else {
+            close_all(&[object, channel]);
+            return Err(Status::Busy);
+        };
+        let pages = size / taaj::page_size();
+        let given = alloc::vec![0u64; pages.div_ceil(64) as usize];
+        pagers.next += 1;
+        pagers.list.push(Pager { id, channel, memory, hold, offset, file_bytes, given, path: String::from(path), asked: 0, ahead: 0 });
+        bind(channel, PAGER | id);
+        Ok(object)
+    })();
+    if made.is_err() {
+        store.release_hold(hold);
+    }
+    made
+}
+
+/// What came on pager `id`'s channel (J29 part 2): each FILL answered
+/// with the page, and those after it not given yet; the object gone - its
+/// pager let go, and the store's hold of its file.
+fn pager_message(name: &str, store: &mut impl Store, pagers: &mut Pagers, id: u64) {
+    let Some(index) = pagers.list.iter().position(|pager| pager.id == id) else { return };
+    let channel = pagers.list[index].channel;
+    let mut message = [0u8; abi::pager::HEADER];
+    let mut gone = false;
+    while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+        match taaj::receive(channel, &mut message, &mut []) {
+            Ok((n, _)) => match abi::pager::decode(&message[..n]) {
+                Some((abi::pager::FILL, key, offset)) if key == id => {
+                    if !fill_pages(store, &mut pagers.list[index], &mut pagers.buffer, offset) {
+                        gone = true;
+                        break;
+                    }
+                }
+                // Nothing else is sent for a clean object.
+                _ => {}
+            },
+            Err(_) => {
+                gone = true;
+                break;
+            }
+        }
+    }
+    if gone {
+        let pager = pagers.list.swap_remove(index);
+        let _ = taaj::port_unbind(port(), PAGER | id);
+        close_all(&[pager.channel, pager.memory]);
+        store.release_hold(pager.hold);
+        let pages = pager.given.len() as u64 * 64;
+        let pages = pages.min(pager.file_bytes.div_ceil(taaj::page_size()));
+        println!("[{name}] /{}: its paged object let go: {} of its {pages} pages asked for, {} more read ahead", pager.path, pager.asked, pager.ahead);
+        if pagers.list.is_empty() {
+            pagers.buffer = Vec::new();
+        }
+    } else {
+        bind(channel, PAGER | id);
+    }
+}
+
+/// The page at `offset` of `pager`'s object given, and up to READ_AHEAD -
+/// 1 after it never given yet, read from the held file in one read.
+/// False once the object is gone.
+fn fill_pages(store: &mut impl Store, pager: &mut Pager, buffer: &mut Vec<u8>, offset: u64) -> bool {
+    let page = taaj::page_size();
+    let pages = pager.given.len() as u64 * 64;
+    let first = offset / page;
+    if offset % page != 0 || first >= pages {
+        return true;
+    }
+    let is_given = |given: &[u64], n: u64| given[(n / 64) as usize] & (1 << (n % 64)) != 0;
+    let mut count = 1;
+    while count < READ_AHEAD && first + count < pages && !is_given(&pager.given, first + count) && (first + count) * page < pager.file_bytes {
+        count += 1;
+    }
+    let length = (count * page) as usize;
+    if buffer.len() < length {
+        buffer.resize(length, 0);
+    }
+    let bytes = &mut buffer[..length];
+    bytes.fill(0);
+    // The file's bytes of these pages; zeros past them.
+    let want = pager.file_bytes.saturating_sub(first * page).min(length as u64) as usize;
+    let mut got = 0;
+    while got < want {
+        match store.read_held(pager.hold, pager.offset + first * page + got as u64, &mut bytes[got..want]) {
+            Ok(0) => break,
+            Ok(n) => got += n.min(want - got),
+            Err(_) => {
+                // Cannot be read: whoever waits for the page is ended and
+                // told, not left waiting (K294).
+                return !matches!(taaj::memory_lose(pager.memory, offset), Err(Error::PeerClosed));
+            }
+        }
+    }
+    pager.asked += 1;
+    for (n, chunk) in bytes.chunks_exact(page as usize).enumerate() {
+        let at = first + n as u64;
+        match taaj::memory_supply(pager.memory, at * page, chunk) {
+            Ok(()) => {
+                pager.given[(at / 64) as usize] |= 1 << (at % 64);
+                pager.ahead += u64::from(n > 0);
+            }
+            Err(Error::PeerClosed) => return false,
+            // No memory for more now: the rest when asked.
+            Err(_) => break,
+        }
+    }
+    true
+}
+
 /// Everything the service keeps between requests.
 struct Service<'a, S: Store> {
     name: &'a str,
@@ -634,6 +852,9 @@ struct Service<'a, S: Store> {
     hold: Option<taaj::hold::Hold>,
     /// The copies kept for MAP (J79).
     maps: Maps,
+    /// The paged objects made for MAP_PAGED (J29 part 2), each filled
+    /// from its file as it was when made.
+    pagers: Pagers,
     /// The block cache held down while memory is short (j115-9).
     keep: CacheKeep,
     /// /shm's shared memory objects (J59): the file service's alone -
@@ -662,6 +883,11 @@ struct Service<'a, S: Store> {
     /// session - else a log-out of one session could count out another's,
     /// and the key go while a session still uses it.
     unheld: Vec<(u16, u32)>,
+    /// The listeners' ports of named AF_UNIX sockets (unix-named-1,
+    /// `fileserver::sockets`): kept for their socket nodes while those
+    /// are there, and in the hold, so a service started again keeps
+    /// taking their connections.
+    ports: fileserver::sockets::Ports,
 }
 
 /// A user's session held by a channel (k184-rest-1).
@@ -737,11 +963,16 @@ const SESSIONS_MAX: usize = 64;
 /// gives back. (9: k184-rest-2's SESSION has 8 - both took 8 on their
 /// own bases, as WAITER and POWER did before: the check below.)
 const PRESSURE: u64 = 9 << 32;
+/// A paged object's pager channel (J29 part 2, protocol::MAP_PAGED): a
+/// FILL for one of its pages, or the object gone. The low half is the
+/// pager's number (`Pager::id`), which is also the key the kernel puts
+/// in each FILL.
+const PAGER: u64 = 10 << 32;
 // Every kind's key its own: two kinds on one key would send one's
 // events to the other's arm, unseen (night-b7, night-b13, full-1222).
 // A kind added on a branch goes in this list too.
 const _: () = {
-    let keys = [STREAM, ROOM, NODE, WATCH, WAITER, POWER, EXTRA, SESSION, PRESSURE];
+    let keys = [STREAM, ROOM, NODE, WATCH, WAITER, POWER, EXTRA, SESSION, PRESSURE, PAGER];
     let mut i = 0;
     while i < keys.len() {
         assert!(keys[i] & !KIND == 0 && keys[i] != 0, "a kind's key is in the high half");
@@ -1053,6 +1284,7 @@ pub fn serve_extra<'a, S: Store>(
         crashes: None,
         hold: taaj::hold::Hold::find(),
         maps: Maps::new(),
+        pagers: Pagers::new(),
         // Watching starts once the port is there, below.
         keep: CacheKeep::none(),
         shm: (name == "fs").then(|| fileserver::shm::Shared::new(fileserver::shm::TOTAL_DEFAULT, taaj::page_size())),
@@ -1065,6 +1297,7 @@ pub fn serve_extra<'a, S: Store>(
         sessions: Vec::new(),
         next_session: 1,
         unheld: Vec::new(),
+        ports: fileserver::sockets::Ports::new(),
     };
     // The record of requests that crashed this service (K148): whether
     // the last process died serving one.
@@ -1178,8 +1411,31 @@ pub fn serve_extra<'a, S: Store>(
                 }
             }
         }
-        if nodes_back + watches_back + lives_back + lost > 0 {
-            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries; {lost} gone");
+        // The listeners' ports (unix-named-1): a socket node's port
+        // comes back while its node is still a socket here.
+        let mut ports_back = 0;
+        for held in hold.list("port.") {
+            let taken = hold.take(&held);
+            hold.forget(&held);
+            let Some((bytes, handles)) = taken else { continue };
+            let id = held.rsplit('.').next().and_then(|id| id.parse().ok()).unwrap_or(0);
+            let port = match &handles[..] {
+                &[channel] => fileserver::sockets::Port::from_bytes(id, &bytes, channel),
+                _ => None,
+            };
+            let back = port.filter(|port| matches!(service.store.stat(&port.path), Ok((fileserver::protocol::Kind::Socket, _)))).and_then(|port| service.ports.restore(port));
+            if back.is_some() {
+                ports_back += 1;
+            } else {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                lost += 1;
+            }
+        }
+        hold_ports(&mut service.ports, service.hold.as_ref());
+        if nodes_back + watches_back + lives_back + ports_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches, {lives_back} live queries, {ports_back} sockets' ports; {lost} gone");
         }
     }
     // The power watch (fs-suspend-1), kept in the hold as open files
@@ -1482,6 +1738,10 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         // Power: a suspend coming, or the wake after one (fs-suspend-1).
         POWER => return power_events(service),
         PRESSURE => return pressure_heard(service),
+        PAGER => {
+            pager_message(service.name, service.store, &mut service.pagers, key & !KIND);
+            return Served::Nothing;
+        }
         EXTRA => return extra_message(service, (key & !KIND) as usize),
         // A session's hold (k184-rest-1): its log-in closed it without a
         // REMOVE, or ended - the shell killed. The session counted out
@@ -1602,6 +1862,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 protocol::STAT | protocol::READ | protocol::LIST | protocol::READLINK | protocol::ATTRS | protocol::ATTR_READ | protocol::ACCESS | protocol::MAP | protocol::READ_INTO | protocol::WATCH | protocol::OPEN
                     // /shm is in memory only: nothing of it is committed.
                     | protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK
+                    // A connection changes nothing of the store.
+                    | protocol::SOCK_CONNECT
             );
         if !reads {
             service.must_commit = true;
@@ -1753,6 +2015,13 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 let _ = taaj::close(handles[1]);
             }
         }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    // Named AF_UNIX sockets (unix-named-1): a bind keeps the port it
+    // brings, a connect sends the end it brings into one.
+    if count == 2 && matches!(message[0], protocol::SOCK_BIND | protocol::SOCK_CONNECT) {
+        let length = socket_request(service.store, nodes, &mut service.ports, node, &message[..n], handles[1], reply);
+        hold_ports(&mut service.ports, service.hold.as_ref());
         return Served::Answer(answer(handles[0], &reply[..length]));
     }
     if count == 2 && message[0] == protocol::OPEN {
@@ -2070,14 +2339,33 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         };
     }
     if message[0] == protocol::MAP {
-        let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
+        let (length, handle) = map(store, nodes, &mut service.maps, &mut service.pagers, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
     if matches!(message[0], protocol::SHM_OPEN | protocol::SHM_SIZE | protocol::SHM_UNLINK) {
         let (length, handle) = shm(service.shm.as_mut(), access, root, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
+    // A socket node's port goes with a remove, and follows a rename
+    // (unix-named-1): where, worked out before the paths change.
+    let moving = match Request::decode(&message[..n]) {
+        Some(request) if !service.ports.is_empty() && matches!(request.op, protocol::REMOVE | protocol::RENAME) => {
+            let to = (request.op == protocol::RENAME).then(|| core::str::from_utf8(request.data).ok().and_then(|to| nodes.resolve(node, to).ok())).flatten();
+            nodes.resolve(node, request.name).ok().map(|(from, _)| (from, to.map(|(to, _)| to)))
+        }
+        _ => None,
+    };
     let length = nodes.serve(store, node, &message[..n], reply);
+    if let (Some((from, to)), true) = (moving, reply[0] == Status::Ok as u8) {
+        let closing = match to {
+            Some(to) => service.ports.renamed(&from, &to),
+            None => service.ports.removed(&from),
+        };
+        if let Some(port) = closing {
+            let _ = taaj::close(port);
+        }
+        hold_ports(&mut service.ports, service.hold.as_ref());
+    }
     // A rename or a remove may have moved open nodes (K146): what the hold
     // says of each is said again.
     if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {
@@ -2277,6 +2565,99 @@ fn ids_past(names: &[String]) {
     let highest = names.iter().filter_map(|name| name.rsplit('.').next()?.parse::<u64>().ok()).max();
     if let Some(highest) = highest {
         NEXT_ID.fetch_max(highest + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// SOCK_BIND or SOCK_CONNECT (unix-named-1, `fileserver::sockets`)
+/// answered: the reply's length. `brought` is the request's second
+/// handle - a bind's port, kept here if the bind is made; a connect's
+/// end, sent into the listener's port if it may be - and is closed
+/// here if it is not given on. The service holds nothing of a
+/// connection after this.
+fn socket_request<S: Store>(store: &mut S, nodes: &mut Nodes, ports: &mut fileserver::sockets::Ports, node: NodeId, message: &[u8], brought: Handle, reply: &mut [u8; MESSAGE_MAX]) -> usize {
+    use fileserver::sockets::{bind_node, connect_node, Sent};
+    // Still this service's to close: until the ports keep it (a bind)
+    // or the kernel moves it into a port (a connect).
+    let mut ours = Some(brought);
+    let answered = match Request::decode(message) {
+        None => Err(Status::BadRequest),
+        Some(request) if request.op == protocol::SOCK_BIND => bind_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
+            // A listener that closed its end of its port is gone: its
+            // port may be let go to make room.
+            let gone = |port: Handle| matches!(taaj::object_wait_for(&[[port, abi::wait::READY]], Some(0)), Ok(Some(_)));
+            match ports.bind(&path, kind, pid, brought, gone) {
+                Ok(closing) => {
+                    ours = None;
+                    close_all(&closing);
+                    Ok(0)
+                }
+                Err(status) => {
+                    // No room for its port: the node made goes again.
+                    let _ = store.remove(&path);
+                    Err(status)
+                }
+            }
+        }),
+        Some(request) => connect_node(nodes, store, node, &request).and_then(|(path, kind, pid)| {
+            let mut connection = [0u8; protocol::SOCK_CONNECTION_BYTES];
+            connection[0] = protocol::SOCK_CONNECTION;
+            connection[1..].copy_from_slice(&pid.to_le_bytes());
+            // A refused send moves nothing: the end stays ours.
+            let send = |port: Handle| match taaj::send(port, &connection, &[brought]) {
+                Ok(()) => Sent::Delivered,
+                Err(Error::QueueFull) => Sent::Full,
+                Err(_) => Sent::Closed,
+            };
+            match ports.connect(&path, kind, send) {
+                Ok(listener) => {
+                    ours = None;
+                    reply[1..5].copy_from_slice(&listener.to_le_bytes());
+                    Ok(4)
+                }
+                Err((status, closing)) => {
+                    close_all(closing.as_slice());
+                    Err(status)
+                }
+            }
+        }),
+    };
+    if let Some(handle) = ours {
+        let _ = taaj::close(handle);
+    }
+    match answered {
+        Ok(length) => {
+            reply[0] = Status::Ok as u8;
+            1 + length
+        }
+        // Through a symbolic link: where it leads, for the client to go
+        // on from with a new handle.
+        Err(status) => nodes.link_answer(store, node, status, message, reply).unwrap_or_else(|| {
+            reply[0] = status as u8;
+            1
+        }),
+    }
+}
+
+/// What the hold must be told of the ports (unix-named-1), told: each
+/// new or moved port kept again under "port.ID" with its channel, each
+/// gone one forgotten. A path too long for the hold is not kept (that
+/// port is lost if the service is started again).
+fn hold_ports(ports: &mut fileserver::sockets::Ports, hold: Option<&taaj::hold::Hold>) {
+    use fileserver::sockets::Held;
+    let changes = ports.take_held();
+    let Some(hold) = hold else { return };
+    for change in changes {
+        match change {
+            Held::Keep(id) => {
+                if let Some(port) = ports.get(id) {
+                    let bytes = port.to_bytes();
+                    if bytes.len() <= abi::keeper::DATA_MAX {
+                        hold.keep(&alloc::format!("port.{id}"), &bytes, &[port.channel]);
+                    }
+                }
+            }
+            Held::Forget(id) => hold.forget(&alloc::format!("port.{id}")),
+        }
     }
 }
 

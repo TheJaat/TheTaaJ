@@ -42,6 +42,7 @@ pub mod live;
 pub mod locks;
 pub mod mapcache;
 pub mod shm;
+pub mod sockets;
 pub mod mounts;
 pub mod nodes;
 pub mod packages;
@@ -386,6 +387,26 @@ pub mod protocol {
     /// mmap Busy, nor fill the room mmaps use. A program may take the
     /// mmaps' room too, as before. Any other bit set is BadRequest.
     pub const MAP_PROGRAM: u64 = 1;
+    /// MAP's flag (J29 part 2, J79): a paged object is welcome. For a
+    /// file of more than PAGED_MIN bytes, on a store that can hold a
+    /// file's old bytes (TaajFS), the answer is then a clean paged object
+    /// (`abi::pager::CLEAN`) of the bytes asked for: none read yet - each
+    /// page read from the file, by this service, the first time anyone
+    /// touches it - and the file as it was when the object was made,
+    /// whatever is done to it later, for as long as anyone holds the
+    /// object (the service keeps its old blocks meanwhile: a running
+    /// program keeps its file's bytes, and a new start gets the new
+    /// ones). With it the length may be up to PAGED_MAX, a whole program
+    /// in one MAP; without it, or for a smaller file, as before.
+    pub const MAP_PAGED: u64 = 2;
+    /// The least a file must be, past it, to be answered with a paged
+    /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
+    /// smaller file is read whole sooner than its pages are asked for
+    /// one by one.
+    pub const PAGED_MIN: u64 = MAP_MAX;
+    /// The most one MAP_PAGED may ask for: as big as a memory object
+    /// may be.
+    pub const PAGED_MAX: u64 = 4 << 30;
     /// The attributes of the file the path names (J111): small named,
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as
@@ -555,6 +576,41 @@ pub mod protocol {
     pub const SHM_WRITE: u64 = 4;
     /// The largest shared object: 1 GiB.
     pub const SHM_SIZE_MAX: u64 = 1 << 30;
+
+    /// Named AF_UNIX sockets (unix-named-1; docs/journal's
+    /// unix-named-1 says why so). SOCK_BIND makes `name` a socket node
+    /// where the channel may make a file (as CREATE: ReadOnly, NotFound,
+    /// Exists for any name there): its `number` the socket's type
+    /// (SOCK_TYPE_STREAM or SOCK_TYPE_SEQPACKET), its `data` the mode
+    /// (u32 LE) and the binder's pid (u32 LE), and after the answer
+    /// channel one handle: the listener's port, an end of a channel the
+    /// binder keeps the other end of. The service keeps that end, in
+    /// memory only, for as long as the node is there and the listener
+    /// holds its own; nothing else.
+    ///
+    /// SOCK_CONNECT reaches the listener at `name`, if the channel may
+    /// write the node (as opening it to write would need: ReadOnly,
+    /// NotFound): its `number` the type, its `data` the connector's pid
+    /// (u32 LE), and after the answer channel one handle - the
+    /// connector's end of a new channel, sent on to the listener on its
+    /// port (SOCK_CONNECTION). Answered Ok and the listener's pid (u32
+    /// LE); Refused for a node that is no socket or whose listener is
+    /// gone; WrongType for another type; WouldBlock if the port's queue
+    /// is full.
+    ///
+    /// A pid is what the program's own library said: a claim, never
+    /// proof (the kernel does not say who sent a message).
+    pub const SOCK_BIND: u8 = LONG + 53;
+    pub const SOCK_CONNECT: u8 = LONG + 54;
+    /// SOCK_BIND's and SOCK_CONNECT's `number`: C's SOCK_STREAM and
+    /// SOCK_SEQPACKET.
+    pub const SOCK_TYPE_STREAM: u64 = 1;
+    pub const SOCK_TYPE_SEQPACKET: u64 = 5;
+    /// The first byte of what a listener's port brings: a connection -
+    /// then the connector's pid (u32 LE), and its end as the one handle.
+    pub const SOCK_CONNECTION: u8 = b'C';
+    /// SOCK_CONNECTION's length.
+    pub const SOCK_CONNECTION_BYTES: usize = 5;
 
     /// Whether `name` may name a shared object: one name, 1 to 255 bytes,
     /// with no '/' and no NUL in it, and not `.` or `..` - POSIX's
@@ -862,6 +918,8 @@ pub mod protocol {
                 Kind::File => 0o644,
                 Kind::Directory => 0o755,
                 Kind::Symlink => 0o777,
+                // As Linux's bind makes one under the usual umask 022.
+                Kind::Socket => 0o755,
             };
             let links = if matches!(kind, Kind::Directory) { 2 } else { 1 };
             FileMeta { owner: 0, group: 0, mode, changed: 0, accessed: 0, links }
@@ -910,7 +968,7 @@ pub mod protocol {
     /// ends in points to (true), or on the link itself.
     pub fn follows_last(op: u8, number: u64) -> bool {
         match op {
-            REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK => false,
+            REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK | SOCK_BIND => false,
             STAT => number == STAT_FOLLOW,
             // open::NOFOLLOW: the last name is looked at itself (IsLink).
             OPEN => number & open::NOFOLLOW == 0,
@@ -973,6 +1031,10 @@ pub mod protocol {
         Directory = 1,
         /// A symbolic link (J77): an older client takes it for a file.
         Symlink = 2,
+        /// A socket's name (unix-named-1, SOCK_BIND): a node holding
+        /// nothing, which a listening program's port is kept for while
+        /// it listens. An older client takes it for a file.
+        Socket = 3,
     }
 
     impl Kind {
@@ -980,6 +1042,7 @@ pub mod protocol {
             match byte {
                 1 => Kind::Directory,
                 2 => Kind::Symlink,
+                3 => Kind::Socket,
                 _ => Kind::File,
             }
         }
@@ -1091,6 +1154,13 @@ pub mod protocol {
         /// to follow it (open::NOFOLLOW, version 3, k264-3). C's ELOOP,
         /// as open's O_NOFOLLOW says it.
         IsLink = 30,
+        /// Nobody takes connections at that name (unix-named-1): it is
+        /// no socket, or its listener is gone. C's ECONNREFUSED.
+        Refused = 31,
+        /// A socket of another type listens there (unix-named-1): a
+        /// SOCK_STREAM connect to a SOCK_SEQPACKET listener. C's
+        /// EPROTOTYPE.
+        WrongType = 32,
     }
 
     impl Status {
@@ -1126,6 +1196,8 @@ pub mod protocol {
                 28 => Status::NoMedium,
                 29 => Status::Locked,
                 30 => Status::IsLink,
+                31 => Status::Refused,
+                32 => Status::WrongType,
                 _ => Status::BadRequest,
             }
         }
@@ -1163,6 +1235,8 @@ pub mod protocol {
                 Status::NoMedium => "nothing in the drive",
                 Status::Locked => "locked: the disk until someone logs in, or a file until its user does",
                 Status::IsLink => "is a symbolic link, and was not to be followed",
+                Status::Refused => "nobody takes connections there",
+                Status::WrongType => "a socket of another type is there",
             }
         }
     }
@@ -1425,6 +1499,8 @@ pub trait Store {
             (Kind::Directory, _) => Err(Status::IsDirectory),
             // Followed by the client (J77).
             (Kind::Symlink, _) => Err(Status::Link),
+            // A socket's name holds no bytes (unix-named-1).
+            (Kind::Socket, _) => Err(Status::NotSupported),
         }
     }
     /// Makes an empty directory, in a directory that exists.
@@ -1483,6 +1559,22 @@ pub trait Store {
     fn shares_maps(&self) -> bool {
         false
     }
+    /// Holds the file at `path` as it is now, for objects paged from it
+    /// (J29 part 2, MAP_PAGED): `read_held` reads it as it was, whatever
+    /// later writes it, cuts it, removes or replaces it, until
+    /// `release_hold`. Its hold's id, and the file's size. NotPermitted
+    /// where the store cannot keep a file's old bytes (every store but
+    /// TaajFS's): MAP then answers a copy, as before.
+    fn hold_file(&mut self, _path: &str) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Bytes of the file held as `id` (`hold_file`) from `offset` into
+    /// `out`, as it was when held; how many. Past its end: none.
+    fn read_held(&mut self, _id: u64, _offset: u64, _out: &mut [u8]) -> Result<usize, Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Lets the hold `id` go: what only it kept is free.
+    fn release_hold(&mut self, _id: u64) {}
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {
@@ -1492,6 +1584,13 @@ pub trait Store {
     /// has none: BadRequest.
     fn symlink(&mut self, _path: &str, _target: &[u8]) -> Result<(), Status> {
         Err(Status::BadRequest)
+    }
+    /// Makes a socket node at `path` (unix-named-1, SOCK_BIND): a name
+    /// holding nothing, with `mode` its permission bits where the store
+    /// keeps them. Exists if anything is there. A store that has none:
+    /// NotSupported.
+    fn make_socket(&mut self, _path: &str, _mode: u16) -> Result<(), Status> {
+        Err(Status::NotSupported)
     }
     /// What the symbolic link at `path` points to. BadRequest if it is
     /// not one (EINVAL, as readlink says of a file).
@@ -2045,6 +2144,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
                 match store.stat(request.name) {
                     Ok((Kind::Directory, _)) => return Err(Status::IsDirectory),
                     Ok((Kind::Symlink, _)) => return Err(Status::Link),
+                    Ok((Kind::Socket, _)) => return Err(Status::NotSupported),
                     Ok((Kind::File, _)) if keep == 0 => store.truncate(request.name, 0)?,
                     Ok((Kind::File, _)) => {}
                     Err(Status::NotFound) => {
@@ -2057,6 +2157,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
             (protocol::STREAM_IN, offset) => match store.stat(request.name)? {
                 (Kind::Directory, _) => Err(Status::IsDirectory),
                 (Kind::Symlink, _) => Err(Status::Link),
+                (Kind::Socket, _) => Err(Status::NotSupported),
                 (Kind::File, _) => Ok(Stream::In { path, offset }),
             },
             _ => Err(Status::BadRequest),
@@ -2403,6 +2504,7 @@ mod idl_tests {
             WriteWhole = protocol::WRITE_WHOLE, ReadIntoAt = protocol::READ_INTO_AT,
             Snapshot = protocol::SNAPSHOT, Clone = protocol::CLONE, Rollback = protocol::ROLLBACK, UserKey = protocol::USER_KEY,
             ShmOpen = protocol::SHM_OPEN, ShmSize = protocol::SHM_SIZE, ShmUnlink = protocol::SHM_UNLINK,
+            SockBind = protocol::SOCK_BIND, SockConnect = protocol::SOCK_CONNECT,
         );
     }
 

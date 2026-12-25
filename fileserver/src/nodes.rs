@@ -114,6 +114,9 @@ pub struct MapTarget {
     pub cache: bool,
     /// Asked with protocol::MAP_PROGRAM: a program's image.
     pub program: bool,
+    /// Asked with protocol::MAP_PAGED (J29 part 2): a paged object is
+    /// welcome - and the length may be more than MAP_MAX.
+    pub paged: bool,
 }
 
 /// Which node a channel stands for: an index into the table.
@@ -330,6 +333,12 @@ impl Nodes {
     /// length. Where the link is, the answer says in the bytes of the
     /// name the client sent, its parts joined by "/" as `names` gives
     /// them: the client goes on from the target, through its own mounts.
+    /// `link_reply`, for a request served outside `serve` - SOCK_BIND's
+    /// and SOCK_CONNECT's (unix-named-1, `crate::sockets`).
+    pub fn link_answer(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+        self.link_reply(store, id, status, message, reply)
+    }
+
     fn link_reply(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         if !matches!(status, Status::NotFound | Status::NotDirectory | Status::Link) {
             return None;
@@ -520,7 +529,10 @@ impl Nodes {
             Ok((Kind::Symlink, _)) => return Err(Status::Link),
             Ok((Kind::Directory, _)) if flags & open::DIRECTORY == 0 => return Err(Status::IsDirectory),
             Ok((Kind::Directory, _)) if flags & open::TRUNCATE != 0 => return Err(Status::IsDirectory),
-            Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            Ok((Kind::File | Kind::Socket, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
+            // A socket's name is connected to, never opened (unix-named-1;
+            // Linux's open says ENXIO).
+            Ok((Kind::Socket, _)) => return Err(Status::NotSupported),
             Ok((Kind::File, _)) if writes && flags & open::TRUNCATE != 0 => {
                 store.truncate(&path, 0)?;
                 self.last_opened = Opened::Emptied;
@@ -681,10 +693,11 @@ impl Nodes {
         let (Some(length), Some(flags)) = (length, flags) else {
             return Err(Status::BadRequest);
         };
-        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !protocol::MAP_PROGRAM != 0 {
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 || flags & !(protocol::MAP_PROGRAM | protocol::MAP_PAGED) != 0 {
             return Err(Status::BadRequest);
         }
-        if length > protocol::MAP_MAX {
+        let paged = flags & protocol::MAP_PAGED != 0;
+        if length > if paged { protocol::PAGED_MAX } else { protocol::MAP_MAX } {
             return Err(Status::TooBig);
         }
         let (path, _) = self.resolve(id, request.name)?;
@@ -693,12 +706,14 @@ impl Nodes {
             (Kind::Directory, _) => return Err(Status::IsDirectory),
             // Followed by the client, as for OPEN (`link_reply`).
             (Kind::Symlink, _) => return Err(Status::Link),
+            // A socket's name holds no bytes (unix-named-1).
+            (Kind::Socket, _) => return Err(Status::NotSupported),
         };
         let stamp = store.stamp(&path)?;
         let links = store.metadata(&path)?.links;
         let cache = crate::mapcache::cacheable(&path, links);
         let file_bytes = size.saturating_sub(offset).min(length);
-        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0 })
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache, program: flags & protocol::MAP_PROGRAM != 0, paged })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -754,7 +769,7 @@ impl Nodes {
                 let (path, _) = self.resolve(id, request.name)?;
                 match store.stat(&path)?.0 {
                     Kind::Symlink => return Err(Status::Link),
-                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::File | Kind::Socket => return Err(Status::NotDirectory),
                     Kind::Directory => {}
                 }
                 let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
@@ -1271,10 +1286,27 @@ mod tests {
         assert_eq!(flagged(&nodes, &mut store, &protocol::MAP_PROGRAM.to_le_bytes()), Ok(true));
         assert_eq!(flagged(&nodes, &mut store, &0u64.to_le_bytes()), Ok(false));
         assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().program, "8 bytes: no flags");
-        assert_eq!(flagged(&nodes, &mut store, &2u64.to_le_bytes()), bad, "an unknown flag");
+        assert_eq!(flagged(&nodes, &mut store, &4u64.to_le_bytes()), bad, "an unknown flag");
         assert_eq!(flagged(&nodes, &mut store, &(1u64 << 63 | 1).to_le_bytes()), bad, "an unknown flag beside MAP_PROGRAM");
         assert_eq!(flagged(&nodes, &mut store, &[1, 0, 0, 0]), bad, "12 bytes");
         assert_eq!(flagged(&nodes, &mut store, &[0; 16]), bad, "24 bytes");
+        // MAP_PAGED (J29 part 2): said, and the length may be more than
+        // MAP_MAX - up to PAGED_MAX.
+        fn paged(nodes: &Nodes, store: &mut impl Store, length: u64, flags: u64) -> Result<(bool, bool, u64), u8> {
+            let mut data = [0u8; 16];
+            data[..8].copy_from_slice(&length.to_le_bytes());
+            data[8..].copy_from_slice(&flags.to_le_bytes());
+            let mut message = [0u8; MESSAGE_MAX];
+            let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &data }.encode(&mut message).unwrap();
+            let mut reply = [0u8; MESSAGE_MAX];
+            nodes.map_target(store, ROOT, &message[..n], &mut reply).map(|target| (target.paged, target.program, target.key.length)).map_err(|_| reply[0])
+        }
+        let both = protocol::MAP_PROGRAM | protocol::MAP_PAGED;
+        assert_eq!(paged(&nodes, &mut store, 4096, protocol::MAP_PAGED), Ok((true, false, 4096)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX, both), Ok((true, true, protocol::PAGED_MAX)));
+        assert_eq!(paged(&nodes, &mut store, protocol::PAGED_MAX + 1, both), Err(Status::TooBig as u8));
+        assert_eq!(paged(&nodes, &mut store, protocol::MAP_MAX + 1, protocol::MAP_PROGRAM), Err(Status::TooBig as u8), "not paged: MAP_MAX");
+        assert_eq!(paged(&nodes, &mut store, 4096, 0), Ok((false, false, 4096)));
         // Through a symbolic link: the client follows it.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
         assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));

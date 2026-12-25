@@ -49,7 +49,7 @@ use crate::device::{BlockDevice, DeviceError};
 use crate::format::{
     CommitRecord, FEATURE_RECORD, RECORD_MAX, VERSION_RECORD, empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
-    TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
+    TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
     VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
@@ -123,6 +123,9 @@ pub enum Error {
     /// A symbolic link, where only a file will do: the volume does not
     /// follow links (version 8) - whoever resolves paths does.
     IsLink,
+    /// A socket's node (version 25), where only a file will do: it has
+    /// no bytes to read or write.
+    IsSocket,
     /// Sealed with a user's key that is not loaded (K184): the file opens
     /// only while its user is logged in.
     Locked,
@@ -153,6 +156,10 @@ pub enum Error {
     /// tree is written past the old one before the switch, so it is made
     /// at least this many blocks.
     SealGrowth(u32),
+    /// A volume made smaller while a file is held for a program paged
+    /// from it (J29 part 2, `hold_file`): its blocks are in no tree a
+    /// move would follow.
+    Held,
 }
 
 impl fmt::Display for Error {
@@ -173,6 +180,7 @@ impl fmt::Display for Error {
             Error::IntoItself => f.write_str("a directory cannot be moved into itself"),
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
             Error::IsLink => f.write_str("is a symbolic link"),
+            Error::IsSocket => f.write_str("is a socket"),
             Error::Locked => f.write_str("is sealed with a user's key that is not loaded: its user is not logged in"),
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
@@ -185,6 +193,7 @@ impl fmt::Display for Error {
             Error::InClone(why) => write!(f, "not done inside a clone: {why}"),
             Error::SealRoom(most) => write!(f, "an encrypted volume's seal tree moves inside its old end: it is made {most} blocks or fewer"),
             Error::SealGrowth(least) => write!(f, "an encrypted volume's new seal tree is written past its old one: it is grown to {least} blocks or more"),
+            Error::Held => f.write_str("a file is held for a program running from it: the volume is not made smaller until it ends"),
         }
     }
 }
@@ -286,6 +295,16 @@ impl<D: BlockDevice> btree::Nodes for FileNodes<'_, D> {
 }
 
 // ---- what callers see -----------------------------------------------
+
+/// A file held for a program paged from it (J29 part 2, `hold_file`).
+#[derive(Debug, Clone)]
+struct Held {
+    id: u64,
+    file: FileInfo,
+    /// Every block it reached when held: its inode, index blocks (with
+    /// their copies) and data. Sorted.
+    blocks: Vec<u32>,
+}
 
 /// A file as listed in the directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1035,6 +1054,15 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// Files held for programs paged from them (J29 part 2, `hold_file`):
+    /// each its id, the file as it was found, and every block it reached
+    /// then, sorted. A block only they reach stays used (`retained`).
+    holds: Vec<Held>,
+    next_hold: u64,
+    /// The blocks kept used only because a held file reaches them: no
+    /// tree does any more. Free again when the last hold that reaches
+    /// one goes (`release_hold`).
+    retained: BTreeSet<u32>,
     /// The writable clone (snap-2) changes go to, inside `in_clone`: its
     /// entry's name in the snapshots' directory, and its root as it is
     /// now - what `root` reads, and what `commit` puts back in that entry -
@@ -1369,6 +1397,9 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            holds: Vec::new(),
+            next_hold: 1,
+            retained: BTreeSet::new(),
             clone: None,
             scrub_log: None,
             scrub_pending: None,
@@ -1967,7 +1998,32 @@ impl<D: BlockDevice> Volume<D> {
             self.mark_tree(pending)?;
             self.fresh = (0..self.sb.total_blocks).filter(|&n| self.used.get(n as usize) == Some(true) && before.get(n as usize) != Some(true)).collect();
         }
+        // Held files' blocks (J29 part 2): used too, and those no tree
+        // reached are the ones kept for them alone.
+        self.retained.clear();
+        let held: Vec<u32> = self.holds.iter().flat_map(|held| held.blocks.iter().copied()).collect();
+        self.keep_held(held)?;
         Ok(())
+    }
+
+    /// Of `blocks`, those free now that a held file reaches marked used
+    /// again, and noted as kept for the holds alone (`retained`).
+    fn keep_held(&mut self, blocks: impl IntoIterator<Item = u32>) -> Result<()> {
+        if self.holds.is_empty() {
+            return Ok(());
+        }
+        for number in blocks {
+            if self.used.get(number as usize) == Some(false) && self.is_held(number) {
+                self.mark_used(number)?;
+                self.retained.insert(number);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a held file reaches block `number`.
+    fn is_held(&self, number: u32) -> bool {
+        self.holds.iter().any(|held| held.blocks.binary_search(&number).is_ok())
     }
 
     /// The blocks of the free map on the disk - its index and chunks -
@@ -2841,12 +2897,16 @@ impl<D: BlockDevice> Volume<D> {
             log.came.extend_from_slice(&came);
         }
         let fresh = core::mem::take(&mut self.fresh);
+        // What a held file reaches is kept (J29 part 2): looked at once
+        // the map is the trees' again.
+        let held: Vec<u32> = if self.holds.is_empty() { Vec::new() } else { gone.iter().chain(&fresh).copied().collect() };
         for number in gone.into_iter().chain(fresh) {
             self.mark_free(number);
         }
         for number in came {
             self.mark_used(number)?;
         }
+        self.keep_held(held)?;
         #[cfg(test)]
         self.check_against_walk("the free map kept up to date is not the rebuilt one")?;
         Ok(())
@@ -3251,7 +3311,7 @@ impl<D: BlockDevice> Volume<D> {
     fn charge_entry(&mut self, entry: &DirEntry, sign: i64, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>, dirs: &mut Vec<(Ptr, usize)>) -> Result<()> {
         match entry.kind {
             TYPE_DIR => dirs.push(((entry.inode, entry.check), depth)),
-            TYPE_FILE | TYPE_SYMLINK => match self.read_inode((entry.inode, entry.check)) {
+            TYPE_FILE | TYPE_SYMLINK | TYPE_SOCKET => match self.read_inode((entry.inode, entry.check)) {
                 Ok(inode) => {
                     let (owner, blocks) = inode.charge();
                     let use_ = delta.entry(owner).or_default();
@@ -4273,6 +4333,12 @@ impl<D: BlockDevice> Volume<D> {
             self.names.keep_used(&self.used);
             self.used_count = map.count;
             self.fresh.clear();
+            // Held files' blocks (J29 part 2), free on the disk's map but
+            // not to be given out: used here again - those this commit
+            // freed among them.
+            self.retained.clear();
+            let held: Vec<u32> = self.holds.iter().flat_map(|held| held.blocks.iter().copied()).collect();
+            self.keep_held(held)?;
             self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks, groups: map.groups, copies: self.copies });
             self.stale_map.clear();
             #[cfg(test)]
@@ -4357,6 +4423,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         for &number in &came {
             set(&mut used, number, true);
+        }
+        // Blocks kept for held files alone (J29 part 2) are free on the
+        // disk: used only in memory, while the file service runs, so a
+        // machine stopped meanwhile leaves none of them lost.
+        for &number in &self.retained {
+            set(&mut used, number, false);
         }
         // The records (version 22): the committed one's block is free once
         // this commit lands; this commit's is in use until the next does.
@@ -4784,6 +4856,11 @@ impl<D: BlockDevice> Volume<D> {
         self.not_in_clone()?;
         if total == self.sb.total_blocks {
             return Ok(());
+        }
+        // A held file's blocks (J29 part 2) are in no tree a move would
+        // follow: nothing is made smaller while one is held.
+        if total < self.sb.total_blocks && !self.holds.is_empty() {
+            return Err(Error::Held);
         }
         if self.encrypted() && total > self.sb.total_blocks {
             // Its new seal tree is written past the old one first
@@ -5465,8 +5542,8 @@ impl<D: BlockDevice> Volume<D> {
         let missing = || Error::Corrupt(format!("a name for file {number}, which the inode table has not"));
         let table = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR).ok_or_else(missing)?;
         let entry = self.find_in((table.inode, table.check), &table_name(number))?.ok_or_else(missing)?;
-        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK {
-            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file nor a symbolic link")));
+        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK && entry.kind != TYPE_SOCKET {
+            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file, a symbolic link nor a socket")));
         }
         Ok(entry)
     }
@@ -7033,6 +7110,9 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
         }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
         if offset >= file.size {
             return Ok(0);
         }
@@ -7092,7 +7172,10 @@ impl<D: BlockDevice> Volume<D> {
         }
 
         let mut at = 0;
-        let mut run = Vec::new();
+        // A block only partly wanted is read whole into this.
+        let mut run = empty_block();
+        // The checks of a run of whole blocks.
+        let mut checks: Vec<u32> = Vec::new();
         let mut piece = 0;
         let mut decoded: Option<(usize, Vec<u8>)> = None;
         while piece < pieces.len() {
@@ -7139,13 +7222,15 @@ impl<D: BlockDevice> Volume<D> {
             let whole_piece = |p: &(Ptr, usize, usize, Option<(usize, usize)>)| p.1 == 0 && p.2 == BLOCK_SIZE;
             if !whole_piece(&pieces[piece]) {
                 let ((number, check), within, chunk, _) = pieces[piece];
-                if run.is_empty() {
-                    run.resize(BLOCK_SIZE, 0);
-                }
-                self.device.read_blocks(first, &mut run).map_err(|e| sealed_error(first, e))?;
                 // Checked whole, though only a piece is wanted: a block
                 // that is not what was written is not read from at all.
-                verify(number, check, &run)?;
+                // By the device (j115-files-1): a cache that saw these bytes
+                // match this check before answers without summing them.
+                match self.device.read_checked_blocks(first, &mut run[..], &[check]) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(Error::Checksum(number)),
+                    Err(error) => return Err(sealed_error(first, error)),
+                }
                 buffer[at..at + chunk].copy_from_slice(&run[within..within + chunk]);
                 at += chunk;
                 piece += 1;
@@ -7161,12 +7246,17 @@ impl<D: BlockDevice> Volume<D> {
                 end += 1;
             }
             let target = &mut buffer[at..at + (end - piece) * BLOCK_SIZE];
-            let read = self.device.read_blocks(first, target).map_err(|e| sealed_error(first, e)).and_then(|()| {
-                pieces[piece..end]
-                    .iter()
-                    .zip(target.chunks_exact(BLOCK_SIZE))
-                    .try_for_each(|(&((number, check), ..), block)| verify(number, check, block))
-            });
+            // Each block checked against its pointer, by the device
+            // (j115-files-1): a cache sums only bytes it has not seen match
+            // that check, so a file read again from memory is copied,
+            // not summed again (~2 us a block on TheTaaJ).
+            checks.clear();
+            checks.extend(pieces[piece..end].iter().map(|&((_, check), ..)| check));
+            let read = match self.device.read_checked_blocks(first, target, &checks) {
+                Ok(None) => Ok(()),
+                Ok(Some(n)) => Err(Error::Checksum(pieces[piece + n].0 .0)),
+                Err(error) => Err(sealed_error(first, error)),
+            };
             if let Err(error) = read {
                 // What the device put there is not given out: a block
                 // that is not what was written may be another file's
@@ -7223,6 +7313,9 @@ impl<D: BlockDevice> Volume<D> {
         // The volume does not follow a symbolic link: it has no data.
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         let inode = self.read_inode((file.inode, file.check))?;
         let blocks = self.file_blocks(&inode)?;
@@ -7335,6 +7428,38 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// A socket's node at `path` (version 25, unix-named-1): an inode of
+    /// TYPE_SOCKET, no bytes and no blocks, `mode` its permission bits,
+    /// under an entry of that kind, in one commit. The first one raises
+    /// the volume to 25 (in commits of its own first, `raise_version`'s
+    /// way); a volume that never has one stays as it was. A name taken -
+    /// by a socket too - is Exists: `bind` gives EADDRINUSE.
+    pub fn make_socket(&mut self, path: &str, mode: u16) -> Result<()> {
+        let (dirs, name) = split_leaf(path)?;
+        if self.find(&dirs, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_sockets()?;
+        self.allow_name(name)?;
+        self.change(|v| {
+            let time = v.time_now();
+            let meta = Meta { changed: time, ..Meta::new(mode & 0o7777) };
+            let inode = Inode::new8(0, TYPE_SOCKET, 0, 0, Vec::new(), meta, v.next_stamp(), time);
+            let inode = v.write_meta(&inode.to_block())?;
+            let entry = DirEntry::new(name, inode.0, 0, TYPE_SOCKET).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// The volume made one that may hold sockets' nodes (version 25): of
+    /// version 8 first (checked pointers, the free map on the disk - what
+    /// the records of version 22 need, which 25 has too), then 25.
+    pub fn allow_sockets(&mut self) -> Result<()> {
+        self.allow_checksums()?;
+        self.raise_version(VERSION_SOCKETS)
+    }
+
     /// What the symbolic link at `path` points to, as it was given.
     pub fn read_link(&mut self, path: &str) -> Result<Vec<u8>> {
         let (dirs, name) = split_leaf(path)?;
@@ -7361,6 +7486,9 @@ impl<D: BlockDevice> Volume<D> {
         // The volume does not follow a symbolic link: it has no data.
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
@@ -7496,6 +7624,11 @@ impl<D: BlockDevice> Volume<D> {
         if existing.is_some_and(|entry| entry.kind == TYPE_SYMLINK) {
             return Err(Error::IsLink);
         }
+        // Nor a socket's node (version 25): open(O_CREAT | O_TRUNC) of
+        // one is ENXIO on Linux, not a file in its place.
+        if existing.is_some_and(|entry| entry.kind == TYPE_SOCKET) {
+            return Err(Error::IsSocket);
+        }
         // A file replaced keeps its owner, group and mode (version 8), as
         // a file opened to be written from the start does.
         let old = match existing {
@@ -7579,6 +7712,9 @@ impl<D: BlockDevice> Volume<D> {
         // The volume does not follow a symbolic link: it has no data.
         if file.kind == TYPE_SYMLINK {
             return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
         }
         let count = length.div_ceil(BLOCK_SIZE as u64) as usize;
         if count > self.direct_slots() {
@@ -7678,6 +7814,78 @@ impl<D: BlockDevice> Volume<D> {
             }
             v.commit(root)
         }))
+    }
+
+    // ---- held files (J29 part 2) ------------------------------------------
+
+    /// Holds the file `path` names as it is now, for a program paged from
+    /// it (the file service's pager): read it with `read_held`, whatever
+    /// happens to the file meanwhile - written, cut, removed, replaced by
+    /// a rename, rolled back. Its blocks stay used for as long as it is
+    /// held, even once no tree reaches them, and are free again at
+    /// `release_hold`. Nothing is written: a hold is in memory only, and
+    /// costs a look at the file's inode and index blocks. Its id.
+    ///
+    /// Blocks kept for a hold alone are on the disk's free map as used
+    /// until the next commit after it goes; should the machine stop
+    /// before, they stay so until the next walk of the free map (a
+    /// snapshot taken or deleted, a check's repair) - space, never data.
+    pub fn hold_file(&mut self, path: &str) -> Result<u64> {
+        let file = self.lookup(path)?;
+        if file.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        if file.kind == TYPE_SYMLINK {
+            return Err(Error::IsLink);
+        }
+        if file.kind == TYPE_SOCKET {
+            return Err(Error::IsSocket);
+        }
+        let mut blocks = Vec::new();
+        self.push_meta(&mut blocks, file.inode);
+        let inode = self.read_inode((file.inode, file.check))?;
+        let (index, data) = self.file_layout(&inode)?;
+        for block in index.into_iter().filter(|&b| b != 0) {
+            self.push_meta(&mut blocks, block);
+        }
+        blocks.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
+        blocks.sort_unstable();
+        blocks.dedup();
+        let id = self.next_hold;
+        self.next_hold += 1;
+        self.holds.push(Held { id, file, blocks });
+        Ok(id)
+    }
+
+    /// Reads the file held as `id` as it was when it was held (as
+    /// `read_at`, but no access time is kept). NotFound for no such hold.
+    pub fn read_held(&mut self, id: u64, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let file = self.holds.iter().find(|held| held.id == id).map(|held| held.file.clone()).ok_or(Error::NotFound)?;
+        self.read_file(&file, offset, buffer)
+    }
+
+    /// The size of the file held as `id`, as it was when it was held.
+    pub fn held_size(&self, id: u64) -> Option<u64> {
+        self.holds.iter().find(|held| held.id == id).map(|held| held.file.size)
+    }
+
+    /// Lets the hold `id` go: the blocks kept for it alone are free (on
+    /// the disk at the next commit). Nothing if there is no such hold.
+    pub fn release_hold(&mut self, id: u64) {
+        let Some(at) = self.holds.iter().position(|held| held.id == id) else { return };
+        let held = self.holds.swap_remove(at);
+        for number in held.blocks {
+            if self.retained.contains(&number) && !self.is_held(number) {
+                self.retained.remove(&number);
+                self.mark_free(number);
+            }
+        }
+    }
+
+    /// How many files are held, and how many blocks are kept for them
+    /// alone.
+    pub fn holds(&self) -> (usize, usize) {
+        (self.holds.len(), self.retained.len())
     }
 
     // ---- snapshots (J114) ----------------------------------------------
@@ -8269,7 +8477,7 @@ impl<D: BlockDevice> Volume<D> {
                 // known, or summed when its entry is written. Where blocks
                 // get copies, written again for its own (its attribute
                 // block with it).
-                TYPE_SYMLINK if self.copies => {
+                TYPE_SYMLINK | TYPE_SOCKET if self.copies => {
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     let attributes = match inode.attributes {
                         pointer if pointer.0 != 0 => {
@@ -11442,6 +11650,89 @@ mod tests {
         assert_eq!(v.free_blocks(), free, "every block back (the map's own count the same)");
     }
 
+    // ---- sockets' nodes (version 25, unix-named-1) ---------------------
+
+    #[test]
+    fn a_socket_is_a_node_of_its_own_kind_and_raises_the_volume_only_when_made() {
+        let mut v = mapped();
+        v.make_directory("run").unwrap();
+        v.put("run/file", b"bytes").unwrap();
+        let before = v.superblock().version;
+        assert!(before < VERSION_SOCKETS, "a volume with no socket stays as it was");
+        v.make_socket("run/s", 0o751).unwrap();
+        assert_eq!(v.superblock().version, VERSION_SOCKETS, "the first one raises it");
+        v.make_socket("t", 0o600).unwrap();
+        let mut v = remount(v);
+        let node = v.lookup("run/s").unwrap();
+        assert_eq!((node.kind, node.size), (TYPE_SOCKET, 0));
+        let meta = v.metadata("run/s").unwrap();
+        assert_eq!((meta.kind, meta.size, meta.mode, meta.links), (TYPE_SOCKET, 0, 0o751, 1));
+        assert!(v.list().unwrap().iter().any(|f| f.name == "t" && f.kind == TYPE_SOCKET));
+        // A name taken, by a file or a socket: Exists (bind: EADDRINUSE).
+        assert!(matches!(v.make_socket("run/s", 0o700), Err(Error::Exists)));
+        assert!(matches!(v.make_socket("run/file", 0o700), Err(Error::Exists)));
+        assert!(matches!(v.make_socket("nowhere/s", 0o700), Err(Error::NotFound)));
+        // No bytes: not read, written, cut or replaced by a file.
+        assert!(matches!(v.read_at(&node, 0, &mut [0u8; 4]), Err(Error::IsSocket)));
+        assert!(matches!(v.write_at("run/s", 0, b"x"), Err(Error::IsSocket)));
+        assert!(matches!(v.put("run/s", b"x"), Err(Error::IsSocket)));
+        assert!(matches!(v.truncate("run/s", 0), Err(Error::IsSocket)));
+        assert!(matches!(v.touch("run/s"), Err(Error::IsSocket)));
+        assert!(matches!(v.lookup("run/s/under"), Err(Error::NotDirectory)));
+        // Metadata, a rename, a second name and removal work on the node.
+        v.set_mode("run/s", 0o700).unwrap();
+        v.set_owner("run/s", 5, 6).unwrap();
+        v.rename("run/s", "moved").unwrap();
+        v.link("moved", "run/again").unwrap();
+        let mut v = clean(v);
+        let meta = v.metadata("moved").unwrap();
+        assert_eq!((meta.kind, meta.mode, meta.owner, meta.group, meta.links), (TYPE_SOCKET, 0o700, 5, 6, 2));
+        assert_eq!(v.lookup("run/again").unwrap().kind, TYPE_SOCKET);
+        v.put("over", b"a file").unwrap();
+        v.rename("over", "t").unwrap();
+        assert_eq!(read(&mut v, "t"), b"a file", "a file renamed onto a socket replaces it, as on Linux");
+        for path in ["moved", "run/again", "t"] {
+            v.delete(path).unwrap();
+        }
+        let mut v = clean(v);
+        assert_eq!(v.superblock().version, VERSION_SOCKETS, "raised for good");
+        assert_eq!(read(&mut v, "run/file"), b"bytes");
+        // The raise wrote the free map again, the second name the inode
+        // table: what is left is those, never a socket's block.
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert!(report.problems.is_empty() && report.in_use > 0, "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_socket_node_with_bytes_is_damage_a_check_finds() {
+        let mut v = mapped();
+        v.make_socket("s", 0o700).unwrap();
+        v.make_socket("fine", 0o700).unwrap();
+        // Forged as a bad writer would leave it: a socket's inode saying
+        // 5 bytes, its entry agreeing.
+        let (dirs, name) = split_leaf("s").unwrap();
+        v.change(|v| {
+            let inode = Inode::new8(5, TYPE_SOCKET, 0, 0, Vec::new(), Meta::new(0o700), v.next_stamp(), 1);
+            let inode = v.write_meta(&inode.to_block())?;
+            let entry = DirEntry::new(name, inode.0, 5, TYPE_SOCKET).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+        .unwrap();
+        let report = crate::check::check(&mut v.into_device()).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("a socket of 5 bytes"), "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_socket_counts_against_its_owners_quota_as_an_empty_file() {
+        let mut v = mapped();
+        v.make_socket("s", 0o700).unwrap();
+        let entry = v.lookup("s").unwrap();
+        let inode = v.read_inode((entry.inode, entry.check)).unwrap();
+        assert_eq!(inode.charge(), (0, 1), "its inode alone");
+    }
+
     #[test]
     fn symbolic_links_in_a_hashed_directory() {
         let mut v = checked();
@@ -11455,6 +11746,36 @@ mod tests {
             assert_eq!(v.read_link(&format!("h/l{n}")).unwrap(), format!("target-{n}").as_bytes());
         }
         assert_eq!(v.list_in("h").unwrap().len(), 400);
+    }
+
+    // ---- a file's data from the cache, not summed again (j115-files-1) -------
+
+    #[test]
+    fn a_file_read_again_from_the_cache_is_not_summed_and_damage_is_still_found() {
+        let mut v = checked();
+        // Three whole blocks (one run) and a piece of a fourth (read
+        // whole into a block of its own).
+        let data = pattern(3 * BLOCK_SIZE + 100, 7);
+        v.put("f", &data).unwrap();
+        let blocks = inode_of(&mut v, "f").blocks;
+        let mut v = Volume::mount(crate::cache::Cache::with_data_share(v.into_device(), 64, 32)).unwrap();
+        let file = v.lookup("f").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        let saved = v.device().sums_saved();
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        // The inode and all four blocks of data: nothing summed again.
+        assert_eq!(v.device().sums_saved(), saved + 5);
+        // Damage on the device, under the cache: still the bytes kept...
+        for &number in &blocks[1..] {
+            v.device_mut().device_mut().blocks[number as usize][100] ^= 0x40;
+        }
+        assert_eq!(v.read_all(&file).unwrap(), data);
+        // ...and once let go, summed again from the device, and refused:
+        // a block of the run, and the last block, read alone.
+        v.device_mut().forget_cached();
+        says_checksum(v.read_all(&file), blocks[1]);
+        let mut piece = [0u8; 50];
+        assert!(matches!(v.read_at(&file, (3 * BLOCK_SIZE) as u64, &mut piece), Err(Error::Checksum(n)) if n == blocks[3]));
     }
 
     // ---- damaged files can go -----------------------------------------
@@ -16823,5 +17144,144 @@ mod tests {
             assert_ne!(sb.map_check, 0, "a superblock of version {} with its free map unchecked", sb.version);
             assert_eq!(Some(sb.map_check), *index, "its check is its index's, as written before it");
         }
+    }
+
+    // ---- held files (J29 part 2) ------------------------------------------
+
+    /// Fills the volume with files until it is full, then removes them:
+    /// every free block written over once.
+    fn churn(v: &mut Volume<MemDevice>, seed: u8) {
+        let mut made = 0;
+        while v.put(&format!("churn{made}"), &pattern(4 * BLOCK_SIZE, seed)).is_ok() {
+            made += 1;
+        }
+        assert!(made > 0, "the volume full already");
+        for n in 0..made {
+            v.delete(&format!("churn{n}")).unwrap();
+        }
+    }
+
+    fn held(v: &mut Volume<MemDevice>, id: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        assert_eq!(v.read_held(id, 0, &mut out).unwrap(), len);
+        out
+    }
+
+    #[test]
+    fn a_held_file_reads_as_it_was_whatever_happens_to_it() {
+        for make in [fresh_big as fn() -> Volume<MemDevice>, mapped, checked] {
+            let mut v = make();
+            let len = 40 * BLOCK_SIZE + 123;
+            v.put("prog", &pattern(len, 1)).unwrap();
+            let id = v.hold_file("prog").unwrap();
+            assert_eq!(v.held_size(id), Some(len as u64));
+            // Written over: the hold still reads the old bytes, the file
+            // the new, though every free block was written since.
+            v.write_at("prog", 0, &pattern(len, 2)).unwrap();
+            churn(&mut v, 3);
+            assert_eq!(held(&mut v, id, len), pattern(len, 1));
+            assert_eq!(read(&mut v, "prog"), pattern(len, 2));
+            assert!(v.holds().1 > 40, "the old blocks kept for the hold alone: {:?}", v.holds());
+            // Cut, removed, replaced by a rename: the same.
+            v.truncate("prog", 10).unwrap();
+            v.delete("prog").unwrap();
+            v.put("new", &pattern(len, 4)).unwrap();
+            v.rename("new", "prog").unwrap();
+            churn(&mut v, 5);
+            assert_eq!(held(&mut v, id, len), pattern(len, 1));
+            // A second hold of the new file, and the first let go: its
+            // blocks are free again, and given out; the second's are not.
+            let second = v.hold_file("prog").unwrap();
+            let free = v.free_blocks();
+            v.release_hold(id);
+            assert!(v.free_blocks() > free + 40, "the first hold's blocks free again");
+            assert!(v.read_held(id, 0, &mut [0; 1]).is_err(), "no such hold");
+            v.write_at("prog", 0, &pattern(len, 6)).unwrap();
+            churn(&mut v, 7);
+            assert_eq!(held(&mut v, second, len), pattern(len, 4));
+            v.release_hold(second);
+            assert_eq!(v.holds(), (0, 0));
+            churn(&mut v, 8);
+            assert_eq!(read(&mut v, "prog"), pattern(len, 6));
+            let mut device = v.into_device();
+            assert!(crate::check::check(&mut device).unwrap().is_clean());
+        }
+    }
+
+    #[test]
+    fn a_hold_made_in_a_group_keeps_what_the_group_had_written() {
+        for make in [fresh_big as fn() -> Volume<MemDevice>, checked] {
+            let mut v = make();
+            let len = 9 * BLOCK_SIZE;
+            v.put("p", &pattern(len, 1)).unwrap();
+            // Held while changes are held, not committed: the version
+            // held is the group's - blocks never committed - and the next
+            // change in the group replaces them.
+            v.hold();
+            v.write_at("p", 0, &pattern(len, 2)).unwrap();
+            let id = v.hold_file("p").unwrap();
+            v.write_at("p", 0, &pattern(len, 3)).unwrap();
+            v.commit_held().unwrap();
+            churn(&mut v, 4);
+            assert_eq!(held(&mut v, id, len), pattern(len, 2));
+            assert_eq!(read(&mut v, "p"), pattern(len, 3));
+            v.release_hold(id);
+            churn(&mut v, 5);
+            let mut device = v.into_device();
+            assert!(crate::check::check(&mut device).unwrap().is_clean());
+        }
+    }
+
+    #[test]
+    fn blocks_kept_for_a_hold_are_free_on_the_disk() {
+        let mut v = checked();
+        let len = 20 * BLOCK_SIZE;
+        v.put("prog", &pattern(len, 1)).unwrap();
+        let id = v.hold_file("prog").unwrap();
+        v.write_at("prog", 0, &pattern(len, 2)).unwrap();
+        v.put("other", b"a commit after the one that freed them").unwrap();
+        let kept = v.holds().1 as u32;
+        assert!(kept >= 20);
+        let free = v.free_blocks();
+        // The machine stops with the hold still there: nothing of it is
+        // on the disk - its blocks are free, and the volume is clean.
+        let mut device = v.into_device();
+        assert!(crate::check::check(&mut device).unwrap().is_clean());
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(v.free_blocks(), free + kept);
+        assert_eq!(v.holds(), (0, 0));
+        assert!(v.read_held(id, 0, &mut [0; 1]).is_err());
+        assert_eq!(read(&mut v, "prog"), pattern(len, 2));
+    }
+
+    #[test]
+    fn two_holds_of_one_version_keep_it_until_both_go() {
+        let mut v = checked();
+        let len = 12 * BLOCK_SIZE;
+        v.put("prog", &pattern(len, 1)).unwrap();
+        let (one, two) = (v.hold_file("prog").unwrap(), v.hold_file("prog").unwrap());
+        v.write_at("prog", 0, &pattern(len, 2)).unwrap();
+        churn(&mut v, 3);
+        // The first let go: the blocks the second reaches stay kept.
+        v.release_hold(one);
+        assert!(v.holds().1 >= 12, "the second hold's blocks let go with the first: {:?}", v.holds());
+        churn(&mut v, 4);
+        assert_eq!(held(&mut v, two, len), pattern(len, 1));
+        v.release_hold(two);
+        assert_eq!(v.holds(), (0, 0));
+        let mut device = v.into_device();
+        assert!(crate::check::check(&mut device).unwrap().is_clean());
+    }
+
+    #[test]
+    fn nothing_is_made_smaller_while_a_file_is_held() {
+        let mut v = checked();
+        v.put("prog", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+        let total = v.superblock().total_blocks;
+        let id = v.hold_file("prog").unwrap();
+        assert!(matches!(v.resize(total - 64), Err(Error::Held)));
+        v.release_hold(id);
+        v.resize(total - 64).unwrap();
+        assert!(v.hold_file("").is_err(), "the root is no file");
     }
 }

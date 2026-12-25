@@ -73,7 +73,7 @@ fn show(files: &Files, path: &str, headed: bool, long: bool, colour: bool) -> bo
     match files.stat(path) {
         // (stat follows links: one still a link leads nowhere, and is
         // shown as the name it is.)
-        Ok((Kind::File | Kind::Symlink, size)) => {
+        Ok((Kind::File | Kind::Symlink | Kind::Socket, size)) => {
             if long {
                 println!("{size:>8}  {}  {path}", when(files, path));
             } else {
@@ -102,6 +102,8 @@ fn show(files: &Files, path: &str, headed: bool, long: bool, colour: bool) -> bo
             let target = files.read_link(&full).unwrap_or_else(|_| String::from("?"));
             println!("    link  {} -> {target}", paint(name, "36"));
         }
+        // A socket's name (unix-named-1): magenta, as GNU ls colours one.
+        Kind::Socket => println!("  socket  {}", paint(name, "35")),
         Kind::File => {
             if long {
                 let full = if path == "." { String::from(name) } else { format!("{path}/{name}") };

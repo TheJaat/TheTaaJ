@@ -27,6 +27,8 @@
 #include <spawn.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -4593,25 +4595,31 @@ static void socket_pairs(void)
     close(pair[0]);
     close(pair[1]);
 
-    /* socket(AF_UNIX): made, but never named - no names in the file
-     * system for sockets here. */
+    /* socket(AF_UNIX): made, unnamed until bound or connected (named
+     * ones: named_sockets). */
     int unnamed = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     check(unnamed >= 0 && (fcntl(unnamed, F_GETFD) & FD_CLOEXEC), "socket AF_UNIX: made");
-    struct sockaddr_storage path;
-    memset(&path, 0, sizeof path);
-    path.ss_family = AF_UNIX;
-    memcpy((char *)&path + sizeof(sa_family_t), "clib.sock", 10);
-    errno = 0;
-    check(bind(unnamed, (struct sockaddr *)&path, sizeof path) == -1 && errno == EOPNOTSUPP, "socket AF_UNIX: bind to a name: EOPNOTSUPP");
-    errno = 0;
-    check(connect(unnamed, (struct sockaddr *)&path, sizeof path) == -1 && errno == EOPNOTSUPP, "socket AF_UNIX: connect to a name: EOPNOTSUPP");
     name_length = sizeof name;
     check(getsockname(unnamed, (struct sockaddr *)&name, &name_length) == 0 && name.ss_family == AF_UNIX, "socket AF_UNIX: unnamed");
     errno = 0;
     check(send(unnamed, "x", 1, MSG_NOSIGNAL) == -1 && errno == ENOTCONN, "socket AF_UNIX: send: ENOTCONN");
     close(unnamed);
+    /* SOCK_SEQPACKET pairs (unix-named-1): records, each read whole or
+     * cut short, never joined. */
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0, "socketpair AF_UNIX SOCK_SEQPACKET");
+    type = 0;
+    type_length = sizeof type;
+    check(getsockopt(pair[0], SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_SEQPACKET, "socketpair SOCK_SEQPACKET: SO_TYPE says so");
+    check(write(pair[0], "one", 3) == 3 && write(pair[0], "second", 6) == 6, "socketpair SOCK_SEQPACKET: two records written");
+    check(read(pair[1], got, sizeof got) == 3 && memcmp(got, "one", 3) == 0, "socketpair SOCK_SEQPACKET: the first read alone");
+    check(read(pair[1], got, 3) == 3 && memcmp(got, "sec", 3) == 0, "socketpair SOCK_SEQPACKET: the second cut to the room");
+    check(write(pair[0], "x", 1) == 1 && read(pair[1], got, sizeof got) == 1 && got[0] == 'x', "socketpair SOCK_SEQPACKET: the cut record's rest dropped");
+    static char too_big[16384];
     errno = 0;
-    check(socket(AF_UNIX, SOCK_SEQPACKET, 0) == -1 && errno == EPROTONOSUPPORT, "socket AF_UNIX SOCK_SEQPACKET: EPROTONOSUPPORT");
+    check(write(pair[0], too_big, sizeof too_big) == -1 && errno == EMSGSIZE, "socketpair SOCK_SEQPACKET: a record past 16383 bytes: EMSGSIZE");
+    close(pair[0]);
+    check(read(pair[1], got, sizeof got) == 0, "socketpair SOCK_SEQPACKET: the other end closed: the end");
+    close(pair[1]);
     errno = 0;
     check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == -1 && errno == EPROTONOSUPPORT, "socketpair AF_UNIX SOCK_DGRAM: EPROTONOSUPPORT here");
     errno = 0;
@@ -5158,6 +5166,13 @@ static void pipes_nonblocking(void)
     int full_errno = errno;
     check(put == -1 && full_errno == EAGAIN && fills >= 1 && fills < 1000,
           "writes into an O_NONBLOCK pipe until it is full: then EAGAIN, not a wait");
+    /* What is left of its 64 KiB, less than PIPE_BUF, takes smaller
+     * writes (pipe-capacity-1: a pipe's room is in bytes); then even one
+     * byte is EAGAIN. */
+    int tail = 0;
+    while (tail < piece && write(ends[1], bytes, 1) == 1)
+        tail++;
+    check(fills * piece + tail == 65536, "the full pipe holds 64 KiB, as Linux's");
     errno = 0;
     check(write(ends[1], bytes, 1) == -1 && errno == EAGAIN, "a full pipe: even one byte is EAGAIN");
     struct pollfd out = {ends[1], POLLOUT, 0};
@@ -5185,20 +5200,18 @@ static void pipes_nonblocking(void)
     check(woke && waited_ms < 4000 && (intptr_t)drained == piece,
           "poll for POLLOUT on a full pipe: woken when another thread reads, not at its timeout");
 
-    /* What is left read back - the fills, less the one read, plus the
-     * partial write's, less the drainer's - then EAGAIN; the writer
-     * gone, the end. (FIONBIO above made the read end wait again.) */
+    /* What is left read back - the fills and the tail, less the one
+     * read, plus the partial write's, less the drainer's - then EAGAIN;
+     * the writer gone, the end. (FIONBIO above made the read end wait
+     * again.) */
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
-    int drained_all = 1;
-    for (int i = 0; i < fills - 1; i++) {
-        ssize_t got = read(ends[0], back, (size_t)piece);
-        if (got <= 0)
-            drained_all = 0;
-        if (got <= 0)
-            break;
-    }
-    errno = 0;
-    check(drained_all && read(ends[0], &one, 1) == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    long left = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, (size_t)piece)) > 0)
+        left += got;
+    check(left == fills * piece + tail - piece && got == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    if (left != fills * piece + tail - piece)
+        printf("clib: %ld bytes left in the pipe, not %ld\n", left, fills * piece + tail - piece);
     close(ends[1]);
     check(read(ends[0], &one, 1) == 0, "the write end closed: an O_NONBLOCK read says the end (0), not EAGAIN");
     close(ends[0]);
@@ -5217,6 +5230,143 @@ static void pipes_nonblocking(void)
     close(ends[1]);
     errno = 0;
     check(pipe2(ends, 0x40000000) == -1 && errno == EINVAL, "pipe2 with a flag it does not know: EINVAL");
+    alarm(0);
+}
+
+/* pipe-capacity-1: a pipe holds 64 KiB, as Linux's does, however small
+ * the writes (it held 32 messages: 32 writes of a byte filled it, and
+ * CPython's test_io.test_reentrant_write_* waited); and two writers'
+ * writes of up to PIPE_BUF bytes never mix. */
+static int capacity_alarms;
+static int capacity_ends[2];
+static size_t capacity_piece;
+
+static void capacity_alarm(int signal)
+{
+    (void)signal;
+    capacity_alarms++;
+}
+
+/* Writes 'A'+n runs of capacity_piece bytes, `rounds` times. */
+static void *capacity_writer(void *letter)
+{
+    static char runs[2][65536];
+    int n = (int)(intptr_t)letter;
+    memset(runs[n], 'A' + n, capacity_piece);
+    for (int i = 0; i < 40; i++)
+        if (write(capacity_ends[1], runs[n], capacity_piece) != (ssize_t)capacity_piece)
+            return (void *)1;
+    return NULL;
+}
+
+/* Two threads write runs of `piece` bytes into one pipe while this one
+ * reads: every run read back whole, one writer's. */
+static int capacity_two_writers(size_t piece)
+{
+    static char got[2 * 40 * 16384];
+    capacity_piece = piece;
+    if (pipe(capacity_ends) != 0)
+        return 0;
+    pthread_t writers[2];
+    pthread_create(&writers[0], NULL, capacity_writer, (void *)(intptr_t)0);
+    pthread_create(&writers[1], NULL, capacity_writer, (void *)(intptr_t)1);
+    size_t total = 2 * 40 * piece, have = 0;
+    while (have < total) {
+        /* Odd sizes: a run may come in pieces, but never mixed. */
+        ssize_t n = read(capacity_ends[0], got + have, have % 3 ? 777 : total - have);
+        if (n <= 0)
+            break;
+        have += (size_t)n;
+    }
+    void *a = NULL, *b = NULL;
+    pthread_join(writers[0], &a);
+    pthread_join(writers[1], &b);
+    close(capacity_ends[0]);
+    close(capacity_ends[1]);
+    int whole = have == total && a == NULL && b == NULL;
+    int runs[2] = {0, 0};
+    for (size_t at = 0; whole && at < total; at += piece) {
+        char first = got[at];
+        if (first != 'A' && first != 'B')
+            whole = 0;
+        for (size_t i = 1; whole && i < piece; i++)
+            if (got[at + i] != first)
+                whole = 0;
+        if (whole)
+            runs[first - 'A']++;
+    }
+    if (!whole || runs[0] != 40 || runs[1] != 40)
+        printf("clib: two writers of %zu bytes: %zu of %zu read, runs %d and %d\n", piece, have, total, runs[0], runs[1]);
+    return whole && runs[0] == 40 && runs[1] == 40;
+}
+
+static void pipe_capacity(void)
+{
+    static char back[65536];
+    alarm(60); /* a write that waits after all ends clib, saying so */
+    int ends[2];
+
+    /* 65536 writes of a byte, none waiting; the next one would. */
+    check(pipe2(ends, O_NONBLOCK) == 0, "a pipe for the capacity checks");
+    int written = 0;
+    for (int i = 0; i < 65536; i++) {
+        char byte = (char)i;
+        if (write(ends[1], &byte, 1) != 1)
+            break;
+        written++;
+    }
+    check(written == 65536, "a pipe holds 65536 bytes written one at a time (Linux's 64 KiB)");
+    if (written != 65536)
+        printf("clib: %d one-byte writes went into a pipe\n", written);
+    errno = 0;
+    char one = 'x';
+    check(write(ends[1], &one, 1) == -1 && errno == EAGAIN, "the 65537th byte: EAGAIN with O_NONBLOCK");
+    struct pollfd out = {ends[1], POLLOUT, 0};
+    check(poll(&out, 1, 0) == 0, "poll: the full pipe is not writable");
+    int in_order = 1, read_back = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, sizeof back)) > 0) {
+        for (ssize_t i = 0; i < got; i++)
+            if (back[i] != (char)(read_back + i))
+                in_order = 0;
+        read_back += (int)got;
+    }
+    check(read_back == 65536 && in_order && got == -1 && errno == EAGAIN, "all 65536 read back, in order, then EAGAIN");
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: the emptied pipe is writable");
+    close(ends[0]);
+    close(ends[1]);
+
+    /* The same on a blocking pipe: 65536 writes of a byte, none waits;
+     * the 65537th waits - until a handler without SA_RESTART ends it. */
+    check(pipe(ends) == 0, "a blocking pipe");
+    written = 0;
+    for (int i = 0; i < 65536; i++)
+        if (write(ends[1], "b", 1) == 1)
+            written++;
+    check(written == 65536, "65536 blocking writes of a byte: none waits");
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = capacity_alarm;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, &old);
+    capacity_alarms = 0;
+    alarm(1);
+    errno = 0;
+    ssize_t late = write(ends[1], "c", 1);
+    int late_errno = errno;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(late == -1 && late_errno == EINTR && capacity_alarms == 1, "the 65537th waits (a handler without SA_RESTART ends it: EINTR)");
+    check(read(ends[0], back, sizeof back) > 0 && write(ends[1], "c", 1) == 1, "a read makes room again");
+    long pipe_buf = fpathconf(ends[1], _PC_PIPE_BUF);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* PIPE_BUF's rule: writes of up to PIPE_BUF bytes from two writers
+     * are never mixed - small ones (joined in the kernel) and PIPE_BUF's. */
+    check(capacity_two_writers(100), "two writers of 100 bytes at a time: every run whole");
+    check(capacity_two_writers(4096), "two writers of 4096 bytes at a time: every run whole");
+    check(pipe_buf > 0 && pipe_buf <= 16384 && capacity_two_writers((size_t)pipe_buf), "two writers of PIPE_BUF bytes at a time: every run whole");
     alarm(0);
 }
 
@@ -6583,6 +6733,251 @@ static void placement(void)
         printf("library: this program's code is where it was linked (main at %#lx)\n", (unsigned long)at);
 }
 
+/* ---- named AF_UNIX sockets (unix-named-1) ---- */
+
+/* A struct sockaddr_un for `path`; its length as the calls want it. */
+static socklen_t unix_address(struct sockaddr_un *address, const char *path)
+{
+    memset(address, 0, sizeof *address);
+    address->sun_family = AF_UNIX;
+    strncpy(address->sun_path, path, sizeof address->sun_path - 1);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+}
+
+/* A listener at `path` in another program (unix-listener): it says "r"
+ * on standard output once it listens, takes one connection, sends back
+ * what it reads, and ends - its port going with it. */
+static int unix_listener_child(const char *path)
+{
+    struct sockaddr_un address;
+    socklen_t length = unix_address(&address, path);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, length) != 0 || listen(listener, 4) != 0)
+        return 2;
+    if (write(1, "r", 1) != 1)
+        return 3;
+    int connection = accept(listener, NULL, NULL);
+    if (connection < 0)
+        return 4;
+    char got[32];
+    ssize_t n = read(connection, got, sizeof got);
+    if (n <= 0 || write(connection, got, (size_t)n) != n)
+        return 5;
+    return 0;
+}
+
+/* A client of `type` connected to `path`, or -1 with errno. */
+static int unix_connect(const char *path, int type)
+{
+    struct sockaddr_un address;
+    socklen_t length = unix_address(&address, path);
+    int client = socket(AF_UNIX, type, 0);
+    if (client < 0)
+        return -1;
+    if (connect(client, (struct sockaddr *)&address, length) != 0) {
+        int saved = errno;
+        close(client);
+        errno = saved;
+        return -1;
+    }
+    return client;
+}
+
+/* bind, listen, connect and accept on a path: two clients, echo both
+ * ways, the names each end says, the node's kind, poll, the refusals
+ * Linux makes (EADDRINUSE, ECONNREFUSED - also once its listener's
+ * program has ended - ENOENT, EPROTOTYPE, EACCES), unlink and rename of
+ * the node, SOCK_SEQPACKET, SO_PEERCRED. */
+static void named_sockets(void)
+{
+    const char *path = "/tmp/clib-named.sock";
+    struct sockaddr_un address, other;
+    socklen_t length = unix_address(&address, path);
+    char got[64];
+    unlink(path);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0, "named socket: bind to a path in /tmp");
+    struct stat status;
+    check(lstat(path, &status) == 0 && S_ISSOCK(status.st_mode), "named socket: its node says S_IFSOCK");
+    socklen_t name_length = sizeof other;
+    check(getsockname(listener, (struct sockaddr *)&other, &name_length) == 0 && other.sun_family == AF_UNIX && strcmp(other.sun_path, path) == 0
+              && name_length == length,
+          "named socket: getsockname says the path");
+    int second = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&address, length) == -1 && errno == EADDRINUSE, "named socket: the path bound again: EADDRINUSE");
+    errno = 0;
+    check(bind(listener, (struct sockaddr *)&address, length) == -1 && errno == EINVAL, "named socket: a socket bound twice: EINVAL");
+    check(listen(listener, 8) == 0, "named socket: listen");
+    struct pollfd wanted = {listener, POLLIN, 0};
+    check(poll(&wanted, 1, 0) == 0, "named socket: poll: nobody waiting yet");
+    check(fcntl(listener, F_SETFL, O_NONBLOCK) == 0, "named socket: the listener non-blocking");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "named socket: accept with nobody waiting: EAGAIN");
+
+    int one = unix_connect(path, SOCK_STREAM);
+    check(one >= 0, "named socket: a client connects");
+    wanted.revents = 0;
+    check(poll(&wanted, 1, 1000) == 1 && (wanted.revents & POLLIN), "named socket: poll: a connection waits");
+    int two = unix_connect(path, SOCK_STREAM);
+    check(two >= 0, "named socket: a second client connects");
+    struct sockaddr_un from;
+    socklen_t from_length = sizeof from;
+    memset(&from, 0xff, sizeof from);
+    int first = accept(listener, (struct sockaddr *)&from, &from_length);
+    check(first >= 0 && from_length == sizeof(sa_family_t) && from.sun_family == AF_UNIX, "named socket: accepted, from an unnamed client");
+    int next = accept(listener, NULL, NULL);
+    check(next >= 0, "named socket: the second accepted");
+    check(write(one, "hello", 5) == 5 && read(first, got, sizeof got) == 5 && memcmp(got, "hello", 5) == 0,
+          "named socket: the first client's bytes reach the first connection");
+    check(write(two, "other", 5) == 5 && read(next, got, sizeof got) == 5 && memcmp(got, "other", 5) == 0,
+          "named socket: the second's the second, kept apart");
+    check(write(first, "back", 4) == 4 && read(one, got, sizeof got) == 4 && memcmp(got, "back", 4) == 0, "named socket: and back to the first");
+    name_length = sizeof other;
+    check(getpeername(one, (struct sockaddr *)&other, &name_length) == 0 && strcmp(other.sun_path, path) == 0, "named socket: getpeername of a client: the path");
+    name_length = sizeof other;
+    check(getsockname(one, (struct sockaddr *)&other, &name_length) == 0 && name_length == sizeof(sa_family_t), "named socket: getsockname of a client: unnamed");
+    name_length = sizeof other;
+    check(getsockname(first, (struct sockaddr *)&other, &name_length) == 0 && strcmp(other.sun_path, path) == 0,
+          "named socket: getsockname of an accepted one: its listener's path");
+    struct ucred credentials = {0, 1, 1};
+    socklen_t credentials_length = sizeof credentials;
+    check(getsockopt(first, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_length) == 0 && credentials.pid == getpid()
+              && credentials.uid == getuid() && credentials.gid == getgid(),
+          "named socket: SO_PEERCRED: the peer's pid, uid and gid");
+    int type = 0;
+    socklen_t type_length = sizeof type;
+    check(getsockopt(first, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM, "named socket: SO_TYPE SOCK_STREAM");
+    /* More than a message's worth one way: a stream. */
+    static char bulk[40000];
+    for (size_t i = 0; i < sizeof bulk; i++)
+        bulk[i] = (char)(i * 13);
+    check(write(two, bulk, sizeof bulk) == (ssize_t)sizeof bulk, "named socket: 40000 bytes written");
+    static char bulk_got[40000];
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof bulk_got && (n = read(next, bulk_got + have, sizeof bulk_got - have)) > 0)
+        have += (size_t)n;
+    check(have == sizeof bulk && memcmp(bulk, bulk_got, sizeof bulk) == 0, "named socket: and read, in order");
+    close(two);
+    check(read(next, got, sizeof got) == 0, "named socket: a client closed: the end");
+    close(next);
+
+    /* The refusals. */
+    int file = open("/tmp/clib-named.file", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(file);
+    errno = 0;
+    check(unix_connect("/tmp/clib-named.file", SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: connect to a file: ECONNREFUSED");
+    unlink("/tmp/clib-named.file");
+    errno = 0;
+    check(unix_connect("/tmp/clib-named.none", SOCK_STREAM) == -1 && errno == ENOENT, "named socket: connect to nothing: ENOENT");
+    errno = 0;
+    check(unix_connect(path, SOCK_SEQPACKET) == -1 && errno == EPROTOTYPE, "named socket: SOCK_SEQPACKET to a stream listener: EPROTOTYPE");
+    check(open(path, O_RDONLY) == -1, "named socket: its node is not opened as a file");
+    struct sockaddr_un system;
+    socklen_t system_length = unix_address(&system, "/system/clib-named.sock");
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&system, system_length) == -1 && errno == EACCES, "named socket: bind where the program may not write: EACCES");
+    struct sockaddr_un abstract;
+    memset(&abstract, 0, sizeof abstract);
+    abstract.sun_family = AF_UNIX;
+    memcpy(abstract.sun_path, "\0abstract", 9);
+    errno = 0;
+    check(bind(second, (struct sockaddr *)&abstract, offsetof(struct sockaddr_un, sun_path) + 9) == -1 && errno == EOPNOTSUPP,
+          "named socket: an abstract name: EOPNOTSUPP here");
+    errno = 0;
+    check(listen(second, 1) == -1 && errno == EINVAL, "named socket: listen unbound: EINVAL here (no autobind)");
+    close(second);
+    int datagram = socket(AF_UNIX, SOCK_DGRAM, 0);
+    errno = 0;
+    check(bind(datagram, (struct sockaddr *)&address, length) == -1 && errno == EOPNOTSUPP, "named socket: SOCK_DGRAM names: EOPNOTSUPP here");
+    close(datagram);
+
+    /* A rename: the listener's port follows its node. */
+    const char *moved = "/tmp/clib-named.moved";
+    unlink(moved);
+    check(rename(path, moved) == 0, "named socket: its node renamed");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ENOENT, "named socket: the old name: ENOENT");
+    int three = unix_connect(moved, SOCK_STREAM);
+    int third = accept(listener, NULL, NULL);
+    check(three >= 0 && third >= 0, "named socket: the new name reaches the listener");
+    close(three);
+    close(third);
+    /* unlink: the name gone; the listener keeps what it has. */
+    check(unlink(moved) == 0 && lstat(moved, &status) == -1 && errno == ENOENT, "named socket: unlink takes the node away");
+    errno = 0;
+    check(unix_connect(moved, SOCK_STREAM) == -1 && errno == ENOENT, "named socket: connect after unlink: ENOENT");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "named socket: its listener takes no more");
+    check(write(one, "still", 5) == 5 && read(first, got, sizeof got) == 5 && memcmp(got, "still", 5) == 0,
+          "named socket: a connection outlives its listener's name");
+    close(one);
+    close(first);
+    close(listener);
+
+    /* A listener closed while its node stays: ECONNREFUSED; the node
+     * stays until unlinked, and binding it is EADDRINUSE, as Linux. */
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, (struct sockaddr *)&address, length) == 0 && listen(listener, 1) == 0, "named socket: a listener again");
+    close(listener);
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: its listener closed: ECONNREFUSED");
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    check(bind(listener, (struct sockaddr *)&address, length) == -1 && errno == EADDRINUSE, "named socket: the stale node bound: EADDRINUSE");
+    check(unlink(path) == 0 && bind(listener, (struct sockaddr *)&address, length) == 0, "named socket: unlinked, then bound");
+    close(listener);
+    unlink(path);
+
+    /* SOCK_SEQPACKET by name: records. */
+    int records = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    check(records >= 0 && bind(records, (struct sockaddr *)&address, length) == 0 && listen(records, 1) == 0, "named socket: a SOCK_SEQPACKET listener");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == EPROTOTYPE, "named socket: SOCK_STREAM to it: EPROTOTYPE");
+    int record_client = unix_connect(path, SOCK_SEQPACKET);
+    int record_server = accept(records, NULL, NULL);
+    check(record_client >= 0 && record_server >= 0, "named socket: SOCK_SEQPACKET connected and accepted");
+    check(write(record_client, "ab", 2) == 2 && write(record_client, "cde", 3) == 3 && read(record_server, got, sizeof got) == 2
+              && read(record_server, got, sizeof got) == 3 && memcmp(got, "cde", 3) == 0,
+          "named socket: SOCK_SEQPACKET keeps its records");
+    close(record_client);
+    close(record_server);
+    close(records);
+    unlink(path);
+
+    /* A listener in another program, which ends: ECONNREFUSED after. */
+    char self[PATH_MAX];
+    ssize_t named = readlink("/proc/self/exe", self, sizeof self - 1);
+    int ends[2];
+    check(named > 0 && pipe(ends) == 0, "named socket: a pipe for the listener's program");
+    if (named <= 0)
+        return;
+    self[named] = '\0';
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    char *argv[] = {self, "unix-listener", (char *)path, NULL};
+    pid_t child = -1;
+    int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    check(error == 0 && read(ends[0], got, 1) == 1 && got[0] == 'r', "named socket: a listener in another program");
+    close(ends[0]);
+    int client = unix_connect(path, SOCK_STREAM);
+    check(client >= 0 && write(client, "echo", 4) == 4 && read(client, got, sizeof got) == 4 && memcmp(got, "echo", 4) == 0,
+          "named socket: its echo, across programs");
+    if (client >= 0)
+        close(client);
+    int child_status = -1;
+    check(child > 0 && waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0,
+          "named socket: the listener's program ends");
+    errno = 0;
+    check(unix_connect(path, SOCK_STREAM) == -1 && errno == ECONNREFUSED, "named socket: its program ended: ECONNREFUSED");
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && strcmp(argv[1], "job-child") == 0)
@@ -6591,6 +6986,8 @@ int main(int argc, char **argv)
         return shm_child(argv[2]);
     if (argc > 2 && strcmp(argv[1], "sem-child") == 0)
         return sem_child(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "unix-listener") == 0)
+        return unix_listener_child(argv[2]);
     if (argc > 1 && strcmp(argv[1], "stdio-child") == 0)
         return stdio_child();
     if (argc > 1 && strcmp(argv[1], "exit") == 0)
@@ -6618,6 +7015,7 @@ int main(int argc, char **argv)
      * library asks (its journal's mutants). */
     if (argc > 1 && strcmp(argv[1], "pairs") == 0) {
         socket_pairs();
+        named_sockets();
         printf("clib pairs: %d checks, %d failed\n", checks, failures);
         return failures != 0;
     }
@@ -6668,10 +7066,12 @@ int main(int argc, char **argv)
     spawn_standard_files();
     for_cmake();
     socket_pairs();
+    named_sockets();
     for_cargo();
     locks();
     thread_masks();
     pipes_nonblocking();
+    pipe_capacity();
     sigwait_checks();
     named_semaphores();
     named_semaphores_between();

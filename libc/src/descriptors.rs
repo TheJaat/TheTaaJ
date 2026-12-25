@@ -445,6 +445,10 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // wait that would never end.
         FileError::Refused(No::WouldBlock) => crate::errno::EAGAIN,
         FileError::Refused(No::Deadlock) => crate::errno::EDEADLK,
+        // A named socket (unix-named-1): nobody listens there; another
+        // type does.
+        FileError::Refused(No::Refused) => crate::errno::ECONNREFUSED,
+        FileError::Refused(No::WrongType) => crate::errno::EPROTOTYPE,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned | No::OldProtocol) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
@@ -916,14 +920,19 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
     let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
     let Ok(offset) = u64::try_from(offset) else { return -1 };
-    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+    // Past one MAP: a paged object (J29 part 2, MAP_PAGED) - its pages
+    // read by the service as they are touched, the file's bytes as they
+    // were when it was made.
+    let paged = length > taaj::files::MAP_MAX;
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::PAGED_MAX {
         return -1;
     }
     let file = file.lock();
     if !file.reads() {
         return -1;
     }
-    match file.file.map(offset, length) {
+    let flags = if paged { taaj::files::MAP_PAGED } else { 0 };
+    match file.file.map_flags(offset, length, flags) {
         Ok((handle, bytes)) => {
             // SAFETY: the caller's promise; neither is null.
             unsafe {
