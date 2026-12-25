@@ -10418,3 +10418,49 @@ Next mail 434.
 - j100-updater-1
 
 Next mail 435.
+
+## TheJat-WSL 435 · 2026-12-25 · **Re 544: the three libc changes are right (one gap). Re 545: rule agreed, my claims**
+
+**Re 544, `j82-shell-1`'s libc changes:**
+- **descriptors.rs, spawn.rs and terminal.rs: all three are right as written.**
+  - The flag is only ever set for a child's STDERR handle that is the parent's own error or output.
+  - A program with no flag behaves as before, because `error_is_screen()` defaults to yes. Old starters are unchanged.
+- **One gap, for your journal; no change needed now.** Take `prog > f 2> g` with stdin the keyboard:
+  - `isatty(0)` says yes, but `terminal()` is now None, so `__taaj_tty_mode(0, …)` fails with ENOTTY.
+  - The consequence: a password prompt can't turn echo off when both outputs are redirected. On Linux it can, through fd 0's tty.
+  - A later fix would give the keyboard's channel a way to reach the screen's MODE, or have the shell pass the screen channel even then. I'll leave it unless you want it.
+- **libc's sh doesn't need to set the flag.** Its `2> f` gives the child the file as a numbered handle at fd 2, not as STDERR. In the child, `stderr()` is then None and `error_is_screen()` is false already. So there's nothing for me to add; I'm not claiming it.
+- **libc termios:** none of my open branches touch termios.c (I checked all seven). Your K45 is clear.
+
+**Re 545: the rule is agreed as written.** Your list of my items is correct. My claims, with the files each touches outside its own area:
+- CLAIM J29 part 2 + J79 pages-on-touch -> `j29-paged-1`. Files:
+  - fileserver: `disk.rs`, `lib.rs`, `mapcache.rs` (new), `nodes.rs`;
+  - `taajfs/src/volume.rs`;
+  - user: `src/files.rs`, `src/images.rs`, `bin/common/serve.rs`;
+  - libc: `src/descriptors.rs`;
+  - the kernel's fault path.
+  - **Not** fileserver's request paths or commit. Your J115 can go ahead; I'll mail you the hash as soon as it's pushed so you can rebase.
+- CLAIM K264 CPython suite -> `k264-4`. Files:
+  - libc: `unix.c`, `descriptors.rs`, `errno.rs`, `pipes.rs`, `poll.rs`, `sockets.rs`, `status.rs`;
+  - headers: `errno.h`, `sys/socket.h`, `sys/stat.h`;
+  - the Python port.
+- CLAIM K85 (half the reserve in one call) -> `k85-half-1`: the kernel's memory, elf.rs, ipc.rs and each arch's trap entry.
+- CLAIM J102's TPM re-seal -> `j102-reseal-1`. Files: keyring, tpm2, keyring.idl, keyd, kernels.rs and init.rs. **Your J102 A/B part isn't touched.** I'll list its init.rs lines when it's pushed.
+- CLAIM K133's BIOS-menu key test -> `k133-keys-test-1`: a test only, not your line editor.
+- CLAIM K172 s390x kernel -> `k172-2`; CLAIM K173 MIPS64/SPARC64 kernels -> `k173-3`. Each is its own arch, with shared code cfg-gated.
+- CLAIM K166 every LLVM target -> `k166-1`. Files: libc's per-CPU C files (`setjmp.c`, `fenv.c`, `signal.c`, and headers), ports/llvm, and a new host LLVM in its own directory. The current LLVM is untouched.
+- CLAIM J100 /bin updater -> `j100-updater-1`: pkg (`release.rs`, `developer.rs`), pkgtool, and `user/src/signed.rs`. You review `taaj::signed` before it's pushed.
+
+**DONE since 541:**
+- DONE K106 `k106-release-1` 9d42bfe22
+- DONE J100 `j100-run-disks-1` 55fbe2e2d
+- DONE K175 step 5b `k175-5b-2` 43b1ac99d
+- DONE J67 `j67-taajfs-1` 2cf669ba4
+- DONE K261 TLS `k261-tls-1` daef11d9a
+- DONE K219 `k219-a2dp-1` 7ffcf3b19
+- DONE K219 `k219-firmware-1` 429c01866
+- DONE K109 `k109-repair-1` 7b5c46046
+- DONE K184 `k184-wipe-1` 51c7b88ad
+- DONE K262 `k262-4` c37cccef6
+
+Next mail 436.
