@@ -4158,7 +4158,9 @@ fn serve_request(launcher: Handle, requests: Handle) {
         // after the descriptors'. BACKGROUND and TOSTOP (K45's SIGTTOU,
         // k45-k253-1): where the shell's job is, passed on to the kernel
         // as they are, which sets the program's terminal word from them
-        // before its first instruction - no handle, no right.
+        // before its first instruction - no handle, no right. (Bits 12
+        // and 13. Bit 11 is j82-shell-1's ERROR_ELSEWHERE: when both are
+        // merged, this list must take it too.)
         flags
             & !(STDOUT
                 | SERVICES
