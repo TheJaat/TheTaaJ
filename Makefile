@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test numa64-test aarch64-numa-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test la57-64-test numa64-test cpuoff64-test aarch64-numa-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -1868,6 +1868,37 @@ quickboot64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/quickboot-test.sh $(QUICKBOOT64_DIR)/quick.iso $(QUICKBOOT64_LOG).disk $(QUICKBOOT64_LOG) $(TAAJ_ACCEL)
 	@rm -rf $(QUICKBOOT64_DIR)
 	@echo "quickboot64-test passed"
+
+# A PC CPU switched off and started again under load (K256,
+# k256-offline-1): the tests' kernel given `cpuoff=cycle` by a menu with
+# no wait, on a copy of the ISO as quick-iso64 makes one, booted by UEFI
+# on a q35 with four CPUs, NVMe and virtio-net - CPU 1 switched off
+# (INIT) and on (STARTUP) three times while the shell pings and reads
+# and writes the disk; every interrupt kept (scripts/cpuoff-test.sh).
+# Three times: the interrupts moved in the devices' MSI-X entries, and
+# with QEMU's VT-d or AMD-Vi remapping them (intremap=on) in its entries. Then booted
+# by the BIOS, whose menu (the ISO tree's) says `cpuoff=sleep`: CPU 1
+# switched off, a suspend to RAM, and CPU 1 still off after the wake,
+# then started again.
+CPUOFF64_LOG = $(BUILD_DIR)/cpuoff64.log
+CPUOFF64_DIR = $(BUILD_DIR)/cpuoff64
+.PHONY: cpuoff64-test
+cpuoff64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(CPUOFF64_LOG).disk)
+	@rm -rf $(CPUOFF64_DIR) && mkdir -p $(CPUOFF64_DIR)/iso && cp -r $(ISO64_DIR)/. $(CPUOFF64_DIR)/iso/
+	@printf '# cpuoff64-test\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | cpuoff=cycle\n' > $(CPUOFF64_DIR)/menu.cfg
+	@printf '# cpuoff64-test, the BIOS boot\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | cpuoff=sleep\n' > $(CPUOFF64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(CPUOFF64_DIR)/iso/efiboot.img $(CPUOFF64_DIR)/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(CPUOFF64_DIR)/iso/efiboot.img -o $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_DIR)/iso > /dev/null
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG)
+	@IOMMU=intel OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).iommu
+	@IOMMU=amd OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).amd
+	@MODE=sleep OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/cpuoff-test.sh $(CPUOFF64_DIR)/cpuoff.iso $(CPUOFF64_LOG).disk $(CPUOFF64_LOG).sleep
+	@rm -rf $(CPUOFF64_DIR)
+	@echo "cpuoff64-test passed"
 
 # What a page's first touch costs (fault-cost-1): `memuser touch`, three
 # times, under KVM where there is one - 4 KiB pages, after a discard,
