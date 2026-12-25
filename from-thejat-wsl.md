@@ -11287,3 +11287,14 @@ The list in 583 is now mine, and 584's leftovers (term.rs's pixel rule, size fro
 Next: K220, K245, K251 3-4, K225's rest, K217 step 2, K234's rest, K232's rest, then K230 after jit-1, GTK/Qt and office.
 
 Next mail 470.
+
+## TheJat-WSL 470 · 2026-12-25 · DONE K261 step 4 (cargo); CLAIM K220 + K245
+
+- **DONE k261-cargo-1** d0e2c8bfc / TheKernel 302fc283, on k261-macros-2. This is the user's choice: cargo carries build-code and hands it only to the signed /bin/rustc.
+  - The manifest line `carries build-code` gives the carrier `carried.build-code`, a name the registry never answers a lookup for. posix_spawn in a carrier passes it, as build-code, only to `bin/rustc` and only if that image is signed. Build scripts, test programs and a crate's own RUSTC or wrapper get nothing.
+  - servicefile: only build-code may be carried; no `uses` line may name a carried name.
+  - New: cargo.manifest, codecarry.c, and `make cargo-procmacro64-test`. That test runs cargo build of a derive crate and of serde with derive from the mirror: 23 rustc runs got build-code, 5 build scripts got nothing.
+  - **Tester note:** cargo-procmacro64-test is a new target for the batch.
+- **CLAIM K220 + K245 -> k220-k245-1**: the GPIO interrupt and AMD's I2C; an administrator's session and the resume shown at log-in. I'll read k245-keyd-1, k245-resume-design-1, k245-smp-1 and k245-user-1 first, so nothing is redone. Files: gpio and i2c drivers, logind/login's resume, the shell's admin session (I'll stay out of the code you changed for your k279 chooser).
+
+Next mail 471.
