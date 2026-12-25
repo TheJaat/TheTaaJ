@@ -43,11 +43,14 @@
 //!   1  pings from init (abi::PING)
 //!   2  to init, the sticks' names (send only): `usb::disks::Publication`
 //!   3  the boot disk's identity (a page, read only): `usb::disks::BootDisk`
-//!   4  the channel to the second USB controller's usb (K76), as 0 is:
-//!      closed at its other end where there is none
-//!   5  the disk's requests, which may write (receive only) - when a
-//!      stick is the system's disk
-//!   6  the disk's requests that only read (receive only) - likewise
+//!   4  the channels to the other USB controllers' usb (K76), as 0 is:
+//!      one per place after the first, up to controllers::MOST (K76
+//!      step 2: as many as the device table drives - `each usb 2` in
+//!      usbstorage.service); closed at their other end where there is
+//!      no controller
+//!   4 + MOST - 1  the disk's requests, which may write (receive only) -
+//!      when a stick is the system's disk
+//!   4 + MOST  the disk's requests that only read (receive only) - likewise
 
 #![no_std]
 #![no_main]
@@ -889,8 +892,12 @@ fn main() -> i64 {
         let mut text = [0u8; 36];
         println!("[usbstorage] the system's volume: TaajFS volume {}", volume_text(id, &mut text));
     }
-    let second = taaj::startup_handle(4);
-    let mut disk_channels = [taaj::startup_handle(5), taaj::startup_handle(6)];
+    // The other controllers' channels from handle 4 (K76 step 2), then
+    // the disk's two after the most there can be.
+    const OTHERS_AT: u64 = 4;
+    const DISK_AT: u64 = OTHERS_AT + controllers::MOST as u64 - 1;
+    let others: [Option<Handle>; controllers::MOST - 1] = core::array::from_fn(|n| taaj::startup_handle(OTHERS_AT + n as u64));
+    let mut disk_channels = [taaj::startup_handle(DISK_AT), taaj::startup_handle(DISK_AT + 1)];
 
     let mut out = [0u8; MESSAGE_MAX];
     // A number of this life's own: the Welcome that answers it ends
@@ -901,10 +908,10 @@ fn main() -> i64 {
         println!("[usbstorage] usb is not there");
         return 2;
     }
-    // The second controller's (K76): init closed the other end where
+    // The other controllers' (K76): init closed the other end where
     // there is none.
-    let second = second.filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
-    let links = [Some(link), second];
+    let links: [Option<Handle>; controllers::MOST] =
+        core::array::from_fn(|number| if number == 0 { Some(link) } else { others[number - 1].filter(|&link| taaj::send(link, &out[..n], &[]).is_ok()) });
     let buses = core::array::from_fn(|number| Bus {
         number,
         link: links[number],

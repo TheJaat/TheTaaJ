@@ -25,8 +25,10 @@
 //!   0  the channel to usb (send and receive)
 //!   1  pings from init (abi::PING)
 //!   2  the kernel's log ring (read only)
-//!   3  the channel to the second USB controller's usb (K76), as 0 is:
-//!      closed at its other end where there is none
+//!   3  the channels to the other USB controllers' usb (K76), as 0 is:
+//!      one per place after the first, up to controllers::MOST (K76
+//!      step 2: as many as the device table drives, `each usb 2` in
+//!      usbserial.service); closed at their other end where there is none
 
 #![no_std]
 #![no_main]
@@ -184,10 +186,17 @@ fn main() -> i64 {
         println!("[usbserial] usb is not there");
         return 2;
     }
-    // The second controller's, where there is one: init closed the other
-    // end where there is none.
-    let second = taaj::startup_handle(3).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
-    let mut driver = Driver { links: [Some(link), second], adapters: [const { None }; ADAPTERS], seq: 0 };
+    // The other controllers', where there are (K76; from handle 3, one
+    // per place after the first - K76 step 2): init closed the other end
+    // where there is none.
+    let links: [Option<Handle>; controllers::MOST] = core::array::from_fn(|number| {
+        if number == 0 {
+            Some(link)
+        } else {
+            taaj::startup_handle(2 + number as u64).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok())
+        }
+    });
+    let mut driver = Driver { links, adapters: [const { None }; ADAPTERS], seq: 0 };
     let mut welcomed = [false; controllers::MOST];
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];

@@ -22,6 +22,19 @@ mod manifests {
     pub const FILES: &[(&str, &str)] = MANIFESTS;
 }
 
+/// How many devices of `kind` the device table drives (devices/drivers.table's
+/// `kind` line, which init's build reads): the places a file of places has.
+fn table_most(kind: &str) -> usize {
+    let table = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../devices/drivers.table")).expect("devices/drivers.table");
+    table
+        .lines()
+        .find_map(|line| match line.split('#').next().unwrap_or("").split_whitespace().collect::<Vec<_>>()[..] {
+            ["kind", name, most] if name == kind => most.parse().ok(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("drivers.table has no kind {kind}"))
+}
+
 /// The names of `directory`'s files ending in `.suffix`, without it, in
 /// byte order (as the build script listed them).
 fn names(directory: &str, suffix: &str) -> Vec<String> {
@@ -60,9 +73,14 @@ fn every_manifest_is_listed() {
 
 #[test]
 fn init_reads_every_service_file() {
-    for (name, text) in services::FILES {
-        if let Err(error) = servicefile::service(name, text) {
-            panic!("user/services/{name}.service, line {}: {}", error.line, error.what);
+    // A file of places (K76 step 2) as init reads it for each place the
+    // device table has: every one must be read.
+    for (file, text) in services::FILES {
+        let places = servicefile::places(file, text, table_most).unwrap_or_else(|error| panic!("user/services/{file}.service, line {}: {}", error.line, error.what));
+        for (name, text) in places {
+            if let Err(error) = servicefile::service(&name, &text) {
+                panic!("user/services/{file}.service as {name}, line {}: {}", error.line, error.what);
+            }
         }
     }
     assert!(!services::CONF.is_empty(), "user/services/init.conf is empty");
@@ -93,7 +111,8 @@ fn what_must_not_swap_says_so() {
     ];
     for name in services {
         let (_, text) = services::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.service"));
-        let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        let text = servicefile::expand(text, 1, table_most).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        let service = servicefile::service(name, &text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
         assert!(!service.swap, "{name}.service must say `swap no` (K292)");
     }
     for name in ["keyring", "mkvol", "ssh", "tfscrypt"] {

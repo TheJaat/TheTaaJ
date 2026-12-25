@@ -1766,7 +1766,7 @@ Without an answer the address stays: a cable put back into the same network shou
 
 Rust note: comparing tuples `(prefix, rank) > (p, r)` compares the first elements, and only if they are equal the second: exactly "longest first, then rank". `consider` is a closure that *mutably borrows* `best`; Rust allows that because nothing else touches `best` while `consider` is alive.
 
-ARP and the packets held while it asks are kept per interface (the same address on two networks is two machines), and a packet leaves from the address of the card it leaves by. init drives a second card (`card2.service`, registered as `nic.2`).
+ARP and the packets held while it asks are kept per interface (the same address on two networks is two machines), and a packet leaves from the address of the card it leaves by. init drives a second card (card.service's second place, `card2`, registered as `nic.2`: card.service is a file of places, one service per card the device table drives - K76 step 2).
 
 **A card that comes and goes (net-usb-1).** A USB network adapter (`usbnet`, MaK-WSL's, registered as `nic.usb`) can be plugged in at any time, pulled out, and replaced by another. Its driver answers INFO only once an adapter is there, so the network service never waits for it: it asks, binds the answer's channel into its port, and goes on; the answer, when it comes, is read like a frame. What an answer means is decided by a little state machine in the `net` crate, tested on the host:
 

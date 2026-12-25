@@ -38,19 +38,28 @@
 #         mmio KIND                   a virtio device in memory (AArch64's,
 #                                     from the device tree) of this virtio
 #                                     kind, interface version 1 or 2
+#         dt COMPATIBLE               a device-tree node (AArch64's and
+#                                     RISC-V's boards) whose compatible
+#                                     list names this, "vendor,device" -
+#                                     the node's most particular name a
+#                                     row has wins (K76 step 2). Not
+#                                     virtio,mmio: those by `mmio KIND`.
 #
 # The first row that matches wins, so the more particular rows come first.
 # A device no row matches gets no driver, and init gives its handles back.
 
-# How many of each kind. Each is also bounded by init's places for that
-# kind until the manager's next step (the journal of k76-devmgr-1): disks
-# by the system's and devices::TARGETS installer's names, cards by net's
-# two networks (K57), USB controllers by usb::class::controllers::MOST
-# (the class drivers' slot numbers), screens by one virtio GPU and one
+# How many of each kind. USB controllers and cards have a place each in
+# init, made from these lines (K76 step 2): a service and channels per
+# place (usb.service and card.service are files of places), so raising
+# one is this line alone - up to what the programs have room for: USB
+# controllers usb::class::controllers::MOST (the class drivers' slot
+# numbers and channels, 4), cards net's two networks (K57). The others
+# are bounded by init's places still: disks by the system's and
+# devices::TARGETS installer's names, screens by one virtio GPU and one
 # standard VGA (K217), inputs by hid's four (all virtio inputs in one).
 kind disk 4
 kind card 2
-kind usb 2
+kind usb 4
 kind gpu 2
 kind input 4
 kind audio 1

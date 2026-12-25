@@ -49,6 +49,37 @@ pub mod route_answer;
 /// The table's reader and its rules (K76, k76-devmgr-1).
 pub mod table;
 
+/// A service file's grant lines as init hands them over, for the tests
+/// that pin where a program reads a handle (K76 step 2): a file of places
+/// (`instances KIND`) as its place `place` (from 1) - `$n` that place's
+/// suffix - and an `each KIND FROM LINE` line once per place from FROM to
+/// the table's count, as servicefile::expand does.
+#[cfg(test)]
+pub(crate) fn grant_lines(program: &str, place: usize) -> alloc::vec::Vec<alloc::string::String> {
+    extern crate std;
+    use alloc::string::{String, ToString};
+    let path = std::format!("{}/../user/services/{program}.service", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let suffix = |n: usize| if n <= 1 { String::new() } else { n.to_string() };
+    let placed = text.lines().any(|line| line.trim().starts_with("instances "));
+    let mut grants = alloc::vec::Vec::new();
+    for line in text.lines().map(|line| line.split('#').next().unwrap_or("").trim()) {
+        let words: alloc::vec::Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["each", kind, from, "grant", ..] => {
+                let kind = Kind::named(kind).expect("a kind");
+                for n in from.parse::<usize>().expect("FROM")..=kind.most() {
+                    grants.push(words[3..].join(" ").replace("$n", &suffix(n)));
+                }
+            }
+            ["grant", ..] if placed => grants.push(line.replace("$n", &suffix(place))),
+            ["grant", ..] => grants.push(line.to_string()),
+            _ => {}
+        }
+    }
+    grants
+}
+
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
 /// the card, display to the inputs).
@@ -92,6 +123,11 @@ impl Kind {
     /// which one `hid` drives together.
     pub const fn most(self) -> usize {
         TABLE.most(self)
+    }
+
+    /// The kind of this name (the table's), if there is one.
+    pub const fn named(name: &str) -> Option<Kind> {
+        table::kind_named(name)
     }
 
     /// Its name in the table's `kind` and `driver` lines.
@@ -140,6 +176,10 @@ pub enum Match {
     PciList(table::List),
     /// `mmio`: a virtio device in memory of this kind, version 1 or 2.
     Mmio(u32),
+    /// `dt`: a device-tree node (AArch64's and RISC-V's boards) whose
+    /// `compatible` list names this, as "vendor,device" (K76 step 2).
+    /// Not virtio's own "virtio,mmio": those are matched by their kind.
+    Dt(&'static str),
 }
 
 /// One row: a driver and what it takes.
@@ -266,7 +306,7 @@ impl Match {
             Match::PciList(table::List::IntelCard) => e1000::model(pci.vendor, pci.device).is_some(),
             Match::PciList(table::List::IntelI219) => e1000::pch::i219(pci.vendor, pci.device).is_some(),
             Match::PciList(table::List::LpssI2c) => pci.vendor == hid::designware::lpss::VENDOR && hid::designware::lpss::IDS.contains(&pci.device),
-            Match::Mmio(_) => false,
+            Match::Mmio(_) | Match::Dt(_) => false,
         }
     }
 
@@ -284,6 +324,24 @@ pub fn for_pci(pci: &Pci) -> Option<&'static Driver> {
 /// `version` of the interface, if there is one.
 pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
     DRIVERS.iter().find(|driver| driver.matches.mmio(kind, version))
+}
+
+/// The driver for a device-tree node whose `compatible` property is
+/// `compatible` - its strings each ended by a NUL, the most particular
+/// first, as the tree holds them (K76 step 2). The node's first string a
+/// row names wins, whatever the rows' order: "brcm,bcm2711-xhci" then
+/// "generic-xhci" is the board's own driver if there is a row for it,
+/// else the generic one - Linux's order too. None for a node no row
+/// names, and for virtio's ("virtio,mmio": `for_mmio`, by its kind).
+pub fn for_dt(compatible: &[u8]) -> Option<&'static Driver> {
+    dt_in(DRIVERS, compatible)
+}
+
+/// `for_dt` among `rows` (a test's table too).
+pub fn dt_in<'a>(rows: &'a [Driver], compatible: &[u8]) -> Option<&'a Driver> {
+    compatible
+        .split(|&byte| byte == 0)
+        .find_map(|name| rows.iter().find(|driver| matches!(driver.matches, Match::Dt(row) if row.as_bytes() == name)))
 }
 
 /// The USB sticks' buffer (K78): DMA memory of the xHCI controller's,
@@ -625,8 +683,9 @@ mod tests {
         assert_eq!(taken.take(Kind::Card), None);
         // One of each of the rest.
         assert_eq!((taken.take(Kind::Audio), taken.take(Kind::Audio)), (Some(0), None));
-        // Two USB controllers (K76).
-        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(0), Some(1), None));
+        // Four USB controllers (K76 step 2; two until then).
+        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(0), Some(1), Some(2)));
+        assert_eq!((taken.take(Kind::Usb), taken.take(Kind::Usb)), (Some(3), None));
         // Two screens: a virtio GPU and a standard VGA (K217).
         assert_eq!((taken.take(Kind::Gpu), taken.take(Kind::Gpu), taken.take(Kind::Gpu)), (Some(0), Some(1), None));
         for n in 0..4 {

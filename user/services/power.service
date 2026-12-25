@@ -17,12 +17,13 @@ grant system.power power
 # `setting set power.lid ACTION`. The names channel comes last, so the
 # handles above keep their places (power's startup_handle 0, 1 and 2).
 grant names send
-# USB selective suspend's policy to the bus (usb-suspend-1): handle 4,
-# after the names channel. usb.service receives it.
-grant usb.power.tx send
-# And to the second controller's (k83-usb-two-1): handle 5. With one
-# controller init has closed its other end, and the sends fail quietly.
-grant usb2.power.tx send
+# USB selective suspend's policy to the bus (usb-suspend-1): from handle
+# 4, after the names channel, one per controller (k83-usb-two-1 the
+# second; K76 step 2 each place the device table has:
+# devices::usb_power::power_handle). usb.service receives it. Where a
+# place has no controller init has closed its other end, and the sends
+# fail quietly.
+each usb 1 grant usb$n.power.tx send
 uses settings
 # The interrupt routing registers in the ISA bridge's configuration
 # space (K14, device-config-1), which the firmware's interrupt link
@@ -32,11 +33,12 @@ uses settings
 # alone, whose LPC bridge is always 00:1f.0. Not 0x60-0x6b on any
 # bridge: on the PIIX3 (QEMU's i440fx) 0x69-0x6b are its top of memory
 # and its status. init makes the windows and sends them on
-# config.windows - handle 6 - before each start.
+# config.windows - after the USB policy's, handle 4 + the controllers the
+# table drives (`kind usb`) - before each start.
 config-window isa-bridge 0x60-0x63
 config-window 00:1f.0 0x68-0x6b
 grant config.windows receive
 # The power profile (device-idle-2, K246): one byte on each change -
-# init turns it into the disk drivers' options. Handle 7
-# (devices::power::PROFILE_HANDLE), after config.windows.
+# init turns it into the disk drivers' options. The handle after
+# config.windows (devices::power::PROFILE_HANDLE).
 grant power.profile send

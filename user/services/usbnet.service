@@ -7,8 +7,9 @@ unless recovery
 grant usbnet.link send receive
 grant usbnet.ping.rx receive
 grant usbnet.in receive
-# The second controller's bus driver (K76): the fourth handle.
-grant usbnet.link2 send receive
+# The other controllers' bus drivers (K76): from the fourth handle, one
+# per place after the first (K76 step 2).
+each usb 2 grant usbnet.link$n send receive
 serves nic.usb usbnet.out send
 watch usbnet.ping.tx ping 200
 priority watched

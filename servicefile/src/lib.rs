@@ -68,6 +68,19 @@
 //! the program's NAME (`uses files from files.look`: the files, to read
 //! only). A program without one is given nothing.
 //!
+//! - `instances KIND`: a file of places (K76 step 2): started once for
+//!   each place init keeps for devices of KIND (`KINDS`; how many, the
+//!   device table's `kind` line), as `NAME`, `NAME2`, `NAME3`... In its
+//!   lines `$n` is the place's suffix - nothing for the first, then
+//!   `2`, `3` - and `$.n` the same with a dot: `grant usb$n.device none`
+//!   is `usb.device` for the first controller, `usb2.device` for the
+//!   second. `expand` puts them in; `place KIND N` is what it leaves.
+//! - `each KIND FROM LINE...`: LINE once for each place of KIND from
+//!   FROM on, `$n` that place's: one channel per controller for a class
+//!   driver, as many as the table drives.
+//! - Facts for places: `usb` is the first controller, `usb2`, `usb3`
+//!   ... the others (`is_fact`).
+//!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
 //! `serves` lines for names init itself serves.
@@ -109,14 +122,12 @@ pub const FACTS: &[&str] = &[
     "disk",
     // A USB stick is the disk.
     "usb-disk",
-    // A USB controller.
+    // A USB controller. A second, third ... is `usb2`, `usb3` - a
+    // kind's place (`is_fact`, K76 step 2; `usb2` was a fact of its own
+    // from K76's first two controllers).
     "usb",
-    // A second USB controller (K76).
-    "usb2",
-    // A network card.
+    // A network card; `card2` a second (K57), as `usb2`.
     "card",
-    // A second one (K57).
-    "card2",
     // Virtio keyboards or pointers.
     "inputs",
     // An I2C controller a laptop's touchpad may be on: Intel's Serial IO
@@ -149,6 +160,130 @@ pub const FACTS: &[&str] = &[
     // usbbt's place. A test's word: QEMU has no Bluetooth device.
     "btsim",
 ];
+
+/// The kinds of device init keeps a place for each of (K76 step 2): a
+/// file may be started once per place (`instances KIND`), or repeat a
+/// line for each place (`each KIND FROM LINE`). How many places a kind
+/// has is the device table's `kind` line (devices/drivers.table), which
+/// init gives `expand` - not a number written here or in a file.
+pub const KINDS: &[&str] = &["usb", "card"];
+
+/// The most places of a kind a file is expanded for: the facts and names
+/// `usb2` ... `usb9`. The device table's counts are below it (its check).
+pub const PLACES_MAX: usize = 9;
+
+/// A place's suffix, as its names and facts carry it (K76 step 2): none
+/// for the first ("usb", "usb.hid.link"), its number from the second on
+/// ("usb2", "usb2.hid.link") - the names the first two controllers and
+/// cards had before there were places.
+pub fn suffix(number: usize) -> alloc::string::String {
+    if number <= 1 {
+        alloc::string::String::new()
+    } else {
+        alloc::format!("{number}")
+    }
+}
+
+/// Whether `word` is a fact: one of FACTS, or a kind's place from the
+/// second on (`usb2`, `card3`): "there is a device in that place".
+pub fn is_fact(word: &str) -> bool {
+    FACTS.contains(&word) || place_fact(word).is_some()
+}
+
+/// The kind and place a fact like `usb3` names (from 2); None for any
+/// other word - `usb` itself is a plain fact (the first place).
+pub fn place_fact(word: &str) -> Option<(&str, usize)> {
+    KINDS.iter().find_map(|&kind| {
+        let number = word.strip_prefix(kind)?;
+        let n: usize = number.parse().ok().filter(|n| (2..=PLACES_MAX).contains(n))?;
+        // "usb02" is not "usb2": one spelling per place.
+        (number == alloc::format!("{n}")).then_some((kind, n))
+    })
+}
+
+/// A file's `instances KIND` line, if it has one: it is then started
+/// once per place of KIND (K76 step 2).
+pub fn instances(text: &str) -> Option<&str> {
+    lines(text).find_map(|(_, words)| match words[..] {
+        ["instances", kind] => Some(kind),
+        _ => None,
+    })
+}
+
+/// A file as init reads it for place `number` (from 1; 1 for a file
+/// with no `instances` line), with `most` the number of places of each
+/// kind (the device table's):
+///
+/// - `instances KIND` becomes `place KIND NUMBER`;
+/// - in a file of places, `$n` in any word becomes the place's suffix
+///   (`suffix`: "", "2", "3" ...) and `$.n` the same with a dot (".2"),
+///   for names whose places are spelt so (`nic`, `nic.2`);
+/// - `each KIND FROM LINE...` becomes LINE once for each place of KIND
+///   from FROM on, `$n` and `$.n` that place's - a class driver's channel
+///   to each USB controller: `each usb 2 grant usbhid.link$n send
+///   receive` is `grant usbhid.link2 ...`, `grant usbhid.link3 ...` up to
+///   the table's count. The handles keep the order of the lines.
+///
+/// Lines keep their numbers, except after an `each` line that gives
+/// other than one line.
+pub fn expand(text: &str, number: usize, most: impl Fn(&str) -> usize) -> Result<alloc::string::String, Error> {
+    use alloc::string::String;
+    let placed = instances(text).is_some();
+    let put = |line: &str, n: usize| line.replace("$.n", &if n <= 1 { String::new() } else { alloc::format!(".{n}") }).replace("$n", &suffix(n));
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        let fail = |what| Error { line: index + 1, what };
+        let code = line.split('#').next().unwrap_or("");
+        let words: Vec<&str> = code.split_whitespace().collect();
+        match words[..] {
+            ["instances", kind] if KINDS.contains(&kind) => {
+                if !(1..=most(kind).min(PLACES_MAX)).contains(&number) {
+                    return Err(fail("a place the kind does not have"));
+                }
+                out.push_str(&alloc::format!("place {kind} {number}"));
+            }
+            ["instances", _] => return Err(fail("instances of a kind init keeps no places for (KINDS)")),
+            ["instances", ..] => return Err(fail("instances KIND")),
+            ["each", ..] if placed => return Err(fail("an each line in a file of places")),
+            ["each", kind, from, _, ..] => {
+                if !KINDS.contains(&kind) {
+                    return Err(fail("each of a kind init keeps no places for (KINDS)"));
+                }
+                let from: usize = from.parse().ok().filter(|&n| n >= 1).ok_or(fail("each KIND FROM: FROM a place's number, from 1"))?;
+                // The line itself: after `each KIND FROM` (its words may
+                // be spaced any way; the line is read again as words).
+                let rest = words[3..].join(" ");
+                let mut first = true;
+                for n in from..=most(kind).min(PLACES_MAX) {
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(&put(&rest, n));
+                }
+            }
+            ["each", ..] => return Err(fail("each KIND FROM LINE...")),
+            _ if placed => out.push_str(&put(line, number)),
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// A file's services (K76 step 2): its name and text as init reads them
+/// (`expand`ed) - once for a plain file, once per place of its kind for
+/// a file of places, named by the place (`usb`, `usb2`, ...). A kind
+/// with no devices still has its places' services, which then do not
+/// run (their `when` facts).
+pub fn places(name: &str, text: &str, most: impl Fn(&str) -> usize) -> Result<Vec<(alloc::string::String, alloc::string::String)>, Error> {
+    match instances(text) {
+        Some(kind) => (1..=most(kind).min(PLACES_MAX))
+            .map(|number| Ok((alloc::format!("{name}{}", suffix(number)), expand(text, number, &most)?)))
+            .collect(),
+        None => Ok(alloc::vec![(alloc::string::String::from(name), expand(text, 1, &most)?)]),
+    }
+}
 
 /// Rights a copy can be passed on with: whoever holds it may give it
 /// away.
@@ -282,6 +417,9 @@ pub struct Service<'a> {
     /// given "swap" among its names - not among `uses`, which also
     /// orders restarts after a resume. `swap no REASON...` says why not.
     pub swap: bool,
+    /// The place it is started for (K76 step 2): its kind and number
+    /// (from 1), from a file of places as `expand` gave it.
+    pub place: Option<(&'a str, usize)>,
 }
 
 /// `stop after`'s default: time to save a file or two, short enough that
@@ -339,7 +477,7 @@ pub struct Error {
 fn condition<'a>(words: &[&'a str]) -> Result<(usize, Option<Condition<'a>>), &'static str> {
     match words {
         [.., "if", fact] | [.., "unless", fact] => {
-            if !FACTS.contains(fact) {
+            if !is_fact(fact) {
                 return Err("no such fact");
             }
             let holds = words[words.len() - 2] == "if";
@@ -420,12 +558,27 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
         when_asked: false,
         config_windows: Vec::new(),
         swap: true,
+        place: None,
     };
     let mut program = false;
     let mut swap_said = false;
     for (line, words) in lines(text) {
         let fail = |what| Error { line, what };
+        // `$n` is a place's, put in by `expand`: one left is a file read
+        // without it, or a plain file that has no places.
+        if words.iter().any(|word| word.contains("$n") || word.contains("$.n")) {
+            return Err(fail("a place's $n here: a file of places read without servicefile::expand, or $n in a plain file"));
+        }
         match words[0] {
+            "place" => match words[..] {
+                [_, kind, number] if KINDS.contains(&kind) && service.place.is_none() => match number.parse() {
+                    Ok(number @ 1..=PLACES_MAX) => service.place = Some((kind, number)),
+                    _ => return Err(fail("place KIND NUMBER: a number from 1 to PLACES_MAX")),
+                },
+                _ => return Err(fail("place KIND NUMBER, once, of a kind in KINDS")),
+            },
+            "instances" => return Err(fail("a file of places, read without servicefile::expand")),
+            "each" => return Err(fail("an each line, read without servicefile::expand")),
             "program" => match words[..] {
                 [_, given] if !program => {
                     service.program = given;
@@ -435,9 +588,9 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                 _ => return Err(fail("program NAME")),
             },
             "when" | "unless" => match words[..] {
-                [kind, fact] if FACTS.contains(&fact) => service.when.push(Condition { fact, holds: kind == "when" }),
+                [kind, fact] if is_fact(fact) => service.when.push(Condition { fact, holds: kind == "when" }),
                 [_, _] => return Err(fail("no such fact")),
-                ["when", _, _, ..] if words[1..].iter().all(|fact| FACTS.contains(fact)) => service.when_any.push(words[1..].to_vec()),
+                ["when", _, _, ..] if words[1..].iter().all(|fact| is_fact(fact)) => service.when_any.push(words[1..].to_vec()),
                 ["when", _, _, ..] => return Err(fail("no such fact")),
                 _ => return Err(fail("when FACT..., or unless FACT")),
             },

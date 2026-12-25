@@ -2598,10 +2598,22 @@ fn main() -> i64 {
     // minute: a bus started again hears it within a minute, and suspends
     // nothing meanwhile. Step 1: only devices no class driver took, after
     // 2 s.
-    let usb_policy = [(taaj::startup_handle(devices::usb_power::POWER_HANDLES[0]), "the bus"), (taaj::startup_handle(devices::usb_power::POWER_HANDLES[1]), "the second controller's bus")];
+    // One per controller the device table drives (K76 step 2: power.service's
+    // `each usb 1`), from handle 4.
+    let usb_policy: [(Option<taaj::Handle>, &str); usb::class::controllers::MOST] = core::array::from_fn(|number| {
+        let channel = if number < devices::Kind::Usb.most() { taaj::startup_handle(devices::usb_power::power_handle(number)) } else { None };
+        let which = match number {
+            0 => "the bus",
+            1 => "the second controller's bus",
+            2 => "the third controller's bus",
+            3 => "the fourth controller's bus",
+            _ => "a further controller's bus",
+        };
+        (channel, which)
+    });
     let mut next_usb_policy = taaj::ticks();
     // The policy last said for each bus: said again when it changes.
-    let mut usb_policy_said = [None; 2];
+    let mut usb_policy_said = [None; usb::class::controllers::MOST];
     let mut disk_profile = DiskProfile::new(system);
     // device-idle-3: the profile USB's policy came from last - kept
     // while passive cooling hides the chosen one; balanced (step 1, as

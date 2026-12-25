@@ -1481,11 +1481,44 @@ fn two_controllers_devices_are_told_apart() {
     }
     assert_eq!(Message::Dump.from_controller(controllers::MOST), None);
     // Which controller a slot is on, at each end of each's.
-    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (u8::MAX, 1)] {
+    for (slot, number) in [(0, 0), (1, 0), (32, 0), (33, 1), (64, 1), (65, 2), (96, 2), (97, 3), (128, 3), (129, 3), (u8::MAX, 3)] {
         assert_eq!(controllers::of(slot), number, "slot {slot}");
     }
-    // A port past 155 on the second stays a port.
+    // A port past 105 on the fourth stays a port.
     let Message::Attached(mut device) = messages(1).0[0] else { panic!("the first is a device") };
-    device.port = 200;
-    assert!(matches!(Message::Attached(device).from_controller(1), Some(Message::Attached(d)) if d.port == u8::MAX));
+    device.port = 106;
+    assert!(matches!(Message::Attached(device).from_controller(3), Some(Message::Attached(d)) if d.port == u8::MAX));
+}
+
+#[test]
+fn every_controllers_devices_are_told_apart() {
+    // K76 step 2: up to controllers::MOST, each its slots and ports moved
+    // up by its number, and back for its own bus driver.
+    use crate::class::{controllers, Message};
+    assert_eq!(controllers::MOST, 4);
+    for number in 0..controllers::MOST {
+        let (theirs, _) = messages(7);
+        let (ours, _) = messages(7 + number as u8 * controllers::SLOTS);
+        for (message, moved) in theirs.iter().zip(&ours) {
+            let got = message.from_controller(number).expect("a slot that is right");
+            let mut expected = *moved;
+            if let Message::Attached(device) = &mut expected {
+                device.port += number as u8 * controllers::PORTS;
+            }
+            assert_eq!(got, expected, "controller {number}");
+            assert_eq!(controllers::of(7 + number as u8 * controllers::SLOTS), number);
+            if !matches!(message, Message::Attached(_)) {
+                assert_eq!(got.for_controller(), *message, "controller {number}, back");
+            }
+        }
+    }
+    // Ports as said: the fourth's port 3 is 153, never another's.
+    let Message::Attached(device) = messages(1).0[0] else { panic!("the first is a device") };
+    let said: Vec<u8> = (0..controllers::MOST)
+        .map(|n| match Message::Attached(device).from_controller(n) {
+            Some(Message::Attached(d)) => d.port,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(said, [device.port, device.port + 50, device.port + 100, device.port + 150]);
 }

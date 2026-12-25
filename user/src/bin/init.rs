@@ -179,6 +179,31 @@ enum Device {
     Mmio(MmioDeviceInfo),
 }
 
+/// A USB (xHCI) controller in its place (K76 step 2: one per controller
+/// the device table drives): its description, its handles - registers,
+/// DMA memory - and its sticks' buffer with its physical address (K78),
+/// kept as the controller's memory is, so a restarted usb gets the same.
+#[derive(Clone, Copy)]
+struct UsbController {
+    info: PciDeviceInfo,
+    kept: [Handle; 3],
+    sticks: Option<(Handle, u64)>,
+}
+
+/// How many places `kind` has: the device table's count for it (K76
+/// step 2), for servicefile's files of places. 0 for a word no kind is.
+fn places_of(kind: &str) -> usize {
+    devices::Kind::named(kind).map_or(0, devices::Kind::most)
+}
+
+/// A name of place `number` (from 1): `before`, the place's suffix -
+/// nothing for the first, 2, 3 ... after (servicefile::suffix) - and
+/// `after`: "usb2.hid.link", "usbhid.link3". Made once per boot of init,
+/// for as long as init runs: the handles' and services' names.
+fn place_name(before: &str, number: usize, after: &str) -> &'static str {
+    alloc::format!("{before}{}{after}", servicefile::suffix(number)).leak()
+}
+
 /// A driver held back (K14): its PCI device has neither MSI-X nor MSI,
 /// only pin `pin` (1-4), and where that arrives is the firmware's
 /// (`_PRT`), which power reads - and power starts last. So init asks
@@ -431,8 +456,11 @@ const WATCHED_OWN: usize = 11;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
-// init is built, not found at a boot.
-const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICE_FILES.len() <= WATCHED_MAX);
+// init is built, not found at a boot. A file of places is a service per
+// place (K76 step 2): usb.service one per USB controller, card.service
+// one per card, as the device table drives.
+const SERVICES_MAX: usize = SERVICE_FILES.len() + (devices::Kind::Usb.most() - 1) + (devices::Kind::Card.most() - 1);
+const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICES_MAX <= WATCHED_MAX);
 
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
@@ -1661,18 +1689,14 @@ fn main() -> i64 {
     // (K140); 0 if none.
     let mut trace_symbols = 0;
     let mut disk: Option<(Device, [Handle; 3], usize)> = None;
-    let mut card: Option<(Device, [Handle; 3], usize)> = None;
-    // A second card (K57): a second network for net.
-    let mut card2: Option<(Device, [Handle; 3], usize)> = None;
-    // A USB (xHCI) controller: its description, registers, DMA memory
-    // and interrupt.
-    let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    // The second one (K76), and its sticks' buffer.
-    let mut usb2_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
-    let mut usb2_buffer: Option<(Handle, u64)> = None;
-    // The USB sticks' buffer, and its physical address (K78).
-    let mut usb_buffer: Option<(Handle, u64)> = None;
-    // The speakers' sound buffer (K240), likewise.
+    // The network cards, a place each (K76 step 2; a second network for
+    // net since K57): as many places as the device table drives.
+    let mut cards: Vec<Option<(Device, [Handle; 3], usize)>> = alloc::vec![None; devices::Kind::Card.most()];
+    // The USB (xHCI) controllers, a place each (K76 step 2; two since
+    // K76's usb-two-1): as many as the device table drives.
+    let mut usb_controllers: Vec<Option<UsbController>> = alloc::vec![None; devices::Kind::Usb.most()];
+    // The speakers' sound buffer (K240), the first controller's: its
+    // speakers' alone (usbaudio has one channel, to the first usb).
     let mut usb_sound: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
@@ -1723,12 +1747,36 @@ fn main() -> i64 {
     // shorter message leaves them zero, none): lent to usbstorage,
     // which serves the stick bearing them as the system's disk.
     let mut boot_disk = [0u8; abi::BOOT_RECORD_SIZE];
+    // The services as init reads them (K76 step 2): each file's text for
+    // each of its places - a file of places (`instances usb`) once per
+    // place the device table has, as usb, usb2 ... - its `each` lines one
+    // per place (servicefile::places). Made once, for as long as init
+    // runs; a file that needs no change keeps its own text. A file that
+    // cannot be expanded is said so and left out, as one that cannot be
+    // read is below.
+    let service_texts: Vec<(&'static str, &'static str, &'static str)> = SERVICE_FILES
+        .iter()
+        .flat_map(|&(file, text)| match servicefile::places(file, text, places_of) {
+            Ok(all) => all
+                .into_iter()
+                .map(|(name, expanded)| {
+                    let name: &'static str = if name == file { file } else { name.leak() };
+                    let expanded: &'static str = if expanded == text { text } else { expanded.leak() };
+                    (file, name, expanded)
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                println!("[init] {file}.service, line {}: {}", error.line, error.what);
+                Vec::new()
+            }
+        })
+        .collect();
     // The service files' `config-window` lines (K14, device-config-1),
     // and the windows made as their functions come: every PCI function
     // comes here once, with its device handle, driver or not.
-    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = SERVICE_FILES
+    let window_lines: alloc::vec::Vec<(&'static str, servicefile::config::Window<'static>)> = service_texts
         .iter()
-        .filter_map(|&(name, text)| servicefile::service(name, text).ok())
+        .filter_map(|&(_, name, text)| servicefile::service(name, text).ok())
         .flat_map(|file| {
             let name = file.name;
             file.config_windows.into_iter().map(move |line| (name, line))
@@ -1804,25 +1852,21 @@ fn main() -> i64 {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // Another disk: the installer's to choose (K12).
                             (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
-                            (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Usb, n) if n > 0 => {
-                                let key = alloc::format!("{dma_key}.sticks");
-                                usb2_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb2_controller = Some((info, kept, 2));
-                            }
-                            (devices::Kind::Usb, _) => {
+                            // A card in its place (K76 step 2).
+                            (devices::Kind::Card, n) => cards[n] = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, n) => {
                                 // The sticks' buffer (K78): kept, as the
                                 // controller's memory is, so a restarted
-                                // usb is given the same.
+                                // usb is given the same. Each place's own.
                                 let key = alloc::format!("{dma_key}.sticks");
-                                usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                let sticks = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
                                     .map(|(memory, physical, _)| (memory, physical));
-                                let key = alloc::format!("{dma_key}.sound");
-                                usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
-                                    .map(|(memory, physical, _)| (memory, physical));
-                                usb_controller = Some((info, kept, 2));
+                                if n == 0 {
+                                    let key = alloc::format!("{dma_key}.sound");
+                                    usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
+                                        .map(|(memory, physical, _)| (memory, physical));
+                                }
+                                usb_controllers[n] = Some(UsbController { info, kept, sticks });
                             }
                             (devices::Kind::Gpu, _) if name == "bochs" => bochs_device = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
@@ -1907,8 +1951,7 @@ fn main() -> i64 {
                         );
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, Some(n)) => cards[n] = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Console, _) => console_device = Some((Device::Mmio(info), kept, 2)),
@@ -1936,6 +1979,9 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // The first controller, where the system's disk and the speakers
+    // are looked for (a stick that is the disk is on any: usbstorage's).
+    let usb_controller = usb_controllers[0].map(|controller| (controller.info, controller.kept, 2));
     // The system's disk is the first found - but not a SATA controller
     // with no disk on it, when another controller has one. A PC's own
     // SATA controller is there whether anything is plugged into it or
@@ -2446,22 +2492,34 @@ fn main() -> i64 {
         keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
     }
     let [disk_device, disk_dma, _] = disk.map_or([0; 3], |(_, handles, _)| handles);
-    // The network card's, likewise: its description for each new
-    // driver, and one channel of requests - whole frames, for whoever
-    // is given it.
-    let Ok((card_info_tx, card_info_rx)) = keeper.pair("card.info.tx") else { return 2 };
-    let Ok((card_in, card_out)) = keeper.pair("card.in") else { return 2 };
-    if card.is_none() {
-        keeper.close_end("card.in", (card_in, card_out), 0);
+    // The handles of devices' places (K76 step 2), by name as the
+    // service files say them: each place's own - "card.in", "card2.in",
+    // "usb3.hid.link", "usbhid.link3" - made below for as many places as
+    // the device table has, beside the fixed ones (`named`).
+    let mut placed: Vec<(&'static str, Handle)> = Vec::new();
+    // Each network card's, a place each (K57's second; K76 step 2):
+    // its description for each new driver, and one channel of requests -
+    // whole frames, for whoever is given it. With no card in a place its
+    // requests' channel is closed, and a client is told at once.
+    let mut card_info_txs: Vec<Handle> = Vec::new();
+    for (index, card) in cards.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("card", number, ".info.tx")) else { return 2 };
+        let requests = place_name("card", number, ".in");
+        let Ok((card_in, card_out)) = keeper.pair(requests) else { return 2 };
+        if card.is_none() {
+            keeper.close_end(requests, (card_in, card_out), 0);
+        }
+        let [device, dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
+        placed.extend([
+            (place_name("card", number, ".device"), device),
+            (place_name("card", number, ".dma"), dma),
+            (place_name("card", number, ".info.rx"), info_rx),
+            (requests, card_in),
+            (place_name("card", number, ".out"), card_out),
+        ]);
+        card_info_txs.push(info_tx);
     }
-    let [card_device, card_dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
-    // The second card's (K57), the same way.
-    let Ok((card2_info_tx, card2_info_rx)) = keeper.pair("card2.info.tx") else { return 2 };
-    let Ok((card2_in, card2_out)) = keeper.pair("card2.in") else { return 2 };
-    if card2.is_none() {
-        keeper.close_end("card2.in", (card2_in, card2_out), 0);
-    }
-    let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
     // The virtio console's (K280): its description for each new driver
     // (after a resume too), and the channel logd writes the log on -
     // vconsole says "ready" on it first. With no console, vconsole's end
@@ -2487,48 +2545,80 @@ fn main() -> i64 {
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
     let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
-    // usb's: the controller's description for each new driver, and the
-    // watchdog's pings (it answers no requests).
-    let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
-    let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
-    // Between usb, the bus driver, and its class drivers (K78): a
-    // channel each, both ends kept here, so that either side started
-    // again finds the same channel.
-    let Ok((usb_hid_link, usbhid_link)) = keeper.pair("usb.hid.link") else { return 2 };
-    let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
-    // The second controller's usb, and its channels to the same class
-    // drivers (K76). With no second controller the ends that would be its
-    // are closed, so that a class driver's Hello tells it so at once.
-    let Ok((usb2_info_tx, usb2_info_rx)) = keeper.pair("usb2.info.tx") else { return 2 };
-    let Ok((usb2_ping_tx, usb2_ping_rx)) = keeper.pair("usb2.ping.tx") else { return 2 };
-    let Ok((usb2_hid_link, usbhid_link2)) = keeper.pair("usb2.hid.link") else { return 2 };
-    let Ok((usb2_storage_link, usbstorage_link2)) = keeper.pair("usb2.storage.link") else { return 2 };
-    let Ok((usb2_serial_link, usbserial_link2)) = keeper.pair("usb2.serial.link") else { return 2 };
-    let Ok((usb2_net_link, usbnet_link2)) = keeper.pair("usb2.net.link") else { return 2 };
-    // power's selective suspend policy to the second controller's usb too
-    // (k83-usb-two-1; until then it reached the first only, usb-two-1's
-    // note): power sends on its handle 5, usb2 receives as usb does.
-    let Ok((usb2_power_tx, usb2_power_rx)) = keeper.pair("usb2.power.tx") else { return 2 };
-    if usb2_controller.is_none() {
-        // usb2's end (the pair's second, end 1) closed, power's kept: its
-        // sends fail, and are tried again each minute, as for a bus that
-        // has gone. In `pair`'s order, so that an init started again gets
-        // them back the same way round (`pair` returns (tx, 0)).
-        keeper.close_end("usb2.power.tx", (usb2_power_tx, usb2_power_rx), 1);
-        keeper.close_end("usb2.net.link", (usb2_net_link, usbnet_link2), 0);
-        keeper.close_end("usb2.serial.link", (usb2_serial_link, usbserial_link2), 0);
-        keeper.close_end("usb2.hid.link", (usb2_hid_link, usbhid_link2), 0);
-        keeper.close_end("usb2.storage.link", (usb2_storage_link, usbstorage_link2), 0);
+    // Each USB controller's usb, a place each (K76; K76 step 2 as many as
+    // the device table drives): the controller's description for each
+    // new driver, the watchdog's pings (it answers no requests), and
+    // between it and each class driver (K78) a channel - both ends kept
+    // here, so that either side started again finds the same channel.
+    // usbnet's end of its channel goes in the description message; and
+    // power's selective suspend policy (usb-suspend-1, k83-usb-two-1)
+    // comes on a channel of its own to each. The speakers' channel
+    // (K240) is made for each place - usb.service grants it alike - but
+    // only the first's reaches usbaudio, as only the first has a sound
+    // buffer: the others' far end is closed.
+    //
+    // With no controller in a place after the first, the class drivers'
+    // ends are closed, so that a class driver's Hello tells it so at
+    // once; power's is kept, its sends failing and tried each minute as
+    // for a bus that has gone. In `pair`'s order, so that an init
+    // started again gets them back the same way round.
+    // (Names as the first two had: usb.hid.link, usbhid.link; usb2.hid.link,
+    // usbhid.link2.)
+    let mut usb_infos: Vec<(Handle, Handle)> = Vec::new();
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        let number = index + 1;
+        let Ok((info_tx, info_rx)) = keeper.pair(place_name("usb", number, ".info.tx")) else { return 2 };
+        let Ok((ping_tx, ping_rx)) = keeper.pair(place_name("usb", number, ".ping.tx")) else { return 2 };
+        placed.extend([
+            (place_name("usb", number, ".device"), controller.map_or(0, |c| c.kept[0])),
+            (place_name("usb", number, ".dma"), controller.map_or(0, |c| c.kept[1])),
+            (place_name("usb", number, ".info.rx"), info_rx),
+            (place_name("usb", number, ".ping.rx"), ping_rx),
+            (place_name("usb", number, ".ping.tx"), ping_tx),
+        ]);
+        let gone = controller.is_none() && index > 0;
+        // Each link's name after "usb2.", the class driver's end's name
+        // before the place's suffix, and the end closed where there is no
+        // controller: usb's (the pair's first, 0) for a class driver's,
+        // so that its Hello fails; for power's, usb's too - there the
+        // pair's second (power sends on the first).
+        let mut net = 0;
+        for (link, theirs, closed) in [
+            ("hid.link", "usbhid.link", 0),
+            ("storage.link", "usbstorage.link", 0),
+            ("serial.link", "usbserial.link", 0),
+            ("net.link", "usbnet.link", 0),
+            ("audio.link", "usbaudio.link", 0),
+            ("power.tx", "", 1),
+        ] {
+            let key = place_name("usb", number, &alloc::format!(".{link}"));
+            let Ok((first, second)) = keeper.pair(key) else { return 2 };
+            if gone {
+                keeper.close_end(key, (first, second), closed);
+            } else if link == "audio.link" && index > 0 {
+                // A speaker's far end past the first place: nobody's.
+                keeper.close_end(key, (first, second), 1);
+            }
+            match link {
+                // power's end is the pair's first, sending; usb's the second.
+                "power.tx" => placed.extend([(key, first), (place_name("usb", number, ".power.rx"), second)]),
+                // usbnet's: usb's end goes in the description message.
+                "net.link" => {
+                    net = first;
+                    placed.push((place_name(theirs, number, ""), second));
+                }
+                _ => placed.extend([(key, first), (place_name(theirs, number, ""), second)]),
+            }
+        }
+        usb_infos.push((info_tx, net));
     }
-    let [usb2_device, usb2_dma, _] = usb2_controller.map_or([0; 3], |(_, handles, _)| handles);
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
-    // And usbserial, the serial adapters' driver (usbserial-1).
-    let Ok((usb_serial_link, usbserial_link)) = keeper.pair("usb.serial.link") else { return 2 };
+    // And usbserial, the serial adapters' driver (usbserial-1): its links
+    // to each usb are above, a place's each.
     let Ok((usbserial_ping_tx, usbserial_ping_rx)) = keeper.pair("usbserial.ping.tx") else { return 2 };
-    // And usbnet, the network adapters' driver (usbnet-1): its link to
-    // usb, its pings, and its requests - served as "nic.usb".
-    let Ok((usb_net_link, usbnet_link)) = keeper.pair("usb.net.link") else { return 2 };
+    // And usbnet, the network adapters' driver (usbnet-1): its links to
+    // each usb (above), its pings, and its requests - served as "nic.usb".
     // And to usbbt, the Bluetooth radios' driver (K219): usb's end, like
     // usbnet's, goes in usb's description message.
     let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
@@ -2549,9 +2639,6 @@ fn main() -> i64 {
     let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
     let Ok((usbnet_ping_tx, usbnet_ping_rx)) = keeper.pair("usbnet.ping.tx") else { return 2 };
     let Ok((usbnet_in, usbnet_out)) = keeper.pair("usbnet.in") else { return 2 };
-    // power's selective suspend policy to usb, the bus (usb-suspend-1):
-    // power sends, usb receives; both ends kept, so either restarts.
-    let Ok((usb_power_tx, usb_power_rx)) = keeper.pair("usb.power.tx") else { return 2 };
     // power's profile to init (device-idle-2's other half): one byte, the
     // profile's number, whenever it changes - turned here into the disk
     // drivers' `options`. power sends; init keeps the receiving end, so
@@ -2561,9 +2648,7 @@ fn main() -> i64 {
     // only init registers names, so the driver asks here, and may name
     // only usb.disk ... usb.disk.7 and their .look.
     let Ok((usbstorage_names_tx, usbstorage_names_rx)) = keeper.pair("usbstorage.names.tx") else { return 2 };
-    let Ok((usb_audio_link, usbaudio_link)) = keeper.pair("usb.audio.link") else { return 2 };
     let Ok((usbaudio_ping_tx, usbaudio_ping_rx)) = keeper.pair("usbaudio.ping.tx") else { return 2 };
-    let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
     // gets one, below). init keeps both ends of each, as it does of
@@ -2594,7 +2679,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 159] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2679,16 +2764,6 @@ fn main() -> i64 {
         ("vconsole.info.rx", vconsole_info_rx),
         ("vconsole.writes.rx", vconsole_writes_rx),
         ("vconsole.writes.tx", vconsole_writes_tx),
-        ("card.device", card_device),
-        ("card.dma", card_dma),
-        ("card.info.rx", card_info_rx),
-        ("card.in", card_in),
-        ("card.out", card_out),
-        ("card2.device", card2_device),
-        ("card2.dma", card2_dma),
-        ("card2.info.rx", card2_info_rx),
-        ("card2.in", card2_in),
-        ("card2.out", card2_out),
         ("net.in", net_in),
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
@@ -2709,31 +2784,6 @@ fn main() -> i64 {
         ("power.asked", power_asked),
         ("power.info.rx", power_info_rx),
         ("power.profile", power_profile_tx),
-        ("usb.device", usb_device),
-        ("usb.dma", usb_dma),
-        ("usb.info.rx", usb_info_rx),
-        ("usb.ping.rx", usb_ping_rx),
-        ("usb.ping.tx", usb_ping_tx),
-        ("usb.hid.link", usb_hid_link),
-        ("usb.storage.link", usb_storage_link),
-        ("usb2.device", usb2_device),
-        ("usb2.dma", usb2_dma),
-        ("usb2.info.rx", usb2_info_rx),
-        ("usb2.ping.rx", usb2_ping_rx),
-        ("usb2.ping.tx", usb2_ping_tx),
-        ("usb2.hid.link", usb2_hid_link),
-        ("usb2.storage.link", usb2_storage_link),
-        ("usb2.serial.link", usb2_serial_link),
-        ("usb2.power.rx", usb2_power_rx),
-        ("usb2.power.tx", usb2_power_tx),
-        ("usbserial.link2", usbserial_link2),
-        ("usbnet.link2", usbnet_link2),
-        ("usbhid.link2", usbhid_link2),
-        ("usbstorage.link2", usbstorage_link2),
-        ("usb.serial.link", usb_serial_link),
-        ("usb.power.rx", usb_power_rx),
-        ("usb.power.tx", usb_power_tx),
-        ("usbnet.link", usbnet_link),
         ("usbnet.ping.rx", usbnet_ping_rx),
         ("usbnet.ping.tx", usbnet_ping_tx),
         ("usbnet.in", usbnet_in),
@@ -2753,21 +2803,16 @@ fn main() -> i64 {
         ("bluetooth.admin.in", bluetooth_admin_in),
         ("bluetooth.admin.out", bluetooth_admin_out),
         ("usbnet.out", usbnet_out),
-        ("usbserial.link", usbserial_link),
         ("usbserial.ping.rx", usbserial_ping_rx),
         ("usbserial.ping.tx", usbserial_ping_tx),
-        ("usbhid.link", usbhid_link),
         ("usbhid.ping.rx", usbhid_ping_rx),
         ("usbhid.ping.tx", usbhid_ping_tx),
-        ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
         ("usbstorage.boot", usbstorage_boot),
         ("usbstorage.names", usbstorage_names_tx),
         // USB speakers (K240): usb's channel to usbaudio, and the
         // mixer's card when usbaudio is it.
-        ("usb.audio.link", usb_audio_link),
-        ("usbaudio.link", usbaudio_link),
         ("usbaudio.ping.rx", usbaudio_ping_rx),
         ("usbaudio.ping.tx", usbaudio_ping_tx),
         ("usbaudio.card", usbaudio_card),
@@ -2825,7 +2870,7 @@ fn main() -> i64 {
     let fb_memory_now = core::cell::Cell::new(fb_memory);
     let handle = |name: &str| match name {
         "fb.memory" => Some(fb_memory_now.get()),
-        _ => named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle),
+        _ => named.iter().chain(&placed).find(|(n, _)| *n == name).map(|&(_, handle)| handle),
     };
 
     // Which program drives the disk: the virtio one, the SATA one, the
@@ -2841,14 +2886,15 @@ fn main() -> i64 {
     // Which program drives the network card: the virtio one, the Intel
     // one, the I219's (K5: Intel's chipset Ethernet) or the Realtek one
     // (K6). All speak abi::nic, on the same channel.
-    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
+    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| -> &'static str { match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         Some((Device::Pci(info), _, _)) if e1000::pch::i219(info.vendor_id, info.device_id).is_some() => "i219",
         Some((Device::Pci(info), _, _)) if rtl8168::is_rtl8168(info.vendor_id, info.device_id) => "rtl8168",
         _ => "nic",
-    };
-    let card_driver = driver_of(&card);
-    let card2_driver = driver_of(&card2);
+    } };
+    // Each place's (K76 step 2): `$card` is the first's, `$card2` the
+    // second's ... in card.service, a file of places.
+    let card_drivers: Vec<&'static str> = cards.iter().map(driver_of).collect();
 
     // What holds on this machine: what the files' `when`, `unless`, `if`
     // and `start ... if` lines ask (servicefile::FACTS).
@@ -2865,10 +2911,10 @@ fn main() -> i64 {
         "terminal" => has_terminal,
         "disk" => disk.is_some(),
         "usb-disk" => usb_disk,
+        // The first place of each (K76 step 2), and with them each
+        // other place: `usb2`, `usb3`, `card2` (below).
         "usb" => usb_controller.is_some(),
-        "usb2" => usb2_controller.is_some(),
-        "card" => card.is_some(),
-        "card2" => card2.is_some(),
+        "card" => cards[0].is_some(),
         "inputs" => has_inputs,
         "i2c" => !i2c_controllers.is_empty(),
         "ps2" => PS2_KEYBOARD,
@@ -2884,7 +2930,12 @@ fn main() -> i64 {
         // A simulated Bluetooth radio in usbbt's place (bt-sim-1): a
         // test's word on the kernel's command line, never a default.
         "btsim" => line.split(' ').any(|word| word == "btsim"),
-        _ => false,
+        // A device in a place after the first (K76 step 2).
+        fact => match servicefile::place_fact(fact) {
+            Some(("usb", number)) => usb_controllers.get(number - 1).is_some_and(Option::is_some),
+            Some(("card", number)) => cards.get(number - 1).is_some_and(Option::is_some),
+            _ => false,
+        },
     };
 
     // The services, from their files, in init.conf's order. A file that
@@ -2916,11 +2967,16 @@ fn main() -> i64 {
         keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
-    for name in conf.order(holds) {
-        let Some(&(_, text)) = SERVICE_FILES.iter().find(|(file, _)| *file == name) else {
-            println!("[init] init.conf starts {name}, and there is no {name}.service");
-            continue;
-        };
+    // Each file's services, in init.conf's order: a file of places once
+    // per place, in the places' order (K76 step 2).
+    let mut starting: Vec<(&'static str, &'static str)> = Vec::new();
+    for file in conf.order(holds) {
+        if !SERVICE_FILES.iter().any(|(name, _)| *name == file) {
+            println!("[init] init.conf starts {file}, and there is no {file}.service");
+        }
+        starting.extend(service_texts.iter().filter(|(of, _, _)| *of == file).map(|&(_, name, text)| (name, text)));
+    }
+    for (name, text) in starting {
         let file = match servicefile::service(name, text) {
             Ok(file) => file,
             Err(error) => {
@@ -2930,9 +2986,12 @@ fn main() -> i64 {
         };
         let program = match file.program {
             "$disk" => disk_driver,
-            "$card" => card_driver,
-            "$card2" => card2_driver,
-            program => program,
+            "$card" => card_drivers[0],
+            // A card's in a place after the first: `$card2` ...
+            program => match program.strip_prefix('$').and_then(servicefile::place_fact) {
+                Some(("card", number)) => card_drivers.get(number - 1).copied().unwrap_or("nic"),
+                _ => program,
+            },
         };
         let present = file.runs(holds);
         // Its channel to the registry, if it asks for names. Not for
@@ -3338,81 +3397,59 @@ fn main() -> i64 {
         // a copy of the memory, its physical address after the
         // description - and the speakers' sound buffer's after that,
         // for usbaudio (K240), when there are both.
-        if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 16];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 4];
-            let mut count = 0;
-            // The buffers first: the sticks', then the sound's (K240) when
-            // there are both - each its physical address after the
-            // description, in that order (night-b17's merge).
-            for (memory, physical) in [usb_buffer, usb_sound.filter(|_| usb_buffer.is_some())].into_iter().flatten() {
-                let at = PciDeviceInfo::SIZE + 8 * count;
-                message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
-                match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
+        if let Some(("usb", number)) = service.file.place {
+            if let (Some(Some(controller)), Some(&(info_tx, net_link))) = (usb_controllers.get(number - 1), usb_infos.get(number - 1)) {
+                let first = number == 1;
+                let mut message = [0u8; PciDeviceInfo::SIZE + 16];
+                message[..PciDeviceInfo::SIZE].copy_from_slice(&controller.info.to_bytes());
+                let mut copies = [0u64; 4];
+                let mut count = 0;
+                // The buffers first: the sticks', then the sound's (K240,
+                // the first controller's alone) when there are both - each
+                // its physical address after the description, in that
+                // order (night-b17's merge).
+                for (memory, physical) in [controller.sticks, usb_sound.filter(|_| first && controller.sticks.is_some())].into_iter().flatten() {
+                    let at = PciDeviceInfo::SIZE + 8 * count;
+                    message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
+                    match taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
                         }
-                        return Err(error);
-                    }
-                }
-            }
-            let length = PciDeviceInfo::SIZE + 8 * count;
-            // And its ends of usbnet's channel (usbnet-1) and usbbt's
-            // (K219), in that order, after the buffers: these come here,
-            // not as startup handles (usb's comment says how they began).
-            for link in [usb_net_link, usb_bt_link] {
-                match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
-                    Ok(copy) => {
-                        copies[count] = copy;
-                        count += 1;
-                    }
-                    Err(error) => {
-                        for &copy in &copies[..count] {
-                            let _ = taaj::close(copy);
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            if let Err(error) = taaj::send(usb_info_tx, &message[..length], &copies[..count]) {
-                for &copy in &copies[..count] {
-                    let _ = taaj::close(copy);
-                }
-                return Err(error);
-            }
-        }
-        // The second controller's usb (K76): its sticks' buffer and its
-        // channel to usbnet - no sound buffer, no radios.
-        if let (Some((info, _, _)), "usb2") = (usb2_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
-            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let (mut copies, mut given, mut length) = ([0; 2], 0, PciDeviceInfo::SIZE);
-            let mut sent = Ok(());
-            let buffer = usb2_buffer.map(|(memory, physical)| (memory, physical, READ | WRITE | DUPLICATE | TRANSFER));
-            for (handle, physical, rights) in buffer.into_iter().chain([(usb2_net_link, 0, SEND | RECEIVE | TRANSFER)]) {
-                match taaj::duplicate(handle, rights) {
-                    Ok(copy) => {
-                        (copies[given], given) = (copy, given + 1);
-                        if physical != 0 {
-                            message[length..length + 8].copy_from_slice(&physical.to_le_bytes());
-                            length += 8;
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
                         }
                     }
-                    Err(error) => sent = Err(error),
                 }
-            }
-            sent = sent.and_then(|()| taaj::send(usb2_info_tx, &message[..length], &copies[..given]));
-            if let Err(error) = sent {
-                for &copy in &copies[..given] {
-                    let _ = taaj::close(copy);
+                let length = PciDeviceInfo::SIZE + 8 * count;
+                // And its ends of usbnet's channel (usbnet-1) and - the
+                // first's alone - usbbt's (K219), in that order, after the
+                // buffers: these come here, not as startup handles (usb's
+                // comment says how they began).
+                let links = if first { &[net_link, usb_bt_link][..] } else { &[net_link][..] };
+                for &link in links {
+                    match taaj::duplicate(link, SEND | RECEIVE | TRANSFER) {
+                        Ok(copy) => {
+                            copies[count] = copy;
+                            count += 1;
+                        }
+                        Err(error) => {
+                            for &copy in &copies[..count] {
+                                let _ = taaj::close(copy);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
-                return Err(error);
+                if let Err(error) = taaj::send(info_tx, &message[..length], &copies[..count]) {
+                    for &copy in &copies[..count] {
+                        let _ = taaj::close(copy);
+                    }
+                    return Err(error);
+                }
             }
         }
         // And each new console driver (K280), after a resume too.
@@ -3422,9 +3459,9 @@ fn main() -> i64 {
                 Device::Mmio(info) => taaj::send(vconsole_info_tx, &info.to_bytes(), &[])?,
             }
         }
-        // And each new network card's driver - the second card's too.
-        for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
-            if let (Some((info, _, _)), true) = (card, is_it) {
+        // And each new network card's driver, its place's card (K76 step 2).
+        if let Some(("card", number)) = service.file.place {
+            if let (Some(Some((info, _, _))), Some(&tx)) = (cards.get(number - 1), card_info_txs.get(number - 1)) {
                 match info {
                     Device::Pci(info) => taaj::send(tx, &info.to_bytes(), &[])?,
                     Device::Mmio(info) => taaj::send(tx, &info.to_bytes(), &[])?,
@@ -3455,13 +3492,16 @@ fn main() -> i64 {
     if let (Some((info, device, pin)), false) = (gpu_pin, recovering) {
         routes.held.push_back(Held { driver: HeldDriver::RouteOnly("gpu"), info, device, pin, root: None });
     }
-    for (name, held) in [
-        (disk_driver, pci_of(disk)),
-        (card_driver, pci_of(card)),
-        ("card2", pci_of(card2)),
-        ("usb", usb_controller.map(|(info, [handle, ..], _)| (info, handle))),
-        ("usb2", usb2_controller.map(|(info, [handle, ..], _)| (info, handle))),
-    ] {
+    // Each device's service by its name: a card's in the first place by
+    // its program's (as `$card` is named), the others by their places'.
+    let mut pinned: Vec<(&'static str, Option<(PciDeviceInfo, Handle)>)> = alloc::vec![(disk_driver, pci_of(disk))];
+    for (index, card) in cards.iter().enumerate() {
+        pinned.push((if index == 0 { card_drivers[0] } else { place_name("card", index + 1, "") }, pci_of(*card)));
+    }
+    for (index, controller) in usb_controllers.iter().enumerate() {
+        pinned.push((place_name("usb", index + 1, ""), controller.map(|c| (c.info, c.kept[0]))));
+    }
+    for (name, held) in pinned {
         let Some((info, device)) = held.filter(|_| !recovering) else { continue };
         if let Some(pin) = taaj::device::wired_only_pin(device) {
             routes.held.push_back(Held { driver: HeldDriver::Service(name), info, device, pin, root: None });

@@ -30,8 +30,10 @@
 //!   1  the keys' channel (send only)
 //!   2  the display's channel: pointer reports (send only)
 //!   3  pings from init (abi::PING)
-//!   4  the channel to the second USB controller's usb (K76), as 0 is:
-//!      closed at its other end where there is none
+//!   4  the channels to the other USB controllers' usb (K76), as 0 is:
+//!      one per place after the first, up to controllers::MOST (K76
+//!      step 2: as many as the device table drives, `each usb 2` in
+//!      usbhid.service); closed at their other end where there is none
 
 #![no_std]
 #![no_main]
@@ -333,15 +335,22 @@ fn main() -> i64 {
         println!("[usbhid] usb is not there");
         return 2;
     }
-    // The second controller's, where there is one: init closed the other
-    // end where there is none.
-    let second = taaj::startup_handle(4).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok());
+    // The other controllers', where there are (K76; from handle 4, one
+    // per place after the first - K76 step 2): init closed the other end
+    // where there is none.
+    let links: [Option<Handle>; controllers::MOST] = core::array::from_fn(|number| {
+        if number == 0 {
+            Some(link)
+        } else {
+            taaj::startup_handle(3 + number as u64).filter(|&link| taaj::send(link, &out[..n], &[]).is_ok())
+        }
+    });
     let mut keys = keys::Out::new("usbhid", keys_out, Some(pointer_out));
     // What a life before this one left held down is up (K285): its
     // keyboards' ups were lost with it (`Function::let_go` is for a
     // keyboard unplugged while this driver runs).
     keys.keys_up();
-    let mut driver = Driver { links: [Some(link), second], functions: [const { None }; FUNCTIONS], keys, pointer_out };
+    let mut driver = Driver { links, functions: [const { None }; FUNCTIONS], keys, pointer_out };
     // Until Welcome, what comes was meant for this program's last life:
     // from each usb on its own.
     let mut welcomed = [false; controllers::MOST];

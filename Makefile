@@ -4052,6 +4052,16 @@ usbtwo64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/usb-two-test.sh $(ISO64_IMG) $(USBTWO64_LOG).disk $(USBTWO64_LOG).stick $(USBTWO64_LOG)
 	@echo "usbtwo64-test passed"
 
+# K76 step 2: four xHCI controllers, a place and a usb each - a mouse, a
+# stick and a keyboard past the first two - and an EHCI controller no
+# row drives, left alone.
+USBMANY64_LOG = $(BUILD_DIR)/usbmany-64
+.PHONY: usbmany64-test
+usbmany64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(USBMANY64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/usb-many-test.sh $(ISO64_IMG) $(USBMANY64_LOG).disk $(USBMANY64_LOG)
+	@echo "usbmany64-test passed"
+
 # K11: the file service finds its volume in a GPT partition, on both
 # CPUs - each one's test disk wrapped in a GUID partition table by
 # `tfstool gpt`, as a PC's own disk is laid out.

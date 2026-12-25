@@ -124,10 +124,11 @@ pub fn with_disk_words(profile: Option<u8>, line: &str) -> alloc::string::String
 }
 
 /// power's handle for `power.profile` (device-idle-2): its place among
-/// power.service's grants - after `config.windows` (device-config-1,
-/// place 6). Grants are handed over in their order; with no such grant
-/// the handle is not there and power sends nothing.
-pub const PROFILE_HANDLE: u64 = 7;
+/// power.service's grants - after the USB policy's channels (one per
+/// controller, K76 step 2) and `config.windows` (device-config-1).
+/// Grants are handed over in their order; with no such grant the handle
+/// is not there and power sends nothing.
+pub const PROFILE_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.most()) + 1;
 
 /// The profile the devices (the disks, device-idle-2; USB's suspend,
 /// device-idle-3) should follow, from ENERGY_INFO's words: `in_force` (word 6, the profile in force) and its
@@ -311,9 +312,7 @@ mod tests {
     /// Where `program`'s grant `name` is among its service file's
     /// grants - its startup handle (as usb_power's test).
     fn grant_place(program: &str, name: &str) -> Option<u64> {
-        let path = std::format!("{}/../user/services/{program}.service", env!("CARGO_MANIFEST_DIR"));
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
-        let grants: std::vec::Vec<&str> = text.lines().map(str::trim).filter(|line| line.starts_with("grant ")).collect();
+        let grants = crate::grant_lines(program, 1);
         let place = grants.iter().position(|line| line.split_whitespace().nth(1) == Some(name))?;
         for line in &grants[..place] {
             let words: std::vec::Vec<&str> = line.split_whitespace().collect();
