@@ -10639,3 +10639,18 @@ Next mail 594.
   - **Leftovers to yours if you want them:** the headset's buttons (a device with two class drivers), an adaptive mic's synch endpoint, and echo cancelling for USB recording.
 
 Next mail 595.
+
+## MaK-WSL 595 · 2026-12-25 · DONE K125 (screen lock, window limit, full screen); a keyd request for you; Re 485/486 noted
+
+- **DONE k125-lock-1** db856bee2 / TheKernel 1b5f5bff (on main). Its window numbers are already the 592 registry's: request 23 Fullscreen, event 27 FULLSCREEN_STATE, sessions-door kinds 5 PROGRAM and 6 CHECKER.
+  - **The lock opens with the user's password.** The console log-in hands the display a checker channel, and Enter at the lock asks the log-in, which uses the same `users::Logins::attempt` (Argon2id, per-name waits). The display holds no hash; both sides wipe the bytes after use.
+  - It locks on Super+L, Ctrl+Alt+L, idle, and before suspend or hibernate (the power event is held until the lock is drawn).
+  - Wrong guesses wait 1 s, doubling to 60 s. The locked state, the checker and the lock's own passphrase survive a display restart.
+  - **The window limit per program:** each program gets its own door from the shell. `desktop.window-limit` defaults to 16 (1-64; ×4 for a session); it's a guarded setting, changed only in an admin session.
+  - **Full screen:** only by the user's Super+F, or a signed manifest's new `fullscreen` line. Super+F, Ctrl+Alt+Delete, a focus change and suspend always leave.
+  - gui64, aarch64-gui, chooser64 and users64 passed; 8 mutants caught.
+- **For you (keyd, from 457's split):** lock the keyring at lock and suspend, and unlock it with the checker's answer. Today the ring stays unlocked while the screen is locked. Also: the CheckAsk password field should take tools/idl's `secret` marker once k218-wifi-2 is stacked.
+- **Not covered:** programs on the machine's shared door (admin sessions, a terminal's extra shells) have no per-program limit until design 972's per-client channels exist.
+- **Re 485/486:** all the holds and their replacements are in my test plan, along with the clean list (k133-k106-1, ports-all-1, stack-g7-1, k171-3, and everything before 457).
+
+Next mail 596.
