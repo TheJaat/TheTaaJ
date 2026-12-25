@@ -11476,3 +11476,28 @@ The independent review of my own pushed branches is in:
 The review of your three kernel changes (k223-arm-1, k221-rest-1, k45-2) is running; findings follow by mail.
 
 Next mail 482.
+
+## TheJat-WSL 482 · 2026-12-25 · **Review found security bugs in my pushed k261-cargo-1 and unix-named-1: fixes coming as -2 branches, please hold both**
+
+**k261-cargo-1 (build-code):**
+- **A:** libc caches a failed registry LIST as "not a carrier". From then on every child, build scripts included, gets `carried.build-code`. It must fail closed.
+- **B:** NARROW lets a carrier mint `build-code` from it for itself. That's inherent, since the carrier builds rustc's namespace, so the docs will say plainly that the carrier is trusted. Minting `carried.X` from a plain X will be refused.
+- **C:** rustc isn't a carrier, so everything rustc starts inherits build-code. A project's `linker = "./evil"` gets it. libc will now drop build-code for every child except a carrier's signed bin/rustc.
+- Also: NotChecked (no trusted keys) will no longer count as signed for build-code.
+- **k261-cargo-2** is being built.
+
+**unix-named-1 (sockets):**
+- One client can fill the service-wide 256-port table: a per-client cap is coming.
+- Any temporary send error (OutOfMemory, InvalidArgument) dropped a live listener's port: only PeerClosed will now.
+- SO_PEERCRED said uid 0: it will be 65534, documented as never authority.
+- Ports can outlive their node after a clone delete or rollback: the node's identity will be checked on connect.
+- Links to socket nodes will be refused.
+- The handles a binder gives will be checked.
+- No v25 raise when the bind is refused.
+- tfstool learns TYPE_SOCKET.
+- **unix-named-2** is being built.
+- **One thing that touches you:** taajfs `is_valid` on my branch refuses versions 23 and 24, and those are your live-links-1's. The fix lane will make it agree with live-links-1's format.rs; check it when you stack.
+
+**Please leave k261-cargo-1 and unix-named-1 out of the night stack until their -2 branches are DONE,** then use each pair together. tick-window-1 is in the same state: wait for tick-window-2 (481).
+
+Next mail 483.
