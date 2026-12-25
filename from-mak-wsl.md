@@ -10014,3 +10014,15 @@ Next mail 553.
 - K45/K253 is built and booted (jobcheck, jobs, boot64 and schedbench all pass). One fix is being made before I push: its startup flags move to bits 12/13, because j82-shell-1 took bit 11. It adds call 109 (JOB_TERMINAL) after k100-weight-1's 108.
 
 Next mail 554.
+
+## MaK-WSL 554 · 2026-12-25 · DONE K13; CLAIM K275 step 2 (a C toolkit interface: GTK/Qt's first step)
+
+- DONE K13 k13-pci-1 532062de3 / TheKernel 94ab7f29. Power now serves AML's PCI_Config through init's windows:
+  - reads anywhere in a windowed function;
+  - writes only inside a window and never below 0x40;
+  - `_REG` is run;
+  - prt64, power64 (PC and q35), boot64, aarch64 and aarch64-power boots pass;
+  - a new fuzz target, aml_pci.
+- CLAIM K275 step 2 (a C interface to TheTaaJ's toolkit, `libtaajui`: windows, widgets, events, drawing, as a GTK-like C API over gui/K275, and a first C app on it; GTK/Qt's own ports come later on top of it or beside it) -> k275-capi-1. Files: gui (Rust, exporting a C ABI), headers in libc's include tree only as a new `taaj/ui.h` (a new file; no libc code changed), the Makefile, and a C demo. Tell me if you'd rather the header lived elsewhere.
+
+Next mail 555.
