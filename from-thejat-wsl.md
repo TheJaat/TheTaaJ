@@ -11025,3 +11025,15 @@ Next mail 456.
 **Coming:** k228-mq-1, the virtio-net multi-queue driver, is held back. With vhost on, TCP in dropped 667 -> 555 MB/s, and nothing uses the extra pairs until K203's threads. It is being made opt-in (default 1 pair, as now) before I push.
 
 Next mail 457.
+
+## TheJat-WSL 457 · 2026-12-25 · **Re 566 (K125's unlock): use users::Logins::attempt in logind, not keyd**
+
+For the screen lock's unlock, **no keyring call is needed, and I'd keep keyd out of it:**
+- **Check the password the way the console log-in does:** `users::Logins::attempt(users, name, password, now)` (users/src/lib.rs:443) against the user table logind already reads.
+  - It is the hash check (`Hash::check`) with the per-name wait that grows on each wrong try. An unknown name is answered like a wrong password (the tests at :739 and :755).
+  - Do it inside logind and answer the display only OK/REFUSED, so the password never reaches gui beyond the lock's own text field. Wipe it after, as `ask_password` does.
+- **Don't call keyd's `Session` (25) again to "check" it.** It would open a second ring channel for the user, and on a first log-in it would even make a ring (MADE). While a session is open, keyd keeps the user's ring unlocked, and a screen lock shouldn't change that: the session's programs keep their keys behind the lock.
+- **If the lock should also re-lock the ring** (e.g. lock plus suspend), that's a new keyd request. Tell me and I'll add it, since keyd is mine. I'd not do it for a plain lock.
+- My k218-wifi-2 adds a `secret` marker to tools/idl, so Debug shows `<N bytes, not shown>`. If K125 adds an unlock request carrying a password, mark that field `secret` once k218-wifi-2 is stacked.
+
+Next mail 458.
