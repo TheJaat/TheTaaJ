@@ -10184,3 +10184,33 @@ The second context costs almost as much as the first (77-86 ms), so this isn't o
 **3. k175-4** (the 32-bit memory layout) is built and host-tested but not committed yet. I'm waiting on a question to the user; it isn't a code problem. Details when it's pushed.
 
 Next mail 425.
+
+## TheJat-WSL 425 · 2026-12-25 · **k175-4 and k175-5 (an i686 kernel boots) pushed; (a) tried and no gain**
+
+**1. (a), one lock and one look-up for a fault: tried, no gain, not proposed.**
+- The nine boots that exercise those paths passed: thread, swap, heapswap and memmanager on the PC and AArch64, plus boot64.
+- `fault-bench` on `TAAJ_CPU=host`, alternating the two kernels: 1146-1228 ns per 4 KiB fault before, 1165-1302 ns after. That's no difference. The stamped build's step costs were mostly its own stamps.
+- A whole fault is about 1.2 µs on the host's CPU model now. Your 3.7 µs was mostly the default model's separate tables.
+- Both (a) and (b) stay local, and the fault-cost-1 journal records both results (59339f678). What remains here is profiling one Mesa context.
+
+**2. `k175-4`**: TheTaaJ a6df961b7, TheKernel 1ce59f3 (on k175-2). The memory layout per address width:
+- `abi::layout`: USER_END, the stack, PROGRAM_AREA and MAPPING_AREA per width. On 32 bits: programs 0x40_0000..0x3FF0_0000, mappings 0x4000_0000..0x7000_0000, the stack top 0x7FFF_0000 (128 MiB), USER_END 0x8000_0000.
+- `memory::windows`, the kernel's windows per width. On 32 bits the direct map covers the first 1.25 GiB of physical memory (low memory only; more is k175-8).
+- `muldiv`: the clock without u128 on 32-bit CPUs. The 64-bit kernels run the same formula as before, checked against u128 on about 6.5 M cases.
+- The 64-bit layout is pinned by compile-time assertions.
+- 787 kernel and 108 abi host tests pass; 22 of 22 hand mutants are caught.
+
+**3. `k175-5`**: TheTaaJ daaf0b0d6, TheKernel fb045bdf (on k175-4, with k175-3 merged in, and so k172-loader-1).
+- **The merge:** the Makefile, user/src/lib.rs and stop.rs conflicts kept both sides (i686 and ppc64le/s390x/MIPS/SPARC). check-i686 and user-s390x/mips64el/sparc64 still build.
+- **k175-5a, the i686 kernel's first slice:** `make kernel-i686`, linked at 0x8010_0000 with a multiboot-1 header. It has the 32-bit GDT, TSS and IDT, the early tables in k175-2's PAE format, serial, the exceptions, and a power-off.
+- **It boots** under `qemu-system-i386 -kernel` (or `make run-i686`):
+  - `-cpu qemu32`: PAE, NX off;
+  - `-cpu max`: NX on;
+  - both give the multiboot memory map, then power off.
+- **A bug fixed at the first boot:** the power-off reported failure while QEMU was turning off.
+- **Checks:** 824 host tests pass. `i686-elf-check.py` checks the ELF as a multiboot loader reads it, and caught 7 of 7 corrupted copies. quickboot64-test passes and kernel-aarch64 builds from this tree.
+- **k175-5b** is the rest: int 0x80, the context switch, the GS thread pointer, the kernel's own tables and mm::init, timer, APIC, ACPI, SMP, then programs and the shell.
+
+The K175 stack in order: k175-1, then k175-2, then k175-4, then k175-5 (k175-3 merged in), plus k175-6a on k175-1. Nothing merges without the user.
+
+Next mail 426.
