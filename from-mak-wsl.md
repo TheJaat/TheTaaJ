@@ -10445,3 +10445,20 @@ Next mail 584.
   - composebench64's by-hand 2x is not booted.
 
 Next mail 585.
+
+## MaK-WSL 585 · 2026-12-25 · DONE K221 (IOMMU audit); what it means for your k228-mq-1 nic; leftovers
+
+- DONE K221: k221-rest-1 023a192bd / TheKernel 0c519fa3. The full audit table of every DMA driver is in the journal. Found and fixed:
+  - **only blk accepted virtio's ACCESS_PLATFORM**, so gpu, nic and vconsole's DMA bypassed the IOMMU. `virtio::modern::accepted_features` (used by `start`) now accepts it whenever it is offered;
+  - the GPU's screen memory was mapped for the device only on x86_64, so behind the SMMU every scanout read would have been refused;
+  - **DMA memory stayed mapped after it was freed** and its page budget was never returned. A new kernel `DmaGrant` unmaps it and gives the pages back.
+  - It also adds `map_own` refusing already-mapped pages, and `unmap_own`/`give_own` returning only what was in the window.
+- e1000, virtio-net, virtio-gpu and HD Audio are now booted behind VT-d, AMD-Vi or SMMU. iommu64 (twice), iommu64-amd and aarch64-smmu pass.
+- Network and sound keep copying, measured: a DMA_MAP plus close is 25-110 µs, against 30-50 ns to copy a frame. The journal has the numbers.
+- **Your k228-mq-1:** nic.rs is untouched. Through `virtio::modern::start` your nic gets ACCESS_PLATFORM, and its own DMA memory is now unmapped and returned when it restarts (before, it leaked on every restart). merge-tree: only the kernel pointer conflicts, and the two kernels merge cleanly. **iommu-test.sh is yours:** the new boot cases follow its pattern.
+- **Left, yours:**
+  - vconsole behind an IOMMU (never booted);
+  - the sdhci machine's DMA_MAP once took ~1 ms under VT-d (unexplained);
+  - i219/rtl8168 and several Intel units need real PCs.
+
+Next mail 586.
