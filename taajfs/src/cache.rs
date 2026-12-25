@@ -20,17 +20,11 @@
 //!     superblock and after - so writes held between two flushes may go
 //!     in any order, and are: sorted and merged. (Until J78 every write
 //!     went through at once, one request a block: a commit of forty new
-//!     blocks was forty round trips, each waited for.) The flush goes
-//!     to the device with the runs (`write_runs_flushed`, j115-14): a
-//!     disk's FLUSH covers every write it received before it, so it need
-//!     not wait for their answers - the order the volume keeps is the
-//!     same, since the volume's next write is held until that flush has
-//!     returned.
+//!     blocks was forty round trips, each waited for.)
 //!   - A block held to be written is never let go unwritten: a full
 //!     cache of them writes them all to make room. A write that fails is
-//!     the flush's error, as is the flush's own failure - the volume's
-//!     change fails, and commits nothing - and what it held is
-//!     forgotten: what the device has
+//!     the flush's error - the volume's change fails, and commits
+//!     nothing - and what it held is forgotten: what the device has
 //!     there is not known, and none of it is in a committed tree.
 //!
 //! This is safe only while nothing else writes the device. In TheTaaJ
@@ -621,16 +615,9 @@ impl<D: BlockDevice> Cache<D> {
     /// blocks, all at once as the device can. On an error, what was held
     /// is forgotten (see the rules above).
     fn write_back(&mut self) -> Result<(), DeviceError> {
-        self.write_back_and(false)
-    }
-
-    /// `write_back`, and with `flush` the device's flush after it - sent
-    /// with the runs (`write_runs_flushed`, j115-14), or alone if
-    /// nothing is held.
-    fn write_back_and(&mut self, flush: bool) -> Result<(), DeviceError> {
         let held: alloc::vec::Vec<u32> = self.held.iter().copied().collect();
         if held.is_empty() {
-            return if flush { self.device.flush() } else { Ok(()) };
+            return Ok(());
         }
         // Runs, each one buffer: the blocks are in order (a BTreeMap's).
         let size = core::mem::size_of::<Block>();
@@ -643,8 +630,7 @@ impl<D: BlockDevice> Cache<D> {
             }
         }
         let views: alloc::vec::Vec<(u32, &[u8])> = runs.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
-        let written = if flush { self.device.write_runs_flushed(&views) } else { self.device.write_runs(&views) };
-        match written {
+        match self.device.write_runs(&views) {
             Ok(()) => {
                 for number in held {
                     if let Some(entry) = self.blocks.get_mut(&number) {
@@ -792,11 +778,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         Ok(())
     }
 
-    /// What is held, written; then the device's own flush - both asked
-    /// of the device at once (`write_runs_flushed`, j115-14). An error
-    /// of either forgets what was held, as `write_back`'s does.
+    /// What is held, written; then the device's own flush.
     fn flush(&mut self) -> Result<(), DeviceError> {
-        self.write_back_and(true)
+        self.write_back()?;
+        self.device.flush()
     }
 
     /// Held, to be written at the next flush (or when the cache needs
@@ -990,80 +975,36 @@ mod tests {
         [byte; BLOCK_SIZE]
     }
 
-    /// What a flush asked of the device below (j115-14): each call, in
-    /// order - "runs" (write_runs), "runs+flush" (write_runs_flushed),
-    /// "flush" - and a flush that fails when told to.
-    struct Asked {
+    /// A disk in memory that counts the batches of discards it is asked
+    /// for (j115-14: `discard_runs`).
+    struct Batches {
         inner: MemDevice,
-        calls: Vec<&'static str>,
-        flush_fails: bool,
+        batches: usize,
     }
 
-    impl BlockDevice for Asked {
+    impl BlockDevice for Batches {
         fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
             self.inner.read_block(number, buffer)
         }
         fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
             self.inner.write_block(number, buffer)
         }
-        fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
-            self.calls.push("runs");
-            self.inner.write_runs(runs)
-        }
-        fn write_runs_flushed(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
-            self.calls.push("runs+flush");
-            self.inner.write_runs(runs)?;
-            if self.flush_fails {
-                return Err(DeviceError::new("flush failed"));
-            }
-            self.inner.flush()
-        }
         fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
             self.inner.discard(first, count)
         }
+        fn discard_runs(&mut self, runs: &[(u32, u32)]) -> u32 {
+            self.batches += 1;
+            runs.iter().filter(|&&(first, count)| self.inner.discard(first, count).is_ok()).map(|&(_, count)| count).sum()
+        }
         fn flush(&mut self) -> Result<(), DeviceError> {
-            self.calls.push("flush");
-            if self.flush_fails {
-                return Err(DeviceError::new("flush failed"));
-            }
             self.inner.flush()
         }
-    }
-
-    #[test]
-    fn a_flush_asks_the_device_for_the_runs_and_its_flush_at_once() {
-        let mut cache = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 8);
-        // Nothing held: only the device's flush.
-        cache.flush().unwrap();
-        assert_eq!(cache.device().calls, ["flush"]);
-        // Held blocks: one request for both.
-        cache.write_block(2, &filled(2)).unwrap();
-        cache.write_block(5, &filled(5)).unwrap();
-        cache.flush().unwrap();
-        assert_eq!(cache.device().calls, ["flush", "runs+flush"]);
-        assert_eq!(cache.held(), 0);
-        // Room made by writing back: the runs alone, no flush.
-        let mut small = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 2);
-        for n in 0..3 {
-            small.write_block(n, &filled(n as u8)).unwrap();
-        }
-        assert_eq!(small.device().calls, ["runs"]);
-        // The flush fails: an error, and what was held forgotten - the
-        // device's bytes, not the cache's, are read after.
-        let mut failing = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: true }, 8);
-        failing.write_block(3, &filled(3)).unwrap();
-        assert!(failing.flush().is_err());
-        assert_eq!(failing.held(), 0);
-        failing.device_mut().inner.write_block(3, &filled(9)).unwrap();
-        let mut block = empty_block();
-        failing.read_block(3, &mut block).unwrap();
-        assert_eq!(block, filled(9));
     }
 
     #[test]
     fn runs_discarded_together_are_forgotten_here_and_told_in_one_call() {
         // j115-14: as `discard`, for several runs at once.
-        let mut cache = Cache::new(Asked { inner: MemDevice::new(8), calls: Vec::new(), flush_fails: false }, 8);
+        let mut cache = Cache::new(Batches { inner: MemDevice::new(8), batches: 0 }, 8);
         for n in 0..8 {
             cache.write_block(n, &filled(n as u8 + 1)).unwrap();
         }
@@ -1073,6 +1014,7 @@ mod tests {
             cache.read_block(n, &mut block).unwrap();
         }
         assert_eq!(cache.discard_runs(&[(1, 2), (5, 1)]), 3);
+        assert_eq!(cache.device().batches, 1);
         // MemDevice fills a discarded block: read from the device now.
         for n in [1, 2, 5] {
             cache.read_block(n, &mut block).unwrap();

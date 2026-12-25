@@ -160,19 +160,6 @@ pub trait BlockDevice {
         Ok(())
     }
 
-    /// `write_runs`, then `flush`: the runs on the medium when this
-    /// returns Ok, as the two one after the other. A device whose disk
-    /// takes a flush as covering every write it received before it (the
-    /// block protocol's rule, `abi::block::INFO`) may send the flush
-    /// behind the writes without waiting for their answers (j115-14:
-    /// `fs`'s disk, one wait for the disk a commit, not two in a row).
-    /// On an error, as `write_runs`: which runs were written is not
-    /// known, and the flush may or may not have been done.
-    fn write_runs_flushed(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
-        self.write_runs(runs)?;
-        self.flush()
-    }
-
     /// Blocks `first` to `first + count - 1` hold nothing anyone will
     /// read again (J117): an SSD may forget them (TRIM, NVMe's
     /// deallocate), an image file may give their space back. After it,
