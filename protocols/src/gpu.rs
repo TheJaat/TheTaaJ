@@ -273,7 +273,7 @@ impl<'a> Shape<'a> {
     }
 }
 
-/// Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now and their sizes, sent when the device says its display changed (virtio-gpu's DISPLAY event). `kind` is 2 (gui::screen::OUTPUTS: the plane's answer is one byte, 0 or 1); `outputs` a count, then nine bytes each - 1 enabled or 0, width and height as u32s (gui::screen::outputs_to_bytes). The display lays the desktop out again on the enabled ones, in order, with a Layout.
+/// Driver to display, on the channel Hello gave it (desktop-k232-1, hot-plug): which outputs have a monitor now, their sizes and (desktop-k232-2) their monitors' sizes in mm from their EDIDs. `kind` is 2 (gui::screen::OUTPUTS) when the device says its display changed (virtio-gpu's DISPLAY event): the display lays the desktop out again on the enabled ones, in order, with a Layout. `kind` 3 (OUTPUTS_NOW) is sent once after the answer to Hello: only the sizes in mm are taken, each monitor's default scale its dpi's. (The plane's answer is one byte, 0 or 1.) `outputs`: a count, then 13 bytes each - 1 enabled or 0, width and height as u32s, width and height in mm as u16s, 0 x 0 for none (gui::screen::outputs_to_bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outputs<'a> {
     pub kind: u8,
