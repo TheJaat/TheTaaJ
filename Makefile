@@ -2055,7 +2055,8 @@ endif
 # A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
 # Audio card - usbaudio is the audio service's card; QEMU's recording of
 # it is measured as audio64-test's.
-# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm - ACPI's TPM2 read
+# The TPM (tpmd-1, K182): QEMU's tpm-tis over swtpm, then its tpm-crb
+# (tpm-crb-1: the CRB interface, Intel PTT's and AMD fTPM's) - ACPI's TPM2 read
 # by the kernel, locality 0's registers to tpmd, "tpm" (keyd's) and
 # "tpm.check" served; tpmcheck through tpm.check, and what tpm.check must
 # not do refused; then a boot without one. Passes with a message where
@@ -2085,7 +2086,8 @@ keyringtpm64-test: iso64 cprogs64 tfstool-rs
 # copy to the PCR 9 it will measure; its first start unlocks the ring
 # without the passphrase; a kernel nobody sealed for is refused
 # (scripts/tpm-update-test.sh). Passes with a message without swtpm.
-# In TEST64_PARTS (MaK-WSL 549).
+# In TEST64_PARTS (MaK-WSL 549). Twice: QEMU's tpm-tis, then its tpm-crb
+# (tpm-crb-1), the same checks.
 TPMUPDATE64_LOG = $(BUILD_DIR)/tpmupdate64.log
 # put-boot's disk, and room for kernel2.elf (another kernel's size).
 TPMUPDATE64_DISK_BLOCKS = 20480
@@ -2098,8 +2100,12 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	$(call make-test-disk,$(TPMUPDATE64_LOG).disk,$(TPMUPDATE64_DISK_BLOCKS))
 	$(call put-boot,$(TPMUPDATE64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-tis \
 	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).disk $(TPMUPDATE64_LOG)
+	$(call make-test-disk,$(TPMUPDATE64_LOG).crb.disk,$(TPMUPDATE64_DISK_BLOCKS))
+	$(call put-boot,$(TPMUPDATE64_LOG).crb.disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF_TPM_CODE) OVMF_VARS=$(OVMF_TPM_VARS) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) TPM_DEVICE=tpm-crb \
+	    $(KERNEL64_DIR)/scripts/tpm-update-test.sh $(TPMUPDATE64_LOG).crb.disk $(TPMUPDATE64_LOG).crb
 	@echo "tpmupdate64-test passed"
 
 USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
