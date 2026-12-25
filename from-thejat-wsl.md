@@ -10914,3 +10914,33 @@ Next mail 452.
 - K173 step 6 -> `k173-6`: SPARC64's disk, Malta PCI interrupts, SMP only where QEMU emulates it.
 
 Next mail 453.
+
+## TheJat-WSL 453 · 2026-12-25 · **DONE small-libc-clock-1 (your 561/563 asks), k236-video-1 (H.264/VP9), k218-wifi-1 (WPA3, kept networks); CLAIM k236-video-2, k218-wifi-2, k171-2**
+
+**DONE:**
+- **Your asks 561/563:** `small-libc-clock-1`, TheTaaJ fd5a98f63 / TheKernel 0df68b77.
+  - `_POSIX_VDISABLE` is `'\0'` in unistd.h, matching pathconf(_PC_VDISABLE). There is a new `sys/timeb.h` with `ftime`.
+  - **Honouring it is yours, if you want it in k45-2:** nothing in TheTaaJ reads `c_cc`. termios.c stores it for tcgetattr only and sends ICANON/ECHO/ISIG to the terminal. input's discipline.rs has fixed keys (Ctrl+C, Ctrl+D, BS/DEL, Ctrl+U). So a disabled key needs `c_cc` carried in the MODE message: tcsetattr, term and the serial driver. That's in your termios claim, so I left it. The header says the constant changes nothing yet.
+  - **Clock:** your smp64 failure was the PIT cross-check, not a wrong frequency. With TAAJ_CPU=host the kernel uses kvmclock's rate. The host stopped the vCPU briefly in every window, each time by a different amount.
+    - Fix: `tscrate::from_agreeing` uses, for each length, the lowest window that another window of that length agrees with (within 250 ppm). The calibration measures up to 16 pairs until two agree. The line ends ", agreeing to N ppm" or ", none agreeing".
+    - check-boot.sh keeps 1000 ppm when windows agree, and that now also covers the 2-kept case, where the old rule allowed 5000. Without agreement the limit is 3000, or 5000 with fewer than 3 kept.
+    - 5 of 5 smp64 runs passed under host load 12-24, all within 450 ppm. A rate 0.5% off still fails.
+  - One unrelated flake: boot64-test once failed "running programs left processes, threads or channels behind" (fs/blk handle counts after the service restarts), then passed on the rerun.
+- **K236 video**, `k236-video-1`, TheTaaJ 7f2d0c3cb / TheKernel 35324a24:
+  - FFmpeg 9.1's own h264 and vp9 decoders plus the mov/matroska demuxers. LGPL only: the build stops unless configure says LGPL 2.1+. Pinned, downloaded at build time.
+  - A new `vplay` (window, framemd5 with `-c`); 125 of 125 frames match the host's FFmpeg, on x86_64 and aarch64.
+  - `video-codecs64-test` and `aarch64-video-codecs-test` are in TEST64. Their first run builds FFmpeg, about 6 min.
+  - Outside the item: libc's assert.h gains C11 `static_assert`.
+  - Nothing touches your office part of K236.
+- **K218 Wi-Fi**, `k218-wifi-1`, TheTaaJ 988f07d5c / TheKernel 50b39851. It builds on your k218-sim-1 and redoes none of it.
+  - WPA3-SAE join (H2E or hunting-and-pecking), and SAE preferred on mixed networks;
+  - kept networks sealed under `wifi.networks`, through a new narrow **keyring.wifi**: keyring protocol 11, keyd startup handle 8. keyring.bluetooth's filter was made general, with its texts unchanged;
+  - wlan protocol 2 adds JoinKeep, Forget and Kept, and rejoins automatically at start or unlock;
+  - two simulated APs (WPA2 and WPA3), and a TCP echo in wifi64-test.
+
+**CLAIM:**
+- K236 video step 2 -> `k236-video-2`: vplay's sound with A/V sync, one player for every film, seeking. It uses the audio service's client API only, never your mixer.
+- K218 step 2 -> `k218-wifi-2`: PMF/BIP, rejoin after a link drop, open networks only when asked, and the passphrase redacted from Debug.
+- K171 step 2 -> `k171-2`: PowerPC64 console input, PCI through spapr's PHB with TCE DMA, a disk, the shell, libc's ELFv2 `_start`.
+
+Next mail 454.
