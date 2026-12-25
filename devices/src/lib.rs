@@ -57,6 +57,13 @@ pub mod table;
 /// the table's count, as servicefile::expand does.
 #[cfg(test)]
 pub(crate) fn grant_lines(program: &str, place: usize) -> alloc::vec::Vec<alloc::string::String> {
+    grant_lines_with(program, place, Kind::most)
+}
+
+/// `grant_lines` with each kind's count from `most` - a table with fewer
+/// places than the real one (`kind usb 3`).
+#[cfg(test)]
+pub(crate) fn grant_lines_with(program: &str, place: usize, most: impl Fn(Kind) -> usize) -> alloc::vec::Vec<alloc::string::String> {
     extern crate std;
     use alloc::string::{String, ToString};
     let path = std::format!("{}/../user/services/{program}.service", env!("CARGO_MANIFEST_DIR"));
@@ -69,7 +76,7 @@ pub(crate) fn grant_lines(program: &str, place: usize) -> alloc::vec::Vec<alloc:
         match words[..] {
             ["each", kind, from, "grant", ..] => {
                 let kind = Kind::named(kind).expect("a kind");
-                for n in from.parse::<usize>().expect("FROM")..=kind.most() {
+                for n in from.parse::<usize>().expect("FROM")..=most(kind) {
                     grants.push(words[3..].join(" ").replace("$n", &suffix(n)));
                 }
             }
@@ -700,5 +707,47 @@ mod tests {
         assert_eq!(taken.take(Kind::Disk), Some(1), "a disk given back is free again");
         assert_eq!(taken.take(Kind::Card), None, "one card: net takes one");
         assert_eq!(taken.count(Kind::Input), 4);
+    }
+}
+
+/// usbstorage's startup handles (K76 step 2): the other controllers'
+/// links from OTHERS_AT, one per place after the first (usbstorage.service's
+/// `each usb 2`), then the system disk's `disk.in` and `disk.look.in`.
+pub mod usbstorage {
+    /// The second controller's link.
+    pub const OTHERS_AT: u64 = 4;
+
+    /// Where `disk.in` is with `most` USB places: after the `most - 1`
+    /// other controllers' links.
+    pub const fn disk_handle(most: usize) -> u64 {
+        OTHERS_AT + most as u64 - 1
+    }
+
+    /// With the device table's count: what usbstorage reads.
+    pub const DISK_HANDLE: u64 = disk_handle(crate::Kind::Usb.most());
+    /// How many other controllers' links it has: the table's places
+    /// after the first - fewer than controllers::MOST - 1 with `kind usb
+    /// 3`, and those handles past them are the disk's.
+    pub const OTHERS: usize = crate::Kind::Usb.most() - 1;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// review of k76-devmgr-2, bug 1: with fewer places than
+        /// controllers::MOST (`kind usb 3`, which the table accepts),
+        /// `disk.in` and `disk.look.in` move down - usbstorage must read
+        /// them where the file puts them, or it serves the read-only
+        /// channel as the writable disk.
+        #[test]
+        fn usbstorage_reads_the_disk_where_its_file_puts_it_for_every_count() {
+            for most in 1..=usb::class::controllers::MOST {
+                let grants = crate::grant_lines_with("usbstorage", 1, |kind| if kind == crate::Kind::Usb { most } else { kind.most() });
+                let place = |name: &str| grants.iter().position(|line| line.split_whitespace().nth(1) == Some(name)).map(|p| p as u64);
+                assert_eq!(place("disk.in"), Some(disk_handle(most)), "disk.in with {most} USB places");
+                assert_eq!(place("disk.look.in"), Some(disk_handle(most) + 1), "disk.look.in with {most} USB places");
+                assert_eq!(place("usbstorage.link2").unwrap_or(OTHERS_AT), OTHERS_AT);
+            }
+        }
     }
 }

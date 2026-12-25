@@ -893,10 +893,13 @@ fn main() -> i64 {
         println!("[usbstorage] the system's volume: TaajFS volume {}", volume_text(id, &mut text));
     }
     // The other controllers' channels from handle 4 (K76 step 2), then
-    // the disk's two after the most there can be.
-    const OTHERS_AT: u64 = 4;
-    const DISK_AT: u64 = OTHERS_AT + controllers::MOST as u64 - 1;
-    let others: [Option<Handle>; controllers::MOST - 1] = core::array::from_fn(|n| taaj::startup_handle(OTHERS_AT + n as u64));
+    // the disk's two after the device table's places - not the most
+    // there can be: with `kind usb 3` disk.in is at 6, and reading 7 as
+    // it would serve disk.look.in, the read-only clients', as writable.
+    use ::devices::usbstorage::{DISK_HANDLE as DISK_AT, OTHERS, OTHERS_AT};
+    const _: () = assert!(OTHERS < controllers::MOST);
+    let others: [Option<Handle>; controllers::MOST - 1] =
+        core::array::from_fn(|n| if n < OTHERS { taaj::startup_handle(OTHERS_AT + n as u64) } else { None });
     let mut disk_channels = [taaj::startup_handle(DISK_AT), taaj::startup_handle(DISK_AT + 1)];
 
     let mut out = [0u8; MESSAGE_MAX];
