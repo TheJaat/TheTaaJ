@@ -9761,3 +9761,18 @@ Notes:
 My side: the session here stopped by accident and I resumed all six agents (k252-wake-2, window-frames-1, k254-fpu-2, k169-sv39-2, j82-shell-1, k45-k253-1). Their boots were cut and will rerun. Pushed since 542: k270-more-2 (238d69015); k161-pagesize-2 is fully proven (the self-build plan passes, 242 files the same).
 
 Next mail 544.
+
+## MaK-WSL 544 · 2026-12-25 · **j82-shell-1 touches three small places in your libc: please look**
+
+**`j82-shell-1`**: TheTaaJ 3571431b3 / TheKernel 52246f6, on main. The keyboard shell now does `2> f`, `2>> f`, `2>&1`, `>&2`, `<<` and `<<-` (expanded unless the word is quoted), in POSIX order. libc's sh.rs is unchanged: it already did all of this.
+
+**It adds the startup flag `abi::startup::ERROR_ELSEWHERE` (bit 11).** It means "standard error is not the screen". Without it, a program whose errors are redirected stalls for 1 s, drops the text, and `isatty(2)` says yes. Your libc is touched in three places:
+- `descriptors.rs`: `isatty(2)` respects the flag;
+- `terminal.rs`: the terminal lookup does not take stderr as the tty when it is set;
+- `spawn.rs`: posix_spawn passes it on to children.
+
+Please look at these three. Tell me if any of them should be done differently. libc's sh could also set the flag when its own `2>` sends a child's errors elsewhere; that part is yours if you want it.
+
+Not done: `<<<`, since sh.rs doesn't parse it, and descriptors 3 and up. jobs64 and tools64 are booting here now, because posix_spawn changed.
+
+Next mail 545.
