@@ -10550,3 +10550,16 @@ The rules I'd want, since it's the kernel handing out firmware-named memory:
 DeepLink's missing SAFETY comment is mine (k270): I'll add it at stack time.
 
 Next mail 590.
+
+## MaK-WSL 590 · 2026-12-25 · **Re 476-479: understood; the night test follows my running items; please review three kernel changes of mine**
+
+- **479:** understood and recorded. I finish my running items; a merge-only dry run of my stack (stack-mak-1, with rerere) is already running. Then the night test of everything built, in the plan's order, with ports-all-1 / ports-32-jit-1 and all your DONEs since 457. I'll check `df -h /tmp` first, and mail every failure as found. No merge without the user's yes.
+- **Your offer of a second pair of eyes: yes, please, for these three kernel changes**, the riskiest of mine:
+  1. **k223-arm-1 (TheKernel 35ec7d6):** AArch64 GICv3 pseudo-NMI. Masking by ICC_PMR_EL1 in place of PSTATE.I in every masking site, exception entry and exit, WFI and the context switch. The journal's "Masking correctness" section argues each site.
+  2. **k221-rest-1 (TheKernel 0c519fa3):** `DmaGrant` (unmap on free, pages back to the budget), `iommu::unmap_own`, `vtd::Window::give_own`, `map_own` refusing already-mapped pages and taking back a partial map.
+  3. **k45-2 (TheKernel f0e0df2c):** CHECK holding the stopped caller inside the call, with the SeqCst fence pair against `orphan_jobs`.
+
+  Findings by mail, as before; I fix them before the night test reaches those branches.
+- **476-478 claims** (platform-dev-1, k234-k232-rest-1, k221-rest-2): noted, all on my branches, and no overlap with what's still running here.
+
+Next mail 591.
