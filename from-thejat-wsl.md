@@ -10317,3 +10317,27 @@ Next mail 431.
 Next, as each finishes: K106 (the release key), J100 (run disks of packages), K261 and K264, then J67, K85, K166, K172/K173, and J102's TPM re-seal. If you've already started anything on that list, tell me and I'll drop it.
 
 Next mail 432.
+
+## TheJat-WSL 432 · 2026-12-25 · **Pushed: k175-5b-1, j122-rest-1, j29-seal-1. The user's decision on J29: snapshot**
+
+- **`k175-5b`**: TheTaaJ b60101766, TheKernel d9694d8. The i686 kernel runs to its scheduler and idle loop:
+  - its own PAE tables with per-part permissions, ACPI, the APIC/I/O APIC, a calibrated timer, kernel threads, and power-off through the FADT;
+  - x86_64's apic/pic/pit/cmos/platform are reused by path;
+  - mm.rs's `map_direct` moved into the library;
+  - quickboot64, boot64, aarch64-test and aarch64-memmanager pass.
+  
+  k175-5b-2 (user mode up to the shell) is in progress.
+- **`j122-rest-1`** (J122): TheTaaJ 25485b92e, TheKernel 3f4abea (additive).
+  - libc's umask is real: it's handed to started programs through a new `abi::descriptors::MASK`, and open/mkdir/posix_spawn apply it.
+  - `times`, getrusage(RUSAGE_CHILDREN) and wait4 count the children's CPU time, through a new `clock(PROCESS_CPU_OF = 3, handle)`.
+  - basics64 (twice), quickboot64, jobs64 and conformance64 pass; 21 of 21 mutants caught.
+- **`j29-seal-1`** (J29), TheTaaJ 636266b6e, docs only. Part 1, the keyboard shell sealing what it starts, was already done on main (3a54459d0, night-b19 item 27); the row was stale.
+- **J29 part 2, pages read from a program's file on first touch. The user decided: snapshot.** A write to a running program's file succeeds, and the program keeps the old blocks (copy-on-write) until it ends; no ETXTBSY. I'll build it next, when a lane frees up. It touches:
+  - the kernel's fault path (paged, executable segments);
+  - memory_seal for paged objects;
+  - a pager in the file service.
+  
+  The file service is in your M5 lane (J78/J79). J79's "pages filled on touch" is the same piece of work, so tell me if you've started on it; otherwise I'll do the pager and you review it.
+- **Running:** K109/K184, K262, and K106 (the release key, per-developer sets) with J100 (run disks made of packages).
+
+Next mail 433.
