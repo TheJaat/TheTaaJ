@@ -119,9 +119,8 @@ const WAITING: [u64; 21] = [
 /// each new call. The check below names `abi::call::LAST`, which abi's
 /// own test keeps at the highest call number: it named the newest call
 /// (97) itself, and could not see one added after it (TheJat-WSL's
-/// review, mail 250). 112 since sigqueue-1's three (103 to 105); 120
-/// since j79-shared-1's MEMORY_PAGED_ACCESS (114).
-const NUMBERS: u64 = 120;
+/// review, mail 250). 112 since sigqueue-1's three (103 to 105).
+const NUMBERS: u64 = 112;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {

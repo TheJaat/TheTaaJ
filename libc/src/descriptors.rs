@@ -921,25 +921,28 @@ pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, ob
     }
 }
 
-/// `__taaj_file_share(fd, offset, length, writable, object, file_bytes)`
-/// (for mmap.c, j79-shared-1): the file `fd` names mapped shared - the
-/// file service's one object of the file for every program mapping it
-/// so (protocol::MAP_SHARE), from the file's start: the mapping is at
+/// `__taaj_file_share(fd, offset, length, writable, object, file_bytes,
+/// hold)` (for mmap.c, j79-shared-1): the file `fd` names mapped shared -
+/// the file service's one object of the file for every program mapping
+/// it so (protocol::MAP_SHARE), from the file's start: the mapping is at
 /// `offset` inside it, `length` bytes. Writable if `writable`, which `fd`
-/// must be open for. The service holds the object while `fd`'s open file
-/// is open: the caller keeps a descriptor of it for as long as the
-/// mapping lives. 0 with the handle in `*object` and how many of the
-/// mapping's bytes are the file's in `*file_bytes`; -1 if there is none
-/// to have (not a file, a store that keeps no such objects, the room
-/// full): the caller copies, as before; or an errno, more than 0: EACCES
-/// for a descriptor not open for reading, or for writing when
+/// must be open for. The service holds the object while the open file is
+/// open: `*hold` is a handle of its channel, no descriptor - not in the
+/// table, so never given to a child, nor closed by close, dup2 or
+/// closefrom; the caller keeps it for as long as the mapping lives, syncs
+/// through it (`__taaj_hold_sync`), and closes it after unmapping. 0 with
+/// the handle in `*object` and how many of the mapping's bytes are the
+/// file's in `*file_bytes`; -1 if there is none to have (not a file, a
+/// store that keeps no such objects, the room full, no handle left for
+/// the hold): the caller copies, as before; or an errno, more than 0:
+/// EACCES for a descriptor not open for reading, or for writing when
 /// `writable`.
 ///
 /// # Safety
-/// `object` and `file_bytes` must be valid for a write each.
+/// `object`, `file_bytes` and `hold` must be valid for a write each.
 #[no_mangle]
-pub unsafe extern "C" fn __taaj_file_share(fd: c_int, offset: i64, length: u64, writable: c_int, object: *mut u64, file_bytes: *mut u64) -> c_int {
-    if object.is_null() || file_bytes.is_null() {
+pub unsafe extern "C" fn __taaj_file_share(fd: c_int, offset: i64, length: u64, writable: c_int, object: *mut u64, file_bytes: *mut u64, hold: *mut u64) -> c_int {
+    if object.is_null() || file_bytes.is_null() || hold.is_null() {
         return -1;
     }
     let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
@@ -952,17 +955,40 @@ pub unsafe extern "C" fn __taaj_file_share(fd: c_int, offset: i64, length: u64, 
         return EACCES;
     }
     let flags = taaj::files::MAP_SHARE | if writable != 0 { taaj::files::MAP_SHARE_WRITE } else { 0 };
+    // The hold first: without it the service would let go of the object
+    // when the program closes `fd`, and later writes through the mapping
+    // would reach no file.
+    let Ok(kept) = file.file.share() else { return -1 };
     match file.file.map_flags(offset, length, flags) {
         Ok((handle, bytes)) => {
-            // SAFETY: the caller's promise; neither is null.
+            // SAFETY: the caller's promise; none is null.
             unsafe {
                 object.write(handle);
                 file_bytes.write(bytes);
+                hold.write(kept);
             }
             0
         }
-        Err(FileError::Refused(taaj::files::Status::ReadOnly)) => EACCES,
-        Err(_) => -1,
+        Err(error) => {
+            let _ = taaj::close(kept);
+            match error {
+                FileError::Refused(taaj::files::Status::ReadOnly) => EACCES,
+                _ => -1,
+            }
+        }
+    }
+}
+
+/// `__taaj_hold_sync(hold)` (for mmap.c's msync, j79-shared-1): the file
+/// a shared mapping's hold (`__taaj_file_share`) is of, synced - its
+/// dirty pages written to it, and committed. 0, or an errno: EIO if some
+/// of its pages could not be written since the last sync asked (told
+/// once), or the service could not be reached.
+#[no_mangle]
+pub extern "C" fn __taaj_hold_sync(hold: u64) -> c_int {
+    match taaj::files::File::sync_channel(hold) {
+        Ok(()) => 0,
+        Err(_) => EIO,
     }
 }
 
@@ -1381,8 +1407,10 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
         None => Err(EBADF),
     });
     match found {
-        Ok(Some(file)) => match file.lock().file.stat() {
-            Ok(_) => 0,
+        // A sync (j79-shared-1): a shared mapping's pages written first,
+        // and a write-back error since the last told.
+        Ok(Some(file)) => match file.lock().file.sync() {
+            Ok(()) => 0,
             Err(_) => fail(EIO),
         },
         Ok(None) => 0,

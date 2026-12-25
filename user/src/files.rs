@@ -2640,6 +2640,22 @@ impl File {
         Ok((kind, size, protocol::stamp(payload), protocol::time(payload)))
     }
 
+    /// fsync (j79-shared-1): a STAT with `protocol::STAT_SYNC` - the
+    /// service writes a shared mapping's dirty pages to the file first,
+    /// and refuses it (DiskError) if some could not be written since the
+    /// last one was asked. A service from before answers it as a STAT.
+    pub fn sync(&self) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        self.call(Request::new(protocol::STAT, "", protocol::STAT_SYNC), &mut reply).map(|_| ())
+    }
+
+    /// `sync` through a copy of a file's channel (`share`'s): libc's hold
+    /// of a shared mapping, which is no descriptor. Asked the old way.
+    pub fn sync_channel(channel: Handle) -> Result<(), FileError> {
+        let mut reply = MessageBuffer::zeroed();
+        exchange(Way::from(channel), crate::ANSWER_WAIT, Request::new(protocol::STAT, "", protocol::STAT_SYNC), &[], &mut reply).map(|_| ())
+    }
+
     /// Everything STAT says of it (J76).
     pub fn metadata(&self) -> Result<Metadata, FileError> {
         let mut reply = MessageBuffer::zeroed();

@@ -39,7 +39,8 @@ int __taaj_file_map(int fd, long long offset, unsigned long long length, unsigne
                     unsigned long long *file_bytes);
 int __taaj_file_read_into(int fd, unsigned long long handle, unsigned long long *got);
 int __taaj_file_share(int fd, long long offset, unsigned long long length, int writable, unsigned long long *handle,
-                      unsigned long long *file_bytes);
+                      unsigned long long *file_bytes, unsigned long long *hold);
+int __taaj_hold_sync(unsigned long long hold);
 int __taaj_shm_object(int fd, unsigned long long *handle, unsigned long long *size, int *writable);
 void *__taaj_shm_map(unsigned long long handle, int writable);
 
@@ -80,10 +81,13 @@ static struct mapping {
     int writable;
     /* A shared mapping of a file that is the file service's object of it
      * (j79-shared-1): mapped whole from `base`, the mapping `offset` into
-     * it; `fd` keeps the file open - what holds the object in the
-     * service - and nothing is written back here. */
+     * it; `hold` keeps the file open - what holds the object in the
+     * service. A handle of the file's channel, no descriptor: never given
+     * to a child, and no close, dup2 or closefrom of the program's can
+     * close it. Nothing is written back here. */
     int shared;
     char *base;
+    unsigned long long hold;
 } *mappings;
 static size_t mapping_count, mapping_room;
 
@@ -261,18 +265,19 @@ static void *map_private(size_t rounded, int writable, int fd, off_t offset)
 /* A shared mapping of a file (j79-shared-1): the file service's one
  * memory object of the file, from its start - every program mapping the
  * file shared maps the same pages, so a write through one is seen by all,
- * and by read() (the service writes the pages to the file before it
- * serves anything about it, and puts a write() into them). Its pages are
- * read in as they are touched. Mapped whole, the mapping at `offset`
- * inside it. A descriptor of the file is kept while the mapping lives:
- * the service holds the object while the file is open here, and writes
- * its pages to the file when it closes. MAP_FAILED with errno; NULL
- * where there is no such object (another store, the service's room
- * full): the caller copies, as before. */
+ * and by read() (the service writes the pages a mapping wrote - the
+ * kernel marks them - to the file before it serves anything about it,
+ * and puts a write() into them). Its pages are read in as they are
+ * touched. Mapped whole, the mapping at `offset` inside it. A handle of
+ * the file's channel is kept while the mapping lives (`hold`): the
+ * service holds the object while the file is open here, and writes its
+ * pages to the file when it closes. MAP_FAILED with errno; NULL where
+ * there is no such object (another store, the service's room full): the
+ * caller copies, as before. */
 static void *map_shared(size_t rounded, int writable, int fd, off_t offset)
 {
-    unsigned long long handle, file_bytes;
-    int got = __taaj_file_share(fd, offset, rounded, writable, &handle, &file_bytes);
+    unsigned long long handle, file_bytes, hold;
+    int got = __taaj_file_share(fd, offset, rounded, writable, &handle, &file_bytes, &hold);
     if (got < 0)
         return NULL;
     if (got > 0) {
@@ -280,22 +285,19 @@ static void *map_shared(size_t rounded, int writable, int fd, off_t offset)
         return MAP_FAILED;
     }
     char *base = __taaj_shm_map(handle, writable);
-    int kept = base != NULL ? dup(fd) : -1;
     struct mapping m = {
-        .start = base != NULL ? base + offset : NULL, .length = rounded, .fd = kept, .offset = offset, .file_bytes = file_bytes,
-        .object = handle, .size = -1, .writable = writable, .shared = 1, .base = base,
+        .start = base != NULL ? base + offset : NULL, .length = rounded, .fd = -1, .offset = offset, .file_bytes = file_bytes,
+        .object = handle, .size = -1, .writable = writable, .shared = 1, .base = base, .hold = hold,
     };
     pthread_mutex_lock(&lock);
-    int failed = base == NULL || kept < 0 || remember_locked(&m) != 0;
+    int failed = base == NULL || remember_locked(&m) != 0;
     pthread_mutex_unlock(&lock);
     if (failed) {
-        int why = base != NULL && kept < 0 ? errno : ENOMEM;
         if (base != NULL)
             __taaj_unmap(base);
-        if (kept >= 0)
-            close(kept);
         __taaj_object_close(handle);
-        errno = why;
+        __taaj_object_close(hold);
+        errno = ENOMEM;
         return MAP_FAILED;
     }
     return m.start;
@@ -422,6 +424,7 @@ static int remember(void *start, size_t length, int fd, off_t offset, size_t fil
         mappings[mapping_count].object = NO_OBJECT;
         mappings[mapping_count].shared = 0;
         mappings[mapping_count].base = NULL;
+        mappings[mapping_count].hold = 0;
         mapping_count++;
     }
     pthread_mutex_unlock(&lock);
@@ -549,11 +552,14 @@ int munmap(void *address, size_t length)
             continue;
         if (from == start && rounded >= mappings[i].length) {
             write_back(&mappings[i], start, mappings[i].length);
-            /* Unmapped before its descriptor closes: the service writes
-             * a shared object's pages to the file when that closes. */
+            /* Unmapped before its hold closes: the service writes a
+             * shared object's pages to the file when that closes - every
+             * write through this mapping is in them by then. */
             __taaj_unmap(mappings[i].base != NULL ? mappings[i].base : address);
             if (mappings[i].fd >= 0)
                 close(mappings[i].fd);
+            if (mappings[i].shared)
+                __taaj_object_close(mappings[i].hold);
             unsigned long long object = mappings[i].object;
             mappings[i] = mappings[--mapping_count];
             object_gone_locked(object);
@@ -633,10 +639,14 @@ int msync(void *address, size_t length, int flags)
             size_t part = length < (size_t)(end - from) ? length : (size_t)(end - from);
             /* The file service's object (j79-shared-1): the file already
              * reads what was written; MS_SYNC puts it on the disk - the
-             * service writes the pages to the file before it answers. */
+             * service writes the dirty pages to the file before it
+             * answers - and is told if some could not be written. */
             if (mappings[i].shared) {
-                if (!(flags & MS_ASYNC) && fsync(mappings[i].fd) != 0)
+                int failed = (flags & MS_ASYNC) ? 0 : __taaj_hold_sync(mappings[i].hold);
+                if (failed != 0) {
+                    errno = failed;
                     result = -1;
+                }
             } else if (write_back(&mappings[i], from, part) != 0)
                 result = -1; /* errno from pwrite */
             break;

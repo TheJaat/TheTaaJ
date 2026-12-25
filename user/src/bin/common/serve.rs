@@ -484,7 +484,7 @@ fn shm(shared: Option<&mut fileserver::shm::Shared>, access: Access, root: bool,
 /// for the answer (to map, read-only or copy-on-write, and to pass on),
 /// and the reply. Otherwise the reply alone: why not.
 #[allow(clippy::too_many_arguments)]
-fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Pagers, shared: &mut fileserver::shared::Shared, holder: Option<u64>, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Pagers, shared: &mut fileserver::shared::Shared, holder: Option<(u64, NodeId)>, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
     fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
         reply[0] = status as u8;
         (1, None)
@@ -518,7 +518,7 @@ fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, pagers: &mut Page
     }
     // Shared (j79-shared-1): the file's one object for every mapping.
     if target.share {
-        return map_shared(store, shared, holder, &target, reply);
+        return map_shared(store, nodes, shared, holder, &target, reply);
     }
     // Not NotPermitted, which the client takes as "no MAPs here" for a
     // while (`Files::map`): a big file's MAP_PAGED may still be answered.
@@ -827,20 +827,21 @@ fn fill_pages(store: &mut impl Store, pager: &mut Pager, buffer: &mut Vec<u8>, o
 /// channels and its turns in the loop.
 ///
 /// The kernel's side of a shared object, as `fileserver::shared` asks for
-/// it: MEMORY_PAGED_ACCESS through the pager's handle.
-struct InPlaceCalls;
+/// it: MEMORY_SUPPLY's SUPPLY_WRITE and SUPPLY_TAKE_DIRTY through the
+/// pager's handle (WRITE and PAGER).
+struct KernelCalls;
 
-impl fileserver::shared::InPlace for InPlaceCalls {
-    fn read(&mut self, object: u64, offset: u64, out: &mut [u8]) -> (fileserver::shared::Found, u16) {
-        match taaj::memory_paged_read(object, offset, out) {
+impl fileserver::shared::Kernel for KernelCalls {
+    fn write(&mut self, object: u64, offset: u64, bytes: &[u8]) -> (fileserver::shared::Found, u16) {
+        match taaj::memory_supply_write(object, offset, bytes) {
             Ok((code, stores)) => (fileserver::shared::Found::from_code(code), stores),
             Err(_) => (fileserver::shared::Found::Gone, 0),
         }
     }
-    fn write(&mut self, object: u64, offset: u64, bytes: &[u8]) -> (fileserver::shared::Found, u16) {
-        match taaj::memory_paged_write(object, offset, bytes) {
-            Ok((code, stores)) => (fileserver::shared::Found::from_code(code), stores),
-            Err(_) => (fileserver::shared::Found::Gone, 0),
+    fn take_dirty(&mut self, object: u64, from: u64, out: &mut [u8]) -> (fileserver::shared::Take, u32) {
+        match taaj::memory_take_dirty(object, from, out) {
+            Ok((what, page, sent)) => (fileserver::shared::Take::from_answer(what, page), sent),
+            Err(_) => (fileserver::shared::Take::Gone, 0),
         }
     }
 }
@@ -850,48 +851,76 @@ impl fileserver::shared::InPlace for InPlaceCalls {
 /// microseconds, so this is never reached but by a kernel that lost one.
 const SETTLE_TRIES: u32 = 10_000;
 
-/// A file mapped shared: the request on node `holder` (an open file's
-/// number in the port's keys) for `target`, answered - the file's object,
-/// the one kept or one made now, its handle for the answer. The node
-/// holds it while it is open.
-fn map_shared(store: &mut impl Store, shared: &mut fileserver::shared::Shared, holder: Option<u64>, target: &fileserver::nodes::MapTarget, reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+/// The shared objects' paths from their holders' nodes, as they are now
+/// (`Shared::follow`): a rename moved them, a removal or a rename over
+/// set them aside, a file gone detached its objects.
+fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
+    shared.follow(|node| match nodes.resolve(node, "") {
+        Ok((path, _)) => fileserver::shared::Located::At(path),
+        Err(_) => fileserver::shared::Located::Gone,
+    });
+}
+
+/// The pages all shared objects may hold (`fileserver::shared::room_pages`).
+fn shared_room() -> u64 {
+    fileserver::shared::room_pages(taaj::memory_limit(0), MAP_HEADROOM, taaj::page_size())
+}
+
+/// A file mapped shared: the request on the open file `holder` (its
+/// number in the port's keys, and its node) for `target`, answered - the
+/// file's object, the one kept or one made now, its handle for the
+/// answer. The node holds it while it is open.
+#[allow(clippy::too_many_arguments)]
+fn map_shared(
+    store: &mut impl Store,
+    nodes: &Nodes,
+    shared: &mut fileserver::shared::Shared,
+    holder: Option<(u64, NodeId)>,
+    target: &fileserver::nodes::MapTarget,
+    reply: &mut [u8; MESSAGE_MAX],
+) -> (usize, Option<Handle>) {
     let refused = |reply: &mut [u8; MESSAGE_MAX], status: Status| {
         reply[0] = status as u8;
         (1, None)
     };
     // Only an open file's channel holds it: a mapping keeps one.
-    let Some(holder) = holder else { return refused(reply, Status::BadRequest) };
+    let Some((key, node)) = holder else { return refused(reply, Status::BadRequest) };
     let page = taaj::page_size();
+    shared_follow(nodes, shared);
     let path = &target.key.path;
     let identity = store.identity(path);
     let Some(end) = target.key.offset.checked_add(target.key.length).and_then(|end| end.checked_next_multiple_of(page)) else {
         return refused(reply, Status::BadRequest);
     };
-    let index = match shared.find(path, identity, end) {
-        Some(index) => index,
+    let (index, made) = match shared.find(path, identity, end) {
+        Some(index) => (index, false),
         None => {
             let Some(whole) = target.key.size.checked_next_multiple_of(page) else { return refused(reply, Status::TooBig) };
             let size = whole.max(end);
             if size > protocol::PAGED_MAX {
                 return refused(reply, Status::TooBig);
             }
-            if shared.files.len() >= fileserver::shared::SHARED_MAX
-                || !fileserver::shared::room_for(size, shared.total(), taaj::memory_limit(0), taaj::memory_used(), MAP_HEADROOM)
-            {
+            // Room counted in pages there, not sizes: a new object costs
+            // nothing until touched, but none is made once the room is
+            // spent (the client copies, as before).
+            if shared.files.len() >= fileserver::shared::SHARED_MAX || shared.resident() >= shared_room() {
                 return refused(reply, Status::Busy);
             }
             let id = shared.next_id();
             let Ok((ask, channel)) = taaj::channel_create() else { return refused(reply, Status::Busy) };
-            // A swap object: written by its mappings, each page sent here
-            // (STORE) before the kernel drops it.
-            let object = taaj::memory_paged_flags(size, ask, id, abi::pager::SWAP);
+            // A file's object: its pages' writes tracked by the kernel,
+            // each dirty page sent here (STORE) before it is dropped, a
+            // clean one told (DROP); this handle alone has PAGER.
+            let object = taaj::memory_paged_flags(size, ask, id, abi::pager::SWAP | abi::pager::FILE);
             // The kernel's end is the object's: gone with it, which tells us.
             let _ = taaj::close(ask);
             let Ok(object) = object else {
                 let _ = taaj::close(channel);
                 return refused(reply, Status::Busy);
             };
-            let Ok(pager) = taaj::duplicate(object, taaj::rights::WRITE) else {
+            // The pager's handle: WRITE and PAGER, no READ - it does not
+            // keep the object alive.
+            let Ok(pager) = taaj::duplicate(object, taaj::rights::WRITE | taaj::rights::PAGER) else {
                 close_all(&[object, channel]);
                 return refused(reply, Status::Busy);
             };
@@ -900,25 +929,35 @@ fn map_shared(store: &mut impl Store, shared: &mut fileserver::shared::Shared, h
             file.channel = channel;
             shared.files.push(file);
             bind(channel, SHARED | id);
-            shared.files.len() - 1
+            (shared.files.len() - 1, true)
         }
     };
+    // A program's handle: to map, never PAGER - it cannot answer, lose,
+    // write or take the object's pages as its pager.
     let rights = taaj::rights::READ | taaj::rights::DUPLICATE | taaj::rights::TRANSFER | if target.write { taaj::rights::WRITE } else { 0 };
     match taaj::duplicate(shared.files[index].strong, rights) {
         Ok(copy) => {
-            shared.hold(index, holder);
+            shared.hold(index, key, node);
             reply[0] = Status::Ok as u8;
             reply[1..9].copy_from_slice(&target.file_bytes.to_le_bytes());
             (9, Some(copy))
         }
-        Err(_) => refused(reply, Status::Busy),
+        Err(_) => {
+            // Made for this request and held by nobody: not left behind.
+            if made {
+                let file = shared.files.swap_remove(index);
+                let _ = taaj::port_unbind(port(), SHARED | file.id);
+                close_all(&[file.channel, file.object, file.strong]);
+            }
+            refused(reply, Status::Busy)
+        }
     }
 }
 
 /// What came on shared file `id`'s channel, all of it: each FILL answered
-/// from the file (and the pages after it never given, read ahead), each
-/// STORE written to it. False once the object is gone - then it is let go
-/// here too.
+/// from the file (and the pages after it never given, read ahead, within
+/// the room), each STORE written to it, each DROP counted. False once
+/// the object is gone - then it is let go here too.
 fn shared_message(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, id: u64) -> bool {
     let Some(index) = shared.index_of(id) else { return false };
     let page = taaj::page_size();
@@ -932,11 +971,23 @@ fn shared_message(name: &str, store: &mut impl Store, shared: &mut fileserver::s
                 Some((abi::pager::FILL, key, offset)) if key == id && offset % page == 0 => {
                     let first = offset / page;
                     let object = shared.files[index].object;
-                    match shared.fill_run(store, index, first, READ_AHEAD, &mut buffer) {
+                    let budget = fileserver::shared::fill_budget(shared.resident(), shared_room(), READ_AHEAD, taaj::memory_used(), taaj::memory_limit(0), MAP_HEADROOM, page);
+                    let ahead = match budget {
+                        fileserver::shared::Budget::Run(ahead) => ahead,
+                        fileserver::shared::Budget::Lose => {
+                            println!("[{name}] /{}: no room for a shared page: its toucher is ended", shared.files[index].path);
+                            gone |= matches!(taaj::memory_lose(object, offset), Err(Error::PeerClosed));
+                            if gone {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    match shared.fill_run(store, index, first, ahead, &mut buffer) {
                         Ok(count) => {
                             for (k, chunk) in buffer.chunks_exact(page as usize).take(count as usize).enumerate() {
                                 match taaj::memory_supply(object, (first + k as u64) * page, chunk) {
-                                    Ok(()) => shared.files[index].mark_given(first + k as u64),
+                                    Ok(()) => shared.files[index].supplied(first + k as u64),
                                     Err(Error::PeerClosed) => {
                                         gone = true;
                                         break;
@@ -954,9 +1005,12 @@ fn shared_message(name: &str, store: &mut impl Store, shared: &mut fileserver::s
                     }
                 }
                 Some((abi::pager::STORE, key, offset)) if key == id && offset % page == 0 && n == abi::pager::HEADER + page as usize => {
-                    if let Err(status) = shared.stored(store, index, offset / page, &message[abi::pager::HEADER..n]) {
+                    if let Err(status) = shared.stored(store, index, offset / page, Some(&message[abi::pager::HEADER..n])) {
                         println!("[{name}] /{}: a shared page could not be written back: {status:?}", shared.files[index].path);
                     }
+                }
+                Some((abi::pager::DROP, key, offset)) if key == id && offset % page == 0 => {
+                    let _ = shared.stored(store, index, offset / page, None);
                 }
                 _ => {}
             },
@@ -982,69 +1036,75 @@ fn shared_message(name: &str, store: &mut impl Store, shared: &mut fileserver::s
     true
 }
 
-/// Shared file `index`'s pages there written to the file where they
-/// differ (`Shared::write_back`), asked again from the page it stopped at
-/// each time a STORE must be read first: the file's channel read in
-/// between, after a moment for an eviction under way to end. False if
-/// the object went meanwhile (`index` is then no longer it).
-fn shared_write_back(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, index: usize) -> bool {
-    let id = shared.files[index].id;
-    let mut from = 0;
+/// The dirty pages of shared files `ids` (every object of one file)
+/// written to the file (`Shared::write_back`), asked again each time a
+/// STORE must be read first: that object's channel read in between,
+/// after a moment for an eviction under way to end.
+fn shared_write_back(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, ids: &[u64]) {
     for _ in 0..SETTLE_TRIES {
-        match shared.write_back(store, &mut InPlaceCalls, index, from) {
-            Ok(()) => return true,
+        let group: Vec<usize> = ids.iter().filter_map(|&id| shared.index_of(id)).collect();
+        if group.is_empty() {
+            return;
+        }
+        match shared.write_back(store, &mut KernelCalls, &group) {
+            Ok(()) => return,
             Err(pending) => {
-                from = pending.page;
+                let id = shared.files[pending.index].id;
                 taaj::yield_now();
-                if !shared_message(name, store, shared, id) {
-                    return false;
-                }
+                shared_message(name, store, shared, id);
             }
         }
     }
-    println!("[{name}] /{}: page {from} never settled: not written back now", shared.files[index].path);
-    true
+    println!("[{name}] a shared file's pages never settled: not written back now");
 }
 
-/// `length` bytes at `offset` of shared file `index`, as the file has them
+/// `length` bytes at `offset` of shared file `id`, as the file has them
 /// now, put into its pages there (`Shared::written`), as
-/// `shared_write_back` goes about its pages. False if the object went.
-fn shared_written(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, index: usize, offset: u64, length: u64) -> bool {
-    let id = shared.files[index].id;
+/// `shared_write_back` goes about its pages.
+fn shared_written(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, id: u64, offset: u64, length: u64) {
     let mut from = 0;
     for _ in 0..SETTLE_TRIES {
-        match shared.written(store, &mut InPlaceCalls, index, offset, length, from) {
-            Ok(()) => return true,
+        let Some(index) = shared.index_of(id) else { return };
+        match shared.written(store, &mut KernelCalls, index, offset, length, from) {
+            Ok(()) => return,
             Err(pending) => {
                 from = pending.page;
                 taaj::yield_now();
                 if !shared_message(name, store, shared, id) {
-                    return false;
+                    return;
                 }
             }
         }
     }
-    println!("[{name}] /{}: page {from} never settled: a write not put in its mapping", shared.files[index].path);
-    true
+    println!("[{name}] a shared file's page {from} never settled: a write not put in its mapping");
 }
 
-/// Open file `holder` closed (its number in the port's keys): each file
-/// mapped shared that nobody holds now has its pages there written to
-/// it, and the service lets go of its object - which goes once no mapping
-/// is left either (its channel then closes).
-fn shared_released(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, holder: u64) {
-    let free = shared.released(holder);
+/// The ids of every object of the file at `path` (whose identity is
+/// `identity`).
+fn shared_ids(shared: &fileserver::shared::Shared, path: &str, identity: Option<u64>) -> Vec<u64> {
+    shared.of_file(path, identity).iter().map(|&index| shared.files[index].id).collect()
+}
+
+/// Open file `key` closed (its number in the port's keys): each file
+/// mapped shared that nobody holds now has its dirty pages written to it,
+/// and the service lets go of its object - which goes once no mapping is
+/// left either (its channel then closes).
+fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, key: u64) {
+    shared_follow(nodes, shared);
+    let free = shared.released(key);
     let ids: Vec<u64> = free.iter().map(|&index| shared.files[index].id).collect();
     for id in ids {
         let Some(index) = shared.index_of(id) else { continue };
-        if !shared_write_back(name, store, shared, index) {
-            continue;
-        }
+        let file = &shared.files[index];
+        let group = shared_ids(shared, &file.path.clone(), file.identity);
+        shared_write_back(name, store, shared, &group);
         let Some(index) = shared.index_of(id) else { continue };
-        let file = &mut shared.files[index];
-        if file.held && file.holds.is_empty() {
-            file.held = false;
-            let _ = taaj::close(file.strong);
+        if let Some(status) = shared.files[index].error {
+            println!("[{name}] /{}: pages of a shared mapping not written at its last close: {status:?}", shared.files[index].path);
+        }
+        if shared.files[index].held && shared.files[index].holds.is_empty() {
+            shared.let_go(index);
+            let _ = taaj::close(shared.files[index].strong);
         }
     }
 }
@@ -1056,75 +1116,90 @@ struct SharedTouch {
     identity: Option<u64>,
     op: u8,
     number: u64,
-    /// The request's data, as far as `changed_range` needs it (a WRITE's
-    /// length is its data's; WRITE_FROM's place).
-    data: Vec<u8>,
-    /// A RENAME's second path, from the root.
-    to: Option<String>,
-    size: u64,
-    stamp: u64,
+    /// A WRITE's or WRITE_FROM's length (`write_length`).
+    length: u64,
+    /// The file's size before.
+    before: u64,
 }
 
-/// Before a request is served: if it names a file mapped shared, every
-/// page there of that file written to it - the request reads what the
-/// mappings wrote - and the request noted (`SharedTouch`).
-fn shared_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, node: NodeId, message: &[u8]) -> Option<SharedTouch> {
+/// Before a request is served: if it names a file mapped shared, the
+/// dirty pages of every object of that file written to it - the request
+/// reads what the mappings wrote - and the request noted (`SharedTouch`).
+/// An fsync's STAT (`protocol::STAT_SYNC`) is refused, unserved, with a
+/// write-back error noted since the last one (the second).
+fn shared_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, node: NodeId, message: &[u8]) -> (Option<SharedTouch>, Option<Status>) {
+    if shared.is_empty() {
+        return (None, None);
+    }
+    let Some(request) = Request::decode(message) else { return (None, None) };
+    let Ok((path, _)) = nodes.resolve(node, request.name) else { return (None, None) };
+    shared_follow(nodes, shared);
+    let identity = store.identity(&path);
+    let ids = shared_ids(shared, &path, identity);
+    if ids.is_empty() {
+        return (None, None);
+    }
+    shared_write_back(name, store, shared, &ids);
+    let refusal = if request.op == protocol::STAT && request.number == protocol::STAT_SYNC {
+        let group: Vec<usize> = ids.iter().filter_map(|&id| shared.index_of(id)).collect();
+        shared.take_error(&group)
+    } else {
+        None
+    };
+    let touch = SharedTouch {
+        before: store.size(&path).unwrap_or(0),
+        length: fileserver::shared::write_length(request.op, request.data),
+        path,
+        identity,
+        op: request.op,
+        number: request.number,
+    };
+    (Some(touch), refusal)
+}
+
+/// After the request: the bytes its op changed (`changes`: a write's
+/// own, the file's end moved - not judged by its stamp, which a second
+/// write in one commit leaves as it was) put into the pages there of
+/// each of the file's objects still at its path.
+fn shared_after(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, touch: SharedTouch) {
+    shared_follow(nodes, shared);
+    let after = store.size(&touch.path).unwrap_or(0);
+    let ranges = fileserver::shared::changes(touch.op, touch.number, touch.length, touch.before, after);
+    if ranges.is_empty() {
+        return;
+    }
+    for id in shared_ids(shared, &touch.path, touch.identity) {
+        for &(offset, length) in &ranges {
+            shared_written(name, store, shared, id, offset, length);
+        }
+    }
+}
+
+/// An output stream's bytes about to go into `path` (`take_from`): the
+/// dirty pages of a file mapped shared written first, so a page's old
+/// bytes past the file's end cannot later go over what the stream adds.
+/// Returns the ids of its objects and the file's size before, for
+/// `shared_stream_after`; None if the file is not mapped shared.
+fn shared_stream_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, path: &str) -> Option<(Vec<u64>, u64)> {
     if shared.is_empty() {
         return None;
     }
-    let request = Request::decode(message)?;
-    let (path, _) = nodes.resolve(node, request.name).ok()?;
-    let identity = store.identity(&path);
-    let files = shared.of_file(&path, identity);
-    if files.is_empty() {
+    shared_follow(nodes, shared);
+    let ids = shared_ids(shared, path, store.identity(path));
+    if ids.is_empty() {
         return None;
     }
-    let ids: Vec<u64> = files.iter().map(|&index| shared.files[index].id).collect();
-    for &id in &ids {
-        if let Some(index) = shared.index_of(id) {
-            shared_write_back(name, store, shared, index);
-        }
-    }
-    // Two objects of one file (a mapping longer than the first object,
-    // made after it): each has its pages there made the file's again, so
-    // what one wrote is in the other - at each request about the file,
-    // not at once (sys/mman.h says so).
-    if ids.len() > 1 {
-        for &id in &ids {
-            if let Some(index) = shared.index_of(id) {
-                let whole = shared.files[index].pages * shared.page;
-                shared_written(name, store, shared, index, 0, whole);
-            }
-        }
-    }
-    let to = (request.op == protocol::RENAME)
-        .then(|| core::str::from_utf8(request.data).ok().and_then(|to| nodes.resolve(node, to).ok()).map(|(to, _)| to))
-        .flatten();
-    let data = if request.op == protocol::WRITE_FROM { request.data.get(..16).unwrap_or(&[]).to_vec() } else { alloc::vec![0u8; request.data.len()] };
-    Some(SharedTouch { size: store.size(&path).unwrap_or(0), stamp: store.stamp(&path).unwrap_or(0), path, identity, op: request.op, number: request.number, data, to })
+    shared_write_back(name, store, shared, &ids);
+    Some((ids, store.size(path).unwrap_or(0)))
 }
 
-/// After the request: if it changed the file, what it changed put into
-/// the pages there of each of the file's shared objects - a WRITE's bytes
-/// alone, the whole file for anything else (a cut, a whole write). A
-/// rename followed.
-fn shared_after(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, touch: SharedTouch) {
-    if let Some(to) = touch.to.as_deref() {
-        if store.stat(&touch.path).is_err() {
-            shared.renamed(store, &touch.path, to);
+/// The stream's bytes put into the file's pages there: what it grew by.
+fn shared_stream_after(name: &str, store: &mut impl Store, shared: &mut fileserver::shared::Shared, path: &str, (ids, before): (Vec<u64>, u64)) {
+    let after = store.size(path).unwrap_or(0);
+    for (offset, length) in fileserver::shared::changes(protocol::STREAM_OUT, 0, 0, before, after) {
+        for &id in &ids {
+            shared_written(name, store, shared, id, offset, length);
         }
-        return;
-    }
-    let (Ok(size), Ok(stamp)) = (store.size(&touch.path), store.stamp(&touch.path)) else { return };
-    if size == touch.size && stamp == touch.stamp {
-        return;
-    }
-    let range = fileserver::shared::changed_range(touch.op, touch.number, &touch.data, touch.size, size);
-    let ids: Vec<u64> = shared.of_file(&touch.path, touch.identity).iter().map(|&index| shared.files[index].id).collect();
-    for id in ids {
-        let Some(index) = shared.index_of(id) else { continue };
-        let (offset, length) = range.unwrap_or((0, shared.files[index].pages * shared.page));
-        shared_written(name, store, shared, index, offset, length);
     }
 }
 
@@ -2034,7 +2109,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         STREAM => {
             service.must_commit = true;
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
-                if take_from(service.store, &mut service.nodes, &mut service.streams, index, &mut service.message) {
+                if take_from(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, index, &mut service.message) {
                     bind(service.streams[index].channel, key);
                 }
             }
@@ -2103,7 +2178,7 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     // A request about a file mapped shared: what it changed put into the
     // mappings, before its answer goes (j79-shared-1).
     if let Some(touch) = service.shared_touch.take() {
-        shared_after(service.name, service.store, &mut service.shared, touch);
+        shared_after(service.name, service.store, &service.nodes, &mut service.shared, touch);
     }
     service.times.lap(SERVE);
     // Served, and the service lived: no request in the record (K148).
@@ -2129,7 +2204,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // Before any request is served, every output stream is emptied into
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
-    empty_outputs(service.store, &mut service.nodes, &mut service.streams, &mut service.message);
+    empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
     service.times.lap(OUTPUTS);
     let node = match from {
         0 => ROOT,
@@ -2199,7 +2274,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
             if !service.shared.is_empty() {
-                shared_released(name, store, &mut service.shared, id);
+                shared_released(name, store, nodes, &mut service.shared, id);
             }
             if let Some(hold) = service.hold.as_ref() {
                 hold.forget(&alloc::format!("node.{id}"));
@@ -2222,7 +2297,8 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     };
     // About a file mapped shared (j79-shared-1): what the mappings wrote
     // goes to the file first, so the request sees it.
-    service.shared_touch = shared_before(name, store, nodes, &mut service.shared, node, &message[..n]);
+    let (touch, sync_refused) = shared_before(name, store, nodes, &mut service.shared, node, &message[..n]);
+    service.shared_touch = touch;
     // Where the answer goes. In place only on an open file's or
     // directory's channel (`from` 2 on): one client's, made by it for its
     // OPEN. The root's channels are shared - by every program the
@@ -2258,6 +2334,18 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                 None => Served::Nothing,
             };
         }
+    }
+    // An fsync of a file mapped shared whose pages could not all be
+    // written to it (j79-shared-1): told, unserved, once.
+    if let Some(status) = sync_refused {
+        service.shared_touch = None;
+        for &extra in handles.iter().take(count).skip(1) {
+            let _ = taaj::close(extra);
+        }
+        return match handles[..count].first() {
+            Some(&to) => Served::Answer(answer(to, &[status as u8])),
+            None => Served::Nothing,
+        };
     }
     // Two handles: a file to open, with its channel; a stream to open,
     // with its channel; or a READ_INTO or WRITE_FROM, with its memory
@@ -2654,7 +2742,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         };
     }
     if message[0] == protocol::MAP {
-        let holder = (from >= 2).then(|| service.opened[from - 2].2);
+        let holder = (from >= 2).then(|| (service.opened[from - 2].2, service.opened[from - 2].1));
         let (length, handle) = map(store, nodes, &mut service.maps, &mut service.pagers, &mut service.shared, holder, node, &message[..n], reply);
         return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle, here });
     }
@@ -2879,7 +2967,7 @@ fn close_stream(streams: &mut Vec<Open>, index: usize) {
 /// or the reader of an input stream gone. Every message already waiting
 /// (up to STREAM_TURN) is taken, and their bytes added to the file
 /// together: one commit. Returns whether the stream is still open.
-fn take_from(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>, index: usize, message: &mut [u8; MESSAGE_MAX]) -> bool {
+fn take_from(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: &mut fileserver::shared::Shared, streams: &mut Vec<Open>, index: usize, message: &mut [u8; MESSAGE_MAX]) -> bool {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let mut gathered: Vec<u8> = Vec::new();
     let mut open = true;
@@ -2904,9 +2992,19 @@ fn take_from(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>,
             }
         }
     }
+    // Into a file mapped shared (j79-shared-1): its dirty pages written
+    // first, the stream's bytes put into its pages after.
+    let path = match &streams[index].stream {
+        Stream::Out { path } if !gathered.is_empty() => Some(path.clone()),
+        _ => None,
+    };
+    let mapped = path.as_deref().and_then(|path| shared_stream_before(name, store, nodes, shared, path));
     // A file that cannot take more: the writer is told the only way a
     // stream can tell it, by nobody being there.
     let added = streams[index].stream.add(store, &gathered).is_ok();
+    if let (Some(path), Some(mapped)) = (path.as_deref(), mapped) {
+        shared_stream_after(name, store, shared, path, mapped);
+    }
     // Bytes added to a file: a change, for the watches.
     if added && !gathered.is_empty() {
         if let Stream::Out { path } = &streams[index].stream {
@@ -2921,7 +3019,7 @@ fn take_from(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>,
 }
 
 /// Everything already sent on the output streams, into their files.
-fn empty_outputs(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
+fn empty_outputs(name: &str, store: &mut impl Store, nodes: &mut Nodes, shared: &mut fileserver::shared::Shared, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
     let mut index = 0;
     while index < streams.len() {
         if !matches!(streams[index].stream, Stream::Out { .. }) {
@@ -2934,7 +3032,7 @@ fn empty_outputs(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Op
         // a writer that keeps the channel full cannot hold the requests
         // back for ever.
         while open && turns < 4 && matches!(taaj::poll(&[streams[index].channel]), Ok(Some(_))) {
-            open = take_from(store, nodes, streams, index, message);
+            open = take_from(name, store, nodes, shared, streams, index, message);
             turns += 1;
         }
         // A stream closed is out of the list: the next is at `index`.

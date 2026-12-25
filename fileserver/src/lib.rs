@@ -135,6 +135,14 @@ pub mod protocol {
     /// began (TaajFS version 6), the memory store). 25 bytes in all; an
     /// older service sends the first 17.
     pub const STAT: u8 = LONG + 6;
+    /// STAT's number for an fsync, or msync(MS_SYNC), of an open file
+    /// (j79-shared-1): answered DiskError, unserved, if a page of a
+    /// shared mapping of the file could not be written to it since the
+    /// last one asked - Linux's write-back error, told once. A service
+    /// that knows none answers it as any STAT (2 is not STAT_FOLLOW: a
+    /// link the name ends in is not followed - an open file's own
+    /// channel names nothing).
+    pub const STAT_SYNC: u64 = 2;
     /// A test of what happens when the service stops answering: it
     /// answers this, then does nothing for `number` ticks (at most
     /// STALL_MAX). Only for clients that may change files - they can

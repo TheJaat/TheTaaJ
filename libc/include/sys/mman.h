@@ -35,11 +35,15 @@
  *                      at once by every other, and by read() and by
  *                      anything else asked of the file service after
  *                      it; a write() to the file is seen by every
- *                      mapping. Its pages go to the file when the
- *                      service is asked anything about the file, when
- *                      memory runs low, and when the last mapping's
- *                      descriptor closes; msync(MS_SYNC) puts them on
- *                      the disk (fsync). PROT_WRITE needs a descriptor
+ *                      mapping. The pages a mapping wrote (the kernel
+ *                      marks them) go to the file when the service is
+ *                      asked anything about the file, when memory runs
+ *                      low, and at the last munmap; msync(MS_SYNC) and
+ *                      fsync put them on the disk, and fail with EIO if
+ *                      some could not be written since the last asked.
+ *                      The mapping holds the file open without a
+ *                      descriptor: the descriptor may be closed, a
+ *                      child is given none for it. PROT_WRITE needs a descriptor
  *                      open for writing (EACCES). Past the file's end a
  *                      mapping reads zeros, and what is written there is
  *                      never written: a mapping never makes a file
