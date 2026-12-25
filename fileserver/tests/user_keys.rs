@@ -112,10 +112,14 @@ fn user_key_is_refused_where_it_may_not_be_asked_or_means_nothing() {
     assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &[1, 2, 3]).0, Status::BadRequest);
     assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(0, &ANN_KEY)).0, Status::BadRequest, "user 0 is no user");
     assert_eq!(admin(&mut store, true, "", 9, &[]).0, Status::BadRequest);
-    // A directory with something in it keeps the key it has.
+    // A directory with something in it keeps the key it has, unless...
     assert_eq!(ask(&mut store, protocol::MKDIR, "full", &[]).0, Status::Ok);
     assert_eq!(ask(&mut store, protocol::WRITE, "full/x", b"x").0, Status::Ok);
-    assert_eq!(admin(&mut store, true, "full", protocol::USER_KEY_SET, &ANN.to_le_bytes()).0, Status::NotEmpty);
+    // Taking a key away (0) only from an empty one; giving one to a
+    // directory with files in it is a re-seal (k184-wipe-1), which needs
+    // the user's key: Locked without it.
+    assert_eq!(admin(&mut store, true, "full", protocol::USER_KEY_SET, &0u16.to_le_bytes()).0, Status::NotEmpty);
+    assert_eq!(admin(&mut store, true, "full", protocol::USER_KEY_SET, &ANN.to_le_bytes()).0, Status::Locked);
     // A volume made without per-user keys: NotSupported, every one.
     let mut plain = made(false);
     for (number, data) in [(protocol::USER_KEY_VOLUME, vec![]), (protocol::USER_KEY_ADD, key_data(ANN, &ANN_KEY)), (protocol::USER_KEY_REMOVE, ANN.to_le_bytes().to_vec())] {
@@ -152,4 +156,93 @@ fn a_users_key_stays_until_their_last_session_ends() {
     // Back: one log-in opens both files.
     assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
     assert_eq!(ask(&mut store, protocol::READ, "home/ann/more", &[]).1, b"from the second");
+}
+
+/// A home made before per-user keys (k184-wipe-1): USER_KEY_SET on it,
+/// not empty, begins its re-seal (answered 1) with the user's key loaded;
+/// the service's steps seal each file; asked again once done, 0.
+#[test]
+fn an_existing_home_is_sealed_with_its_users_key_by_the_services_steps() {
+    let mut store = made(true);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home", &[]).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home/ann", &[]).0, Status::Ok);
+    let text = b"written before her key ".repeat(200);
+    assert_eq!(ask(&mut store, protocol::WRITE, "home/ann/old", &text[..2000]).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home/ann/d", &[]).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::WRITE, "home/ann/d/deep", b"deep and old").0, Status::Ok);
+    // Not her key loaded: Locked, nothing begun.
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()).0, Status::Locked);
+    assert!(!fileserver::Store::reseal_owed(&store));
+    // Her log-in: the key, then the home's re-seal begun.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()), (Status::Ok, vec![1]));
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()), (Status::Ok, vec![1]), "under way: not begun twice");
+    let mut steps = 0;
+    let done = loop {
+        assert!(fileserver::Store::reseal_owed(&store));
+        // Answered meanwhile.
+        assert_eq!(ask(&mut store, protocol::READ, "home/ann/d/deep", &[]).1, b"deep and old");
+        steps += 1;
+        if let Some(done) = fileserver::Store::reseal_step(&mut store) {
+            break done;
+        }
+    };
+    assert_eq!(done, fileserver::ResealStep::Done { user: ANN, files: 2, others: 0 });
+    assert!(steps >= 4, "{steps}");
+    assert!(!fileserver::Store::reseal_owed(&store));
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()), (Status::Ok, vec![0]), "done: nothing begun");
+    // Her last session ends: every file of hers Locked, as a new home's.
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/old", &[]).0, Status::Locked);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/d/deep", &[]).0, Status::Locked);
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::READ, "home/ann/old", &[]).1, &text[..2000]);
+}
+
+/// Her last session ends mid re-seal: it stops, and her next log-in's
+/// USER_KEY_SET begins it again (the volume's record), to the end.
+#[test]
+fn a_reseal_stopped_by_a_log_out_is_begun_again_at_the_next_log_in() {
+    let mut store = made(true);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home", &[]).0, Status::Ok);
+    assert_eq!(ask(&mut store, protocol::MKDIR, "home/ann", &[]).0, Status::Ok);
+    for n in 0..5 {
+        assert_eq!(ask(&mut store, protocol::WRITE, &format!("home/ann/f{n}"), b"old file").0, Status::Ok);
+    }
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()), (Status::Ok, vec![1]));
+    assert!(fileserver::Store::reseal_step(&mut store).is_none());
+    assert!(fileserver::Store::reseal_step(&mut store).is_none());
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    assert!(!fileserver::Store::reseal_owed(&store), "stopped with her key");
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_ADD, &key_data(ANN, &ANN_KEY)).0, Status::Ok);
+    assert_eq!(admin(&mut store, true, "home/ann", protocol::USER_KEY_SET, &ANN.to_le_bytes()), (Status::Ok, vec![1]), "still owed: begun again");
+    let done = loop {
+        if let Some(done) = fileserver::Store::reseal_step(&mut store) {
+            break done;
+        }
+    };
+    assert!(matches!(done, fileserver::ResealStep::Done { user: ANN, others: 0, .. }), "{done:?}");
+    assert_eq!(admin(&mut store, true, "", protocol::USER_KEY_REMOVE, &ANN.to_le_bytes()).0, Status::Ok);
+    for n in 0..5 {
+        assert_eq!(ask(&mut store, protocol::READ, &format!("home/ann/f{n}"), &[]).0, Status::Locked, "f{n}");
+    }
+}
+
+/// On an encrypted volume a wiped removal is the removal only, and says
+/// so (WIPE_SEALED); nothing is owed.
+#[test]
+fn a_wiped_removal_on_an_encrypted_volume_says_it_only_removed() {
+    let mut store = made(false);
+    assert_eq!(ask(&mut store, protocol::WRITE, "disk.key", &[9; 32]).0, Status::Ok);
+    let mut message = [0u8; MESSAGE_MAX];
+    let n = Request { op: protocol::REMOVE, name: "disk.key", number: protocol::REMOVE_WIPED, data: &[] }.encode(&mut message).unwrap();
+    let mut reply = [0u8; MESSAGE_MAX];
+    let length = serve(&mut store, Access::ReadWrite, &message[..n], &mut reply);
+    assert_eq!(Status::from_u8(reply[0]), Status::Ok);
+    let mut said = protocol::WIPED.to_le_bytes().to_vec();
+    said.push(protocol::WIPE_SEALED);
+    assert_eq!(&reply[1..length], &said[..]);
+    assert_eq!(ask(&mut store, protocol::STAT, "disk.key", &[]).0, Status::NotFound);
+    assert!(!fileserver::Store::owed_wipe(&store));
 }

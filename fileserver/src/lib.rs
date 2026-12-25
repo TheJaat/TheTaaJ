@@ -463,6 +463,24 @@ pub mod protocol {
     pub const TRIM_ZEROES: u64 = 1;
     /// A wipe's answer's second number (TRIM_ZEROES).
     pub const WIPED: u64 = 0x5749_5045;
+    /// REMOVE's `number` (k184-wipe-1, `rm --wipe`): a file removed and
+    /// its bytes wiped - for key material only. The removal and a record
+    /// that a wipe of the free space is owed go to the disk in one commit
+    /// (taajfs's `delete_wiped_begin`); the wipe is then stepped between
+    /// requests, and a crash leaves it owed to the next mount. Answered
+    /// WIPED (u64) then one of WIPE_OWED, WIPE_STILL_REACHED, WIPE_SEALED:
+    /// a file service from before this removes and answers nothing, and
+    /// the client says the file was not wiped. Not a directory
+    /// (IsDirectory), nor a file open (Busy: its reader keeps its bytes).
+    pub const REMOVE_WIPED: u64 = 1;
+    /// Removed; the wipe owed, under way.
+    pub const WIPE_OWED: u8 = 0;
+    /// Removed and the wipe owed, but another name of the file or a
+    /// snapshot still reaches its bytes: the wipe does not.
+    pub const WIPE_STILL_REACHED: u8 = 1;
+    /// Removed only: an encrypted volume's free blocks hold only what its
+    /// key sealed.
+    pub const WIPE_SEALED: u8 = 2;
     /// The quotas (fstools-1): `number` an owner, or ALL_OWNERS. Payload:
     /// a QUOTA_RECORD for it (limits and use, a zero one if it has none),
     /// or one for each owner with a limit or anything charged.
@@ -1367,6 +1385,17 @@ pub struct StatAll {
     pub file: u64,
 }
 
+/// What a re-seal came to (k184-wipe-1, `Store::reseal_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResealStep {
+    /// Every file of `user`'s home sealed with their key: `files` written
+    /// again, `others` left with another user's key.
+    Done { user: u16, files: u64, others: u64 },
+    /// Stopped: their key let go, or a step that failed. The volume's
+    /// record keeps it owed, for their next log-in.
+    Stopped { user: u16, status: Status },
+}
+
 /// Wherever files are kept. Each method is one request's worth of work;
 /// a refused request must change nothing.
 pub trait Store {
@@ -1661,6 +1690,24 @@ pub trait Store {
     fn owed_wipe_step(&mut self, _budget: u32) -> Option<Result<u32, Status>> {
         None
     }
+    /// `name` removed and its bytes wiped (REMOVE with REMOVE_WIPED,
+    /// k184-wipe-1): the removal and the wipe's record now, the wipe owed
+    /// and stepped by `owed_wipe_step`. One of protocol::WIPE_OWED,
+    /// WIPE_STILL_REACHED, WIPE_SEALED. NotSupported where nothing is
+    /// wiped (no disk of TaajFS's).
+    fn remove_wiped(&mut self, _name: &str) -> Result<u8, Status> {
+        Err(Status::NotSupported)
+    }
+    /// Whether a home's files are being sealed with their user's key
+    /// (k184-wipe-1, `user_key_set` on one that is not empty).
+    fn reseal_owed(&self) -> bool {
+        false
+    }
+    /// The next file or directory of the re-seal under way, if one is:
+    /// once it is done or stopped, what came of it.
+    fn reseal_step(&mut self) -> Option<ResealStep> {
+        None
+    }
     /// The quotas (QUOTA_GET): `owner`'s, or every owner's. NotSupported
     /// where none are kept.
     fn quotas(&mut self, _owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -1725,8 +1772,11 @@ pub trait Store {
     fn user_key_remove(&mut self, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
-    /// The empty directory `path` given `user`'s key (0: none).
-    fn user_key_set(&mut self, _path: &str, _user: u16) -> Result<(), Status> {
+    /// The directory `path` given `user`'s key (0: none, an empty one
+    /// only). One that is not empty is sealed with it file by file
+    /// (k184-wipe-1: `reseal_step`, between requests): true if that was
+    /// begun, false if nothing was left to do.
+    fn user_key_set(&mut self, _path: &str, _user: u16) -> Result<bool, Status> {
         Err(Status::NotSupported)
     }
     /// The volume's id, which a user's key is derived for.
@@ -1853,7 +1903,7 @@ pub fn serve_admin(store: &mut impl Store, access: Access, root: bool, message: 
                         }
                     }
                     (protocol::USER_KEY_REMOVE, 2) => store.user_key_remove(user?).map(|_| alloc::vec::Vec::new()),
-                    (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|()| alloc::vec::Vec::new()),
+                    (protocol::USER_KEY_SET, 2) => store.user_key_set(request.name, user?).map(|began| alloc::vec![u8::from(began)]),
                     (protocol::USER_KEY_VOLUME, 0) => store.user_key_volume().map(|id| id.to_vec()),
                     _ => Err(Status::BadRequest),
                 }
@@ -2127,6 +2177,20 @@ pub enum Access {
     ReadOnly,
 }
 
+/// REMOVE with REMOVE_WIPED (k184-wipe-1): `name` - a file, not a
+/// directory - removed and its bytes wiped (`Store::remove_wiped`); the
+/// answer WIPED, then what was done. Whether it is open is the caller's
+/// to ask first (`nodes`).
+pub(crate) fn remove_wiped(store: &mut impl Store, name: &str, out: &mut [u8]) -> Result<usize, Status> {
+    if store.stat(name)?.0 == Kind::Directory {
+        return Err(Status::IsDirectory);
+    }
+    let done = store.remove_wiped(name)?;
+    out[..8].copy_from_slice(&protocol::WIPED.to_le_bytes());
+    out[8] = done;
+    Ok(9)
+}
+
 /// The payload of the reply, written into `out`.
 fn answer(store: &mut impl Store, access: Access, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
     if protocol::old_form(message) {
@@ -2228,6 +2292,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::WRITE => Ok(put_number(out, store.write(name, request.number, request.data)?)),
         protocol::WRITE_WHOLE => Ok(put_number(out, store.write_whole(name, request.data)?)),
         protocol::TRUNCATE => store.truncate(name, request.number).map(|()| 0),
+        protocol::REMOVE if request.number == protocol::REMOVE_WIPED => remove_wiped(store, name, out),
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
             // `stat`, not `lstat`: the client follows the link (J77).

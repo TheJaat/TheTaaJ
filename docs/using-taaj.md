@@ -69,6 +69,7 @@ The disk `make run64` attaches, `build/taaj-disk.img`, is kept from one run to t
 | `mkdir DIR...` | Make directories |
 | `mv FROM TO`, `cp FROM TO` | Move or rename; copy a file |
 | `rm NAME...` | Remove files and empty directories |
+| `rm --wipe FILE...` | Remove a file of key material and wipe its bytes, older copies too (the root's shell only) |
 
 A name is a path from where you are (`notes`, `../plan`) or from the root (`/docs/readme`).
 
