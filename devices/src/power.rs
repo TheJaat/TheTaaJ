@@ -136,6 +136,14 @@ pub const PROFILE_HANDLE: u64 = crate::usb_power::power_handle(crate::Kind::Usb.
 /// controllers only the AML describes (`acpi_pins`).
 pub const PLATFORM_HANDLE: u64 = PROFILE_HANDLE + 1;
 
+/// Whether init passes request `op`, asked on "power.watch" with one
+/// handle, on to power: WATCH (K159), I2C_HID (i2c-hid-1) and
+/// PLATFORM_DEVICES (platform-dev-1). Anything else has its handle
+/// closed, and the asker sees its channel close.
+pub fn passed_from_watch(op: u8) -> bool {
+    matches!(op, abi::power::WATCH | abi::power::I2C_HID | abi::power::PLATFORM_DEVICES)
+}
+
 /// The profile the devices (the disks, device-idle-2; USB's suspend,
 /// device-idle-3) should follow, from ENERGY_INFO's words: `in_force` (word 6, the profile in force) and its
 /// flags (the last word). None while passive cooling holds the saver
@@ -349,6 +357,16 @@ mod tests {
     fn power_reads_the_platform_handle_where_the_service_file_puts_it() {
         let place = grant_place("power", "platform").expect("power.service grants platform (platform-dev-1)");
         assert_eq!(place, PLATFORM_HANDLE, "power.service's grant platform, after power.profile");
+    }
+
+    #[test]
+    fn init_passes_power_watchs_requests_to_power() {
+        // Each one a program sends on power.watch: gpio's and i2chid's
+        // PLATFORM_DEVICES was closed unread at first (platform-dev-1).
+        for op in [abi::power::WATCH, abi::power::I2C_HID, abi::power::PLATFORM_DEVICES] {
+            assert!(passed_from_watch(op), "op {op}");
+        }
+        assert!(!passed_from_watch(0) && !passed_from_watch(abi::power::PLATFORM_DEVICES + 1));
     }
 
     #[test]

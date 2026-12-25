@@ -3959,15 +3959,18 @@ fn main() -> i64 {
         }
         if index == watch_index {
             // WATCH (K159) with its one handle, passed on to power as it
-            // is (and I2C_HID, below); anything else, or power not there, and the handle is
+            // is (and I2C_HID and PLATFORM_DEVICES, below); anything else,
+            // or power not there, and the handle is
             // closed - the program sees its channel close.
             let mut asked = [0u8; 8];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(watch_in, &mut asked, &mut handles) else { continue };
             let running = services.iter().any(|s| s.name == "power" && !s.given_up);
             // I2C_HID too (i2c-hid-1): the touchpads' driver asking what
-            // the firmware describes, answered by power on its channel.
-            let passed = n == 1 && matches!(asked[0], abi::power::WATCH | abi::power::I2C_HID);
+            // the firmware describes, answered by power on its channel;
+            // and PLATFORM_DEVICES (platform-dev-1): gpio and i2chid
+            // asking for the controllers the kernel granted power.
+            let passed = n == 1 && devices::power::passed_from_watch(asked[0]);
             if passed && count == 1 && running && taaj::send(power_ask, &asked[..1], &handles[..1]).is_ok() {
                 continue;
             }
