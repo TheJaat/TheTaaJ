@@ -137,7 +137,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 34] = [
+    let cases: [(gp::Request, window::Request); 36] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -172,6 +172,8 @@ fn window_requests_are_gui_s() {
         (gp::Request::DragFile { writable: true, name: "日记" }, window::Request::DragFile(window::DragFile { writable: 1, name: "日记" })),
         (gp::Request::Drops(true), window::Request::Drops(window::Drops { on: 1 })),
         (gp::Request::Drops(false), window::Request::Drops(window::Drops { on: 0 })),
+        (gp::Request::Buffer(0), window::Request::Buffer(window::Buffer { share: 0 })),
+        (gp::Request::Buffer(7), window::Request::Buffer(window::Buffer { share: 7 })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -197,12 +199,13 @@ fn window_requests_are_gui_s() {
             window::Request::Scaled(m) => m.encode(out),
             window::Request::DragFile(m) => m.encode(out),
             window::Request::Drops(m) => m.encode(out),
+            window::Request::Buffer(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
         assert_eq!(window::Request::decode(&real_bytes), Some(described), "{real:?}");
     }
-    assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES, window::DragFile::HANDLES), (1, 1, 1));
+    assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES, window::DragFile::HANDLES, window::Buffer::HANDLES), (1, 1, 1, 1));
 }
 
 #[test]
@@ -262,6 +265,9 @@ fn window_events_are_gui_s() {
     check(gp::Event::Dropped { writable: false, name: "notes.txt" }, &|o| window::Dropped { kind: 24, writable: 0, name: "notes.txt" }.encode(o));
     check(gp::Event::Dropped { writable: true, name: "a b" }, &|o| window::Dropped { kind: 24, writable: 1, name: "a b" }.encode(o));
     assert_eq!(window::Dropped::HANDLES, 1);
+    // k229-compose-1: Buffer's answer, at its own number (26).
+    check(gp::Event::Buffered(0), &|o| window::Buffered { kind: 26, status: 0 }.encode(o));
+    check(gp::Event::Buffered(3), &|o| window::Buffered { kind: 26, status: 3 }.encode(o));
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
     assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));
