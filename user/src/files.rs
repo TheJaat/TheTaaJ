@@ -60,7 +60,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 pub use fileserver::path;
-pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, NAME_MAX, PATH_ROOM, SPACE_READ_ONLY};
+pub use fileserver::protocol::{flock, lock, open, Kind, Space, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX, MAP_PAGED, NAME_MAX, PAGED_MAX, PATH_ROOM, SPACE_READ_ONLY};
 /// /shm's flags and names (J59), for `Files::shm_open`.
 pub use fileserver::protocol::{shm_name_ok, SHM_CREATE, SHM_EXCLUSIVE, SHM_SIZE_MAX, SHM_WRITE};
 use fileserver::here::Line;
@@ -2555,9 +2555,20 @@ impl File {
     /// such objects, Busy when it holds all it may: the caller reads the
     /// file itself instead.
     pub fn map(&self, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        self.map_flags(offset, length, 0)
+    }
+
+    /// `map` with MAP's flags (protocol::MAP_PAGED, J29 part 2: a paged
+    /// object welcome, and up to PAGED_MAX bytes). The flags only if
+    /// there are any: a service from before them takes the length alone.
+    pub fn map_flags(&self, offset: u64, length: u64, flags: u64) -> Result<(Handle, u64), FileError> {
         let mut reply = MessageBuffer::zeroed();
         let mut object = [0 as Handle; 1];
-        let request = Request { op: protocol::MAP, name: "", number: offset, data: &length.to_le_bytes() };
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&length.to_le_bytes());
+        data[8..].copy_from_slice(&flags.to_le_bytes());
+        let data = if flags == 0 { &data[..8] } else { &data[..] };
+        let request = Request { op: protocol::MAP, name: "", number: offset, data };
         let (n, count) = exchange_for(self.way(), self.patience, request, &[], &mut reply, &mut object)?;
         if count != 1 || n < 8 {
             close_all(&object[..count]);

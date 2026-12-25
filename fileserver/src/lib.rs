@@ -386,6 +386,26 @@ pub mod protocol {
     /// mmap Busy, nor fill the room mmaps use. A program may take the
     /// mmaps' room too, as before. Any other bit set is BadRequest.
     pub const MAP_PROGRAM: u64 = 1;
+    /// MAP's flag (J29 part 2, J79): a paged object is welcome. For a
+    /// file of more than PAGED_MIN bytes, on a store that can hold a
+    /// file's old bytes (TaajFS), the answer is then a clean paged object
+    /// (`abi::pager::CLEAN`) of the bytes asked for: none read yet - each
+    /// page read from the file, by this service, the first time anyone
+    /// touches it - and the file as it was when the object was made,
+    /// whatever is done to it later, for as long as anyone holds the
+    /// object (the service keeps its old blocks meanwhile: a running
+    /// program keeps its file's bytes, and a new start gets the new
+    /// ones). With it the length may be up to PAGED_MAX, a whole program
+    /// in one MAP; without it, or for a smaller file, as before.
+    pub const MAP_PAGED: u64 = 2;
+    /// The least a file must be, past it, to be answered with a paged
+    /// object (MAP_PAGED): more than one MAP of a copy (MAP_MAX). A
+    /// smaller file is read whole sooner than its pages are asked for
+    /// one by one.
+    pub const PAGED_MIN: u64 = MAP_MAX;
+    /// The most one MAP_PAGED may ask for: as big as a memory object
+    /// may be.
+    pub const PAGED_MAX: u64 = 4 << 30;
     /// The attributes of the file the path names (J111): small named,
     /// typed values kept with it. Payload: for each, by name, its name
     /// (u8 length, then the bytes), its type (u32 LE, four letters, as
@@ -1483,6 +1503,30 @@ pub trait Store {
     fn shares_maps(&self) -> bool {
         false
     }
+    /// Whether MAP_PAGED is answered for this store even though it does
+    /// not share copies (`shares_maps` false): with paged objects only,
+    /// each read from a hold (`hold_file`), never a copy (j29-paged-2:
+    /// /system's packages, whose big libraries imaged maps paged). A
+    /// store that shares maps answers MAP_PAGED whatever this says.
+    fn holds_files(&self) -> bool {
+        false
+    }
+    /// Holds the file at `path` as it is now, for objects paged from it
+    /// (J29 part 2, MAP_PAGED): `read_held` reads it as it was, whatever
+    /// later writes it, cuts it, removes or replaces it, until
+    /// `release_hold`. Its hold's id, and the file's size. NotPermitted
+    /// where the store cannot keep a file's old bytes (every store but
+    /// TaajFS's): MAP then answers a copy, as before.
+    fn hold_file(&mut self, _path: &str) -> Result<(u64, u64), Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Bytes of the file held as `id` (`hold_file`) from `offset` into
+    /// `out`, as it was when held; how many. Past its end: none.
+    fn read_held(&mut self, _id: u64, _offset: u64, _out: &mut [u8]) -> Result<usize, Status> {
+        Err(Status::NotPermitted)
+    }
+    /// Lets the hold `id` go: what only it kept is free.
+    fn release_hold(&mut self, _id: u64) {}
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {

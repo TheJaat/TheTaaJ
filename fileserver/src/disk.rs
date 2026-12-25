@@ -125,6 +125,9 @@ fn status(error: Error) -> Status {
         Error::InUse(_) => Status::Full,
         Error::Quota(_) => Status::Quota,
         Error::NoCopies | Error::Encrypted(_) | Error::InClone(_) => Status::NotSupported,
+        // Made smaller while a program runs from a file held for it (J29
+        // part 2): asked again once it ends.
+        Error::Held => Status::Busy,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -373,6 +376,24 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// request, seen by the MAP cache (J79).
     fn shares_maps(&self) -> bool {
         true
+    }
+
+    /// TaajFS keeps a held file's blocks (J29 part 2,
+    /// `Volume::hold_file`): in memory only, so nothing of a hold
+    /// outlives the service.
+    fn hold_file(&mut self, path: &str) -> Result<(u64, u64), Status> {
+        // The live tree's files only: a clone's are answered a copy.
+        let Place::Live(path) = place(check(path)?) else { return Err(Status::NotPermitted) };
+        let id = self.volume.hold_file(path).map_err(status)?;
+        Ok((id, self.volume.held_size(id).unwrap_or(0)))
+    }
+
+    fn read_held(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        self.volume.read_held(id, offset, out).map_err(status)
+    }
+
+    fn release_hold(&mut self, id: u64) {
+        self.volume.release_hold(id);
     }
 
     fn list(
@@ -2114,5 +2135,32 @@ pub(crate) mod tests {
         // The volume's own is still there, untouched, for tfstool.
         let own = s.volume.lookup(".clones/own").unwrap();
         assert_eq!(s.volume.read_all(&own).unwrap(), b"the volume's own");
+    }
+
+    /// J29 part 2: a file held for a paged object reads as it was, after
+    /// it is written, cut and removed; let go, a read of the hold fails.
+    /// Directories, links, clones and paths not there are not held.
+    #[test]
+    fn a_held_file_is_read_as_it_was() {
+        let mut s = fresh();
+        let old: Vec<u8> = (0..3 * BLOCK_SIZE as u32 + 7).map(|n| n as u8).collect();
+        s.write("p", 0, &old).unwrap();
+        let (id, size) = s.hold_file("p").unwrap();
+        assert_eq!(size, old.len() as u64);
+        s.write("p", 0, &[9; 100]).unwrap();
+        s.truncate("p", 5).unwrap();
+        s.remove("p").unwrap();
+        s.write("q", 0, &[7; 3 * BLOCK_SIZE]).unwrap();
+        let mut out = vec![0; old.len() + 10];
+        assert_eq!(s.read_held(id, 0, &mut out).unwrap(), old.len());
+        assert_eq!(out[..old.len()], old[..]);
+        assert_eq!(s.read_held(id, BLOCK_SIZE as u64 + 3, &mut out[..10]).unwrap(), 10);
+        assert_eq!(out[..10], old[BLOCK_SIZE + 3..BLOCK_SIZE + 13]);
+        s.release_hold(id);
+        assert!(s.read_held(id, 0, &mut out).is_err());
+        s.make_directory("d").unwrap();
+        assert!(s.hold_file("d").is_err());
+        assert!(s.hold_file("nothing").is_err());
+        assert_eq!(s.hold_file(".clones/x/q"), Err(Status::NotPermitted));
     }
 }
