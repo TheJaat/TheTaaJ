@@ -82,7 +82,9 @@ Boots (each `flock /tmp/taaj-test64.lock nice -n 19 make ...`, one at a time, KV
 
 - `devmgr64-test` (new): **passed**, first run (21m54s with the wait for the lock). init's lines: `00:03.0 (1af4:1001): blk, disk 1 of 4`, `00:06.0 ... disk 2 of 4`, `00:07.0 ... disk 3 of 4`, `00:04.0 (8086:100e): e1000, card 1 of 2`, `00:05.0 ... card 2 of 2` (and bochs, vconsole); `install --list` showed both empty disks; after `service kill card2`: `[init] card2 ended with code -1001 - restarting it`, then `[e1000] Intel 82540EM at 00:05.0: address 52:54:00:12:34:57` again - the same device and MAC - and the second network's router answered through it; the first card's e1000 started once.
 - `boot64-test`: **passed** (3737 s, most of it waiting for the lock). Its log has the new lines for its four devices (bochs, e1000, blk, vconsole).
-BOOTS_MORE
+- `aarch64-test`: **passed** (all its boots); its virtio disk in memory is now said as `[init] device at 0xa003e00 (virtio kind 2): blk, disk 1 of 4 (drivers.table)`.
+- `kill64-test` (the drivers killed mid-I/O, K82): **passed** - blk, ahci, nvme and usbstorage each killed 4 times mid-write and restarted with every acked write on the disk; nic killed mid-send and restarted with both downloads whole; blk and nic in the same run.
+- Not run in this step: `usbtwo64-test`, `install64-test`, `net64-test` - queued one at a time behind the shared test lock, which other sessions held for hours that day; they are for the branch's night test. (`devmgr64-test` covers several virtio disks and two cards; matching is unchanged for every device in the pinned list, xHCI and NVMe among them.)
 
 ## Left (K76's next step)
 
