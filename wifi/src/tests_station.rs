@@ -210,6 +210,9 @@ fn security_names_and_failures_in_words() {
         (Failure::Password, "SAE's exchange failed: the password is probably wrong"),
         (Failure::Deauthenticated(7), "(reason 7)"),
         (Failure::Downgrade, "other security"),
+        (Failure::Open, "open - not encrypted"),
+        (Failure::Encrypted, "a passphrase is needed"),
+        (Failure::LinkLost, "not heard for 2 s"),
     ] {
         assert!(failure.describe().contains(says), "{failure:?}: {}", failure.describe());
     }

@@ -351,6 +351,7 @@ struct Joined {
 }
 
 impl Joined {
+    #[allow(clippy::too_many_arguments)] // (each a part of what was joined)
     fn new(network: Network, akm: Akm, ours: Vec<u8>, open: bool, pmk: [u8; 32], sae: Option<Sae>, pmf: bool, now: u64) -> Joined {
         let signal = i16::from(network.signal);
         let beacons = pmf && network.beacon_protection;

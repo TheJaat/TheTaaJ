@@ -331,6 +331,7 @@ mod tests {
         // (tools: the session's script, quoted in the journal).
         assert_eq!(&protected[24..], &hex("0200 4c10 0400 040000000000 48dfbfa7b8278872")[..]);
         let mut receiver = Receiver::new(&igtk).unwrap();
+        assert_eq!(receiver.id(), igtk.id);
         assert_eq!(receiver.check(&protected), Ok(&hex("0200")[..]));
         // The same frame again: a replay. Retry set (a retransmission
         // with the same IPN): also a replay, the MIC not even looked at.
