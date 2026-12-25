@@ -1,7 +1,8 @@
 #!/bin/sh
-# build-ffmpeg.sh - FFmpeg 9.1's libraries, cut down to H.264 and VP9
-# decoding from MP4 and Matroska/WebM files, and the film player made
-# of them, vplay (ports/ffmpeg, K236, k236-video-1), for TheTaaJ.
+# build-ffmpeg.sh - FFmpeg 9.1's libraries, cut down to decoding films
+# - H.264, VP9 and Motion JPEG pictures, AAC, Opus, Vorbis and PCM sound,
+# from MP4, Matroska/WebM and AVI files - and the film player made of
+# them, vplay (ports/ffmpeg, K236, k236-video-1 and -2), for TheTaaJ.
 #
 #   usage: build-ffmpeg.sh ARCH OUT CFLAGS LDFLAGS LIBC_A
 #
@@ -19,13 +20,16 @@
 # the same file tools/host-ffmpeg.sh builds the host's FFmpeg from.
 #
 # What is built (ports/ffmpeg/UPSTREAM says why):
-#   - libavutil, libavcodec and libavformat only, under the LGPL 2.1 or
-#     later: no --enable-gpl, --enable-version3 or --enable-nonfree;
-#   - two decoders, FFmpeg's own h264 and vp9 (no outside libraries),
+#   - libavutil, libavcodec, libavformat and libswresample (which
+#     FFmpeg's Opus decoder needs) only, under the LGPL 2.1 or later: no
+#     --enable-gpl, --enable-version3 or --enable-nonfree;
+#   - FFmpeg's own decoders (no outside libraries): h264, vp9 and mjpeg
+#     for pictures, aac, opus, vorbis, pcm_u8 and pcm_s16le for sound,
 #     their parsers and vp9's superframe filter; no encoder at all;
-#   - two demuxers, mov (MP4, MOV) and matroska (MKV, WebM), and the
-#     file protocol: no network, no devices, no filters, no swscale (vplay
-#     turns the frames into the window's pixels itself);
+#   - three demuxers, mov (MP4, MOV), matroska (MKV, WebM) and avi, and
+#     the file protocol: no network, no devices, no filters, no swscale
+#     (vplay turns the frames into the window's pixels itself, and the
+#     sound into 16-bit samples);
 #   - threads (TheTaaJ's pthreads) and, on x86_64, FFmpeg's SIMD
 #     assembly (nasm), position-independent as TheTaaJ's programs are.
 # A new UPSTREAM, C library header or this script configures it again;
@@ -147,11 +151,12 @@ if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; t
         --extra-cflags="$FF_CFLAGS" --enable-pic \
         --disable-everything --disable-autodetect --disable-programs --disable-doc \
         --disable-network --disable-avdevice --disable-avfilter --disable-swscale \
-        --disable-swresample --disable-debug --disable-iconv \
+        --disable-debug --disable-iconv \
         --enable-pthreads $ASM \
-        --enable-decoder=h264,vp9 --enable-parser=h264,vp9 \
+        --enable-decoder=h264,vp9,mjpeg,aac,opus,vorbis,pcm_u8,pcm_s16le \
+        --enable-parser=h264,vp9,mjpeg,aac,opus,vorbis \
         --enable-bsf=vp9_superframe_split \
-        --enable-demuxer=mov,matroska --enable-protocol=file \
+        --enable-demuxer=mov,matroska,avi --enable-protocol=file \
         > "$OUT/configure.log" 2>&1) \
         || { tail -30 "$OUT/configure.log" >&2; tail -40 "$SRC/ffbuild/config.log" >&2 2>/dev/null; echo "build-ffmpeg: configure failed (all of it: $OUT/configure.log, $SRC/ffbuild/config.log)" >&2; exit 1; }
     # Under the LGPL, as asked for: configure says which.
@@ -160,7 +165,7 @@ if [ ! -f "$SRC/.taaj-stamp" ] || [ "$(cat "$SRC/.taaj-stamp")" != "$stamp" ]; t
     echo "$stamp" > "$SRC/.taaj-stamp"
 fi
 
-echo "  FFMPEG libavutil libavcodec libavformat ($ARCH)"
+echo "  FFMPEG libavutil libavcodec libavformat libswresample ($ARCH)"
 # revision: the release's name in the libraries' version string, not
 # `git describe` of the repository FFmpeg's tree is built inside.
 (cd "$SRC" && revision=n$VERSION ${MAKE:-make} install-libs install-headers > "$OUT/build.log" 2>&1) \
@@ -169,5 +174,5 @@ echo "  FFMPEG libavutil libavcodec libavformat ($ARCH)"
 echo "  CC vplay ($ARCH)"
 # shellcheck disable=SC2086 # the flags are words
 clang $CFLAGS -I "$STAGE/include" -c "$PORT/vplay.c" -o "$OUT/vplay.o"
-ld.lld $LDFLAGS "$OUT/vplay.o" "$STAGE/lib/libavformat.a" "$STAGE/lib/libavcodec.a" "$STAGE/lib/libavutil.a" "$LIBC_A" -o "$OUT/vplay"
+ld.lld $LDFLAGS "$OUT/vplay.o" "$STAGE/lib/libavformat.a" "$STAGE/lib/libavcodec.a" "$STAGE/lib/libswresample.a" "$STAGE/lib/libavutil.a" "$LIBC_A" -o "$OUT/vplay"
 echo "  FFMPEG $OUT/vplay ($(wc -c < "$OUT/vplay") bytes)"

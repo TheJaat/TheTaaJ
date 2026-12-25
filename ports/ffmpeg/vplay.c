@@ -1,31 +1,47 @@
-/* vplay - films in H.264 and VP9 (K236, k236-video-1): an MP4, MKV or
- * WebM file decoded by FFmpeg's own decoders (tools/build-ffmpeg.sh)
- * and shown in a window, timed by the frames' times; or, with -c, every
- * frame decoded as fast as it goes and its MD5 printed, for the boot
- * test to compare with the host's FFmpeg (video-codecs-test.sh).
+/* vplay - films (K236, k236-video-1 and -2): an MP4, MKV, WebM or AVI
+ * file decoded by FFmpeg's own decoders (tools/build-ffmpeg.sh) and
+ * shown in a window with its sound, the sound's clock the master; or,
+ * with -c, every frame and sample decoded as fast as it goes and their
+ * MD5s printed, for the boot test to compare with the host's FFmpeg
+ * (video-codecs-test.sh).
  *
- *   vplay [-t THREADS] FILE        play FILE in a window
+ *   vplay [-t THREADS] FILE        play FILE in a window, with its sound
  *   vplay -c [-q] [-t THREADS] FILE
- *                                  decode FILE; with -q, the total only
+ *                                  decode FILE; with -q, the totals only
+ *
+ * Pictures: H.264, VP9 and Motion JPEG. Sound: AAC, Opus, Vorbis and
+ * PCM (8 or 16-bit), made 16-bit here (vplay.h) and played through the
+ * audio service (libc's taaj/audio.h) by a thread of its own.
  *
  * The log, for tests and for the user:
- *   [vplay] NAME: 640x360, h264 (High), 25.00 frames a second, mov,mp4,m4a,3gp,3g2,mj2
+ *   [vplay] NAME: 640x360, h264 (High), 25.00 frames a second, mov,mp4,m4a,3gp,3g2,mj2, 2 thread(s)
+ *   [vplay] NAME: sound: aac, 48000 Hz, 2 channel(s)      (or: no sound)
  *   [vplay] NAME: frame N md5 HEX           (-c, not -q)
  *   [vplay] NAME: N frames, md5 of all HEX, decoded in T ms: F frames a second
+ *   [vplay] NAME: sound decoded: N samples, md5 HEX, peak P, rms R   (-c)
  *   [vplay] NAME: a window of WxH            (playing)
  *   [vplay] NAME: the first frame shown
+ *   [vplay] NAME: the sound's clock: D ms ahead of the ear (the card's lead L ms)
+ *   [vplay] NAME: to T ms                    (Left, Right: a seek)
+ *   [vplay] NAME: the first frame after the seek: K ms
+ *   [vplay] NAME: the window resized to WxH: the film drawn at FWxFH
+ *   [vplay] NAME: sound played: N samples (T ms) at R Hz, no underrun(s)
+ *   [vplay] NAME: in step with the sound: frames shown A ms from it on average, B ms at most (N frames); the sound ended E ms from the frames' time
  *   [vplay] NAME: played to the end: N frames shown, M passed over
  *
  * The MD5 of a frame is that of its planes one after another, each row
- * without padding - what `ffmpeg -f framemd5` hashes for a frame, so the
- * two can be compared line by line.
+ * without padding - what `ffmpeg -f framemd5` hashes for a frame. The
+ * sound's is that of its 16-bit interleaved samples.
  *
- * Keys in the window: Escape stops, space pauses. The file is untrusted:
- * FFmpeg's demuxers and decoders check it, and a frame larger than
- * TAAJ_WINDOW_SIZE_MAX a side, or not 4:2:0, is decoded (and hashed)
- * but not drawn. */
+ * Keys in the window: Escape stops, space pauses, Left and Right go
+ * back or on ten seconds (to the keyframe at or before). A resized
+ * window shows the film as large as fits, its proportions kept. The
+ * file is untrusted: FFmpeg's demuxers and decoders check it, and a
+ * frame larger than TAAJ_WINDOW_SIZE_MAX a side, or not 8-bit 4:2:0,
+ * 4:2:2 or 4:4:4, is decoded (and hashed) but not drawn. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,11 +53,28 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/md5.h>
 
+#include <taaj/audio.h>
 #include <taaj/window.h>
 
 #include "vplay.h"
 
 static const char *name; /* the file's name, for the log */
+
+/* Decoded sound held before it is sent: a second's worth at most; more
+ * is demuxed while it holds less than RING_LOW_MS. The audio service
+ * holds about 0.4 s more (taaj/audio.h). */
+#define RING_MS 1000
+#define RING_LOW_MS 150
+/* The sound goes to the service in pieces of this much. */
+#define PIECE_MS 20
+/* Video packets demuxed ahead of their decoding: the sound's read-ahead
+ * (the ring and the service's queue) brings them before their time. */
+#define QUEUE_MAX 1024
+#define QUEUE_BYTES_MAX (32 << 20)
+/* Left and Right go this far. */
+#define SEEK_MS 10000.0
+/* The longest wait between looks at the sound and the window. */
+#define LOOK_MS 5
 
 static double now_ms(void)
 {
@@ -56,13 +89,61 @@ static void hex(const uint8_t digest[16], char out[33])
         snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
 
+static void say_error(const char *what, int error)
+{
+    char text[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(error, text, sizeof text);
+    printf("[vplay] %s: %s: %s\n", name, what, text);
+}
+
+/* The sound: its decoder, the ring of decoded samples, the thread that
+ * sends them to the audio service, and the clock it keeps. The lock
+ * guards the ring, the clock and the flags below it. */
+struct sound {
+    AVCodecContext *codec;
+    int stream;
+    AVRational time_base;
+    int rate, in_channels, channels; /* channels: as sent */
+    size_t frame_bytes, piece_bytes;
+    taaj_audio *card;
+    pthread_t thread;
+    int threaded;
+    /* -c */
+    struct AVMD5 *md5;
+    double samples, peak, squares;
+
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    uint8_t *ring;
+    size_t ring_size, ring_head, ring_fill;
+    int generation; /* a flush's: what was taken before it is not counted */
+    int busy;       /* the thread is sending */
+    int quit, failed;
+    int based;      /* the clock's start was set by the first samples since a start */
+    struct vplay_aclock clock;
+    double depth;   /* the clock's, kept across seeks; negative: not measured */
+    double sent_total;
+
+    /* The main thread's: */
+    int16_t *convert;
+    size_t convert_size;
+    uint8_t *pending; /* converted samples waiting for room */
+    size_t pending_bytes, pending_size;
+    double pending_ms;
+    double skip_until;
+    int decoder_done; /* the decoder gave its last frame */
+    int formats_dropped;
+};
+
 struct player {
     AVFormatContext *format;
     AVCodecContext *codec;
     int stream;
     AVRational time_base;
-    double frame_ms;
+    double frame_ms, duration_ms;
     int check, quiet;
+    struct sound sound;
+    int has_sound; /* playing it: a card, started */
     /* -c */
     struct AVMD5 *all;
     uint8_t *buffer;
@@ -71,11 +152,300 @@ struct player {
     taaj_window *window;
     struct vplay_format pixel;
     uint32_t width, height; /* the window's */
-    double start, paused_at, paused_for;
-    int64_t first_pts;
+    uint32_t film_width, film_height;
+    AVFrame *last;          /* the frame shown last, for a redraw */
+    /* the packets and frames */
+    AVPacket *queue[QUEUE_MAX];
+    int queue_head, queue_count;
+    size_t queue_bytes;
+    AVFrame *frame;
+    int have_frame, eof, video_flushed, video_done;
+    /* the time */
+    double wall_start;   /* without sound: monotonic ms at film time 0 */
+    double skip_until;
+    int first, sought;
     int paused, stopped;
+    double paused_at, paused_position;
+    double last_shown_at, last_pts;
+    struct vplay_drift drift;
     long frames, shown, passed, broken;
 };
+
+/* ---- the sound ---- */
+
+static double ring_ms(const struct sound *s)
+{
+    return (double)s->ring_fill / (double)s->frame_bytes * 1e3 / s->rate;
+}
+
+/* The thread: pieces of the ring to the audio service, which keeps it
+ * at the sound's pace; each send's times make the clock. */
+static void *sound_thread(void *argument)
+{
+    struct sound *s = argument;
+    uint8_t *piece = malloc(s->piece_bytes);
+    pthread_mutex_lock(&s->lock);
+    if (!piece)
+        s->failed = 1;
+    for (;;) {
+        while (!s->quit && (s->ring_fill == 0 || s->failed))
+            pthread_cond_wait(&s->changed, &s->lock);
+        if (s->quit)
+            break;
+        size_t n = s->ring_fill < s->piece_bytes ? s->ring_fill : s->piece_bytes;
+        n -= n % s->frame_bytes;
+        size_t first = s->ring_size - s->ring_head < n ? s->ring_size - s->ring_head : n;
+        memcpy(piece, s->ring + s->ring_head, first);
+        memcpy(piece + first, s->ring, n - first);
+        s->ring_head = (s->ring_head + n) % s->ring_size;
+        s->ring_fill -= n;
+        int generation = s->generation;
+        s->busy = 1;
+        pthread_cond_broadcast(&s->changed);
+        pthread_mutex_unlock(&s->lock);
+
+        double before = now_ms();
+        int sent = taaj_audio_samples(s->card, piece, n);
+        double after = now_ms();
+
+        pthread_mutex_lock(&s->lock);
+        if (generation == s->generation) {
+            if (sent < 0) {
+                s->failed = 1;
+                printf("[vplay] %s: the card refused the sound (%s): the film plays on without it\n", name,
+                       strerror(errno));
+            } else {
+                double frames = (double)(n / s->frame_bytes);
+                s->sent_total += frames;
+                if (vplay_aclock_sent(&s->clock, frames, before, after)) {
+                    /* The depth counted the card's lead as heard: added. */
+                    pthread_mutex_unlock(&s->lock);
+                    struct taaj_audio_latency latency = { 0 };
+                    int asked = taaj_audio_latency(s->card, &latency);
+                    pthread_mutex_lock(&s->lock);
+                    double lead_ms = asked == 0 ? latency.lead / 1e3 : 0;
+                    if (generation == s->generation)
+                        s->clock.depth += lead_ms * s->rate / 1e3;
+                    s->depth = s->clock.depth;
+                    printf("[vplay] %s: the sound's clock: %.1f ms ahead of the ear (the card's lead %.1f ms)\n", name,
+                           s->depth * 1e3 / s->rate, lead_ms);
+                }
+            }
+        }
+        s->busy = 0;
+        pthread_cond_broadcast(&s->changed);
+    }
+    pthread_mutex_unlock(&s->lock);
+    free(piece);
+    return NULL;
+}
+
+/* Whatever is held or being sent dropped, and the card stopped: for a
+ * seek or a pause. The thread is idle when it returns. */
+static void sound_flush(struct sound *s)
+{
+    pthread_mutex_lock(&s->lock);
+    s->generation++;
+    s->ring_fill = s->ring_head = 0;
+    s->based = 0;
+    vplay_aclock_start(&s->clock, s->rate, 0, s->depth);
+    pthread_mutex_unlock(&s->lock);
+    taaj_audio_stop(s->card); /* a send waiting returns */
+    pthread_mutex_lock(&s->lock);
+    while (s->busy)
+        pthread_cond_wait(&s->changed, &s->lock);
+    pthread_mutex_unlock(&s->lock);
+    s->pending_bytes = 0;
+    s->decoder_done = 0;
+    avcodec_flush_buffers(s->codec);
+}
+
+/* The film time heard now; negative before the first send. */
+static double sound_clock(struct sound *s)
+{
+    pthread_mutex_lock(&s->lock);
+    double ms = vplay_aclock_ms(&s->clock, now_ms());
+    pthread_mutex_unlock(&s->lock);
+    return ms;
+}
+
+/* The pending samples into the ring, if there is room. */
+static void sound_unpend(struct sound *s)
+{
+    if (!s->pending_bytes)
+        return;
+    pthread_mutex_lock(&s->lock);
+    if (s->ring_size - s->ring_fill >= s->pending_bytes) {
+        if (!s->based) {
+            vplay_aclock_start(&s->clock, s->rate, s->pending_ms, s->depth);
+            s->based = 1;
+        }
+        size_t tail = (s->ring_head + s->ring_fill) % s->ring_size;
+        size_t first = s->ring_size - tail < s->pending_bytes ? s->ring_size - tail : s->pending_bytes;
+        memcpy(s->ring + tail, s->pending, first);
+        memcpy(s->ring, s->pending + first, s->pending_bytes - first);
+        s->ring_fill += s->pending_bytes;
+        s->pending_bytes = 0;
+        pthread_cond_broadcast(&s->changed);
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+/* A decoded frame of sound made 16-bit: into the ring, or pending (-c:
+ * hashed). Samples before an exact seek's target are left out. */
+static void sound_take(struct player *p, const AVFrame *frame)
+{
+    struct sound *s = &p->sound;
+    enum vplay_sample kind;
+    int planar = av_sample_fmt_is_planar(frame->format);
+    switch (av_get_packed_sample_fmt(frame->format)) {
+    case AV_SAMPLE_FMT_U8: kind = VPLAY_U8; break;
+    case AV_SAMPLE_FMT_S16: kind = VPLAY_S16; break;
+    case AV_SAMPLE_FMT_S32: kind = VPLAY_S32; break;
+    case AV_SAMPLE_FMT_FLT: kind = VPLAY_FLT; break;
+    case AV_SAMPLE_FMT_DBL: kind = VPLAY_DBL; break;
+    default: s->formats_dropped++; return;
+    }
+    if (frame->sample_rate != s->rate || frame->ch_layout.nb_channels != s->in_channels || frame->nb_samples <= 0) {
+        s->formats_dropped++; /* the sound changed its format mid-film */
+        return;
+    }
+    size_t frames = (size_t)frame->nb_samples;
+    size_t bytes = frames * s->frame_bytes;
+    if (bytes > s->convert_size) {
+        free(s->convert);
+        s->convert = malloc(bytes);
+        s->convert_size = s->convert ? bytes : 0;
+        if (!s->convert)
+            return;
+    }
+    vplay_interleave(kind, planar, (const uint8_t *const *)frame->extended_data, s->in_channels, s->channels, frames,
+                     s->convert);
+    int64_t pts = frame->best_effort_timestamp;
+    double at = pts != AV_NOPTS_VALUE ? (double)pts * av_q2d(s->time_base) * 1e3 : 0;
+    const uint8_t *from = (const uint8_t *)s->convert;
+    if (at < s->skip_until) {
+        double cut = (s->skip_until - at) * s->rate / 1e3;
+        size_t drop = cut >= (double)frames ? frames : (size_t)cut;
+        from += drop * s->frame_bytes;
+        bytes -= drop * s->frame_bytes;
+        at += (double)drop * 1e3 / s->rate;
+        if (!bytes)
+            return;
+    }
+    if (p->check) {
+        av_md5_update(s->md5, from, bytes);
+        const int16_t *v = (const int16_t *)from;
+        for (size_t i = 0; i < bytes / 2; i++) {
+            double x = v[i] < 0 ? -(double)v[i] : (double)v[i];
+            if (x > s->peak)
+                s->peak = x;
+            s->squares += (double)v[i] * v[i];
+        }
+        s->samples += (double)(bytes / s->frame_bytes);
+        return;
+    }
+    if (bytes > s->pending_size) {
+        free(s->pending);
+        s->pending = malloc(bytes);
+        s->pending_size = s->pending ? bytes : 0;
+        if (!s->pending)
+            return;
+    }
+    memcpy(s->pending, from, bytes);
+    s->pending_bytes = bytes;
+    s->pending_ms = at;
+    sound_unpend(s);
+}
+
+/* The sound's decoder emptied of frames while there is room for them. */
+static void sound_decode(struct player *p, AVFrame *frame)
+{
+    struct sound *s = &p->sound;
+    while (!s->pending_bytes && !s->decoder_done) {
+        int error = avcodec_receive_frame(s->codec, frame);
+        if (error == AVERROR(EAGAIN))
+            return;
+        if (error == AVERROR_EOF) {
+            s->decoder_done = 1;
+            return;
+        }
+        if (error < 0) {
+            p->broken++;
+            continue;
+        }
+        sound_take(p, frame);
+        av_frame_unref(frame);
+    }
+}
+
+/* Its decoder, if the film has sound FFmpeg here decodes. */
+static int sound_open(struct player *p)
+{
+    struct sound *s = &p->sound;
+    const AVCodec *decoder = NULL;
+    s->stream = av_find_best_stream(p->format, AVMEDIA_TYPE_AUDIO, -1, p->stream, &decoder, 0);
+    if (s->stream < 0 || !decoder) {
+        printf("[vplay] %s: no sound%s\n", name, s->stream == AVERROR_DECODER_NOT_FOUND ? " this player decodes" : "");
+        return 0;
+    }
+    AVStream *stream = p->format->streams[s->stream];
+    s->time_base = stream->time_base;
+    s->codec = avcodec_alloc_context3(decoder);
+    if (!s->codec || avcodec_parameters_to_context(s->codec, stream->codecpar) < 0
+        || avcodec_open2(s->codec, decoder, NULL) < 0) {
+        printf("[vplay] %s: the sound's decoder would not start: no sound\n", name);
+        avcodec_free_context(&s->codec);
+        return 0;
+    }
+    s->rate = s->codec->sample_rate;
+    s->in_channels = s->codec->ch_layout.nb_channels;
+    s->channels = vplay_out_channels(s->in_channels);
+    if (s->rate < 1 || s->rate > 192000 || s->channels < 1) {
+        printf("[vplay] %s: sound of %d Hz, %d channel(s): not played\n", name, s->rate, s->in_channels);
+        avcodec_free_context(&s->codec);
+        return 0;
+    }
+    s->frame_bytes = 2 * (size_t)s->channels;
+    s->piece_bytes = (size_t)s->rate * PIECE_MS / 1000 * s->frame_bytes;
+    if (s->piece_bytes < s->frame_bytes)
+        s->piece_bytes = s->frame_bytes;
+    s->skip_until = -1e300;
+    s->depth = -1;
+    printf("[vplay] %s: sound: %s, %d Hz, %d channel(s)%s\n", name, decoder->name, s->rate, s->in_channels,
+           s->channels != s->in_channels ? " (the first two played)" : "");
+    return 1;
+}
+
+/* The card, the ring and the thread: 1 if the film plays with sound. */
+static int sound_start(struct player *p)
+{
+    struct sound *s = &p->sound;
+    s->card = taaj_audio_open();
+    if (!s->card) {
+        printf("[vplay] %s: no sound card (%s): the film plays without sound\n", name, strerror(errno));
+        return 0;
+    }
+    if (taaj_audio_start(s->card, (uint32_t)s->rate, (unsigned)s->channels) < 0) {
+        printf("[vplay] %s: the card would not start (%s): the film plays without sound\n", name, strerror(errno));
+        return 0;
+    }
+    s->ring_size = (size_t)s->rate * RING_MS / 1000 * s->frame_bytes;
+    s->ring = malloc(s->ring_size);
+    if (!s->ring || pthread_mutex_init(&s->lock, NULL) || pthread_cond_init(&s->changed, NULL)) {
+        printf("[vplay] %s: out of memory: the film plays without sound\n", name);
+        return 0;
+    }
+    vplay_aclock_start(&s->clock, s->rate, 0, s->depth);
+    if (pthread_create(&s->thread, NULL, sound_thread, s)) {
+        printf("[vplay] %s: no thread for the sound: the film plays without it\n", name);
+        return 0;
+    }
+    s->threaded = 1;
+    return 1;
+}
+
+/* ---- the picture ---- */
 
 /* -c: the frame's MD5, printed unless -q, and added to the whole's. */
 static int hash(struct player *p, const AVFrame *frame)
@@ -105,6 +475,251 @@ static int hash(struct player *p, const AVFrame *frame)
     return 0;
 }
 
+/* The frame as vplay.h draws it: 0 if it is not a picture it draws. */
+static int picture_of(const AVFrame *frame, struct vplay_picture *pic)
+{
+    int full = frame->color_range == AVCOL_RANGE_JPEG;
+    switch (frame->format) {
+    case AV_PIX_FMT_YUVJ420P: full = 1; /* fall through */
+    case AV_PIX_FMT_YUV420P: pic->shift_x = 1, pic->shift_y = 1; break;
+    case AV_PIX_FMT_YUVJ422P: full = 1; /* fall through */
+    case AV_PIX_FMT_YUV422P: pic->shift_x = 1, pic->shift_y = 0; break;
+    case AV_PIX_FMT_YUVJ444P: full = 1; /* fall through */
+    case AV_PIX_FMT_YUV444P: pic->shift_x = 0, pic->shift_y = 0; break;
+    default: return 0;
+    }
+    if (frame->width <= 0 || frame->height <= 0 || frame->width > TAAJ_WINDOW_SIZE_MAX
+        || frame->height > TAAJ_WINDOW_SIZE_MAX)
+        return 0;
+    for (int i = 0; i < 3; i++) {
+        pic->plane[i] = frame->data[i];
+        pic->line[i] = frame->linesize[i];
+    }
+    pic->width = (uint32_t)frame->width;
+    pic->height = (uint32_t)frame->height;
+    pic->full_range = full;
+    return 1;
+}
+
+/* `frame` (or, NULL, black) drawn in the window as large as fits, black
+ * bars around it. 0 if there was nothing to draw it in. */
+static int draw(struct player *p, const AVFrame *frame)
+{
+    struct vplay_picture pic;
+    if (frame && !picture_of(frame, &pic))
+        return 0;
+    uint32_t width, height;
+    size_t stride;
+    uint32_t *pixels = taaj_window_pixels(p->window, &width, &height, &stride);
+    if (!pixels)
+        return 0;
+    uint32_t w = width < p->width ? width : p->width;
+    uint32_t h = height < p->height ? height : p->height;
+    uint32_t x = 0, y = 0, fw = 0, fh = 0;
+    if (frame)
+        vplay_place(pic.width, pic.height, w, h, &x, &y, &fw, &fh);
+    uint32_t black = vplay_pixel(&p->pixel, 0, 0, 0);
+    for (uint32_t row = 0; row < h; row++) {
+        uint32_t *line = pixels + (size_t)row * stride;
+        if (row < y || row >= y + fh) {
+            for (uint32_t col = 0; col < w; col++)
+                line[col] = black;
+            continue;
+        }
+        for (uint32_t col = 0; col < x; col++)
+            line[col] = black;
+        for (uint32_t col = x + fw; col < w; col++)
+            line[col] = black;
+    }
+    if (frame)
+        vplay_draw(&pic, pixels, stride, x, y, fw, fh, &p->pixel);
+    taaj_window_damage(p->window, 0, 0, w, h);
+    return 1;
+}
+
+/* A video packet kept until its decoding. */
+static int queue_push(struct player *p, AVPacket *packet)
+{
+    if (p->queue_count == QUEUE_MAX)
+        return -1;
+    AVPacket *copy = av_packet_alloc();
+    if (!copy)
+        return -1;
+    av_packet_move_ref(copy, packet);
+    p->queue[(p->queue_head + p->queue_count) % QUEUE_MAX] = copy;
+    p->queue_count++;
+    p->queue_bytes += (size_t)copy->size;
+    return 0;
+}
+
+static AVPacket *queue_pop(struct player *p)
+{
+    AVPacket *packet = p->queue[p->queue_head];
+    p->queue_head = (p->queue_head + 1) % QUEUE_MAX;
+    p->queue_count--;
+    p->queue_bytes -= (size_t)packet->size;
+    return packet;
+}
+
+static void queue_clear(struct player *p)
+{
+    while (p->queue_count) {
+        AVPacket *packet = queue_pop(p);
+        av_packet_free(&packet);
+    }
+}
+
+/* The next decoded frame, decoding queued packets for it; NULL if more
+ * must be demuxed first, or the film's frames are all out. */
+static AVFrame *next_frame(struct player *p)
+{
+    if (p->have_frame)
+        return p->frame;
+    for (;;) {
+        int error = avcodec_receive_frame(p->codec, p->frame);
+        if (error == 0) {
+            p->have_frame = 1;
+            p->frames++;
+            return p->frame;
+        }
+        if (error == AVERROR_EOF) {
+            p->video_done = 1;
+            return NULL;
+        }
+        if (error != AVERROR(EAGAIN)) {
+            p->broken++;
+            continue;
+        }
+        if (p->queue_count) {
+            AVPacket *packet = queue_pop(p);
+            error = avcodec_send_packet(p->codec, packet);
+            av_packet_free(&packet);
+            if (error < 0 && error != AVERROR(EAGAIN))
+                p->broken++;
+            continue;
+        }
+        if (p->eof && !p->video_flushed) {
+            avcodec_send_packet(p->codec, NULL);
+            p->video_flushed = 1;
+            continue;
+        }
+        return NULL;
+    }
+}
+
+static void drop_frame(struct player *p)
+{
+    av_frame_unref(p->frame);
+    p->have_frame = 0;
+}
+
+/* ---- playing ---- */
+
+/* The film time now: the sound's clock, or the monotonic one from the
+ * first frame for a film without sound; negative before either starts. */
+static double clock_now(struct player *p)
+{
+    if (p->has_sound)
+        return sound_clock(&p->sound);
+    return p->wall_start < 0 ? -1 : now_ms() - p->wall_start;
+}
+
+/* Where the film is: the clock, or the last frame shown before it runs. */
+static double position(struct player *p)
+{
+    double at = clock_now(p);
+    return at >= 0 ? at : p->last_pts;
+}
+
+/* The sound's state looked at: once all of it was sent, the clock runs
+ * on past it (a film longer than its sound); if the card failed, the
+ * film goes on by the monotonic clock from where the sound was. */
+static void sound_check(struct player *p)
+{
+    struct sound *s = &p->sound;
+    pthread_mutex_lock(&s->lock);
+    int failed = s->failed;
+    if (s->decoder_done && !s->pending_bytes && !s->ring_fill && !s->busy)
+        s->clock.ended = 1;
+    double at = vplay_aclock_ms(&s->clock, now_ms());
+    pthread_mutex_unlock(&s->lock);
+    if (failed) {
+        p->has_sound = 0;
+        p->wall_start = at >= 0 ? now_ms() - at : -1;
+    }
+}
+
+/* To film time `target` ms: the demuxer to the keyframe at or before it,
+ * both decoders emptied, the sound stopped and started again. Exact (a
+ * pause's end): what comes before `target` is decoded but not shown or
+ * heard; else the film goes on from that keyframe. */
+static void seek_to(struct player *p, double target, int exact)
+{
+    if (p->has_sound)
+        sound_flush(&p->sound);
+    int64_t ts = av_rescale_q((int64_t)(target * 1e3), (AVRational){ 1, 1000000 }, p->time_base);
+    int error = av_seek_frame(p->format, p->stream, ts, AVSEEK_FLAG_BACKWARD);
+    if (error < 0)
+        say_error("cannot go to that time", error);
+    avcodec_flush_buffers(p->codec);
+    queue_clear(p);
+    drop_frame(p);
+    p->eof = p->video_flushed = p->video_done = 0;
+    p->first = 1;
+    p->wall_start = -1;
+    p->skip_until = exact ? target : -1e300;
+    if (p->has_sound) {
+        p->sound.skip_until = exact ? target : -1e300;
+        if (taaj_audio_start(p->sound.card, (uint32_t)p->sound.rate, (unsigned)p->sound.channels) < 0) {
+            printf("[vplay] %s: the card would not start again (%s): the film plays on without sound\n", name,
+                   strerror(errno));
+            p->has_sound = 0;
+        }
+    }
+    if (!exact) {
+        p->sought = 1;
+        printf("[vplay] %s: to %.0f ms\n", name, target);
+    }
+}
+
+static void pause_or_play(struct player *p)
+{
+    p->paused = !p->paused;
+    if (p->paused) {
+        p->paused_at = now_ms();
+        p->paused_position = position(p);
+        if (p->has_sound)
+            sound_flush(&p->sound); /* what was queued is heard again after */
+        printf("[vplay] %s: paused at %.0f ms\n", name, p->paused_position);
+        return;
+    }
+    if (p->has_sound)
+        seek_to(p, p->paused_position, 1);
+    else if (p->wall_start >= 0)
+        p->wall_start += now_ms() - p->paused_at;
+    printf("[vplay] %s: playing again\n", name);
+}
+
+static void resize(struct player *p, uint32_t width, uint32_t height)
+{
+    if (width < 1)
+        width = 1;
+    if (height < 1)
+        height = 1;
+    if (width > TAAJ_WINDOW_SIZE_MAX)
+        width = TAAJ_WINDOW_SIZE_MAX;
+    if (height > TAAJ_WINDOW_SIZE_MAX)
+        height = TAAJ_WINDOW_SIZE_MAX;
+    if (taaj_window_resize(p->window, width, height) < 0)
+        return;
+    p->width = width;
+    p->height = height;
+    uint32_t x, y, fw, fh;
+    vplay_place(p->film_width, p->film_height, width, height, &x, &y, &fw, &fh);
+    printf("[vplay] %s: the window resized to %ux%u: the film drawn at %ux%u\n", name, width, height, fw, fh);
+    draw(p, p->last->data[0] ? p->last : NULL);
+}
+
 /* The window's events, waiting up to `ms` (0: only looks). */
 static void events(struct player *p, int ms)
 {
@@ -114,29 +729,31 @@ static void events(struct player *p, int ms)
             p->stopped = 1;
             break;
         }
+        const uint8_t *key = event.u.key.bytes;
+        uint32_t length = event.u.key.length;
         switch (event.kind) {
         case TAAJ_WINDOW_CLOSE:
             p->stopped = 1;
             break;
         case TAAJ_WINDOW_KEY:
-            if (event.u.key.length == 1 && event.u.key.bytes[0] == 0x1b)
+            if (length == 1 && key[0] == 0x1b)
                 p->stopped = 1;
-            else if (event.u.key.length == 1 && event.u.key.bytes[0] == ' ') {
-                p->paused = !p->paused;
-                if (p->paused)
-                    p->paused_at = now_ms();
+            else if (length == 1 && key[0] == ' ')
+                pause_or_play(p);
+            else if (!p->paused && length == 3 && key[0] == 0x1b && key[1] == '['
+                     && (key[2] == 'C' || key[2] == 'D')) {
+                double target = vplay_seek_target(position(p), key[2] == 'C' ? SEEK_MS : -SEEK_MS, p->duration_ms);
+                if (target < 0)
+                    printf("[vplay] %s: past the end: stays\n", name);
                 else
-                    p->paused_for += now_ms() - p->paused_at;
-                printf("[vplay] %s: %s\n", name, p->paused ? "paused" : "playing again");
+                    seek_to(p, target, 0);
             }
             break;
         case TAAJ_WINDOW_RESIZE:
-            /* The film keeps its size: the window is answered with it. */
-            taaj_window_resize(p->window, p->width, p->height);
-            taaj_window_damage(p->window, 0, 0, p->width, p->height);
+            resize(p, event.u.resize.width, event.u.resize.height);
             break;
         case TAAJ_WINDOW_REDRAW:
-            taaj_window_damage(p->window, 0, 0, p->width, p->height);
+            draw(p, p->last->data[0] ? p->last : NULL);
             break;
         default:
             break;
@@ -145,98 +762,235 @@ static void events(struct player *p, int ms)
     }
 }
 
-static void show(struct player *p, const AVFrame *frame)
+/* More to demux now: a frame is wanted and none is queued, or the sound
+ * runs low. */
+static int want_packet(struct player *p)
 {
-    /* When the frame is due, from the first frame's start; a pause's
-     * time is taken out (paused_for). */
-    double offset;
-    if (frame->pts != AV_NOPTS_VALUE) {
-        if (p->first_pts == AV_NOPTS_VALUE)
-            p->first_pts = frame->pts;
-        offset = (double)(frame->pts - p->first_pts) * av_q2d(p->time_base) * 1e3;
-    } else {
-        offset = (double)p->frames * p->frame_ms;
+    if (p->eof || p->queue_count == QUEUE_MAX || p->queue_bytes > QUEUE_BYTES_MAX)
+        return 0;
+    if (!p->have_frame && p->queue_count == 0 && !p->video_done)
+        return 1;
+    if (!p->has_sound || p->sound.pending_bytes)
+        return 0;
+    pthread_mutex_lock(&p->sound.lock);
+    double held = ring_ms(&p->sound);
+    pthread_mutex_unlock(&p->sound.lock);
+    return held < RING_LOW_MS;
+}
+
+static void demux(struct player *p, AVPacket *packet, AVFrame *scratch)
+{
+    if (av_read_frame(p->format, packet) < 0) {
+        p->eof = 1;
+        if (p->has_sound) {
+            avcodec_send_packet(p->sound.codec, NULL);
+            sound_decode(p, scratch);
+        }
+        return;
     }
-    /* The clock starts at the first frame, not before the decoder's
-     * first work (threads started, the first picture's references). */
-    if (p->shown + p->passed == 0)
-        p->start = now_ms() - offset - p->paused_for;
-    for (;;) {
+    if (packet->stream_index == p->stream) {
+        if (queue_push(p, packet) < 0)
+            p->broken++;
+    } else if (p->has_sound && packet->stream_index == p->sound.stream) {
+        int error = avcodec_send_packet(p->sound.codec, packet);
+        if (error < 0 && error != AVERROR(EAGAIN))
+            p->broken++;
+        sound_decode(p, scratch);
+    }
+    av_packet_unref(packet);
+}
+
+/* The decoded frame shown, passed over, waited for or skipped. */
+static void present(struct player *p, AVFrame *frame)
+{
+    double pts = frame->best_effort_timestamp != AV_NOPTS_VALUE
+                     ? (double)frame->best_effort_timestamp * av_q2d(p->time_base) * 1e3
+                     : p->last_pts + p->frame_ms;
+    double clock = clock_now(p);
+    switch (vplay_decide(clock, pts, p->frame_ms, p->first, p->skip_until)) {
+    case VPLAY_SKIP:
+        drop_frame(p);
+        return;
+    case VPLAY_WAIT: {
+        double wait = clock < 0 ? LOOK_MS : pts - clock;
+        events(p, wait < 1 ? 1 : wait > LOOK_MS ? LOOK_MS : (int)wait);
+        return;
+    }
+    case VPLAY_PASS:
+        p->passed++;
+        p->last_pts = pts;
+        drop_frame(p);
+        return;
+    default:
+        break;
+    }
+    if (draw(p, frame)) {
+        double now = now_ms();
+        if (p->first && !p->has_sound)
+            p->wall_start = now - pts;
+        if (!p->first && clock >= 0 && p->has_sound)
+            vplay_drift_add(&p->drift, clock - pts);
+        if (p->shown++ == 0)
+            printf("[vplay] %s: the first frame shown\n", name);
+        if (p->sought && p->first) {
+            printf("[vplay] %s: the first frame after the seek: %.0f ms\n", name, pts);
+            p->sought = 0;
+        }
+        p->first = 0;
+        p->last_shown_at = now;
+        av_frame_unref(p->last);
+        av_frame_ref(p->last, frame);
+    } else {
+        p->passed++;
+    }
+    p->last_pts = pts;
+    drop_frame(p);
+}
+
+/* The sound's end: the ring sent, the card drained; how it ended against
+ * the frames' time. */
+static void sound_end(struct player *p)
+{
+    struct sound *s = &p->sound;
+    pthread_mutex_lock(&s->lock);
+    while (!s->failed && (s->ring_fill || s->busy))
+        pthread_cond_wait(&s->changed, &s->lock);
+    s->clock.ended = 1;
+    double end_ms = s->clock.base_ms + s->clock.sent * 1e3 / s->rate;
+    int failed = s->failed;
+    pthread_mutex_unlock(&s->lock);
+    if (failed)
+        return;
+    taaj_audio_drain(s->card);
+    double heard_at = now_ms();
+    struct taaj_audio_latency latency = { 0 };
+    int asked = taaj_audio_latency(s->card, &latency);
+    printf("[vplay] %s: sound played: %.0f samples (%.0f ms) at %d Hz, %s underrun(s)\n", name, s->sent_total,
+           s->sent_total * 1e3 / s->rate, s->rate, asked < 0 ? "unknown" : latency.underruns ? "some" : "no");
+    if (asked == 0 && latency.underruns)
+        printf("[vplay] %s: the card's underruns: %u\n", name, latency.underruns);
+    if (p->drift.count) {
+        /* The last sample was due (end_ms - last_pts) after the last frame. */
+        double ended = (heard_at - p->last_shown_at) - (end_ms - p->last_pts);
+        printf("[vplay] %s: in step with the sound: frames shown %.1f ms from it on average, %.1f ms at most (%ld "
+               "frames); the sound ended %.1f ms from the frames' time\n",
+               name, p->drift.sum / (double)p->drift.count, p->drift.most, p->drift.count, ended);
+    }
+}
+
+static void play(struct player *p)
+{
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *scratch = av_frame_alloc();
+    if (!packet || !scratch) {
+        printf("[vplay] %s: out of memory\n", name);
+        p->stopped = 1;
+    }
+    while (!p->stopped) {
         events(p, 0);
         if (p->stopped)
-            return;
+            break;
         if (p->paused) {
             events(p, 100);
             continue;
         }
-        double now = now_ms();
-        double due = p->start + p->paused_for + offset;
-        enum vplay_when when = vplay_when(now, due, p->frame_ms, p->shown + p->passed == 0);
-        if (when == VPLAY_WAIT) {
-            double wait = due - now;
-            events(p, wait < 1 ? 1 : (int)wait);
+        if (p->has_sound) {
+            sound_unpend(&p->sound);
+            sound_decode(p, scratch);
+            sound_check(p);
+        }
+        while (!p->stopped && want_packet(p))
+            demux(p, packet, scratch);
+        AVFrame *frame = next_frame(p);
+        if (frame) {
+            present(p, frame);
             continue;
         }
-        if (when == VPLAY_PASS) {
-            p->passed++;
-            return;
-        }
-        break;
+        if (p->video_done && (!p->has_sound || p->sound.decoder_done))
+            break;
+        if (p->eof || !want_packet(p))
+            events(p, LOOK_MS);
     }
-    if ((frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
-        || frame->width > TAAJ_WINDOW_SIZE_MAX || frame->height > TAAJ_WINDOW_SIZE_MAX) {
-        p->passed++;
-        return;
+    if (!p->stopped) {
+        if (p->has_sound)
+            sound_end(p);
+        printf("[vplay] %s: played to the end: %ld frames shown, %ld passed over\n", name, p->shown, p->passed);
+    } else {
+        printf("[vplay] %s: stopped: %ld frames shown, %ld passed over\n", name, p->shown, p->passed);
     }
-    uint32_t width, height;
-    size_t stride;
-    uint32_t *pixels = taaj_window_pixels(p->window, &width, &height, &stride);
-    if (!pixels) {
-        p->passed++;
-        return;
-    }
-    uint32_t w = width < p->width ? width : p->width;
-    uint32_t h = height < p->height ? height : p->height;
-    vplay_draw420(frame->data[0], frame->linesize[0], frame->data[1], frame->linesize[1], frame->data[2],
-                  frame->linesize[2], (uint32_t)frame->width, (uint32_t)frame->height, pixels, stride, w, h, &p->pixel);
-    taaj_window_damage(p->window, 0, 0, w, h);
-    if (p->shown++ == 0)
-        printf("[vplay] %s: the first frame shown\n", name);
+    av_frame_free(&scratch);
+    av_packet_free(&packet);
 }
 
-/* Every frame the decoder has ready. */
-static int receive(struct player *p, AVFrame *frame)
+/* -c: every packet decoded, every frame and sample hashed. */
+static void check(struct player *p)
 {
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *scratch = av_frame_alloc();
+    if (!packet || !scratch) {
+        printf("[vplay] %s: out of memory\n", name);
+        return;
+    }
+    double began = now_ms();
     for (;;) {
-        int error = avcodec_receive_frame(p->codec, frame);
-        if (error == AVERROR(EAGAIN) || error == AVERROR_EOF)
-            return 0;
-        if (error < 0)
-            return error;
-        if (p->check) {
-            error = hash(p, frame);
-            if (error < 0) {
-                av_frame_unref(frame);
-                return error;
+        int got = av_read_frame(p->format, packet) >= 0;
+        if (!got || packet->stream_index == p->stream) {
+            int error = avcodec_send_packet(p->codec, got ? packet : NULL);
+            if (error < 0 && error != AVERROR(EAGAIN))
+                p->broken++;
+            for (;;) {
+                error = avcodec_receive_frame(p->codec, scratch);
+                if (error == AVERROR(EAGAIN) || error == AVERROR_EOF)
+                    break;
+                if (error < 0 || hash(p, scratch) < 0)
+                    p->broken++;
+                if (error >= 0)
+                    p->frames++;
+                av_frame_unref(scratch);
             }
-        } else if (!p->stopped) {
-            show(p, frame);
         }
-        p->frames++;
-        av_frame_unref(frame);
+        if (p->sound.codec && (!got || packet->stream_index == p->sound.stream)) {
+            int error = avcodec_send_packet(p->sound.codec, got ? packet : NULL);
+            if (error < 0 && error != AVERROR(EAGAIN))
+                p->broken++;
+            sound_decode(p, scratch);
+        }
+        if (!got)
+            break;
+        av_packet_unref(packet);
     }
-}
-
-static void say_error(const char *what, int error)
-{
-    char text[AV_ERROR_MAX_STRING_SIZE];
-    av_strerror(error, text, sizeof text);
-    printf("[vplay] %s: %s: %s\n", name, what, text);
+    double took = now_ms() - began;
+    uint8_t digest[16];
+    char text[33];
+    av_md5_final(p->all, digest);
+    hex(digest, text);
+    if (p->broken)
+        printf("[vplay] %s: %ld broken packet(s) passed over\n", name, p->broken);
+    printf("[vplay] %s: %ld frames, md5 of all %s, decoded in %.0f ms: %.1f frames a second\n", name, p->frames, text,
+           took, took > 0 ? (double)p->frames * 1e3 / took : 0.0);
+    if (p->sound.codec) {
+        struct sound *s = &p->sound;
+        av_md5_final(s->md5, digest);
+        hex(digest, text);
+        double values = s->samples * s->channels;
+        double rms = 0;
+        if (values > 0) {
+            /* The square root by Newton's method, without libm. */
+            double mean = s->squares / values;
+            rms = mean > 1 ? mean : 1;
+            for (int i = 0; i < 64; i++)
+                rms = 0.5 * (rms + mean / rms);
+        }
+        printf("[vplay] %s: sound decoded: %.0f samples, md5 %s, peak %.0f, rms %.1f\n", name, s->samples, text,
+               s->peak, rms);
+    }
+    av_frame_free(&scratch);
+    av_packet_free(&packet);
 }
 
 int main(int argc, char **argv)
 {
-    struct player p = { .stream = -1, .first_pts = AV_NOPTS_VALUE };
+    struct player p = { .stream = -1, .wall_start = -1, .first = 1, .skip_until = -1e300 };
     int threads = 0, option;
     /* A line at a time: the tests wait for lines while it plays. */
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -271,7 +1025,7 @@ int main(int argc, char **argv)
     const AVCodec *decoder = NULL;
     p.stream = av_find_best_stream(p.format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
     if (p.stream < 0 || !decoder) {
-        printf("[vplay] %s: no H.264 or VP9 picture in it\n", name);
+        printf("[vplay] %s: no H.264, VP9 or Motion JPEG picture in it\n", name);
         return 1;
     }
     AVStream *stream = p.format->streams[p.stream];
@@ -294,23 +1048,35 @@ int main(int argc, char **argv)
     if (fps < 1 || fps > 240)
         fps = 25.0;
     p.frame_ms = 1e3 / fps;
+    p.duration_ms = p.format->duration > 0 ? (double)p.format->duration / 1e3 : 0;
     const char *profile = avcodec_profile_name(decoder->id, stream->codecpar->profile);
     printf("[vplay] %s: %dx%d, %s (%s), %.2f frames a second, %s, %d thread(s)\n", name, stream->codecpar->width,
            stream->codecpar->height, decoder->name, profile ? profile : "no profile", fps, p.format->iformat->name,
            p.codec->thread_count);
+    int sound = sound_open(&p);
 
     if (p.check) {
         p.all = av_md5_alloc();
-        if (!p.all) {
+        p.sound.md5 = av_md5_alloc();
+        if (!p.all || !p.sound.md5) {
             printf("[vplay] %s: out of memory\n", name);
             return 1;
         }
         av_md5_init(p.all);
+        av_md5_init(p.sound.md5);
+        check(&p);
     } else {
-        vplay_fit((uint32_t)stream->codecpar->width, (uint32_t)stream->codecpar->height, VPLAY_FIT_WIDTH,
-                  VPLAY_FIT_HEIGHT, &p.width, &p.height);
+        p.film_width = (uint32_t)stream->codecpar->width;
+        p.film_height = (uint32_t)stream->codecpar->height;
+        vplay_fit(p.film_width, p.film_height, VPLAY_FIT_WIDTH, VPLAY_FIT_HEIGHT, &p.width, &p.height);
         if (p.width == 0) {
             printf("[vplay] %s: a picture of no size\n", name);
+            return 1;
+        }
+        p.frame = av_frame_alloc();
+        p.last = av_frame_alloc();
+        if (!p.frame || !p.last) {
+            printf("[vplay] %s: out of memory\n", name);
             return 1;
         }
         p.window = taaj_window_open(name, p.width, p.height);
@@ -324,51 +1090,32 @@ int main(int argc, char **argv)
         taaj_window_format(p.window, &f);
         p.pixel = (struct vplay_format){ f.red_size, f.red_shift, f.green_size, f.green_shift, f.blue_size, f.blue_shift };
         printf("[vplay] %s: a window of %ux%u\n", name, p.width, p.height);
-    }
-
-    AVPacket *packet = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    if (!packet || !frame) {
-        printf("[vplay] %s: out of memory\n", name);
-        return 1;
-    }
-    double began = now_ms();
-    p.start = began;
-    while (!p.stopped && av_read_frame(p.format, packet) >= 0) {
-        if (packet->stream_index == p.stream) {
-            error = avcodec_send_packet(p.codec, packet);
-            if (error < 0 && error != AVERROR(EAGAIN))
-                p.broken++;
-            if (receive(&p, frame) < 0)
-                p.broken++;
+        p.has_sound = sound && sound_start(&p);
+        play(&p);
+        if (p.sound.threaded) {
+            pthread_mutex_lock(&p.sound.lock);
+            p.sound.quit = 1;
+            pthread_cond_broadcast(&p.sound.changed);
+            pthread_mutex_unlock(&p.sound.lock);
+            taaj_audio_stop(p.sound.card); /* a send still waiting returns */
+            pthread_join(p.sound.thread, NULL);
         }
-        av_packet_unref(packet);
-    }
-    if (!p.stopped) {
-        avcodec_send_packet(p.codec, NULL);
-        if (receive(&p, frame) < 0)
-            p.broken++;
-    }
-    double took = now_ms() - began;
-    if (p.broken)
-        printf("[vplay] %s: %ld broken packet(s) passed over\n", name, p.broken);
-    if (p.check) {
-        uint8_t digest[16];
-        char text[33];
-        av_md5_final(p.all, digest);
-        hex(digest, text);
-        printf("[vplay] %s: %ld frames, md5 of all %s, decoded in %.0f ms: %.1f frames a second\n", name, p.frames,
-               text, took, took > 0 ? (double)p.frames * 1e3 / took : 0.0);
-    } else {
-        printf("[vplay] %s: %s: %ld frames shown, %ld passed over\n", name,
-               p.stopped ? "stopped" : "played to the end", p.shown, p.passed);
+        taaj_audio_close(p.sound.card);
         taaj_window_close(p.window);
+        queue_clear(&p);
+        av_frame_free(&p.frame);
+        av_frame_free(&p.last);
     }
-    av_frame_free(&frame);
-    av_packet_free(&packet);
+    if (p.sound.formats_dropped)
+        printf("[vplay] %s: %d piece(s) of sound in another format left out\n", name, p.sound.formats_dropped);
     avcodec_free_context(&p.codec);
+    avcodec_free_context(&p.sound.codec);
     avformat_close_input(&p.format);
     av_free(p.buffer);
     av_free(p.all);
+    av_free(p.sound.md5);
+    free(p.sound.ring);
+    free(p.sound.convert);
+    free(p.sound.pending);
     return p.broken ? 1 : 0;
 }

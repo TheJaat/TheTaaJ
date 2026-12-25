@@ -1,5 +1,5 @@
-/* vplay-test.c - the host's checks of vplay.h (K236, k236-video-1):
- * `make vplay-test` compiles this with the host's cc and runs it. */
+/* vplay-test.c - the host's checks of vplay.h (K236, k236-video-1 and
+ * -2): `make vplay-test` compiles this with the host's cc and runs it. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +126,213 @@ static void when(void)
     CHECK(vplay_when(100, 140, 40, 1) == VPLAY_WAIT);
 }
 
+static void full_range(void)
+{
+    uint8_t r, g, b;
+    vplay_rgb_full(0, 128, 128, &r, &g, &b);
+    CHECK(r == 0 && g == 0 && b == 0);
+    vplay_rgb_full(255, 128, 128, &r, &g, &b);
+    CHECK(r == 255 && g == 255 && b == 255);
+    vplay_rgb_full(128, 128, 128, &r, &g, &b);
+    CHECK(r == 128 && g == 128 && b == 128); /* no 16-235 stretch */
+    /* JPEG's red (76, 85, 255), green (150, 44, 21), blue (29, 255, 107). */
+    vplay_rgb_full(76, 85, 255, &r, &g, &b);
+    CHECK(r >= 254 && g <= 1 && b <= 1);
+    vplay_rgb_full(150, 44, 21, &r, &g, &b);
+    CHECK(r <= 1 && g >= 254 && b <= 1);
+    vplay_rgb_full(29, 255, 107, &r, &g, &b);
+    CHECK(r <= 1 && g <= 2 && b >= 254);
+    /* Unclamped: 128 + 1.402 * 64, 128 - 0.714136 * 64; and with Cb. */
+    vplay_rgb_full(128, 128, 192, &r, &g, &b);
+    CHECK(r == 218 && g == 82 && b == 128);
+    vplay_rgb_full(128, 64, 128, &r, &g, &b);
+    CHECK(r == 128 && g == 150 && b == 15);
+}
+
+/* 4:4:4 and 4:2:2 pictures, drawn at an offset. */
+static void draw_any(void)
+{
+    struct vplay_format xrgb = { 8, 16, 8, 8, 8, 0 };
+    /* 2x2, full range: Y 0 255 / 255 0, chroma neutral but one red pixel. */
+    uint8_t y[4] = { 0, 255, 255, 0 }, cb[4] = { 128, 128, 128, 128 }, cr[4] = { 128, 128, 128, 255 };
+    struct vplay_picture p = { { y, cb, cr }, { 2, 2, 2 }, 2, 2, 0, 0, 1 };
+    uint32_t out[4 * 4];
+    for (int i = 0; i < 16; i++)
+        out[i] = 0xdeadbeef;
+    vplay_draw(&p, out, 4, 1, 1, 2, 2, &xrgb);
+    CHECK(out[0] == 0xdeadbeef && out[4] == 0xdeadbeef && out[3] == 0xdeadbeef); /* outside: untouched */
+    CHECK(out[5] == 0x000000 && out[6] == 0xffffff && out[9] == 0xffffff);
+    CHECK((out[10] >> 16) >= 0xb0 && (out[10] & 0xff) == 0); /* 4:4:4: its own chroma */
+    CHECK(out[11] == 0xdeadbeef && out[15] == 0xdeadbeef);
+    /* 4:2:2: one chroma sample for two pixels across, one a row. */
+    uint8_t y2[4] = { 128, 128, 128, 128 }, cb2[2] = { 128, 128 }, cr2[2] = { 128, 255 };
+    struct vplay_picture q = { { y2, cb2, cr2 }, { 2, 1, 1 }, 2, 2, 1, 0, 1 };
+    vplay_draw(&q, out, 4, 0, 0, 2, 2, &xrgb);
+    CHECK(out[0] == 0x808080 && out[1] == 0x808080); /* row 0: neutral */
+    CHECK((out[4] >> 16) == 0xff && (out[5] >> 16) == 0xff); /* row 1: red-ish, both */
+    /* 4:2:0, 2x4: chroma row 0 neutral for picture rows 0 and 1, row 1
+     * coloured (Cb and Cr both) for rows 2 and 3. */
+    uint8_t y3[8] = { 128, 128, 128, 128, 128, 128, 128, 128 }, cb3[2] = { 128, 200 }, cr3[2] = { 128, 255 };
+    struct vplay_picture t = { { y3, cb3, cr3 }, { 2, 1, 1 }, 2, 4, 1, 1, 1 };
+    vplay_draw(&t, out, 4, 0, 0, 1, 4, &xrgb);
+    CHECK(out[0] == 0x808080 && out[4] == 0x808080 && (out[8] >> 16) == 0xff && (out[12] >> 16) == 0xff);
+}
+
+static void place(void)
+{
+    uint32_t x, y, w, h;
+    vplay_place(640, 360, 640, 360, &x, &y, &w, &h);
+    CHECK(x == 0 && y == 0 && w == 640 && h == 360);
+    vplay_place(640, 360, 1280, 1000, &x, &y, &w, &h);
+    CHECK(w == 1280 && h == 720 && x == 0 && y == 140); /* larger, bars above and below */
+    vplay_place(640, 360, 400, 400, &x, &y, &w, &h);
+    CHECK(w == 400 && h == 225 && x == 0 && y == 87);
+    vplay_place(360, 640, 1000, 400, &x, &y, &w, &h);
+    CHECK(h == 400 && w == 225 && y == 0 && x == 387); /* tall: bars at the sides */
+    vplay_place(1000, 1, 10, 10, &x, &y, &w, &h);
+    CHECK(w == 10 && h == 1 && y == 4);
+    vplay_place(0, 360, 640, 360, &x, &y, &w, &h);
+    CHECK(w == 0 && h == 0);
+    vplay_place(640, 360, 0, 360, &x, &y, &w, &h);
+    CHECK(w == 0 && h == 0);
+}
+
+static void decide(void)
+{
+    double none = -1e300;
+    CHECK(vplay_decide(-1, 0, 40, 1, none) == VPLAY_SHOW);   /* the first, no sound heard yet */
+    CHECK(vplay_decide(-1, 40, 40, 0, none) == VPLAY_WAIT);  /* the others wait for the clock */
+    CHECK(vplay_decide(30, 40, 40, 0, none) == VPLAY_WAIT);
+    CHECK(vplay_decide(40, 40, 40, 0, none) == VPLAY_SHOW);
+    CHECK(vplay_decide(79, 40, 40, 0, none) == VPLAY_SHOW);
+    CHECK(vplay_decide(80, 40, 40, 0, none) == VPLAY_PASS);  /* a frame-time late */
+    CHECK(vplay_decide(5000, 40, 40, 1, none) == VPLAY_SHOW);
+    /* An exact seek to 1000: frames ending at or before it skipped. */
+    CHECK(vplay_decide(-1, 960, 40, 1, 1000) == VPLAY_SKIP);
+    CHECK(vplay_decide(-1, 961, 40, 1, 1000) == VPLAY_SHOW); /* it covers 1000 */
+    CHECK(vplay_decide(-1, 1000, 40, 1, 1000) == VPLAY_SHOW);
+}
+
+static void drift(void)
+{
+    struct vplay_drift d = { 0, 0, 0 };
+    vplay_drift_add(&d, 3);
+    vplay_drift_add(&d, -7);
+    vplay_drift_add(&d, 2);
+    CHECK(d.count == 3 && d.sum == 12 && d.most == 7);
+}
+
+static void seek(void)
+{
+    CHECK(vplay_seek_target(15000, 10000, 60000) == 25000);
+    CHECK(vplay_seek_target(15000, -10000, 60000) == 5000);
+    CHECK(vplay_seek_target(4000, -10000, 60000) == 0);       /* not before the start */
+    CHECK(vplay_seek_target(55000, 10000, 60000) == -1);      /* past the end: stays */
+    CHECK(vplay_seek_target(50000, 10000, 60000) == -1);      /* the end itself */
+    CHECK(vplay_seek_target(49999, 10000, 60000) == 59999);
+    CHECK(vplay_seek_target(55000, 10000, 0) == 65000);       /* no duration known */
+}
+
+static void samples(void)
+{
+    CHECK(vplay_s16_of_float(0) == 0);
+    CHECK(vplay_s16_of_float(1.0) == 32767);
+    CHECK(vplay_s16_of_float(-1.0) == -32768);
+    CHECK(vplay_s16_of_float(2.0) == 32767 && vplay_s16_of_float(-3.0) == -32768); /* clamped */
+    CHECK(vplay_s16_of_float(0.5) == 16384);
+    CHECK(vplay_s16_of_float(-0.5) == -16384);
+    CHECK(vplay_s16_of_float(1.0 / 32768 * 0.6) == 1 && vplay_s16_of_float(-1.0 / 32768 * 0.6) == -1); /* rounded */
+    CHECK(vplay_s16_of_float(1.0 / 32768 * 0.4) == 0);
+    double nan = 0.0 / 0.0;
+    CHECK(vplay_s16_of_float(nan) == 0);
+    uint8_t u8[2] = { 0, 255 };
+    CHECK(vplay_s16_of(VPLAY_U8, u8) == -32768 && vplay_s16_of(VPLAY_U8, u8 + 1) == 32512);
+    int32_t s32 = 0x12345678;
+    CHECK(vplay_s16_of(VPLAY_S32, (const uint8_t *)&s32) == 0x1234);
+    double d = -0.25;
+    CHECK(vplay_s16_of(VPLAY_DBL, (const uint8_t *)&d) == -8192);
+    CHECK(vplay_sample_size(VPLAY_U8) == 1 && vplay_sample_size(VPLAY_S16) == 2 && vplay_sample_size(VPLAY_S32) == 4
+          && vplay_sample_size(VPLAY_FLT) == 4 && vplay_sample_size(VPLAY_DBL) == 8);
+    CHECK(vplay_out_channels(1) == 1 && vplay_out_channels(2) == 2 && vplay_out_channels(6) == 6);
+    CHECK(vplay_out_channels(8) == 8 && vplay_out_channels(10) == 2 && vplay_out_channels(0) == 0);
+
+    /* Planar float, 2 channels, 3 frames: interleaved. */
+    float left[3] = { 0.5f, -0.5f, 0 }, right[3] = { 1, -1, 0.25f };
+    const uint8_t *planes[2] = { (const uint8_t *)left, (const uint8_t *)right };
+    int16_t out[8];
+    for (int i = 0; i < 8; i++)
+        out[i] = 0x5555;
+    vplay_interleave(VPLAY_FLT, 1, planes, 2, 2, 3, out);
+    CHECK(out[0] == 16384 && out[1] == 32767 && out[2] == -16384 && out[3] == -32768 && out[4] == 0 && out[5] == 8192);
+    CHECK(out[6] == 0x5555);
+    /* Interleaved s16, 3 channels, the first two kept. */
+    int16_t in[6] = { 1, 2, 3, 4, 5, 6 };
+    const uint8_t *one[1] = { (const uint8_t *)in };
+    vplay_interleave(VPLAY_S16, 0, one, 3, 2, 2, out);
+    CHECK(out[0] == 1 && out[1] == 2 && out[2] == 4 && out[3] == 5);
+    /* Planar s16, the first two of three planes. */
+    int16_t a[2] = { 10, 11 }, b[2] = { 20, 21 }, c[2] = { 30, 31 };
+    const uint8_t *three[3] = { (const uint8_t *)a, (const uint8_t *)b, (const uint8_t *)c };
+    vplay_interleave(VPLAY_S16, 1, three, 3, 2, 2, out);
+    CHECK(out[0] == 10 && out[1] == 20 && out[2] == 11 && out[3] == 21);
+}
+
+/* The sound's clock against a model of the audio service: 48000 Hz, a
+ * queue of 400 ms (19200 frames), pieces of 20 ms (960 frames). */
+static void aclock(void)
+{
+    struct vplay_aclock c;
+    vplay_aclock_start(&c, 48000, 500, -1);
+    CHECK(vplay_aclock_ms(&c, 0) < 0); /* nothing sent: not started */
+    /* The first pieces go at once (the queue is short): the clock runs
+     * on the monotonic one from the first send. */
+    double t = 1000;
+    CHECK(vplay_aclock_sent(&c, 960, t, t + 0.2) == 0);
+    CHECK(vplay_aclock_ms(&c, t) == 500);
+    CHECK(vplay_aclock_ms(&c, t + 10) == 510);
+    /* ... but never past what was sent: an underrun holds it. */
+    CHECK(vplay_aclock_ms(&c, t + 100) == 520);
+    /* A wait too early (a busy machine) measures nothing. */
+    CHECK(vplay_aclock_sent(&c, 960, t + 1, t + 5) == 0 && c.depth < 0);
+    /* Filled to 400 ms ahead: 20 pieces more sent at once, at t + 6. */
+    for (int i = 0; i < 20; i++)
+        vplay_aclock_sent(&c, 960, t + 6, t + 6.1);
+    CHECK(c.depth < 0 && c.sent == 22 * 960);
+    /* The next waits 20 ms: the queue was full. Sent 23 pieces (460
+     * ms) by t + 26: 434 ms ahead of the monotonic clock. */
+    CHECK(vplay_aclock_sent(&c, 960, t + 6.1, t + 26) == 1);
+    CHECK(c.depth > 20831 && c.depth < 20833); /* 460 - 26 ms = 434 ms */
+    CHECK(vplay_aclock_ms(&c, t + 26) > 525.9 && vplay_aclock_ms(&c, t + 26) < 526.1);
+    /* The vplay adds the card's lead: 10 ms. */
+    c.depth += 480;
+    /* A later fix that disagrees by 9 ms moves the clock 1 ms only. */
+    double before = vplay_aclock_ms(&c, t + 46);
+    vplay_aclock_sent(&c, 960, t + 40, t + 46); /* fix: sent - depth */
+    double fixed = vplay_aclock_ms(&c, t + 46);
+    double fix = 500 + (c.sent - c.depth) * 1e3 / 48000;
+    CHECK(fixed < before && before - fixed <= 1.0001); /* the fix says earlier: slewed 1 ms */
+    CHECK(fix < fixed);
+    /* Steady: each fix agrees, the clock follows sent - depth. */
+    for (int i = 0; i < 50; i++)
+        vplay_aclock_sent(&c, 960, t + 46 + 20 * i, t + 66 + 20 * i);
+    double steady = vplay_aclock_ms(&c, t + 66 + 20 * 49);
+    double want = 500 + (c.sent - c.depth) * 1e3 / 48000;
+    CHECK(steady - want < 0.5 && want - steady < 0.5);
+    CHECK(c.fixes > 50);
+    /* The sound all sent: the clock runs on past it. */
+    double last = vplay_aclock_ms(&c, t + 66 + 20 * 49);
+    CHECK(vplay_aclock_ms(&c, t + 10000) == 500 + c.sent * 1e3 / 48000); /* held at what was sent */
+    c.ended = 1;
+    CHECK(vplay_aclock_ms(&c, t + 10000) > 500 + c.sent * 1e3 / 48000);
+    CHECK(last > 500);
+    /* Started again (a seek) with the depth kept: no wait needed to know it. */
+    double depth = c.depth;
+    vplay_aclock_start(&c, 48000, 7000, depth);
+    CHECK(c.depth == depth && c.sent == 0 && vplay_aclock_ms(&c, t) < 0);
+    vplay_aclock_sent(&c, 960, t, t + 0.1);
+    CHECK(vplay_aclock_ms(&c, t) == 7000);
+}
+
 int main(void)
 {
     fit();
@@ -133,6 +340,14 @@ int main(void)
     pixel();
     draw();
     when();
+    full_range();
+    draw_any();
+    place();
+    decide();
+    drift();
+    seek();
+    samples();
+    aclock();
     if (failures) {
         printf("vplay-test: %d failed\n", failures);
         return 1;

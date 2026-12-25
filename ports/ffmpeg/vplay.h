@@ -1,13 +1,15 @@
 /* vplay.h - what vplay decides on its own, apart from FFmpeg and the
- * window (K236, k236-video-1), so that the host checks it
+ * window (K236, k236-video-1 and -2), so that the host checks it
  * (ports/ffmpeg/vplay-test.c, `make vplay-test`): the window's size for
- * a film, YUV to RGB, a frame drawn into the window's pixels, and when
- * a frame is shown, waited for or passed over. */
+ * a film, YUV to RGB, a frame drawn into the window's pixels, when a
+ * frame is shown, waited for or passed over, the sound's samples made
+ * 16-bit, the clock the sound keeps, and where an arrow key goes. */
 #ifndef VPLAY_H
 #define VPLAY_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* The largest window a film is shown in, as `video`'s (video-1): a film
  * larger is made smaller to fit, its proportions kept. */
@@ -73,30 +75,89 @@ static inline uint32_t vplay_pixel(const struct vplay_format *f, uint8_t r, uint
          | (uint32_t)(b >> (8 - f->blue_size)) << f->blue_shift;
 }
 
-/* A 4:2:0 picture (planes y, cb, cr, each with its line size; cb and cr
- * half as wide and tall, rounded up) of width x height drawn into
- * out_width x out_height pixels, `stride` pixels a row: each pixel takes
- * the nearest of the picture's. */
+/* Full range (JPEG's, and so Motion JPEG's: Y Cb Cr 0-255), BT.601:
+ * 1.402 = 91881/65536, and so on. */
+static inline void vplay_rgb_full(uint8_t y, uint8_t cb, uint8_t cr, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    int c = (int)y * 65536;
+    int d = (int)cb - 128;
+    int e = (int)cr - 128;
+    *r = vplay_clamp((c + 91881 * e + 32768) >> 16);
+    *g = vplay_clamp((c - 22554 * d - 46802 * e + 32768) >> 16);
+    *b = vplay_clamp((c + 116130 * d + 32768) >> 16);
+}
+
+/* A picture of three planes, Y then Cb and Cr each 1 << shift_x times
+ * narrower and 1 << shift_y times shorter (4:2:0 is 1, 1; 4:2:2 1, 0;
+ * 4:4:4 0, 0), limited or full range. */
+struct vplay_picture {
+    const uint8_t *plane[3];
+    ptrdiff_t line[3];
+    uint32_t width, height;
+    uint8_t shift_x, shift_y;
+    int full_range;
+};
+
+/* The picture drawn into out_width x out_height pixels at (x, y) of
+ * `out`, `stride` pixels a row: each pixel takes the nearest of the
+ * picture's. */
+static inline void vplay_draw(const struct vplay_picture *p, uint32_t *out, size_t stride, uint32_t x, uint32_t y,
+                              uint32_t out_width, uint32_t out_height, const struct vplay_format *format)
+{
+    if (p->width == 0 || p->height == 0)
+        return;
+    for (uint32_t oy = 0; oy < out_height; oy++) {
+        uint32_t sy = (uint32_t)((uint64_t)oy * p->height / out_height);
+        const uint8_t *yrow = p->plane[0] + (ptrdiff_t)sy * p->line[0];
+        const uint8_t *cbrow = p->plane[1] + (ptrdiff_t)(sy >> p->shift_y) * p->line[1];
+        const uint8_t *crrow = p->plane[2] + (ptrdiff_t)(sy >> p->shift_y) * p->line[2];
+        uint32_t *row = out + (size_t)(y + oy) * stride + x;
+        for (uint32_t ox = 0; ox < out_width; ox++) {
+            uint32_t sx = (uint32_t)((uint64_t)ox * p->width / out_width);
+            uint8_t r, g, b;
+            if (p->full_range)
+                vplay_rgb_full(yrow[sx], cbrow[sx >> p->shift_x], crrow[sx >> p->shift_x], &r, &g, &b);
+            else
+                vplay_rgb(yrow[sx], cbrow[sx >> p->shift_x], crrow[sx >> p->shift_x], &r, &g, &b);
+            row[ox] = vplay_pixel(format, r, g, b);
+        }
+    }
+}
+
+/* A 4:2:0 limited-range picture (planes y, cb, cr, each with its line
+ * size; cb and cr half as wide and tall, rounded up) of width x height
+ * drawn into out_width x out_height pixels, `stride` pixels a row. */
 static inline void vplay_draw420(const uint8_t *y, ptrdiff_t y_line, const uint8_t *cb, ptrdiff_t cb_line,
                                  const uint8_t *cr, ptrdiff_t cr_line, uint32_t width, uint32_t height,
                                  uint32_t *out, size_t stride, uint32_t out_width, uint32_t out_height,
                                  const struct vplay_format *format)
 {
-    if (width == 0 || height == 0)
+    struct vplay_picture p = { { y, cb, cr }, { y_line, cb_line, cr_line }, width, height, 1, 1, 0 };
+    vplay_draw(&p, out, stride, 0, 0, out_width, out_height, format);
+}
+
+/* Where a film `width` x `height` is drawn in a window `window_width` x
+ * `window_height` (k236-video-2, a resized window): as large as fits,
+ * larger or smaller, its proportions kept, in the middle - the rest is
+ * black bars. Each side at least 1 (nothing for a side of 0). */
+static inline void vplay_place(uint32_t width, uint32_t height, uint32_t window_width, uint32_t window_height,
+                               uint32_t *x, uint32_t *y, uint32_t *out_width, uint32_t *out_height)
+{
+    *x = *y = *out_width = *out_height = 0;
+    if (width == 0 || height == 0 || window_width == 0 || window_height == 0)
         return;
-    for (uint32_t oy = 0; oy < out_height; oy++) {
-        uint32_t sy = (uint32_t)((uint64_t)oy * height / out_height);
-        const uint8_t *yrow = y + (ptrdiff_t)sy * y_line;
-        const uint8_t *cbrow = cb + (ptrdiff_t)(sy / 2) * cb_line;
-        const uint8_t *crrow = cr + (ptrdiff_t)(sy / 2) * cr_line;
-        uint32_t *row = out + (size_t)oy * stride;
-        for (uint32_t ox = 0; ox < out_width; ox++) {
-            uint32_t sx = (uint32_t)((uint64_t)ox * width / out_width);
-            uint8_t r, g, b;
-            vplay_rgb(yrow[sx], cbrow[sx / 2], crrow[sx / 2], &r, &g, &b);
-            row[ox] = vplay_pixel(format, r, g, b);
-        }
+    uint64_t w, h;
+    if ((uint64_t)width * window_height >= (uint64_t)height * window_width) {
+        w = window_width;
+        h = (uint64_t)height * window_width / width;
+    } else {
+        h = window_height;
+        w = (uint64_t)width * window_height / height;
     }
+    *out_width = w ? (uint32_t)w : 1;
+    *out_height = h ? (uint32_t)h : 1;
+    *x = (window_width - *out_width) / 2;
+    *y = (window_height - *out_height) / 2;
 }
 
 /* What to do with a decoded frame due at `due` (ms on the monotonic
@@ -113,6 +174,229 @@ static inline enum vplay_when vplay_when(double now, double due, double frame_ms
     if (!first && now - due >= frame_ms)
         return VPLAY_PASS;
     return VPLAY_SHOW;
+}
+
+/* What to do with a decoded frame of film time `pts` (ms) when the
+ * clock - the sound's, or the monotonic one for a film without sound -
+ * says `clock` (ms of film time; negative: not started, no sound heard
+ * yet), frames `frame_ms` apart (k236-video-2):
+ *   VPLAY_SKIP  before an exact seek's target `skip_until`: decoded for
+ *               the frames after it, never shown nor counted;
+ *   the first frame after a start or a seek is shown at once (`first`);
+ *   until the clock starts the others wait;
+ *   then as vplay_when: wait, show, or pass over a frame-time late. */
+enum { VPLAY_SKIP = VPLAY_PASS + 1 };
+
+static inline int vplay_decide(double clock, double pts, double frame_ms, int first, double skip_until)
+{
+    if (pts + frame_ms <= skip_until)
+        return VPLAY_SKIP;
+    if (clock < 0)
+        return first ? VPLAY_SHOW : VPLAY_WAIT;
+    return vplay_when(clock, pts, frame_ms, first);
+}
+
+/* How late frames were shown against the clock (ms): how many, the sum
+ * and the most of their distances, either way. */
+struct vplay_drift {
+    long count;
+    double sum, most;
+};
+
+static inline void vplay_drift_add(struct vplay_drift *d, double late_ms)
+{
+    double distance = late_ms < 0 ? -late_ms : late_ms;
+    d->count++;
+    d->sum += distance;
+    if (distance > d->most)
+        d->most = distance;
+}
+
+/* Where Left or Right goes (k236-video-2): `delta` ms from `position`,
+ * not before the start; -1 past the end of a film of `duration` ms (it
+ * stays where it is, as `video`'s Right does), any if the duration is
+ * not known (0 or less). The demuxer then seeks to the keyframe at or
+ * before it. */
+static inline double vplay_seek_target(double position, double delta, double duration)
+{
+    double target = position + delta;
+    if (target < 0)
+        target = 0;
+    if (duration > 0 && target >= duration)
+        return -1;
+    return target;
+}
+
+/* The sound's samples as FFmpeg's decoders give them (AVSampleFormat,
+ * without FFmpeg's header): 8-bit unsigned, 16 or 32-bit signed, float
+ * or double, each interleaved or planar. */
+enum vplay_sample { VPLAY_U8, VPLAY_S16, VPLAY_S32, VPLAY_FLT, VPLAY_DBL };
+
+static inline int vplay_sample_size(enum vplay_sample kind)
+{
+    return kind == VPLAY_U8 ? 1 : kind == VPLAY_S16 ? 2 : kind == VPLAY_DBL ? 8 : 4;
+}
+
+/* A float sample (-1 to 1) as 16 bits: times 32768, rounded to the
+ * nearest, clamped - what FFmpeg's own conversion gives but for halves
+ * (away from 0 here, to even there). Not a number is 0. */
+static inline int16_t vplay_s16_of_float(double x)
+{
+    double v = x * 32768.0;
+    if (!(v == v))
+        return 0;
+    if (v >= 32767.0)
+        return 32767;
+    if (v <= -32768.0)
+        return -32768;
+    return (int16_t)(v >= 0 ? (int)(v + 0.5) : -(int)(-v + 0.5));
+}
+
+static inline int16_t vplay_s16_of(enum vplay_sample kind, const uint8_t *at)
+{
+    switch (kind) {
+    case VPLAY_U8:
+        return (int16_t)(((int)at[0] - 128) * 256);
+    case VPLAY_S16: {
+        int16_t v;
+        memcpy(&v, at, 2);
+        return v;
+    }
+    case VPLAY_S32: {
+        int32_t v;
+        memcpy(&v, at, 4);
+        return (int16_t)(v >> 16);
+    }
+    case VPLAY_FLT: {
+        float v;
+        memcpy(&v, at, 4);
+        return vplay_s16_of_float(v);
+    }
+    case VPLAY_DBL: {
+        double v;
+        memcpy(&v, at, 8);
+        return vplay_s16_of_float(v);
+    }
+    }
+    return 0;
+}
+
+/* The channels the audio service is given for a film's `channels`: as
+ * many, up to 8 (it folds 5.1 and 7.1 to two itself); more than 8, the
+ * first two (front left and right). 0 for none. */
+static inline int vplay_out_channels(int channels)
+{
+    return channels <= 0 ? 0 : channels <= 8 ? channels : 2;
+}
+
+/* `frames` sample frames of `channels` channels, from `planes` (one per
+ * channel if `planar`, else one) into `out`: 16-bit, interleaved, the
+ * first `out_channels` channels. */
+static inline void vplay_interleave(enum vplay_sample kind, int planar, const uint8_t *const *planes, int channels,
+                                    int out_channels, size_t frames, int16_t *out)
+{
+    size_t size = (size_t)vplay_sample_size(kind);
+    for (size_t i = 0; i < frames; i++)
+        for (int c = 0; c < out_channels; c++) {
+            const uint8_t *at = planar ? planes[c] + i * size : planes[0] + (i * (size_t)channels + (size_t)c) * size;
+            out[i * (size_t)out_channels + (size_t)c] = vplay_s16_of(kind, at);
+        }
+}
+
+/* The sound's clock (k236-video-2): the film time being heard now, the
+ * master the frames are shown by.
+ *
+ * The audio service keeps a program at the sound's pace: a SAMPLES is
+ * answered at once while the stream's queue is short, and held while it
+ * holds its most, until the card has taken some. So when a send waited
+ * (VPLAY_WAITED_MS or more), what was sent less `depth` frames has been
+ * heard: a fix. Between fixes the clock runs on the monotonic one, and
+ * never past what was sent while more is to come (an underrun holds it).
+ *
+ * `depth` is measured once, at the first wait after VPLAY_DEPTH_AFTER_MS
+ * were sent: what was sent less what the monotonic clock says was heard
+ * since the first send - which still counts the card's lead as heard,
+ * so vplay adds the lead the driver reports (taaj_audio_latency). The
+ * fixes after it move the clock VPLAY_SLEW_MS at most each: a send that
+ * waited for another reason (a busy machine) moves it little, and the
+ * card's crystal against the monotonic clock is followed. */
+#define VPLAY_WAITED_MS 2.0
+#define VPLAY_DEPTH_AFTER_MS 200.0
+#define VPLAY_SLEW_MS 1.0
+
+struct vplay_aclock {
+    double rate;     /* frames a second */
+    double base_ms;  /* film time of the first frame sent since the start */
+    double start_ms; /* monotonic ms of the first send; negative: none yet */
+    double sent;     /* frames sent since the start */
+    double depth;    /* frames ahead of the ear when a send waits; negative: not measured */
+    double fix_ms;   /* the last fix: at fix_ms (monotonic), fix_pos frames heard */
+    double fix_pos;
+    int ended;       /* the film's sound all sent: the clock runs on past it */
+    long fixes;
+};
+
+/* Started (again, after a seek or a pause) at film time `base_ms`;
+ * `depth` as measured before, or negative. */
+static inline void vplay_aclock_start(struct vplay_aclock *c, double rate, double base_ms, double depth)
+{
+    memset(c, 0, sizeof *c);
+    c->rate = rate;
+    c->base_ms = base_ms;
+    c->start_ms = -1;
+    c->depth = depth;
+}
+
+/* The frames heard at monotonic `now` by the clock as it runs. */
+static inline double vplay_aclock_heard(const struct vplay_aclock *c, double now)
+{
+    double heard = c->fix_pos + (now - c->fix_ms) * c->rate / 1e3;
+    if (heard < 0)
+        heard = 0;
+    if (!c->ended && heard > c->sent)
+        heard = c->sent;
+    return heard;
+}
+
+/* `frames` sent: the send began at `before` and returned at `after`
+ * (monotonic ms). 1 when the depth was measured by it. */
+static inline int vplay_aclock_sent(struct vplay_aclock *c, double frames, double before, double after)
+{
+    if (c->start_ms < 0) {
+        c->start_ms = before;
+        c->fix_ms = before;
+        c->fix_pos = 0;
+    }
+    double heard = vplay_aclock_heard(c, after);
+    c->sent += frames;
+    if (after - before < VPLAY_WAITED_MS)
+        return 0;
+    int measured = 0;
+    if (c->depth < 0) {
+        if (c->sent * 1e3 / c->rate < VPLAY_DEPTH_AFTER_MS)
+            return 0;
+        double by_clock = (after - c->start_ms) * c->rate / 1e3;
+        c->depth = c->sent > by_clock ? c->sent - by_clock : 0;
+        heard = c->sent - c->depth;
+        measured = 1;
+    } else {
+        double fix = c->sent - c->depth;
+        double most = VPLAY_SLEW_MS * c->rate / 1e3;
+        heard += fix - heard > most ? most : fix - heard < -most ? -most : fix - heard;
+    }
+    c->fix_ms = after;
+    c->fix_pos = heard < 0 ? 0 : heard;
+    c->fixes++;
+    return measured;
+}
+
+/* The film time heard at monotonic `now`, in ms; negative before the
+ * first send. */
+static inline double vplay_aclock_ms(const struct vplay_aclock *c, double now)
+{
+    if (c->start_ms < 0)
+        return -1;
+    return c->base_ms + vplay_aclock_heard(c, now) * 1e3 / c->rate;
 }
 
 #endif
