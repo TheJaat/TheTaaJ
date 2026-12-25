@@ -1,16 +1,17 @@
-/* The `imaged` protocol, version 3. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+/* The `imaged` protocol, version 4. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
  * Written by tools/idl from idl/imaged.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_IMAGED_H
 #define TAAJ_PROTOCOL_IMAGED_H
 
 #include <taaj/wire.h>
 
-#define IMAGED_VERSION 3
+#define IMAGED_VERSION 4
 #define IMAGED_OP_VERSION 0
 #define IMAGED_OP_PREPARE 1
 #define IMAGED_OP_LOAD 2
 #define IMAGED_OP_IMAGE 3
 #define IMAGED_OP_RESERVE 4
+#define IMAGED_OP_LOAD_FILE 5
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t imaged_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -92,6 +93,25 @@ static inline size_t imaged_reserve_encode(unsigned char *out, size_t room, int6
     if (!taaj_put_i64(out, room, &at, low))
         return 0;
     if (!taaj_put_i64(out, room, &at, high))
+        return 0;
+    return at;
+}
+
+/* Version 4 (k261-macros-2, the user's option A for Rust proc-macros): a library that is not in /system/lib - a file the asker hands over, unsigned (a proc-macro cargo has just built in target/) - linked into the asker as Load links one. Asked only on "build-code", imaged's second channel, which the shell gives only to programs whose manifest says `uses build-code` (rustc): on "imaged" it is REFUSED. `name` is the file's last part (`length` bytes, a name, never a path): what dlopen and later loads know it by; it may not be the name of a library in /system/lib, nor of one the process has. `library` is the file's image (read-only; imaged copies it before it reads it). The rest as Load of version 3: `count` Image messages and a Reserve on `images` first; what the library needs comes from /system/lib only, signed. Answered Prepared on `answer`. Handles: answer, images, library. Its length, or 0 if it does not fit. */
+static inline size_t imaged_load_file_encode(unsigned char *out, size_t room, uint16_t version, uint16_t flags, uint8_t count, uint16_t length, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, flags))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, length))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
         return 0;
     return at;
 }

@@ -755,3 +755,10 @@ keyring 10 Answer reply status:u8 data:bytes
 power 2 I2cHid 14 &answer
 power 2 I2cDevices reply devices:bytes
 window 1 SessionChooser reply kind:u8 &channel
+imaged 4 Version 0 version:u16 &answer
+imaged 4 Prepare 1 version:u16 flags:u16 length:u16 path:text &file &answer
+imaged 4 Prepared reply status:u32 reason:text &image
+imaged 4 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
+imaged 4 Image 3 index:u8 global:u8 &image
+imaged 4 Reserve 4 low:i64 high:i64
+imaged 4 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library

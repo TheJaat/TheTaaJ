@@ -1,0 +1,23 @@
+# rustc (J21, K261): the Rust compiler on TheTaaJ, run by name or by
+# cargo. Only what it uses:
+#   files       the sources, the sysroot beside /bin/rustc (std's
+#               metadata) and what it writes (target/, incremental)
+#   tmp         its temporary directory while it links ($TMPDIR or /tmp)
+#   dev         /dev/null
+#   proc        /proc/self/exe: how it finds its sysroot
+#   packages    /system: libc.a, libc.so, user.ld and Rust's std as a
+#               shared library (libstd-HASH.so) in /system/lib
+#   init        starting its linker (rust-lld)
+#   build-code  (k261-macros-2, the user's option A) loading the
+#               proc-macros cargo has just built in target/ - unsigned
+#               libraries, into rustc itself, through imaged; what they
+#               need (std, libc.so) still from /system/lib, signed.
+#               servicefile's who_may_load_unsigned_code_says_so lists
+#               who says this
+uses files
+uses tmp
+uses dev
+uses proc
+uses packages
+uses init
+uses build-code

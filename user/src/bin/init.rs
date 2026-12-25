@@ -2351,6 +2351,10 @@ fn main() -> i64 {
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
     // Prepared images (K216): imaged's requests, from libc's posix_spawn.
     let Ok((imaged_in, imaged_out)) = keeper.pair("imaged.in") else { return 2 };
+    // And imaged's second (k261-macros-2): "build-code", unsigned
+    // libraries (Rust proc-macros) loaded into a program - served on to
+    // programs whose manifest says `uses build-code` only.
+    let Ok((build_code_in, build_code_out)) = keeper.pair("build-code.in") else { return 2 };
     // The keyring's two (K182): keys made and used, and the ring
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
@@ -2568,7 +2572,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 199] = [
+    let named: [(&str, Handle); 201] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2600,6 +2604,8 @@ fn main() -> i64 {
         // Prepared images, asked of imaged (K216).
         ("imaged.in", imaged_in),
         ("imaged.out", imaged_out),
+        ("build-code.in", build_code_in),
+        ("build-code.out", build_code_out),
         // The keyring (K182).
         ("keyring.in", keyring_in),
         ("keyring.out", keyring_out),

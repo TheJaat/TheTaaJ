@@ -101,3 +101,23 @@ fn what_must_not_swap_says_so() {
         assert!(!servicefile::swaps(text), "{name}.manifest must say `swap no` (K292)");
     }
 }
+
+/// Who may load unsigned code (k261-macros-2, the user's option A for
+/// Rust proc-macros): the programs whose manifest says `uses build-code`
+/// - rustc, which loads the proc-macros cargo has just built, and
+/// codeload, imaged64-test's check of it - and no service: imaged serves
+/// it, and the shell alone holds it to give on. Adding a program here is
+/// a choice made in this list, not by accident.
+#[test]
+fn who_may_load_unsigned_code_says_so() {
+    let mut code: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_build_code(text)).map(|(name, _)| *name).collect();
+    code.sort_unstable();
+    assert_eq!(code, ["codeload", "rustc"], "the manifests that say `uses build-code`");
+    for (name, text) in services::FILES {
+        let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        assert!(service.grants.iter().all(|grant| grant.handle != "build-code.out"), "{name}.service is granted build-code's sending end");
+        assert!(service.grants.iter().all(|grant| grant.handle != "build-code.in") || *name == "imaged", "{name}.service is granted build-code's requests: only imaged");
+        assert!(service.serves.iter().all(|serve| serve.name != servicefile::BUILD_CODE_NAME || (*name == "imaged" && serve.handle == "build-code.out")), "{name}.service serves build-code: only imaged, its own channel");
+        assert!(!service.uses.contains(&servicefile::BUILD_CODE_NAME) || *name == "shell", "{name}.service uses build-code: only the shell, which gives it on");
+    }
+}

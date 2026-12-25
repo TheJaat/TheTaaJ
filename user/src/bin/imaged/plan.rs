@@ -24,7 +24,7 @@
 #[path = "../../../../libc/src/imaged.rs"]
 mod decide;
 
-pub use decide::{IMAGE, NOT_DYNAMIC, NOT_NOW, REFUSED};
+pub use decide::{unsigned_refusal, IMAGE, LOAD_FILE_VERSION, NOT_DYNAMIC, NOT_NOW, REFUSED, UNSIGNED_MAX};
 
 const PT_NULL: u32 = 0;
 const PT_DYNAMIC: u32 = 2;

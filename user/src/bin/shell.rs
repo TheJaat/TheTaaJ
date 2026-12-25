@@ -130,6 +130,15 @@ taaj::program!(main);
 #[allow(dead_code)]
 mod sh;
 
+// What libc's posix_spawn decides before a start (K216): whether a
+// program is linked against shared libraries, and what imaged's answer
+// means. The same code, so that a program typed by name and one started
+// by another program are started alike (k261-macros-2: a dynamic rustc,
+// run by name, gets its manifest's names - build-code among them).
+#[path = "../../../libc/src/imaged.rs"]
+#[allow(dead_code)]
+mod imaged_decide;
+
 const LINE_MAX: usize = input::discipline::LINE_MAX;
 /// The most the terminal sends at once: a whole line and its "\n".
 const PIECE_MAX: usize = input::discipline::PIECE_MAX;
@@ -2602,6 +2611,84 @@ impl Shell {
         }
     }
 
+    /// What init is handed for the program in `image` (its sealed file):
+    /// the file itself, or - for a program linked against shared
+    /// libraries - the image imaged prepares, the file then let go of
+    /// (k261-macros-2; libc's spawn.rs `prepared` does the same for
+    /// posix_spawn, through the same decision). Refused by imaged: why
+    /// (the file let go of).
+    fn prepared(&self, name: &str, image: Handle) -> Result<Handle, String> {
+        use imaged_decide::{decide, Answer, Ask, Start, PATIENCE_TICKS, REASON_MAX};
+        let (Ok(size), Ok(address)) = (taaj::memory_size(image), taaj::memory_map(image, false)) else {
+            return Ok(image);
+        };
+        // SAFETY: a read-only mapping of the object's `size` bytes,
+        // unmapped below after its last use.
+        let bytes = unsafe { core::slice::from_raw_parts(address, size as usize) };
+        struct Imaged<'a> {
+            file: Handle,
+            services: &'a Services,
+        }
+        impl Ask for Imaged<'_> {
+            type Handle = Handle;
+            fn ask<'b>(&mut self, request: &[u8], reason: &'b mut [u8; REASON_MAX]) -> Answer<'b, Handle> {
+                use taaj::rights::{READ, TRANSFER};
+                let Ok(service) = self.services.lookup("imaged") else { return Answer::None };
+                let (Ok(file), Ok((ours, theirs))) = (taaj::duplicate(self.file, READ | TRANSFER), taaj::channel_create()) else {
+                    let _ = taaj::close(service);
+                    return Answer::None;
+                };
+                let sent = taaj::send(service, request, &[file, theirs]);
+                let _ = taaj::close(service);
+                if sent.is_err() {
+                    close_all([file, theirs, ours]);
+                    return Answer::None;
+                }
+                let mut message = [0u8; 4 + REASON_MAX];
+                let mut handles = [0 as Handle; 1];
+                let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
+                    Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                    _ => Err(Error::TimedOut),
+                };
+                let _ = taaj::close(ours);
+                let (n, count) = match got {
+                    Ok(got) => got,
+                    Err(Error::PeerClosed) => return Answer::Gone,
+                    Err(_) => return Answer::None,
+                };
+                let image = (count > 0).then_some(handles[0]);
+                match imaged_decide::prepared(&message[..n]) {
+                    Some((status, text)) => {
+                        reason[..text.len()].copy_from_slice(text.as_bytes());
+                        Answer::Given { status, reason: core::str::from_utf8(&reason[..text.len()]).unwrap_or(""), image }
+                    }
+                    None => {
+                        close_all(image);
+                        Answer::None
+                    }
+                }
+            }
+            fn close(&mut self, handle: Handle) {
+                let _ = taaj::close(handle);
+            }
+        }
+        let path = alloc::format!("/{}", self.program_path(name));
+        let mut reason = [0u8; REASON_MAX];
+        let start = decide(&mut Imaged { file: image, services: &self.services }, bytes, &path, &mut reason);
+        let _ = taaj::memory_unmap(address);
+        match start {
+            Start::File => Ok(image),
+            Start::Image(prepared) => {
+                let _ = taaj::close(image);
+                Ok(prepared)
+            }
+            Start::Refused(why) => {
+                let _ = taaj::close(image);
+                Err(alloc::format!("imaged refused it: {why}"))
+            }
+        }
+    }
+
     /// The manifest's names for the program `name`, read into `image`
     /// (sealed by `program_image`), only if it is signed (K106,
     /// `taaj::signed`): an unsigned one gets none, said in the log and on
@@ -3010,6 +3097,18 @@ impl Shell {
         if keyboard && stdin.is_some() {
             flags |= abi::startup::KEYBOARD as u16;
         }
+        // A program linked against shared libraries is started from the
+        // image imaged prepares, as posix_spawn starts one
+        // (k261-macros-2); a static one asks nothing.
+        let image = match image.map(|image| self.prepared(name, image)) {
+            Some(Err(why)) => {
+                close_all([stdout, services, stdin, stderr].into_iter().flatten());
+                tell!(self, "run: {name}: {why}\n");
+                return None;
+            }
+            Some(Ok(image)) => Some(image),
+            None => None,
+        };
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
         let offered = [

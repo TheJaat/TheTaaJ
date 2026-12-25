@@ -174,6 +174,69 @@ pub fn library_name(asked: &[u8]) -> Option<&[u8]> {
     (!bad).then_some(name)
 }
 
+// ---- Unsigned libraries, for build-code (k261-macros-2) ---------------
+//
+// The user's option A for Rust proc-macros: a library cargo has just
+// built in target/ - unsigned, outside /system/lib - may be loaded only
+// into a program whose manifest says `uses build-code` (rustc). The
+// right is a channel: imaged's second, "build-code", which the shell
+// gives only to such programs; a LoadFile asked anywhere else is
+// refused by imaged itself, whatever libc does. What the library needs
+// still comes from /system/lib alone, signed.
+
+/// The right's name in a program's names (`uses build-code`), and the
+/// channel imaged serves LoadFile on.
+pub const CODE_NAME: &str = "build-code";
+/// LoadFile (idl/imaged.idl, version 4).
+pub const LOAD_FILE_VERSION: u16 = 4;
+pub const OP_LOAD_FILE: u8 = 5;
+/// The biggest unsigned library imaged takes: it copies the file before
+/// reading it (the asker could change an object it handed over). A
+/// debug proc-macro is some MB; serde_derive's under 10.
+pub const UNSIGNED_MAX: u64 = 128 << 20;
+
+/// The name an unsigned library file is known by, from dlopen's
+/// argument: its last part, for a path (it has a `/`) that is not into
+/// /system - a name alone, or a path in /system/lib, is `library_name`'s,
+/// and the rest of /system is the signed packages', never a file handed
+/// over. None for anything else (a path ending in `/`, a hidden name).
+pub fn unsigned_name(asked: &[u8]) -> Option<&[u8]> {
+    if !asked.contains(&b'/') || asked.starts_with(b"/system/") || asked == b"/system" {
+        return None;
+    }
+    let name = &asked[asked.iter().rposition(|&byte| byte == b'/').map_or(0, |at| at + 1)..];
+    let bad = name.is_empty() || name.starts_with(b".") || name.len() > NAME_MAX;
+    (!bad).then_some(name)
+}
+
+/// Why imaged refuses to load the unsigned library `name` of `size`
+/// bytes, or None: the process has one of that name already (dlopen
+/// knows a library by its last part, so a second would never be found),
+/// or /system/lib has one - an unsigned file never stands in for a
+/// signed library, for this load or any later one that needs it.
+pub fn unsigned_refusal(name: &str, size: u64, process_has: bool, in_system_lib: bool) -> Option<&'static str> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') || name.len() > NAME_MAX {
+        Some("an unsigned library is named by its file's last part, never a path")
+    } else if size == 0 || size > UNSIGNED_MAX {
+        Some("an unsigned library empty, or bigger than imaged takes (128 MiB)")
+    } else if in_system_lib {
+        Some("an unsigned library may not take the name of a library in /system/lib")
+    } else if process_has {
+        Some("the process has a library of that name already")
+    } else {
+        None
+    }
+}
+
+/// LoadFile (idl/imaged.idl, version 4), written into `out`: its length.
+/// As `load`, for the unsigned library file named `name`.
+pub fn load_file(name: &[u8], global: bool, count: u8, out: &mut [u8]) -> Option<usize> {
+    let length = load(name, global, count, out)?;
+    out[0] = OP_LOAD_FILE;
+    out[1..3].copy_from_slice(&LOAD_FILE_VERSION.to_le_bytes());
+    Some(length)
+}
+
 /// An answer read: its status and reason. None if it is not one.
 pub fn prepared(message: &[u8]) -> Option<(u32, &str)> {
     let status = u32::from_le_bytes(message.get(..4)?.try_into().ok()?);
@@ -662,5 +725,50 @@ mod tests {
         for refused in [&b"/home/me/libevil.so"[..], b"./libm.so", b"../lib/libm.so", b"", b"/system/lib/", b"/system/lib/sub/libm.so", b".hidden.so"] {
             assert_eq!(library_name(refused), None, "{:?}", core::str::from_utf8(refused));
         }
+    }
+
+    /// k261-macros-2: a path outside /system is an unsigned file, known
+    /// by its last part; names and /system are never.
+    #[test]
+    fn only_paths_outside_the_system_are_unsigned_files() {
+        assert_eq!(unsigned_name(b"/home/ann/p/target/debug/deps/libd-1a2b.so"), Some(&b"libd-1a2b.so"[..]));
+        assert_eq!(unsigned_name(b"./libd.so"), Some(&b"libd.so"[..]));
+        assert_eq!(unsigned_name(b"target/libd.so"), Some(&b"libd.so"[..]));
+        for refused in [&b"libd.so"[..], b"/system/lib/libm.so", b"/system/lib/sub/libm.so", b"/system/bin/x.so", b"/system", b"/tmp/", b"/tmp/.libd.so", b"", b"/"] {
+            assert_eq!(unsigned_name(refused), None, "{:?}", core::str::from_utf8(refused));
+        }
+        let long = [b'a'; NAME_MAX + 1];
+        let mut path = b"/tmp/".to_vec();
+        path.extend_from_slice(&long);
+        assert_eq!(unsigned_name(&path), None);
+        assert_eq!(unsigned_name(&path[..path.len() - 1]).map(<[u8]>::len), Some(NAME_MAX));
+    }
+
+    /// k261-macros-2: what imaged refuses of an unsigned library.
+    #[test]
+    fn an_unsigned_library_never_takes_a_signed_ones_name() {
+        assert_eq!(unsigned_refusal("libd-1a2b.so", 4096, false, false), None);
+        assert!(unsigned_refusal("libc.so", 4096, false, true).unwrap().contains("/system/lib"));
+        assert!(unsigned_refusal("libc.so", 4096, true, true).unwrap().contains("/system/lib"), "the signed name wins");
+        assert!(unsigned_refusal("libd.so", 4096, true, false).unwrap().contains("already"));
+        for name in ["", "a/b.so", ".libd.so"] {
+            assert!(unsigned_refusal(name, 4096, false, false).unwrap().contains("never a path"), "{name}");
+        }
+        assert!(unsigned_refusal(&"a".repeat(NAME_MAX + 1), 4096, false, false).is_some());
+        assert_eq!(unsigned_refusal(&"a".repeat(NAME_MAX), 4096, false, false), None);
+        assert!(unsigned_refusal("libd.so", 0, false, false).unwrap().contains("empty"));
+        assert!(unsigned_refusal("libd.so", UNSIGNED_MAX + 1, false, false).unwrap().contains("128 MiB"));
+        assert_eq!(unsigned_refusal("libd.so", UNSIGNED_MAX, false, false), None);
+    }
+
+    /// LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text
+    /// (version 4): Load's fields under its own number.
+    #[test]
+    fn load_file_is_written_as_the_protocol_says() {
+        let mut out = [0u8; 64];
+        let n = load_file(b"libd.so", true, 3, &mut out).unwrap();
+        assert_eq!(&out[..n], &[5, 4, 0, 1, 0, 3, 7, 0, b'l', b'i', b'b', b'd', b'.', b's', b'o']);
+        assert_eq!(load_file(&[b'a'; NAME_MAX + 1], false, 1, &mut out), None);
+        assert_eq!(load_file(b"libd.so", false, 1, &mut out[..10]), None);
     }
 }

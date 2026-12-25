@@ -1,0 +1,10 @@
+# codeload (k261-macros-2): imaged64-test's check of build-code - a
+# library that is no signed package's, loaded by its path into codecheck,
+# started from here with these names, as rustc loads a proc-macro.
+#   files       /codecheck, and the library file at /target, on the test disk
+#   init        starting codecheck (linked with libc.so), which has these
+#               names - as rustc, started by cargo, has cargo's
+#   build-code  the right itself
+uses files
+uses init
+uses build-code

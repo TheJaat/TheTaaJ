@@ -1,17 +1,18 @@
-//! The `imaged` protocol, version 3. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
+//! The `imaged` protocol, version 4. Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 //!
 //! Written by tools/idl from idl/imaged.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "imaged";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_PREPARE: u8 = 1;
 pub const OP_LOAD: u8 = 2;
 pub const OP_IMAGE: u8 = 3;
 pub const OP_RESERVE: u8 = 4;
+pub const OP_LOAD_FILE: u8 = 5;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -222,6 +223,49 @@ impl Reserve {
     }
 }
 
+/// Version 4 (k261-macros-2, the user's option A for Rust proc-macros): a library that is not in /system/lib - a file the asker hands over, unsigned (a proc-macro cargo has just built in target/) - linked into the asker as Load links one. Asked only on "build-code", imaged's second channel, which the shell gives only to programs whose manifest says `uses build-code` (rustc): on "imaged" it is REFUSED. `name` is the file's last part (`length` bytes, a name, never a path): what dlopen and later loads know it by; it may not be the name of a library in /system/lib, nor of one the process has. `library` is the file's image (read-only; imaged copies it before it reads it). The rest as Load of version 3: `count` Image messages and a Reserve on `images` first; what the library needs comes from /system/lib only, signed. Answered Prepared on `answer`.
+///
+/// Its handles, in order: answer, images, library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadFile<'a> {
+    pub version: u16,
+    pub flags: u16,
+    pub count: u8,
+    pub length: u16,
+    pub name: &'a str,
+}
+
+impl<'a> LoadFile<'a> {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 3;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.version)?;
+        put_u16(out, &mut at, self.flags)?;
+        put_u8(out, &mut at, self.count)?;
+        put_u16(out, &mut at, self.length)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let version = get_u16(message, &mut at)?;
+        let flags = get_u16(message, &mut at)?;
+        let count = get_u8(message, &mut at)?;
+        let length = get_u16(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(LoadFile { version, flags, count, length, name })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -230,6 +274,7 @@ pub enum Request<'a> {
     Load(Load<'a>),
     Image(Image),
     Reserve(Reserve),
+    LoadFile(LoadFile<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -241,6 +286,7 @@ impl<'a> Request<'a> {
             Load::OP => Load::decode(message).map(Request::Load),
             Image::OP => Image::decode(message).map(Request::Image),
             Reserve::OP => Reserve::decode(message).map(Request::Reserve),
+            LoadFile::OP => LoadFile::decode(message).map(Request::LoadFile),
             _ => None,
         }
     }
@@ -279,5 +325,9 @@ mod written_tests {
         assert_eq!(Reserve::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Reserve(sent)));
         assert_eq!(Reserve::decode(&out[..n + 1]), None);
+        let sent = LoadFile { version: 0x1234, flags: 0x1234, count: 7, length: 0x1234, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(LoadFile::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::LoadFile(sent)));
     }
 }

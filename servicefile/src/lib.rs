@@ -66,7 +66,10 @@
 //! read by the shell the same way: `uses NAME` for each name the program
 //! is given, or `uses NAME from OTHER` for the registry's OTHER under
 //! the program's NAME (`uses files from files.look`: the files, to read
-//! only). A program without one is given nothing.
+//! only). A program without one is given nothing. `uses build-code`
+//! (k261-macros-2) lets the program load a library that is no signed
+//! package's (rustc, its proc-macros); build-code is never given under
+//! another name, nor another name as build-code.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -584,6 +587,12 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     for (line, words) in lines(text) {
         match words[..] {
             ["uses", name] => uses.push((name, name)),
+            // build-code (k261-macros-2) only under its own name: libc
+            // asks for "build-code", and a manifest says plainly that
+            // its program loads unsigned code.
+            ["uses", name, "from", other] if (name == BUILD_CODE_NAME) != (other == BUILD_CODE_NAME) => {
+                return Err(Error { line, what: "build-code is given only as itself: uses build-code" })
+            }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
@@ -599,6 +608,20 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
 /// so a developer's signed list (devsign, K106) need not name it.
 pub fn swaps(text: &str) -> bool {
     !lines(text).any(|(_, words)| words.first() == Some(&"swap"))
+}
+
+/// The right to load unsigned code (k261-macros-2, the user's option A
+/// for Rust proc-macros): imaged's "build-code" channel, the only one it
+/// takes LoadFile on - a library that is no signed package's, handed
+/// over as a file. A program is given it only if its manifest says `uses
+/// build-code`; whoever starts it adds nothing, and under no other name.
+pub const BUILD_CODE_NAME: &str = "build-code";
+
+/// Whether a program whose manifest is `text` may load unsigned code
+/// (k261-macros-2): it says `uses build-code`. A manifest that cannot be
+/// read gives nothing.
+pub fn uses_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(BUILD_CODE_NAME, BUILD_CODE_NAME)))
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

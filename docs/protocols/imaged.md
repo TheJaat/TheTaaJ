@@ -1,6 +1,6 @@
 # The `imaged` protocol
 
-*Version 3. Written by `tools/idl` from `idl/imaged.idl`.*
+*Version 4. Written by `tools/idl` from `idl/imaged.idl`.*
 
 Prepared images (K216, docs/shared-libraries.md): imaged links a dynamic program ahead of time with its libraries, all from the package store's sealed objects, into a sealed image init can start as it starts any program. Asked for on "imaged", only by libc's posix_spawn and only for a program with PT_DYNAMIC: a static program never asks. The request as TheJat-WSL decided it (mailbox, TheJat-WSL 7).
 
@@ -78,4 +78,19 @@ Version 3 (shlib-9): thread-locals in a library loaded later. With a Load of ver
 | 0 | (what it is) | u8 = 4 |
 | 1 | low | i64 |
 | 9 | high | i64 |
+
+## LoadFile (request 5)
+
+Version 4 (k261-macros-2, the user's option A for Rust proc-macros): a library that is not in /system/lib - a file the asker hands over, unsigned (a proc-macro cargo has just built in target/) - linked into the asker as Load links one. Asked only on "build-code", imaged's second channel, which the shell gives only to programs whose manifest says `uses build-code` (rustc): on "imaged" it is REFUSED. `name` is the file's last part (`length` bytes, a name, never a path): what dlopen and later loads know it by; it may not be the name of a library in /system/lib, nor of one the process has. `library` is the file's image (read-only; imaged copies it before it reads it). The rest as Load of version 3: `count` Image messages and a Reserve on `images` first; what the library needs comes from /system/lib only, signed. Answered Prepared on `answer`.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+| 1 | version | u16 |
+| 3 | flags | u16 |
+| 5 | count | u8 |
+| 6 | length | u16 |
+| 8 | name | text |
+
+Handles, in order: answer, images, library.
 

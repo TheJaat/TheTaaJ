@@ -368,6 +368,16 @@ fn a_manifest_says_what_a_program_is_given() {
     assert_eq!(manifest("").unwrap(), vec![]);
     assert_eq!(manifest("uses a b").unwrap_err(), Error { line: 1, what: "uses NAME, or uses NAME from OTHER" });
     assert_eq!(manifest("\ngrant a send").unwrap_err(), Error { line: 2, what: "not a line a manifest has" });
+    // k261-macros-2: build-code, by its own name only.
+    assert_eq!(manifest("uses build-code\nuses files\n").unwrap(), vec![("build-code", "build-code"), ("files", "files")]);
+    assert_eq!(manifest("uses build-code from build-code\n").unwrap(), vec![("build-code", "build-code")]);
+    let only = Error { line: 2, what: "build-code is given only as itself: uses build-code" };
+    assert_eq!(manifest("uses dev\nuses build-code from imaged\n").unwrap_err(), only, "something else as build-code");
+    assert_eq!(manifest("uses dev\nuses imaged from build-code\n").unwrap_err(), only, "build-code under another name");
+    assert!(uses_build_code("# rustc\nuses files\nuses build-code\n"));
+    assert!(!uses_build_code("uses files\nuses imaged\n"), "not said: signed libraries only");
+    assert!(!uses_build_code("uses build-code from imaged\n"), "a manifest that cannot be read gives nothing");
+    assert!(!uses_build_code("uses build-codes\nuses build\n"));
 }
 
 /// swap-default-1: a heap may be swapped unless the file says why not,

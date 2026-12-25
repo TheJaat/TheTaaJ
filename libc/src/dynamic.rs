@@ -585,13 +585,25 @@ fn late_headers(image: taaj::Handle) -> Option<Headers> {
 /// and its headers - or why not, with nothing mapped. Under the dlopen
 /// lock, its record reserved.
 ///
+/// `unsigned` (k261-macros-2): an unsigned library file's image and the
+/// build-code channel - then LoadFile is asked on that channel, with the
+/// image, instead of Load on "imaged". The image is let go of here,
+/// whatever happens; the channel is the caller's.
+///
 /// # Safety
 /// The dlopen lock is held.
-unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'static str> {
+unsafe fn load_late(name: &[u8], global: bool, unsigned: Option<(taaj::Handle, taaj::Handle)>) -> Result<(usize, Headers), &'static str> {
     use crate::imaged::{image as image_message, load as load_message, prepared, IMAGE, LOAD_PATIENCE_TICKS, REASON_MAX};
+    let library = unsigned.map(|(library, _)| library);
+    // Every handle let go of on a failure, the library's image with them
+    // until it is sent.
+    let library_held = core::cell::Cell::new(library);
     let close = |handles: &[taaj::Handle]| {
         for &handle in handles {
             let _ = taaj::close(handle);
+        }
+        if let Some(library) = library_held.take() {
+            let _ = taaj::close(library);
         }
     };
     // The images, read-only, each as an Image message on a channel of
@@ -617,26 +629,49 @@ unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'sta
         close(&[images_in, images_out]);
         return Err("its images could not be handed to imaged");
     }
-    close(&[images_in]);
+    // Not `close`: that lets the library's image go too.
+    let _ = taaj::close(images_in);
     let mut request = [0u8; 16 + crate::imaged::NAME_MAX];
-    let Some(length) = load_message(name, global, count as u8, &mut request) else {
+    let written = match unsigned {
+        Some(_) => crate::imaged::load_file(name, global, count as u8, &mut request),
+        None => load_message(name, global, count as u8, &mut request),
+    };
+    let Some(length) = written else {
         close(&[images_out]);
         return Err("a library name too long");
     };
-    let Some(service) = taaj::services().and_then(|services| services.lookup("imaged").ok()) else {
-        close(&[images_out]);
-        return Err("imaged is not there to link it");
+    // build-code's channel is kept by the caller; "imaged" is looked up
+    // for this request and let go of after it.
+    let (service, kept) = match unsigned {
+        Some((_, code)) => (code, true),
+        None => match taaj::services().and_then(|services| services.lookup("imaged").ok()) {
+            Some(service) => (service, false),
+            None => {
+                close(&[images_out]);
+                return Err("imaged is not there to link it");
+            }
+        },
     };
     let Ok((ours, theirs)) = taaj::channel_create() else {
-        close(&[images_out, service]);
+        if !kept {
+            close(&[service]);
+        }
+        close(&[images_out]);
         return Err("no channel for the answer now");
     };
-    let sent = taaj::send(service, &request[..length], &[theirs, images_out]);
-    close(&[service]);
+    let sent = match library {
+        Some(library) => taaj::send(service, &request[..length], &[theirs, images_out, library]),
+        None => taaj::send(service, &request[..length], &[theirs, images_out]),
+    };
+    if !kept {
+        let _ = taaj::close(service);
+    }
     if sent.is_err() {
         close(&[ours, theirs, images_out]);
         return Err("imaged could not be asked");
     }
+    // Sent: the library's image is imaged's now.
+    library_held.set(None);
     let mut message = [0u8; 4 + REASON_MAX];
     let mut handles = [0 as taaj::Handle; 1];
     let got = match taaj::object_wait_until(&[ours], taaj::ticks() + LOAD_PATIENCE_TICKS) {
@@ -681,13 +716,83 @@ unsafe fn load_late(name: &[u8], global: bool) -> Result<(usize, Headers), &'sta
     }
 }
 
+/// build-code's channel (k261-macros-2), once looked up: 0 not yet,
+/// NO_CODE if this program was not given it. Read and written under the
+/// dlopen lock.
+static CODE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const NO_CODE: u64 = u64::MAX;
+
+/// What an unsigned library file's image is read through: nothing is
+/// kept in it after a load (rustc loads each proc-macro once).
+static UNSIGNED_IMAGES: taaj::sync::Mutex<taaj::images::Images> = taaj::sync::Mutex::new(taaj::images::Images::new());
+
+/// An unsigned library file, for dlopen of a path outside /system
+/// (k261-macros-2, the user's option A for Rust proc-macros): its name
+/// (the path's last part, what it is known by after), its image (read
+/// as posix_spawn reads a program) and build-code's channel - or why
+/// not, with errno set: EPERM if this program was not given build-code
+/// (its manifest does not say `uses build-code`), as every program but
+/// rustc; nothing else is asked then.
+///
+/// # Safety
+/// The dlopen lock is held.
+unsafe fn unsigned_library(asked: &[u8]) -> Result<(&[u8], taaj::Handle, taaj::Handle), &'static core::ffi::CStr> {
+    let refused = |code: c_int, why: &'static core::ffi::CStr| {
+        errno.store(code, Ordering::Relaxed);
+        Err(why)
+    };
+    let Some(name) = crate::imaged::unsigned_name(asked) else {
+        return refused(ENOENT, c"dlopen: only libraries in /system/lib are loaded, by name - or a library file by its path, with build-code");
+    };
+    let code = match CODE.load(Ordering::Relaxed) {
+        0 => {
+            let found = taaj::services().and_then(|services| services.lookup(crate::imaged::CODE_NAME).ok()).unwrap_or(NO_CODE);
+            CODE.store(found, Ordering::Relaxed);
+            found
+        }
+        code => code,
+    };
+    if code == NO_CODE {
+        return refused(
+            crate::errno::EPERM,
+            c"dlopen: only libraries in /system/lib are loaded, by name - a library file elsewhere only by a program given build-code (its manifest says `uses build-code`)",
+        );
+    }
+    let Ok(path) = core::str::from_utf8(asked) else {
+        return refused(ENOENT, c"dlopen: a library file's path that is not UTF-8");
+    };
+    let Some(files) = crate::descriptors::with(|state| state.files().cloned()) else {
+        return refused(ENOENT, c"dlopen: this program has no files to read the library from");
+    };
+    let from_root = alloc::format!("/{}", files.resolve(path));
+    let image = {
+        let mut images = UNSIGNED_IMAGES.lock();
+        images.serve(&files);
+        drop(images);
+        let image = taaj::images::image_with(&UNSIGNED_IMAGES, &files, &from_root, true);
+        UNSIGNED_IMAGES.lock().clear();
+        image
+    };
+    match image {
+        Ok((image, _)) => Ok((name, image, code)),
+        Err(taaj::images::ImageError::Stat(_) | taaj::images::ImageError::NotFile) => refused(ENOENT, c"dlopen: no such library file"),
+        Err(taaj::images::ImageError::Size(_)) => refused(crate::errno::ENOEXEC, c"dlopen: the library file is empty, or too big"),
+        Err(taaj::images::ImageError::Memory) => refused(crate::errno::ENOMEM, c"dlopen: no memory for the library file now"),
+        Err(taaj::images::ImageError::Read(_)) => refused(crate::errno::EIO, c"dlopen: the library file could not be read"),
+    }
+}
+
 /// `dlopen(name, flags)`: with a null name, a handle for the program and
 /// everything linked with it. With a name, a handle for that library:
 /// one the process holds already (by its name or its last part:
 /// "libm.so" and "/system/lib/libm.so" are the same), or else one
 /// loaded now (shlib-8) - imaged links it, and what it needs that the
 /// process lacks, from /system/lib only; the kernel maps it; its
-/// constructors run, once, under the dlopen lock. RTLD_GLOBAL puts its
+/// constructors run, once, under the dlopen lock. A path outside
+/// /system is an unsigned library file (k261-macros-2): loaded the same
+/// way, through build-code, only by a program given it (rustc, for its
+/// proc-macros) - for any other program it fails, errno EPERM, with
+/// nothing asked. RTLD_GLOBAL puts its
 /// objects in the global scope (and promotes one loaded local before);
 /// RTLD_NOLOAD gives a handle only for what is there. On any failure
 /// nothing changes, and dlerror says why.
@@ -727,9 +832,17 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
         failed(c"dlopen: not loaded (RTLD_NOLOAD)");
         return ptr::null_mut();
     }
-    let Some(library) = crate::imaged::library_name(asked) else {
-        failed(c"dlopen: only libraries in /system/lib are loaded, by name");
-        return ptr::null_mut();
+    // A library in /system/lib, by name; or an unsigned file by its
+    // path (k261-macros-2), only with build-code.
+    let (library, unsigned) = match crate::imaged::library_name(asked) {
+        Some(library) => (library, None),
+        None => match unsigned_library(asked) {
+            Ok((library, image, code)) => (library, Some((image, code))),
+            Err(why) => {
+                failed(why);
+                return ptr::null_mut();
+            }
+        },
     };
     // The design's order: the record reserved, then imaged and the map,
     // then the record - or the record given back and nothing changed.
@@ -738,7 +851,7 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
     let mut parts_count = 0;
     // SAFETY: the dlopen lock is held.
     let loaded = unsafe {
-        crate::loaded::load(&LATE, mode.global, || match load_late(library, mode.global) {
+        crate::loaded::load(&LATE, mode.global, || match load_late(library, mode.global, unsigned) {
             Ok((bias, headers)) => {
                 let moved = |(address, bytes): (u64, u64)| (bias.wrapping_add(address as usize), bytes as usize);
                 arrays = Some((moved(headers.init), moved(headers.fini)));
@@ -750,7 +863,12 @@ pub unsafe extern "C" fn dlopen(name: *const c_char, flags: c_int) -> *mut c_voi
             }
             // imaged's reason is dlerror's already.
             Err("") => Err(c""),
-            Err(_) => Err(c"dlopen: the library could not be loaded later (imaged, or the kernel's map, refused)"),
+            // Why, said (k261-macros-2: "could not be loaded" alone told
+            // nobody which step failed).
+            Err(why) => {
+                failed_because(why);
+                Err(c"")
+            }
         })
     };
     let n = match loaded {

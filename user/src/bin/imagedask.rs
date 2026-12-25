@@ -7,7 +7,9 @@
 //! Each file is read, sealed into a memory object as posix_spawn seals
 //! it, and handed to imaged with Prepare: "imagedask: FILE: not dynamic",
 //! "...: an image of N bytes", "...: refused: WHY", or "...: not now:
-//! WHY". Then imaged's version is asked.
+//! WHY". Then imaged's version is asked; and LoadFile, an unsigned
+//! library, asked on "imaged" - which every program that starts programs
+//! has - must be refused (k261-macros-2: only on "build-code").
 
 #![no_std]
 #![no_main]
@@ -15,7 +17,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use protocols::imaged::{Prepare, Prepared, Version, VERSION};
+use protocols::imaged::{LoadFile, Prepare, Prepared, Version, VERSION};
 use taaj::rights::{READ, TRANSFER};
 use taaj::{eprintln, println, Handle};
 
@@ -105,6 +107,35 @@ fn main() -> i64 {
         Some((answer, _)) if answer.len() == 3 => println!("imagedask: imaged speaks version {}", u16::from_le_bytes([answer[1], answer[2]])),
         _ => {
             println!("imagedask: imaged did not say its version");
+            failed = true;
+        }
+    }
+    // LoadFile on "imaged" (k261-macros-2): refused by imaged itself,
+    // before it reads anything - an empty images channel and a page as
+    // the library are enough to ask.
+    let asked = (|| {
+        let library = sealed(b"\x7fELF not a library")?;
+        let (images_ours, images_theirs) = taaj::channel_create().ok()?;
+        let (ours, theirs) = taaj::channel_create().ok()?;
+        let mut request = [0u8; 64];
+        let length = (LoadFile { version: VERSION, flags: 0, count: 1, length: 7, name: "libx.so" }).encode(&mut request)?;
+        taaj::send(imaged, &request[..length], &[theirs, images_theirs, library]).ok()?;
+        let mut answer = alloc::vec![0u8; 512];
+        let mut given = [0 as Handle; 1];
+        let (n, _) = taaj::receive_until(ours, &mut answer, &mut given, taaj::ticks() + 100).ok()?;
+        let _ = taaj::close(ours);
+        let _ = taaj::close(images_ours);
+        answer.truncate(n);
+        Some(answer)
+    })();
+    match asked.as_deref().and_then(Prepared::decode) {
+        Some(Prepared { status: 2, reason }) => println!("imagedask: LoadFile on imaged: refused: {reason}"),
+        Some(Prepared { status, reason }) => {
+            println!("imagedask: LoadFile on imaged: answered {status} ({reason}), NOT refused");
+            failed = true;
+        }
+        None => {
+            println!("imagedask: LoadFile on imaged: no answer");
             failed = true;
         }
     }

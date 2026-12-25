@@ -7,9 +7,16 @@
 # read-only.
 grant imaged.in receive
 grant names send
+# build-code (k261-macros-2, the user's option A for Rust proc-macros):
+# a second channel, on which alone imaged takes LoadFile - a library that
+# is no signed package's, handed over as a file (a proc-macro cargo has
+# just built). The shell gives its other end only to programs whose
+# manifest says `uses build-code` (servicefile's checks: rustc).
+grant build-code.in receive
 # The kernel's linker handle (shlib-8): imaged marks each library image
 # it links for a running process with it, and the kernel maps into a
 # running process nothing else. Only imaged is granted it.
 grant linker none if linker
 uses packages
 serves imaged imaged.out send
+serves build-code build-code.out send

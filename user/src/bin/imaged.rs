@@ -5,7 +5,10 @@
 //!   0  "imaged"'s requests (receive only)
 //!   1  its registry, on which only "packages" is: /system, read-only,
 //!      where the shared libraries are (`/system/lib`)
-//!   2  the kernel's linker handle, if init had one (shlib-8): what
+//!   2  "build-code"'s requests (receive only, k261-macros-2): the
+//!      channel LoadFile is served on - the shell gives its other end
+//!      only to programs whose manifest says `uses build-code` (rustc)
+//!   3  the kernel's linker handle, if init had one (shlib-8): what
 //!      marks a library image linked for a running process, which the
 //!      kernel's PROCESS_MAP_IMAGE alone maps - imaged is its only holder
 //!
@@ -13,6 +16,13 @@
 //! running process (dlopen), linked against the images the process
 //! hands over (link.rs's `link_late`), from /system/lib only, sealed
 //! and marked.
+//!
+//! Since version 4 (k261-macros-2, the user's option A for Rust
+//! proc-macros), also LoadFile: a library that is no signed package's -
+//! a file the asker hands over, such as a proc-macro cargo has just built
+//! - linked as Load links one, its needs from /system/lib only. Served
+//! only on "build-code": asked on "imaged", it is refused here, whatever
+//! the asker's libc does. Such an image is said on the log as unsigned.
 //!
 //! libc's posix_spawn asks it only for a dynamic program: Prepare
 //! (idl/imaged.idl), with the program's sealed file object, read-only,
@@ -67,7 +77,7 @@ mod share;
 use cache::{Cache, Hash};
 use crypto::sha2::Sha256;
 use plan::Plan;
-use protocols::imaged::{Image, Load, Prepare, Prepared, Request, Reserve, Version, VERSION};
+use protocols::imaged::{Image, Load, LoadFile, Prepare, Prepared, Request, Reserve, Version, VERSION};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -315,8 +325,10 @@ impl System {
 
     /// Library `name` and the libraries it needs, and theirs, that the
     /// process does not have (`has`), read from /system/lib: each once,
-    /// in the order first named (shlib-8, Load).
-    fn late_libraries(&mut self, name: &str, has: impl Fn(&str) -> bool) -> Result<Vec<Library>, String> {
+    /// in the order first named (shlib-8, Load). `unsigned`, if given, is
+    /// library `name` itself, handed over (LoadFile, k261-macros-2): then
+    /// only what it needs is read.
+    fn late_libraries(&mut self, name: &str, mut unsigned: Option<Library>, has: impl Fn(&str) -> bool) -> Result<Vec<Library>, String> {
         let mut found: Vec<Library> = Vec::new();
         let mut wanted = alloc::vec![String::from(name)];
         while let Some(name) = wanted.first().cloned() {
@@ -327,11 +339,23 @@ impl System {
             if found.len() >= link::LIBRARIES_MAX {
                 return Err(alloc::format!("more than {} libraries", link::LIBRARIES_MAX));
             }
-            let library = self.read_library(&name)?;
+            let library = match unsigned.take() {
+                Some(library) => library,
+                None => self.read_library(&name)?,
+            };
             wanted.extend(link::needed(&library.name, library.bytes(), false)?);
             found.push(library);
         }
         Ok(found)
+    }
+
+    /// Whether /system/lib may have a library `name` (k261-macros-2: an
+    /// unsigned one may not take its name): only "not found" says no - a
+    /// file service that does not answer is taken as yes. With no
+    /// /system, none.
+    fn in_lib(&self, name: &str) -> bool {
+        let Some(packages) = self.packages.as_ref() else { return false };
+        !matches!(packages.stat(&alloc::format!("lib/{name}")), Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)))
     }
 
     /// The libraries `bytes` needs, and theirs, read from /system/lib:
@@ -688,20 +712,55 @@ fn reserve_of(images: Handle) -> Result<(i64, i64), &'static str> {
     }
 }
 
+/// An unsigned library handed over (LoadFile, k261-macros-2), copied:
+/// the asker keeps a handle to the object and could change it while
+/// imaged reads it. Or why not.
+fn unsigned_bytes(library: Handle) -> Result<Vec<u8>, &'static str> {
+    let size = taaj::memory_size(library).map_err(|_| "a library file that could not be read")?;
+    if size == 0 || size > plan::UNSIGNED_MAX {
+        return Err("an unsigned library empty, or bigger than imaged takes (128 MiB)");
+    }
+    let at = taaj::memory_map(library, false).map_err(|_| "a library file that could not be read")?;
+    // SAFETY: a read-only mapping of `size` bytes, unmapped below; its
+    // bytes are copied at once, and only the copy is read after.
+    let bytes = unsafe { core::slice::from_raw_parts(at, size as usize) }.to_vec();
+    let _ = taaj::memory_unmap(at as *mut u8);
+    Ok(bytes)
+}
+
 /// Load (shlib-8): the library `request.name` linked for the asker,
 /// against its images, sealed and marked - or why not.
 fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
-    let name = request.name;
-    let what = alloc::format!("loading {name} later");
     if !(2..=3).contains(&request.version) || request.flags & !1 != 0 {
         answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
         return;
     }
+    load_late(request.name, request.version, request.count, to, images, None, state);
+}
+
+/// LoadFile (k261-macros-2): the unsigned library in `library`, named
+/// `request.name`, linked for the asker as Load links one - asked on
+/// "build-code" only (`main` refuses it on "imaged").
+fn load_file(request: &LoadFile, to: Handle, images: Handle, library: Handle, state: &mut State) {
+    if request.version != plan::LOAD_FILE_VERSION || request.flags & !1 != 0 {
+        answer(to, plan::NOT_NOW, "a version or flags this imaged does not know", None);
+        return;
+    }
+    load_late(request.name, request.version, request.count, to, images, Some(library), state);
+}
+
+/// Load and LoadFile's work: library `name` (from /system/lib, or the
+/// unsigned file `unsigned`) linked against the asker's `count` images.
+fn load_late(name: &str, version: u16, count: u8, to: Handle, images: Handle, unsigned: Option<Handle>, state: &mut State) {
+    let what = match unsigned {
+        Some(_) => alloc::format!("loading the unsigned {name} later"),
+        None => alloc::format!("loading {name} later"),
+    };
     let Some(linker) = state.linker else {
         answer(to, plan::NOT_NOW, "imaged has no linker handle: no library can be loaded later", None);
         return;
     };
-    let count = usize::from(request.count);
+    let count = usize::from(count);
     if count == 0 || count > IMAGES_MAX {
         return refuse(to, &what, "no images, or more than a process has");
     }
@@ -710,9 +769,10 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         Ok(mapped) => mapped,
         Err(why) => return refuse(to, &what, why),
     };
-    // Version 3: room for the library's thread-locals (shlib-9).
-    let reserve = match request.version {
-        3 => match reserve_of(images) {
+    // Version 3 (and LoadFile's 4): room for the library's
+    // thread-locals (shlib-9).
+    let reserve = match version {
+        3 | 4 => match reserve_of(images) {
             Ok(reserve) => Some(reserve),
             Err(why) => return refuse(to, &what, why),
         },
@@ -724,7 +784,23 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         Err(why) => return refuse(to, &what, &why),
     };
     state.system.keep = !state.short();
-    let found = match state.system.late_libraries(name, |library| link::Process::has(&held, library)) {
+    // An unsigned library (k261-macros-2): copied, and never under a
+    // signed library's name or one the process has.
+    let unsigned = match unsigned {
+        None => None,
+        Some(library) => {
+            let bytes = match unsigned_bytes(library) {
+                Ok(bytes) => bytes,
+                Err(why) => return refuse(to, &what, why),
+            };
+            if let Some(why) = plan::unsigned_refusal(name, bytes.len() as u64, link::Process::has(&held, name), state.system.in_lib(name)) {
+                return refuse(to, &what, why);
+            }
+            Some(Library { name: String::from(name), bytes, kept: None, signed: None })
+        }
+    };
+    let is_unsigned = unsigned.is_some();
+    let found = match state.system.late_libraries(name, unsigned, |library| link::Process::has(&held, library)) {
         Ok(found) => found,
         Err(why) => return refuse(to, &what, &why),
     };
@@ -750,7 +826,8 @@ fn load(request: &Load, to: Handle, images: Handle, state: &mut State) {
         return;
     };
     println!(
-        "[imaged] linked {name} for a running process, against its {count} images, with [{}]: {} bytes, {} relocations ({} into its other images), in {} us",
+        "[imaged] linked {}{name} for a running process, against its {count} images, with [{}]: {} bytes, {} relocations ({} into its other images), in {} us",
+        if is_unsigned { "the unsigned file " } else { "" },
         image.libraries.iter().skip(1).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
         image.bytes.len(),
         image.relative + image.foreign,
@@ -772,7 +849,9 @@ fn main() -> i64 {
         "[imaged] ready: static programs start as they are; dynamic ones are linked ahead of time with /system/lib's libraries{} (K216)",
         if packages.is_some() { "" } else { " - but there is no /system: they are refused" }
     );
-    let linker = taaj::startup_handle(2);
+    // "build-code"'s requests (k261-macros-2): LoadFile, here only.
+    let code = taaj::startup_handle(2);
+    let linker = taaj::startup_handle(3);
     // Any program may wait on the pressure signal (K86): no grant.
     let pressure = taaj::memory_pressure().ok();
     let mut state = State {
@@ -791,24 +870,30 @@ fn main() -> i64 {
         // 7). With nothing kept it waits for requests alone: the signal
         // stays ready while memory is low, and waiting on it then would
         // wake at once, again and again, with nothing to give.
-        if let Some(pressure) = state.pressure.filter(|_| state.keeps()) {
-            match taaj::object_wait(&[requests, pressure]) {
-                Ok(1) => {
+        // And "build-code"'s channel beside "imaged"'s (k261-macros-2).
+        let pressure = state.pressure.filter(|_| state.keeps());
+        let waited: Vec<Handle> = [Some(requests), code, pressure].into_iter().flatten().collect();
+        let mut from = requests;
+        if waited.len() > 1 {
+            match taaj::object_wait(&waited) {
+                Ok(ready) if Some(waited[ready]) == pressure => {
                     state.give_back();
                     continue;
                 }
-                Ok(_) => {
+                Ok(ready) => {
+                    from = waited[ready];
                     // A request: memory may have run low meanwhile too,
                     // and a stream of requests must not keep it waiting.
-                    if state.short() {
+                    if pressure.is_some() && state.short() {
                         state.give_back();
                     }
                 }
                 Err(_) => return 2,
             }
         }
+        let on_code = Some(from) == code;
         let mut handles = [0 as Handle; HANDLES_MAX];
-        let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return 2 };
+        let Ok((n, count)) = taaj::receive(from, &mut message, &mut handles) else { return 2 };
         let given = &handles[..count];
         match Request::decode(&message[..n]) {
             Some(Request::Version(Version { .. })) if count == Version::HANDLES => {
@@ -818,6 +903,15 @@ fn main() -> i64 {
             }
             Some(Request::Prepare(request)) if count == Prepare::HANDLES => prepare(&request, given[0], given[1], &mut counts, &mut state),
             Some(Request::Load(request)) if count == Load::HANDLES => load(&request, given[0], given[1], &mut state),
+            // An unsigned library (k261-macros-2): only for those given
+            // "build-code" - the shell's choice, by the manifest - never
+            // on "imaged", which every program that starts programs has.
+            Some(Request::LoadFile(request)) if count == LoadFile::HANDLES && on_code => load_file(&request, given[0], given[1], given[2], &mut state),
+            Some(Request::LoadFile(request)) if count == LoadFile::HANDLES => refuse(
+                given[0],
+                &alloc::format!("loading the unsigned {} later", request.name),
+                "only a program given build-code (its manifest says `uses build-code`) may load a library that is not in /system/lib",
+            ),
             // Not a request of this protocol, or not its handles: what
             // came is let go of, and nothing answered.
             _ => {}
