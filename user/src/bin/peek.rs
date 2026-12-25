@@ -13,8 +13,12 @@ taaj::program!(main);
 /// the direct map's start (k175-armv7-2).
 #[cfg(target_pointer_width = "64")]
 const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
-#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
+#[cfg(all(target_pointer_width = "32", not(any(target_arch = "arm", target_arch = "riscv32"))))]
 const KERNEL_CODE: usize = 0x8010_0000;
+/// RV32's `virt` (k175-rv32-1): the image where OpenSBI put it, 4 MiB
+/// into the RAM at 2 GiB - the kernel's half's own addresses.
+#[cfg(target_arch = "riscv32")]
+const KERNEL_CODE: usize = 0x8040_0000;
 #[cfg(target_arch = "arm")]
 const KERNEL_CODE: usize = 0x8020_0000;
 

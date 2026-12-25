@@ -10,7 +10,7 @@
   "linker-flavor": "gnu-lld",
   "llvm-abiname": "ilp32d",
   "llvm-target": "riscv32",
-  "max-atomic-width": 32,
+  "max-atomic-width": 64,
   "metadata": {
     "description": "TheTaaJ user programs and libc on RISC-V 32 (K166, for K175's RV32): riscv32imafc-unknown-none-elf with D, the ilp32d ABI - rv32gc, hard float as riscv64gc-unknown-none-elf",
     "host_tools": false,

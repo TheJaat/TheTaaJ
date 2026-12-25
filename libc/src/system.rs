@@ -273,26 +273,29 @@ pub struct Rusage {
 // each target, k175-6b): a timespec and a timeval are a 64-bit time_t
 // and a long - 16 bytes on the 64-bit machines, 12 on i686, where the
 // time_t is 4-aligned; struct rusage is two of them and 14 longs. On
-// ARMv7 (k175-armv7-2) the time_t is 8-aligned: 16 each, rusage 88.
+// ARMv7 and RV32 (k175-armv7-2, k175-rv32-2) the time_t is 8-aligned:
+// 16 each, rusage 88.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     core::mem::size_of::<Timespec>() == 16
         && core::mem::size_of::<Timeval>() == 16
         && core::mem::size_of::<Rusage>() == 144
 );
-#[cfg(target_arch = "arm")]
-const _: () = assert!(
-    core::mem::size_of::<Timespec>() == 16
-        && core::mem::offset_of!(Timespec, tv_nsec) == 8
-        && core::mem::size_of::<Timeval>() == 16
-        && core::mem::size_of::<Rusage>() == 88
-);
-#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
+#[cfg(target_arch = "x86")]
 const _: () = assert!(
     core::mem::size_of::<Timespec>() == 12
         && core::mem::offset_of!(Timespec, tv_nsec) == 8
         && core::mem::size_of::<Timeval>() == 12
         && core::mem::size_of::<Rusage>() == 80
+);
+// RV32 and ARMv7 (k175-rv32-2): the time_t 8-aligned, so a timespec is
+// 16 there too, and struct rusage 2 x 16 + 14 x 4 = 88 (clang's).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "x86")))]
+const _: () = assert!(
+    core::mem::size_of::<Timespec>() == 16
+        && core::mem::offset_of!(Timespec, tv_nsec) == 8
+        && core::mem::size_of::<Timeval>() == 16
+        && core::mem::size_of::<Rusage>() == 88
 );
 
 const RUSAGE_SELF: c_int = 0;

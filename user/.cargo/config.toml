@@ -108,6 +108,21 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-pie", "-C", "link-ar
 [target.armv7a-none-eabihf.compiler-rt]
 rustc-cfg = ["target_abi_eabihf", "intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
 
+# RISC-V 32 (K175, k175-rv32-1), asked for by name (`make
+# user-riscv32`): targets/riscv32gc-unknown-none-elf.json (k166-1's,
+# ilp32d, hard float with D; the kernel keeps f0-f31 and fcsr for every
+# program thread as RV64's), max-atomic-width 64 since k175-rv32-1 (the
+# 64-bit atomics are calls to user/src/lib.rs's locked ones). PIE as
+# RV64's; R_RISCV_RELATIVE in .rela.dyn.
+[target.riscv32gc-unknown-none-elf]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/riscv32", "-C", "link-arg=-Tuser/user.ld"]
+
+# compiler_builtins's build script's output for RV32 (k175-rv32-2, read
+# from its run/stdout for 1.100.0's library before the override): RISC-V
+# 64's lines - no mem_unaligned.
+[target.riscv32gc-unknown-none-elf.compiler-rt]
+rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none --bin hello ...
 # Hard float (hardfloat-1): Rust's aarch64-unknown-none is, ready-built
