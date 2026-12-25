@@ -73,7 +73,7 @@ const RARE: [u64; 13] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 21] = [
+const WAITING: [u64; 23] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -111,6 +111,9 @@ const WAITING: [u64; 21] = [
     abi::call::SIGNAL_TAKE,
     // An answer, then the wait on a port (K251, k251-port-1).
     abi::call::PORT_REPLY_RECEIVE,
+    // The same two with their messages in registers (K251, k251-regs-1).
+    abi::call::CHANNEL_CALL_REGS,
+    abi::call::CHANNEL_REPLY_RECEIVE_REGS,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
 /// are not (the kernel must refuse an unknown number too). It was 80 from
@@ -120,8 +123,9 @@ const WAITING: [u64; 21] = [
 /// own test keeps at the highest call number: it named the newest call
 /// (97) itself, and could not see one added after it (TheJat-WSL's
 /// review, mail 250). 112 since sigqueue-1's three (103 to 105); 116
-/// since k88-restart-1's MEMORY_ATTACH (110).
-const NUMBERS: u64 = 116;
+/// since k88-restart-1's MEMORY_ATTACH (110); 118 since k251-regs-1's
+/// two (112 and 113).
+const NUMBERS: u64 = 118;
 const _: () = assert!(NUMBERS > abi::call::LAST + 4, "fuzz: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {
