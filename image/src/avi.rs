@@ -201,6 +201,20 @@ fn header(source: &mut impl Source, at: u64, end: u64) -> Result<([u8; 4], u64, 
     Ok(([h[0], h[1], h[2], h[3]], data, data_end, next))
 }
 
+/// What kind of film a file is that is not an AVI, by its first bytes
+/// (k236-video-1): "MP4" for an ISO base media file (an `ftyp` box
+/// first), "Matroska or WebM" for an EBML file - the films of H.264 and
+/// VP9 that `vplay` plays. None for anything else, or too few bytes.
+pub fn film_kind(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        Some("MP4")
+    } else if head.len() >= 4 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        Some("Matroska or WebM")
+    } else {
+        None
+    }
+}
+
 /// Reads the headers of the AVI in `source`.
 pub fn open(source: &mut impl Source) -> Result<Avi, Error> {
     let length = source.length();

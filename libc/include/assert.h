@@ -15,3 +15,10 @@ _Noreturn void __taaj_assert_failed(const char *condition, const char *file, int
 #endif
 #define assert(condition) ((condition) ? (void)0 : __taaj_assert_failed(#condition, __FILE__, __LINE__, __func__))
 #endif
+
+/* C11's static_assert (7.2), a keyword itself from C23 and in C++
+ * (k236-video-1: FFmpeg's configure asks for it). */
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && __STDC_VERSION__ < 202311L
+#undef static_assert
+#define static_assert _Static_assert
+#endif
