@@ -10,8 +10,10 @@
 //!     (wifi-card-1's plan: the AR9271's, then Intel's), and QEMU has no
 //!     Wi-Fi card, so the only radio is the simulated one
 //!     (`wifi::sim::SimRadio`) - a WPA2-Personal access point named
-//!     "TheTaaJ-sim" on channel 6 with a router and DHCP server behind
-//!     it. A real card replaces that alone; the Radio trait is four
+//!     "TheTaaJ-sim" on channel 6 and a WPA3-Personal one (SAE)
+//!     named "TheTaaJ-sim3" on channel 11 (k218-wifi-1), each with a
+//!     router, a DHCP server and a TCP echo service behind it. A real
+//!     card replaces that alone; the Radio trait is four
 //!     calls wide (address, tune, send, receive), wifi-card-1's `wlan`
 //!     protocol's Info, Tune, Tx and Rx, so that its driver can become a
 //!     program of its own with the radio behind a channel;
@@ -26,12 +28,19 @@
 //! Startup handles, from init:
 //!   0  the card protocol's requests ("nic.wlan")
 //!   1  this service's requests ("wlan", idl/wlan.idl): scan, join,
-//!      leave, status - for the `wifi` command
+//!      leave, status; join and keep, forget, kept - for the `wifi`
+//!      command
+//!   2  its names (k218-wifi-1): the files and keyring.wifi, for the
+//!      networks kept
 //!
 //! A passphrase comes in a Join request, becomes the PSK in the station
-//! (PBKDF2), and the request's bytes are wiped: it is never printed,
-//! logged, answered or kept. Where a joined network's passphrase should
-//! be kept across boots is the keyring's question (a follow-up).
+//! (PBKDF2) or SAE's password element, and the request's bytes are
+//! wiped: it is never printed, logged or answered. With JoinKeep it is
+//! kept once the network is joined - handed to `taaj::wifi_kept`, which
+//! seals the table of networks kept with keyring.wifi's key and writes
+//! it to /var/wifi/networks. Each time that table is read (at the start,
+//! or once the ring is unlocked) wlan scans and joins the strongest
+//! network kept that it hears.
 
 #![no_std]
 #![no_main]
@@ -43,8 +52,10 @@ use alloc::format;
 use alloc::string::String;
 use protocols::wlan::{self as proto, Answer, Request};
 use taaj::nic_service::{self, Address};
+use taaj::wifi_kept::Keeping;
 use taaj::{println, Handle};
-use wifi::sim::{AccessPoint, SimRadio};
+use wifi::keep::Phase as KeptPhase;
+use wifi::sim::{AccessPoint, Lan, Security, SimRadio};
 use wifi::station::{Failure, Network, Phase, Station};
 use wifi::Mac;
 
@@ -63,6 +74,10 @@ const REFUSED: u8 = 5;
 /// wlan started again is the same card to the network service.
 const CARD: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0x01];
 const AP: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa0];
+/// The second, WPA3's (k218-wifi-1), its network 192.168.51.0/24.
+const AP3: Mac = [0x02, 0x54, 0x61, 0x61, 0x4a, 0xa3];
+const SIM3_SSID: &[u8] = b"TheTaaJ-sim3";
+const SIM3_CHANNEL: u8 = 11;
 /// The simulated network: its name, channel and passphrase. A test
 /// network's, written here and in the boot test (wifi-test.sh): it
 /// guards nothing.
@@ -93,6 +108,19 @@ enum Waiting {
     Join,
 }
 
+/// A join to keep once it is joined (JoinKeep): the name and passphrase,
+/// wiped when dropped.
+struct ToKeep {
+    ssid: alloc::vec::Vec<u8>,
+    passphrase: alloc::vec::Vec<u8>,
+}
+
+impl Drop for ToKeep {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.passphrase);
+    }
+}
+
 struct Wlan {
     station: Station,
     radio: SimRadio,
@@ -103,6 +131,12 @@ struct Wlan {
     was: Phase,
     /// A join was asked and has not ended yet.
     joining: bool,
+    /// The networks kept (k218-wifi-1), and the keeper's loads seen.
+    keeping: Keeping,
+    loads_seen: u64,
+    /// A scan of wlan's own, to join a network kept, under way.
+    auto_scan: bool,
+    to_keep: Option<ToKeep>,
 }
 
 fn answer(to: Handle, status: u8, text: &str) {
@@ -159,27 +193,42 @@ impl Wlan {
                     self.station.leave();
                     // (A join stopped: no failure of its to say.)
                     self.joining = false;
+                    self.auto_scan = false;
+                    self.to_keep = None;
                     answer(reply, OK, "left\n");
+                }
+                Some(Request::Kept(_)) => answer(reply, OK, &self.kept()),
+                Some(Request::Forget(forget)) => {
+                    let ssid = String::from_utf8_lossy(forget.ssid).into_owned();
+                    if self.keeping.forget(forget.ssid) {
+                        println!("[wlan] {} no longer kept, as asked", wifi::station::printable(forget.ssid));
+                        answer(reply, OK, &format!("{ssid} no longer kept\n"));
+                    } else {
+                        answer(reply, NOT_FOUND, &format!("{ssid} is not kept"));
+                    }
                 }
                 Some(_) if self.waiting.is_some() || !self.station.is_settled() => answer(reply, BUSY, "a scan or a join is already running"),
                 Some(Request::Scan(_)) => match self.station.scan(now()) {
                     Ok(()) => self.waiting = Some((Waiting::Scan, reply)),
                     Err(_) => answer(reply, BUSY, "connected: leave the network first to scan"),
                 },
-                Some(Request::Join(join)) => {
-                    let ssid = String::from_utf8_lossy(join.ssid).into_owned();
-                    let started = if join.ssid.is_empty() || join.ssid.len() > wifi::element::SSID_MAX {
+                Some(Request::Join(protocols::wlan::Join { ssid, passphrase })) | Some(Request::JoinKeep(protocols::wlan::JoinKeep { ssid, passphrase })) => {
+                    let keep = matches!(Request::decode(&message[..n]), Some(Request::JoinKeep(_)));
+                    let name = String::from_utf8_lossy(ssid).into_owned();
+                    let started = if ssid.is_empty() || ssid.len() > wifi::element::SSID_MAX {
                         Err(Failure::NotFound)
                     } else if taaj::random(&mut [0u8; 1]).is_err() {
                         // (No random numbers: no join; said, not guessed.)
                         Err(Failure::NotSupported)
                     } else {
-                        self.station.join(join.ssid, join.passphrase, now())
+                        self.station.join(ssid, passphrase, now())
                     };
                     match started {
                         Ok(()) => {
-                            println!("[wlan] joining {ssid}");
+                            println!("[wlan] joining {name}");
                             self.joining = true;
+                            self.auto_scan = false;
+                            self.to_keep = keep.then(|| ToKeep { ssid: ssid.to_vec(), passphrase: passphrase.to_vec() });
                             self.waiting = Some((Waiting::Join, reply));
                         }
                         Err(Failure::Passphrase) => answer(reply, REFUSED, &Failure::Passphrase.describe()),
@@ -211,12 +260,29 @@ impl Wlan {
                 answer(reply, OK, &text);
             }
             Waiting::Join => match (self.station.network(), self.station.failure()) {
-                (Some(network), None) if self.station.is_connected() => answer(reply, OK, &format!("connected: {}", line(network))),
+                (Some(network), None) if self.station.is_connected() => {
+                    let mut text = format!("connected: {}", line(network));
+                    if let Some(keep) = self.to_keep.take() {
+                        self.keeping.add(&keep.ssid, &keep.passphrase);
+                        println!("[wlan] {} kept, as asked", network.name());
+                        // (Whether it is written yet is the keeper's to
+                        // find - the ring may be locked: `wifi kept` says.)
+                        text.push_str(match self.keeping.phase() {
+                            Some(KeptPhase::Off) => "kept for this run alone: no keyring.wifi or files\n",
+                            _ => "kept: sealed by the keyring and joined again at the next start (written once the ring is unlocked: wifi kept says)\n",
+                        });
+                    }
+                    answer(reply, OK, &text);
+                }
                 (_, Some(Failure::NotFound)) => answer(reply, NOT_FOUND, &Failure::NotFound.describe()),
-                (_, Some(Failure::Handshake)) => answer(reply, WRONG_KEY, &Failure::Handshake.describe()),
+                (_, Some(why @ (Failure::Handshake | Failure::Password))) => answer(reply, WRONG_KEY, &why.describe()),
                 (_, Some(why)) => answer(reply, FAILED, &why.describe()),
                 _ => answer(reply, FAILED, "stopped"),
             },
+        }
+        // A join that failed keeps nothing (its passphrase wiped).
+        if what == Waiting::Join {
+            self.to_keep = None;
         }
     }
 
@@ -237,6 +303,60 @@ impl Wlan {
         }
         if matches!(phase, Phase::Idle | Phase::Connected) {
             self.joining = false;
+        }
+    }
+
+    /// The networks kept, by name - never a passphrase.
+    fn kept(&self) -> String {
+        let networks = self.keeping.networks();
+        let mut text = match self.keeping.phase() {
+            Some(KeptPhase::Ready) => format!("{} network{} kept\n", networks.len(), if networks.len() == 1 { "" } else { "s" }),
+            Some(KeptPhase::Off) => format!("{} network{} kept for this run alone (no keyring.wifi or files)\n", networks.len(), if networks.len() == 1 { "" } else { "s" }),
+            _ => format!("{} network{} kept this run; the file waits for the keyring to be unlocked\n", networks.len(), if networks.len() == 1 { "" } else { "s" }),
+        };
+        for known in &networks {
+            text.push_str(&wifi::station::printable(&known.ssid));
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Each new read of the networks kept (the start, or the ring
+    /// unlocked): a scan of wlan's own, if nothing else is under way;
+    /// when it ends, the strongest network kept that answered, joined.
+    fn join_kept(&mut self) {
+        let loads = self.keeping.loads();
+        if loads != self.loads_seen {
+            // Connected already (joined by hand meanwhile): nothing to
+            // do for this read. Busy otherwise: looked at again later.
+            if self.station.is_connected() {
+                self.loads_seen = loads;
+            }
+            if self.waiting.is_some() || self.station.phase() != Phase::Idle || self.auto_scan {
+                return;
+            }
+            self.loads_seen = loads;
+            if !self.keeping.networks().is_empty() && self.station.scan(now()).is_ok() {
+                self.auto_scan = true;
+            }
+            return;
+        }
+        if !self.auto_scan || !self.station.is_settled() {
+            return;
+        }
+        self.auto_scan = false;
+        let kept = self.keeping.networks();
+        // (Strongest first: the scan's order.)
+        let chosen = self.station.networks().iter().find_map(|network| kept.iter().find(|known| known.ssid == network.ssid));
+        match chosen {
+            Some(known) => match self.station.join(&known.ssid, &known.passphrase, now()) {
+                Ok(()) => {
+                    println!("[wlan] joining {}, a network kept", wifi::station::printable(&known.ssid));
+                    self.joining = true;
+                }
+                Err(why) => println!("[wlan] {}, a network kept: {}", wifi::station::printable(&known.ssid), why.describe()),
+            },
+            None => println!("[wlan] none of the {} network{} kept answered the scan", kept.len(), if kept.len() == 1 { "" } else { "s" }),
         }
     }
 
@@ -274,6 +394,7 @@ impl nic_service::Card for Wlan {
         self.station.run(&mut self.radio, now());
         self.answer_waiting();
         self.say_changes();
+        self.join_kept();
         while let Some(frame) = self.station.take_ethernet() {
             pass(Some(&frame), false);
         }
@@ -303,20 +424,31 @@ fn main() -> i64 {
     if requests.is_none() {
         println!("[wlan] started without \"wlan\": no scan or join can be asked");
     }
-    let ap = match AccessPoint::new(SIM_SSID, SIM_PASSPHRASE, SIM_CHANNEL, AP, random) {
-        Ok(ap) => ap,
+    let made = AccessPoint::new(SIM_SSID, SIM_PASSPHRASE, SIM_CHANNEL, AP, random)
+        .and_then(|ap| Ok((ap, AccessPoint::with_security(SIM3_SSID, SIM_PASSPHRASE, Security::Wpa3, SIM3_CHANNEL, AP3, random)?.with_lan(Lan::on([192, 168, 51])))));
+    let (ap, ap3) = match made {
+        Ok(made) => made,
         Err(error) => {
-            println!("[wlan] the simulated access point: {error:?}");
+            println!("[wlan] the simulated access points: {error:?}");
             return 2;
         }
     };
     println!(
-        "[wlan] a simulated Wi-Fi card {} (wifisim): its access point \"{}\" {} on channel {}, WPA2-Personal",
+        "[wlan] a simulated Wi-Fi card {} (wifisim): its access points \"{}\" {} on channel {}, {}, and \"{}\" {} on channel {}, {}",
         Address(CARD),
         wifi::station::printable(SIM_SSID),
         Address(AP),
-        SIM_CHANNEL
+        SIM_CHANNEL,
+        ap.security().name(),
+        wifi::station::printable(SIM3_SSID),
+        Address(AP3),
+        SIM3_CHANNEL,
+        ap3.security().name()
     );
-    let mut card = Wlan { station: Station::new(CARD, random), radio: SimRadio::new(CARD, ap, now), requests, waiting: None, was: Phase::Idle, joining: false };
+    let mut radio = SimRadio::new(CARD, ap, now);
+    radio.add(ap3);
+    // The networks kept (k218-wifi-1): its names, startup handle 2.
+    let keeping = Keeping::new(taaj::startup_handle(2));
+    let mut card = Wlan { station: Station::new(CARD, random), radio, requests, waiting: None, was: Phase::Idle, joining: false, keeping, loads_seen: 0, auto_scan: false, to_keep: None };
     nic_service::serve(&mut card, "wlan", card_requests, None)
 }

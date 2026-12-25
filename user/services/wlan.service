@@ -11,3 +11,8 @@ grant wlan.nic.in receive
 grant wlan.in receive
 serves nic.wlan wlan.nic.out send
 serves wlan wlan.out send
+# The networks kept across boots (k218-wifi-1): its names (handle 2) -
+# the files, for /var/wifi/networks, and keyd's narrow keyring.wifi,
+# whose one key, wifi.networks, seals the table. Never keyring.admin.
+grant names send
+uses files keyring.wifi

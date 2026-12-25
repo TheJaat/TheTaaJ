@@ -13,6 +13,7 @@ mod allocator;
 pub mod block_service;
 // btd's bonds kept across boots (bt-keyring-1).
 pub mod bonds_kept;
+pub mod wifi_kept;
 pub mod caught;
 pub mod device;
 pub mod disk;

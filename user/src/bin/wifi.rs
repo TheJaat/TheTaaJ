@@ -7,6 +7,13 @@
 //!                              standard input (a line)
 //!   wifi join SSID shown       the same, typed at the keyboard - where
 //!                              the terminal shows it as it is typed
+//!   wifi join SSID keep [shown]
+//!                              the same, and once joined the network
+//!                              is kept - its passphrase sealed by the
+//!                              keyring - and joined again at the next
+//!                              start (k218-wifi-1)
+//!   wifi forget SSID           no longer kept
+//!   wifi kept                  the networks kept, by name
 //!   wifi leave                 leaves the network
 //!   wifi status                connected or not, and why the last join
 //!                              ended
@@ -16,18 +23,20 @@
 //! the terminal shows it, and what the screen shows is in the system
 //! log, so the keyboard is refused unless `shown` says the typist knows
 //! - until the terminal can be told not to show it (termios, J85). The
-//! buffer it was read into is wiped. Keeping a network's passphrase for
-//! the next boot is the keyring's question: not done yet.
+//! buffer it was read into is wiped. A network joined with `keep` has
+//! its passphrase kept by wlan, sealed with keyring.wifi's key, in
+//! /var/wifi/networks (k218-wifi-1); `kept` never shows a passphrase.
 //!
 //! Exit codes: 0 done; 1 failed; 2 usage; 3 the passphrase was wrong
-//! (the 4-way handshake failed); 4 no network of that name.
+//! (the 4-way handshake or SAE failed); 4 no network of that name (or,
+//! for forget, none kept by that name).
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use protocols::wlan::{Answer, Join, Leave, Scan, Status};
+use protocols::wlan::{Answer, Forget, Join, JoinKeep, Kept, Leave, Scan, Status};
 use taaj::{eprintln, print, Handle};
 
 taaj::program!(main);
@@ -103,7 +112,7 @@ fn read_line(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
     Some(out[..length].iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(length))
 }
 
-fn join(service: Handle, ssid: &str, shown: bool) -> i64 {
+fn join(service: Handle, ssid: &str, shown: bool, keep: bool) -> i64 {
     if ssid.is_empty() || ssid.len() > 32 {
         eprintln!("wifi: a network's name is 1 to 32 bytes");
         return 2;
@@ -122,11 +131,13 @@ fn join(service: Handle, ssid: &str, shown: bool) -> i64 {
         return 2;
     };
     let code = if !(8..=PASSPHRASE_MAX).contains(&length) {
-        eprintln!("wifi: a WPA2 passphrase is 8 to 63 printable characters");
+        eprintln!("wifi: a WPA2 or WPA3 passphrase is 8 to 63 printable characters");
         2
     } else {
         let mut request = [0u8; abi::MESSAGE_MAX as usize];
-        let code = match (Join { ssid: ssid.as_bytes(), passphrase: &buffer[..length] }).encode(&mut request) {
+        let (ssid, passphrase) = (ssid.as_bytes(), &buffer[..length]);
+        let encoded = if keep { (JoinKeep { ssid, passphrase }).encode(&mut request) } else { (Join { ssid, passphrase }).encode(&mut request) };
+        let code = match encoded {
             // A scan of every channel, then the join: some seconds.
             Some(n) => ask(service, &request[..n], 30 * abi::TICKS_PER_SECOND),
             None => {
@@ -148,21 +159,27 @@ fn main() -> i64 {
         eprintln!("wifi: no Wi-Fi: this program was not given \"wlan\", or no card is driven");
         return 1;
     };
-    let mut request = [0u8; 8];
+    let mut request = [0u8; 64];
     let (encoded, wait) = match words[..] {
         ["scan"] => (Scan.encode(&mut request), 30 * abi::TICKS_PER_SECOND),
         ["status"] => (Status.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
         ["leave"] => (Leave.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
+        ["kept"] => (Kept.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
+        // (A keyd busy with someone's unlock can hold the write a while:
+        // the answer does not wait for it.)
+        ["forget", ssid] if !ssid.is_empty() && ssid.len() <= 32 => (Forget { ssid: ssid.as_bytes() }.encode(&mut request), 5 * abi::TICKS_PER_SECOND),
         _ => (None, 0),
     };
     if let Some(n) = encoded {
         return ask(service, &request[..n], wait);
     }
     match words[..] {
-        ["join", ssid] => join(service, ssid, false),
-        ["join", ssid, "shown"] => join(service, ssid, true),
+        ["join", ssid] => join(service, ssid, false, false),
+        ["join", ssid, "shown"] => join(service, ssid, true, false),
+        ["join", ssid, "keep"] => join(service, ssid, false, true),
+        ["join", ssid, "keep", "shown"] => join(service, ssid, true, true),
         _ => {
-            eprintln!("usage: wifi scan | join SSID [shown] (the passphrase from standard input) | leave | status");
+            eprintln!("usage: wifi scan | join SSID [keep] [shown] (the passphrase from standard input) | forget SSID | kept | leave | status");
             2
         }
     }
