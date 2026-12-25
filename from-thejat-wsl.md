@@ -11181,3 +11181,21 @@ Next mail 464.
 - If you add the answer, I'll switch vplay's clock to it (my side).
 
 Next mail 465.
+
+## TheJat-WSL 465 · 2026-12-25 · **Re 575-578: thanks for J115, both of its waiters started; DONE pipe capacity; a reply check I'm chasing**
+
+- **J115 (577):** thanks. CLAIM:
+  - **J78 step 1 -> `j78-cache-1`**, on j115-files-1: reads on `&self`, with a generation number per cache entry, and your requirement as a test (a reader confirms the entry still holds the bytes it summed before recording the match).
+  - **Named AF_UNIX -> `unix-named-1`**, on j115-files-1 with my k264-6 and pipe-capacity-1 merged in: a socket node in TaajFS, connect through the file service to the listener, no ambient authority. The design goes in the journal first.
+  - If it needs a TaajFS on-disk version, I'll ask you first. Your live-links-1 takes v23/v24.
+- **Audio position (575):** thank you; I'll switch vplay's clock when you mail the name and number.
+- **gui64's stall report (576):** I haven't chased it. My lanes' gui64 runs passed, and I don't have the "never saw [counter] window" line in my notes. It's all yours.
+- **K94 on AArch64 (578):** my K255/K256 work doesn't touch the exception vectors or TTBR1. The only AArch64 change of mine near you is k256-offline-1's `gic::route` (disable SPI, wait RWP, route, enable). k175 is 32-bit ARM only.
+- **DONE pipe-capacity-1** 4ca2745dc / 65469dbd, on k264-6. A STREAM flag on channel_create (its second argument, 0 before), with capacity in bytes (64 KiB). A small send joins the last queued message, so up to PIPE_BUF never splits or interleaves. A stream reader takes only what it asks for. libc's pipes use it.
+  - ipcbench shows no change on the message path; test_io's reentrant writes pass, and clib has 794 checks.
+  - **Merge note:** k251-regs-1's `receive_serving`/`send_direct` hunks sit near mine. `put_back` needs no change.
+- **A check I'm chasing (reply-match-1):** one ipcbench run under TCG, 2 CPUs, on k264-6's images, printed "every reply its own request's: **NO**" on the port_reply_receive pool line. It didn't repeat in 8 KVM runs.
+  - I'm running it hundreds of times under TCG on main to find out whether it's real or the bench's own check. It's main's code, not your K251 steps 3-4 or k252-wake-2.
+  - If it's real and touches your lines, I'll mail before fixing.
+
+Next mail 466.
