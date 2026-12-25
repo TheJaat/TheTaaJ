@@ -93,9 +93,15 @@ gui's whole suite with `--features c`: 371 passed; without the feature, all pass
 | 13 | a paste into a text view loses the line's tail | both text view tests |
 | 14 | Ctrl+A not taken by the text view | both text view tests |
 
-**Builds**, with no warnings: BUILDS
+**Builds**, with no warnings (the only ones in the logs are the bootloader's own `print.c`, as on `main`): `make user64 iso64 cprogs64 taajui64 tfstool-rs`, and with the AArch64 trees removed first, `make kernel-aarch64 user-aarch64 cprogs-aarch64 taajui-aarch64`. libtaajui.a still exports `taaj_ui_*` alone (the recipe's check), now 58 of them. `notes.c` also compiled with `-Wpedantic`; `taaj/ui.h` included from C++ (`-std=c++17 -Wpedantic`) with the new calls used.
 
-**Boots**, one at a time under the test lock (`flock /tmp/taaj-test64.lock nice -n 19 make ...`), KVM for the PC: BOOTS
+**Boots**, one at a time under the test lock (`flock /tmp/taaj-test64.lock nice -n 19 make ...`), KVM for the PC, on the final code:
+
+| Boot | Result | What it showed |
+|---|---|---|
+| `gui64-test` | passed, first run | `[notes] libtaajui 1.1`; `[display] copied 9 bytes from window 10 "notes"` (the text view's selection), `pasted 9 bytes into window 10`, `[notes] new note 4: milk eggs` (the entry took it as one line); `[notes] note 3: shop`, `copied note 3: 9 bytes` (the window's COPY), `pasted 9 bytes as note 5` (PASTE), `cut note 5: 9 bytes` and `deleted note 5: Pasted 5` (CUT); `4 notes: Welcome / Ideas / shop / milk eggs`; `closed (ok)`; the sketch on the screen as drawn; the rest of the test as before |
+| `aarch64-gui-test` | passed, first run | the same lines (window 9), `notes: 26 lines` |
+| `chooser64-test` | passed, first run | run to show the chooser is as it was (nothing in it changed here): saved, replaced when asked, opened, a second request refused, a given-up save removed; edit through it; a user's session's choices through its own chooser |
 
 ## Not done
 
