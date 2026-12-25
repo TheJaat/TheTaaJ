@@ -10,6 +10,8 @@
 #include "lldb/Core/PluginManager.h"
 #include "lldb/Core/Section.h"
 #include "lldb/Symbol/ObjectFile.h"
+#include "lldb/Target/Platform.h"
+#include "lldb/Target/Process.h"
 #include "lldb/Target/SectionLoadList.h"
 #include "lldb/Target/Target.h"
 
@@ -82,7 +84,29 @@ void DynamicLoaderStatic::LoadAllImagesAtFileAddresses() {
   ModuleList loaded_module_list;
 
   // Disable JIT for static dynamic loader targets
+#if defined(__TAAJ__)
+  // But not for a program of TheTaaJ's own (k262-4), debugged under
+  // TheTaaJ's platform (the host's, here): its OS not named in its ELF
+  // file, or named "unknown" or "taaj" - what TheTaaJ's debugserver says
+  // in qProcessInfo, which lldb merges into the target's. Its debugserver
+  // makes memory in it for the JIT (`_M`, the kernel's op::ALLOCATE):
+  // Process::CanJIT then asks it. Bare metal with another OS named
+  // (x86_64-unknown-none: a kernel under QEMU's gdbstub) never JITs.
+  {
+    const ArchSpec &arch = m_process->GetTarget().GetArchitecture();
+    PlatformSP platform = m_process->GetTarget().GetPlatform();
+    const llvm::StringRef os = arch.GetTriple().getOSName();
+    const bool taaj = platform &&
+                      (platform->IsHost() ||
+                       platform->GetPluginName() == "remote-taaj") &&
+                      arch.GetTriple().getOS() == llvm::Triple::UnknownOS &&
+                      (os.empty() || os == "unknown" || os == "taaj");
+    if (!taaj)
+      m_process->SetCanJIT(false);
+  }
+#else
   m_process->SetCanJIT(false);
+#endif
 
   Target &target = m_process->GetTarget();
   for (ModuleSP module_sp : module_list.Modules()) {

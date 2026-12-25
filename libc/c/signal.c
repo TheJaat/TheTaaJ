@@ -1544,7 +1544,18 @@ void __taaj_signal_run_waiting(void)
  * with whatever was left on it, and xsave64 writes XSTATE_BV's bits
  * only for the parts it saves (keeping the others) and leaves the rest
  * of the header alone, while xrstor64 faults on a bit XCR0 lacks or on
- * anything but 0 after XSTATE_BV. */
+ * anything but 0 after XSTATE_BV.
+ *
+ * Debuggers unwind through it (k262-4): LLDB on TheTaaJ takes a frame
+ * of __taaj_signal_entry for a signal's, and finds the interrupted
+ * code's registers in the context - from the stack pointer before the
+ * instruction at offset 4, from rbx (x19) after it (PlatformTaaJ's
+ * GetTrapHandlerUnwindPlan, ports/llvm/lldb). So the context's address
+ * stays in rbx (x19) from offset 4 to the end, and the stack pointer
+ * stays at the context until then: a change to the first instructions
+ * changes that plan too. Its labels are numbered, not named: a named one
+ * is a symbol, and lldb took the return from the C code for a function
+ * of that name's (`__taaj_signal_fxsave + 17`), not this one's. */
 #if defined(__x86_64__)
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
@@ -1554,7 +1565,7 @@ __asm__(".text\n"
         "    mov %rsi, %rbx\n"          /* the context, across the call (rbx is saved in it) */
         "    mov __taaj_signal_xsave(%rip), %rcx\n"
         "    test %rcx, %rcx\n"
-        "    jz __taaj_signal_fxsave\n"
+        "    jz 1f\n"                  /* fxsave instead */
         "    sub %rcx, %rsp\n"          /* xsave's block, 64-byte aligned */
         "    and $-64, %rsp\n"
         "    xor %eax, %eax\n"          /* its whole header: 0 */
@@ -1573,13 +1584,13 @@ __asm__(".text\n"
         "    mov $-1, %eax\n"
         "    mov $-1, %edx\n"
         "    .byte 0x48, 0x0f, 0xae, 0x2c, 0x24\n" /* xrstor64 (%rsp) */
-        "    jmp __taaj_signal_back\n"
-        "__taaj_signal_fxsave:\n"
+        "    jmp 2f\n"
+        "1:\n"
         "    sub $512, %rsp\n"          /* fxsave's 512 bytes, still 16-byte aligned */
         "    .byte 0x48, 0x0f, 0xae, 0x04, 0x24\n" /* fxsave64 (%rsp) */
         "    call __taaj_signal_dispatch\n"
         "    .byte 0x48, 0x0f, 0xae, 0x0c, 0x24\n" /* fxrstor64 (%rsp) */
-        "__taaj_signal_back:\n"
+        "2:\n"
         "    mov %rbx, %rdi\n"
         "    mov $37, %eax\n"
         "    syscall\n"
