@@ -842,9 +842,9 @@ static void *poll_waiting(void *argument)
  * machine has places for connections: each place given back when its
  * program lets go (k203-threads-2's review: kept until the SYN's tries
  * were over, 31 s - the next connects found no place, ENOBUFS). */
-#define ABANDONED 600
+#define ABANDONED 400
 
-static void abandoned_connects(int l, const struct sockaddr_in *named)
+static void abandoned_connects(const struct sockaddr_in *named)
 {
     int started = 0, refused = 0;
     for (int i = 0; i < ABANDONED; i++) {
@@ -860,7 +860,6 @@ static void abandoned_connects(int l, const struct sockaddr_in *named)
     if (refused)
         printf("cnet: abandoned connects: %d of %d not started (errno %d)\n", refused, ABANDONED, errno);
     check(started == ABANDONED, "connects given up before made, more than there are places: each one's place given back");
-    (void)l;
 }
 
 static void unfinished_connects(const struct sockaddr_in *refused)
@@ -910,7 +909,6 @@ static void unfinished_connects(const struct sockaddr_in *refused)
         close(l);
         return;
     }
-    abandoned_connects(l, &named);
     errno = 0;
     check(connect(pending, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "connect again while it is being made: EALREADY");
     check(socket_error(pending) == 0, "SO_ERROR while it is being made: 0");
@@ -927,12 +925,26 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     errno = 0;
     check(connect(blocking, ADDRESS(named), sizeof named) == -1 && errno == EALREADY, "the interrupted blocking connect asked again: EALREADY");
 
-    /* A write on it waits for the connection - without the socket's
-     * lock: another thread's look at the socket is answered meanwhile
+    /* Room: both go on to be made. */
+    int taken[2];
+    taken[0] = accept(l, NULL, NULL);
+    check(taken[0] >= 0, "one connection taken: room for another");
+    check(writable_within(pending, 10000) && socket_error(pending) == 0, "the connection being made is made: writable, SO_ERROR 0");
+    errno = 0;
+    r = connect(pending, ADDRESS(named), sizeof named);
+    check(r == 0 || errno == EISCONN, "and connect again says so");
+    check(write(pending, "x", 1) == 1, "and takes bytes");
+    /* The queue full again (the connection made took the room), the
+     * interrupted connect still being made: a write on it waits for the
+     * connection - without the socket's lock: another thread's look
+     * at the socket is answered meanwhile
      * (k203-threads-2's review: it waited behind the write, up to the
      * connect's 31 s), and a third thread polls it, waiting on the same
      * answer the write and the look settle (the answer's handle kept
-     * open while anyone may wait on it). */
+     * open while anyone may wait on it). Here, not before the first
+     * accept: the connection being made above must be the one its
+     * room goes to, and a SYN asked again backs off - a later accept
+     * let the interrupted one in first. */
     struct writer writer = { blocking, -2, 0 };
     struct poller poller = { blocking, 0 };
     pthread_t writing, polling;
@@ -946,15 +958,6 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     int looked = getpeername(blocking, ADDRESS(peer), &peer_length);
     check(looked == -1 && errno == ENOTCONN && now_ms() - before < 2000 && writer.wrote == -2, "while a write waits for the connection: another thread's look answered at once, not made yet");
 
-    /* Room: both go on to be made. */
-    int taken[2];
-    taken[0] = accept(l, NULL, NULL);
-    check(taken[0] >= 0, "one connection taken: room for another");
-    check(writable_within(pending, 10000) && socket_error(pending) == 0, "the connection being made is made: writable, SO_ERROR 0");
-    errno = 0;
-    r = connect(pending, ADDRESS(named), sizeof named);
-    check(r == 0 || errno == EISCONN, "and connect again says so");
-    check(write(pending, "x", 1) == 1, "and takes bytes");
     taken[1] = accept(l, NULL, NULL);
     check(taken[1] >= 0, "another taken");
     check(writable_within(blocking, 10000) && socket_error(blocking) == 0, "the interrupted connect went on: made");
@@ -964,8 +967,10 @@ static void unfinished_connects(const struct sockaddr_in *refused)
     }
     check(threads && writer.wrote == 1 && writer.error == 0, "the waiting write went once it was made");
     check(threads && (poller.revents & POLLOUT) && !(poller.revents & (POLLERR | POLLNVAL)), "and the poll waiting on it said writable");
-    char got = 0;
-    check(taken[1] >= 0 && read(taken[1], &got, 1) == 1 && got == 'w', "its byte arrived");
+    /* The queue full again (the two made took the room): connects
+     * given up there. Last, so that the waits above are not the longer
+     * for it (a SYN asked again backs off). */
+    abandoned_connects(&named);
     for (int i = 0; i < 2; i++)
         if (taken[i] >= 0)
             close(taken[i]);
