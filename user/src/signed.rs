@@ -27,7 +27,9 @@
 //! K106. That is no hole: whatever could write /bin could write a key
 //! into /packages/trusted too. With a key, the list must be there and be
 //! good: one missing, unsigned or changed leaves every /bin program
-//! unsigned.
+//! unsigned. A disk with a release certificate or a revoked list
+//! (pkg::release) asks for trust: if no key is left of it, nothing in
+//! /bin is signed - never "nothing to check".
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,24 +39,97 @@ use fileserver::protocol::{Kind, Status};
 use pkg::active;
 use pkg::developer;
 use pkg::programs::{self, Verdict};
+use pkg::release;
 use pkg::signature::{Policy, PublicKey, PUBLIC, PUBLIC_HYBRID};
 
 use crate::files::{FileError, Files};
 use crate::Handle;
 
-/// The keys in `packages/trusted` (each `.pub` file that is a public key
-/// of either kind) and the policy in `packages/policy`, `root` "" or "/"
-/// as `files` names the disk's root. A policy file that cannot be read
-/// is taken as the strictest, never loosened by a failure.
+/// The keys trusted, and the policy in `packages/policy`, `root` "" or
+/// "/" as `files` names the disk's root. A policy file that cannot be
+/// read is taken as the strictest, never loosened by a failure.
+///
+/// The keys (pkg::release, the release key): each `.pub` file in
+/// `packages/trusted` that is a public key of either kind (a development
+/// build's own key), and each key a `.cert` file there carries, signed
+/// by a root in `packages/roots` - less every key `packages/revoked`,
+/// signed by a root, names. A root is never one of them: it certifies,
+/// and signs for nothing else. A revoked list that is there and cannot
+/// be read or does not check leaves no certified key. A certificate not
+/// taken is said in the log, with why.
 pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
+    let (keys, policy, _) = trusted_and_asked(files, root, true);
+    (keys, policy)
+}
+
+/// The release key's keys alone (J100's updater, `pkg system update`):
+/// each key a `.cert` in `packages/trusted` carries, signed by a root in
+/// `packages/roots`, less every key the revoked list names - never a
+/// `.pub` there (a development build's key, or one an administrator
+/// trusts for packages), never a developer's (`packages/developers`),
+/// never a root. Empty on a disk with no certificate, or none left.
+pub fn release_trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
+    let (keys, policy, _) = trusted_and_asked(files, root, false);
+    (keys, policy)
+}
+
+/// [`trusted`], and whether the disk asks for any trust at all: a key,
+/// a certificate or a revoked list there. A disk that does, and of which
+/// no key is left - each certificate refused, each key revoked - has
+/// nothing its programs could be signed by, which is not a disk with
+/// nothing to check (`Trust::NoKeys`).
+fn trusted_and_asked(files: &Files, root: &str, direct_too: bool) -> (Vec<PublicKey>, Policy, bool) {
+    let policy = policy(files, root);
     let directory = alloc::format!("{root}{}", active::TRUSTED);
+    // The release key's alone: no direct key, so only certified ones.
+    let direct = if direct_too { public_keys(files, &directory) } else { Vec::new() };
+    let mut certificates: Vec<(String, Vec<u8>)> = Vec::new();
     let mut names = Vec::new();
     let _ = files.list(&directory, |name, kind, size| {
+        if name.ends_with(release::CERTIFICATE_SUFFIX) {
+            names.push((String::from(name), kind == Kind::File && usize::try_from(size).is_ok_and(|size| size <= release::CERTIFICATE_MAX)));
+        }
+    });
+    names.sort();
+    // Every certificate there counts, read or not: one too big, not a
+    // file or not readable is one refused (no bytes: "not signed"), so
+    // that a disk of broken certificates still asks for trust.
+    for (name, small) in names {
+        let bytes = if small { read_small(files, &alloc::format!("{directory}/{name}"), release::CERTIFICATE_MAX).unwrap_or_default() } else { Vec::new() };
+        certificates.push((name, bytes));
+    }
+    let revoked = match read_small(files, &alloc::format!("{root}{}", release::REVOKED_LIST), release::REVOKED_MAX) {
+        Ok(bytes) => Some(bytes),
+        Err(_) if missing(files, &alloc::format!("{root}{}", release::REVOKED_LIST)) => None,
+        // There, and not readable whole: a list that does not check.
+        Err(_) => Some(Vec::new()),
+    };
+    if certificates.is_empty() && revoked.is_none() {
+        let asked = !direct.is_empty();
+        return (direct, policy, asked);
+    }
+    let roots = public_keys(files, &alloc::format!("{root}{}", release::ROOTS));
+    let bytes: Vec<&[u8]> = certificates.iter().map(|(_, bytes)| bytes.as_slice()).collect();
+    let found = release::trusted::<Chosen>(&direct, &roots, &bytes, revoked.as_deref(), policy);
+    if let Some(why) = found.revoked_refused {
+        crate::println!("[signed] /{}{} not taken ({why}): no certified key is trusted", root.trim_start_matches('/'), release::REVOKED_LIST);
+    }
+    for (at, why) in &found.refused {
+        crate::println!("[signed] /{}/{} not taken: {why}", directory.trim_start_matches('/'), certificates[*at].0);
+    }
+    (found.keys, policy, true)
+}
+
+/// Each `.pub` file in `directory` that is a public key of either kind.
+fn public_keys(files: &Files, directory: &str) -> Vec<PublicKey> {
+    let mut names = Vec::new();
+    let _ = files.list(directory, |name, kind, size| {
         let length = usize::try_from(size).unwrap_or(0);
         if kind == Kind::File && [PUBLIC, PUBLIC_HYBRID].contains(&length) && name.ends_with(".pub") {
             names.push(String::from(name));
         }
     });
+    names.sort();
     let mut keys = Vec::new();
     for name in names {
         let mut key = Vec::new();
@@ -64,7 +139,12 @@ pub fn trusted(files: &Files, root: &str) -> (Vec<PublicKey>, Policy) {
             }
         }
     }
-    (keys, policy(files, root))
+    keys
+}
+
+/// Whether `path` is not there (and nothing else went wrong asking).
+fn missing(files: &Files, path: &str) -> bool {
+    matches!(files.stat(path), Err(FileError::Refused(Status::NotFound)))
 }
 
 /// The policy in `packages/policy`: the strictest if it cannot be read,
@@ -128,9 +208,9 @@ pub enum Developer {
     /// Not a program in a home's `bin`: for [`Trust::check`].
     NotHome,
     /// Signed by its user's trusted key, run in its user's session: these
-    /// names, each one a user's program may have
-    /// (`pkg::developer::ALLOWED`) - the caller still cuts them to the
-    /// session's.
+    /// names, each in its user's set ([`developer_names`]: `ALLOWED`, or
+    /// an administrator's from `GRANTABLE`) - the caller still cuts them
+    /// to the session's.
     Signed(Vec<(&'static str, &'static str)>),
     /// In a home's `bin`, and not to be given names: why.
     Unsigned(String),
@@ -143,9 +223,12 @@ pub enum Developer {
 ///
 /// `home/USER/bin/NAME` is signed when, in this order: it runs in USER's
 /// own session; an administrator trusts a key for USER
-/// (`packages/developers/USER.pub`); `home/USER/bin/signed` is signed by
+/// (`packages/developers/USER.pub`); the administrator's set for USER,
+/// `packages/developers/USER.names`, is a set or not there; `home/USER/bin/signed` is signed by
 /// that key, under the disk's policy, and is USER's; it names NAME with
-/// this size and, once `image` is sealed, this SHA-256. Anything else in
+/// this size and, once `image` is sealed, this SHA-256. Its names are
+/// then those of its list's that are in USER's set ([`developer_names`]),
+/// and the log says any cut. Anything else in
 /// a home's `bin` is Unsigned, and anything not there NotHome. No key in
 /// `packages/trusted` is asked: those sign for /bin and packages, never
 /// for a user.
@@ -171,6 +254,10 @@ pub fn developer(files: &Files, root: &str, path: &str, image: Handle, size: u64
         },
         Err(_) => return Developer::Unsigned(alloc::format!("no developer key is trusted for {user}")),
     };
+    let set = match developer_names(files, root, user) {
+        Ok(set) => set,
+        Err(why) => return Developer::Unsigned(why),
+    };
     let list_path = alloc::format!("{root}home/{user}/{}", developer::LIST);
     let list = match read_small(files, &list_path, programs::LIST_MAX) {
         Ok(bytes) => match developer::open::<Chosen>(&bytes, user, &key, policy(files, root)) {
@@ -188,16 +275,39 @@ pub fn developer(files: &Files, root: &str, path: &str, image: Handle, size: u64
     }
     match digest(image, size) {
         Ok(digest) => match list.check(name, size, &digest) {
-            Ok(uses) => Developer::Signed(uses.to_vec()),
+            Ok(uses) => {
+                let (kept, dropped) = developer::cut(uses, &set);
+                if !dropped.is_empty() {
+                    crate::println!("[signed] {name}: not given {} - not in the names an administrator lets {user}'s programs have", dropped.join(", "));
+                }
+                Developer::Signed(kept)
+            }
             Err(verdict) => Developer::Unsigned(alloc::format!("{verdict}")),
         },
         Err(why) => Developer::Unsigned(String::from(why)),
     }
 }
 
+/// The names `user`'s programs may be given (per-developer name sets,
+/// K106's rest): the set an administrator wrote in
+/// `packages/developers/USER.names` (pkg::developer::names: only names
+/// from `GRANTABLE`, none that administers), or `ALLOWED` if there is no
+/// such file. A file there that cannot be read or is not a set: why, and
+/// the caller gives that user's programs no names - an administrator's
+/// limit is never dropped by a failure.
+pub fn developer_names(files: &Files, root: &str, user: &str) -> Result<Vec<&'static str>, String> {
+    let path = alloc::format!("{root}{}/{user}{}", developer::DEVELOPERS, developer::NAMES_SUFFIX);
+    match read_small(files, &path, developer::NAMES_MAX) {
+        Ok(bytes) => developer::names(&bytes).map_err(|why| alloc::format!("/{}: {why}", path.trim_start_matches('/'))),
+        Err(_) if missing(files, &path) => Ok(developer::ALLOWED.to_vec()),
+        Err(why) => Err(why),
+    }
+}
+
 /// A number that changes whenever anything `Trust::load` reads changes:
-/// /bin/signed, the policy file, and each file in the trusted directory
-/// (its name, size and change stamp - a key added, removed or replaced).
+/// /bin/signed, the policy file, the revoked list, and each file in the
+/// trusted directory and in the roots' (its name, size and change stamp
+/// - a key or certificate added, removed or replaced).
 /// A TaajFS stamp is the commit's generation, so it only grows, and a
 /// file replaced under the same name has a new one. None when that
 /// cannot be told - a file with no stamp (a store that keeps none), or a
@@ -213,7 +323,7 @@ pub fn fingerprint(files: &Files, root: &str) -> Option<u64> {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    for path in [alloc::format!("{root}{}", programs::LIST), alloc::format!("{root}{}", active::POLICY)] {
+    for path in [alloc::format!("{root}{}", programs::LIST), alloc::format!("{root}{}", active::POLICY), alloc::format!("{root}{}", release::REVOKED_LIST)] {
         match files.stat_stamped(&path) {
             Ok((_, _, 0)) => return None,
             Ok((_, size, stamp)) => {
@@ -225,26 +335,29 @@ pub fn fingerprint(files: &Files, root: &str) -> Option<u64> {
             Err(_) => return None,
         }
     }
-    let directory = alloc::format!("{root}{}", active::TRUSTED);
-    let mut names = Vec::new();
-    match files.list(&directory, |name, _, _| names.push(String::from(name))) {
-        Ok(_) => {}
-        Err(FileError::Refused(Status::NotFound)) => {
-            mix(&[2]);
-            return Some(hash);
+    // The trusted keys and certificates, then the roots (pkg::release).
+    for directory in [alloc::format!("{root}{}", active::TRUSTED), alloc::format!("{root}{}", release::ROOTS)] {
+        let mut names = Vec::new();
+        match files.list(&directory, |name, _, _| names.push(String::from(name))) {
+            Ok(_) => {}
+            Err(FileError::Refused(Status::NotFound)) => {
+                mix(&[2]);
+                continue;
+            }
+            Err(_) => return None,
         }
-        Err(_) => return None,
-    }
-    names.sort();
-    for name in names {
-        let (_, size, stamp) = files.stat_stamped(&alloc::format!("{directory}/{name}")).ok()?;
-        if stamp == 0 {
-            return None;
+        mix(&[3]);
+        names.sort();
+        for name in names {
+            let (_, size, stamp) = files.stat_stamped(&alloc::format!("{directory}/{name}")).ok()?;
+            if stamp == 0 {
+                return None;
+            }
+            mix(name.as_bytes());
+            mix(&[0]);
+            mix(&size.to_le_bytes());
+            mix(&stamp.to_le_bytes());
         }
-        mix(name.as_bytes());
-        mix(&[0]);
-        mix(&size.to_le_bytes());
-        mix(&stamp.to_le_bytes());
     }
     Some(hash)
 }
@@ -274,9 +387,12 @@ pub enum Answer {
 impl Trust {
     /// Loaded from the disk `files` names, `root` "" or "/".
     pub fn load(files: &Files, root: &str) -> Trust {
-        let (keys, policy) = trusted(files, root);
+        let (keys, policy, asked) = trusted_and_asked(files, root, true);
         if keys.is_empty() {
-            return Trust::NoKeys;
+            // Certificates or a revoked list there, and no key left (the
+            // release key revoked, say): nothing in /bin is signed. Never
+            // NoKeys, which would check nothing at all.
+            return if asked { Trust::NoList(String::from("no key is trusted: each certificate was refused or revoked")) } else { Trust::NoKeys };
         }
         let path = alloc::format!("{root}{}", programs::LIST);
         let mut bytes = Vec::new();

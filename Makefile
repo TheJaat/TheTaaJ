@@ -936,6 +936,31 @@ export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
 # (repro-2) is given that one's key, since a key made here is new bytes.
 PKGTOOL         = tools/pkgtool/target/release/pkgtool
 SIGNING_KEY    ?= $(BUILD_DIR)/signing
+# The release key (K106, pkg::release, docs/signatures.md's "The release
+# key"): a release build is given, from outside the tree, a release
+# line's intermediate key and the root's public key - never the root's
+# private key, which signs on its own machine and nowhere else:
+#   TAAJ_RELEASE_KEY=/path/NAME   NAME.seed, NAME.pub, and NAME.cert (the
+#                                 root's certificate for it, pkgtool certify)
+#   TAAJ_RELEASE_ROOT=/path/R.pub the root's public key
+# as variables of make or of the environment. Then everything this tree
+# signs is signed with NAME (it takes SIGNING_KEY's place), and a disk
+# trusts the root (packages/roots/release.pub) and the certificate
+# (packages/trusted/release.cert) - never build.pub. Without them, the
+# default: the tree's own key, made here, and build.pub on every disk.
+# Nothing of the release key is ever written into the tree or a log.
+TAAJ_RELEASE_KEY  ?=
+TAAJ_RELEASE_ROOT ?=
+ifneq ($(TAAJ_RELEASE_KEY)$(TAAJ_RELEASE_ROOT),)
+ifeq ($(TAAJ_RELEASE_KEY),)
+$(error TAAJ_RELEASE_ROOT is given without TAAJ_RELEASE_KEY, the intermediate key it certified)
+endif
+ifeq ($(TAAJ_RELEASE_ROOT),)
+$(error TAAJ_RELEASE_KEY is given without TAAJ_RELEASE_ROOT, the root's public key)
+endif
+$(foreach file,$(TAAJ_RELEASE_KEY).seed $(TAAJ_RELEASE_KEY).pub $(TAAJ_RELEASE_KEY).cert $(TAAJ_RELEASE_ROOT),$(if $(wildcard $(file)),,$(error the release key: there is no $(file))))
+SIGNING_KEY := $(TAAJ_RELEASE_KEY)
+endif
 PACKAGE_VERSION = 0.1.0
 # What `sysinfo` and the settings window's About page say they were
 # built from (K227): the commits of TheTaaJ and TheKernel, and the day.
@@ -1127,20 +1152,58 @@ endef
 # it, signed by a key in packages/trusted. The test disks have both
 # (make-test-disk-from); the run disks (make run64, run-aarch64, the
 # stick, and so what `install` copies) get them here. put-signed-program
-# is put-program that also writes the program's file into DISK.tosign;
-# sign-run-disk signs what that list names - each name's last file -
-# with this tree's key, and puts the list and the key on the disk. Only
-# what make put there is signed: a program made on TheTaaJ itself and
-# left in /bin of a kept run disk is not, so it still runs with no names.
+# DISK NAME FILE writes the program's file into DISK.tosign; sign-run-disk
+# signs what that list names - each name's last file - with this tree's
+# key, and puts the list and the key on the disk. Only what make put
+# there is signed: a program made on TheTaaJ itself and left in /bin of
+# a kept run disk is not, so it still runs with no names.
+#
+# The run disks made of packages (J100), as the test disks are since
+# crypto-1: put-signed-program also writes "NAME FILE" into DISK.topack,
+# and install-run-packages DISK, before sign-run-disk, makes each a
+# package of its own (bin/NAME, its manifest from user/manifests, signed
+# with this tree's key) and installs them all, each recorded in
+# var/packages. A kept disk's programs from before, put by make and so
+# no package's, are taken over by their packages (pkgtool install
+# --adopt); a file of another package's never is, and a file no package
+# names - a program the user made in /bin - is left alone.
 define put-signed-program
-$(call put-program,$(1),$(2),$(3)) && echo "$(3)" >> $(1).tosign
+echo "$(2) $(3)" >> $(1).topack && echo "$(3)" >> $(1).tosign
+endef
+# install-run-packages DISK: what DISK.topack names, each name's last
+# file, as packages, installed in name order (byte order: repro-2). A
+# name's copy in the root, from a disk older than /bin (J55), goes, as
+# put-program took it away.
+define install-run-packages
+	@rm -rf $(1).packages && mkdir -p $(1).packages
+	@tac $(1).topack | awk '!seen[$$1]++' | LC_ALL=C sort > $(1).topack.last
+	@while read name file; do \
+	    [ -f "$$file" ] || { echo "FAIL: no $$file to put on $(1) (build it first)" >&2; exit 1; }; \
+	    [ "$$(basename "$$file")" = "$$name" ] || { echo "FAIL: $$file put on $(1) as $$name: a program's package takes its file's name" >&2; exit 1; }; \
+	    $(TFSTOOL_RS) rm $(1) $$name > /dev/null 2>&1; \
+	    $(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin "$$(dirname "$$file")" --manifests user/manifests $$name || exit 1; \
+	done < $(1).topack.last
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub --adopt $$(awk '{ print "$(1).packages/" $$1 ".pkg" }' $(1).topack.last)
+	@rm -rf $(1).packages $(1).topack $(1).topack.last
 endef
 define sign-run-disk
 	@$(TFSTOOL_RS) mkdir $(1) packages > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(1) packages/trusted > /dev/null 2>&1; true
-	@$(TFSTOOL_RS) rm $(1) packages/trusted/build.pub > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null
+	$(call put-trust,$(1))
 	@$(PKGTOOL) sign-bin $(1).signed --key $(SIGNING_KEY).seed $$(tac $(1).tosign | awk -F/ '!seen[$$NF]++') > /dev/null
 	@$(TFSTOOL_RS) rm $(1) bin/signed > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/signed $(1).signed > /dev/null && rm -f $(1).signed
-	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(SIGNING_KEY).pub"
+	@echo "$(1): $$(sort -u $(1).tosign | awk -F/ '{print $$NF}' | sort -u | wc -l) programs in /bin/signed, signed by $(if $(TAAJ_RELEASE_KEY),the release key,$(SIGNING_KEY).pub)"
+endef
+# put-trust DISK: the keys DISK trusts - this tree's build.pub, or with
+# the release key (TAAJ_RELEASE_KEY) its root and certificate, checked
+# first to certify the key that signs (pkgtool trusted --expect). Each
+# replaces the other's files, so a kept disk moved from one to the other
+# trusts one alone.
+define put-trust
+	@$(TFSTOOL_RS) rm $(1) packages/trusted/build.pub > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/trusted/release.cert > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) packages/roots/release.pub > /dev/null 2>&1; true
+	$(if $(TAAJ_RELEASE_KEY),@$(PKGTOOL) trusted --root $(TAAJ_RELEASE_ROOT) --cert $(SIGNING_KEY).cert --expect $(SIGNING_KEY).pub --policy hybrid > /dev/null \
+	    && { $(TFSTOOL_RS) mkdir $(1) packages/roots > /dev/null 2>&1; true; } \
+	    && $(TFSTOOL_RS) put $(1) packages/roots/release.pub $(TAAJ_RELEASE_ROOT) > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) packages/trusted/release.cert $(SIGNING_KEY).cert > /dev/null,@$(TFSTOOL_RS) put $(1) packages/trusted/build.pub $(SIGNING_KEY).pub > /dev/null)
 endef
 # sign-disk-for DISK NAME=FILE... (k106-rest-1): a test's own programs,
 # which it or its script puts in DISK's /bin as NAME after the disk is
@@ -1378,7 +1441,7 @@ TEST_LIBC_DEV_PACKAGE ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 git64 $(if $(filter 1 yes,$(NETSURF)),netsurf64) tfstool-rs roots terminfo-package64 $(if $(filter yes,$(RUN_DISK_BOOT)),iso64) $(if $(filter yes,$(RUN_LIBC_PACKAGE)),libc-package64 libc-dev-package64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
-	@rm -f $(RUN_DISK).tosign
+	@rm -f $(RUN_DISK).tosign $(RUN_DISK).topack
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
@@ -1468,7 +1531,26 @@ ifeq ($(RUN_LIBC_PACKAGE),yes)
 endif
 endif
 	@$(call put-signed-program,$(RUN_DISK),threadcheck,$(USER_BIN)/threadcheck)
+	$(call install-run-packages,$(RUN_DISK))
 	$(call sign-run-disk,$(RUN_DISK))
+
+# The run disk made of packages (J100), checked: a disk as one kept
+# from before J100 - a program make put there (no package's) and a
+# program of the user's own in /bin - filled by run-disk twice, in
+# place, as `make run64` does; then booted (tools/rundisk-test.sh). The
+# disk is the test's own, never build/taaj-disk.img.
+RUNDISK64_DIR  = $(BUILD_DIR)/rundisk64
+RUNDISK64_DISK = $(RUNDISK64_DIR)/taaj-disk.img
+.PHONY: rundisk64-test
+rundisk64-test: iso64 user64 tfstool-rs
+	@rm -rf $(RUNDISK64_DIR) && mkdir -p $(RUNDISK64_DIR)
+	@$(TFSTOOL_RS) mkfs $(RUNDISK64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUNDISK64_DISK)
+	@printf "a program of the user's own\n" > $(RUNDISK64_DIR)/mine
+	@$(call put-program,$(RUNDISK64_DISK),ls,$(USER_BIN)/cat) && $(call put-program,$(RUNDISK64_DISK),mine,$(RUNDISK64_DIR)/mine)
+	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(RUNDISK64_DISK) > $(RUNDISK64_DIR)/first.make 2>&1 || { tail -30 $(RUNDISK64_DIR)/first.make; exit 1; }
+	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(RUNDISK64_DISK) > $(RUNDISK64_DIR)/second.make 2>&1 || { tail -30 $(RUNDISK64_DIR)/second.make; exit 1; }
+	@sh tools/rundisk-test.sh $(ISO64_IMG) $(RUNDISK64_DISK) $(RUNDISK64_DIR) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(USER_BIN)
+	@echo "rundisk64-test passed"
 
 # One C program of your own, built and put on that disk (close QEMU
 # first: the disk is its while it runs):
@@ -1479,7 +1561,9 @@ cput: run-disk
 	@[ -n "$(C)" ] || { echo "usage: make cput C=name   (builds libc/programs/name.c and puts it on $(RUN_DISK))"; exit 1; }
 	@[ -f $(LIBC_DIR)/programs/$(C).c ] || { echo "cput: there is no $(LIBC_DIR)/programs/$(C).c"; exit 1; }
 	@$(MAKE) --no-print-directory cprogs64 C_PROGRAMS=$(C)
+	@rm -f $(RUN_DISK).topack
 	@$(call put-signed-program,$(RUN_DISK),$(C),$(C_BIN)/$(C))
+	$(call install-run-packages,$(RUN_DISK))
 	$(call sign-run-disk,$(RUN_DISK))
 	@echo "$(C) is on $(RUN_DISK): make run64, and type $(C)"
 
@@ -3530,7 +3614,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
-	@rm -f $(RUN_A64_DISK).tosign
+	@rm -f $(RUN_A64_DISK).tosign $(RUN_A64_DISK).topack
 	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-signed-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
@@ -3588,6 +3672,7 @@ ifeq ($(HAVE_CC),yes)
 	@$(call put-signed-program,$(RUN_A64_DISK),pages,$(C_A64_BIN)/pages)
 endif
 	@$(call put-signed-program,$(RUN_A64_DISK),threadcheck,$(A64_USER_BIN)/threadcheck)
+	$(call install-run-packages,$(RUN_A64_DISK))
 	$(call sign-run-disk,$(RUN_A64_DISK))
 
 # The serial port is this terminal: what you type goes to the shell.
@@ -4893,6 +4978,79 @@ devkeys64-test: iso64 cprogs64 tfstool-rs
 	@sh tools/devkeys-test.sh $(ISO64_IMG) $(DEVKEYS64_LOG).disk $(DEVKEYS64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS)
 	@echo "devkeys64-test passed"
 
+# The release key (K106's rest, pkg::release): a test disk made by a
+# build given TAAJ_RELEASE_KEY and TAAJ_RELEASE_ROOT, with a root and a
+# line key made for this test alone (never a real release's, and gone
+# when it passes); the shell's check through the root's certificate,
+# then with the line's key revoked (tools/release-test.sh: two boots).
+RELEASE64_LOG  = $(BUILD_DIR)/release64.log
+RELEASE64_KEYS = $(BUILD_DIR)/release64.keys
+.PHONY: release64-test release64-disk
+release64-test: iso64 cprogs64 tfstool-rs
+	@rm -rf $(RELEASE64_KEYS) && mkdir -p $(RELEASE64_KEYS)
+	@$(PKGTOOL) key $(RELEASE64_KEYS)/root > /dev/null && $(PKGTOOL) key $(RELEASE64_KEYS)/line > /dev/null
+	@$(PKGTOOL) certify $(RELEASE64_KEYS)/line.cert --key $(RELEASE64_KEYS)/root.seed --line test $(RELEASE64_KEYS)/line.pub > /dev/null
+	@$(MAKE) --no-print-directory release64-disk TAAJ_RELEASE_KEY=$(RELEASE64_KEYS)/line TAAJ_RELEASE_ROOT=$(RELEASE64_KEYS)/root.pub
+	@sh tools/release-test.sh $(ISO64_IMG) $(RELEASE64_LOG).disk $(RELEASE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(RELEASE64_KEYS)
+	@rm -rf $(RELEASE64_KEYS)
+	@echo "release64-test passed"
+release64-disk:
+	$(call make-test-disk,$(RELEASE64_LOG).disk)
+
+# System updates (J100's updater, pkg::system): a release test disk as
+# release64-test's (keys made for this test alone, gone when it passes),
+# its cat and ls updated on TheTaaJ by `pkg system update` from
+# repositories the script puts on the disk - the release key's packages
+# alone taken, rolled back by hand and by pkgboot, whole after a cut
+# (tools/sysupdate-test.sh: ten boots - a program the release's list
+# adds too - and one of a development disk, which refuses a system
+# update as no release-built disk). pkg goes on as one of the disk's
+# packages too.
+SYSUPDATE64_LOG  = $(BUILD_DIR)/sysupdate64.log
+SYSUPDATE64_KEYS = $(BUILD_DIR)/sysupdate64.keys
+.PHONY: sysupdate64-test sysupdate64-disk sysupdate64-devdisk
+sysupdate64-test: iso64 cprogs64 tfstool-rs
+	@rm -rf $(SYSUPDATE64_KEYS) && mkdir -p $(SYSUPDATE64_KEYS)
+	@for name in root line line2 dev; do $(PKGTOOL) key $(SYSUPDATE64_KEYS)/$$name > /dev/null || exit 1; done
+	@for name in line line2; do $(PKGTOOL) certify $(SYSUPDATE64_KEYS)/$$name.cert --key $(SYSUPDATE64_KEYS)/root.seed --line test $(SYSUPDATE64_KEYS)/$$name.pub > /dev/null || exit 1; done
+	@$(MAKE) --no-print-directory sysupdate64-disk TAAJ_RELEASE_KEY=$(SYSUPDATE64_KEYS)/line TAAJ_RELEASE_ROOT=$(SYSUPDATE64_KEYS)/root.pub
+	@$(MAKE) --no-print-directory sysupdate64-devdisk TAAJ_RELEASE_KEY= TAAJ_RELEASE_ROOT=
+	@sh tools/sysupdate-test.sh $(ISO64_IMG) $(SYSUPDATE64_LOG).disk $(SYSUPDATE64_LOG) $(KERNEL64_DIR)/scripts $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE64_KEYS) $(SYSUPDATE64_LOG).devdisk
+	@rm -rf $(SYSUPDATE64_KEYS) $(SYSUPDATE64_LOG).devdisk*
+	@echo "sysupdate64-test passed"
+sysupdate64-disk:
+	$(call make-test-disk,$(SYSUPDATE64_LOG).disk,,pkg)
+# A development disk (the tree's own key, as `make run64`'s), for the
+# refusal "system updates need a release-built disk" (j100-updater-2).
+sysupdate64-devdisk:
+	$(call make-test-disk,$(SYSUPDATE64_LOG).devdisk,,pkg)
+
+# sysupdate64-test's on AArch64 (j100-updater-2): the same script, booted
+# through tools/on-aarch64.sh (qemu-boot.sh's interface on
+# aarch64-boot.sh; the shim given to the script as its SCRIPTS).
+SYSUPDATE_A64_LOG  = $(BUILD_DIR)/aarch64/sysupdate.log
+SYSUPDATE_A64_KEYS = $(BUILD_DIR)/aarch64/sysupdate.keys
+.PHONY: aarch64-sysupdate-test aarch64-sysupdate-disk aarch64-sysupdate-devdisk
+aarch64-sysupdate-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@rm -rf $(SYSUPDATE_A64_KEYS) && mkdir -p $(SYSUPDATE_A64_KEYS)
+	@for name in root line line2 dev; do $(PKGTOOL) key $(SYSUPDATE_A64_KEYS)/$$name > /dev/null || exit 1; done
+	@for name in line line2; do $(PKGTOOL) certify $(SYSUPDATE_A64_KEYS)/$$name.cert --key $(SYSUPDATE_A64_KEYS)/root.seed --line test $(SYSUPDATE_A64_KEYS)/$$name.pub > /dev/null || exit 1; done
+	@$(MAKE) --no-print-directory aarch64-sysupdate-disk TAAJ_RELEASE_KEY=$(SYSUPDATE_A64_KEYS)/line TAAJ_RELEASE_ROOT=$(SYSUPDATE_A64_KEYS)/root.pub
+	@$(MAKE) --no-print-directory aarch64-sysupdate-devdisk TAAJ_RELEASE_KEY= TAAJ_RELEASE_ROOT=
+	@sh tools/on-aarch64.sh $(KERNEL64_DIR)/scripts $(BUILD_DIR)/aarch64/shim-sysupdate $(CURDIR)/tools/sysupdate-test.sh $(KERNEL_A64_IMAGE) \
+	    $(SYSUPDATE_A64_LOG).disk $(SYSUPDATE_A64_LOG) $(BUILD_DIR)/aarch64/shim-sysupdate $(TFSTOOL_RS) $(PKGTOOL) $(SYSUPDATE_A64_KEYS) $(SYSUPDATE_A64_LOG).devdisk
+	@rm -rf $(SYSUPDATE_A64_KEYS) $(SYSUPDATE_A64_LOG).devdisk*
+	@echo "aarch64-sysupdate-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+aarch64-sysupdate-disk:
+	$(call make-test-disk-from,$(SYSUPDATE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),,pkg)
+aarch64-sysupdate-devdisk:
+	$(call make-test-disk-from,$(SYSUPDATE_A64_LOG).devdisk,$(A64_USER_BIN),$(C_A64_BIN),,pkg)
+
 aarch64-tfscrypt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -5675,7 +5833,7 @@ repro-a64-test-disk:
 repro-disks:
 	$(repro-test-disk)
 	@$(TFSTOOL_RS) mkfs $(REPRO_DISK_AT)/run.disk $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(REPRO_DISK_AT)/run.disk
-	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
+	@rm -f $(REPRO_DISK_AT)/run.disk.tosign $(REPRO_DISK_AT)/run.disk.topack
 	@for program in $(DISK_PROGRAMS); do \
 	    $(call put-signed-program,$(REPRO_DISK_AT)/run.disk,$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
@@ -5685,6 +5843,7 @@ repro-disks:
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(REPRO_DISK_AT)/run.disk > /dev/null
 	$(call put-site,$(REPRO_DISK_AT)/run.disk)
 	$(call put-complete,$(REPRO_DISK_AT)/run.disk)
+	$(call install-run-packages,$(REPRO_DISK_AT)/run.disk)
 	$(call sign-run-disk,$(REPRO_DISK_AT)/run.disk)
 	@rm -f $(REPRO_DISK_AT)/run.disk.tosign
 	@$(TFSTOOL_RS) gpt $(REPRO_DISK_AT)/gpt.disk $(REPRO_DISK_AT)/test.disk

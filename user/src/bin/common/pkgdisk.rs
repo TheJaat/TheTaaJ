@@ -33,6 +33,35 @@ impl Disk for OnDisk<'_> {
     fn remove(&mut self, path: &str) -> Result<(), String> {
         self.0.remove(&at_root(path)).map_err(|error| alloc::format!("/{path}: {}", error.describe()))
     }
+    fn exists(&mut self, path: &str) -> Result<bool, String> {
+        match self.0.stat(&at_root(path)) {
+            Ok(_) => Ok(true),
+            Err(FileError::Refused(Status::NotFound)) => Ok(false),
+            Err(error) => Err(alloc::format!("/{path}: {}", error.describe())),
+        }
+    }
+    /// A piece at a time, never all held (a program may be megabytes).
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let (from, to) = (at_root(from), at_root(to));
+        self.0.write(&to, &[]).map_err(|error| alloc::format!("{to}: {}", error.describe()))?;
+        let mut held: Vec<u8> = Vec::new();
+        let mut written: Result<u64, FileError> = Ok(0);
+        self.0
+            .read(&from, |piece| {
+                if written.is_ok() {
+                    held.extend_from_slice(piece);
+                    if held.len() >= fileserver::protocol::WRITE_FROM_MAX {
+                        written = self.0.append(&to, &held);
+                        held.clear();
+                    }
+                }
+            })
+            .map_err(|error| alloc::format!("{from}: {}", error.describe()))?;
+        if written.is_ok() && !held.is_empty() {
+            written = self.0.append(&to, &held);
+        }
+        written.map(|_| ()).map_err(|error| alloc::format!("{to}: {}", error.describe()))
+    }
     fn files(&mut self, directory: &str) -> Result<Vec<String>, String> {
         let mut names = Vec::new();
         self.0

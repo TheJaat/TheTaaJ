@@ -11,6 +11,9 @@
 //! (pkg::switch::came_up): no longer tried at each start, though kept
 //! until `pkg confirm`.
 //!
+//! The system's programs too (J100's updater, pkg::system): a `pkg system
+//! update` cut off is finished first, then tried or undone the same way.
+//!
 //! Built into the kernel, as `kernels` is: it runs whatever the disk
 //! holds. Small: pkg::switch and the files, no keys and no network.
 
@@ -23,6 +26,7 @@ use alloc::string::String;
 use fileserver::protocol::Status;
 use pkg::active::{self, Active};
 use pkg::switch;
+use pkg::system;
 use taaj::files::{FileError, Files};
 use taaj::Handle;
 use taaj::{eprintln, println};
@@ -97,13 +101,17 @@ fn boot(files: &Files, signals: Handle) -> Result<(), String> {
         }
         taaj::sleep(abi::TICKS_PER_SECOND);
     }
-    match switch::at_boot(&mut OnDisk(files))? {
-        switch::Boot::Settled => return Ok(()),
+    // The system's programs (J100's updater, pkg::system) first: an
+    // update of /bin cut off is finished before anything runs from it,
+    // then tried or undone as /system's set is below.
+    let system_trying = system_at_boot(files);
+    let trying = match switch::at_boot(&mut OnDisk(files))? {
+        switch::Boot::Settled => false,
         // Said at every start until it is dealt with (mail 189, note 2):
         // an update can no longer be undone, by this or by hand.
         switch::Boot::KeptUnreadable(why) => {
             println!("[pkgboot] WARNING: the set kept to go back to cannot be read ({why}): an update can no longer be rolled back, automatically or by `pkg rollback`. The set in use stays. `pkg confirm` lets the kept set go");
-            return Ok(());
+            false
         }
         switch::Boot::RolledBack(back) => {
             println!("[pkgboot] the start before tried the updated set and never came up: back to the set before ({})", names(&back));
@@ -115,11 +123,15 @@ fn boot(files: &Files, signals: Handle) -> Result<(), String> {
             if let Err(why) = pkg::record::remove(&mut OnDisk(files)) {
                 println!("[pkgboot] the update's record is not removed: {why}");
             }
-            return Ok(());
+            false
         }
         switch::Boot::Trying(set) => {
             println!("[pkgboot] the updated set is being tried ({}): if this start does not come up, the next goes back", names(&set));
+            true
         }
+    };
+    if !trying && !system_trying {
+        return Ok(());
     }
     // init's "up" (or a "now" first, at a shutdown).
     let first = match early.take() {
@@ -148,16 +160,57 @@ fn boot(files: &Files, signals: Handle) -> Result<(), String> {
     } else {
         return Ok(());
     }
-    let done = switch::came_up(&mut OnDisk(files));
+    let done = if trying { switch::came_up(&mut OnDisk(files)) } else { Ok(false) };
     // Said before init is answered: its shutdown's lines come after.
     if let Ok(true) = done {
         println!("[pkgboot] the updated set came up: no longer tried at each start (pkg confirm lets the set before go; pkg rollback still goes back)");
+    }
+    if system_trying {
+        match system::came_up(&mut OnDisk(files)) {
+            Ok(true) => println!("[pkgboot] the system update came up: no longer tried at each start (pkg system confirm lets the versions before go; pkg system rollback still goes back)"),
+            Ok(false) => {}
+            Err(why) => println!("[pkgboot] the system update could not be marked as come up: {why}"),
+        }
     }
     if let Some(answer) = answer {
         let _ = taaj::send(answer, b"ok", &[]);
         let _ = taaj::close(answer);
     }
     done.map(|_| ())
+}
+
+/// The system's programs at this start (pkg::system::at_boot): said,
+/// never stopping the start - /system's set is looked at whatever this
+/// says. Whether a system update is being tried.
+fn system_at_boot(files: &Files) -> bool {
+    match system::at_boot(&mut OnDisk(files)) {
+        Ok(system::Boot::Settled) => false,
+        Ok(system::Boot::Trying { plan, finished }) => {
+            if finished {
+                println!("[pkgboot] a system update cut off was finished: {}", plan.shown());
+            }
+            println!("[pkgboot] the system update is being tried ({}): if this start does not come up, the next goes back", plan.shown());
+            true
+        }
+        Ok(system::Boot::RolledBack(plan)) => {
+            println!("[pkgboot] the start before tried the system update and never came up (or its rollback was cut off): the versions before are back ({})", plan.shown());
+            // Its snapshot left, as `pkg system rollback` leaves it: said,
+            // and its note let go (j100-updater-2).
+            if let Ok(Some(name)) = system::snapshot(&mut OnDisk(files)) {
+                println!("[pkgboot] the disk from before the system update is still kept as snapshot {name}: snap delete {name} once it is not needed");
+            }
+            let _ = system::snapshot_forgotten(&mut OnDisk(files));
+            false
+        }
+        Ok(system::Boot::Unreadable(why)) => {
+            println!("[pkgboot] WARNING: the system update cannot be read ({why}): /bin is left as it is, and it cannot be rolled back. `pkg system confirm` lets it go");
+            false
+        }
+        Err(why) => {
+            println!("[pkgboot] the system update: {why}");
+            false
+        }
+    }
 }
 
 fn main() -> i64 {
