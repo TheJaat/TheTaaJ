@@ -1268,8 +1268,9 @@ fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma
 /// The drivers that read an `options` message (`devices::driver_options`:
 /// the command line's words for them, and the machine's SMBIOS names
 /// since dmi-quirks-1) before their description (nvme-apst-1). Another
-/// driver would take it for its description.
-const DRIVERS_WITH_OPTIONS: [&str; 2] = ["nvme", "ahci"];
+/// driver would take it for its description. `nic` (K228 step 4):
+/// `nic.queues=N`, how many queue pairs it may take (1 if not said).
+const DRIVERS_WITH_OPTIONS: [&str; 3] = ["nvme", "ahci", "nic"];
 
 /// Sends driver `name` its options, on its device channel `to`, if it
 /// reads them and has any. `first`: which of a SATA controller's disks
@@ -3397,8 +3398,11 @@ fn main() -> i64 {
             }
         }
         // And each new network card's driver - the second card's too.
-        for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
+        for (card, is_it, tx, driver) in [(card, service.name == card_driver, card_info_tx, card_driver), (card2, service.name == "card2", card2_info_tx, card2_driver)] {
             if let (Some((info, _, _)), true) = (card, is_it) {
+                // Its options first, at every start (K228 step 4:
+                // `nic.queues=N`); only to a driver that reads them.
+                send_options(tx, driver, command_words, machine, 0);
                 match info {
                     Device::Pci(info) => taaj::send(tx, &info.to_bytes(), &[])?,
                     Device::Mmio(info) => taaj::send(tx, &info.to_bytes(), &[])?,

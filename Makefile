@@ -4740,12 +4740,25 @@ netstress64-test: iso64 cprogs64 tfstool-rs
 NETTAP64_LOG = $(BUILD_DIR)/nettap64.log
 NETTAP_MIB  ?= 256
 LINUX_DIR   ?= $(HOME)/src/linux-guest
-.PHONY: netbench-tap64
-netbench-tap64: iso64 cprogs64 tfstool-rs
+# QUEUES=N (N > 1, K228 step 4): the card gets N queue pairs over a
+# multi-queue tap, and TheTaaJ boots a copy of the tests' ISO whose menu
+# gives the kernel `nic.queues=N` - nic takes one pair unless told
+# (init passes `nic.` words on as the driver's options).
+NETTAP64_DIR = $(BUILD_DIR)/nettap64
+NETTAP64_ISO = $(if $(filter-out 0 1,$(QUEUES)),$(NETTAP64_DIR)/queues.iso,$(ISO64_IMG))
+.PHONY: netbench-tap64 nettap-iso64
+nettap-iso64: iso64
+	@rm -rf $(NETTAP64_DIR) && mkdir -p $(NETTAP64_DIR) && cp -r $(ISO64_DIR) $(NETTAP64_DIR)/iso
+	@printf '%s\n' '# netbench-tap64 with QUEUES=$(QUEUES) (K228 step 4): every self-test, and nic.queues' \
+	    'timeout 0' 'entry TheTaaJ | default | nic.queues=$(QUEUES)' > $(NETTAP64_DIR)/iso/kernel/menu.cfg
+	@TZ=UTC0 mcopy -o -i $(NETTAP64_DIR)/iso/efiboot.img $(NETTAP64_DIR)/iso/kernel/menu.cfg ::/kernel/menu.cfg
+	@$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img --append 2 0xef $(NETTAP64_DIR)/iso/efiboot.img -o $(NETTAP64_DIR)/queues.iso $(NETTAP64_DIR)/iso > /dev/null
+	@rm -rf $(NETTAP64_DIR)/iso
+netbench-tap64: iso64 cprogs64 tfstool-rs $(if $(filter-out 0 1,$(QUEUES)),nettap-iso64)
 	$(call make-test-disk,$(NETTAP64_LOG).disk)
 	@for vhost in off on; do \
 		cp $(NETTAP64_LOG).disk $(NETTAP64_LOG).$$vhost.disk && \
-		VHOST=$$vhost tools/nettap/tap-bench.sh taaj $(NETTAP64_LOG).taaj.$$vhost $(ISO64_IMG) $(NETTAP64_LOG).$$vhost.disk $(NETTAP_MIB) || exit 1; \
+		VHOST=$$vhost tools/nettap/tap-bench.sh taaj $(NETTAP64_LOG).taaj.$$vhost $(NETTAP64_ISO) $(NETTAP64_LOG).$$vhost.disk $(NETTAP_MIB) || exit 1; \
 		if [ -r $(LINUX_DIR)/initramfs ]; then \
 			LINUX_DIR=$(LINUX_DIR) VHOST=$$vhost tools/nettap/tap-bench.sh linux $(NETTAP64_LOG).linux.$$vhost $(NETTAP_MIB) || exit 1; \
 		fi; \

@@ -28,6 +28,8 @@ pub mod modern;
 pub mod slots;
 /// Frames received in merged buffers (K228 step 3).
 pub mod merge;
+/// A network card's several queue pairs (K228 step 4).
+pub mod multiqueue;
 /// The GPU's 2D commands (K123).
 pub mod gpu;
 

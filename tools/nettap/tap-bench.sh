@@ -52,13 +52,19 @@ if [ -z "${TAP_BENCH_NS:-}" ]; then
     TAP_BENCH_NS=1 exec unshare -rn "$0" "$@"
 fi
 
-ip tuntap add dev taaj0 mode tap || fail "no tap device in the namespace"
+# Several queue pairs (K228 step 4) need a tap with a queue for each:
+# multi_queue, which QEMU's queues=N opens N times.
+QUEUES=${QUEUES:-1}
+if [ "$QUEUES" -gt 1 ]; then
+    ip tuntap add dev taaj0 mode tap multi_queue || fail "no multi-queue tap device in the namespace"
+else
+    ip tuntap add dev taaj0 mode tap || fail "no tap device in the namespace"
+fi
 ip addr add 10.0.2.2/24 dev taaj0
 ip link set taaj0 up
 ip link set lo up
 
 VHOST=${VHOST:-off}
-QUEUES=${QUEUES:-1}
 NIC=${NIC:-virtio-net-pci}
 NETDEV="tap,id=n0,ifname=taaj0,script=no,downscript=no,vhost=$VHOST"
 DEVICE="$NIC,netdev=n0"
