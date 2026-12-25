@@ -4303,6 +4303,16 @@ route64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/route-test.sh x86_64 $(ISO64_IMG) $(ROUTE64_LOG).disk $(ROUTE64_LOG)
 	@echo "route64-test passed"
 
+# The device manager's table (K76, k76-devmgr-1): three virtio disks and
+# two e1000s, each given a driver of its own by one row of
+# devices/drivers.table; the second card's driver killed and started
+# again on the same device (scripts/devmgr-test.sh).
+DEVMGR64_LOG = $(BUILD_DIR)/devmgr64.log
+devmgr64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEVMGR64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/devmgr-test.sh $(ISO64_IMG) $(DEVMGR64_LOG).disk $(DEVMGR64_LOG)
+	@echo "devmgr64-test passed"
+
 ROUTE_A64_LOG = $(BUILD_DIR)/aarch64/route.log
 aarch64-route-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -8271,6 +8281,7 @@ TEST64_PARTS = \
 	std64-test \
 	aarch64-std-test \
 	route64-test \
+	devmgr64-test \
 	netinfo64-test \
 	aarch64-netinfo-test \
 	lossy64-test \

@@ -1766,8 +1766,9 @@ fn main() -> i64 {
             }
             // Every PCI function comes here (K75), with its device handle:
             // which ones get a driver is the device manager's table (K76,
-            // the `devices` crate), not the kernel's - nor, since K76,
-            // a chain of tests here. The first of each kind wins.
+            // devices/drivers.table, read by the `devices` crate when init
+            // is built), not the kernel's - nor, since K76, a chain of
+            // tests here. The first of each kind wins.
             let pci = devices::Pci {
                 vendor: info.vendor_id,
                 device: info.device_id,
@@ -1784,6 +1785,21 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // Which row took it, said once per device (K76,
+                        // k76-devmgr-1): with several of a kind, which
+                        // place each got - and a driver started again
+                        // after a crash can be seen to get the same one.
+                        println!(
+                            "[init] device {:02x}:{:02x}.{} ({:04x}:{:04x}): {name}, {} {} of {} (drivers.table)",
+                            info.bus,
+                            info.device,
+                            info.function,
+                            info.vendor_id,
+                            info.device_id,
+                            kind.name(),
+                            number + 1,
+                            kind.most()
+                        );
                         match (kind, number) {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // Another disk: the installer's to choose (K12).
@@ -1879,6 +1895,16 @@ fn main() -> i64 {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
+                        // As for PCI above (K76, k76-devmgr-1).
+                        println!(
+                            "[init] device at {:#x} (virtio kind {}): {}, {} {} of {} (drivers.table)",
+                            info.registers,
+                            info.device,
+                            driver.name,
+                            driver.kind.name(),
+                            slot.map_or(0, |n| n + 1),
+                            driver.kind.most()
+                        );
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
