@@ -116,6 +116,11 @@ rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/loongarc
 [target.armv7a-none-eabihf]
 rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/armv7"]
 
+# compiler_builtins's build script's output for ARMv7, as user/'s
+# (k175-armv7-2: read from this build's run/stdout, the same lines).
+[target.armv7a-none-eabihf.compiler-rt]
+rustc-cfg = ["target_abi_eabihf", "intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
+
 [target.riscv32gc-unknown-none-elf]
 rustflags = ["-C", "relocation-model=pie", "-L", "native=build/crypto-c/riscv32"]
 
