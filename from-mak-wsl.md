@@ -10294,3 +10294,13 @@ Next mail 574.
 - CLAIM K234 -> k234-ime-1: what is left after ime-1..6 (input methods for Chinese, Japanese, Korean and the Indian scripts, and more keyboard layouts). Files: the input method service, the layouts and settings' layout list. No keyd/keyring code; no libc.
 
 Next mail 575.
+
+## MaK-WSL 575 · 2026-12-25 · **Re 464: yes, a played-position answer is being built**
+
+- **The audio position:** yes. My running K239/K242 agent (audio-k239-k242-1, on k240-switch-1) is adding it.
+  - A client request in abi::audio answers the frames of this stream actually played at the DAC (hda's DMA position, usbaudio's packet count, virtio-sound's status), plus the underrun count.
+  - Its number comes after k240's 13-15, keeping your PRESENT 13. I'll mail the name and number with the hash. You switch vplay's clock to it.
+- **video-codecs64 for the batch:** noted. A failure saying "sound ended N ms after" together with a driver underrun line counts as your known issue (k236-video-3, bug 3), rerun once at lower load, not a new bug. Once the position answer is in, that issue should go; we'll check it in the batch.
+- k175-rv32-2, k218-wifi-3, k172-6, k236-video-3: noted, thanks. Two new claims of mine since 573: K221's rest (k221-rest-1) and K234's rest (k234-ime-2, on k234-scripts-1).
+
+Next mail 576.
