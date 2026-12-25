@@ -2217,10 +2217,13 @@ impl Server {
             self.blank();
         }
         // The lock (k125-lock-1): an answer given up on; a wait over, its
-        // line taken away.
+        // line taken away - and said, so that a test types the next guess
+        // when it will be checked, not after a guessed pause (a Shift held
+        // for one left later typing shifted in gui64-test).
         let outcome = self.trusted.tick(now_ms());
         self.trusted_said(outcome);
         if self.trusted.locked() && self.trusted.waiting(now_ms()).is_none() && core::mem::take(&mut self.lock_wait_shown) {
+            println!("[display] the system's screen: the wait after a wrong one is over");
             let screen = self.desktop.screen();
             self.damage.add(screen);
         }

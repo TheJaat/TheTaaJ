@@ -133,32 +133,36 @@ fn main() -> i64 {
     counter.draw_all();
     log!("window {} open, {}x{}", counter.window.id(), WIDTH, HEIGHT);
 
+    // Read once: `taaj::arguments` takes them off their channel, so a
+    // second call has none (k125-lock-1's first boots: `windows 5` and
+    // `fullscreen` were never seen).
+    let arguments = taaj::arguments();
     // `counter attention SECONDS` (K126): after that long, the window asks
     // for the user's attention - without taking the focus.
-    let mut attention_at = match taaj::arguments().as_slice() {
+    let mut attention_at = match arguments.as_slice() {
         [word, seconds] if word == "attention" => seconds.parse::<u64>().ok().map(|s| taaj::ticks() + s * 100),
         _ => None,
     };
     // More windows (k125-lock-1): kept open while it runs; the first one
     // refused ends the asking.
     let mut extra = alloc::vec::Vec::new();
-    if let [word, count] = taaj::arguments().as_slice() {
+    if let [word, count] = arguments.as_slice() {
         if word == "windows" {
             for n in 2..=count.parse::<u32>().unwrap_or(1) {
                 match Window::open(b"counter more", 120, 40) {
                     Ok(window) => {
-                        log!("window {n} open");
+                        log!("extra window {n} open");
                         extra.push(window);
                     }
                     Err(error) => {
-                        log!("window {n} refused: {}", error.describe());
+                        log!("extra window {n} refused: {}", error.describe());
                         break;
                     }
                 }
             }
         }
     }
-    if taaj::arguments().as_slice() == ["fullscreen"] {
+    if arguments.as_slice() == ["fullscreen"] {
         counter.window.fullscreen(true);
         log!("asked to cover the screen");
     }
