@@ -3,8 +3,11 @@
 //! find a valid volume in, so each input changes a valid one: a volume
 //! made fresh, with a few files and a directory, then edits from the
 //! input - (block, offset, byte), five bytes each - then mounted and
-//! walked: every file listed, looked up and read.
+//! walked: every file listed, looked up and read - by the volume, and
+//! (J78) by a reader's view through a block cache, the reads that take
+//! `&self`.
 #![no_main]
+use taajfs::cache::Cache;
 use taajfs::device::{BlockDevice, MemDevice};
 use taajfs::format::BLOCK_SIZE;
 use taajfs::volume::{format, Volume};
@@ -35,12 +38,30 @@ fn walk<D: BlockDevice>(volume: &mut Volume<D>, path: &str, depth: u32) {
     }
 }
 
+/// The same walk through a view (J78): no change, `&self` only.
+fn walk_view<D: BlockDevice>(view: &taajfs::View<'_, D>, path: &str, depth: u32) {
+    let Ok(files) = view.list_in(path) else { return };
+    for file in files.into_iter().take(64) {
+        let full = if path.is_empty() { file.name.clone() } else { format!("{path}/{}", file.name) };
+        let _ = view.lookup(&full);
+        let _ = view.metadata(&full);
+        let _ = view.read_all(&full);
+        if depth < 4 {
+            walk_view(view, &full, depth + 1);
+        }
+    }
+}
+
 fuzz::fuzz_target!(|data: &[u8]| {
     let mut device = volume();
     for edit in data.chunks_exact(5) {
         let block = u16::from_le_bytes([edit[0], edit[1]]) as usize % BLOCKS as usize;
         let offset = u16::from_le_bytes([edit[2], edit[3]]) as usize % BLOCK_SIZE;
         device.blocks[block][offset] = edit[4];
+    }
+    let copy = MemDevice { blocks: device.blocks.clone(), writes_left: None };
+    if let Ok(cached) = Volume::mount(Cache::new(copy, 16)) {
+        walk_view(&cached.view(), "", 0);
     }
     let Ok(mut volume) = Volume::mount(device) else { return 0 };
     let _ = volume.free_blocks();

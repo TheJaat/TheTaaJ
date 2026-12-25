@@ -14,6 +14,9 @@
 //!             block sealed, the seals in a tree up to the superblock
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
+//!   sync    - a lock with nothing under it but `core` (J78): what the
+//!             block cache and the name cache take in a read through
+//!             `&self`, so that several threads read one volume (`View`)
 //!
 //! Only `core` and `alloc`, so one implementation serves two places:
 //! the host tool (tools/tfstool-rs, which adds an image-file device, a
@@ -37,6 +40,7 @@ pub mod partition;
 pub mod query;
 pub mod seal;
 pub mod slots;
+pub mod sync;
 pub mod volume;
 
 pub use cache::Cache;
@@ -50,4 +54,4 @@ pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
 pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, Scrub, ScrubCounts, Trim, Volume, Wiped};
+pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, Scrub, ScrubCounts, Trim, View, Volume, Wiped};

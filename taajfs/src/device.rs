@@ -41,7 +41,62 @@ impl fmt::Display for DeviceError {
 
 impl core::error::Error for DeviceError {}
 
+/// What a device without shared reads answers to one (it is never asked:
+/// `SHARED` says so first).
+const NOT_SHARED: DeviceError = DeviceError::new("this device has no reads through a shared reference");
+
 pub trait BlockDevice {
+    /// Whether the `*_shared` reads below are this device's own (J78):
+    /// reads through `&self`, which several threads may make at once
+    /// while nothing writes (a writer has `&mut`). A block cache keeps its
+    /// own locks for them (`Cache`); a disk in memory needs none. A device
+    /// that says false is read through `&mut` only, and a volume on it
+    /// gives no `View` (volume.rs).
+    const SHARED: bool = false;
+
+    /// `read_block`, through `&self` (only where `SHARED`).
+    fn read_block_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        let _ = (number, buffer);
+        Err(NOT_SHARED)
+    }
+
+    /// `read_checked_block`, through `&self` (only where `SHARED`).
+    fn read_checked_block_shared(&self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.read_block_shared(number, buffer)?;
+        Ok(block_check(buffer) == check)
+    }
+
+    /// `read_blocks`, through `&self` (only where `SHARED`).
+    fn read_blocks_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        let mut block = empty_block();
+        for (n, part) in buffer.chunks_exact_mut(block.len()).enumerate() {
+            self.read_block_shared(first + n as u32, &mut block)?;
+            part.copy_from_slice(&block);
+        }
+        Ok(())
+    }
+
+    /// `read_checked_blocks`, through `&self` (only where `SHARED`).
+    fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        self.read_blocks_shared(first, buffer)?;
+        Ok(first_mismatch(buffer, checks))
+    }
+
+    /// `read_medium`, through `&self` (only where `SHARED`).
+    fn read_medium_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.read_block_shared(number, buffer)
+    }
+
+    /// A metadata block found bad and read from its copy, written again
+    /// from a read with only `&self` (j116-mend-1's mend, J78): sealed
+    /// with the volume's key, as `key_block(number, 0)` then `write_block`.
+    /// A device that cannot refuses, and the block stays bad until a
+    /// change or a scrub mends it (only where `SHARED`).
+    fn mend_shared(&self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        let _ = (number, buffer);
+        Err(NOT_SHARED)
+    }
+
     fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError>;
     fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError>;
 
@@ -442,6 +497,27 @@ pub struct Look<D>(pub D);
 const LOOK_ONLY: DeviceError = DeviceError::new("only looked at: nothing is written");
 
 impl<D: BlockDevice> BlockDevice for Look<D> {
+    /// As the device looked at: reads pass through, the mend is refused
+    /// as every write is.
+    const SHARED: bool = D::SHARED;
+    fn read_block_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.0.read_block_shared(number, buffer)
+    }
+    fn read_checked_block_shared(&self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+        self.0.read_checked_block_shared(number, buffer, check)
+    }
+    fn read_blocks_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        self.0.read_blocks_shared(first, buffer)
+    }
+    fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+        self.0.read_checked_blocks_shared(first, buffer, checks)
+    }
+    fn read_medium_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        self.0.read_medium_shared(number, buffer)
+    }
+    fn mend_shared(&self, _: u32, _: &Block) -> Result<(), DeviceError> {
+        Err(LOOK_ONLY)
+    }
     fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
         self.0.read_block(number, buffer)
     }

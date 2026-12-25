@@ -936,7 +936,10 @@ impl serve::Extra<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>> for Unlocked
 
     fn between(&mut self, store: &mut DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>) {
         let Some((hold, kept)) = self.hold.as_mut() else { return };
-        let sealed = store.device().device();
+        // (The cache's device behind its lock, J78: held for these two
+        // looks only.)
+        let device = store.device().device();
+        let sealed = &*device;
         let now = sealed.generation();
         if now > *kept && keep_key(*hold, sealed) {
             *kept = now;
