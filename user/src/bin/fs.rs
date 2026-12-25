@@ -362,6 +362,9 @@ fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option
             println!("[fs] the disk takes discards: units of {granularity} sectors, up to {max} a request");
         }
         store.set_discard(true);
+        // Told while no request comes (j115-commit-2): the serve loop's
+        // `discard_step`, not each commit's.
+        store.set_discard_later(true);
     }
     Ok(store)
 }
