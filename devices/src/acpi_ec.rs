@@ -57,12 +57,19 @@ pub trait Ports {
     /// writes a chipset's routing registers this way. None where it can't
     /// be reached (the default): power reaches only the functions it was
     /// given a configuration window on (abi::device::CONFIG_WINDOW), and
-    /// writes only inside each window.
+    /// writes only inside each window. power's are its windows
+    /// (aml::pci_config::Windows, k13-pci-1).
     fn pci_read(&mut self, _address: u64, _bits: u8) -> Option<u64> {
         None
     }
     fn pci_write(&mut self, _address: u64, _bits: u8, _value: u64) -> Option<()> {
         None
+    }
+    /// Whether `pci_write` would take it (aml's `Host::may_write`,
+    /// k13-pci-1): asked for every unit of a field before any is
+    /// written. False by default, as `pci_write` refuses.
+    fn pci_may_write(&mut self, _address: u64, _bits: u8) -> bool {
+        false
     }
 }
 
@@ -288,6 +295,11 @@ impl<P: Ports> aml::Host for Board<P> {
             (_, aml::space::PCI_CONFIG) => self.ports.pci_write(address, bits, value).ok_or(aml::Error::Host(space)),
             _ => Err(aml::Error::Host(space)),
         }
+    }
+    fn may_write(&mut self, space: u8, address: u64, bits: u8) -> bool {
+        // Only PCI_Config is refused ahead (k13-pci-1): the EC's regions
+        // are refused, if at all, in `write`, as before.
+        space != aml::space::PCI_CONFIG || self.ports.pci_may_write(address, bits)
     }
 }
 
@@ -578,6 +590,9 @@ mod tests {
             fn pci_write(&mut self, address: u64, bits: u8, value: u64) -> Option<()> {
                 (address >> 12 == 0x1F << 3).then(|| self.written.push((address, bits, value)))
             }
+            fn pci_may_write(&mut self, address: u64, _bits: u8) -> bool {
+                address >> 12 == 0x1F << 3
+            }
         }
         let lpc = 0x1F << 15 | 0x60;
         let mut board = Board { ec: None, ports: Config::default() };
@@ -590,5 +605,10 @@ mod tests {
         let mut plain = Board { ec: None, ports: Sim::new() };
         assert!(plain.read(aml::space::PCI_CONFIG, lpc, 8).is_err());
         assert!(plain.write(aml::space::PCI_CONFIG, lpc, 8, 1).is_err());
+        // k13-pci-1: asked ahead, the same answers - and the EC's space
+        // is never refused ahead.
+        assert!(board.may_write(aml::space::PCI_CONFIG, lpc, 8) && !board.may_write(aml::space::PCI_CONFIG, other, 8));
+        assert!(!plain.may_write(aml::space::PCI_CONFIG, lpc, 8));
+        assert!(plain.may_write(aml::space::EMBEDDED_CONTROL, 0, 8));
     }
 }

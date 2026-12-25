@@ -266,8 +266,82 @@ struct Firmware {
 
 /// Byte ports: the EC's two (ec-1, as `acpi_ec` drives them) and the GPE
 /// blocks (gpe-1, `acpi_gpe`) - enabled at start with the rest of the
-/// kernel's port handles.
-struct BytePorts;
+/// kernel's port handles. And PCI configuration space, through the
+/// windows init handed (k13-pci-1, K13): the firmware's PCI_Config
+/// regions - the interrupt links' PIRQ registers - read and written
+/// there, and nowhere else (aml::pci_config says what is refused, and
+/// why).
+struct BytePorts {
+    windows: aml::pci_config::Windows<KernelWindows>,
+    /// The functions whose refused reads were said: each once, as a
+    /// link's _STA is read at every device listing. Writes are said
+    /// every time (rare: `_SRS`, a handful a boot).
+    reads_refused_said: alloc::vec::Vec<u64>,
+}
+
+/// A configuration window's handle, used through the kernel: CONFIG_READ
+/// and CONFIG_WRITE (abi::device), whose range the kernel checks again.
+struct KernelWindows;
+
+impl aml::pci_config::Config for KernelWindows {
+    fn read(&mut self, window: u64, offset: u16, bytes: u8) -> Option<u32> {
+        taaj::device::config_read(window, u64::from(offset), u64::from(bytes)).ok().map(|v| v as u32)
+    }
+    fn write(&mut self, window: u64, offset: u16, bytes: u8, value: u32) -> Option<()> {
+        taaj::device::config_write(window, offset, bytes, value).ok()
+    }
+}
+
+/// power.service's `config.windows` (device-config-1): handle 6, after
+/// the five grants before it.
+const CONFIG_WINDOWS_HANDLE: u64 = 6;
+
+impl BytePorts {
+    /// The windows init sent before this start (device-config-1: one
+    /// message each, `config` + bus, device, function, first, last, with
+    /// the window's handle), read until the channel is empty. Each said;
+    /// one whose message is not a window's is closed and not used.
+    fn with_windows() -> BytePorts {
+        let mut windows = aml::pci_config::Windows::new(KernelWindows);
+        match taaj::startup_handle(CONFIG_WINDOWS_HANDLE) {
+            None => println!("[power] PCI_Config: no config.windows channel from init - the firmware's PCI_Config regions are refused"),
+            Some(channel) => {
+                let mut message = [0u8; abi::MESSAGE_MAX as usize];
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                while let Ok(Some(_)) = taaj::poll(&[channel]) {
+                    let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) else { break };
+                    let window = servicefile::config::decode(&message[..length]).filter(|_| count == 1);
+                    let taken = window.map(|(bus, device, function, first, last)| {
+                        let at = aml::pci_config::Function { bus, device, function };
+                        (at, first, last, windows.add(at, first, last, handles[0]))
+                    });
+                    match taken {
+                        Some((at, first, last, Ok(()))) => println!("[power] PCI_Config: a configuration window on {at}, {first:#x}-{last:#x}"),
+                        Some((at, first, last, Err(why))) => println!("[power] PCI_Config: the window on {at}, {first:#x}-{last:#x} not used: {why}"),
+                        None => println!("[power] PCI_Config: a message on config.windows that is no window ({length} bytes, {count} handles) - closed"),
+                    }
+                    if !matches!(taken, Some((.., Ok(())))) {
+                        for &handle in &handles[..count] {
+                            let _ = taaj::close(handle);
+                        }
+                    }
+                }
+                if windows.windows().is_empty() {
+                    println!("[power] PCI_Config: no configuration window from init (no Intel ISA bridge here) - the firmware's PCI_Config regions are refused");
+                }
+            }
+        }
+        BytePorts { windows, reads_refused_said: alloc::vec::Vec::new() }
+    }
+
+    /// What was served, for the log after the firmware's start.
+    fn say_served(&self, when: &str) {
+        if self.windows.windows().is_empty() {
+            return;
+        }
+        println!("[power] PCI_Config: {} reads and {} writes served through the configuration windows, {when}", self.windows.reads, self.windows.writes);
+    }
+}
 
 impl acpi_ec::Ports for BytePorts {
     fn inb(&mut self, port: u16) -> u8 {
@@ -285,12 +359,48 @@ impl acpi_ec::Ports for BytePorts {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = (port, value);
     }
+    fn pci_read(&mut self, address: u64, bits: u8) -> Option<u64> {
+        self.windows
+            .read(address, bits)
+            .inspect_err(|why| {
+                // Said once a function: what the firmware wanted to read
+                // that power cannot reach.
+                let function = address & !0xFFF;
+                if !self.reads_refused_said.contains(&function) && self.reads_refused_said.len() < 16 {
+                    self.reads_refused_said.push(function);
+                    println!("[power] PCI_Config: the firmware's read of {} refused: {}", aml::pci_config::describe(address, bits), why.says());
+                }
+            })
+            .ok()
+    }
+    fn pci_write(&mut self, address: u64, bits: u8, value: u64) -> Option<()> {
+        // Asked ahead (pci_may_write), so only the kernel's refusal is
+        // left to say here.
+        self.windows
+            .write(address, bits, value)
+            .inspect_err(|why| println!("[power] PCI_Config: the firmware's write of {value:#x} to {} refused: {}", aml::pci_config::describe(address, bits), why.says()))
+            .ok()
+    }
+    fn pci_may_write(&mut self, address: u64, bits: u8) -> bool {
+        match self.windows.write_refused(address, bits) {
+            None => true,
+            // Every refused write said: AML writes configuration space a
+            // handful of times a boot, and a write power would not let
+            // through (a BAR, a bridge's bus numbers, a function with no
+            // window) is worth finding in the log.
+            Some(why) => {
+                println!("[power] PCI_Config: the firmware's write to {} refused: {}", aml::pci_config::describe(address, bits), why.says());
+                false
+            }
+        }
+    }
 }
 
 /// The machine as the interpreter sees it: `EmbeddedControl` regions
-/// through the EC when there is one (ec-1); every other space refused,
-/// so a method that needs other hardware (the chipset's registers,
-/// SMBus) fails and says so.
+/// through the EC when there is one (ec-1), `PCI_Config` regions through
+/// the configuration windows init handed (k13-pci-1); every other space
+/// refused, so a method that needs other hardware (SMBus, the chipset's
+/// I/O ports) fails and says so.
 type Machine = acpi_ec::Board<BytePorts>;
 
 /// How often the thermal zones, batteries and adapters are read: every 2 s.
@@ -382,7 +492,7 @@ impl Firmware {
     /// The tables (the DSDT first) loaded; None if none loads.
     fn load(tables: &[&[u8]], ec_ports: Option<(u16, u16)>, blocks: alloc::vec::Vec<acpi_gpe::Block>) -> Option<Firmware> {
         let mut aml = aml::Interpreter::new();
-        let mut machine = Machine { ec: None, ports: BytePorts };
+        let mut machine = Machine { ec: None, ports: BytePorts::with_windows() };
         let mut loaded = 0;
         for (i, table) in tables.iter().enumerate() {
             match aml.load(table, &mut machine) {
@@ -399,6 +509,16 @@ impl Firmware {
         }
         if loaded == 0 {
             return None;
+        }
+        // k13-pci-1: the firmware told its PCI_Config regions now work
+        // where power has a window - before anything reads them (the
+        // links' _STA and _CRS, in the device lists and the routing).
+        let windows: alloc::vec::Vec<aml::pci_config::Function> = machine.ports.windows.windows().iter().map(|w| w.function).collect();
+        for (reg, result) in aml::pci_config::connect(&mut aml, &mut machine, &|f| windows.contains(&f)) {
+            match result {
+                Ok(()) => println!("[power] PCI_Config: {reg}(PCI_Config, 1) run"),
+                Err(error) => println!("[power] PCI_Config: {reg}(PCI_Config, 1) failed ({error:?})"),
+            }
         }
         let ec = ec_ports.and_then(|ports| Self::connect_ec(&mut aml, &mut machine, ports));
         let now = taaj::ticks();
@@ -478,6 +598,7 @@ impl Firmware {
         for problem in &problems {
             println!("[power] I2C-HID: {problem}");
         }
+        machine.ports.say_served("at the firmware's start");
         Some(Firmware {
             touchpads,
             aml,

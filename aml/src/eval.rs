@@ -120,6 +120,16 @@ pub trait Host {
     /// function << 12 | offset`, as in ECAM.
     fn read(&mut self, space: u8, address: u64, bits: u8) -> Result<u64, Error>;
     fn write(&mut self, space: u8, address: u64, bits: u8, value: u64) -> Result<(), Error>;
+    /// Whether a write of `bits` at `address` of `space` would be taken
+    /// (K13, k13-pci-1). Asked for every access unit of a field before
+    /// the first is written, so a field that spans units the host serves
+    /// and units it refuses - a PCI_Config field across two dwords, one
+    /// outside power's configuration window - is refused whole, not left
+    /// half written. True by default: a host that refuses nothing ahead
+    /// still refuses in `write`.
+    fn may_write(&mut self, _space: u8, _address: u64, _bits: u8) -> bool {
+        true
+    }
     /// `Sleep` and `Stall`: milliseconds and microseconds to wait.
     fn sleep(&mut self, _microseconds: u64) {}
 }
@@ -849,13 +859,37 @@ impl Interpreter {
         // (aml-fuzz-1: the addition overflowed): refused, not wrapped.
         let mut address = r.offset.checked_add(offset).ok_or(Error::Type("a field's address past its space"))?;
         if r.space == crate::space::PCI_CONFIG {
-            // The device's own configuration: its _ADR, the bus its root
-            // bridge's _BBN (0 if none).
-            let adr = self.find_up(&r.scope, "_ADR", host)?.unwrap_or(0);
-            let bus = self.find_up(&r.scope, "_BBN", host)?.unwrap_or(0);
-            address = (bus & 0xFF) << 20 | ((adr >> 16) & 0x1F) << 15 | (adr & 0x7) << 12 | (address & 0xFFF);
+            address |= self.pci_function_of(&r.scope, host)?;
+            // The offset within the function's 4 KiB: a region or field
+            // past it is not this function's (k13-pci-1: masking it,
+            // as before, wrapped onto the function's own header).
+            if r.offset.checked_add(offset).is_none_or(|end| end > 0xFFF) {
+                return Err(Error::Type("a PCI_Config field past its function's configuration space").into());
+            }
         }
         Ok((r.space, address))
+    }
+
+    fn pci_function_of(&mut self, scope: &str, host: &mut dyn Host) -> Run<u64> {
+        // The device's own configuration: its _ADR, the bus its root
+        // bridge's _BBN (0 if none).
+        let adr = self.find_up(scope, "_ADR", host)?.unwrap_or(0);
+        let bus = self.find_up(scope, "_BBN", host)?.unwrap_or(0);
+        Ok((bus & 0xFF) << 20 | ((adr >> 16) & 0x1F) << 15 | (adr & 0x7) << 12)
+    }
+
+    /// The PCI function a PCI_Config region declared in `scope` is the
+    /// configuration of (K13, k13-pci-1): `bus << 20 | device << 15 |
+    /// function << 12`, as region accesses give it to the host - the
+    /// nearest `_ADR` above, on the bus of the nearest `_BBN`.
+    pub fn pci_function(&mut self, scope: &str, host: &mut dyn Host) -> Result<u64, Error> {
+        self.budget = EVALUATE_BUDGET;
+        self.calls = 0;
+        self.nesting = 0;
+        self.pci_function_of(scope, host).map_err(|stop| match stop {
+            Stop::Error(error) => error,
+            _ => Error::Type("Break or Continue outside a loop"),
+        })
     }
 
     /// `name` in `scope` or the nearest scope above that has one, as an
@@ -955,6 +989,24 @@ impl Interpreter {
     fn write_field(&mut self, field: &Field, value: &[u8], host: &mut dyn Host) -> Run<()> {
         let width = Self::access_bits(field);
         let Some((first, last)) = Self::units(field, width)? else { return Ok(()) };
+        // Every unit asked about before any is written (k13-pci-1): a
+        // field whose second dword the host would refuse is refused
+        // whole, with its first dword untouched. A field reached through
+        // an index or data field is asked about unit by unit, as those
+        // fields are written.
+        let region = match &field.kind {
+            FieldKind::Region(region) | FieldKind::Bank { region, .. } => Some(region.clone()),
+            FieldKind::Index { .. } => None,
+        };
+        if let Some(region) = region {
+            for unit in first..=last {
+                self.budget = self.budget.checked_sub(1).ok_or(Error::Budget)?;
+                let (space, address) = self.region_address(&region, unit * width / 8, host)?;
+                if !host.may_write(space, address, width as u8) {
+                    return Err(Error::Host(space).into());
+                }
+            }
+        }
         for unit in first..=last {
             self.budget = self.budget.checked_sub(1).ok_or(Error::Budget)?;
             let whole = field.bit <= unit * width && field.bit + field.bits >= (unit + 1) * width;

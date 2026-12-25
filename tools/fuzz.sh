@@ -152,6 +152,14 @@ WAV
             cp "$t" "$2/$(basename "$t" .aml)"
         done
         ;;
+    aml_pci)
+        # k13-pci-1: QEMU's q35 DSDT (its links on the LPC bridge's PIRQ
+        # registers) and a PIIX-shaped one, and the fake-ssdt tables.
+        cp "$ROOT/aml/testdata/q35-dsdt.aml" "$2/q35-dsdt"
+        for t in "$ROOT"/devices/testdata/*.aml; do
+            cp "$t" "$2/$(basename "$t" .aml)"
+        done
+        ;;
     acpi_battery)
         # battery-trip-1: fake-ssdt's batteries - one that notifies at
         # its trip (devices/testdata), one discharging, one charging.
