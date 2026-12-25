@@ -776,3 +776,20 @@ fn without_msix_an_interrupt_seen_changes_no_mask() {
     let _ = card.interrupt_seen();
     assert_eq!(sim.0.borrow().register(reg::IMS), 0x4, "MSI and the 82540's path unchanged");
 }
+
+#[test]
+fn a_card_quiesced_takes_no_frame_and_raises_nothing() {
+    // K83 (m7-power-1): before D3hot - no interrupt left on, receiving
+    // and sending off, the other bits of both kept.
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.enable_interrupts();
+    assert_ne!(sim.0.borrow().register(reg::IMS), 0);
+    let (rctl, tctl) = (sim.0.borrow().register(reg::RCTL), sim.0.borrow().register(reg::TCTL));
+    assert!(rctl & reg::RCTL_EN != 0 && tctl & reg::TCTL_EN != 0);
+    card.quiesce();
+    let s = sim.0.borrow();
+    assert_eq!(s.register(reg::IMS), 0, "every interrupt masked");
+    assert_eq!(s.register(reg::RCTL), rctl & !reg::RCTL_EN, "receiving off, the rest kept");
+    assert_eq!(s.register(reg::TCTL), tctl & !reg::TCTL_EN, "sending off, the rest kept");
+}

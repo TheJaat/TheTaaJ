@@ -22,6 +22,8 @@ pub const OP_EVENT: u8 = 9;
 pub const OP_HOLD: u8 = 10;
 pub const OP_READY: u8 = 11;
 pub const OP_I2C_HID: u8 = 14;
+pub const OP_THERMAL: u8 = 15;
+pub const OP_SAVINGS: u8 = 16;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -626,6 +628,108 @@ impl<'a> I2cDevices<'a> {
     }
 }
 
+/// From a program on "power.watch" (sysinfo-thermal-1, K243), passed on by init as I2cHid is: what the firmware's ACPI thermal zones say, for `sysinfo`. power runs each zone's _TMP, _CRT, _HOT and _PSV when asked - not polled for this. Answered on `answer` with ThermalZones, and the channel closed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thermal;
+
+impl Thermal {
+    pub const OP: u8 = 15;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Thermal)
+    }
+}
+
+/// Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most acpi_thermal::ZONES_TOLD_MAX), then each zone's path (a length byte, then its bytes) and four u32s, little-endian: its temperature (_TMP), critical (_CRT), hot (_HOT) and passive (_PSV) trips, in tenths of a kelvin as ACPI gives them, 0xFFFFFFFF where the firmware gives none or it could not be read. A count of 0 where there are none, or no ACPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalZones<'a> {
+    pub zones: &'a [u8],
+}
+
+impl<'a> ThermalZones<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_bytes(out, &mut at, self.zones)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let zones = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ThermalZones { zones })
+    }
+}
+
+/// From a program on "power.watch" (m7-power-1, K247), passed on by init as Thermal is: what each power item saves, for `energy`. power works it out when asked, from the kernel's idle-state counters and the firmware's _CST and _TSS powers (devices::savings). Answered on `answer` with SavingsLines, and the channel closed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Savings;
+
+impl Savings {
+    pub const OP: u8 = 16;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Savings)
+    }
+}
+
+/// Savings's answer: lines of text, each ended by a newline - an item each (the idle states, throttling, the speed cap, what is drawn), with a number only where a measured time and a firmware power stand behind it; empty where power has no firmware (no ACPI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavingsLines<'a> {
+    pub lines: &'a [u8],
+}
+
+impl<'a> SavingsLines<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_bytes(out, &mut at, self.lines)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let lines = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(SavingsLines { lines })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -644,6 +748,8 @@ pub enum Request<'a> {
     Hold(Hold<'a>),
     Ready(Ready),
     I2cHid(I2cHid),
+    Thermal(Thermal),
+    Savings(Savings),
 }
 
 impl<'a> Request<'a> {
@@ -665,6 +771,8 @@ impl<'a> Request<'a> {
             Hold::OP => Hold::decode(message).map(Request::Hold),
             Ready::OP => Ready::decode(message).map(Request::Ready),
             I2cHid::OP => I2cHid::decode(message).map(Request::I2cHid),
+            Thermal::OP => Thermal::decode(message).map(Request::Thermal),
+            Savings::OP => Savings::decode(message).map(Request::Savings),
             _ => None,
         }
     }
@@ -764,5 +872,21 @@ mod written_tests {
         let sent = I2cDevices { devices: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(I2cDevices::decode(&out[..n]), Some(sent));
+        let sent = Thermal;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Thermal::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Thermal(sent)));
+        assert_eq!(Thermal::decode(&out[..n + 1]), None);
+        let sent = ThermalZones { zones: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ThermalZones::decode(&out[..n]), Some(sent));
+        let sent = Savings;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Savings::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Savings(sent)));
+        assert_eq!(Savings::decode(&out[..n + 1]), None);
+        let sent = SavingsLines { lines: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(SavingsLines::decode(&out[..n]), Some(sent));
     }
 }
