@@ -5158,6 +5158,13 @@ static void pipes_nonblocking(void)
     int full_errno = errno;
     check(put == -1 && full_errno == EAGAIN && fills >= 1 && fills < 1000,
           "writes into an O_NONBLOCK pipe until it is full: then EAGAIN, not a wait");
+    /* What is left of its 64 KiB, less than PIPE_BUF, takes smaller
+     * writes (pipe-capacity-1: a pipe's room is in bytes); then even one
+     * byte is EAGAIN. */
+    int tail = 0;
+    while (tail < piece && write(ends[1], bytes, 1) == 1)
+        tail++;
+    check(fills * piece + tail == 65536, "the full pipe holds 64 KiB, as Linux's");
     errno = 0;
     check(write(ends[1], bytes, 1) == -1 && errno == EAGAIN, "a full pipe: even one byte is EAGAIN");
     struct pollfd out = {ends[1], POLLOUT, 0};
@@ -5185,20 +5192,18 @@ static void pipes_nonblocking(void)
     check(woke && waited_ms < 4000 && (intptr_t)drained == piece,
           "poll for POLLOUT on a full pipe: woken when another thread reads, not at its timeout");
 
-    /* What is left read back - the fills, less the one read, plus the
-     * partial write's, less the drainer's - then EAGAIN; the writer
-     * gone, the end. (FIONBIO above made the read end wait again.) */
+    /* What is left read back - the fills and the tail, less the one
+     * read, plus the partial write's, less the drainer's - then EAGAIN;
+     * the writer gone, the end. (FIONBIO above made the read end wait
+     * again.) */
     fcntl(ends[0], F_SETFL, O_NONBLOCK);
-    int drained_all = 1;
-    for (int i = 0; i < fills - 1; i++) {
-        ssize_t got = read(ends[0], back, (size_t)piece);
-        if (got <= 0)
-            drained_all = 0;
-        if (got <= 0)
-            break;
-    }
-    errno = 0;
-    check(drained_all && read(ends[0], &one, 1) == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    long left = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, (size_t)piece)) > 0)
+        left += got;
+    check(left == fills * piece + tail - piece && got == -1 && errno == EAGAIN, "everything written read back, then EAGAIN");
+    if (left != fills * piece + tail - piece)
+        printf("clib: %ld bytes left in the pipe, not %ld\n", left, fills * piece + tail - piece);
     close(ends[1]);
     check(read(ends[0], &one, 1) == 0, "the write end closed: an O_NONBLOCK read says the end (0), not EAGAIN");
     close(ends[0]);
@@ -5217,6 +5222,143 @@ static void pipes_nonblocking(void)
     close(ends[1]);
     errno = 0;
     check(pipe2(ends, 0x40000000) == -1 && errno == EINVAL, "pipe2 with a flag it does not know: EINVAL");
+    alarm(0);
+}
+
+/* pipe-capacity-1: a pipe holds 64 KiB, as Linux's does, however small
+ * the writes (it held 32 messages: 32 writes of a byte filled it, and
+ * CPython's test_io.test_reentrant_write_* waited); and two writers'
+ * writes of up to PIPE_BUF bytes never mix. */
+static int capacity_alarms;
+static int capacity_ends[2];
+static size_t capacity_piece;
+
+static void capacity_alarm(int signal)
+{
+    (void)signal;
+    capacity_alarms++;
+}
+
+/* Writes 'A'+n runs of capacity_piece bytes, `rounds` times. */
+static void *capacity_writer(void *letter)
+{
+    static char runs[2][65536];
+    int n = (int)(intptr_t)letter;
+    memset(runs[n], 'A' + n, capacity_piece);
+    for (int i = 0; i < 40; i++)
+        if (write(capacity_ends[1], runs[n], capacity_piece) != (ssize_t)capacity_piece)
+            return (void *)1;
+    return NULL;
+}
+
+/* Two threads write runs of `piece` bytes into one pipe while this one
+ * reads: every run read back whole, one writer's. */
+static int capacity_two_writers(size_t piece)
+{
+    static char got[2 * 40 * 16384];
+    capacity_piece = piece;
+    if (pipe(capacity_ends) != 0)
+        return 0;
+    pthread_t writers[2];
+    pthread_create(&writers[0], NULL, capacity_writer, (void *)(intptr_t)0);
+    pthread_create(&writers[1], NULL, capacity_writer, (void *)(intptr_t)1);
+    size_t total = 2 * 40 * piece, have = 0;
+    while (have < total) {
+        /* Odd sizes: a run may come in pieces, but never mixed. */
+        ssize_t n = read(capacity_ends[0], got + have, have % 3 ? 777 : total - have);
+        if (n <= 0)
+            break;
+        have += (size_t)n;
+    }
+    void *a = NULL, *b = NULL;
+    pthread_join(writers[0], &a);
+    pthread_join(writers[1], &b);
+    close(capacity_ends[0]);
+    close(capacity_ends[1]);
+    int whole = have == total && a == NULL && b == NULL;
+    int runs[2] = {0, 0};
+    for (size_t at = 0; whole && at < total; at += piece) {
+        char first = got[at];
+        if (first != 'A' && first != 'B')
+            whole = 0;
+        for (size_t i = 1; whole && i < piece; i++)
+            if (got[at + i] != first)
+                whole = 0;
+        if (whole)
+            runs[first - 'A']++;
+    }
+    if (!whole || runs[0] != 40 || runs[1] != 40)
+        printf("clib: two writers of %zu bytes: %zu of %zu read, runs %d and %d\n", piece, have, total, runs[0], runs[1]);
+    return whole && runs[0] == 40 && runs[1] == 40;
+}
+
+static void pipe_capacity(void)
+{
+    static char back[65536];
+    alarm(60); /* a write that waits after all ends clib, saying so */
+    int ends[2];
+
+    /* 65536 writes of a byte, none waiting; the next one would. */
+    check(pipe2(ends, O_NONBLOCK) == 0, "a pipe for the capacity checks");
+    int written = 0;
+    for (int i = 0; i < 65536; i++) {
+        char byte = (char)i;
+        if (write(ends[1], &byte, 1) != 1)
+            break;
+        written++;
+    }
+    check(written == 65536, "a pipe holds 65536 bytes written one at a time (Linux's 64 KiB)");
+    if (written != 65536)
+        printf("clib: %d one-byte writes went into a pipe\n", written);
+    errno = 0;
+    char one = 'x';
+    check(write(ends[1], &one, 1) == -1 && errno == EAGAIN, "the 65537th byte: EAGAIN with O_NONBLOCK");
+    struct pollfd out = {ends[1], POLLOUT, 0};
+    check(poll(&out, 1, 0) == 0, "poll: the full pipe is not writable");
+    int in_order = 1, read_back = 0;
+    ssize_t got;
+    while ((got = read(ends[0], back, sizeof back)) > 0) {
+        for (ssize_t i = 0; i < got; i++)
+            if (back[i] != (char)(read_back + i))
+                in_order = 0;
+        read_back += (int)got;
+    }
+    check(read_back == 65536 && in_order && got == -1 && errno == EAGAIN, "all 65536 read back, in order, then EAGAIN");
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: the emptied pipe is writable");
+    close(ends[0]);
+    close(ends[1]);
+
+    /* The same on a blocking pipe: 65536 writes of a byte, none waits;
+     * the 65537th waits - until a handler without SA_RESTART ends it. */
+    check(pipe(ends) == 0, "a blocking pipe");
+    written = 0;
+    for (int i = 0; i < 65536; i++)
+        if (write(ends[1], "b", 1) == 1)
+            written++;
+    check(written == 65536, "65536 blocking writes of a byte: none waits");
+    struct sigaction action, old;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = capacity_alarm;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, &old);
+    capacity_alarms = 0;
+    alarm(1);
+    errno = 0;
+    ssize_t late = write(ends[1], "c", 1);
+    int late_errno = errno;
+    alarm(0);
+    sigaction(SIGALRM, &old, NULL);
+    check(late == -1 && late_errno == EINTR && capacity_alarms == 1, "the 65537th waits (a handler without SA_RESTART ends it: EINTR)");
+    check(read(ends[0], back, sizeof back) > 0 && write(ends[1], "c", 1) == 1, "a read makes room again");
+    long pipe_buf = fpathconf(ends[1], _PC_PIPE_BUF);
+    close(ends[0]);
+    close(ends[1]);
+
+    /* PIPE_BUF's rule: writes of up to PIPE_BUF bytes from two writers
+     * are never mixed - small ones (joined in the kernel) and PIPE_BUF's. */
+    check(capacity_two_writers(100), "two writers of 100 bytes at a time: every run whole");
+    check(capacity_two_writers(4096), "two writers of 4096 bytes at a time: every run whole");
+    check(pipe_buf > 0 && pipe_buf <= 16384 && capacity_two_writers((size_t)pipe_buf), "two writers of PIPE_BUF bytes at a time: every run whole");
     alarm(0);
 }
 
@@ -6672,6 +6814,7 @@ int main(int argc, char **argv)
     locks();
     thread_masks();
     pipes_nonblocking();
+    pipe_capacity();
     sigwait_checks();
     named_semaphores();
     named_semaphores_between();
