@@ -7,10 +7,18 @@
 
 taaj::program!(main);
 
+/// Where the kernel's code is: the 64-bit kernels' image, or on 32 bits
+/// (K175) the image in the kernel's half of the 2/2 split, at 1 MiB of
+/// physical memory.
+#[cfg(target_pointer_width = "64")]
+const KERNEL_CODE: usize = 0xFFFF_FFFF_8010_0000;
+#[cfg(target_pointer_width = "32")]
+const KERNEL_CODE: usize = 0x8010_0000;
+
 fn main() -> i64 {
-    taaj::println!("[peek] reading the kernel's code at 0xffffffff80100000...");
+    taaj::println!("[peek] reading the kernel's code at {KERNEL_CODE:#x}...");
     // SAFETY: none - this is meant to fault.
-    let value = unsafe { (0xFFFF_FFFF_8010_0000 as *const u64).read_volatile() };
+    let value = unsafe { (KERNEL_CODE as *const u64).read_volatile() };
     taaj::println!("[peek] FAILED: read {value:#x}");
     0
 }

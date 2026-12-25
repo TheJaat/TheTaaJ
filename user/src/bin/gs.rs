@@ -11,14 +11,27 @@
 //! mapped, so the read must fault at exactly the offset asked for -
 //! 0x5a5, a number chosen to be found in the log - and not somewhere
 //! in the kernel's half.
+//!
+//! On i686 (K175) there is nothing of this to test: there is no
+//! `swapgs`, GS is the program's own segment - its thread pointer - and
+//! the kernel does not reach its per-CPU data through it. The program
+//! says so and ends.
 
 #![no_std]
 #![no_main]
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 
 taaj::program!(main);
 
+#[cfg(target_arch = "x86")]
+fn main() -> i64 {
+    taaj::println!("[gs] i686: no swapgs - GS is this thread's own segment, not the kernel's; nothing to test");
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() -> i64 {
     taaj::println!("[gs] system calls, timer interrupts, then a read through GS...");
     // Timer interrupts arriving in ring 3, and a system call a round.

@@ -153,7 +153,11 @@ char *fgets(char *to, int size, FILE *stream);
  * 2008): the bytes read, or -1 at the end or on an error. */
 #ifndef __TAAJ_SSIZE_T
 #define __TAAJ_SSIZE_T
+#if __SIZEOF_LONG__ == 4
+typedef int ssize_t; /* as sys/types.h */
+#else
 typedef long ssize_t;
+#endif
 #endif
 ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream);
 ssize_t getline(char **line, size_t *size, FILE *stream);
@@ -171,10 +175,16 @@ size_t fwrite(const void *from, size_t size, size_t count, FILE *stream);
 #define SEEK_END 2
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
-/* The same with an off_t (POSIX), which is a long here: files of any
- * size fit either way. */
+/* The same with an off_t (POSIX): a long on the 64-bit machines, where
+ * files of any size fit either way; long long on i686 (K175), where
+ * stdio still keeps its place in a long (an offset beyond is EOVERFLOW). */
+#if __SIZEOF_LONG__ == 4
+int fseeko(FILE *stream, long long offset, int whence);
+long long ftello(FILE *stream);
+#else
 int fseeko(FILE *stream, long offset, int whence);
 long ftello(FILE *stream);
+#endif
 void rewind(FILE *stream);
 
 /* Whether a read has met the end; whether anything has failed. Both
