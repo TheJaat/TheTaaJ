@@ -153,7 +153,7 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
-.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 i686-test user-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test
+.PHONY: mkiso esptool rustc-remap check-i686 kernel-i686 run-i686 user-i686 ctls-i686 cprogs-i686 i686-disk i686-test user-armv7 kernel-armv7 run-armv7 armv7-test user-riscv32 kernel-riscv32 run-riscv32 riscv32-test
 mkiso:
 	cd tools/mkiso && cargo build --release -q
 
@@ -3750,24 +3750,60 @@ else
 	@echo "Clang or lld not found: ctls cannot be built for i686 (sudo apt install clang lld)"; exit 1
 endif
 
+# The C programs for i686 (k175-7), for the i686 disk: every one of
+# C_PROGRAMS, compiled by check-i686 already (build/i686-check/c/
+# programs), linked here against its libc.a with user.ld, as ctls is.
+# Into build/c-i686, beside ctls.
+cprogs-i686: check-i686
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(C_I686_BIN)
+	@for program in $(C_PROGRAMS); do \
+	    ld.lld $(TAAJ_I686_LDFLAGS) $(I686_CHECK_DIR)/c/programs/$$program.o $(I686_CHECK_DIR)/c/libc.a -o $(C_I686_BIN)/$$program || exit 1; \
+	done
+	@echo "cprogs-i686: $(words $(C_PROGRAMS)) C programs linked for i686 in $(C_I686_BIN)"
+else
+	@echo "Clang or lld not found: the C programs cannot be built for i686 (sudo apt install clang lld)"; exit 1
+endif
+
+# The i686 disk (k175-7): the test disk made for the 32-bit PC, as
+# RISC-V's (make-test-disk-from) - every program a signed package,
+# built for i686, the host's files (welcome, long, docs) - without the
+# apps (no screen driver on i686 yet). Made afresh each time; booted by
+# i686-test's disk boot on a virtio disk (PCI, k175-7).
+I686_USER_BIN = user/target/$(USER_I686_TARGET)/release
+I686_DISK     = $(BUILD_DIR)/i686/taaj-disk.img
+i686-disk: user-i686 cprogs-i686 tfstool-rs
+	@mkdir -p $(BUILD_DIR)/i686
+	$(call make-test-disk-from,$(I686_DISK),$(I686_USER_BIN),$(C_I686_BIN),$(RUN_DISK_BLOCKS))
+	@echo "i686-disk: $(I686_DISK)"
+
 kernel-i686: user-i686 ctls-i686
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
 	    -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec --target $(abspath targets/$(KERNEL_I686_TARGET).json)
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL_I686_ELF)
 	python3 $(KERNEL64_DIR)/scripts/i686-elf-check.py $(KERNEL_I686_ELF)
 
-run-i686: kernel-i686
-	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF)
+# k175-7: with the i686 disk (on a virtio disk) and a network card.
+run-i686: kernel-i686 i686-disk
+	qemu-system-i386 -m 1G -display none -serial stdio -no-reboot -kernel $(KERNEL_I686_ELF) \
+	    -drive file=$(I686_DISK),if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 \
+	    -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 
 # The i686 kernel's boots (k175-5b-2), as riscv64-test's: one CPU with
 # `noinit` - the kernel's checks and the programs' (user mode, ctls,
 # IPC, files, kill), then switched off - and one to init and the shell,
 # COM1 the terminal, a command typed at the prompt and answered.
+# k175-7: a third boot with the i686 disk on a virtio disk and a virtio
+# network card (PCI): ls, cat and a program from the disk, an address
+# from DHCP, and `poweroff`, through the power service's ACPI.
+# k175-8: two memory boots, -m 3G and -m 8G (`noinit hmem`, with KVM
+# where /dev/kvm opens): all the RAM counted, high memory reached through
+# temporary mappings, hmemcheck programs filling more than the direct map.
 # scripts/i686-test.sh says what each must print.
 HAVE_I686 := $(shell command -v qemu-system-i386 >/dev/null && echo yes)
-i686-test: kernel-i686
+i686-test: kernel-i686 i686-disk
 ifeq ($(HAVE_I686),yes)
-	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686
+	$(KERNEL64_DIR)/scripts/i686-test.sh $(KERNEL_I686_ELF) $(BUILD_DIR)/i686 $(I686_DISK)
 else
 	@echo "qemu-system-i386 not found: the i686 kernel was built, its boots are not run (sudo apt install qemu-system-x86)"
 endif
