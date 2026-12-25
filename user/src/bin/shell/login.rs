@@ -38,10 +38,10 @@ const UNLOCK_WAIT_MOST_MS: u64 = 60_000;
 /// is a refusal, and the session is not started.
 const SESSION_PATIENCE_TICKS: u64 = 10 * abi::TICKS_PER_SECOND;
 
-/// A user's session's own door and chooser (K279, chooser-session-2):
-/// the door's sending end, to be the session's `windows`; the hold, whose
-/// closing tells the display the session ended; and the session's
-/// chooser process.
+/// A session's own door and chooser (K279, chooser-session-2; an
+/// administrator's too since k279-chooser-1): the door's sending end, to
+/// be the session's `windows`; the hold, whose closing tells the display
+/// the session ended; and the session's chooser process.
 struct SessionDoor {
     door: Handle,
     hold: Handle,
@@ -498,26 +498,36 @@ impl Shell {
                 return;
             }
         }
-        // A user's session's own door and file chooser (K279,
-        // chooser-session-2): its windows' choices go to a chooser that
-        // holds only its view, never the machine's. An administrator's
-        // session keeps the machine's door and chooser - it has every
-        // name and the whole disk already. Not registered by the
-        // display, the session is not started (fail closed).
-        let door = if user.admin {
-            None
-        } else {
-            match self.session_door(user) {
-                Ok(door) => door,
-                Err(why) => {
-                    println!("[login] user {}'s session: {why}", user.number);
-                    if let Some(ring) = ring {
-                        let _ = taaj::close(ring);
-                    }
-                    say!(self, "login: the session could not be made: {why}\n");
-                    let _ = self.mark_session(None);
-                    return;
+        // A session's own door and file chooser (K279,
+        // chooser-session-2): its windows' choices go to a chooser of its
+        // own, never the machine's. A user's holds only their view; not
+        // registered by the display, a user's session is not started
+        // (fail closed).
+        //
+        // An administrator's too, since k279-chooser-1 (chooser-admin-1's
+        // option (a)): its chooser holds the whole disk - what the
+        // session has already - and starts in their home, so two
+        // administrators at once each choose from their own home and
+        // their own folder last used, and their open choices end with
+        // their session. Not registered (the display full, or gone), an
+        // administrator's session is still started, on the machine's
+        // door and chooser as before: that grants nothing they do not
+        // hold, and an administrator kept out by a full display could
+        // not mend the machine.
+        let mut door = match self.session_door(user) {
+            Ok(door) => door,
+            Err(why) if user.admin => {
+                println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                None
+            }
+            Err(why) => {
+                println!("[login] user {}'s session: {why}", user.number);
+                if let Some(ring) = ring {
+                    let _ = taaj::close(ring);
                 }
+                say!(self, "login: the session could not be made: {why}\n");
+                let _ = self.mark_session(None);
+                return;
             }
         };
         let end_door = |door: Option<SessionDoor>| {
@@ -532,7 +542,23 @@ impl Shell {
             if let Some(ring) = ring {
                 let _ = taaj::close(ring);
             }
-            Grant::Shell
+            // Every name, as an extra terminal's shell - with its own
+            // door as `windows` when it has one (k279-chooser-1).
+            match door.as_ref().map(|d| self.admin_names(user, d.door)) {
+                None => Grant::Shell,
+                Some(Ok(names)) => {
+                    self.given.set(Some(names));
+                    Grant::Given
+                }
+                // Not made: the session ended at the display, and the
+                // administrator goes on with the machine's door and
+                // chooser, as when it is not registered (above).
+                Some(Err(why)) => {
+                    println!("[login] user {}'s session: {why}; it keeps the machine's door and file chooser", user.number);
+                    end_door(door.take());
+                    Grant::Shell
+                }
+            }
         } else {
             match self.user_names(user, ring, door.as_ref().map(|d| d.door)) {
                 Ok(names) => {
@@ -588,7 +614,6 @@ impl Shell {
         self.terminals.borrow_mut().push(process);
         let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let mut door = door;
         // The session's chooser is watched too (k279-restart-1): ended
         // while the session lives - it crashed - it is started again.
         let mut restarts = gui::choosers::ChooserRestarts::new(abi::TICKS_PER_SECOND);
@@ -633,13 +658,13 @@ impl Shell {
         self.screen_only(b"\x1b[2J\x1b[H");
     }
 
-    /// A user's session's own door and file chooser (K279,
+    /// A session's own door and file chooser (K279,
     /// chooser-session-2), registered with the display: the door (a
     /// channel whose receiving end the display waits on, and whose sending
     /// end is the session's `windows`), the chooser's requests (its
     /// receiving end the chooser's standard input, its sending end the
     /// display's), and the hold. The chooser is started through init as a
-    /// program, with the user's view of the disk as its only name. Then
+    /// program, with its session's `files` as its only name. Then
     /// SESSION goes on the display's session door (`windows.sessions`), and the answer
     /// is waited for on the hold - at most SESSION_PATIENCE_TICKS: the
     /// hold closed, a refusal or no answer refuse the session. None on a
@@ -714,9 +739,10 @@ impl Shell {
         }
     }
 
-    /// A user's session's file chooser started (K279): its only name the
-    /// user's view of the disk (their home writable, the system
-    /// read-only, no other home) - what their shell has - and its
+    /// A session's file chooser started (K279): its only name `files` -
+    /// for a user, their view of the disk (their home writable, the
+    /// system read-only, no other home); for an administrator, the whole
+    /// disk (k279-chooser-1) - what their shell has - and its
     /// requests' receiving end, `requests`, as its standard input. Taken
     /// whatever happens. Used at the session's start (`session_door`) and
     /// to start it again after a crash (`chooser_again`, k279-restart-1),
@@ -727,13 +753,21 @@ impl Shell {
             let _ = taaj::close(requests);
             return Err("no file service");
         };
-        let home = alloc::format!("/{}", user.home());
-        let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
-            let _ = taaj::close(requests);
-            return Err("the view of the disk could not be opened for the file chooser");
+        // An administrator's (k279-chooser-1): this shell's own `files`,
+        // the whole disk - exactly what their session is given under that
+        // name, nothing more. A user's: their view.
+        let given = if user.admin {
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[], &[("files", "files")])
+        } else {
+            let home = alloc::format!("/{}", user.home());
+            let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
+                let _ = taaj::close(requests);
+                return Err("the view of the disk could not be opened for the file chooser");
+            };
+            // Give takes the handle whatever it answers.
+            self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[])
         };
-        // Give takes the handle whatever it answers.
-        let Ok(names) = self.services.give(&alloc::format!("chooser-{}", user.number), &[("files", view)], &[]) else {
+        let Ok(names) = given else {
             let _ = taaj::close(requests);
             return Err("the registry did not make the file chooser's names");
         };
@@ -964,6 +998,20 @@ impl Shell {
         let home = user.home();
         let who = taaj::session::Who { number: user.number, home: &home };
         taaj::session::names(files, &self.services, who, extra, &wanted, &alloc::format!("session-{}", user.number), "login")
+    }
+
+    /// An administrator's session's names (k279-chooser-1): every name
+    /// an extra terminal's shell is given (`Shell::shell_names`: all but
+    /// the keys, the screen, files.unlock and the session door), with
+    /// the session's own door as `windows` in place of the machine's -
+    /// so its programs' windows are the session's, and their choices go
+    /// to its own chooser. The registry's Give, as a user's are; it takes
+    /// the copy of the door whatever it answers.
+    fn admin_names(&self, user: &User, door: Handle) -> Result<Handle, &'static str> {
+        let copy = taaj::duplicate(door, taaj::rights::SEND | taaj::rights::DUPLICATE | taaj::rights::TRANSFER).map_err(|_| "the session's door could not be copied")?;
+        let listed = self.shell_names();
+        let names: Vec<(&str, &str)> = listed.iter().map(String::as_str).filter(|&name| name != "windows").map(|name| (name, name)).collect();
+        self.services.give(&alloc::format!("session-{}", user.number), &[("windows", copy)], &names).map_err(|_| "the registry did not make its names")
     }
 
     /// `useradd [--admin] NAME`, `userdel NAME`, `passwd NAME`, `users`:

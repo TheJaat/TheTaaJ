@@ -3172,6 +3172,22 @@ impl Shell {
     }
 
     /// The names this shell has, if it is a user's session; None if not.
+    /// The names a shell of an extra terminal - and an administrator's
+    /// session (K279, k279-chooser-1: there with its own door as
+    /// `windows`) - is given: every name this shell has but its keys and
+    /// its screen, whose own come as its standard input and output
+    /// (K?-more-terminals).
+    fn shell_names(&self) -> Vec<String> {
+        let mut listed = self.services.list().unwrap_or_default();
+        // Nor files.unlock (K109): the log-in's alone - an administrator's
+        // session keeps users' slots (files.slots), but never unlocks.
+        // Nor windows.sessions (K279, k279-door-1): the display's session
+        // door is the log-in's alone too - registering sessions is not an
+        // administrator's program's business.
+        listed.retain(|name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions");
+        listed
+    }
+
     fn session_has(&self) -> core::cell::Ref<'_, Option<Vec<String>>> {
         if self.session.borrow().is_none() {
             let names = self.services.list().unwrap_or_default();
@@ -3287,18 +3303,8 @@ impl Shell {
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
-        let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
-        // Nor files.unlock (K109): the log-in's alone - an administrator's
-        // session keeps users' slots (files.slots), but never unlocks.
-        // Nor windows.sessions (K279, k279-door-1): the display's session
-        // door is the log-in's alone too - registering sessions is not an
-        // administrator's program's business.
-        let shell_names: Vec<(&str, &str)> = listed
-            .iter()
-            .map(String::as_str)
-            .filter(|&name| name != "keys" && name != "display" && name != "files.unlock" && name != "windows.sessions")
-            .map(|name| (name, name))
-            .collect();
+        let listed = if matches!(grant, Grant::Shell) { self.shell_names() } else { Vec::new() };
+        let shell_names: Vec<(&str, &str)> = listed.iter().map(|name| (name.as_str(), name.as_str())).collect();
         let names: &[(&str, &str)] = match grant {
             Grant::Terminal => &[("windows", "windows")],
             Grant::Shell => &shell_names,
