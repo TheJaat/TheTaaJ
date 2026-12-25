@@ -635,7 +635,7 @@ fn the_link_dropped_is_joined_again_with_backoff_then_another_network_kept() {
     // Gone for good: SAME_TRIES of it, then a scan, and the other network
     // kept that is heard - the WPA3 one.
     radio.silence(0, u64::MAX);
-    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other.clone()], 40_000);
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, core::slice::from_ref(&other), 40_000);
     assert_eq!(events.iter().filter(|event| matches!(event, Event::Joining(ssid) if ssid == SSID)).count(), crate::rejoin::SAME_TRIES as usize, "{events:?}");
     assert!(events.contains(&Event::Scanning));
     assert_eq!(events.last(), Some(&Event::Joined(b"TheTaaJ-sim3".to_vec())), "{events:?}");
@@ -644,7 +644,7 @@ fn the_link_dropped_is_joined_again_with_backoff_then_another_network_kept() {
     // Sent away for real (a protected broadcast deauthentication): the
     // round again, which finds it at once.
     radio.access_point_mut(1).deauthenticate_all(3);
-    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[other.clone()], 10_000);
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, core::slice::from_ref(&other), 10_000);
     assert_eq!(events.first(), Some(&Event::Lost(Failure::Deauthenticated(3))));
     assert_eq!(events.last(), Some(&Event::Joined(b"TheTaaJ-sim3".to_vec())));
     // Left by asking: nothing joined by itself afterwards.
@@ -715,4 +715,61 @@ fn a_network_kept_with_a_passphrase_is_never_joined_open_by_the_rejoin_round() {
     let events = drive_for(&mut rejoin, &mut station, &mut radio, &kept, 40_000);
     assert_eq!(events.last(), Some(&Event::Joined(b"library".to_vec())), "{events:?}");
     assert!(station.is_open());
+}
+
+#[test]
+fn an_authentication_forged_in_a_protected_stations_name_does_not_end_it() {
+    // k218-wifi-2: someone authenticates in the station's name. The
+    // access point asks the station first (its SA Query, under the keys);
+    // the station answers, and the association stays. Unprotected
+    // deauthentications in the station's name are not believed either.
+    let (mut station, mut radio) = connected(sim::Security::Wpa3, None);
+    radio.access_point_mut(0).receive(&crate::frame::open_auth_request(STA, BSSID, 9), clock());
+    run_for(&mut station, &mut radio, 2 * sim::SA_QUERY_MAX);
+    assert!(radio.access_point().is_connected(STA) && station.is_connected());
+    assert_eq!(radio.access_point().counters().sa_timed_out, 0);
+    let mut deauth = crate::frame::Header::management(crate::frame::subtype::DEAUTH, BSSID, STA, BSSID, 3).to_bytes();
+    deauth.extend_from_slice(&3u16.to_le_bytes());
+    radio.access_point_mut(0).receive(&deauth, clock());
+    assert!(radio.access_point().is_connected(STA));
+    assert_eq!(radio.access_point().counters().unprotected_dropped, 1);
+    assert!(ping(&mut station, &mut radio, [192, 168, 50, 20], sim::ROUTER));
+    // Settings and names of the simulated access points.
+    let ap = AccessPoint::with_security(SSID, PASSPHRASE, sim::Security::Wpa3, 6, BSSID, random).unwrap().with_pmf(sim::Pmf::Off);
+    assert_eq!((ap.pmf(), ap.security().name(), ap.ssid()), (sim::Pmf::Off, "WPA3-Personal", SSID));
+    let ap = AccessPoint::new(SSID, PASSPHRASE, 6, BSSID, random).unwrap().with_pmf(sim::Pmf::Required);
+    assert_eq!((ap.pmf(), ap.security().name()), (sim::Pmf::Required, "WPA2-Personal"));
+    assert_eq!(AccessPoint::open(b"o", 1, BSSID, random).unwrap().security().name(), "open (not encrypted)");
+}
+
+#[test]
+fn the_rejoin_round_said_and_stopped() {
+    use crate::rejoin::{Credentials, Event, Rejoin, Secret};
+    let mut rejoin = Rejoin::default();
+    assert!(rejoin.current().is_none() && !rejoin.is_scanning());
+    let (mut station, mut radio) = setup();
+    // A passphrase WPA2 does not allow (kept by an older table?): the
+    // join cannot start, and the round waits on.
+    rejoin.connected(Credentials { ssid: SSID.to_vec(), secret: Secret::Passphrase(b"short".to_vec()) });
+    rejoin.lost(clock());
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 1100);
+    assert_eq!(events, [Event::Failed(SSID.to_vec(), Some(Failure::Passphrase))]);
+    assert!(rejoin.describe(clock()).unwrap().contains("1 try so far, the next in"));
+    // A round that scans, its scan stopped by a join asked by hand: the
+    // round waits again.
+    rejoin.connected(Credentials { ssid: b"gone".to_vec(), secret: Secret::Open });
+    assert_eq!(alloc::format!("{:?}", rejoin.current().unwrap().secret), "Open");
+    rejoin.lost(clock());
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 1100);
+    assert_eq!(events, [Event::Joining(b"gone".to_vec())]);
+    assert!(rejoin.describe(clock()).unwrap().contains("joining gone (try 1)"));
+    let events = drive_for(&mut rejoin, &mut station, &mut radio, &[], 30_000);
+    assert!(events.contains(&Event::Scanning), "{events:?}");
+    while !rejoin.is_scanning() {
+        drive_for(&mut rejoin, &mut station, &mut radio, &[], 10);
+    }
+    assert!(rejoin.describe(clock()).unwrap().contains("scanning for it"));
+    station.leave();
+    assert!(drive_for(&mut rejoin, &mut station, &mut radio, &[], 10).is_empty());
+    assert!(rejoin.is_active() && !rejoin.is_scanning() && !rejoin.is_joining());
 }
