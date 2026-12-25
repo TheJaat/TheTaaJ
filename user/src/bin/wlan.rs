@@ -144,16 +144,22 @@ fn wall() -> i64 {
 }
 
 /// An Enterprise network's client certificate: its chain, and its key
-/// in keyd - opened on keyring.wifi for each TLS handshake that asks for
-/// it, closed after.
+/// in keyd - opened on keyring.wifi when a TLS handshake signs with it,
+/// closed after.
 struct KeyCredentials {
     chain: Vec<Vec<u8>>,
     key: String,
     ring: Option<Rc<Keyring>>,
 }
 
-/// keyd's key as TLS's signer: Ed25519, its signature made in keyd.
-struct KeydSigner(Key);
+/// keyd's key as TLS's signer: Ed25519, its signature made in keyd. The
+/// key is opened only when TLS signs - after the server's certificate
+/// and Finished checked, so a server that is not the one pinned never
+/// has the key used for it - and closed after.
+struct KeydSigner {
+    ring: Option<Rc<Keyring>>,
+    key: String,
+}
 
 impl tls::Signer for KeydSigner {
     fn scheme(&self) -> u16 {
@@ -161,21 +167,18 @@ impl tls::Signer for KeydSigner {
     }
 
     fn sign(&mut self, content: &[u8]) -> Option<Vec<u8>> {
-        self.0.sign(content).ok().map(|signature| signature.to_vec())
-    }
-}
-
-/// The signer of a key that could not be opened: TLS then ends the
-/// handshake, and the join says why (`Why::Certificate`).
-struct NoKey;
-
-impl tls::Signer for NoKey {
-    fn scheme(&self) -> u16 {
-        tls::scheme::ED25519
-    }
-
-    fn sign(&mut self, _: &[u8]) -> Option<Vec<u8>> {
-        None
+        let Some(ring) = self.ring.as_ref() else {
+            println!("[wlan] no keyring.wifi: the client certificate's key {} cannot be used", self.key);
+            return None;
+        };
+        let signed = ring.open(&self.key).and_then(|key: Key| key.sign(content));
+        match signed {
+            Ok(signature) => Some(signature.to_vec()),
+            Err(error) => {
+                println!("[wlan] the client certificate's key {} could not be used: {}", self.key, error.describe());
+                None
+            }
+        }
     }
 }
 
@@ -184,17 +187,7 @@ impl EapCredentials for KeyCredentials {
         if self.key.is_empty() {
             return None;
         }
-        let signer: Box<dyn tls::Signer> = match self.ring.as_ref().map(|ring| ring.open(&self.key)) {
-            Some(Ok(key)) => Box::new(KeydSigner(key)),
-            Some(Err(error)) => {
-                println!("[wlan] the client certificate's key {} could not be opened: {}", self.key, error.describe());
-                Box::new(NoKey)
-            }
-            None => {
-                println!("[wlan] no keyring.wifi: the client certificate's key {} cannot be used", self.key);
-                Box::new(NoKey)
-            }
-        };
+        let signer = Box::new(KeydSigner { ring: self.ring.clone(), key: self.key.clone() });
         Some(tls::ClientIdentity { chain: self.chain.clone(), signer })
     }
 
