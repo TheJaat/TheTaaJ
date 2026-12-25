@@ -23,19 +23,50 @@
  *     passing means TheTaaJ's Mesa computes differently - a libc
  *     difference (its maths), or the compiler's - and is a failure.
  *
- * Prints a line saying what it drew, then "[osmesa-test] ok" - or the
- * first check that failed - and exits 0 or 1. With FILE, also writes
+ * Says (on TheTaaJ in the system log, mesa-3) what it drew, then
+ * "[osmesa-test] ok" - or the first check that failed - and exits 0 or
+ * 1. With FILE, also writes
  * the picture there as a binary PPM, to look at. */
 
 #include <GL/gl.h>
 #include <GL/osmesa.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __TAAJ__
+#include <syslog.h>
+#endif
 
 #define SIZE 64
+
+#define NAME "osmesa-test"
+
+/* What it says: on TheTaaJ, lines of the system log (syslog's
+ * "[osmesa-test] ..."), which `log` shows and the boot test reads on every
+ * machine - a program's standard output reaches the log only where the
+ * screen is not the log (taaj::LOG_IS_SCREEN: on the PC, not on
+ * AArch64), so the AArch64 boot, with a screen for glspin's window
+ * (mesa-3), saw none of it. Elsewhere (the host), standard output. A
+ * failure is an error line ("[osmesa-test] error: FAIL: ..."). */
+static void say_at(int failure, const char *format, ...) __attribute__((__format__(__printf__, 2, 3)));
+static void say_at(int failure, const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+#ifdef __TAAJ__
+    vsyslog(failure ? LOG_ERR : LOG_INFO, format, arguments);
+#else
+    (void)failure;
+    printf("[%s] ", NAME);
+    vprintf(format, arguments);
+    putchar('\n');
+#endif
+    va_end(arguments);
+}
+#define say(...) say_at(0, __VA_ARGS__)
 
 /* Mesa 25.0.7's softpipe for Linux on x86_64 (make mesa-host,
  * 2026-12-24): "softpipe, 3.3 (Compatibility Profile) Mesa 25.0.7:
@@ -61,7 +92,7 @@ static const unsigned char *pixel(const unsigned char *picture, int x, int y)
 
 static int fail(const char *what)
 {
-    printf("[osmesa-test] FAIL: %s\n", what);
+    say_at(1, "FAIL: %s", what);
     return 1;
 }
 
@@ -100,6 +131,10 @@ static int near(const unsigned char *p, int r, int g, int b)
 
 int main(int argc, char **argv)
 {
+#ifdef __TAAJ__
+    /* Its lines say whose they are: "[osmesa-test] ...". */
+    openlog(NAME, 0, LOG_USER);
+#endif
     static unsigned char picture[SIZE * SIZE * 4];
     long long started = now_us();
     OSMesaContext context = OSMesaCreateContextExt(OSMESA_RGBA, 16, 0, 0, NULL);
@@ -163,8 +198,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < SIZE * SIZE; i++)
         drawn += !near(picture + i * 4, 0, 0, 64);
     uint64_t hash = fnv1a(picture, sizeof picture);
-    printf("[osmesa-test] %s, %s: %dx%d, %d pixels of the triangle, hash %016llx\n", renderer, version, SIZE,
-           SIZE, drawn, (unsigned long long)hash);
+    say("%s, %s: %dx%d, %d pixels of the triangle, hash %016llx", renderer, version, SIZE,
+        SIZE, drawn, (unsigned long long)hash);
     if (hash != EXPECTED_HASH)
         return fail("the picture differs from Mesa's on the host");
     /* How long it took, to compare with the same Mesa on Linux: not
@@ -184,11 +219,11 @@ int main(int argc, char **argv)
         return fail("a second OSMesaCreateContextExt gave no context");
     long long second_made = now_us();
     OSMesaDestroyContext(second);
-    printf("[osmesa-test] times: context %lld us (created %lld, a second created %lld), first frame %lld us, a frame %lld us "
-           "(%d drawn)\n",
-           context_made - started, created - started, second_made - second_started, first_drawn - context_made,
-           (done - timed) / TIMED_FRAMES, TIMED_FRAMES);
+    say("times: context %lld us (created %lld, a second created %lld), first frame %lld us, a frame %lld us "
+        "(%d drawn)",
+        context_made - started, created - started, second_made - second_started, first_drawn - context_made,
+        (done - timed) / TIMED_FRAMES, TIMED_FRAMES);
     OSMesaDestroyContext(context);
-    printf("[osmesa-test] ok\n");
+    say("ok");
     return 0;
 }

@@ -1439,6 +1439,12 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-signed-program,$(RUN_DISK),netsurf,$(NETSURF_X86_DIR)/netsurf) && \
 	    TFSTOOL=$(TFSTOOL_RS) tools/put-netsurf.sh $(RUN_DISK) $(NETSURF_X86_DIR)/res || exit 1; \
 	else echo "run-disk: NetSurf not built (make netsurf64): left out"; fi
+	@# glspin (K230, mesa-3): Mesa's OpenGL in a window, a turning cube
+	@# (`glspin` in a terminal). 13 MB, static: only if Mesa is built
+	@# already (make mesa64), as NetSurf - its first build is long.
+	@if [ -f $(MESA_X86_DIR)/glspin ]; then \
+	    $(call put-signed-program,$(RUN_DISK),glspin,$(MESA_X86_DIR)/glspin) || exit 1; \
+	else echo "run-disk: Mesa not built (make mesa64): glspin left out"; fi
 	@# SSH both ways (K185): ssh to another machine, and sshd for one to
 	@# come in (sshd-2; M4's manual test begins with it).
 	@$(call put-signed-program,$(RUN_DISK),ssh,$(USER_BIN)/ssh)
@@ -5599,8 +5605,10 @@ endif
 # - downloaded once into host-tools/ with Meson and Mako, each checked by
 # its SHA-256, and changed by ports/mesa/patches. Makes libOSMesa.a and
 # Mesa's libraries under it, and the first program, osmesa-test (a
-# triangle drawn and checked). mesa-host builds the same for this
-# machine and runs osmesa-test there: the picture TheTaaJ's must equal.
+# triangle drawn and checked); and (mesa-3) glspin, a cube turning in a
+# window, through libglwindow.a (ports/mesa/glwindow.c). mesa-host
+# builds the same for this machine and runs osmesa-test and glspin
+# --headless there: the pictures TheTaaJ's must equal.
 # tools/build-mesa.sh says how. mesa-aarch64 (mesa-2) is the same for
 # AArch64. Mesa's build is long (878 steps, ~900 MB) but is done once:
 # again only when ports/mesa's patches or taaj-cc change (the whole
@@ -5629,13 +5637,16 @@ mesa-host: host-llvm
 	@tools/build-mesa.sh host $(MESA_HOST_DIR)
 
 # Mesa on TheTaaJ (mesa-2): osmesa-test run in a boot, its picture's
-# hash the host's (ports/mesa/mesa-test.sh). Not in test64 by default:
-# Mesa's first build is long (17 minutes on one core, 4 on four), so,
-# as for LLVM and rustc for AArch64, test64 runs these only where Mesa
-# is built already (TEST64_MESA below); the boot itself is seconds.
+# hash the host's (ports/mesa/mesa-test.sh); then (mesa-3) glspin, GL in
+# a window: its first frame on the screen the host's to the pixel,
+# turned, resized and closed by the window manager's keys. Not in
+# test64 by default: Mesa's first build is long (17 minutes on one
+# core, 4 on four), so, as for LLVM and rustc for AArch64, test64 runs
+# these only where Mesa is built already (TEST64_MESA below); the boot
+# itself is short.
 mesa64-test: iso64 mesa64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh x86_64 $(ISO64_IMG) $(MESA64_LOG).disk $(MESA64_LOG) $(MESA_X86_DIR)/osmesa-test
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh x86_64 $(ISO64_IMG) $(MESA64_LOG).disk $(MESA64_LOG) $(MESA_X86_DIR)/osmesa-test $(MESA_X86_DIR)/glspin
 	@echo "mesa64-test passed"
 else
 	@echo "FAIL: Mesa needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -5644,7 +5655,7 @@ endif
 aarch64-mesa-test: kernel-aarch64 mesa-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MESA_A64_LOG).disk $(MESA_A64_LOG) $(MESA_A64_DIR)/osmesa-test
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/mesa-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MESA_A64_LOG).disk $(MESA_A64_LOG) $(MESA_A64_DIR)/osmesa-test $(MESA_A64_DIR)/glspin
 	@echo "aarch64-mesa-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Mesa boot is not run"

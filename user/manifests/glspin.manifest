@@ -1,0 +1,4 @@
+# glspin (K230, mesa-3): Mesa's OpenGL in a window (ports/mesa) - a
+# window, nothing else. (`glspin --headless FILE.ppm`, for the host,
+# would need files; on TheTaaJ headless runs without one.)
+uses windows

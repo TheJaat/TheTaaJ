@@ -13,8 +13,11 @@
 #   OUT          where it is built: OUT/mesa-25.0.7 (Mesa's tree, as
 #                ports/mesa/patches leave it), OUT/build (Meson's build
 #                directory: libOSMesa.a, in src/gallium/targets/osmesa,
-#                and the static libraries of Mesa's under it), and
-#                OUT/osmesa-test, the first program (ports/mesa/osmesa-test.c)
+#                and the static libraries of Mesa's under it),
+#                OUT/osmesa-test, the first program (ports/mesa/osmesa-test.c),
+#                and (mesa-3) OUT/glspin, GL in a window, with
+#                OUT/libglwindow.a (ports/mesa/glwindow.c: OSMesa on a
+#                TheTaaJ window) - for the host, glspin with no window
 #   CFLAGS       the Makefile's TAAJ_CFLAGS
 #   CXXFLAGS     its TAAJ_CXXFLAGS
 #   LDFLAGS      its TAAJ_LDFLAGS (ld.lld's, for a C program)
@@ -321,7 +324,47 @@ echo "  MESA    softpipe and OSMesa $VERSION ($ARCH)"
 cp "$BUILD/src/gallium/targets/osmesa/osmesa-test" "$OUT/osmesa-test.new"
 mv "$OUT/osmesa-test.new" "$OUT/osmesa-test"
 echo "  MESA    $OUT/osmesa-test ($(wc -c < "$OUT/osmesa-test") bytes)"
+
+# glspin (mesa-3): GL in a window, through ports/mesa/glwindow.c, and
+# glwindow.c itself as OUT/libglwindow.a for other programs. Built here,
+# outside Meson, against libOSMesa.a (which holds all of Mesa's static
+# libraries): in Meson's build it would need 03-osmesa-test.patch
+# changed, and a patch change makes the whole tree again (878 steps).
+# Our own code, so TheTaaJ's own warnings, as errors. Again only when
+# a source, Mesa's library or the compiler wrapper is newer.
+LIBOSMESA=$BUILD/src/gallium/targets/osmesa/libOSMesa.a
+stale() { # OUTPUT INPUTS...: OUTPUT missing or older than any input
+    target=$1
+    shift
+    [ -f "$target" ] || return 0
+    for input; do [ "$input" -nt "$target" ] && return 0; done
+    return 1
+}
+GL_WARNINGS="-std=c11 -Wall -Wextra -Werror"
+if [ "$ARCH" = host ]; then
+    # The host has no TheTaaJ windows: glspin --headless only, for the
+    # first frame's hash TheTaaJ's must equal.
+    if stale "$OUT/glspin" "$PORT/glspin.c" "$LIBOSMESA"; then
+        clang -O2 $GL_WARNINGS $MAP -I"$SRC/include" -c "$PORT/glspin.c" -o "$OUT/glspin.o"
+        clang++ "$OUT/glspin.o" "$LIBOSMESA" -pthread -lm -o "$OUT/glspin"
+    fi
+else
+    if stale "$OUT/glspin" "$PORT/glspin.c" "$PORT/glwindow.c" "$PORT/glwindow.h" "$LIBOSMESA" "$LIBC_A" "$OUT/taaj-cc-c"; then
+        # shellcheck disable=SC2086 # the flags are words
+        "$OUT/taaj-cc-c" $CFLAGS -D__TAAJ__ $MAP $GL_WARNINGS -I"$SRC/include" -c "$PORT/glwindow.c" -o "$OUT/glwindow.o"
+        # shellcheck disable=SC2086
+        "$OUT/taaj-cc-c" $CFLAGS -D__TAAJ__ $MAP $GL_WARNINGS -I"$SRC/include" -c "$PORT/glspin.c" -o "$OUT/glspin.o"
+        rm -f "$OUT/libglwindow.a"
+        llvm-ar rcs "$OUT/libglwindow.a" "$OUT/glwindow.o"
+        # C++'s link (taaj-cc c++): Mesa's GLSL compiler is C++.
+        "$OUT/taaj-cc-c++" "$OUT/glspin.o" "$OUT/libglwindow.a" "$LIBOSMESA" -o "$OUT/glspin.new"
+        mv "$OUT/glspin.new" "$OUT/glspin"
+    fi
+fi
+echo "  MESA    $OUT/glspin ($(wc -c < "$OUT/glspin") bytes)"
 if [ "$ARCH" = host ]; then
     # Its picture on the host: the hash osmesa-test.c expects.
     "$OUT/osmesa-test" "$OUT/osmesa-test.ppm" || true
+    # And glspin's first frame: the hash ports/mesa/mesa-test.sh expects.
+    "$OUT/glspin" --headless --frames 50 "$OUT/glspin.ppm" || true
 fi
