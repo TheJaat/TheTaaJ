@@ -12,8 +12,9 @@
 //!
 //! On both CPUs, for a target that is no operating system clang knows,
 //! the guard is this one global (not a word at the thread pointer, as on
-//! Linux x86_64). It is made at random by `_start` (lib.rs) before
-//! anything else runs, so a program cannot know it in advance, and with
+//! Linux x86_64). Not on s390x, whose code always reads it at the thread
+//! pointer plus 40: there each thread's TCB holds a copy (k172-4).
+//! It is made at random by `_start` (lib.rs) before anything else runs, so a program cannot know it in advance, and with
 //! its lowest byte 0: a string copied past its room stops at that byte,
 //! and cannot write the guard back as it was.
 
@@ -33,6 +34,17 @@ pub(crate) fn init() {
     let mut bytes = [0u8; core::mem::size_of::<usize>()];
     if taaj::random(&mut bytes).is_ok() {
         __stack_chk_guard.store(usize::from_ne_bytes(bytes) & !0xff, Ordering::Relaxed);
+    }
+    // s390x (k172-4): the code reads the guard from the TCB (threads.rs's
+    // STACK_GUARD_WORD), which threads::init has made with the guard as
+    // it was: the main thread's copy made again. Threads made later copy
+    // the new one.
+    #[cfg(target_arch = "s390x")]
+    {
+        let tp = crate::threads::tp_register() as *mut usize;
+        // SAFETY: threads::init ran first, so tp is the main thread's
+        // TCB, STACK_GUARD_WORD + 1 words at least.
+        unsafe { tp.add(crate::threads::STACK_GUARD_WORD).write(__stack_chk_guard.load(Ordering::Relaxed)) };
     }
 }
 

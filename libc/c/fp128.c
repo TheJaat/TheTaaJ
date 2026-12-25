@@ -20,7 +20,7 @@
  * file compiles to nothing.
  */
 
-#if defined(__aarch64__) || defined(__riscv)
+#if defined(__aarch64__) || defined(__riscv) || defined(__s390x__)
 
 /* TCC's code is kept as it is written, so two of the warnings this
  * library is otherwise built to fail on are off for it: braces left
@@ -54,8 +54,15 @@ typedef unsigned long long uint64_t;
 #include <string.h>
 #endif
 
+/* x0 the low half, x1 the high (sign, exponent, the top of the
+ * mantissa): on a big-endian CPU (s390x, K172) the high half is first in
+ * memory. The initialisers below name the halves for that reason. */
 typedef union {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    struct { uint64_t x1, x0; };
+#else
     struct { uint64_t x0, x1; };
+#endif
     long double f;
 } u128_t;
 
@@ -71,13 +78,13 @@ typedef union {
 
 static long double f3_zero(int sgn)
 {
-    u128_t x = { 0, (uint64_t)sgn << 63 };
+    u128_t x = { .x0 = 0, .x1 = (uint64_t)sgn << 63 };
     return x.f;
 }
 
 static long double f3_infinity(int sgn)
 {
-    u128_t x = { 0, (uint64_t)sgn << 63 | 0x7fff000000000000 };
+    u128_t x = { .x0 = 0, .x1 = (uint64_t)sgn << 63 | 0x7fff000000000000 };
     return x.f;
 }
 
@@ -85,18 +92,18 @@ static long double f3_NaN(void)
 {
 #if 0
     // ARM's default NaN usually has just the top fraction bit set:
-    u128_t x = {  0, 0x7fff800000000000 };
+    u128_t x = { .x0 = 0, .x1 = 0x7fff800000000000 };
 #else
     // GCC's library sets all fraction bits:
-    u128_t x = { -1, 0x7fffffffffffffff };
+    u128_t x = { .x0 = -1, .x1 = 0x7fffffffffffffff };
 #endif
     return x.f;
 }
 
 static int fp3_convert_NaN(long double *f, int sgn, u128_t *mnt)
 {
-    u128_t x = { mnt->x0,
-                 mnt->x1 | 0x7fff800000000000 | (uint64_t)sgn << 63 };
+    u128_t x = { .x0 = mnt->x0,
+                 .x1 = mnt->x1 | 0x7fff800000000000 | (uint64_t)sgn << 63 };
     *f = x.f;
     return 1;
 #define fp3_convert_NaN(a,b,c) fp3_convert_NaN(a,b,&c)

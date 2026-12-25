@@ -639,7 +639,9 @@ const MACHINE: &[u8] = b"aarch64";
 const MACHINE: &[u8] = b"riscv64";
 #[cfg(target_arch = "x86")]
 const MACHINE: &[u8] = b"i686";
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86")))]
+#[cfg(target_arch = "s390x")]
+const MACHINE: &[u8] = b"s390x";
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86", target_arch = "s390x")))]
 const MACHINE: &[u8] = b"x86_64";
 
 /// `uname(out)`: what system this is (see sys/utsname.h). LLVM asks it

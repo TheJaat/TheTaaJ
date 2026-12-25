@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-s390x s390x-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test kernel-s390x s390x-test s390x-disk cprogs-s390x user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -3662,7 +3662,8 @@ endif
 # channel subsystem's devices (a virtio disk driven by blk over
 # virtio-ccw), and init with the shell on the SCLP's console - its
 # fourth boot, typed at, with a TaajFS disk holding `welcome` (a line
-# for the shell's `source`).
+# for the shell's `source`). k172-4: that disk is s390x-disk, the test
+# disk with every program and the C programs built for s390x.
 # Asked for by name only (kernel-s390x, s390x-test), as LoongArch's.
 # Rust ships no ready-built library for
 # s390x-unknown-none-softfloat, so core and alloc are built from the
@@ -3680,13 +3681,21 @@ kernel-s390x: user-s390x
 	cd $(KERNEL64_DIR) && RUSTC_BOOTSTRAP=1 cargo build --release --target $(KERNEL_S390X_TARGET) \
 	    -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem
 
-S390X_INIT_DISK    = $(BUILD_DIR)/s390x/init-disk.img
-
-s390x-test: kernel-s390x tfstool-rs
-ifeq ($(HAVE_S390X),yes)
+# s390x's disk (k172-4): the test disk, as RISC-V's (make-test-disk-from)
+# - every program a package, built for s390x, the C programs with
+# cprogs-s390x's libc - but the debugger (debug), which is not built
+# for s390x yet. The init boot of s390x-test runs on it: ls, cat and a
+# C program from /bin.
+S390X_USER_BIN     = user/target/s390x-cc/$(USER_S390X_TARGET)/release
+S390X_INIT_DISK    = $(BUILD_DIR)/s390x/taaj-disk.img
+s390x-disk: DISK_PROGRAMS := $(filter-out debug stepee,$(DISK_PROGRAMS))
+s390x-disk: user-s390x cprogs-s390x tfstool-rs
 	@mkdir -p $(BUILD_DIR)/s390x
-	@rm -f $(S390X_INIT_DISK) && $(TFSTOOL_RS) mkfs $(S390X_INIT_DISK) 2048 > /dev/null && truncate -s $$((2048 * 4096)) $(S390X_INIT_DISK)
-	@printf 'echo Hello from the disk\n' > $(S390X_INIT_DISK).welcome && $(TFSTOOL_RS) put $(S390X_INIT_DISK) welcome $(S390X_INIT_DISK).welcome > /dev/null && rm -f $(S390X_INIT_DISK).welcome
+	$(call make-test-disk-from,$(S390X_INIT_DISK),$(S390X_USER_BIN),$(C_S390X_BIN))
+	@echo "s390x-disk: $(S390X_INIT_DISK)"
+
+s390x-test: kernel-s390x s390x-disk
+ifeq ($(HAVE_S390X),yes)
 	QEMU_S390X=$(QEMU_S390X) $(KERNEL64_DIR)/scripts/s390x-test.sh $(KERNEL_S390X_ELF) $(BUILD_DIR)/s390x $(S390X_INIT_DISK)
 else
 	@echo "$(QEMU_S390X) not found: the s390x kernel was built, its boots are not run (sudo apt install qemu-system-s390x)"
@@ -3842,6 +3851,47 @@ S390X_CARGO       = CARGO_TARGET_DIR=target/s390x-cc $(USER_CARGO)
 user-s390x: PATH := $(SYSTEM_PATH)
 user-s390x: $(CRYPTO_C_DIR)/s390x/libtaaj_audited.a user-files-check
 	cd user && $(S390X_CARGO) build --release --target ../targets/$(USER_S390X_TARGET).json $(addprefix --bin ,$(USER_S390X_BINS))
+
+# s390x's C library and C programs (K172, k172-4), as RISC-V's: libc's
+# Rust half built for targets/s390x-unknown-none.json (k166-1 gave it
+# s390x's thread pointer, a0:a1), its C half compiled for z10 with
+# long double IEEE's 128 bits in software (LIBM_LD128, as on AArch64
+# and RISC-V), put together into build/c-s390x/libc.a, and every C
+# program linked against it as AArch64's are (user.ld, a static PIE,
+# segments 64 KiB apart).
+C_S390X_BIN      = $(BUILD_DIR)/c-s390x
+LIBC_S390X_RUST  = $(LIBC_DIR)/target/s390x-cc/$(USER_S390X_TARGET)/release/libc.a
+LIBC_C_S390X     = $(LIBC_C_A64)
+C_S390X_PROGRAMS = $(C_A64_PROGRAMS)
+TAAJ_S390X_CFLAGS = --target=s390x-unknown-none-elf -march=z10 \
+                    -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-ident \
+                    $(TAAJ_STACK_FLAGS) -fPIE \
+                    -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_S390X_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+cprogs-s390x: PATH := $(SYSTEM_PATH)
+cprogs-s390x: $(CRYPTO_C_DIR)/s390x/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(S390X_CARGO) build --release --target ../targets/$(USER_S390X_TARGET).json
+	@mkdir -p $(C_S390X_BIN)
+	@if $(call libc-stale,$(C_S390X_BIN)/libc.a,$(LIBC_S390X_RUST)); then \
+	    mkdir -p $(C_S390X_BIN)/lib/libm/ld128 $(C_S390X_BIN)/lib/musl && \
+	    for part in $(LIBC_C_S390X); do \
+	        clang $(TAAJ_S390X_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_S390X_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_S390X_RUST) $(C_S390X_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_S390X_BIN)/libc.a.new && \
+	    ar rs $(C_S390X_BIN)/libc.a.new $(addprefix $(C_S390X_BIN)/lib/,$(addsuffix .o,$(LIBC_C_S390X))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_S390X_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_S390X_BIN)/libc.a); }; \
+	else echo "  libc.a (s390x) is up to date"; fi
+	@for program in $(C_S390X_PROGRAMS); do \
+	    echo "  CC      $$program.c (s390x)"; \
+	    clang $(TAAJ_S390X_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_S390X_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_S390X_LDFLAGS) $(C_S390X_BIN)/$$program.o $(C_S390X_BIN)/libc.a -o $(C_S390X_BIN)/$$program || exit 1; \
+	done
+else
+	@echo "Clang or lld not found: no C programs for s390x (sudo apt install clang lld)"
+endif
 
 # MIPS64 little-endian's programs (K173, k173-1): built and not run.
 # The n64 ABI, MIPS64 release 2 (targets/mips64el-unknown-none.json),

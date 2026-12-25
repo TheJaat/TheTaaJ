@@ -527,9 +527,11 @@ float (fabsf)(float x)
 /* A long double is the x87's 80-bit number on the PC, its sign in the
  * top bit of byte 9 (the rest of the 16 bytes - 12 on i686 - are
  * padding), and a 128-bit number on AArch64, its sign in the top bit of
- * byte 15. */
+ * byte 15 - of byte 0 on a big-endian CPU (s390x, K172). */
 #if defined(__x86_64__) || defined(__i386__)
 #define LONG_DOUBLE_SIGN_BYTE 9
+#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define LONG_DOUBLE_SIGN_BYTE 0
 #else
 #define LONG_DOUBLE_SIGN_BYTE 15
 #endif
