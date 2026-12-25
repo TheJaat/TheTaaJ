@@ -39,6 +39,7 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+pub mod cards;
 pub mod mix;
 pub mod quirks;
 

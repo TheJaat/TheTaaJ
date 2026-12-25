@@ -528,6 +528,20 @@ import struct, sys
 open(sys.argv[1] + "/playing", "wb").write(bytes([1]) + struct.pack("<7I", 10000, 30000, 2, 4000, 11000, 8000, 97))
 open(sys.argv[1] + "/none", "wb").write(bytes([0]) + struct.pack("<7I", 10000, 10000, 0, 0, 0, 0, 0))' "$2"
         ;;
+    audio_cards)
+        # k240-switch-1: a CARDS answer as the mixer writes it (usbaudio
+        # chosen, follow on; hda there, usbaudio there and playing,
+        # bluetooth.audio not there), one with nothing chosen and no
+        # card, and two audio.output values.
+        python3 -I -c '
+import sys
+def card(flags, name): return bytes([flags, len(name)]) + name
+answer = bytes([1, 8]) + b"usbaudio" + card(1, b"hda") + card(7, b"usbaudio") + card(4, b"bluetooth.audio")
+open(sys.argv[1] + "/three", "wb").write(answer)
+open(sys.argv[1] + "/none", "wb").write(bytes([0, 0]))
+open(sys.argv[1] + "/kept", "wb").write(b"usbaudio follow")
+open(sys.argv[1] + "/auto", "wb").write(b"auto")' "$2"
+        ;;
     fat)
         # The first byte picks the volume (FAT12, FAT16, FAT32, exFAT); no
         # edits yet: each made volume mounted, walked and written as is.

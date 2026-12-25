@@ -29,8 +29,10 @@
 //!
 //! Startup handles, from init:
 //!   0  the channel to usb (send and receive)
-//!   1  the sound card's requests (abi::audio), from the mixer - when
-//!      there is no HD Audio card, the mixer's card is this program
+//!   1  the sound card's requests (abi::audio), from the mixer - one
+//!      of its cards, "usbaudio" (K240, k240-switch-1: before, only
+//!      when there was no HD Audio card); PRESENT says whether a
+//!      speaker is plugged in
 //!   2  pings from init (abi::PING)
 
 #![no_std]
@@ -356,6 +358,14 @@ impl Driver {
                     let mut reply = [0u8; 1 + audio::Latency::BYTES];
                     reply[1..].copy_from_slice(&self.latency().encode());
                     answer(to, &reply);
+                }
+            }
+            // The audio service asks, once a second (K240,
+            // k240-switch-1): a speaker to play on, set up with its
+            // sound buffer - what START needs.
+            Some((&audio::PRESENT, [])) => {
+                if let Some(to) = reply_to {
+                    answer(to, &[audio::OK, u8::from(self.speaker.is_some() && self.buffer.is_some())]);
                 }
             }
             Some((&audio::INFO, [])) => {

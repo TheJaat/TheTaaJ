@@ -1022,6 +1022,8 @@ DISK_PROGRAMS += temp energy
 DISK_PROGRAMS += hibernate
 # The volume (K237), on a line of its own.
 DISK_PROGRAMS += volume
+# The sound cards, and the one the sound goes to (K240, k240-switch-1).
+DISK_PROGRAMS += sound
 # The SSH session's terminal, tested without SSH (K185, pty-2).
 DISK_PROGRAMS += ptytest
 # The voice (K127): text spoken, by the screen reader's synthesizer.
@@ -2085,6 +2087,19 @@ usbaudio64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(USBAUDIO64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/usbaudio-test.sh $(ISO64_IMG) $(USBAUDIO64_LOG).disk $(USBAUDIO64_LOG)
 	@echo "usbaudio64-test passed"
+
+# Two sound cards, and the sound moved between them (K240,
+# k240-switch-1): QEMU's HD Audio card and a USB speaker, each writing
+# its own WAV file; `sound use usbaudio` moves a tone mid-way, the
+# speaker unplugged (QMP's device_del) moves the next back, and one
+# plugged in again - the chosen card - takes the sound
+# (scripts/audio-switch-test.sh).
+AUDIOSWITCH64_LOG = $(BUILD_DIR)/audioswitch64.log
+.PHONY: audioswitch64-test
+audioswitch64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(AUDIOSWITCH64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-switch-test.sh $(ISO64_IMG) $(AUDIOSWITCH64_LOG).disk $(AUDIOSWITCH64_LOG)
+	@echo "audioswitch64-test passed"
 
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
@@ -8125,6 +8140,7 @@ TEST64_PARTS = \
 	ab64-test \
 	audio64-test \
 	usbaudio64-test \
+	audioswitch64-test \
 	speech64-test \
 	video64-test \
 	paint64-test \

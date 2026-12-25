@@ -11,8 +11,21 @@
 //!     let (recorded, lost) = card.record_stop()?;
 
 use abi::audio;
-/// The kept volume's setting and its text (K237, volume-kept-1).
-pub use abi::audio::{kept_volume, parse_kept_volume, Latency, KEPT_VOLUME};
+/// The kept volume's setting and its text (K237, volume-kept-1); the
+/// kept output's (K240, k240-switch-1).
+pub use abi::audio::{kept_output, kept_volume, parse_kept_output, parse_kept_volume, Latency, KEPT_OUTPUT, KEPT_VOLUME};
+pub use abi::audio::{CARD_IS_REMOVABLE, CARD_PLAYING, CARD_PRESENT};
+
+/// The audio service's cards (K240, k240-switch-1; CARDS): the choice,
+/// and each card's flags (abi::audio::CARD_PRESENT, CARD_PLAYING,
+/// CARD_IS_REMOVABLE) and name, in the service's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardList {
+    /// None: automatic.
+    pub chosen: Option<alloc::string::String>,
+    pub follow: bool,
+    pub cards: alloc::vec::Vec<(u8, alloc::string::String)>,
+}
 
 use crate::{Error, Handle};
 
@@ -114,7 +127,7 @@ impl Audio {
 
     /// One request, its answer's status, and the answer's payload in
     /// `reply` (its length).
-    fn ask(&self, request: &[u8], reply: &mut [u8; 160]) -> Result<usize, AudioError> {
+    fn ask(&self, request: &[u8], reply: &mut [u8]) -> Result<usize, AudioError> {
         let (answer, theirs) = crate::channel_create().map_err(AudioError::Unreachable)?;
         if let Err(error) = crate::send(self.driver, request, &[theirs]) {
             let _ = (crate::close(theirs), crate::close(answer));
@@ -246,6 +259,28 @@ impl Audio {
         audio::Latency::decode(&reply[1..=n]).ok_or(AudioError::Unreachable(Error::InvalidArgument))
     }
 
+    /// The cards the sound may go to (K240): the audio service's alone
+    /// (a driver refuses: `Refused(BAD_REQUEST)`).
+    pub fn cards(&self) -> Result<CardList, AudioError> {
+        let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        let n = self.ask(&[audio::CARDS], &mut reply)?;
+        let list = audio::Cards::decode(&reply[1..=n]).ok_or(AudioError::Unreachable(Error::InvalidArgument))?;
+        Ok(CardList {
+            chosen: (!list.chosen.is_empty()).then(|| list.chosen.into()),
+            follow: list.follow,
+            cards: list.iter().map(|(flags, name)| (flags, name.into())).collect(),
+        })
+    }
+
+    /// The card the sound goes to (K240): `name`, or None for automatic;
+    /// `follow`, a card plugged in later takes over. Not kept: that is
+    /// `keep_output`'s.
+    pub fn choose(&self, name: Option<&str>, follow: bool) -> Result<(), AudioError> {
+        let mut request = alloc::vec![audio::CHOOSE, u8::from(follow)];
+        request.extend_from_slice(name.unwrap_or("").as_bytes());
+        self.ask(&request, &mut [0; 160]).map(|_| ())
+    }
+
     /// The card, described by its driver.
     pub fn info(&self, text: &mut [u8; 160]) -> Result<usize, AudioError> {
         let n = self.ask(&[audio::INFO], text)?;
@@ -279,12 +314,31 @@ pub const KEEP_PATIENCE: u64 = 500;
 /// the caller. None if there is no settings service or the write could
 /// not be sent.
 pub fn send_keep_volume(level: u8, muted: bool) -> Option<Handle> {
-    let settings = crate::services().and_then(|services| services.lookup("settings").ok())?;
     let mut value = [0u8; 10];
+    send_keep(KEPT_VOLUME, kept_volume(level, muted, &mut value))
+}
+
+/// The card the sound goes to written to settingsd's `audio.output`
+/// (K240, k240-switch-1), which `volumed` puts on the mixer at the next
+/// start - waited for as `keep_volume` is. False if `name` is not a
+/// card's name, or as `keep_volume`.
+pub fn keep_output(name: Option<&str>, follow: bool) -> bool {
+    let mut value = [0u8; audio::CARD_NAME_MAX + 7];
+    let Some(text) = kept_output(name, follow, &mut value) else { return false };
+    let Some(answer) = send_keep(KEPT_OUTPUT, text) else { return false };
+    let mut reply = [0u8; 8];
+    let kept = matches!(crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + KEEP_PATIENCE), Ok((1.., _)) if reply[0] == abi::settings::OK);
+    let _ = crate::close(answer);
+    kept
+}
+
+/// `name=value` sent to settingsd: the channel its answer comes on.
+fn send_keep(name: &str, value: &str) -> Option<Handle> {
+    let settings = crate::services().and_then(|services| services.lookup("settings").ok())?;
     let mut request = alloc::vec![abi::settings::SET];
-    request.extend_from_slice(KEPT_VOLUME.as_bytes());
+    request.extend_from_slice(name.as_bytes());
     request.push(b'=');
-    request.extend_from_slice(kept_volume(level, muted, &mut value).as_bytes());
+    request.extend_from_slice(value.as_bytes());
     let Ok((answer, theirs)) = crate::channel_create() else {
         let _ = crate::close(settings);
         return None;

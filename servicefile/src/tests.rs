@@ -481,6 +481,7 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "desktop.screen-off",
         "desktop.reduce-motion",
         "audio.volume",
+        "audio.output",
         "speech.rate",
         "power.lid",
         "power.button",
