@@ -1,0 +1,10 @@
+[package]
+name = "rustlate"
+version = "0.1.0"
+edition = "2021"
+description = "Rust libraries loaded later into a Rust program with std inside, the shape of rustc and its proc-macros (k261-macros-1)"
+publish = false
+
+[profile.release]
+panic = "unwind"
+opt-level = 2

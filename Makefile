@@ -4278,27 +4278,65 @@ rusthello-dyn-aarch64: rust-std libc-shared-aarch64 cxx-shared-aarch64 tfstool-r
 rust-std-package64: rusthello-dyn64
 rust-std-package-aarch64: rusthello-dyn-aarch64
 
+# Rust libraries loaded later into a Rust program with std inside
+# (k261-macros-1): the shape of rustc and its proc-macros, with what can
+# be built today (ports/rust/late/src/main.rs says how). rustlate: std
+# static (-Zbuild-std), libc.so and libunwind.so shared (the dynamic
+# target); liblatea.so and liblateb.so: dylibs built -C prefer-dynamic
+# against libstd-HASH.so (its sysroot), lateb needing latea; the two in
+# a package of their own, rust-late, needing rust-std. In
+# RUST_STD_DIR/late-ARCH.
+# rust-late ARCH
+define rust-late
+	@mkdir -p $(RUST_STD_DIR)/late-$(1)
+	cd ports/rust/late && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
+	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1)-dyn -C link-arg=-lunwind -C link-arg=-s" \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	    --target ../dynamic/$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/late-target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
+	@cp $(RUST_STD_DIR)/late-target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rustlate $(RUST_STD_DIR)/late-$(1)/rustlate
+	@for lib in latea lateb; do \
+	    if [ $$lib = lateb ]; then more="-C link-arg=$(abspath $(RUST_STD_DIR))/late-$(1)/liblatea.so"; else more=""; fi; \
+	    RUSTC_BOOTSTRAP=1 $(RUST_TAAJ)/bin/rustc --edition 2021 --crate-type dylib --crate-name $$lib -C prefer-dynamic -C opt-level=2 -C panic=unwind \
+	        --sysroot $(RUST_STD_DIR)/std-so/$(1)/sysroot -L $(RUST_STD_DIR)/$(1)-dyn -C link-arg=-lunwind -C link-arg=-s $$more \
+	        -Zunstable-options --target ports/rust/dynamic/$(1)-unknown-taaj.json \
+	        ports/rust/late/$$lib.rs -o $(RUST_STD_DIR)/late-$(1)/lib$$lib.so || exit 1; \
+	done
+	@$(PKGTOOL) pack $(RUST_STD_DIR)/late-$(1)/rust-late-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name rust-late \
+	    --version $(PACKAGE_VERSION) --summary "k261-macros-1's Rust libraries loaded later (std64-test)" \
+	    --needs rust-std --dir lib --file lib/liblatea.so=$(RUST_STD_DIR)/late-$(1)/liblatea.so \
+	    --file lib/liblateb.so=$(RUST_STD_DIR)/late-$(1)/liblateb.so > /dev/null
+endef
+RUST_LATE_PKG_X86 = $(RUST_STD_DIR)/late-x86_64/rust-late-$(PACKAGE_VERSION).pkg
+RUST_LATE_PKG_A64 = $(RUST_STD_DIR)/late-aarch64/rust-late-$(PACKAGE_VERSION).pkg
+.PHONY: rustlate64 rustlate-aarch64
+rustlate64: rusthello-dyn64
+	$(call rust-late,x86_64)
+rustlate-aarch64: rusthello-dyn-aarch64
+	$(call rust-late,aarch64)
+
 # The std test's disk has libc's, libunwind's and rust-std's packages in
 # use, and rusthello built both ways: /bin/rusthello (static, from the
 # shell) and /bin/drusthello (shared, started by sh, which asks imaged).
 std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
-std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64
+std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 rustlate64
 	$(call make-test-disk,$(STD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	$(call put-store-package,$(STD64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
 	$(call put-store-package,$(STD64_LOG).disk,$(RUST_STD_PKG_X86),rust-std)
-	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-x86_64)
-	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-x86_64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/x86_64/name) \
+	$(call put-store-package,$(STD64_LOG).disk,$(RUST_LATE_PKG_X86),rust-late)
+	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-x86_64 rustlate=$(RUST_STD_DIR)/late-x86_64/rustlate)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-x86_64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/x86_64/name) LATE_PROGRAM=$(RUST_STD_DIR)/late-x86_64/rustlate \
 	    $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
 	@echo "std64-test passed"
 
-aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64
+aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64 rustlate-aarch64
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
 	$(call put-store-package,$(STD_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_STD_PKG_A64),rust-std)
-	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-aarch64)
-	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-aarch64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/aarch64/name) \
+	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_LATE_PKG_A64),rust-late)
+	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-aarch64 rustlate=$(RUST_STD_DIR)/late-aarch64/rustlate)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-aarch64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/aarch64/name) LATE_PROGRAM=$(RUST_STD_DIR)/late-aarch64/rustlate \
 	    $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
 	@echo "aarch64-std-test passed"
 else
