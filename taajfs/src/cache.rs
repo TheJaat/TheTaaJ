@@ -230,6 +230,7 @@ struct Memory {
 
 // SAFETY: only the arenas reach the memory, each its own part.
 unsafe impl Send for Memory {}
+// SAFETY: `Memory` itself gives nothing out but its base, to `Arena::new`.
 unsafe impl Sync for Memory {}
 
 impl Memory {

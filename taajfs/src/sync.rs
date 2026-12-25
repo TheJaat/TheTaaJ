@@ -53,6 +53,7 @@ pub struct Lock<T> {
 // SAFETY: the value is reached only by the holder of the lock (`lock`)
 // or through `&mut Lock` (`get_mut`), one thread at a time: as a mutex.
 unsafe impl<T: Send> Sync for Lock<T> {}
+// SAFETY: the lock owns its value; sent, it goes with it, as a `T: Send` may.
 unsafe impl<T: Send> Send for Lock<T> {}
 
 impl<T: Default> Default for Lock<T> {
