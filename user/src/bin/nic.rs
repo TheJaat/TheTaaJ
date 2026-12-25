@@ -683,8 +683,10 @@ struct Card {
     /// The MSI-X entries the queues are on (K79, K228 step 4): 0 if the
     /// card is polled or on its pin.
     entries: u16,
-    /// The pairs that have had frames, a bit each (for one log line).
+    /// The pairs that have had frames in, and those frames went out on,
+    /// a bit each (for a log line each).
     seen: u32,
+    used: u32,
 }
 
 impl Card {
@@ -716,7 +718,7 @@ impl Card {
         for (number, ((receive, transmit), &area)) in queues.into_iter().zip(areas).enumerate() {
             pairs.push(Pair::new(number as u16, receive, transmit, area, header, merged));
         }
-        let mut card = Card { registers, active: 1, pairs, accepted, address, link_up: net::link_up(accepted, status), header, entries, seen: 0 };
+        let mut card = Card { registers, active: 1, pairs, accepted, address, link_up: net::link_up(accepted, status), header, entries, seen: 0, used: 0 };
         for pair in card.pairs.iter_mut() {
             // Sent frames are looked for when a buffer is wanted, not
             // when the card says so: no interrupt needed for them.
@@ -1079,15 +1081,24 @@ impl Card {
 
     /// Puts `frame` on the wire on its connection's pair (K228 step 4),
     /// with a HINT for the card (K58) if there is one. False if the card
-    /// has no room.
+    /// has no room. Said once, when frames have gone out on every one of
+    /// several pairs: connections are spread over them.
     fn send(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> bool {
-        let (registers, accepted, header) = (self.registers, self.accepted, self.header);
+        let (registers, accepted, header, active) = (self.registers, self.accepted, self.header, self.active);
         let pairs = self.active();
         let pair = usize::from(multiqueue::pair_for_frame(frame, pairs.len() as u16));
-        match pairs.get_mut(pair) {
+        let sent = match pairs.get_mut(pair) {
             Some(pair) => pair.send(registers, accepted, header, frame, hint),
             None => false,
+        };
+        let every = (1u32 << active) - 1;
+        if sent && active > 1 && self.used != every {
+            self.used |= 1 << pair;
+            if self.used == every {
+                println!("[nic] frames out on every queue pair ({active})");
+            }
         }
+        sent
     }
 }
 
