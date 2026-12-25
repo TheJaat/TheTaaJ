@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! header, 8 bytes:
-//!   0..4    magic and version: "TBB" 0x02
+//!   0..4    magic and version: "TBB" 0x03
 //!   4       count of LE entries, 0..=le::BONDS
 //!   5       count of classic entries, 0..=classic::BONDS
 //!   6..8    zero
@@ -35,17 +35,32 @@
 //!   48      its type: 0 public, 1 random (then random static: its top
 //!           two bits 11, as smp.rs takes one); zero if none
 //!   49..56  zero
-//! classic entry, CLASSIC_ENTRY bytes (24), as many as byte 5 says,
+//! classic entry, CLASSIC_ENTRY bytes (28), as many as byte 5 says,
 //! after the LE entries:
 //!   0..6    the device's address
 //!   6       flags: bit 0 authenticated (a type 8 key: protected
 //!           against a man in the middle); others zero
 //!   7       zero
 //!   8..24   the link key
+//!   24..27  its class of device (`classic::Bond::class`); zero if not
+//!           known
+//!   27      zero
 //! ```
 //!
-//! The whole blob is `8 + le * 56 + classic * 24` bytes exactly:
-//! `ENCODED_MAX` (648) for a full table.
+//! The whole blob is `8 + le * 56 + classic * 28` bytes exactly:
+//! `ENCODED_MAX` (680) for a full table.
+//!
+//! Version 3 (k219-reconnect-1) added the class of device: what the
+//! device is (a keyboard, a headset) decides the profile btd runs on a
+//! bond's link, and a bond read back after btd starts has no search to
+//! tell it. **Version 2** (bt-keyring-1), every btd's before, is still
+//! read, as strictly: the same table with classic entries of
+//! `CLASSIC_ENTRY_V2` (24) bytes, the first 24 of version 3's, and every
+//! class not known (0, which btd takes as before: a keyboard, unless a
+//! search says audio). `encode` writes only version 3, so a version 2
+//! table is written again as version 3 at btd's next store (`keep`'s
+//! bytes differ), and a blob that decodes encodes back to the same bytes
+//! for version 3 only.
 //!
 //! Version 1 (bt-bond-1-format) had no classic entries, and byte 5 was
 //! zero. No btd ever wrote it: btd keeps the table from version 2 on
@@ -69,13 +84,17 @@ use crate::le::{Stored, BONDS};
 use crate::smp::{self, Bond, Method, Secret};
 
 /// The magic and version.
-pub const MAGIC: [u8; 4] = *b"TBB\x02";
+pub const MAGIC: [u8; 4] = *b"TBB\x03";
+/// Version 2's magic: read, never written.
+pub const MAGIC_V2: [u8; 4] = *b"TBB\x02";
 /// The header's length.
 pub const HEADER: usize = 8;
 /// One LE entry's length.
 pub const ENTRY: usize = 56;
 /// One classic entry's length.
-pub const CLASSIC_ENTRY: usize = 24;
+pub const CLASSIC_ENTRY: usize = 28;
+/// One classic entry's length in version 2 (no class of device).
+pub const CLASSIC_ENTRY_V2: usize = 24;
 /// A full table's length.
 pub const ENCODED_MAX: usize = HEADER + BONDS * ENTRY + classic::BONDS * CLASSIC_ENTRY;
 
@@ -189,6 +208,7 @@ pub fn encode(bonds: &[Stored], classic: &[classic::Bond], out: &mut [u8]) -> Op
         e[6] = u8::from(bond.authenticated) * flag::AUTHENTICATED;
         e[7] = 0;
         e[8..24].copy_from_slice(&bond.key.0);
+        e[24..28].copy_from_slice(&(bond.class & 0xFF_FFFF).to_le_bytes());
     }
     Some(length)
 }
@@ -280,9 +300,10 @@ fn read_entry(e: &[u8]) -> Option<Stored> {
 }
 
 /// Reads a table `encode` wrote into `out` (LE) and `classic_out`; the
-/// counts. Refused, and both all None, for anything else: `Version` for
-/// the magic's "TBB" with another version (an older or newer build's
-/// table, which this one cannot read), `Damaged` for the rest - a wrong
+/// counts. A version 2 table is read too, its classes 0 (not known).
+/// Refused, and both all None, for anything else: `Version` for the
+/// magic's "TBB" with a version other than 2 and 3 (an older or newer
+/// build's table, which this one cannot read), `Damaged` for the rest - a wrong
 /// magic, a count past `le::BONDS` or `classic::BONDS`, a length not the
 /// counts', any entry not one `encode` would write, or two entries for
 /// one device. Both are emptied first (the keys of any bond in them
@@ -290,7 +311,7 @@ fn read_entry(e: &[u8]) -> Option<Stored> {
 pub fn decode(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Option<classic::Bond>; classic::BONDS]) -> Result<(usize, usize), Refused> {
     clear(out);
     clear_classic(classic_out);
-    if bytes.len() >= 4 && bytes[..3] == MAGIC[..3] && bytes[3] != MAGIC[3] {
+    if bytes.len() >= 4 && bytes[..3] == MAGIC[..3] && bytes[3] != MAGIC[3] && bytes[3] != MAGIC_V2[3] {
         return Err(Refused::Version(bytes[3]));
     }
     let counts = read(bytes, out, classic_out);
@@ -323,13 +344,18 @@ fn clear(out: &mut [Option<Stored>; BONDS]) {
 
 fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Option<classic::Bond>; classic::BONDS]) -> Option<(usize, usize)> {
     let header = bytes.get(..HEADER)?;
-    if header[..4] != MAGIC || header[6..].iter().any(|&b| b != 0) {
+    let entry_length = match header[..4].try_into().ok()? {
+        MAGIC => CLASSIC_ENTRY,
+        MAGIC_V2 => CLASSIC_ENTRY_V2,
+        _ => return None,
+    };
+    if header[6..].iter().any(|&b| b != 0) {
         return None;
     }
     let count = usize::from(header[4]);
     let classic_count = usize::from(header[5]);
     let le_end = HEADER + count * ENTRY;
-    if count > BONDS || classic_count > classic::BONDS || bytes.len() != le_end + classic_count * CLASSIC_ENTRY {
+    if count > BONDS || classic_count > classic::BONDS || bytes.len() != le_end + classic_count * entry_length {
         return None;
     }
     for i in 0..count {
@@ -344,10 +370,17 @@ fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Opti
         }
     }
     for i in 0..classic_count {
-        let e = &bytes[le_end + i * CLASSIC_ENTRY..le_end + (i + 1) * CLASSIC_ENTRY];
+        let e = &bytes[le_end + i * entry_length..le_end + (i + 1) * entry_length];
         if e[6] & !flag::AUTHENTICATED != 0 || e[7] != 0 {
             return None;
         }
+        // Version 3's class of device, its top byte zero; version 2 has
+        // none (not known).
+        let class = match e.get(24..28) {
+            Some(&[c0, c1, c2, 0]) => u32::from_le_bytes([c0, c1, c2, 0]),
+            Some(_) => return None,
+            None => 0,
+        };
         let mut peer = [0u8; 6];
         peer.copy_from_slice(&e[0..6]);
         let peer = crate::Address(peer);
@@ -356,7 +389,7 @@ fn read(bytes: &[u8], out: &mut [Option<Stored>; BONDS], classic_out: &mut [Opti
         }
         let mut key = [0u8; 16];
         key.copy_from_slice(&e[8..24]);
-        classic_out[i] = Some(classic::Bond { peer, key: Secret(key), authenticated: e[6] & flag::AUTHENTICATED != 0 });
+        classic_out[i] = Some(classic::Bond { peer, key: Secret(key), authenticated: e[6] & flag::AUTHENTICATED != 0, class });
         wipe(&mut key);
     }
     Some((count, classic_count))

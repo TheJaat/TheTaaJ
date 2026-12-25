@@ -43,8 +43,11 @@
 //!     control and interrupt channels opened (only on an authenticated
 //!     link), its reports typed as an LE keyboard's. A Just Works one is
 //!     closed and its bond forgotten, as on LE;
-//!   - a classic device whose class a search said is audio (a headset,
-//!     headphones, a speaker: `a2dp::is_audio_class`) paired or secured:
+//!   - a classic device whose class of device is audio (a headset,
+//!     headphones, a speaker: `a2dp::is_audio_class`) paired or secured -
+//!     the class a search found, the one its own page carried, or the one
+//!     kept with its bond (k219-reconnect-1: so a bonded headset back
+//!     after btd starts again, or after a reboot, needs no search):
 //!     A2DP's source run on it instead (`bluetooth::a2dp`, k219-a2dp-1),
 //!     Just Works enough (AVDTP needs encryption, not a passkey), and the
 //!     headset ready is the sound card served on "bluetooth.audio"
@@ -468,9 +471,10 @@ fn bonds_text(bonds: &Bonds) -> String {
     for bond in bonds.classic.iter().flatten() {
         let _ = writeln!(
             text,
-            "{} classic, {}",
+            "{} classic, {}{}",
             bond.peer,
-            if bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" }
+            if bond.authenticated { "protected against a man in the middle" } else { "Just Works: not protected against a man in the middle" },
+            if bluetooth::a2dp::is_audio_class(bond.class) { ", audio" } else { "" }
         );
     }
     for stored in bonds.le.iter().flatten() {
@@ -793,8 +797,14 @@ fn act_classic<T: bluetooth::Transport>(
     speakers: &mut Speakers,
     found: &[Option<Found>],
 ) {
-    // A device whose class a search found to be audio: a headset.
-    let audio = |peer: &bluetooth::Address| found.iter().flatten().any(|f| !f.le && f.address == *peer && f.class.is_some_and(bluetooth::a2dp::is_audio_class));
+    // A headset: its class of device audio - the pairer's (a search's
+    // given at connect, the device's page's, or the one kept with its
+    // bond: k219-reconnect-1), else a search's since (a bond kept before
+    // classes were, by bond format 2).
+    let audio = |peer: &bluetooth::Address, class: u32| match class {
+        0 => found_class(found, peer).is_some_and(bluetooth::a2dp::is_audio_class),
+        class => bluetooth::a2dp::is_audio_class(class),
+    };
     match d {
         classic::Do::Command { opcode, parameters } => {
             if let Err(why) = controller.send(opcode, parameters) {
@@ -827,9 +837,12 @@ fn act_classic<T: bluetooth::Transport>(
         classic::Do::Connected { handle, peer } => println!("[btd] link {handle:#x} to {peer} (classic): connected, as asked; securing it"),
         classic::Do::Back { handle, peer } => {
             println!("[btd] link {handle:#x}: {peer} classic is back (it connected to this host): securing it with its bond");
+            // A keyboard's own channels are awaited on it
+            // (`Keyboards::start_classic`); a headset's source opens its
+            // channels itself, and lets `back` go.
             keyboards.back = Some(handle);
         }
-        classic::Do::Paired { handle, peer, authenticated } => {
+        classic::Do::Paired { handle, peer, authenticated, class } => {
             let mut text = String::new();
             let _ = writeln!(
                 text,
@@ -839,13 +852,14 @@ fn act_classic<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-            if audio(&peer) {
+            if audio(&peer, class) {
+                keyboards.back = keyboards.back.filter(|&b| b != handle);
                 speakers.start(handle, peer, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
             } else {
                 keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
             }
         }
-        classic::Do::Secured { handle, peer, authenticated } => {
+        classic::Do::Secured { handle, peer, authenticated, class } => {
             let mut text = String::new();
             let _ = writeln!(
                 text,
@@ -855,7 +869,8 @@ fn act_classic<T: bluetooth::Transport>(
             println!("[btd] link {handle:#x}: {}", text.trim_end());
             reply(pairing.take(), OK, &text);
             let security = if authenticated { Security::Authenticated } else { Security::Encrypted };
-            if audio(&peer) {
+            if audio(&peer, class) {
+                keyboards.back = keyboards.back.filter(|&b| b != handle);
                 speakers.start(handle, peer, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
             } else {
                 keyboards.start_classic(handle, peer, security, now, engine, queue, info, &mut |h, r| disconnect(controller, h, r));
@@ -868,6 +883,11 @@ fn act_classic<T: bluetooth::Transport>(
             reply(pairing.take(), FAILED, &text);
         }
     }
+}
+
+/// The class of device a search found for classic device `peer`.
+fn found_class(found: &[Option<Found>], peer: &bluetooth::Address) -> Option<u32> {
+    found.iter().flatten().find(|f| !f.le && f.address == *peer).and_then(|f| f.class)
 }
 
 fn classic_why_text(why: classic::Why) -> String {
@@ -1528,7 +1548,8 @@ fn drive(
     macro_rules! classic_out {
         ($now:expr) => {
             &mut |d| {
-                bonded |= matches!(d, classic::Do::Paired { .. });
+                // A bond's link secured may have taught its bond a class.
+                bonded |= matches!(d, classic::Do::Paired { .. } | classic::Do::Secured { .. });
                 act_classic(d, &mut controller, &mut engine, &mut queue, &info, $now, &mut pairing, keyboards, speakers, &*found)
             }
         };
@@ -1865,7 +1886,9 @@ fn drive(
                             && !found.iter().flatten().any(|f| f.le && f.address.0 == peer.bytes)) =>
                 {
                     let address = bluetooth::Address(peer.bytes);
-                    match classic.connect(address, ms(now), classic_out!(now)) {
+                    // The class a search found, kept with the bond.
+                    let class = found_class(found, &address).unwrap_or(0);
+                    match classic.connect_with_class(address, class, ms(now), classic_out!(now)) {
                         Ok(()) => {
                             println!("[btd] radio {radio}: connecting to {address} (classic) to pair, as the user asked");
                             pairing = answer;
