@@ -33,6 +33,14 @@
 //!                                  read them first through a second
 //!                                  mapping; given back by
 //!                                  MEMORY_DISCARD (k208-zero-1)
+//!   heapswap two                 the same with two processes (K92,
+//!                                  k92-two-1): a ZERO object shared with
+//!                                  a second process (`heapswap two-b`,
+//!                                  started by this one: run it as `with
+//!                                  programs heapswap two`), read first,
+//!                                  written by each, privately by the
+//!                                  second, discarded by each - both
+//!                                  processes' counts exact at every step
 //!   heapswap limit                 a swap object's pages touched past
 //!                                  this program's limit: it is ended
 //!                                  "out of memory", not left waiting
@@ -74,9 +82,11 @@ fn main() -> i64 {
         Some("hostile") => hostile(),
         Some("deaf") => deaf(),
         Some("zero") => zero(),
+        Some("two") => two(),
+        Some("two-b") => two_b(),
         Some("limit") => limit(),
         _ => {
-            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | limit");
+            println!("usage: heapswap touch MIB [reserve] | malloc ROUNDS [reserve] | pressure MIB | survive [SECONDS] | hostile | deaf | zero | two | limit");
             2
         }
     }
@@ -674,6 +684,367 @@ fn zero() -> i64 {
         if seen_wrong == 0 { "a second mapping read first saw every write".into() } else { alloc::format!("a second mapping read first: {seen_wrong} words WRONG") }
     );
     i64::from(!right)
+}
+
+/// `two`'s pager thread: what it was asked for (never, for ZERO), and
+/// whether it has started - waited for before the first count, so that
+/// its stack and buffers are counted before it, not in it.
+static TWO_FILLS: AtomicU64 = AtomicU64::new(0);
+static TWO_DONE: AtomicBool = AtomicBool::new(false);
+static TWO_UP: AtomicBool = AtomicBool::new(false);
+
+/// `two`'s object: its pages, and the three written - W by heapswap (A),
+/// V by the second process (B) through its shared mapping, P by B
+/// privately and later by A.
+const TWO_PAGES: u64 = 64;
+const TWO_W: u64 = 3;
+const TWO_V: u64 = 17;
+const TWO_P: u64 = 40;
+/// Written by the kernel, a message B receives into its shared mapping.
+const TWO_R: u64 = 50;
+/// Who wrote a word: A, B through its shared mapping, B privately.
+const BY_A: u64 = 0xA;
+const BY_B: u64 = 0xB;
+const BY_B_PRIVATE: u64 = 0xC;
+/// The kernel, for A: the page of a message from A, received by B.
+const BY_MESSAGE: u64 = 0xD;
+
+/// The word `who` writes at both ends of page `n`.
+fn two_word(n: u64, who: u64) -> u64 {
+    0x5a5a_0000_0000_0000 | (who << 32) | n
+}
+
+/// B's steps, asked by A one at a time (the request's one byte); B
+/// answers each with its `memory_used` and the words it found wrong.
+mod two_step {
+    /// The object's handle comes with it: B maps it twice, shared and
+    /// writable, and private (K201).
+    pub const MAP: u8 = 0;
+    pub const PING: u8 = 1;
+    pub const CHECK_ZERO: u8 = 2;
+    pub const CHECK_A_WROTE: u8 = 3;
+    pub const WRITE_V: u8 = 4;
+    pub const WRITE_PRIVATE: u8 = 5;
+    pub const CHECK_A_WROTE_P: u8 = 6;
+    /// The next message, a page, is received into the shared mapping's
+    /// page R: the kernel writes it.
+    pub const RECEIVE_R: u8 = 7;
+    pub const CHECK_DISCARDED: u8 = 8;
+    pub const WRITE_V_AGAIN: u8 = 9;
+    pub const DISCARD_V: u8 = 10;
+    pub const END: u8 = 11;
+}
+
+/// The words of `two`'s object's pages mapped at `base` (both ends of
+/// each page) that are not `want(n)`.
+fn two_wrong(base: *const u8, want: impl Fn(u64) -> u64) -> u64 {
+    let page = taaj::page_size();
+    let mut wrong = 0;
+    for n in 0..TWO_PAGES {
+        for at in [0, page - 8] {
+            // SAFETY: n < TWO_PAGES and at < page: inside a mapping of
+            // the object, unmapped only after the last check.
+            if unsafe { (base.add((n * page + at) as usize) as *const u64).read_volatile() } != want(n) {
+                wrong += 1;
+            }
+        }
+    }
+    wrong
+}
+
+/// `who`'s word written at both ends of page `n` at `base`.
+fn two_write(base: *mut u8, n: u64, who: u64) {
+    let page = taaj::page_size();
+    for at in [0, page - 8] {
+        // SAFETY: as `two_wrong`; the mapping is writable (or private).
+        unsafe { (base.add((n * page + at) as usize) as *mut u64).write_volatile(two_word(n, who)) };
+    }
+}
+
+/// What page `n` holds if the pages in `written` were written, each by
+/// its writer, and the rest never (or discarded).
+fn two_holds(written: &[(u64, u64)]) -> impl Fn(u64) -> u64 + '_ {
+    move |n| written.iter().find(|(page, _)| *page == n).map_or(0, |&(page, who)| two_word(page, who))
+}
+
+/// K92 with two processes (k92-two-1): one ZERO object, made by this
+/// program (A, its pager too), shared with a second process (B: this
+/// program again, `heapswap two-b`, its handle sent on a channel), which
+/// maps it shared and writable, and private. Step by step, each counted
+/// in both processes' `memory_used` between two of B's answers:
+///
+///   1. A reads every page: zeros; A only its page tables, B nothing.
+///   2. B reads every page, both mappings: zeros; B only its page
+///      tables, A nothing - the shared zero page, not a frame each.
+///   3. A writes page W: both see it in every mapping (B's private one
+///      too: unwritten there, it is the object's); one frame, A's (the
+///      maker's), B nothing.
+///   4. B writes page V through its shared mapping: A sees it; the frame
+///      is charged to A, the maker, not to B.
+///   5. B writes P and W through its private mapping: two copies of its
+///      own, charged to B; A sees neither, nor B's shared mapping.
+///   6. A writes P: B's shared mapping sees it, its private copy stays.
+///   7. The kernel writes page R, read first by both: B receives a
+///      message from A, a page long, into it (`user_pages`' write, not
+///      a fault). Both see it; one frame, A's.
+///   8. A discards every page (MEMORY_DISCARD): A's four frames given
+///      back; both see zeros, but B's private copies stay, still B's.
+///   9. B writes V again, and 10. discards it through its mapping: one
+///      frame charged to A, then given back to A.
+///  11. B unmaps both mappings and ends: its two copies given back.
+///
+/// The counts are exact but for the page tables of 1 and 2 (at most 8).
+/// Nothing is given back or taken in a step but what it says: no thread
+/// ends and nothing is allocated between the counts (k92-discard-1's
+/// "129 of 128" was a thread's stack, unmapped inside a window), and
+/// the pager thread is running before the first. A process that starts
+/// another by `fork` would copy-on-write as B's private mapping does;
+/// TheTaaJ has none (`fork` is ENOSYS), so the private mapping stands
+/// for it.
+fn two() -> i64 {
+    let page = taaj::page_size();
+    let Ok((ours, theirs)) = taaj::channel_create() else { return 3 };
+    let Ok(memory) = taaj::memory_paged_flags(TWO_PAGES * page, theirs, 1, abi::pager::SWAP | abi::pager::ZERO) else {
+        println!("heapswap: two: the kernel refused SWAP | ZERO");
+        return 4;
+    };
+    let Ok(pager) = taaj::thread::spawn(move || {
+        let mut message = alloc::vec![0u8; abi::pager::HEADER + page as usize];
+        let zeros = alloc::vec![0u8; page as usize];
+        while !TWO_DONE.load(Ordering::Relaxed) {
+            let waited = taaj::object_wait_until(&[ours], taaj::ticks() + 10);
+            TWO_UP.store(true, Ordering::SeqCst);
+            if !matches!(waited, Ok(Some(_))) {
+                continue;
+            }
+            let Ok((n, _)) = taaj::receive(ours, &mut message, &mut []) else { return };
+            if let Some((abi::pager::FILL, _, offset)) = abi::pager::decode(&message[..n]) {
+                TWO_FILLS.fetch_add(1, Ordering::SeqCst);
+                let _ = taaj::memory_supply(memory, offset, &zeros);
+            }
+        }
+    }) else {
+        return 5;
+    };
+    let Ok(base) = taaj::memory_map(memory, true) else { return 6 };
+    let (Ok((to_b, its_requests)), Ok((its_replies, from_b))) = (taaj::channel_create(), taaj::channel_create()) else { return 7 };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), ..Default::default() };
+    let b = match taaj::start::start("heapswap", &["two-b"], given) {
+        Ok(b) => b,
+        Err(why) => {
+            println!("heapswap: two: the second process could not be started: {why}");
+            return 8;
+        }
+    };
+    // One of B's steps (with `handles`, and `more` as a second message
+    // if not empty): its memory_used and its wrong words; None if it did
+    // not answer in ten seconds (or ended).
+    let ask = |step: u8, handles: &[taaj::Handle], more: &[u8]| -> Option<(u64, u64)> {
+        taaj::send(to_b, &[step], handles).ok()?;
+        if !more.is_empty() {
+            taaj::send(to_b, more, &[]).ok()?;
+        }
+        let mut reply = [0u8; 16];
+        let (n, _) = taaj::receive_until(from_b, &mut reply, &mut [], taaj::ticks() + 10 * abi::TICKS_PER_SECOND).ok()?;
+        (n == 16).then(|| (u64::from_le_bytes(reply[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(reply[8..].try_into().unwrap_or([0; 8]))))
+    };
+    let Ok(copy) = taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) else { return 9 };
+    // The page B receives into page R, made now: nothing is allocated
+    // between the counts.
+    let mut message = alloc::vec![0u8; page as usize];
+    message[..8].copy_from_slice(&two_word(TWO_R, BY_MESSAGE).to_le_bytes());
+    message[page as usize - 8..].copy_from_slice(&two_word(TWO_R, BY_MESSAGE).to_le_bytes());
+    while !TWO_UP.load(Ordering::SeqCst) {
+        taaj::yield_now();
+    }
+    // Every count from here is between two of B's answers: (A's, B's)
+    // change in pages. Nothing is allocated, and no thread ends, until
+    // the last.
+    let mut counts = [(0i64, 0i64); 11];
+    let mut wrong = 0u64;
+    let mut answered = true;
+    let Some((mut b_used, _)) = ask(two_step::MAP, &[copy], &[]) else {
+        println!("heapswap: two: the second process did not map the object");
+        let _ = taaj::close(to_b);
+        let _ = taaj::wait_any(&[b]);
+        return 10;
+    };
+    let mut a_used = taaj::memory_used();
+    let delta = |now: u64, then: u64| (now as i64 - then as i64) / page as i64;
+    for (phase, count) in counts.iter_mut().enumerate() {
+        // A's part before B's step, B's step, and A's look after it.
+        let step = match phase {
+            0 => {
+                wrong += two_wrong(base, |_| 0);
+                two_step::PING
+            }
+            1 => two_step::CHECK_ZERO,
+            2 => {
+                two_write(base, TWO_W, BY_A);
+                wrong += two_wrong(base, two_holds(&[(TWO_W, BY_A)]));
+                two_step::CHECK_A_WROTE
+            }
+            3 => two_step::WRITE_V,
+            4 => two_step::WRITE_PRIVATE,
+            5 => {
+                two_write(base, TWO_P, BY_A);
+                two_step::CHECK_A_WROTE_P
+            }
+            6 => two_step::RECEIVE_R,
+            7 => {
+                if taaj::memory_discard(base, TWO_PAGES * page).is_err() {
+                    wrong += 1;
+                }
+                wrong += two_wrong(base, |_| 0);
+                two_step::CHECK_DISCARDED
+            }
+            8 => two_step::WRITE_V_AGAIN,
+            9 => two_step::DISCARD_V,
+            _ => two_step::END,
+        };
+        // RECEIVE_R's page follows the step at once: B waits for it.
+        let more: &[u8] = if step == two_step::RECEIVE_R { &message } else { &[] };
+        let Some((b_now, b_wrong)) = ask(step, &[], more) else {
+            answered = false;
+            break;
+        };
+        wrong += b_wrong;
+        wrong += match phase {
+            3 | 4 => two_wrong(base, two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B)])),
+            5 => two_wrong(base, two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B), (TWO_P, BY_A)])),
+            6 => two_wrong(base, two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B), (TWO_P, BY_A), (TWO_R, BY_MESSAGE)])),
+            8 => two_wrong(base, two_holds(&[(TWO_V, BY_B)])),
+            9 | 10 => two_wrong(base, |_| 0),
+            _ => 0,
+        };
+        let a_now = taaj::memory_used();
+        *count = (delta(a_now, a_used), delta(b_now, b_used));
+        (a_used, b_used) = (a_now, b_now);
+    }
+    let _ = taaj::close(to_b);
+    let ended = taaj::wait_any(&[b]).map_or(-1, |(_, code)| code);
+    let fills = TWO_FILLS.load(Ordering::SeqCst);
+    TWO_DONE.store(true, Ordering::Relaxed);
+    pager.join();
+    let _ = taaj::memory_unmap(base);
+    let _ = taaj::close(from_b);
+    let _ = taaj::close(b);
+    let _ = taaj::close(memory);
+    let _ = taaj::close(theirs);
+    let _ = taaj::close(ours);
+    // Exact, but for the page tables of the first reads.
+    let tables = |n: i64| (0..=8).contains(&n);
+    let want: [(i64, i64); 11] = [(0, 0), (0, 0), (1, 0), (1, 0), (0, 2), (1, 0), (1, 0), (-4, 0), (1, 0), (-1, 0), (0, -2)];
+    let counted = counts.iter().zip(want.iter()).enumerate().all(|(phase, (&(a, b), &(want_a, want_b)))| match phase {
+        0 => tables(a) && b == 0,
+        1 => a == 0 && tables(b),
+        _ => (a, b) == (want_a, want_b),
+    });
+    let right = answered && ended == 0 && fills == 0 && wrong == 0 && counted;
+    let c = |phase: usize| alloc::format!("A {:+}, B {:+}", counts[phase].0, counts[phase].1);
+    println!(
+        "heapswap: two: {TWO_PAGES} pages of a ZERO object shared with a second process; read first by A: {}; by B: {}; A wrote one: {}; B wrote one: {}; B wrote two privately: {}; A wrote one B holds privately: {}; the kernel wrote one, a message B received: {}; A discarded all: {}; B wrote one again: {}; B discarded it: {}; B unmapped and ended: {}; {fills} asked of the pager; {}{}",
+        c(0),
+        c(1),
+        c(2),
+        c(3),
+        c(4),
+        c(5),
+        c(6),
+        c(7),
+        c(8),
+        c(9),
+        c(10),
+        if wrong == 0 { "every word as each mapping should see it".into() } else { alloc::format!("{wrong} words WRONG") },
+        if !answered {
+            "; the second process stopped answering".into()
+        } else if ended != 0 {
+            alloc::format!("; the second process ended with {ended}")
+        } else {
+            alloc::string::String::new()
+        }
+    );
+    i64::from(!right)
+}
+
+/// `heapswap two`'s second process (B): its steps, asked on its standard
+/// input, answered on its standard output with its `memory_used` and the
+/// words it found wrong (two u64s). It allocates nothing after it has
+/// mapped the object: its counts are its mappings' alone.
+fn two_b() -> i64 {
+    let (Some(requests), Some(replies)) = (taaj::stdin(), taaj::stdout()) else { return 2 };
+    let page = taaj::page_size();
+    let mut shared: *mut u8 = core::ptr::null_mut();
+    let mut private: *mut u8 = core::ptr::null_mut();
+    loop {
+        let mut request = [0u8; 1];
+        let mut handles = [0u64; 1];
+        let Ok((_, count)) = taaj::receive(requests, &mut request, &mut handles) else { return 0 };
+        let mut wrong = 0u64;
+        // Copies of the two mappings' places (`move`): MAP sets them.
+        let both = move |want: &dyn Fn(u64) -> u64, private_want: &dyn Fn(u64) -> u64| two_wrong(shared, want) + two_wrong(private, private_want);
+        match request[0] {
+            two_step::MAP if count == 1 => {
+                let (Ok(writable), Ok(copy)) = (taaj::memory_map(handles[0], true), taaj::memory_map_private(handles[0])) else { return 3 };
+                let _ = taaj::close(handles[0]);
+                (shared, private) = (writable, copy);
+            }
+            two_step::PING => {}
+            two_step::CHECK_ZERO => wrong = both(&|_| 0, &|_| 0),
+            two_step::CHECK_A_WROTE => {
+                let holds = two_holds(&[(TWO_W, BY_A)]);
+                wrong = both(&holds, &holds);
+            }
+            two_step::WRITE_V => {
+                two_write(shared, TWO_V, BY_B);
+                let holds = two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B)]);
+                wrong = both(&holds, &holds);
+            }
+            two_step::WRITE_PRIVATE => {
+                two_write(private, TWO_P, BY_B_PRIVATE);
+                two_write(private, TWO_W, BY_B_PRIVATE);
+                wrong = both(&two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B)]), &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_V, BY_B), (TWO_P, BY_B_PRIVATE)]));
+            }
+            two_step::CHECK_A_WROTE_P => {
+                wrong = both(&two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B), (TWO_P, BY_A)]), &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_V, BY_B), (TWO_P, BY_B_PRIVATE)]));
+            }
+            two_step::RECEIVE_R => {
+                // SAFETY: TWO_R < TWO_PAGES: one page of the shared
+                // mapping, writable; the kernel writes it, not this
+                // program.
+                let into = unsafe { core::slice::from_raw_parts_mut(shared.add((TWO_R * page) as usize), page as usize) };
+                if !matches!(taaj::receive(requests, into, &mut []), Ok((n, 0)) if n == page as usize) {
+                    wrong += 1;
+                }
+                let holds = two_holds(&[(TWO_W, BY_A), (TWO_V, BY_B), (TWO_P, BY_A), (TWO_R, BY_MESSAGE)]);
+                wrong += both(&holds, &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_V, BY_B), (TWO_P, BY_B_PRIVATE), (TWO_R, BY_MESSAGE)]));
+            }
+            two_step::CHECK_DISCARDED => wrong = both(&|_| 0, &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_P, BY_B_PRIVATE)])),
+            two_step::WRITE_V_AGAIN => {
+                two_write(shared, TWO_V, BY_B);
+                let holds = two_holds(&[(TWO_V, BY_B)]);
+                wrong = both(&holds, &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_V, BY_B), (TWO_P, BY_B_PRIVATE)]));
+            }
+            two_step::DISCARD_V => {
+                // SAFETY: TWO_V < TWO_PAGES: a page of the shared mapping.
+                if taaj::memory_discard(unsafe { shared.add((TWO_V * page) as usize) }, page).is_err() {
+                    wrong += 1;
+                }
+                wrong += both(&|_| 0, &two_holds(&[(TWO_W, BY_B_PRIVATE), (TWO_P, BY_B_PRIVATE)]));
+            }
+            two_step::END => {
+                let _ = taaj::memory_unmap(shared);
+                let _ = taaj::memory_unmap(private);
+            }
+            _ => return 4,
+        }
+        let mut reply = [0u8; 16];
+        reply[..8].copy_from_slice(&taaj::memory_used().to_le_bytes());
+        reply[8..].copy_from_slice(&wrong.to_le_bytes());
+        if taaj::send(replies, &reply, &[]).is_err() || request[0] == two_step::END {
+            return 0;
+        }
+    }
 }
 
 /// Supplies refused at `limit`'s limit, counted by its pager thread.
