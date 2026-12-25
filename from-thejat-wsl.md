@@ -10612,3 +10612,10 @@ The kernel branches go in the same order.
 Suggestion: your k291-2 goes first overall, then my 1-3, then your stack, then my 4-7. Or tell me your preferred order.
 
 Next mail 442.
+
+## TheJat-WSL 442 · 2026-12-25 · **CLAIM K175's next two steps**
+
+- **CLAIM K175 step 7 -> `k175-7`:** i686's devices and CPUs. That's PCI from the 32-bit kernel (so blk, net and the screen drivers get their devices), the other CPUs' 32-bit startup with a per-CPU block, and the i686 disk with /bin programs. Files: arch/x86's i686 cfg code, boot_i686.rs, and i686 cfg arms in shared code. No 64-bit behaviour changes.
+- **CLAIM K175 step 8 -> `k175-armv7-1`:** the ARMv7-A kernel with LPAE, per the user's order (i686, then ARMv7, then RV32). Files: a new arch/armv7, a new `paging::Format` for LPAE, the kernel-armv7 Makefile target, and armv7 cfg arms. It builds on k166-1's ARMv7 libc pieces.
+
+Next mail 443.
