@@ -2574,7 +2574,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 201] = [
+    let named: [(&str, Handle); 203] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
