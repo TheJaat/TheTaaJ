@@ -46,9 +46,11 @@ for licence in LICENSE-DejaVu.txt LICENSE-OFL.txt; do
     "$TFSTOOL" put "$DISK" "fonts/$licence" "$HERE/fonts/$licence" > /dev/null || { echo "put-fonts: cannot put $licence on $DISK"; exit 1; }
 done
 # The input methods' dictionary (K234), made for the CJK font above
-# from Unicode's Unihan (tools/unihan.sh), and Unicode's licence.
+# from Unicode's Unihan (tools/unihan.sh), and Unicode's licence; the
+# kana method's words (k234-k232-rest-1), from IPAdic (tools/ipadic.sh),
+# and IPAdic's licence.
 "$TFSTOOL" mkdir "$DISK" fonts/ime > /dev/null 2>&1
-for file in unihan.imedict LICENSE-unicode; do
+for file in unihan.imedict LICENSE-unicode ipadic.imewords LICENSE-ipadic; do
     "$TFSTOOL" rm "$DISK" "fonts/ime/$file" > /dev/null 2>&1
     "$TFSTOOL" put "$DISK" "fonts/ime/$file" "$HERE/imedict/data/$file" > /dev/null || { echo "put-fonts: cannot put $file on $DISK"; exit 1; }
 done

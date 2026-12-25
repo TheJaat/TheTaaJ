@@ -10,7 +10,10 @@
 //! Gujarati by Devanagari's spelling, `ime gujarati &`; or (k234-ime-2)
 //! the other Indian scripts by the same spelling with each one's own
 //! rules, `ime bengali &`, `punjabi`, `tamil`, `telugu`, `kannada`,
-//! `malayalam`. Several at once (ime-5):
+//! `malayalam`, and (k234-k232-rest-1) `oriya` (or `odia`). With the
+//! word dictionary on the disk (k234-k232-rest-1, IPAdic's), kana cuts
+//! a whole sentence into phrases: the digits choose the first phrase's
+//! words, space commits the sentence converted. Several at once (ime-5):
 //! `ime hangul kana &` holds both, the first in use, and F8 turns to the
 //! next - what is being composed committed first, so nothing typed is
 //! lost. `ime pinyin &` starts it: its window tells the
@@ -52,6 +55,11 @@ const HEIGHT: u32 = 64;
 const DICTIONARY: &str = "fonts/ime/unihan.imedict";
 /// The most of it read (the file is 90 KB).
 const DICTIONARY_MAX: usize = 1 << 20;
+/// The kana method's word dictionary (k234-k232-rest-1, IPAdic's;
+/// tools/put-fonts.sh puts it there).
+const WORDS: &str = "fonts/ime/ipadic.imewords";
+/// The most of it read (the file is 6.1 MiB).
+const WORDS_MAX: usize = 8 << 20;
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -61,6 +69,37 @@ macro_rules! log {
         line.push('\n');
         let _ = taaj::debug_write(line.as_bytes());
     }};
+}
+
+/// A text file of the disk read whole, at most `max` bytes (MaK-WSL's
+/// 302: the program's memory is never decided by a file's size, even a
+/// system file's - a damaged or replaced one would take the heap at the
+/// first key), leaked to be `'static`; None, said with `otherwise`, if
+/// it is missing, too long or not UTF-8.
+fn read_text(files: &taaj::files::Files, path: &str, max: usize, otherwise: &str) -> Option<&'static str> {
+    let mut bytes = alloc::vec::Vec::new();
+    let mut too_long = false;
+    let read = files.read(path, |piece| {
+        if too_long || bytes.len() + piece.len() > max {
+            too_long = true;
+            bytes = alloc::vec::Vec::new();
+            return;
+        }
+        bytes.extend_from_slice(piece);
+    });
+    if let Err(error) = read {
+        log!("no {path} ({}): {otherwise}", error.describe());
+        return None;
+    }
+    if too_long {
+        log!("{path} is longer than {} KiB: {otherwise}", max / 1024);
+        return None;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        log!("{path} is not UTF-8: {otherwise}");
+        return None;
+    };
+    Some(alloc::boxed::Box::leak(text.into_boxed_str()))
 }
 
 struct Composer {
@@ -84,10 +123,10 @@ impl Composer {
         let format = self.window.format();
         let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
         let mut line = String::new();
-        let mut out = [Candidate { text: "", letters: 0 }; CANDIDATES_MAX];
+        let mut out = [Candidate::EMPTY; CANDIDATES_MAX];
         let shown = self.ime.shown(&mut out);
         for (n, candidate) in shown.iter().enumerate() {
-            let _ = write!(line, "{}.{} ", n + 1, candidate.text);
+            let _ = write!(line, "{}.{} ", n + 1, candidate.text());
         }
         let composition = self.ime.composition();
         // Devanagari and Gujarati have no candidates: what the letters
@@ -113,7 +152,12 @@ impl Composer {
         if kana && !composition.is_empty() {
             // With kanji offered (ime-6), their digits come first and the
             // line is shorter: what space commits, the kana.
-            if shown.is_empty() {
+            // With the word dictionary (k234-k232-rest-1), the digits
+            // are the first phrase's, and space commits the sentence
+            // converted: shown with that phrase in brackets.
+            if let Some((converted, first)) = self.ime.conversion() {
+                let _ = write!(line, " space: [{}]{}", &converted[..first], &converted[first..]);
+            } else if shown.is_empty() {
                 let _ = write!(line, "space or Enter: {}   F7 or Ctrl+K: katakana", self.ime.preview());
             } else {
                 let _ = write!(line, " space: {}", self.ime.preview());
@@ -145,45 +189,35 @@ impl Composer {
     /// The big dictionary read from the disk (k234-2), once: given to
     /// the method for as long as the program runs (so leaked, to be
     /// `'static` as candidates are). Without it, the built-in tables.
+    /// And (k234-k232-rest-1) the kana method's word dictionary, if kana
+    /// is one of the methods held: without it, a word at a time.
     fn look_for_dictionary(&mut self) {
         if self.looked_for_dictionary {
             return;
         }
         self.looked_for_dictionary = true;
         let Some(files) = taaj::file_service() else { return };
-        // At most DICTIONARY_MAX: the program's memory is never decided
-        // by a file's size, even a system file's - a damaged or replaced
-        // one would take the heap at the first key (MaK-WSL's 302).
-        let mut bytes = alloc::vec::Vec::new();
-        let mut too_long = false;
-        let read = files.read(DICTIONARY, |piece| {
-            if too_long || bytes.len() + piece.len() > DICTIONARY_MAX {
-                too_long = true;
-                bytes = alloc::vec::Vec::new();
-                return;
+        if let Some(text) = read_text(&files, DICTIONARY, DICTIONARY_MAX, "the built-in tables only") {
+            match imedict::Dictionary::parse(text) {
+                Ok(dictionary) => {
+                    let count = |name| dictionary.section(name).map_or(0, |s| s.len());
+                    log!("dictionary: {} pinyin, {} kana, {} hangul readings", count(imedict::PINYIN), count(imedict::KANA), count(imedict::HANGUL));
+                    self.ime.set_dictionary(alloc::boxed::Box::leak(alloc::boxed::Box::new(dictionary)));
+                }
+                Err(error) => log!("{DICTIONARY} refused ({error:?}): the built-in tables only"),
             }
-            bytes.extend_from_slice(piece);
-        });
-        if let Err(error) = read {
-            log!("no dictionary ({DICTIONARY}: {}): the built-in tables only", error.describe());
+        }
+        if !self.methods.all().contains(&Method::Kana) {
             return;
         }
-        if too_long {
-            log!("{DICTIONARY} is longer than {} KiB: the built-in tables only", DICTIONARY_MAX / 1024);
-            return;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            log!("{DICTIONARY} is not UTF-8: the built-in tables only");
-            return;
-        };
-        let text: &'static str = alloc::boxed::Box::leak(text.into_boxed_str());
-        match imedict::Dictionary::parse(text) {
-            Ok(dictionary) => {
-                let count = |name| dictionary.section(name).map_or(0, |s| s.len());
-                log!("dictionary: {} pinyin, {} kana, {} hangul readings", count(imedict::PINYIN), count(imedict::KANA), count(imedict::HANGUL));
-                self.ime.set_dictionary(alloc::boxed::Box::leak(alloc::boxed::Box::new(dictionary)));
+        if let Some(text) = read_text(&files, WORDS, WORDS_MAX, "kana converts a word at a time") {
+            match imedict::words::Words::parse(text) {
+                Ok(words) => {
+                    log!("words: {} readings", words.len());
+                    self.ime.set_words(alloc::boxed::Box::leak(alloc::boxed::Box::new(words)));
+                }
+                Err(error) => log!("{WORDS} refused ({error:?}): kana converts a word at a time"),
             }
-            Err(error) => log!("{DICTIONARY} refused ({error:?}): the built-in tables only"),
         }
     }
 
@@ -199,7 +233,7 @@ fn main() -> i64 {
     let methods = match Methods::from_names(arguments.iter().map(|name| name.as_bytes())) {
         Ok(methods) => methods,
         Err(name) => {
-            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana, gujarati, bengali, gurmukhi, tamil, telugu, kannada, malayalam)", core::str::from_utf8(name).unwrap_or("?"));
+            eprintln!("ime: no input method \"{}\" (there are: pinyin, devanagari, hangul, kana, gujarati, bengali, gurmukhi, tamil, telugu, kannada, malayalam, oriya)", core::str::from_utf8(name).unwrap_or("?"));
             return 1;
         }
     };

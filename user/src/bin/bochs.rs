@@ -136,6 +136,18 @@ fn main() -> i64 {
         // The words are the edid crate's (`summary`), the same as gpu's.
         Ok(found) => {
             println!("[bochs] the monitor: {}", found.edid.summary());
+            // Its size is not told to the display (k234-k232-rest-1,
+            // K232): this device is only ever an emulator's (QEMU's,
+            // Bochs's, VirtualBox's 1234:1111), whose EDID is made up -
+            // QEMU's from the mode at 100 dpi, whatever the host's
+            // monitor - so a dpi from it would say nothing of the screen
+            // it is shown on. The display keeps the size rule for it
+            // (`gui::screen::Physical::Unknown`), as for ramfb, which has
+            // no EDID at all.
+            match found.edid.size_mm() {
+                Some((w, h)) => println!("[bochs] its size, {w}x{h} mm, is an emulator's: the display keeps the size rule"),
+                None => println!("[bochs] it gives no size: the display keeps the size rule"),
+            }
             if let Some(cta) = &found.cta {
                 println!("[bochs] its {}", cta.summary());
             }

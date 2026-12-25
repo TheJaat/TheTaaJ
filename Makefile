@@ -3061,6 +3061,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 	@# The input methods' dictionary (K234) and its generator.
 	cd imedict && cargo test
 	cd tools/mkimedict && cargo test
+	cd tools/mkimewords && cargo test
 	@# TPM 2.0 sealing (K182): against swtpm if the host has it.
 	cd tpm2 && cargo test
 	cd wav && cargo test
@@ -5010,15 +5011,20 @@ composebench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
 	@echo "composebench64-test passed"
 
+GUI64_DISK_BLOCKS = 12288
 gui64-test: iso64 cprogs64 tfstool-rs
 	@# 24 MiB: the input method, gldemo, browse, clock and calendar
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
 	@# go on this disk, more than on any other. 16 MiB left 158 blocks
 	@# free of the 160 asked for (night-b5's journal entry).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
+	@# 48 MiB since k234-k232-rest-1: the kana method's words (6.1 MiB)
+	@# did not fit on 32 ("put: no free blocks").
+	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
-	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
+	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it,
+	@# and the kana method's words (k234-k232-rest-1, 6.1 MiB).
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
+	@$(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/ipadic.imewords imedict/data/ipadic.imewords > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
@@ -5095,7 +5101,9 @@ LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
 LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 # 20 MiB since night-b3: with the programs night-b3's branches made
 # bigger, 16 MiB left the fonts no room ("put: no free blocks").
-LANGUAGES_DISK_BLOCKS = 8192
+# 40 MiB since k234-k232-rest-1: put-fonts.sh puts the kana method's
+# words (6.1 MiB) with the fonts.
+LANGUAGES_DISK_BLOCKS = 10240
 
 languages64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS))

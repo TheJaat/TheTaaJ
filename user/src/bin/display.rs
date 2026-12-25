@@ -2889,6 +2889,48 @@ impl Server {
         let screen = self.desktop.screen();
         self.damage.add(screen);
         self.rescale_all();
+        self.fit_terminal();
+    }
+
+    /// The terminal's window fitted to the first monitor's part of the
+    /// desktop (k234-k232-rest-1, K232): put and sized as
+    /// `gui::terminal::place` works out from that part's size - its
+    /// monitor's scale, the dpi's or one chosen by hand. The terminal
+    /// sizes its window by the size rule (`gui::screen::desktop` of the
+    /// framebuffer it is told: it knows nothing of monitors or inches),
+    /// so a 2560x1440 panel of 100 dpi, at 1, had it placed for 1280x720
+    /// (desktop-k232-2's "What is next"). When the layout changes and
+    /// when its window opens; its program is asked for the size
+    /// (`ask_size`, `Event::Resize`, which it answers as any resize)
+    /// only if it differs.
+    fn fit_terminal(&mut self) {
+        let Some(first) = self.screen.layout.monitors().first().copied() else { return };
+        let (width, height) = first.desk_size();
+        let Some(mut place) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS) else { return };
+        // No wider or taller than a window may be (SIZE_MAX, 2048): a
+        // 2560x1440 desktop at scale 1 has room for 141 columns of 18
+        // pixels, 2550 - fewer cells, still centred.
+        let most = gui::protocol::SIZE_MAX as usize;
+        if place.content_width as usize > most || place.content_height as usize > most {
+            let columns = place.columns.min((most - 2 * place.pad) / place.cell_width);
+            let rows = place.rows.min((most - 2 * place.pad) / place.cell_height);
+            let Some(fitted) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, columns, rows) else { return };
+            place = fitted;
+        }
+        self.terminal_at = (first.desk_x as i32 + place.frame_x, place.frame_y);
+        let Some(id) = self.terminal else { return };
+        let Some((frame, content)) = self.desktop.window(id).map(|window| (window.frame(), window.content)) else { return };
+        if (frame.x, frame.y) != self.terminal_at {
+            let moved = self.desktop.place(id, self.terminal_at.0, self.terminal_at.1);
+            self.apply(moved);
+        }
+        if (content.width, content.height) != (place.content_width, place.content_height) {
+            println!(
+                "[display] the terminal's window fitted to a {width}x{height} desktop: {}x{} at ({}, {}), {}x{} cells",
+                place.content_width, place.content_height, self.terminal_at.0, self.terminal_at.1, place.columns, place.rows
+            );
+            self.ask_size(id, (place.content_width, place.content_height), first.scale);
+        }
     }
 
     /// `display scale N OUTPUT` (desktop-k232-1): an output's scale
@@ -3504,6 +3546,11 @@ impl Server {
             println!("[display] window {id} opened on output {}, the pointer's", self.screen.layout.output_at(frame.x));
         }
         self.apply(response);
+        // The terminal's window as the monitor's scale wants it, not as
+        // the terminal's size rule made it (k234-k232-rest-1).
+        if terminal {
+            self.fit_terminal();
+        }
     }
 
     /// A message on a program's window channel; false if the channel is

@@ -1,0 +1,10 @@
+[package]
+name = "mkimewords"
+version = "0.1.0"
+edition = "2021"
+description = "Makes imedict/data/ipadic.imewords from IPAdic (K234)"
+publish = false
+
+[dependencies]
+imedict = { path = "../../imedict" }
+ttf = { path = "../../ttf" }

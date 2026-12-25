@@ -159,9 +159,10 @@ fn the_kanji_dictionarys_words_are_in_the_disks_font() {
 }
 
 /// The other Indic methods (k234-ime-2): Bengali, Gurmukhi, Tamil,
-/// Telugu, Kannada and Malayalam. The words the shaping reference has
-/// for each script's disk font, typed by ITRANS's spelling, must be
-/// those words (the reference's own characters: the decomposed nukta
+/// Telugu, Kannada and Malayalam; and Oriya (k234-k232-rest-1). The
+/// words the shaping reference has for each script's disk font, typed
+/// by ITRANS's spelling, must be those words (the reference's own
+/// characters: the decomposed nukta
 /// forms, ক্ষ, ਸ਼੍ਰੀ, the tippi, the addak) and shape to HarfBuzz's glyphs
 /// and advances, with no glyph missing.
 #[test]
@@ -196,6 +197,29 @@ fn the_other_indic_methods_words_shape_as_harfbuzz_shapes_them() {
             Method::Malayalam,
             "NotoSansMalayalam-Regular.ttf",
             &[("malayALaM", "മലയാളം"), ("kSha", "ക്ഷ"), ("ko", "കൊ"), ("kra", "ക്ര"), ("nRa", "ന്റ"), ("kka", "ക്ക"), ("strI", "സ്ത്രീ"), ("kau", "കൌ")],
+        ),
+        // Oriya (k234-k232-rest-1): the reference's nine words and six
+        // more for its own spellings (v and w, y two ways, Rh).
+        (
+            Method::Oriya,
+            "NotoSansOriya-Regular.ttf",
+            &[
+                ("oRiA", "ଓଡ଼ିଆ"),
+                ("ki", "କି"),
+                ("rka", "ର୍କ"),
+                ("ksha", "କ୍ଷ"),
+                ("ko", "କୋ"),
+                ("bhAShA", "ଭାଷା"),
+                ("prema", "ପ୍ରେମ"),
+                ("kta", "କ୍ତ"),
+                ("shrI", "ଶ୍ରୀ"),
+                ("vidyA", "ବିଦ୍ୟା"),
+                ("bijaya", "ବିଜୟ"),
+                ("yoga", "ଯୋଗ"),
+                ("weba", "ୱେବ"),
+                ("bhArata", "ଭାରତ"),
+                ("Rhaka", "ଢ଼କ"),
+            ],
         ),
     ];
     for &(method, file, words) in scripts {
