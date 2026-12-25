@@ -133,9 +133,30 @@ impl Socket {
     }
 
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
-    /// rather than wait.
+    /// rather than wait. A wait ends with EINTR if a handler installed
+    /// without SA_RESTART runs on this thread meanwhile (eintr-1,
+    /// interrupt.rs): it is made here, on what `ready` says to wait on,
+    /// and each look after it does not wait.
     fn receive(&mut self, out: &mut [u8], dont_wait: bool) -> Result<(usize, Option<(Ip, u16)>), c_int> {
-        let deadline = if dont_wait { 0 } else { u64::MAX };
+        if dont_wait {
+            return self.receive_now(out);
+        }
+        let unless = crate::interrupt::Unless::restartable();
+        loop {
+            match self.receive_now(out) {
+                Err(EAGAIN) => {}
+                got => return got,
+            }
+            let Some(entry) = self.ready().wait_on else { continue };
+            if unless.wait(&[entry], None) == Err(Error::Interrupted) {
+                return Err(EINTR);
+            }
+        }
+    }
+
+    /// `receive` that does not wait: EAGAIN if nothing is there.
+    fn receive_now(&mut self, out: &mut [u8]) -> Result<(usize, Option<(Ip, u16)>), c_int> {
+        let deadline = 0;
         match &mut self.is {
             Is::Connected { stream, .. } => match stream.read_until(out, deadline) {
                 Ok(Some(count)) => Ok((count, None)),
@@ -208,12 +229,16 @@ impl Socket {
                 if bytes.len() > most {
                     return Err(EMSGSIZE);
                 }
+                let unless = crate::interrupt::Unless::restartable();
                 loop {
                     match socket.send_to(ip, port, bytes) {
                         Ok(()) => return Ok(bytes.len()),
                         Err(Error::QueueFull) if dont_wait => return Err(EAGAIN),
+                        // Room, or a handler without SA_RESTART (eintr-1).
                         Err(Error::QueueFull) => {
-                            let _ = taaj::wait_writable(socket.channel(), None);
+                            if unless.wait(&[[socket.channel(), abi::wait::WRITABLE]], None) == Err(Error::Interrupted) {
+                                return Err(EINTR);
+                            }
                         }
                         Err(_) => return Err(EIO),
                     }
@@ -518,15 +543,22 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     };
     // Waiting for a connection, with only this socket's lock held.
     let six = socket.lock().six;
+    // A handler installed without SA_RESTART ends the wait (eintr-1):
+    // made here, each look at the listener not waiting.
+    let unless = crate::interrupt::Unless::restartable();
     let stream = {
         let mut socket = socket.lock();
-        let deadline = if socket.nonblocking { 0 } else { u64::MAX };
+        let nonblocking = socket.nonblocking;
         match &mut socket.is {
             Is::Listening(listener) => loop {
-                match listener.accept_until(deadline) {
+                match listener.accept_until(0) {
                     Ok(Some(stream)) => break stream,
-                    Ok(None) if deadline == 0 => return fail(EAGAIN),
-                    Ok(None) => {}
+                    Ok(None) if nonblocking => return fail(EAGAIN),
+                    Ok(None) => {
+                        if unless.wait_ready(listener.channel()) == Err(Error::Interrupted) {
+                            return fail(EINTR);
+                        }
+                    }
                     Err(error) => return fail(reason(error)),
                 }
             },
