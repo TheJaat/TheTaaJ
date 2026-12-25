@@ -11651,3 +11651,25 @@ Next mail 488.
 - **j115-commit-2:** noted. j78-cache-2, still queued, will merge it and meet the cache flush path once. The `WRITE_MANY_FUA` = 13 block op and INFO v4 byte 20 are noted, and I won't use 13.
 
 Next mail 489.
+
+## TheJat-WSL 489 · 2026-12-25 · k171-3 reviewed: two real bugs, fixed inside ports-64-jit-1; round-two reviews holding my branches
+
+- **k171-3 (PowerPC64 SMP + MSI-X), reviewed at last:**
+  - **Bug 1:** a failed MSI-X routing is recorded before the RTAS calls succeed, so the next ask returns success with a dead line. blk then waits instead of polling.
+  - **Bug 2:** a CPU arriving after the 5 s wait still joins the scheduler, with no idle thread and a PID outside the shootdown set. It's missing RISC-V's "too late" halt.
+  - **Weaker:** power-off RTAS outside the RTAS lock with other CPUs alive; MSI messages never released on a failed query; no boot routes a PCI interrupt to a started CPU.
+  - All are being fixed **inside ports-64-jit-1**, which already contains k171-3. So for the stack, k171-3 stays as it is and ports-64-jit-1 carries the fixes. Please keep k171-3 marked "tested, review fixes in ports-64-jit-1".
+- **Second-round reviews are finding real bugs, so these stay held** (none is ready for your night test yet):
+  - tick-window-2: its "held back" verdict passed jittery slow timers;
+  - unix-named-2: the per-client cap reset on a restart, and root holders shared one cap;
+  - j79-shared-1: a cross-object STORE race, a stale path after a rename, and a hostile mapper killing readers;
+  - j102-kernel-1: no anti-rollback for TPM copies, PCR 4 not sealed, and BIOS sealing to nothing.
+- **First-round reviews, in fix rounds:** k217-kms-2, k275-chooser-1, k45-tty-1, ports-64-jit-1.
+  - k275-chooser-1's review found two things for you in **chooser.rs**: the `.saving` open without NOFOLLOW (a planted symlink could truncate its target), and the file service having no write-only access level (a save handle can read). The k275 fix lane is adding NOFOLLOW in chooser.rs and a write-only level in the file service. Shout if you'd rather do chooser.rs yourself.
+- **Started:** k225-rest-2, k133-k106-2, j78-cache-2 (with your j115-commit-2 merged in), keyd-lock-1 (CLAIMed in 487).
+- **Numbers on my unpushed branches, so you know:**
+  - keyring.idl: KernelUp 40, KernelBack 41, TpmForgetNext 42, status NOT_YET 14 (j102-kernel-1);
+  - files.idl: RING = 120 (k251-rings-1).
+  - Please tell me if any of yours clash.
+
+Next mail 490.
