@@ -4505,18 +4505,79 @@ rusthello64: rust-std libc64 cxx64
 rusthello-aarch64: rust-std cprogs-aarch64 cxx-aarch64
 	$(call rust-hello,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
 
-std64-test: iso64 cprogs64 tfstool-rs rusthello64
+# Rust's std as a shared library (K216 step 7, k216-shared-7):
+# libstd-HASH.so, built by tools/build-std-so.sh from the same patched
+# sources (it says why HASH, and why not -Zbuild-std), and rusthello
+# built -C prefer-dynamic against it - in RUST_STD_DIR/std-so/ARCH.
+# A std program is linked with libc.so and libunwind.so (the C++
+# port's, shared: one unwinder in a process) and, being a program,
+# libc_nonshared.a (the dynamic target's post-link-objects); the
+# library takes library_note.o. RUST_STD_DIR/ARCH-dyn holds them, as
+# ARCH holds the static link's (rust-std-libs). Static std stays the
+# default: nothing else changes.
+# rust-std-so ARCH C_DIR CXX_DIR: the library and its sysroot.
+define rust-std-so
+	@mkdir -p $(RUST_STD_DIR)/$(1)-dyn
+	@ln -sf $(abspath $(2))/libc.so $(abspath $(2))/libc_nonshared.a $(abspath $(2))/pic/library_note.o \
+	    $(abspath $(3))/shared/libunwind.so $(RUST_STD_DIR)/$(1)-dyn/
+	@# Named by std's libc crate (-lm, -lrt, ...): all of it is libc.so.
+	@for l in m rt pthread util dl; do [ -f $(RUST_STD_DIR)/$(1)-dyn/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)-dyn/lib$$l.a; done
+	@LLVM_NM=$(LLVM_NM) LLVM_OBJCOPY=$(LLVM_OBJCOPY) tools/build-std-so.sh $(1) $(RUST_STD_DIR)/std-so/$(1) $(RUST_STD_DIR)/$(1)-dyn
+endef
+# rust-hello-dyn ARCH: rusthello against it, in a directory of the
+# library's own name (cargo does not see a sysroot change), as
+# RUST_STD_DIR/rusthello-dyn-ARCH.
+define rust-hello-dyn
+	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
+	    RUSTFLAGS="--sysroot $(abspath $(RUST_STD_DIR))/std-so/$(1)/sysroot -L $(abspath $(RUST_STD_DIR))/$(1)-dyn -C prefer-dynamic -C link-arg=-lunwind -C link-arg=-s" \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zjson-target-spec \
+	    --target ../dynamic/$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/hello-dyn/$$(cat $(abspath $(RUST_STD_DIR))/std-so/$(1)/name)
+	@cp $(RUST_STD_DIR)/hello-dyn/$$(cat $(RUST_STD_DIR)/std-so/$(1)/name)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-dyn-$(1)
+endef
+# rust-std-package ARCH: the rust-std package, lib/libstd-HASH.so,
+# needing libc and libunwind; RUST_STD_DIR/std-so/ARCH/rust-std-VERSION.pkg.
+define rust-std-package
+	@$(PKGTOOL) pack $(RUST_STD_DIR)/std-so/$(1)/rust-std-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name rust-std \
+	    --version $(PACKAGE_VERSION) --summary "Rust's standard library, shared, for programs built against this very build of it" \
+	    --needs libc --needs libunwind --dir lib \
+	    --file lib/$$(cat $(RUST_STD_DIR)/std-so/$(1)/name)=$(RUST_STD_DIR)/std-so/$(1)/$$(cat $(RUST_STD_DIR)/std-so/$(1)/name) > /dev/null
+endef
+RUST_STD_PKG_X86 = $(RUST_STD_DIR)/std-so/x86_64/rust-std-$(PACKAGE_VERSION).pkg
+RUST_STD_PKG_A64 = $(RUST_STD_DIR)/std-so/aarch64/rust-std-$(PACKAGE_VERSION).pkg
+.PHONY: rusthello-dyn64 rusthello-dyn-aarch64 rust-std-package64 rust-std-package-aarch64
+rusthello-dyn64: rust-std libc-shared64 cxx-shared64 tfstool-rs
+	$(call rust-std-so,x86_64,$(C_BIN),$(CXX_X86_DIR))
+	$(call rust-hello-dyn,x86_64)
+	$(call rust-std-package,x86_64)
+rusthello-dyn-aarch64: rust-std libc-shared-aarch64 cxx-shared-aarch64 tfstool-rs
+	$(call rust-std-so,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
+	$(call rust-hello-dyn,aarch64)
+	$(call rust-std-package,aarch64)
+rust-std-package64: rusthello-dyn64
+rust-std-package-aarch64: rusthello-dyn-aarch64
+
+# The std test's disk has libc's, libunwind's and rust-std's packages in
+# use, and rusthello built both ways: /bin/rusthello (static, from the
+# shell) and /bin/drusthello (shared, started by sh, which asks imaged).
+std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
+std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64
 	$(call make-test-disk,$(STD64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
-	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
+	$(call put-store-package,$(STD64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(STD64_LOG).disk,$(RUST_STD_PKG_X86),rust-std)
+	$(call sign-disk-for,$(STD64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-x86_64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-x86_64)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-x86_64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/x86_64/name) \
+	    $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
 	@echo "std64-test passed"
 
-aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64
+aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
 	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
-	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
+	$(call put-store-package,$(STD_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
+	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_STD_PKG_A64),rust-std)
+	$(call sign-disk-for,$(STD_A64_LOG).disk,rusthello=$(RUST_STD_DIR)/rusthello-aarch64 drusthello=$(RUST_STD_DIR)/rusthello-dyn-aarch64)
+	@TFSTOOL=$(TFSTOOL_RS) DYN_PROGRAM=$(RUST_STD_DIR)/rusthello-dyn-aarch64 STD_SO=$$(cat $(RUST_STD_DIR)/std-so/aarch64/name) \
+	    $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
 	@echo "aarch64-std-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -8229,6 +8290,9 @@ endif
 CXX_X86_DIR   = $(BUILD_DIR)/cxx/x86_64
 CXX_A64_DIR   = $(BUILD_DIR)/cxx/aarch64
 CXX_PROGRAMS  = cxxhello cxxlib cxxfs
+# Built and tested, not put on the run disk (k216-shared-7): cxxnew, a
+# program's own operator new, which must reach libc++.so's code too.
+CXX_TEST_PROGRAMS = cxxnew
 CXX64_LOG     = $(BUILD_DIR)/cxx64.log
 CXX_A64_LOG   = $(BUILD_DIR)/aarch64/cxx.log
 CXX_SOURCES  := $(shell find ports/llvm/libcxx ports/llvm/libcxxabi ports/llvm/libunwind $(LIBC_DIR)/include -type f 2>/dev/null) \
@@ -8269,7 +8333,7 @@ cxx64: libc64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_X86_DIR)/libc++.a
 	@mkdir -p $(CXX_X86_DIR)/bin
-	@for program in $(CXX_PROGRAMS); do \
+	@for program in $(CXX_PROGRAMS) $(CXX_TEST_PROGRAMS); do \
 	    echo "  CXX     $$program.cpp"; \
 	    clang $(TAAJ_CXXFLAGS) -c $(LIBC_DIR)/programs/$$program.cpp -o $(CXX_X86_DIR)/bin/$$program.o || exit 1; \
 	    ld.lld $(TAAJ_CXX_LDFLAGS) $(CXX_X86_DIR)/bin/$$program.o $(CXX_X86_DIR)/libc++.a $(LIBC_A) \
@@ -8283,7 +8347,7 @@ cxx-aarch64: cprogs-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@$(MAKE) --no-print-directory $(CXX_A64_DIR)/libc++.a
 	@mkdir -p $(CXX_A64_DIR)/bin
-	@for program in $(CXX_PROGRAMS); do \
+	@for program in $(CXX_PROGRAMS) $(CXX_TEST_PROGRAMS); do \
 	    echo "  CXX     $$program.cpp (AArch64)"; \
 	    clang $(TAAJ_A64_CXXFLAGS) -c $(LIBC_DIR)/programs/$$program.cpp -o $(CXX_A64_DIR)/bin/$$program.o || exit 1; \
 	    ld.lld $(TAAJ_A64_CXX_LDFLAGS) $(CXX_A64_DIR)/bin/$$program.o $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a \
@@ -8293,20 +8357,96 @@ else
 	@echo "Clang or lld not found: no C++ for AArch64 (sudo apt install clang lld)"
 endif
 
+# C++ as shared libraries (K216 step 7, k216-shared-7): libunwind.so
+# and libc++.so (libc++abi in it), the same sources as libc++.a built a
+# second time position-independent by tools/build-cxx.sh (its "shared"
+# mode says how), against libc.so - and the C++ programs linked with
+# them, in CXX_DIR/dynamic: compiled -fPIE -fno-plt, linked -pie -z now
+# with libc_nonshared.a, as a C program linked with libc.so is
+# (build-libc-so.sh). No linker script: lld's own layout of a dynamic
+# program keeps .eh_frame, .eh_frame_hdr (PT_GNU_EH_FRAME) and
+# .dynamic, which libunwind (through dl_iterate_phdr) and imaged read;
+# user.ld throws the first away and cxx.ld has no .dynamic. imaged
+# links them ahead of time with /system/lib's libraries (the libc,
+# libunwind and libc++ packages, below), and every start keeps its own
+# random addresses.
+CXX_SHARED_PROGRAMS = $(CXX_PROGRAMS) $(CXX_TEST_PROGRAMS)
+# cxx-shared ARCH CXX_DIR C_DIR BASE CXXFLAGS LDFLAGS: the libraries, then
+# the programs (each again only when its source, or a library it is
+# linked with, is newer than it).
+define cxx-shared
+	@[ -f $(2)/shared/libc++.so ] && [ -z "$$(find $(CXX_SOURCES) $(3)/libc.so -newer $(2)/shared/libc++.so -print -quit)" ] \
+	    || LLVM_AR=$(LLVM_AR) LLVM_NM=$(LLVM_NM) tools/build-cxx.sh $(1) $(2) "$(4)" shared $(3)
+	@mkdir -p $(2)/dynamic
+	@for program in $(CXX_SHARED_PROGRAMS); do \
+	    [ -f $(2)/dynamic/$$program ] && [ -z "$$(find $(LIBC_DIR)/programs/$$program.cpp $(2)/shared/libc++.so $(3)/libc.so -newer $(2)/dynamic/$$program -print -quit)" ] && continue; \
+	    echo "  CXX     $$program.cpp (linked with libc++.so, $(1))"; \
+	    clang $(patsubst -fno-pic,-fPIE -fno-plt,$(5)) -c $(LIBC_DIR)/programs/$$program.cpp -o $(2)/dynamic/$$program.o || exit 1; \
+	    ld.lld -pie -z now -nostdlib --gc-sections -s --eh-frame-hdr $(6) $(2)/dynamic/$$program.o $(3)/libc_nonshared.a \
+	        $(2)/shared/libc++.so $(2)/shared/libunwind.so $(3)/libc.so -o $(2)/dynamic/$$program || exit 1; \
+	done
+endef
+.PHONY: cxx-shared64 cxx-shared-aarch64
+cxx-shared64: cxx64 libc-shared64
+ifeq ($(HAVE_CC),yes)
+	$(call cxx-shared,x86_64,$(CXX_X86_DIR),$(C_BIN),$(TAAJ_CXX_BASE),$(TAAJ_CXXFLAGS),)
+endif
+cxx-shared-aarch64: cxx-aarch64 libc-shared-aarch64
+ifeq ($(HAVE_CC),yes)
+	$(call cxx-shared,aarch64,$(CXX_A64_DIR),$(C_A64_BIN),$(TAAJ_A64_CXX_BASE),$(TAAJ_A64_CXXFLAGS),-z max-page-size=65536)
+endif
+
+# Their packages (k216-shared-7), as the base libc package (shlib-12):
+# signed by the build's key, each owning its library at /system/lib,
+# where imaged finds a program's DT_NEEDED by name and nowhere else.
+#   libunwind  lib/libunwind.so, needs libc: the one unwinder, for C++
+#              and for Rust's std (libstd-*.so needs it too)
+#   libc++     lib/libc++.so, needs libc and libunwind
+# On the run disk with libc's (RUN_LIBC_PACKAGE); on cxx-test's disk.
+LIBUNWIND_PKG_X86 = $(CXX_X86_DIR)/libunwind-$(PACKAGE_VERSION).pkg
+LIBUNWIND_PKG_A64 = $(CXX_A64_DIR)/libunwind-$(PACKAGE_VERSION).pkg
+LIBCXX_PKG_X86    = $(CXX_X86_DIR)/libc++-$(PACKAGE_VERSION).pkg
+LIBCXX_PKG_A64    = $(CXX_A64_DIR)/libc++-$(PACKAGE_VERSION).pkg
+# cxx-packages DIR: both packages from DIR/shared.
+define cxx-packages
+	@[ -f $(1)/shared/libunwind.so ] && [ -f $(1)/shared/libc++.so ] || { echo "FAIL: no libc++.so build in $(1) (make cxx-shared64 or cxx-shared-aarch64)" >&2; exit 1; }
+	@$(PKGTOOL) pack $(1)/libunwind-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name libunwind --version $(PACKAGE_VERSION) \
+	    --summary "the unwinder of C++ exceptions and Rust panics, shared: libunwind.so" --needs libc --dir lib \
+	    --file lib/libunwind.so=$(1)/shared/libunwind.so > /dev/null
+	@$(PKGTOOL) pack $(1)/libc++-$(PACKAGE_VERSION).pkg --key $(SIGNING_KEY).seed --name libc++ --version $(PACKAGE_VERSION) \
+	    --summary "the C++ standard library and its runtime, shared: libc++.so" --needs libc --needs libunwind --dir lib \
+	    --file lib/libc++.so=$(1)/shared/libc++.so > /dev/null
+endef
+.PHONY: cxx-package64 cxx-package-aarch64
+cxx-package64: cxx-shared64 libc-package64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call cxx-packages,$(CXX_X86_DIR))
+endif
+cxx-package-aarch64: cxx-shared-aarch64 libc-package-aarch64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	$(call cxx-packages,$(CXX_A64_DIR))
+endif
+
 # The C++ programs on TheTaaJ: cxxlib's checks of the language's runtime
 # and the library, an exception nobody catches, cxxhello.
-cxx64-test: iso64 cxx64 tfstool-rs
+# And the same programs linked with libc++.so (k216-shared-7): DYN_DIR
+# and the three packages, sh and top for the script's dynamic part.
+cxx64-test: iso64 user64 cprogs64 cxx64 cxx-package64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cxx-test.sh x86_64 $(ISO64_IMG) $(CXX64_LOG).disk $(CXX64_LOG) $(CXX_X86_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) DYN_DIR=$(CXX_X86_DIR)/dynamic SH=$(C_BIN)/sh TOP=$(USER_BIN)/top \
+	    LIBC_PKG=$(CURDIR)/$(LIBC_PKG_X86) UNWIND_PKG=$(CURDIR)/$(LIBUNWIND_PKG_X86) CXX_PKG=$(CURDIR)/$(LIBCXX_PKG_X86) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub \
+	    $(KERNEL64_DIR)/scripts/cxx-test.sh x86_64 $(ISO64_IMG) $(CXX64_LOG).disk $(CXX64_LOG) $(CXX_X86_DIR)/bin
 	@echo "cxx64-test passed"
 else
 	@echo "FAIL: C++ needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
-aarch64-cxx-test: kernel-aarch64 cxx-aarch64 tfstool-rs
+aarch64-cxx-test: kernel-aarch64 user-aarch64 cprogs-aarch64 cxx-aarch64 cxx-package-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/cxx-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CXX_A64_LOG).disk $(CXX_A64_LOG) $(CXX_A64_DIR)/bin
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) DYN_DIR=$(CXX_A64_DIR)/dynamic SH=$(C_A64_BIN)/sh TOP=$(A64_USER_BIN)/top \
+	    LIBC_PKG=$(CURDIR)/$(LIBC_PKG_A64) UNWIND_PKG=$(CURDIR)/$(LIBUNWIND_PKG_A64) CXX_PKG=$(CURDIR)/$(LIBCXX_PKG_A64) BUILD_PUB=$(CURDIR)/$(SIGNING_KEY).pub \
+	    $(KERNEL64_DIR)/scripts/cxx-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CXX_A64_LOG).disk $(CXX_A64_LOG) $(CXX_A64_DIR)/bin
 	@echo "aarch64-cxx-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 C++ boot is not run"

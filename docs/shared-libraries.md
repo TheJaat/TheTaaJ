@@ -235,6 +235,18 @@ ELF has no field for how floating-point values are passed. A soft-float program 
 - `--target=*-none-elf` is the bare-metal toolchain's and keeps its own defaults: TheTaaJ's build and tests name it, and compare what TheTaaJ's clang writes with the host's byte for byte.
 - A program started `with files`, `with readonly` or `with programs` sees `/system` (it is read-only for everyone), so a compiler started so finds the packages' files.
 
+### 5d. libc++ and Rust's std as shared libraries (k216-shared-7, 2026-12-25)
+
+- **Three more libraries, each in a package of its own** (signed by the build's key, at `/system/lib`, as libc's in 5b):
+  - `libunwind` - `libunwind.so`, needs libc. The one unwinder of a process: C++'s exceptions and Rust's panics. Built *not* bare-metal: it finds each object's tables through `dl_iterate_phdr` (3i), so a throw crosses from a library into the program and back.
+  - `libc++` - `libc++.so` (libc++abi in it), needs libc and libunwind. Not `-Bsymbolic`: a program's own `operator new`, and its copies of inline functions and typeinfo, are what the library's references find, as on any ELF system.
+  - `rust-std` - `libstd-HASH.so`, needs libc and libunwind.
+- **Built:** `make cxx-shared64` / `cxx-shared-aarch64` (`tools/build-cxx.sh ... shared C_DIR`: the same sources as `libc++.a`, again with `-fPIC -fno-plt`, linked `-z now -z defs`); `make rusthello-dyn64` / `-aarch64` (`tools/build-std-so.sh`). Packages: `make cxx-package64`, `rust-std-package64` (and `-aarch64`).
+- **A C++ program linked with it:** compiled `-fPIE -fno-plt`, linked `-pie -z now --eh-frame-hdr` with `libc_nonshared.a`, `libc++.so`, `libunwind.so` and `libc.so`, with no linker script (lld's layout keeps `.eh_frame` and `.dynamic`; `user.ld` drops the one and `cxx.ld` lacks the other).
+- **Rust has no stable ABI.** A program built `-C prefer-dynamic` works only with the very std build it was compiled against. So the library's SONAME - and every such program's `DT_NEEDED` - is `libstd-HASH.so`, HASH covering the patched toolchain's stamp, `rustc -vV`, the dynamic target and the build script; imaged looks libraries up by that name only, so a program built against another std is refused ("not in /system/lib"), never run with the wrong one. Its symbols carry `-C metadata=taaj-HASH` too. Two std builds can be installed side by side.
+- **Rust's dynamic target** is `ports/rust/dynamic/ARCH-unknown-taaj.json`: the static one with `dynamic-linking`, PIE, `relocation-model` pic, full RELRO, and `post-link-objects` (`libc_nonshared.a` for a program, `library_note.o` for a library). Static std stays the default.
+- **Measured** (journal NNN-k216-shared-7): program sizes, the pages of each image that are the libraries' own, and the starts.
+
 ### 6. Capabilities and safety
 
 - A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.

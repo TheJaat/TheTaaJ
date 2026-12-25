@@ -55,6 +55,9 @@ pub const EM_AARCH64: u16 = 183;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+/// An image's .dynamic: DT_RELA, DT_RELASZ, DT_RELAENT and DT_NULL, 16
+/// bytes each, before the relocation table they name.
+const DYNAMIC_ENTRIES: u64 = 4 * 16;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
@@ -1068,7 +1071,7 @@ pub fn link<'a>(
         let address = cursor.next_multiple_of(SPACING);
         offset = (bytes.len() as u64).next_multiple_of(PAGE);
         bytes.resize(offset as usize, 0);
-        let table = address + 4 * 16;
+        let table = address + DYNAMIC_ENTRIES;
         let table_size = relative.len() as u64 * 24;
         for (tag, value) in [(DT_RELA, table), (DT_RELASZ, table_size), (DT_RELAENT, 24), (DT_NULL, 0)] {
             bytes.extend_from_slice(&tag.to_le_bytes());
@@ -1081,7 +1084,7 @@ pub fn link<'a>(
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
         }
-        let size = 4 * 16 + table_size;
+        let size = DYNAMIC_ENTRIES + table_size;
         placed.push((address, offset, size, size, 4, PAGE));
         tail_header = Some((address, offset, size));
         cursor = address + size;
@@ -1138,8 +1141,15 @@ pub fn link<'a>(
         let (address, at, size) = objects_header;
         table.push(header(PT_TAAJ_OBJECTS, 4, at, address, size, size, 8));
     }
-    if let Some((address, at, size)) = tail_header {
-        table.push(header(PT_DYNAMIC, 4, at, address, size, size, 8));
+    // PT_DYNAMIC is the .dynamic alone, DYNAMIC_ENTRIES' bytes: the
+    // segment above holds the table after it, which DT_RELA names by
+    // its address. Covering the table too, it was over the kernel's
+    // limit for a .dynamic (elf.rs, DYNAMIC_MAX: 64 KiB) once an image
+    // had more than about 2700 relocations - a C++ program with
+    // libc++.so has some 5800 - and the kernel refused the image
+    // (k216-shared-7, Bugs).
+    if let Some((address, at, _)) = tail_header {
+        table.push(header(PT_DYNAMIC, 4, at, address, DYNAMIC_ENTRIES, DYNAMIC_ENTRIES, 8));
     }
     // The ELF header: the program's, with the new table.
     bytes[..64].copy_from_slice(&program[..64]);
@@ -1670,7 +1680,7 @@ pub fn link_late<'a>(
     offset = (bytes.len() as u64).next_multiple_of(PAGE);
     bytes.resize(offset as usize, 0);
     let dynamic_at = offset;
-    let rela = dynamic + 4 * 16;
+    let rela = dynamic + DYNAMIC_ENTRIES;
     let rela_size = (relative.len() + foreign.len()) as u64 * 24;
     for (tag, value) in [(DT_RELA, rela), (DT_RELASZ, rela_size), (DT_RELAENT, 24), (DT_NULL, 0)] {
         bytes.extend_from_slice(&tag.to_le_bytes());
@@ -1689,7 +1699,7 @@ pub fn link_late<'a>(
             bytes.extend_from_slice(&word.to_le_bytes());
         }
     }
-    let dynamic_size = 4 * 16 + rela_size;
+    let dynamic_size = DYNAMIC_ENTRIES + rela_size;
     placed.push((dynamic, dynamic_at, dynamic_size, dynamic_size, 4, PAGE));
     if dynamic + dynamic_size > IMAGE_MAX {
         return Err("the image would be bigger than a program may be".into());
@@ -1738,7 +1748,8 @@ pub fn link_late<'a>(
     list.push(header(PT_TAAJ_INIT_ARRAY, 4, arrays_at, arrays, init_bytes, init_bytes, 8));
     list.push(header(PT_TAAJ_FINI_ARRAY, 4, arrays_at + init_bytes, arrays + init_bytes, fini_bytes, fini_bytes, 8));
     list.push(header(PT_TAAJ_OBJECTS, 4, table_at, table, table_size, table_size, 8));
-    list.push(header(PT_DYNAMIC, 4, dynamic_at, dynamic, dynamic_size, dynamic_size, 8));
+    // The .dynamic alone, as a start image's (`link`).
+    list.push(header(PT_DYNAMIC, 4, dynamic_at, dynamic, DYNAMIC_ENTRIES, DYNAMIC_ENTRIES, 8));
     debug_assert!(list.len() <= headers);
     // The ELF header: the asked library's, position-independent, with no
     // entry and the new table.
@@ -2216,6 +2227,54 @@ void _start(void) { for (;;) {} }
     #[test]
     fn a_program_and_its_library_become_one_image_on_aarch64() {
         links_on("arm", "aarch64-unknown-none-elf");
+    }
+
+    /// An image with more relocations than a .dynamic of 64 KiB could
+    /// hold beside them (k216-shared-7): its PT_DYNAMIC is the four
+    /// entries alone, within the kernel's limit (elf.rs's DYNAMIC_MAX),
+    /// and DT_RELA and DT_RELASZ there name every relocation, in a
+    /// segment of the image. The old PT_DYNAMIC, entries and table, was
+    /// 140 KiB for a C++ program with libc++.so, and the kernel refused it.
+    #[test]
+    fn an_image_with_many_relocations_has_a_dynamic_the_kernel_reads() {
+        const WORDS: usize = 4000;
+        const KERNEL_DYNAMIC_MAX: u64 = 64 << 10;
+        let dir = scratch("many");
+        let mut program = String::from("void _start(void) { for (;;) {} }\nextern int shared;\nint *to_shared = &shared;\n");
+        for n in 0..WORDS {
+            program.push_str(&format!("int data{n} = {n}; int *at{n} = &data{n};\n"));
+        }
+        std::fs::write(dir.join("many.c"), program).unwrap();
+        std::fs::write(dir.join("lib.c"), "int shared = 1;\n").unwrap();
+        let target = "--target=x86_64-unknown-none-elf";
+        let built = run(&dir, "clang", &[target, "-O2", "-ffreestanding", "-fPIE", "-c", "many.c"])
+            .and_then(|_| run(&dir, "clang", &[target, "-O2", "-ffreestanding", "-fPIC", "-c", "lib.c"]))
+            .and_then(|_| run(&dir, "ld.lld", &["-shared", "-z", "now", "-soname", "libtest.so", "lib.o", "-o", "libtest.so"]))
+            .and_then(|_| run(&dir, "ld.lld", &["-pie", "-z", "now", "-e", "_start", "many.o", "libtest.so", "-o", "program"]));
+        if built.is_none() {
+            eprintln!("no clang or ld.lld: not tested");
+            return;
+        }
+        let (program, library) = (std::fs::read(dir.join("program")).unwrap(), std::fs::read(dir.join("libtest.so")).unwrap());
+        let image = link("/program", &program, |n| (n == "libtest.so").then_some(&library[..]), no_float_check).unwrap();
+        assert!(image.relocations >= WORDS, "{} relocations", image.relocations);
+        let bytes = &image.bytes;
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let count = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
+        let header = |n: usize, at: usize| word(64 + n * 56 + at);
+        let kind = |n: usize| u32::from_le_bytes(bytes[64 + n * 56..64 + n * 56 + 4].try_into().unwrap());
+        let dynamic = (0..count).find(|&n| kind(n) == PT_DYNAMIC).expect("a PT_DYNAMIC");
+        assert_eq!(header(dynamic, 32), DYNAMIC_ENTRIES, "PT_DYNAMIC's size in the file");
+        assert!(header(dynamic, 32) <= KERNEL_DYNAMIC_MAX);
+        // Its entries, read where the file has them: the table they name
+        // lies whole in a PT_LOAD, and holds every relocation.
+        let at = header(dynamic, 8) as usize;
+        assert_eq!((word(at), word(at + 16), word(at + 32), word(at + 48)), (DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL));
+        let (table, size) = (word(at + 8), word(at + 24));
+        assert_eq!(size, image.relocations as u64 * 24);
+        assert!((0..count).any(|n| kind(n) == PT_LOAD && header(n, 16) <= table && table + size <= header(n, 16) + header(n, 32)),
+            "the table at {table:#x} is in no segment");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// On an x86_64 host, the image is run: loaded as the kernel loads
