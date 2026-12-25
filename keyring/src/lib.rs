@@ -1133,16 +1133,27 @@ pub fn bluetooth_key_allowed(name: &str, kind: Kind) -> bool {
 /// the volumes'), and those that reach a user's ring (Session, Join,
 /// Rewrap, Retire, VolumeKey). A key's own requests on it are not a key.
 pub fn bluetooth_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_channel_refuses(
+        message,
+        bluetooth_key_allowed,
+        b"keyring.bluetooth opens, makes and waits for a Bluetooth key alone: a sealing key named bluetooth.*",
+        b"not a request on keyring.bluetooth: it opens or makes a Bluetooth key, and waits for the ring, alone",
+    )
+}
+
+/// What a narrow sealing channel (keyring.bluetooth, keyring.wifi)
+/// answers: Ping, Version, State; WaitUnlocked for the ring or an
+/// allowed name; Open of an allowed name; Make of an allowed sealing
+/// key. `narrow` for another name or kind, `other` for anything else.
+fn seal_channel_refuses(message: &[u8], allowed: fn(&str, Kind) -> bool, narrow: &'static [u8], other: &'static [u8]) -> Option<&'static [u8]> {
     use protocols::keyring::{Make, Open, Request, WaitUnlocked};
     match Request::decode(message) {
         Some(Request::Ping(_) | Request::Version(_) | Request::State(_)) => None,
-        Some(Request::WaitUnlocked(WaitUnlocked { name })) if name.is_empty() || bluetooth_key_allowed(name, Kind::Seal) => None,
-        Some(Request::Open(Open { name })) if bluetooth_key_allowed(name, Kind::Seal) => None,
-        Some(Request::Make(Make { kind, name })) if Kind::from_u8(kind).is_some_and(|kind| bluetooth_key_allowed(name, kind)) => None,
-        Some(Request::WaitUnlocked(_) | Request::Open(_) | Request::Make(_)) => {
-            Some(b"keyring.bluetooth opens, makes and waits for a Bluetooth key alone: a sealing key named bluetooth.*")
-        }
-        _ => Some(b"not a request on keyring.bluetooth: it opens or makes a Bluetooth key, and waits for the ring, alone"),
+        Some(Request::WaitUnlocked(WaitUnlocked { name })) if name.is_empty() || allowed(name, Kind::Seal) => None,
+        Some(Request::Open(Open { name })) if allowed(name, Kind::Seal) => None,
+        Some(Request::Make(Make { kind, name })) if Kind::from_u8(kind).is_some_and(|kind| allowed(name, kind)) => None,
+        Some(Request::WaitUnlocked(_) | Request::Open(_) | Request::Make(_)) => Some(narrow),
+        _ => Some(other),
     }
 }
 
@@ -1151,11 +1162,44 @@ pub fn bluetooth_refuses(message: &[u8]) -> Option<&'static [u8]> {
 /// Describe says its kind alone (keyd leaves out whether it is kept).
 /// No Derive, Sign, Public, SignBlock or SignMemory - nor anything else.
 pub fn bluetooth_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_key_refuses(message, b"a key had on keyring.bluetooth seals and unseals alone")
+}
+
+fn seal_key_refuses(message: &[u8], why: &'static [u8]) -> Option<&'static [u8]> {
     use protocols::keyring::Request;
     match Request::decode(message) {
         Some(Request::Seal(_) | Request::Unseal(_) | Request::Describe(_)) => None,
-        _ => Some(b"a key had on keyring.bluetooth seals and unseals alone"),
+        _ => Some(why),
     }
+}
+
+/// keyring.wifi (k218-wifi-1, K218): wlan's narrow channel, for the
+/// Wi-Fi networks it keeps across boots (their passphrases) - as
+/// keyring.bluetooth is btd's. The kept keys it reaches are the system
+/// ring's sealing keys whose names start with this, and nothing else.
+pub const WIFI_PREFIX: &str = "wifi.";
+
+/// Whether keyring.wifi may open or make the kept key `name` of `kind`:
+/// a valid name after `wifi.`, and a sealing key.
+pub fn wifi_key_allowed(name: &str, kind: Kind) -> bool {
+    name.len() > WIFI_PREFIX.len() && name.starts_with(WIFI_PREFIX) && valid_name(name) && kind == Kind::Seal
+}
+
+/// Why keyd refuses `message` on keyring.wifi (k218-wifi-1), or None:
+/// keyring.bluetooth's rules (`bluetooth_refuses`) for `wifi.*` names.
+pub fn wifi_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_channel_refuses(
+        message,
+        wifi_key_allowed,
+        b"keyring.wifi opens, makes and waits for a Wi-Fi key alone: a sealing key named wifi.*",
+        b"not a request on keyring.wifi: it opens or makes a Wi-Fi key, and waits for the ring, alone",
+    )
+}
+
+/// Why keyd refuses `message` on the channel of a key had on
+/// keyring.wifi, or None: it seals and unseals alone.
+pub fn wifi_key_refuses(message: &[u8]) -> Option<&'static [u8]> {
+    seal_key_refuses(message, b"a key had on keyring.wifi seals and unseals alone")
 }
 
 #[cfg(test)]

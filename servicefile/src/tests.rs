@@ -247,12 +247,28 @@ fn the_files_init_is_built_with_are_right() {
             assert_eq!(read.uses, vec!["files", "keyring.bluetooth"], "btd's names");
             assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "btd is granted a keyring handle");
         }
+        // keyring.wifi (k218-wifi-1): wlan's alone, the same way - the
+        // kept networks' sealing key - and its receiving end keyd's.
+        assert!(*name == "wlan" || !read.uses.contains(&"keyring.wifi"), "{name} uses keyring.wifi: only wlan may");
+        assert!(
+            read.grants.iter().all(|grant| !grant.handle.starts_with("keyring.wifi") || (*name == "keyd" && grant.handle == "keyring.wifi.in")),
+            "{name} is granted a keyring.wifi handle: only keyd, its receiving end"
+        );
+        if *name == "wlan" {
+            assert_eq!(read.uses, vec!["files", "keyring.wifi"], "wlan's names");
+            assert!(read.grants.iter().all(|grant| !grant.handle.starts_with("keyring")), "wlan is granted a keyring handle");
+            // Its names at handle 2, where wlan looks.
+            assert_eq!(read.grants.iter().position(|grant| grant.handle == "names"), Some(2), "wlan looks for its names at handle 2");
+        }
     }
     // keyd serves keyring.bluetooth, its 8th grant (startup handle 7).
     let keyd = names.iter().position(|name| name == "keyd").expect("keyd.service");
     let keyd = service("keyd", &texts[keyd]).unwrap();
     assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.bluetooth"), "keyd does not serve keyring.bluetooth");
     assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.bluetooth.in"), Some(7), "keyd looks for keyring.bluetooth at handle 7");
+    // And keyring.wifi, its 9th (startup handle 8, k218-wifi-1).
+    assert!(keyd.serves.iter().any(|serve| serve.name == "keyring.wifi"), "keyd does not serve keyring.wifi");
+    assert_eq!(keyd.grants.iter().position(|grant| grant.handle == "keyring.wifi.in"), Some(8), "keyd looks for keyring.wifi at handle 8");
     for serve in &conf.serves {
         all_names.push(serve.name);
     }

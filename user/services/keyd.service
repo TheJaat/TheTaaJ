@@ -30,11 +30,16 @@ grant keyring.host.in receive
 # unsealing alone, and the wait for the ring - for btd, which holds no
 # other key, nor keyring.admin.
 grant keyring.bluetooth.in receive
+# wlan's Wi-Fi networks across boots (k218-wifi-1, K218): handle 8. The
+# same for a kept sealing key named wifi.* - for wlan, whose table of
+# networks and passphrases it seals; wlan holds no other key.
+grant keyring.wifi.in receive
 serves keyring keyring.out send
 serves keyring.admin keyring.admin.out send
 serves keyring.volumes keyring.volumes.out send
 serves keyring.host keyring.host.out send
 serves keyring.bluetooth keyring.bluetooth.out send
+serves keyring.wifi keyring.wifi.out send
 # The longer patience: an unlock makes the master key with Argon2id (8
 # MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
 # meanwhile.
