@@ -71,7 +71,8 @@ pub fn interrupt_entry(handle: Handle, index: u16) -> Result<Handle, Error> {
 /// Memory object `memory` of this program's (held with WRITE) mapped for
 /// the device (K80), below 2^`bits` in the device's addresses (0: 64
 /// bits): the mapping's handle - closing it takes the memory back - and
-/// the address the device knows it by. NotFound without an IOMMU. A
+/// the address the device knows it by. NotFound without an IOMMU, or
+/// for a device that does not see the caches (k206-1). A
 /// handle without WRITE (but READ) is mapped for the device to read
 /// only: see `dma_map_for`.
 pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64), Error> {

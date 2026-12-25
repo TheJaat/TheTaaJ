@@ -58,7 +58,9 @@ build() {
 seed() { # seed TARGET DIR
     case $1 in
     elf)
-        for f in "$ROOT"/user/target/*-none*/release/* "$ROOT"/build/c/*; do
+        # (And the kernel's test programs for s390x, MIPS64 and SPARC64,
+        # big-endian and MIPS's REL among them: K172.)
+        for f in "$ROOT"/user/target/*-none*/release/* "$ROOT"/build/c/* "$ROOT"/kernel/kernel64/src/testdata/hello-*; do
             [ -f "$f" ] && [ ! -x "$f.d" ] && [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' ')" = 7f454c46 ] &&
                 [ "$(stat -c %s "$f")" -lt 65536 ] && cp "$f" "$2/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
         done 2>/dev/null

@@ -116,6 +116,55 @@ rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096"
 [target.riscv64gc-unknown-none-elf.compiler-rt]
 rustc-cfg = ["intrinsics_enabled", "optimizations_enabled", "f16_enabled", "f128_enabled", 'feature="mem"']
 
+# PowerPC64 little-endian (K171, k171-1), asked for by name (`make
+# user-ppc64le`): a target of TheTaaJ's own, ../targets/
+# powerpc64le-unknown-none.json - powerpc64le-unknown-linux-gnu's spec
+# with no OS (Rust has no bare-metal PowerPC64 target ready-built, and
+# none is installed: core and alloc come from rust-src, as for every
+# target here). ELFv2, hard float. The link as RISC-V's: a static PIE,
+# 4 KiB pages in the file, segments 64 KiB apart (POWER's 64 KiB pages
+# then load the same programs). Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden here (as it is for
+# the three CPUs above): its output for this target has not been read
+# and compared yet, so it runs.
+[target.powerpc64le-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/ppc64le", "-C", "link-arg=-Tuser/user.ld"]
+
+# s390x (K172, k172-1), asked for by name (`make user-s390x`): a target
+# of TheTaaJ's own, ../targets/s390x-unknown-none.json -
+# s390x-unknown-linux-gnu's spec with no OS (Rust's
+# s390x-unknown-none-softfloat is for kernels: soft float, static). Big
+# endian, z10, hard float, no vector facility. The link as PowerPC64's:
+# a static PIE, 4 KiB pages (s390x's only size but for 1 MiB large
+# pages), segments 64 KiB apart. Built only: no kernel runs them yet.
+# compiler_builtins's build script is not overridden, as on PowerPC64.
+[target.s390x-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/s390x", "-C", "link-arg=-Tuser/user.ld"]
+
+# MIPS64 little-endian (K173, k173-1), asked for by name (`make
+# user-mips64el`): ../targets/mips64el-unknown-none.json -
+# mips64el-unknown-linux-gnuabi64's spec with no OS. The n64 ABI,
+# MIPS64 release 2 (QEMU's malta, Loongson; not R6's boston), hard
+# float. The link as PowerPC64's: a static PIE, 4 KiB pages, segments
+# 64 KiB apart (MIPS's TLB takes 4 KiB to 64 KiB pages), and the GOT
+# in its own output section (user-mips.ld: gp's 16-bit reach). Built
+# only.
+[target.mips64el-unknown-none]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/mips64el", "-C", "link-arg=-Tuser/user-mips.ld", "-C", "link-arg=-Tuser/user.ld"]
+
+# SPARC64 (K173, k173-2), asked for by name (`make user-sparc64`):
+# ../targets/sparc64-unknown-none.json - sparc64-unknown-linux-gnu's spec
+# with no OS. SPARC V9, big-endian, hard float. Not a PIE, unlike every
+# other CPU's programs: lld 21 has no dynamic relocation for SPARC (its
+# SPARC V9 target gives none for R_SPARC_64, so a PIE's pointers in data
+# fail: "relocation R_SPARC_64 cannot be used against local symbol"). So
+# a static executable at user.ld's 4 MiB, the kind the C++ and LLVM
+# programs are (no ASLR for it), code model medlow (addresses below 4
+# GiB). 4 KiB pages in the file (SPARC64's smallest is 8 KiB: the
+# segments, 64 KiB apart, still never share one). Built only.
+[target.sparc64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-ztext", "-L", "native=build/crypto-c/sparc64", "-C", "link-arg=-Tuser/user.ld"]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../Cargo.toml).
 [profile.dev]

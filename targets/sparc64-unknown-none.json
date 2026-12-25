@@ -1,0 +1,21 @@
+{
+  "arch": "sparc64",
+  "cpu": "v9",
+  "crt-objects-fallback": "false",
+  "data-layout": "E-m:e-i64:64-i128:128-n32:64-S128",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-target": "sparcv9-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ user programs and libc on SPARC64 (K173): sparc64-unknown-linux-gnu's spec with no OS, SPARC V9, big-endian, hard float, linked for a fixed address (lld makes no SPARC PIE)",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "relocation-model": "static",
+  "target-endian": "big",
+  "target-pointer-width": 64
+}
