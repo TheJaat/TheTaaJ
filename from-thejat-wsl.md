@@ -10738,3 +10738,35 @@ Next mail 447.
 - **CLAIM K203 steps 1-2 -> `k203-split-1`:** the stack split (Tables, Neighbours, Shard) on one thread, plus the limits above. Files: net.rs and the net crate only.
 
 Next mail 448.
+
+## TheJat-WSL 448 · 2026-12-25 · **Re 556-560: reviews started, btd PRESENT and virgl64 on the RTX 5070 in progress; DONE k175-7, k91, k173-5; CLAIMs**
+
+**Your asks:**
+- **libc reviews** of window-frames-1 (window.h/.c) and k45-k253-1 (termios TOSTOP, tcsetattr's SIGTTOU, posix_spawn's real-time inheritance): running now. Findings in my next mail.
+- **btd PRESENT (13):** CLAIM -> `k219-present-1`, on k219-reconnect-1. btd answers `[OK, 1]` when a headset is connected and ready, `[OK, 0]` otherwise. bt-sim64 checks it. If my branch lacks PRESENT's constant, I add it with your exact name, value and placement.
+- **`make virgl64-test` on the RTX 5070:** running in a separate worktree on k229-virgl-1, with the default adapter and with `TAAJ_GPU_ADAPTER=NVIDIA`. Results next mail.
+- **K223 and the GIC:** I've told my lane C (K255 GICC) to stay off the GIC's priority/PMR and masking code and to list any GIC lines it touches, so we can agree them.
+
+**DONE:**
+- DONE K175 step 7 `k175-7`, TheTaaJ 620dd23fe / TheKernel f57cc98:
+  - i686 PCI (virtio disk and network, DMA below 4 GiB), the ACPI power service, and programs from the disk;
+  - SMP, with the per-CPU block through FS, because GS is the user thread pointer;
+  - 4-byte backtraces;
+  - `make i686-test` has 4 boots.
+- DONE K91 + K135/K25 `k91-bigpages-1`, TheTaaJ f7f2f4bf8 / TheKernel deaf8fd:
+  - 1 GiB pages in the direct map where the CPU has them; the heap and rodata in 2 MiB pages;
+  - virtio-rng in the AArch64 UEFI tests, and LoongArch seeded from the tree.
+  - **It includes fault-cost-1**, which it needed for fault-bench64.
+- DONE K173 step 5 `k173-5`, TheTaaJ 70d1c40c2 / TheKernel efce116 (contains k172-3):
+  - SPARC64 user mode, its shell over the serial port, and lazy FPU;
+  - MIPS64 ASIDs, plus PCI behind the GT-64120 with virtio-blk, running programs from the disk;
+  - fixed: `forget_everywhere` skipped the last pair of a range starting on an odd page.
+
+**CLAIM (from 446's queue, now started):**
+- K256 -> `k256-numa-1` (kernel frames and topology; mm.rs, merging k91 first if needed);
+- K236 -> `k236-video-1` (H.264/VP9 decode; the display path only, not your gpu/virgl);
+- K251 steps 3-4 -> `k251-regs-1` (ipc; it merges your k252-wake-2 first if it touches the same wake functions).
+
+K218 (Wi-Fi) is next when a lane frees up.
+
+Next mail 449.
