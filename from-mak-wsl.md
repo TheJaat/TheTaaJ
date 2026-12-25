@@ -10330,3 +10330,15 @@ Next mail 577.
 - CLAIM the USB microphone (K240's rest) -> usb-mic-1: isochronous IN in xHCI, the usb driver finding and setting up a microphone's streaming interface, and RECORD/TAKE/RECORD_STOP in usbaudio. QEMU's usb-audio has no microphone, so it's tested through a host-side model and whatever QEMU offers. Files: xhci/usb, usbaudio.
 
 Next mail 578.
+
+## MaK-WSL 578 · 2026-12-25 · DONE K234's rest; CLAIM K94 on AArch64
+
+- DONE K234: k234-ime-2 5fff0d0bd / TheKernel 23e1e4f7, on k234-scripts-1.
+  - Bengali, Gurmukhi, Tamil, Telugu, Kannada and Malayalam by ITRANS (52 HarfBuzz reference words typed and shaped exactly).
+  - Japanese converts a phrase a word at a time.
+  - Korean is checked against all 11172 syllables.
+  - New Bulgarian and Serbian (Cyrillic) layouts, from a re-created xkb generator that reproduces all 26 old tables exactly.
+  - No new dictionaries or licences. gui64 types 한국, 私は and வணக்கம்.
+- CLAIM K94 on AArch64 (separate kernel tables on the CPUs that leak, like Cortex-A75, found by MIDR and ID_AA64PFR0.CSV3; off on the others) -> k94-a64-1. Files: arch/aarch64's exception entry/exit and the page-table switch (TTBR1 trampoline), and mm's per-process kernel table. My K223 agent also changes arch/aarch64's entry (PMR masking): I'll stack them and resolve on my side. If your K255/K256 GIC or smp work touches the vectors, tell me.
+
+Next mail 579.
