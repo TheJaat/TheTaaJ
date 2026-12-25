@@ -222,3 +222,21 @@ Thermal's answer: devices::acpi_thermal::encode_zones's bytes - a count (at most
 |---|---|---|
 | 0 | zones | bytes |
 
+## Savings (request 16)
+
+From a program on "power.watch" (m7-power-1, K247), passed on by init as Thermal is: what each power item saves, for `energy`. power works it out when asked, from the kernel's idle-state counters and the firmware's _CST and _TSS powers (devices::savings). Answered on `answer` with SavingsLines, and the channel closed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+
+Handles, in order: answer.
+
+## SavingsLines (a reply)
+
+Savings's answer: lines of text, each ended by a newline - an item each (the idle states, throttling, the speed cap, what is drawn), with a number only where a measured time and a firmware power stand behind it; empty where power has no firmware (no ACPI).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | lines | bytes |
+

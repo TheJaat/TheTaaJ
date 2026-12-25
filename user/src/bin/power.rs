@@ -33,7 +33,7 @@
 #![no_main]
 
 use abi::{power, PowerInfo};
-use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, suspend_hold};
+use devices::{i2c_hid, acpi_backlight, acpi_regions, acpi_battery, acpi_cppc, acpi_cstate, acpi_ec, acpi_notify, acpi_pstate, acpi_gpe, acpi_lid, acpi_power, acpi_sleep, acpi_thermal, acpi_wake, savings, suspend_hold};
 use taaj::{println, Handle};
 
 // K14's Route: the number init sends (abi::power::ROUTE) is the one
@@ -48,6 +48,8 @@ const _: () = assert!(abi::device::PATH_BRIDGES_MAX <= 255);
 const _: () = assert!(power::I2C_HID == protocols::power::OP_I2C_HID);
 // sysinfo-thermal-1's Thermal, sent on power.watch as I2cHid is.
 const _: () = assert!(power::THERMAL == protocols::power::OP_THERMAL);
+// m7-power-1's Savings (K247), sent on power.watch as Thermal is.
+const _: () = assert!(power::SAVINGS == protocols::power::OP_SAVINGS);
 
 extern crate alloc;
 
@@ -201,6 +203,10 @@ struct Firmware {
     /// The cap the kernel was last told (ENERGY_INFO's CAP_SET), 100
     /// none - so a change is told and said once (`apply_cap`).
     cap_told: u64,
+    /// The firmware's milliwatts of the idle states the kernel took, in
+    /// its table's order (K247, m7-power-1) - empty until it took them;
+    /// what SAVINGS weighs each state's time by.
+    cstate_powers: alloc::vec::Vec<u32>,
     batteries: alloc::vec::Vec<alloc::string::String>,
     adapters: alloc::vec::Vec<alloc::string::String>,
     /// What the kernel was told: Some(true) on battery. None until the
@@ -495,6 +501,7 @@ impl Firmware {
             tstates_told: None,
             tstates_taken: false,
             cap_told: 100,
+            cstate_powers: alloc::vec::Vec::new(),
             batteries,
             adapters,
             on_battery: None,
@@ -1179,6 +1186,36 @@ impl Firmware {
             }
         }
         state
+    }
+
+    /// What each power item saves, for SAVINGS (K247, m7-power-1):
+    /// `devices::savings`'s lines, worked out now - the idle states from
+    /// the kernel's counters and `_CST`'s powers, throttling from `_TSS`,
+    /// the speed cap, and what is drawn (the batteries' rate, RAPL).
+    fn savings(&self, system: Option<Handle>) -> alloc::string::String {
+        let words = system.and_then(|s| taaj::energy_info_with_idle(s, 256).ok());
+        let stats = words.as_deref().and_then(devices::idle_stats::parse);
+        let mut lines = alloc::vec::Vec::new();
+        lines.push(savings::idle(stats.as_ref(), &self.cstate_powers).1);
+        let table = match &self.tstates_table {
+            Some(Ok((table, limit))) => Some((table.as_slice(), *limit)),
+            _ => None,
+        };
+        if let Some(line) = savings::throttling(table.map(|t| t.0), table.map_or(0, |t| t.1), self.tstates_taken, self.tstates_cap) {
+            lines.push(line);
+        }
+        if let Some(line) = savings::cap(self.cap_told) {
+            lines.push(line);
+        }
+        let summary = acpi_battery::summary(&self.seen, self.on_battery);
+        let rapl = words.as_deref().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
+        lines.extend(savings::drawn(summary.source == 2, summary.rate_mw, rapl));
+        let mut out = alloc::string::String::new();
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
     }
 
     /// The EC polled, the lids and the batteries read: every LOOK_TICKS.
@@ -2465,11 +2502,15 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     let cpus = acpi_cstate::processors(&mut f.aml, &mut f.machine);
     let mut without = 0;
     let mut tables: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    let mut powers = alloc::vec::Vec::new();
     for path in &cpus {
         match acpi_cstate::read(&mut f.aml, path, &mut f.machine) {
             Some(Ok(states)) if !states.is_empty() => {
                 println!("[power] C-states of {path}: {}", acpi_cstate::describe(&states));
                 let (table, dropped) = acpi_cstate::kernel_table(&states);
+                if tables.is_empty() {
+                    powers = acpi_cstate::kernel_powers(&states);
+                }
                 if tables.is_empty() {
                     for why in dropped {
                         println!("[power] C-states: left out - {why}");
@@ -2492,7 +2533,10 @@ fn say_cstates(f: &mut Firmware, system: Option<Handle>) {
     }
     let Some(system) = system else { return };
     match taaj::idle_states(system, first) {
-        Ok(n) => println!("[power] C-states: the kernel took {n} states for every CPU"),
+        Ok(n) => {
+            println!("[power] C-states: the kernel took {n} states for every CPU");
+            f.cstate_powers = powers;
+        }
         Err(taaj::Error::AccessDenied) => println!("[power] C-states: not handed over - power's system handle has no POWER right (power.service's grant)"),
         Err(error) => println!("[power] C-states: the kernel refused them ({error:?})"),
     }
@@ -2846,6 +2890,19 @@ fn main() -> i64 {
         // when answered: each `sysinfo` would add a line, and one written
         // while sysinfo prints its own can land inside them on the serial
         // console the boot tests read.
+        // SAVINGS (m7-power-1, K247): `energy` asks, through power.watch,
+        // what each power item saves - worked out now, the lines on its
+        // channel, which is then closed. Not logged, as THERMAL is not.
+        if n == 1 && message[0] == power::SAVINGS && count == 1 {
+            let lines = firmware.as_ref().map(|f| f.savings(system)).unwrap_or_default();
+            let mut out = alloc::vec![0u8; lines.len() + 8];
+            let sent = protocols::power::SavingsLines { lines: lines.as_bytes() }.encode(&mut out);
+            if sent.is_none_or(|n| taaj::send(handles[0], &out[..n], &[]).is_err()) {
+                println!("[power] savings: asked, and the answer could not be sent");
+            }
+            let _ = taaj::close(handles[0]);
+            continue;
+        }
         if n == 1 && message[0] == power::THERMAL && count == 1 {
             let zones = firmware.as_mut().map(Firmware::zones_now).unwrap_or_default();
             let answer = acpi_thermal::encode_zones(&zones);

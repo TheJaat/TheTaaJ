@@ -140,14 +140,47 @@ The power profiles have `device_idle_seconds` (saver 30 s, balanced 120 s, perfo
 - QEMU's disk accepts IDLE and does not stop (nothing spins). **By hand, with a second SATA hard disk (not the boot disk):** boot, `[ahci] port N: a 7200 RPM disk, not the system's: standby after 120 s ...`; leave it unused for 2 minutes - it spins down (audible; `smartctl -n standby` from another OS shows STANDBY); read a file from it - it spins up and answers. `profile saver` gives 30 s.
 - A network card's power save by `device_idle_seconds`; NVMe and USB disks that are not the system's (USB: selective suspend, K83's).
 
+## K247: what each power item saves
+
+### Why
+
+K247's row left "what each power item saved". `energy` showed the counters (RAPL, none in a VM) and the idle states' counts; nothing related them to the firmware's own power figures.
+
+### What changed
+
+- **devices::savings (new, host-tested):** a line per item, with a number only where a measured time and a firmware power stand behind it - **idle states:** the kernel's timed stays in each mwait state (idle-stats-1) x (the shallowest state's `_CST` power - that state's), all CPUs, in joules; a halt's time is not measured and is the baseline; **throttling:** the T-state in force against the full clock (`_TSS` powers), or why the kernel does none; **the speed cap:** said, its saving not worked out (no time at each speed is told); **drawn:** the batteries' rate (`_BST`) while discharging and the CPU package's power (RAPL). `acpi_cstate::kernel_powers` gives the `_CST` powers of exactly the states `kernel_table` hands over.
+- **power.idl `Savings 16` / `SavingsLines`** (appended to abi.lock under version 2, as Thermal 15 was); abi `power::SAVINGS`; init passes it on power.watch as THERMAL; power answers with `Firmware::savings` (the kernel's counters read when asked); **energy** asks and prints `savings (the power service's):` and the lines (energy.manifest: `uses power.watch`).
+- **Boots:** thermal-test boot 3 runs `energy` - no idle states and no T-states taken in QEMU (both said), `_TPC`'s 75 % cap, the battery's 10000 mW drawn; top-test requires the idle line.
+
+### K247 tests
+
+- `make top64-test`: **passed**. `make thermal64-test`: boot 3 **passed** with the savings lines below; in that run boot 6 failed on a line split by the serial console (`[proce[power] lid \_SB_.LID0: closed ...` - a shell line and power's written at once), not this item's; the run again is in the K83 commit's journal.
+
+```text
+savings (the power service's):
+  idle states: none taken by the kernel (halt only) - nothing to save by them
+  throttling: not done by the kernel (it refused the T-states); _TPC's 75 % kept as the speed cap
+  speed cap: 75 % of the fastest - its saving not worked out (no time at each speed is told yet)
+  drawn: 10000 mW from the battery now (the firmware's _BST) - all items together
+```
+- Host: devices `savings` 2, `acpi_cstate` (kernel_powers); protocols `the_savings_request_and_its_answer_are_what_power_and_energy_send`; `make idl-check`.
+- Hand mutants (each alone, restored): 9, all killed: the saving not less the state's own power; halts not skipped; millijoules from nanojoules by 1000; a table one power short accepted; state 0 said as throttled; `taken` ignored; a 100 % cap said; the battery's rate said while charging; `kernel_powers` without the ENTRIES_MAX cap.
+
+### K247 left, and the hand test
+
+- Time at each P-state (the kernel does not count it), so the cap's and the governor's savings; devices' D-state time.
+- **By hand, on a laptop on battery with `_CST` mwait states (most Intel laptops):** `energy` - `idle states: C2 ... s at ... mW, C3 ... - about N J saved against C1's ... mW`, N growing between two runs; `drawn: N mW from the battery now`.
+
 ## Bugs
 
 None found in what was there. A trap avoided, noted for whoever comes next: on QEMU's q35, 00:00.0's register 0x60 is the PCIEXBAR, so AMD's SMN index is only written through a bridge whose vendor is AMD's.
 
 ## Testing note
 
-- `make thermal64-test` (boot 10 new: a zone that notifies; boot 3 also: CPPC, `_PSD`).
+- `make thermal64-test` (boot 10 new: a zone that notifies; boot 3 also: CPPC, `_PSD`, `energy`'s savings).
 - `make sysinfo64-test`, `make aarch64-test` (its `thermal` job is new: the device tree's zone).
 - `make ahci64-test` (the spinning second disk's standby), `make nvme64-test`.
-- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, power); `cd ahci && cargo test`; `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
-- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243), a second SATA hard disk (K246).
+- `make top64-test` (energy's savings line).
+- `make idl-check`.
+- Host: `cd devices && cargo test` (acpi_thermal, acpi_cppc, acpi_pstate, acpi_cstate, power, savings); `cd ahci && cargo test`; `cd protocols && cargo test`; `cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu` (perf::governor, thermal, dtthermal).
+- By hand (real hardware): each item's "left" above - a laptop whose firmware notifies its zones (K17), `_CPC`/SW_ALL `_PSD` (K157), an AMD PC and an ARM board with thermal zones (K243), a second SATA hard disk (K246), a laptop on battery with mwait C-states (K247).

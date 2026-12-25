@@ -247,6 +247,22 @@ fn the_thermal_request_and_its_answer_are_what_power_and_sysinfo_send() {
 }
 
 #[test]
+fn the_savings_request_and_its_answer_are_what_power_and_energy_send() {
+    // m7-power-1 (K247): energy sends SAVINGS's one byte with its answer
+    // channel, and power answers devices::savings's lines as they are.
+    let mut out = [0u8; 64];
+    assert_eq!((power::Savings::OP, power::Savings::HANDLES, power::SavingsLines::HANDLES), (abi::power::SAVINGS, 1, 0));
+    let n = power::Savings.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::power::SAVINGS]);
+    assert_eq!(power::Request::decode(&out[..n]), Some(power::Request::Savings(power::Savings)));
+    assert_eq!(power::Savings::decode(&[abi::power::THERMAL]), None, "another request");
+    let lines = b"idle states: none\n";
+    let n = power::SavingsLines { lines }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], lines, "the lines are the whole message, no length before");
+    assert_eq!(power::SavingsLines::decode(b""), Some(power::SavingsLines { lines: b"" }));
+}
+
+#[test]
 fn the_power_description_is_abis_power_info() {
     let mut out = [0u8; 64];
     let infos = [

@@ -1,3 +1,6 @@
 # energy: the CPU's energy counters (K247) - the system's handle,
-# which can look and not touch.
+# which can look and not touch; and power.watch (m7-power-1, K247), to
+# ask power what each power item saves (SAVINGS) - nothing else is sent
+# on it.
 uses system
+uses power.watch

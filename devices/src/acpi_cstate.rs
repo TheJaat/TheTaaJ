@@ -120,6 +120,19 @@ pub fn read(aml: &mut Interpreter, path: &str, host: &mut dyn Host) -> Option<Re
 /// port, ARB_DIS) are left out, each with why. The least stay worth a
 /// state is three times its exit latency, as `_CST` gives none; at most
 /// abi::idle::ENTRIES_MAX, the shallowest first.
+/// The firmware's milliwatts of the states `kernel_table` takes, in its
+/// order (K247, m7-power-1: what `devices::savings` weighs each state's
+/// time by). The same choice: a halt and an mwait without bus-master
+/// avoidance, at most abi::idle::ENTRIES_MAX.
+pub fn kernel_powers(states: &[CState]) -> Vec<u32> {
+    states
+        .iter()
+        .filter(|s| matches!(s.how, How::Halt | How::Mwait { bus_master_avoidance: false, .. }))
+        .take(abi::idle::ENTRIES_MAX)
+        .map(|s| s.power_mw)
+        .collect()
+}
+
 pub fn kernel_table(states: &[CState]) -> (Vec<u8>, Vec<String>) {
     use abi::idle::{ENTRIES_MAX, KIND_HALT, KIND_MWAIT};
     let mut table = Vec::new();
@@ -242,6 +255,8 @@ mod tests {
         let words: Vec<u32> = table.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(words, [abi::idle::KIND_HALT, 0, 1, 3, abi::idle::KIND_MWAIT, 0x10, 50, 150]);
         assert_eq!(dropped, ["C3: entered by reading port 0x415 - not the kernel's to do"]);
+        // K247: the powers of the states taken, in the table's order.
+        assert_eq!(kernel_powers(&states), [1000, 500]);
         let bm = CState { kind: 3, latency_us: 100, power_mw: 1, how: How::Mwait { hint: 0x20, coordinated: false, bus_master_avoidance: true } };
         let odd = CState { kind: 2, latency_us: 9, power_mw: 1, how: How::Unknown { space: 0 } };
         let (table, dropped) = kernel_table(&[states[0], states[0], states[0], states[0], states[0], bm, odd]);
@@ -250,6 +265,9 @@ mod tests {
         assert!(dropped[0].contains("more than 4"));
         assert!(dropped[1].contains("bus-master"));
         assert!(dropped[2].contains("unknown register"));
+        let mut many = [states[1]; 6];
+        many[0].power_mw = 7;
+        assert_eq!(kernel_powers(&[bm, odd, many[0], many[1], many[2], many[3], many[4]]), [7, 500, 500, 500]);
     }
 
     #[test]
