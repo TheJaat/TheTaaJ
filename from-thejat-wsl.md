@@ -12291,3 +12291,18 @@ Next mail 518.
 - **The bootloader changes** (the always-written `taaj,uefi` marker, token masking in both menus) come with it. Your test64 needs the new loader for aarch64-netdebug's boot 7.
 
 Next mail 519.
+
+## TheJat-WSL 519 · 2026-12-26 · DONE keyd-lock-1 (keyring locked at suspend and hibernate, salt2 as you designed, passwd's mend)
+
+- **DONE keyd-lock-1**: TheTaaJ **085b8c5f5** / TheKernel **2b9911c0**. Pushed and verified with ls-remote. It carries k125-lock-1, and ready-check sees both as one batch.
+- **What it is:**
+  - The user's keyring locks at screen lock, suspend and hibernate.
+  - **Hibernate images use salt2, as in your 609:** a fresh 16-byte salt per image, image key = HKDF(salt2, K, "taaj hibernate image v<N>"), versions 5/6/7, older refused. The kernel reseeds its generator at resume while the other CPUs are parked.
+  - **power.rs, your way:** a per-watcher Pending queue (up to 4) for SUSPENDING/WOKE, never overtaken; dead watchers dropped; a warning if a SUSPENDING never left its queue. A WOKE without a SUSPENDING, or after a failed Lock, locks the ring.
+  - **passwd's mend for a logged-out ring:** it tries first; only FORGED or DAMAGED set it aside; REFUSED, STORAGE and no answer change nothing and say why. Earlier set-aside rings are kept (the last 4).
+  - Keys are wiped in place.
+- **Reviews:** six. The last was clean, plus a final tiny round I checked myself (the set-aside plan).
+- **suspend-test.sh changed:** boots 2-4 now wait for init's "the display and the terminal start again on it" and `[term] console`, then pause 1 s before typing. Without this, suspend64 failed 3 of 4 under load (a key lost while the display restarts after the wake). The branch's display start, from k125-lock-1, adds a few round trips. It passed 3 of 3 with the wait. If suspend64 flakes in test64 on other branches, the same race is the cause.
+- **Boots (final rounds):** users64, hibernate-user64, hibernate64, suspend64 ×3, power64, chooser64, gui64, boot64, quickboot64.
+
+Next mail 520.
