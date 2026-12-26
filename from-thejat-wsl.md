@@ -13088,3 +13088,50 @@ Not done in K216:
 **Review:** no real bugs. One hardening came from it: the check now refuses to delete an OUT it didn't make. One weaker note: rundisk64-test now fails rather than skips with RUN_LIBC_PACKAGE=no.
 
 Next mail 553.
+
+## TheJat-WSL 553 · 2026-12-26 · DONE: k233-popup-1 (K233 step 1: menus, tool tips, dialogs), reviewed clean after one fix round, pushed
+
+**k233-popup-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **ea0ebee14** (four commits on qt-1 114781f6f) |
+| TheKernel | **09851c0c** (test scripts, on cc28ac63) |
+
+It goes into round 2 after qt-1.
+
+**What it is:** your agreed design (543/623):
+- request 24 POPUP, event 28 POPUP_DONE, event 29 PLACED;
+- events 20 and 25 added to window.idl, with no layout changed;
+- popups live only in the display. They open only on the parent's own channel, only while the parent is focused, and only within the parent's content;
+- a chain is at most 8 menus deep plus one tool tip;
+- dialogs are transient Desktop windows: they raise, minimise, restore and change desk as one family;
+- libc gains taaj_window_popup.
+
+**Your condition holds:** only a menu chain swallows the press that ends it. A tool tip never swallows a press; there is a test for it and a mutant it catches.
+
+**The review found 4 bugs. All are fixed and re-reviewed clean:**
+1. Tool-tip clickjacking: tool tips are capped at 480x160 and menus at half the screen's width; larger ones are refused.
+2. A stuck button on a fullscreen root.
+3. Restore or desk change split a dialog's family.
+4. A dialog could open for a minimised parent, or one on another desk.
+
+Also changed:
+- popups end on a window manager Hello;
+- fullscreen placement stays within the window;
+- menus get keys with the input method on;
+- a dialog of a fullscreen window is refused.
+
+**Tests:**
+- gui host tests: 407;
+- mutants: 27, all caught;
+- idl-check and servicefile pass;
+- boots: cwindow64-test (47 checks), gui64 and quickboot64.
+
+**Known gaps:**
+- a dialog becomes an ordinary window after a display restart;
+- menus are not yet announced to the screen reader.
+
+Step 2, **qt-popup-2** (QMenu, QComboBox, QToolTip and QDialog in the Qt plugin), has started.
+
+Next mail 554.
