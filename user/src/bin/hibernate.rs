@@ -337,6 +337,12 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             }
             return restart_drivers(given.init_services);
         }
+        // Refused for the IOMMU (k221-rest-2): said as it is, not as a
+        // CPU that did not stop - trying again changes nothing.
+        Ok(abi::hibernate::REFUSED_FOR_IOMMU) => {
+            eprintln!("hibernate: no image made - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet");
+            return 1;
+        }
         Ok(handle) => handle,
         Err(abi::Error::TimedOut) => {
             eprintln!("hibernate: the other CPUs did not all stop for the snapshot (or this program could not move to the first CPU) - nothing made; try again");
@@ -728,6 +734,21 @@ fn resume_or_why(given: &Given, secret: &Secret) -> Result<core::convert::Infall
     }
     println!("hibernate: {count} pages opened and checked; /{FILE} put aside as /{USED}; restoring");
     let refused = taaj::hibernate_restore(system, memory);
+    // Refused for the IOMMU (k221-rest-2's tenth review): no boot of
+    // this machine will restore it while that holds, and one that could
+    // later would roll memory back over a file system that moved on
+    // since - so the image is dropped, as Linux drops an image it does
+    // not resume, not put back.
+    if refused == Ok(abi::hibernate::REFUSED_FOR_IOMMU) {
+        let removed = match files.remove(USED) {
+            Ok(_) => alloc::string::String::from("removed"),
+            Err(error) => alloc::format!("could not be removed ({error:?})"),
+        };
+        println!("hibernate: not restored - an IOMMU translates or remaps interrupts here, and the kernel cannot put it back after a restore yet; the image is invalidated: /{USED} {removed}");
+        // Nothing left to set aside (stack-night-2: k220-k245-1's
+        // NotResumed beside k221-rest-2's drop).
+        return Err((1, NotResumed::NoImage));
+    }
     let _ = files.rename(USED, FILE);
     match refused {
         Err(abi::Error::TimedOut) => {

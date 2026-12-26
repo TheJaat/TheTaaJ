@@ -473,3 +473,44 @@ TheTaaJ:
   test64.
 - Host tests: kernel lib 1269 passed; abi 144; devices 256; protocols
   54; servicefile 61 + 7; aml 32.
+
+### 12. k221-rest-2 (4f81bbc85; TheKernel a79ed865)
+
+The IOMMU's last part: S3, snapshots and restores refused while an
+IOMMU translates (abi::hibernate::REFUSED_FOR_IOMMU), the firmware's
+bus mastering off for every endpoint, `iommu::Own`, unconfirmed unmaps
+never freed. TheTaaJ merged cleanly but for the kernel pointer.
+
+Kernel:
+- devices.rs `offer`: the firmware's bus mastering off first, then the
+  stack's `note_other_ranges` (platform-dev-1's ROM sizing) - with the
+  function's DMA already stopped - then its BARs.
+- iommu.rs `map_own` (now `-> Own`): k221-rest-2's, with the stack's
+  pseries way first (k171-2: the PHB's TCE table; its bool as Mapped or
+  Refused), and its mapping through k225-rest-2's `map_all` (all or
+  none) inside `Space::own`, the unit flushed on a refusal. The stack's
+  `map_one_to_one` dropped (unused). iotables.rs: `map_all` and
+  `map_frames` both.
+- pci.rs: boot-12's `bridges`/`bridge_above(config, bridges, bus)` (no
+  scan of 256 buses) and k221-rest-2's `shows_framebuffer`, which walks
+  up through `bridge_above`: it takes the boot scan's bridge list now;
+  devices.rs passes it; its test lists the fake bus's bridges
+  (`shows`).
+- netcons.rs: the stack's `Claim` (k225-rest-2) kept: a refused or
+  stuck `map_own` fails the start, and its drop frees the rings only
+  if `iommu::unmap` (#[must_use] now) says the unit confirmed - else
+  they are kept, never freed, and said. (k221-rest-2's own
+  `clear_bus_master` lines were for the old start; the Claim's
+  `devices::release` turns bus mastering off already.)
+- memory_object.rs: `kept` (k221-rest-2) and `mixed` (j29-paged-2) in
+  every MemoryObject, the two mixed/sealed constructors included;
+  AtomicU32 kept, AtomicU16 not needed.
+- iommu/amd.rs: the stack's interrupt-entry move sends through the new
+  `send(&[..]) -> bool`; a ring that takes no more is an error.
+- Kernel lib tests: 1284 passed.
+
+TheTaaJ:
+- user/src/bin/hibernate.rs: k221-rest-2's REFUSED_FOR_IOMMU drop of
+  the image, inside k220-k245-1's `resume_or_why`: `Err((1,
+  NotResumed::NoImage))` - the image is already removed.
+- kernel64 built, no warnings.
