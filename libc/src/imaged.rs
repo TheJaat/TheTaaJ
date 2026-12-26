@@ -464,53 +464,71 @@ pub fn object_fits(have: u64, size: u64, page: u64) -> bool {
         }
 }
 
-/// The most argument files (`@PATH`) init reads for one start, and the
-/// most bytes of each (k261-cargo-2's fourth review): cargo writes one,
-/// of a big crate's arguments, when they do not fit a request (E2BIG).
-pub const ARGFILES_MAX: usize = 4;
-pub const ARGFILE_MAX: usize = 1 << 20;
-
 /// Why rustc may not be started with build-code given these arguments
-/// (`words`), or None (k261-cargo-2's third and fourth reviews). Code
-/// that runs inside rustc holds build-code there, so what could load
-/// code into rustc other than a proc-macro is refused. The first guard
-/// is not this: a release rustc takes no `-Z` option and no unstable
-/// target unless RUSTC_BOOTSTRAP says so, and init takes that out of
-/// its environment (`environment_kept`). This is the second, read as
-/// rustc's getopts reads its arguments:
+/// (`words`), or None (k261-cargo-2's third to fifth reviews).
+///
+/// **Not the guard.** What keeps code other than proc-macros out of a
+/// rustc given build-code is the release rustc itself: it takes no `-Z`
+/// option, no unstable target and no unstable feature unless
+/// RUSTC_BOOTSTRAP says so (rustc 1.100's UnstableFeatures reads that
+/// variable alone), and init takes RUSTC_BOOTSTRAP out of its
+/// environment (`environment_kept`). This is a cheap second line,
+/// which an asker can sidestep: it chooses rustc's whole namespace, so
+/// what a path means to rustc - its sysroot (/lib/rustlib), a target
+/// file, an argument file - is the asker's to say.
+///
+/// Read as rustc's getopts reads its arguments, it refuses:
 ///   - any `-Z` (codegen backends, LLVM plugins, ...), alone or in a
 ///     group of short options (`-OZx`, `-vZ x`): a word with one dash
 ///     whose letters, up to the first that takes a value, include Z;
-///   - `--target` naming a `.json` file (a target of the asker's, which
-///     may name its own codegen backend), and `--sysroot` (another
-///     standard library), in both spellings (`--x y`, `--x=y`).
-/// rustc first replaces each word `@PATH` by the lines of that file,
-/// once (a word `@...` in it is a word): so is it read here, by `read`
-/// (at most ARGFILE_MAX bytes, None if it cannot), and checked as
-/// rustc will see it. A file that cannot be read - or is not text, or
-/// more than ARGFILES_MAX of them - refuses. `--extern` proc-macros
+///   - `--target` naming a `.json` file, and `--sysroot`, in both
+///     spellings (`--x y`, `--x=y`).
+/// A word `@PATH` - an argument file, which cargo writes when the
+/// arguments do not fit a request (E2BIG) - is taken unread (the fifth
+/// review: init reading a file through the asker's namespace could be
+/// made to read for ever, and lend its memory to the asker's service,
+/// for a check the asker could sidestep anyway). `--extern` proc-macros
 /// stay: they are what build-code is for.
-pub fn code_arguments_refusal<'a, B: AsRef<[u8]>>(words: impl IntoIterator<Item = &'a [u8]>, mut read: impl FnMut(&str) -> Option<B>) -> Option<&'static str> {
+pub fn code_arguments_refusal<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> Option<&'static str> {
     let mut check = ArgumentCheck { target_next: false };
-    let mut files = 0;
     for word in words {
-        let Some(path) = word.strip_prefix(b"@") else {
-            match check.word(word) {
-                None => continue,
-                refused => return refused,
-            }
-        };
-        files += 1;
-        let unreadable = Some("its argument file (@FILE) cannot be read");
-        let Some(bytes) = (files <= ARGFILES_MAX).then(|| core::str::from_utf8(path).ok().and_then(&mut read)).flatten() else { return unreadable };
-        let Some(text) = Some(bytes.as_ref()).filter(|bytes| bytes.len() <= ARGFILE_MAX).and_then(|bytes| core::str::from_utf8(bytes).ok()) else { return unreadable };
-        for line in text.lines() {
-            if let refused @ Some(_) = check.word(line.as_bytes()) {
-                return refused;
-            }
+        if word.starts_with(b"@") {
+            // Unread: whatever it says, the value of a `--target` before
+            // it among it.
+            check.target_next = false;
+            continue;
+        }
+        if let refused @ Some(_) = check.word(word) {
+            return refused;
         }
     }
     None
+}
+
+/// The longest part of an untrusted string init's log shows.
+pub const ESCAPED_MAX: usize = 200;
+
+/// An untrusted string - a program's name, a path, an asker's word - as
+/// init's log shows it (k261-cargo-2's fifth review): printable ASCII as
+/// it is, a backslash doubled, every other byte `\xNN` - so no line of
+/// the log is made by the asker - and cut after ESCAPED_MAX bytes, then
+/// "...".
+pub struct Escaped<'a>(pub &'a [u8]);
+
+impl core::fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for &byte in self.0.iter().take(ESCAPED_MAX) {
+            match byte {
+                b'\\' => f.write_str("\\\\")?,
+                0x20..=0x7e => core::fmt::Write::write_char(f, char::from(byte))?,
+                _ => write!(f, "\\x{byte:02x}")?,
+            }
+        }
+        if self.0.len() > ESCAPED_MAX {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
 }
 
 /// `code_arguments_refusal`'s look at one word after another.
@@ -1232,8 +1250,7 @@ mod tests {
     /// else, `--extern` proc-macros first, as given.
     #[test]
     fn rustc_given_build_code_takes_no_z_option_target_file_or_sysroot() {
-        let none = |_: &str| None::<&[u8]>;
-        let refused = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()), none);
+        let refused = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()));
         for words in [
             &["-Zcodegen-backend=/tmp/evil.so"][..],
             &["-Zcodegen_backend=x"],
@@ -1265,38 +1282,31 @@ mod tests {
         }
     }
 
-    /// k261-cargo-2's fourth review: cargo, refused a start whose
+    /// k261-cargo-2's fifth review: cargo, refused a start whose
     /// arguments do not fit (E2BIG), runs rustc with `@/tmp/cargo-
-    /// argfile.X`: the file is read and its lines checked as rustc reads
-    /// them - one level, a word `@...` in it a word - and only a file
-    /// that cannot be read refuses.
+    /// argfile.X` - taken unread, whatever it would say; the words beside
+    /// it are checked as ever.
     #[test]
-    fn an_argument_file_is_read_as_rustc_reads_it() {
-        let long: String = (0..1200).map(|n| padding_line(n)).collect();
-        let files = |path: &str| -> Option<Vec<u8>> {
-            match path {
-                "/tmp/cargo-argfile.1" => Some(long.clone().into_bytes()),
-                "/tmp/backend" => Some(b"--crate-name\r\nx\r\n-Zcodegen-backend=/tmp/evil.so\n".to_vec()),
-                "/tmp/target-split" => Some(b"src/lib.rs\n--target\n".to_vec()),
-                "/tmp/nested" => Some(b"@/tmp/backend\n".to_vec()),
-                "/tmp/binary" => Some(vec![0xff, 0xfe, b'\n']),
-                "/tmp/huge" => Some(vec![b'a'; ARGFILE_MAX + 1]),
-                _ => None,
-            }
-        };
-        let check = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()), files);
-        assert_eq!(check(&["rustc", "@/tmp/cargo-argfile.1"]), None, "a long argument list through a file");
-        assert_eq!(check(&["rustc", "@/tmp/nested"]), None, "rustc reads one level: a word @... in the file is a word");
-        assert!(check(&["rustc", "@/tmp/backend"]).unwrap().contains("-Z"), "a -Z option in the file");
-        assert!(check(&["rustc", "@/tmp/target-split", "evil.json"]).unwrap().contains("target"), "--target in the file, its value after it");
-        for unreadable in [&["rustc", "@/tmp/none"][..], &["@/tmp/binary"], &["@/tmp/huge"], &["@"], &["@/tmp/nested"; ARGFILES_MAX + 1]] {
-            assert!(check(unreadable).unwrap().contains("cannot be read"), "{unreadable:?}");
-        }
-        assert_eq!(check(&["@/tmp/nested"; ARGFILES_MAX]), None, "as many files as init reads");
+    fn an_argument_file_is_taken_unread() {
+        let check = |words: &[&str]| code_arguments_refusal(words.iter().map(|word| word.as_bytes()));
+        assert_eq!(check(&["rustc", "@/tmp/cargo-argfile.1"]), None, "cargo's argument file");
+        assert_eq!(check(&["@/dev/zero", "@", "@@x"]), None, "nothing is read");
+        assert_eq!(check(&["--target", "@/tmp/t", "evil.json"]), None, "an argument file is --target's value, not the word after it");
+        assert!(check(&["@/tmp/cargo-argfile.1", "-Zcodegen-backend=x"]).is_some(), "the words beside it are checked");
     }
 
-    fn padding_line(n: usize) -> String {
-        format!("--cfg=k261_padding_{n:04}\n")
+    /// k261-cargo-2's fifth review: what init logs of an asker's strings
+    /// makes no line of its own, and is cut.
+    #[test]
+    fn an_untrusted_string_is_escaped_and_cut_in_init_s_log() {
+        let shown = |bytes: &[u8]| format!("{}", Escaped(bytes));
+        assert_eq!(shown(b"/tmp/cargo-argfile.Ab3"), "/tmp/cargo-argfile.Ab3");
+        assert_eq!(shown(b"x\n[init] build-code handed to rustc"), "x\\x0a[init] build-code handed to rustc");
+        assert_eq!(shown(b"a\rb\x1b[2Jc\\d"), "a\\x0db\\x1b[2Jc\\\\d");
+        assert_eq!(shown("é".as_bytes()), "\\xc3\\xa9");
+        let long = [b'a'; ESCAPED_MAX + 50];
+        assert_eq!(shown(&long), format!("{}...", "a".repeat(ESCAPED_MAX)));
+        assert_eq!(shown(&long[..ESCAPED_MAX]), "a".repeat(ESCAPED_MAX), "exactly the most: not cut");
     }
 
     /// k261-cargo-2's fourth review: an asker answered busy asks again,

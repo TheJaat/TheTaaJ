@@ -4365,10 +4365,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     // sealed file, which init checks, has imaged prepare, and starts -
     // with build-code (`code`) if init's four checks hold.
     let (image, code) = match (carries(&run), image) {
-        // The namespace the program gets (abi::startup::SERVICES, after
-        // STDOUT among the handles passed): an argument file is read
-        // through it, as rustc will read it.
-        (true, Some(file)) => match carried_code(&run, file, carry, on_carried, (u64::from(run.flags) & SERVICES != 0).then(|| passed.get(usize::from(u64::from(run.flags) & STDOUT != 0)).copied()).flatten()) {
+        (true, Some(file)) => match carried_code(&run, file, carry, on_carried) {
             Ok((image, code)) => (Some(image), code),
             Err(why) => {
                 close(passed);
@@ -4551,7 +4548,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
             };
             let Some(process) = process else {
                 reply(b"error: the started program's handle could not be cut down: ended", &[]);
-                println!("[init] ended {} for {}: its handle could not be cut down", run.name, if run.for_shell() { "the shell" } else { "a program" });
+                println!("[init] ended {} for {}: its handle could not be cut down", imaged_decide::Escaped(run.name.as_bytes()), if run.for_shell() { "the shell" } else { "a program" });
                 return;
             };
             // Not sent (the asker gone): closed here, not kept - a program
@@ -4638,12 +4635,14 @@ const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
 /// Ok: the image to start, and build-code's copy (SEND | TRANSFER, init's
 /// to pass on) if handed. Err: the reply, the start refused (imaged
 /// refused the program) - `file` let go of either way it is not started.
-fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool, services: Option<Handle>) -> Result<(Handle, Option<Handle>), alloc::string::String> {
-    use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
+fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool) -> Result<(Handle, Option<Handle>), alloc::string::String> {
+    use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Escaped, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
     let program = CARRIED_TO.iter().find(|&&(what, _)| what == CODE_NAME).map_or("", |&(_, to)| to);
     let asked = run.carries_code();
     // Started as the path whose signature is checked (the fourth
-    // review): rustc takes its standard library from beside itself.
+    // review): rustc takes its standard library from beside itself - a
+    // second line only, as the arguments' check: the asker chooses the
+    // namespace those paths mean something in (the fifth review).
     let named = imaged_decide::started_as(run.file, program);
     let files = taaj::files::Files::with_patience(carry.files, TRUST_PATIENCE);
     // The file's size, as /bin/signed lists it: hashed only when the
@@ -4668,10 +4667,15 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
     let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
     let linked = dynamic(bytes);
-    // The arguments last, once every other check holds: an argument
-    // file (cargo's, when they do not fit a request) is read for them.
-    let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, None)
-        .or_else(|| code_arguments_refusal(abi::arguments::decode(run.parts().0), |path: &str| argument_file(run, services, path)));
+    let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, code_arguments_refusal(abi::arguments::decode(run.parts().0)));
+    // An argument file (cargo's, when the arguments do not fit a
+    // request) is not read (the fifth review): said, its path escaped -
+    // the asker's words make no line of init's log.
+    if refusal.is_none() {
+        for path in abi::arguments::decode(run.parts().0).filter_map(|word| word.strip_prefix(b"@")) {
+            println!("[init] {}: argument file {} not read; the stable channel guards it", Escaped(run.name.as_bytes()), Escaped(path));
+        }
+    }
     // imaged asked on init's own channel to it, for this object.
     struct Imaged {
         file: Handle,
@@ -4737,50 +4741,20 @@ fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bo
     let code = match refusal {
         None => match taaj::duplicate(carry.code, SEND | TRANSFER) {
             Ok(code) => {
-                println!("[init] build-code handed to {}: asked on carried.build-code's channel, /{program} as /bin/signed lists it, linked against shared libraries", run.name);
+                println!("[init] build-code handed to {}: asked on carried.build-code's channel, /{program} as /bin/signed lists it, linked against shared libraries", Escaped(run.name.as_bytes()));
                 Some(code)
             }
             Err(error) => {
-                println!("[init] build-code not handed to {}: no copy of it ({error:?})", run.name);
+                println!("[init] build-code not handed to {}: no copy of it ({error:?})", Escaped(run.name.as_bytes()));
                 None
             }
         },
         Some(why) => {
-            println!("[init] build-code not handed to {}: {why}", run.name);
+            println!("[init] build-code not handed to {}: {why}", Escaped(run.name.as_bytes()));
             None
         }
     };
     Ok((image, code))
-}
-
-/// An argument file of a rustc asking for build-code (`@PATH`, k261-
-/// cargo-2's fourth review): read as rustc will read it - through the
-/// namespace the program is given (`services`, borrowed), from the
-/// directory it starts in, with every mount a program makes of its names
-/// (`taaj::with_mounts`, as `file_service`) - at most ARGFILE_MAX bytes.
-/// None if it cannot be read. What rustc reads later may differ from
-/// what is checked here, if its writer changes it between: the first
-/// guard is the release rustc itself, which takes no -Z option without
-/// RUSTC_BOOTSTRAP (not passed: `environment_kept`).
-fn argument_file(run: &abi::init::Run, services: Option<Handle>, path: &str) -> Option<alloc::vec::Vec<u8>> {
-    use imaged_decide::ARGFILE_MAX;
-    let services = taaj::services::Services::new(services?);
-    let channel = services.lookup("files").ok()?;
-    let root = taaj::files::Files::with_patience(channel, TRUST_PATIENCE).moved_to(&alloc::format!("/{}", run.directory.trim_start_matches('/')));
-    let files = taaj::with_mounts(root, |name| services.lookup(name).ok(), false);
-    let mut bytes = alloc::vec::Vec::new();
-    let read = files.size(path).ok().filter(|&size| size <= ARGFILE_MAX as u64).and_then(|_| {
-        let mut over = false;
-        let read = files.read(path, |piece| match bytes.len() + piece.len() <= ARGFILE_MAX {
-            true => bytes.extend_from_slice(piece),
-            false => over = true,
-        });
-        read.ok().filter(|_| !over)
-    });
-    drop(files);
-    let _ = taaj::close(channel);
-    println!("[init] {}: its argument file {path} {} for build-code's checks", run.name, if read.is_some() { "read" } else { "not read" });
-    read.map(|_| bytes)
 }
 
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):
