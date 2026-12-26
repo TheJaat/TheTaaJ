@@ -337,6 +337,10 @@ struct Screen {
     /// one is mixed on the CPU, pixel by pixel, 2 to 5 ms a frame.
     textures_all: bool,
     textures_refused: bool,
+    /// Rectangles whose blits a refused message took with it
+    /// (k229-blend-2): composed again next frame - the CPU left holes
+    /// there for the GPU to fill.
+    redo: Vec<Rect>,
 }
 
 /// Where a part of the desktop is shown on the screen (k229-blend-1): the
@@ -451,6 +455,14 @@ impl Screen {
         // A driver with no room: these join the next flush - but the
         // blits are of this frame, and a later frame sends its own.
         let sent = message.len() <= abi::MESSAGE_MAX as usize && taaj::send(gpu, &message, &[]).is_ok();
+        if !sent {
+            // The blits and shows lost: their places drawn again next
+            // frame (holes left by the CPU are filled only by them).
+            for p in &self.blits {
+                self.redo.push(Rect::new(p.x as i32, p.y as i32, p.width * p.scale, p.height * p.scale));
+            }
+            self.redo.extend(self.shows.iter().map(|r| Rect::new(r.x as i32, r.y as i32, r.width, r.height)));
+        }
         (self.blits, self.shows, self.present) = (Vec::new(), Vec::new(), false);
         if !sent {
             return None;
@@ -1046,6 +1058,12 @@ struct Plan {
     windows: Vec<GpuWindow>,
     content: Vec<(Id, Vec<Rect>)>,
     shadow: Vec<(Id, Vec<Rect>)>,
+    /// Holes left (content or shadows): then every piece must be drawn
+    /// by the GPU. The frame's blits are counted (`Server::planned`):
+    /// past the driver's batch (BLITS_MAX) no holes are made, nor is an
+    /// area left to a blit alone - a blit the driver drops then leaves
+    /// a window's last picture, never a hole.
+    holes: bool,
 }
 
 impl Plan {
@@ -1523,6 +1541,8 @@ struct Server {
     /// moves on the user's keys, never at a program's wish.
     copy_asked: Option<Id>,
     damage: Damage,
+    /// The GPU's blits this frame's plans asked for (`gpu_plan`).
+    planned: core::cell::Cell<usize>,
     key_times: KeyTimes,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
@@ -3543,6 +3563,13 @@ impl Server {
             })
             .collect();
         let (desk_width, desk_height) = layout.desktop();
+        // The driver drops what was waiting on a layout, uploads too: each
+        // window's texture brought up whole again (k229-blend-2).
+        for client in self.clients.iter_mut().flatten() {
+            if client.gpu.memory() {
+                client.upload = Some(Rect::new(0, 0, client.width, client.height));
+            }
+        }
         self.screen.layout = layout;
         self.back = back;
         self.desktop.set_screen(desk_width, desk_height);
@@ -4704,8 +4731,17 @@ impl Server {
                     // copy) and drawn from it; refused, it is composed on
                     // the CPU and not asked again - nor any window, if
                     // the device has no 3D.
-                    if client.gpu == OnGpu::MemoryAsked {
+                    // An Adopt's answer has bit 8 (gpu.idl), and the size
+                    // asked: one for an older Adopt (the window resized
+                    // since) or come after the window took another way
+                    // is not this one's - the newest Adopt's answer comes.
+                    let adopt = status & 0x100 != 0;
+                    let status = status & 0xFF;
+                    if adopt || client.gpu == OnGpu::MemoryAsked {
                         let (width, height) = (size & 0xFFFF, size >> 16);
+                        if !adopt || client.gpu != OnGpu::MemoryAsked || (width, height) != (client.width, client.height) {
+                            continue;
+                        }
                         if status == 0 {
                             client.gpu = OnGpu::Memory { width, height };
                             client.upload = Some(Rect::new(0, 0, width, height));
@@ -4924,10 +4960,17 @@ impl Server {
         if plan.windows.is_empty() {
             return plan;
         }
-        if !self.screen.plane() || !self.leave_out(area, &mut plan) {
+        let monitors = self.screen.layout.monitors().len().max(1);
+        let blits = plan.windows.iter().map(|w| w.pieces.len()).sum::<usize>() * monitors;
+        let planned = self.planned.get() + blits;
+        self.planned.set(planned);
+        let room = self.screen.blits.len() + planned <= virtio::compose::BLITS_MAX;
+        if !room || !self.screen.plane() || !self.leave_out(area, &mut plan) {
             plan.content.clear();
             plan.shadow.clear();
             plan.windows.retain(|w| w.opacity == 255);
+        } else {
+            plan.holes = true;
         }
         plan
     }
@@ -6228,6 +6271,7 @@ impl Server {
     /// the same, with the arrow and the magnifier between).
     fn flush_on_gpu(&mut self) {
         self.take_uploads();
+        self.planned.set(0);
         let damage = core::mem::take(&mut self.damage);
         for rect in damage.rects() {
             self.draw_area(*rect);
@@ -6240,7 +6284,7 @@ impl Server {
     fn draw_area(&mut self, rect: Rect) -> Vec<Id> {
         let area = rect.clip(&self.desktop.screen());
         let plan = self.gpu_plan(area);
-        let whole = plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area);
+        let whole = plan.holes && plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area);
         if whole {
             self.screen.gpu_show(area);
         } else {
@@ -7389,7 +7433,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default(), plane: Plane::None, plane_shape: None, plane_at: None, plane_record: None, blits: Vec::new(), shows: Vec::new(), present: false, serial: 0, shades: Vec::new(), shades_dropped: 0, answers: Vec::new(), driver_ended: false, arrow_at: None, arrow_touched: Vec::new(), outputs: None, uploads: Vec::new(), textures: true, textures_all: false, textures_refused: false, redo: Vec::new() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -7426,6 +7470,7 @@ fn main() -> i64 {
         super_alone: false,
         copy_asked: None,
         damage: Damage::default(),
+        planned: core::cell::Cell::new(0),
         key_times: KeyTimes::new(),
         modifiers: 0,
         key_mode: false,
@@ -8027,6 +8072,11 @@ fn main() -> i64 {
         if hold {
             server.held += 1;
         }
+        if !hold {
+            for r in core::mem::take(&mut server.screen.redo) {
+                server.damage.add(r);
+            }
+        }
         let damage = if hold { Damage::default() } else { core::mem::take(&mut server.damage) };
         let drawn = server.screen.arrow_drawn(&mouse.arrow);
         // Whether this batch drew the screen: the windows' frame requests
@@ -8056,11 +8106,12 @@ fn main() -> i64 {
             // the terminal is copied once, by the driver, not composed,
             // presented and copied again.
             server.take_uploads();
+            server.planned.set(0);
             let mut composed: Vec<Plan> = Vec::new();
             for rect in damage.rects() {
                 let area = rect.clip(&server.desktop.screen());
                 let plan = server.gpu_plan(area);
-                if plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area) {
+                if plan.holes && plan.windows.iter().any(|w| w.opacity == 255 && w.pieces.len() == 1 && w.pieces[0].0 == area) {
                     blitted.extend(server.blit_plan(plan));
                     server.screen.gpu_show(area);
                     continue;

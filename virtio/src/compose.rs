@@ -385,13 +385,19 @@ impl Extra {
     /// - its blits under the earlier shades: a shadow drawn twice over
     ///   the same place (two frames of a window under it in one batch).
     ///
+    /// - (k229-blend-2) its blits with the earlier ones: the driver
+    ///   BLITs opaque shares first and draws translucent windows and
+    ///   windows' memory after, so an earlier message's window would be
+    ///   drawn over a later one's above it (pieces of one message never
+    ///   overlap; of two, they may).
+    ///
     /// So such a message does not join; it starts the next batch.
     ///
     /// Uploads (k229-blend-2) join any batch: they are done before its
     /// blits, so an earlier message's blit may show a window's newer
     /// pixels - which the later message, in the same batch, blits too.
     pub fn joins(&self, copies: usize, blits: usize) -> bool {
-        (copies == 0 || (self.blit_count == 0 && self.shade_count == 0)) && (blits == 0 || self.shade_count == 0)
+        (copies == 0 || (self.blit_count == 0 && self.shade_count == 0)) && (blits == 0 || (self.shade_count == 0 && self.blit_count == 0))
     }
 
     /// `other`, a later message's, joined to this batch (after `joins`
@@ -781,7 +787,8 @@ mod tests {
         let mut blitted = Extra::default();
         blitted.blit(Place::default());
         assert!(!blitted.joins(1, 0), "a later copy would go under the blit");
-        assert!(blitted.joins(0, 5), "later blits after earlier ones: in order");
+        assert!(!blitted.joins(0, 5), "later blits do not join earlier ones: draws come after blits (k229-blend-2)");
+        assert!(blitted.joins(0, 0), "a later message of shown rectangles joins");
         let shade = Shade { x: 1, y: 2, width: 3, height: 4, colour: 0x60000000 };
         let mut only = Extra::default();
         only.shade(shade);

@@ -134,6 +134,10 @@ const BOUND_NO_3D: u32 = 5;
 /// there is no room (TEXTURES_MAX, or DMA memory for the copy).
 const BOUND_DOES_NOT_FIT: u32 = 6;
 const BOUND_NO_ROOM: u32 = 7;
+/// An Adopt's answer (k229-blend-2) has this bit in its status, and the
+/// size adopted: the display tells it from a Bind's, and a late answer
+/// to an older Adopt (a resized window's) from the newest one's.
+const BOUND_ADOPT: u32 = 0x100;
 
 /// A window's memory kept as the compositor's texture (k229-blend-2):
 /// the window, the driver's resource, its size and the memory's row
@@ -770,7 +774,7 @@ impl Three {
         let refuse = |three: &mut Three, status: u32, why: &str| {
             let _ = taaj::close(memory);
             println!("[gpu] 3D: window {window}'s memory not kept as a texture: {why}");
-            three.tell.push(Tell::Bound { window, status, width: 0, height: 0 });
+            three.tell.push(Tell::Bound { window, status: status | BOUND_ADOPT, width: a.width & 0xFFFF, height: a.height & 0xFFFF });
         };
         if !self.virgl {
             return refuse(self, BOUND_NO_3D, "the device has no 3D");
@@ -817,7 +821,7 @@ impl Three {
             let through = texture.mapping.is_some();
             texture.resource = 0;
             self.drop_texture(device, texture);
-            self.tell.push(Tell::Bound { window, status: BOUND_NO_ROOM, width: 0, height: 0 });
+            self.tell.push(Tell::Bound { window, status: BOUND_NO_ROOM | BOUND_ADOPT, width: a.width, height: a.height });
             println!("[gpu] 3D: window {window}'s memory not kept as a texture: no backing for it{}", if through { "" } else { " (no DMA memory for a copy)" });
             return;
         }
@@ -828,9 +832,13 @@ impl Three {
         self.textures.push(texture);
         let at = self.textures.len() - 1;
         if !self.upload_texture(device, at, whole) {
-            println!("[gpu] 3D: window {window}'s first upload failed");
+            println!("[gpu] 3D: window {window}'s first upload failed: its texture let go");
+            let t = self.textures.swap_remove(at);
+            self.drop_texture(device, t);
+            self.tell.push(Tell::Bound { window, status: BOUND_NO_CONTEXT | BOUND_ADOPT, width, height });
+            return;
         }
-        self.tell.push(Tell::Bound { window, status: 0, width, height });
+        self.tell.push(Tell::Bound { window, status: BOUND_ADOPT, width, height });
     }
 
     /// The copy path's backing: DMA memory as big as the window's rows,
