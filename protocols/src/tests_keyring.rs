@@ -126,7 +126,8 @@ fn every_keyring_request_reads_back_as_itself() {
     // Version 12 (k218-wifi-1): keyring.wifi, no request new.
     // Version 13 (j102-kernel-1): KernelUp, KernelBack, TpmForgetNext
     // and KernelSettle, and status 14 NOT_YET.
-    assert_eq!(VERSION, 13);
+    // Version 14 (ecdsa-keyd-1): kind 5, sign-p256; no request new.
+    assert_eq!(VERSION, 14);
     assert_eq!((TpmNext::OP, TpmNext::HANDLES), (39, 1));
     assert_eq!((KernelUp::OP, KernelBack::OP, TpmForgetNext::OP), (40, 41, 42));
     assert_eq!((KernelUp::HANDLES, KernelBack::HANDLES, TpmForgetNext::HANDLES), (1, 1, 1));

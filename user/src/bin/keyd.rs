@@ -2498,7 +2498,9 @@ impl Keyd {
             Some(protocol::Request::Seal(protocol::Seal { aad, data })) if kind == Kind::Seal => keyring::seal::<Chosen>(&key.secret, aad, data, &mut TaajRandom),
             Some(protocol::Request::Unseal(protocol::Unseal { aad, sealed })) if kind == Kind::Seal => keyring::open::<Chosen>(&key.secret, aad, sealed),
             Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::Sign => Ok(keyring::sign::<Chosen>(&key.secret, data).to_vec()),
-            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid) => keyring::public_key::<Chosen>(&key.secret, kind),
+            // ecdsa-keyd-1: ECDSA on P-256 over SHA-256 of the data, r || s.
+            Some(protocol::Request::Sign(protocol::Sign { data })) if kind == Kind::SignP256 => keyring::sign_p256::<Chosen>(&key.secret, kind, data).map(|signature| signature.to_vec()),
+            Some(protocol::Request::Public(_)) if matches!(kind, Kind::Sign | Kind::SignHybrid | Kind::SignP256) => keyring::public_key::<Chosen>(&key.secret, kind),
             // keyring-pq-1: a block of docs/signatures.md, by either kind
             // of signing key - a sign-hybrid key signs only these.
             Some(protocol::Request::SignBlock(protocol::SignBlock { context, digest })) if matches!(kind, Kind::Sign | Kind::SignHybrid) => {
