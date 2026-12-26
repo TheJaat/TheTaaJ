@@ -328,7 +328,7 @@ fn serve(table: &mut Table<Handle>, held: &mut Held, index: usize, message: &[u8
         }
         Some(Request::List) => {
             let mut answer = [0u8; MESSAGE_MAX];
-            // NAMES_MAX names of NAME_MAX bytes fit (2112 of 16 KiB); if
+            // NAMES_MAX names of NAME_MAX bytes fit (4224 of 16 KiB); if
             // they ever did not, NOT_FOUND - never an OK with fewer
             // names (k261-cargo-2: libc's posix_spawn reads the list to
             // know what not to pass on).

@@ -13,13 +13,19 @@ use crate::protocol::{carried, carried_service, code_named, valid_name, well_car
 /// Most services registered at once. (It was 32: the keyring's two
 /// names, K182, made 34 with init's, and the last two registered -
 /// init.services and init.power - were dropped, with one line in the
-/// log; `service` and `poweroff` then found nothing.)
-pub const SERVICES_MAX: usize = 64;
+/// log; `service` and `poweroff` then found nothing. It was 64 until
+/// usb-hotplug-fix-1: stack-night-2's build-code.carry and gpio.pins
+/// made 63 names at boot, and a stick plugged in had its `usb.disk`
+/// registered and its `usb.disk.look` dropped. 128 holds the 77 names
+/// init may register - every service file's, init.conf's, and seven
+/// sticks' two each - which servicefile's every_name_fits_the_registry
+/// counts.)
+pub const SERVICES_MAX: usize = 128;
 /// Most namespaces. It was 30 while the program waited on every client
 /// channel and the admin channel with one object_wait, which takes 32
 /// things at most; since K286 it waits on a port. 256: each namespace is
 /// a handle of the registry's, with up to two given to it (K108,
-/// GIVEN_TOTAL_MAX) - 256 + 516 + SERVICES_MAX (64), and a few of its
+/// GIVEN_TOTAL_MAX) - 256 + 516 + SERVICES_MAX (128), and a few of its
 /// own, within a process's 1024.
 pub const NAMESPACES_MAX: usize = 256;
 /// Most names in one namespace: as many as there may be services.
