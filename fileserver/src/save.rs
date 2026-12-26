@@ -43,6 +43,9 @@ pub trait Beside {
     /// `from` renamed over `to`, replacing it in one step.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Self::Error>;
     fn remove(&mut self, path: &str) -> Result<(), Self::Error>;
+    /// Whether a directory is at `path` itself - a symbolic link there
+    /// not followed (lstat).
+    fn is_directory(&mut self, path: &str) -> bool;
 }
 
 /// Where a save goes: the file it replaces (links followed), and the
@@ -78,18 +81,32 @@ pub fn put_in_place<S: Beside>(files: &mut S, place: &Place) -> Result<(), S::Er
     done
 }
 
-/// Before a save opens its `.saving` file: whatever has that name now -
-/// a stale one a crash left, or something planted there (a symbolic
+/// Why `clear_stale` left the `.saving` name as it was: the save is
+/// refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotCleared<E> {
+    /// A directory has the name: never removed - even an empty one is
+    /// not a save's, and may be someone's (the second review's W3).
+    Directory,
+    /// The removal failed.
+    Failed(E),
+}
+
+/// Before a save opens its `.saving` file: a file or symbolic link that
+/// has that name now - a stale one a crash left, or one planted there (a
 /// link, or a second name of another file, whose bytes an emptying open
 /// would destroy and hand out) - removed, so that the save then makes a
 /// new file (create-new: open::CREATE | open::EXCLUSIVE, k275-chooser-1).
 /// A removal takes the name only, never what a link names or a second
 /// name's other names. Ok if nothing was there (`not_there` says which
-/// error means that); the removal's error otherwise (a directory with
-/// something in it) - the save is then refused.
-pub fn clear_stale<S: Beside>(files: &mut S, place: &Place, not_there: impl Fn(&S::Error) -> bool) -> Result<(), S::Error> {
+/// error means that); a directory there, or a removal that failed,
+/// refuses the save.
+pub fn clear_stale<S: Beside>(files: &mut S, place: &Place, not_there: impl Fn(&S::Error) -> bool) -> Result<(), NotCleared<S::Error>> {
+    if files.is_directory(&place.saving) {
+        return Err(NotCleared::Directory);
+    }
     match files.remove(&place.saving) {
-        Err(error) if !not_there(&error) => Err(error),
+        Err(error) if !not_there(&error) => Err(NotCleared::Failed(error)),
         _ => Ok(()),
     }
 }
@@ -146,6 +163,9 @@ mod tests {
         }
         fn remove(&mut self, path: &str) -> Result<(), Status> {
             self.0.remove(path)
+        }
+        fn is_directory(&mut self, path: &str) -> bool {
+            self.0.stat(path).is_ok_and(|(kind, _)| kind == crate::protocol::Kind::Directory)
         }
     }
 
@@ -230,11 +250,20 @@ mod tests {
         assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
         assert_eq!(v.0.stat("f.saving"), Err(Status::NotFound));
         assert_eq!(contents(&mut v, "victim"), b"precious");
-        // A directory with something in it cannot go: the save refused.
+        // A directory is never removed, even an empty one: the save
+        // refused (the second review's W3).
         v.0.make_directory("f.saving").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Err(NotCleared::Directory));
+        assert_eq!(v.0.stat("f.saving").unwrap().0, crate::protocol::Kind::Directory, "still there");
         v.0.write("f.saving/x", 0, b"x").unwrap();
-        assert_eq!(clear_stale(&mut v, &p, gone), Err(Status::NotEmpty));
+        assert_eq!(clear_stale(&mut v, &p, gone), Err(NotCleared::Directory));
         assert_eq!(contents(&mut v, "f"), b"old");
+        // A link to a directory is a link: it goes, the directory stays.
+        v.0.remove("f.saving/x").unwrap();
+        v.0.rename("f.saving", "dir").unwrap();
+        v.0.symlink("f.saving", b"dir").unwrap();
+        assert_eq!(clear_stale(&mut v, &p, gone), Ok(()));
+        assert_eq!(v.0.stat("dir").unwrap().0, crate::protocol::Kind::Directory);
     }
 
     #[test]

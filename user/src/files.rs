@@ -427,6 +427,9 @@ impl fileserver::save::Beside for &Files {
     fn remove(&mut self, path: &str) -> Result<(), FileError> {
         Files::remove(self, path)
     }
+    fn is_directory(&mut self, path: &str) -> bool {
+        self.metadata(path, false).is_ok_and(|m| m.kind == Kind::Directory)
+    }
 }
 
 /// NotSupported: the store keeps none of it - nothing lost.

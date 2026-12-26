@@ -298,8 +298,21 @@ fn serve(files: &Files, forward: &Forward, channel: Handle, last: &mut String, n
                 // came back in between) and NOFOLLOW.
                 let (opened, place) = if forward.save {
                     let not_there = |error: &taaj::files::FileError| matches!(error, taaj::files::FileError::Refused(taaj::files::Status::NotFound));
-                    match save::place(&mut &*files, &path).and_then(|place| save::clear_stale(&mut &*files, &place, not_there).map(|()| place)) {
-                        Ok(place) => (files.open(&place.saving, open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW), Some(place)),
+                    // A directory called TARGET.saving is never removed:
+                    // the save refused (IsDirectory).
+                    let cleared = save::place(&mut &*files, &path).and_then(|place| match save::clear_stale(&mut &*files, &place, not_there) {
+                        Ok(()) => Ok(place),
+                        Err(save::NotCleared::Directory) => Err(taaj::files::FileError::Refused(taaj::files::Status::IsDirectory)),
+                        Err(save::NotCleared::Failed(error)) => Err(error),
+                    });
+                    match cleared {
+                        // Kept (to give up on failure below) only if this
+                        // open made the file: one it refused (Exists) is
+                        // someone else's, and is left alone.
+                        Ok(place) => match files.open(&place.saving, open::WRITE | open::CREATE | open::EXCLUSIVE | open::NOFOLLOW) {
+                            Ok(file) => (Ok(file), Some(place)),
+                            Err(error) => (Err(error), None),
+                        },
                         Err(error) => (Err(error), None),
                     }
                 } else {
