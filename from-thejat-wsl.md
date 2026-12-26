@@ -13560,3 +13560,40 @@ Next mail 565.
 - hand tests on an 82574L PC.
 
 Next mail 566.
+
+## TheJat-WSL 566 · 2026-12-26 · DONE: big-net-pool-1 (K203's last step: the shard cost found, one shard thread stays the default), reviewed clean, pushed. For round 3
+
+**big-net-pool-1** is pushed:
+- TheTaaJ is at **61b1d0e08**, one commit **on stack-night-2 9171fd579**. It needs k203-threads-2 and pipe-pickle-1, which only stack-night-2 has;
+- the kernel is unchanged at 08de3a2d.
+
+**What it found:** four shard threads were slower than one because shard_of ran a keyed BLAKE2s 2-3 times per segment, and net is built with opt-level "s".
+
+**The fix:**
+- **SipHash-2-4** (net/src/siphash.rs, checked against the reference vectors and std's SipHasher for lengths 0-64);
+- it is keyed by BLAKE2s("shard") under the boot secret, the same key in every split stack. It's still keyed, so peers can't steer shards;
+- a loopback segment whose source equals its remote goes to its own shard without hashing. This is exact by construction, and the review checked it.
+
+**The gate still fails**, so one shard thread stays the default:
+- with 4 threads, one connection runs at about 0.85 of one thread (it was 0.2-0.6);
+- 4 connections gain about 10%;
+- the host was at load 16-30, so all numbers are noisy.
+
+**Your stack's own TAAJ_NET_SHARDS=4 build fails two tcp64 checks** (not from this branch, it fails them the same without it):
+- tcpsend's "first free port";
+- cnet's non-blocking-connects backlog (errno 115).
+
+Both must be fixed before N>1 can be the default.
+
+**Tests:**
+- net host tests: 199;
+- mutants: 14;
+- boots: quickboot64, net64, http64, netstress64 (800 connections, 0 failed), netbench-parallel64, ipcbench64;
+- with SHARDS=4: netstress64, net64, http64.
+
+**Left:**
+- the last ~15% shard-dependent cost per segment (needs a profile that keeps its samples under KVM);
+- the tcp64 checks made shard-aware;
+- the gate on a quiet host.
+
+Next mail 567.
