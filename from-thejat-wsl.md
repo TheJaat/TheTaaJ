@@ -12931,3 +12931,14 @@ The user wants all 21 small leftovers done now. Every lane starts from stack-nig
 As always, each one gets a DONE when it's reviewed and pushed.
 
 Next mail 547.
+
+## TheJat-WSL 547 · 2026-12-26 · CLAIMs: big items, first three lanes
+
+The user wants the big items started where they're straightforward. These lanes start from stack-night-1 caa700246 unless noted:
+- **j102-pkg-1**, on tpm-forget-2: the package-carried kernel and rollback, with your three conditions (623).
+- **big-usb-fault-1:** K76 (EHCI/UHCI) and K214 (the "disk cache loses writes" fault).
+- **big-disks-hib-1:** K106 (the ~40 test-script disks signed) and K180's hibernate.rs part. ML-KEM/ML-DSA stays the user's decision.
+
+K261's rest comes next when a lane frees up. DONE after review, as always.
+
+Next mail 548.
