@@ -27,11 +27,11 @@ enum Part {
     /// Every public item.
     All,
     /// Every public item but these (by name; "X.*" an impl's methods and
-    /// a struct's fields): the window server's own drawing, and the
-    /// theme's colours and constructors, which the themes being made
-    /// tonight (desktop-4, desktop-5) change. An application gets its
-    /// `Theme` from `App`; one that reads a colour from it (fileman
-    /// does) is rebuilt when they change, as before.
+    /// a struct's fields, "X.fields" a struct's fields only, "X::f" one
+    /// method of X): the window server's own drawing, and the theme's
+    /// raw colours and its constructors but `of` - the window server's
+    /// names, free to change. What an application asks the theme is a
+    /// `Role` (`Theme::role`) or a `Metric` (k275-theme-1).
     Except(&'static [&'static str]),
     /// Only these.
     Only(&'static [&'static str]),
@@ -43,7 +43,7 @@ const FILES: [(&str, &str, Part); 4] = [
     (
         "toolkit",
         include_str!("../src/toolkit.rs"),
-        Part::Except(&["Theme.*", "draw_frame", "draw_grip", "grip_colour", "draw_task", "draw_menu_entry", "draw_notice_box"]),
+        Part::Except(&["Theme.fields", "Theme::new", "Theme::light", "Theme::high_contrast", "Theme::chosen", "draw_frame", "draw_grip", "grip_colour", "draw_task", "draw_menu_entry", "draw_notice_box"]),
     ),
     ("text", include_str!("../src/text.rs"), Part::Only(&["Key"])),
     ("app", include_str!("../../user/src/app.rs"), Part::All),
@@ -124,6 +124,9 @@ fn interface(module: &str, source: &str, part: &Part) -> BTreeSet<String> {
     // enum's name - or nothing to look into.
     let mut owner: Option<(String, &str)> = None;
     let mut pending = String::new();
+    // `#[non_exhaustive]` just above a top-level item: part of its line
+    // in the lock (k275-theme-1), so taking it away is a change.
+    let mut non_exhaustive = false;
     let mut finish = |pending: &mut String, owner: &Option<(String, &str)>, field: bool| {
         let mut signature = pending.clone();
         pending.clear();
@@ -142,9 +145,13 @@ fn interface(module: &str, source: &str, part: &Part) -> BTreeSet<String> {
         };
         let name = name_of(&item);
         let owner_all = owner.as_ref().map(|(n, _)| format!("{n}.*"));
+        // "Theme::new" for a method, "Theme.fields" for every field.
+        let owner_one = owner.as_ref().map(|(n, kind)| if *kind == "impl" { format!("{n}::{name}") } else { format!("{n}.fields") });
         let wanted = match part {
             Part::All => true,
-            Part::Except(names) => !names.contains(&name.as_str()) && !owner_all.as_ref().is_some_and(|o| names.contains(&o.as_str())),
+            Part::Except(names) => {
+                !names.contains(&name.as_str()) && !owner_all.as_ref().is_some_and(|o| names.contains(&o.as_str())) && !owner_one.as_ref().is_some_and(|o| names.contains(&o.as_str()))
+            }
             Part::Only(names) => names.contains(&name.as_str()) || owner.as_ref().is_some_and(|(o, _)| names.contains(&o.as_str())),
         };
         if wanted {
@@ -172,6 +179,16 @@ fn interface(module: &str, source: &str, part: &Part) -> BTreeSet<String> {
             || (inner && matches!(owner, Some((_, "enum"))) && trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
         {
             pending = trimmed.to_string();
+            if was == 0 && non_exhaustive {
+                pending = format!("#[non_exhaustive] {pending}");
+            }
+        }
+        if was == 0 {
+            if trimmed.starts_with("#[") {
+                non_exhaustive |= trimmed.contains("non_exhaustive");
+            } else if !trimmed.is_empty() {
+                non_exhaustive = false;
+            }
         }
         depth = (depth + opens).saturating_sub(closes);
         if !pending.is_empty() {
@@ -217,6 +234,29 @@ fn parse_lock(text: &str) -> ((u16, u16), BTreeSet<String>) {
     (version, lines.map(str::to_string).collect())
 }
 
+/// Of the items `added`, the variants added to an enum that both sides
+/// have and that is not `#[non_exhaustive]` (k275-theme-1): an addition
+/// that breaks a program's `match` with no `_` arm, so a major change
+/// (the guide's table; 2.0's `AppEvent::Chosen` was raised so by hand).
+fn exhaustive_variants<'a>(old: &BTreeSet<String>, new: &BTreeSet<String>, added: &[&'a String]) -> Vec<&'a String> {
+    added
+        .iter()
+        .copied()
+        .filter(|item| {
+            let Some((module, rest)) = item.split_once(": ") else { return false };
+            let Some((owner, _)) = rest.split_once('.') else { return false };
+            // Only "Enum.Variant": an impl's method "Owner::pub fn ..."
+            // has no plain name before a '.', and a struct's field
+            // ("Owner.pub name: T") has no `pub enum Owner` below.
+            if !owner.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return false;
+            }
+            let plain = format!("{module}: pub enum {owner}");
+            old.contains(&plain) && new.contains(&plain)
+        })
+        .collect()
+}
+
 /// Whether going from `old` to `new` items is allowed by the versions:
 /// the error says what must change.
 fn bump_allowed(old: &BTreeSet<String>, new: &BTreeSet<String>, from: (u16, u16), to: (u16, u16)) -> Result<(), String> {
@@ -227,6 +267,15 @@ fn bump_allowed(old: &BTreeSet<String>, new: &BTreeSet<String>, from: (u16, u16)
             return Err(format!("taken away or changed - the major version must go up (now {}.{}):\n  {}", to.0, to.1, gone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")));
         }
     } else if !added.is_empty() {
+        let breaking = exhaustive_variants(old, new, &added);
+        if !breaking.is_empty() && to.0 <= from.0 {
+            return Err(format!(
+                "a variant added to an enum without #[non_exhaustive] - a program's match on it no longer covers it, so the major version must go up (now {}.{}):\n  {}",
+                to.0,
+                to.1,
+                breaking.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")
+            ));
+        }
         if to <= from {
             return Err(format!("added - the minor version must go up (now {}.{}):\n  {}", to.0, to.1, added.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  ")));
         }
@@ -273,11 +322,22 @@ fn the_interface_is_read_whole() {
         "app: AppEvent.Pointer { x: i32, y: i32, buttons: u8 }",
         "app: App::pub fn next(&mut self) -> AppEvent",
         "toolkit: pub struct Theme",
+        // The theme's stable part (k275-theme-1): roles and metrics, by
+        // number, and what asks for them.
+        "toolkit: #[non_exhaustive] pub enum Role",
+        "toolkit: Role.Window = 0",
+        "toolkit: Role.Focus = 7",
+        "toolkit: #[non_exhaustive] pub enum Metric",
+        "toolkit: Theme::pub fn role(&self, role: Role) -> u32",
+        "toolkit: Theme::pub fn metric(&self, metric: Metric) -> u32",
+        "toolkit: Theme::pub fn of(format: Format, looks: Looks) -> Theme",
     ] {
         assert!(items.contains(wanted), "{wanted} is not read; read: {items:#?}");
     }
     // What is left out.
     assert!(!items.iter().any(|i| i.contains("draw_frame") || i.contains("Theme.pub border")), "the server's own drawing and the theme's colours are not stable");
+    assert!(!items.iter().any(|i| i.contains("Theme::pub fn new") || i.contains("Theme::pub fn light") || i.contains("Theme::pub fn chosen")), "the theme's other constructors are not stable");
+    assert!(items.contains("widgets: List::pub fn new(rect: Rect) -> List"), "another type's `new` is not left out with the theme's");
     assert!(!items.iter().any(|i| i.contains("enum State")), "only Key of gui::text");
     assert!(!items.iter().any(|i| i.contains("read_last")), "private fields are not the interface");
 }
@@ -297,6 +357,35 @@ fn a_change_needs_its_version() {
     let changed = set(&["a: fn f(x: u32)", "a: fn g()"]);
     assert!(bump_allowed(&old, &changed, (1, 0), (1, 1)).is_err());
     assert!(bump_allowed(&old, &changed, (1, 0), (2, 0)).is_ok());
+    // A variant added to an exhaustive enum: a major one (k275-theme-1);
+    // to a #[non_exhaustive] one, or a new enum's, a minor one.
+    let e = set(&["a: pub enum E", "a: E.One"]);
+    let e_more = set(&["a: pub enum E", "a: E.One", "a: E.Two"]);
+    assert!(bump_allowed(&e, &e_more, (1, 0), (1, 1)).unwrap_err().contains("non_exhaustive"));
+    assert!(bump_allowed(&e, &e_more, (1, 0), (2, 0)).is_ok());
+    let n = set(&["a: #[non_exhaustive] pub enum E", "a: E.One = 0"]);
+    let n_more = set(&["a: #[non_exhaustive] pub enum E", "a: E.One = 0", "a: E.Two = 1"]);
+    assert!(bump_allowed(&n, &n_more, (1, 0), (1, 1)).is_ok());
+    assert!(bump_allowed(&old, &set(&["a: fn f()", "a: fn g()", "a: pub enum F", "a: F.One"]), (1, 0), (1, 1)).is_ok());
+    // A field added to a struct is not a variant.
+    let st = set(&["a: pub struct S", "a: S.pub x: u32"]);
+    assert!(bump_allowed(&st, &set(&["a: pub struct S", "a: S.pub x: u32", "a: S.pub y: u32"]), (1, 0), (1, 1)).is_ok());
+    // A role renumbered, or #[non_exhaustive] taken away: changes.
+    assert!(bump_allowed(&n, &set(&["a: #[non_exhaustive] pub enum E", "a: E.One = 1"]), (1, 0), (1, 1)).is_err());
+    assert!(bump_allowed(&n, &set(&["a: pub enum E", "a: E.One = 0"]), (1, 0), (1, 1)).is_err());
+}
+
+#[test]
+fn non_exhaustive_is_read_with_its_enum() {
+    let source = "#[non_exhaustive]\n#[derive(Clone, Copy)]\npub enum R {\n    /// A.\n    A = 0,\n    B = 1,\n}\n\n#[derive(Clone)]\npub enum P {\n    X,\n}\npub fn after() {}\n";
+    let items = interface("m", source, &Part::All);
+    let want: BTreeSet<String> = ["m: #[non_exhaustive] pub enum R", "m: R.A = 0", "m: R.B = 1", "m: pub enum P", "m: P.X", "m: pub fn after()"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(items, want);
+    // An item right after a non_exhaustive one's end, no line between:
+    // not marked.
+    let source = "#[non_exhaustive]\npub enum R {\n    A = 0,\n}\npub enum P {\n    X,\n}\n";
+    let items = interface("m", source, &Part::All);
+    assert!(items.contains("m: pub enum P"), "{items:?}");
 }
 
 #[test]

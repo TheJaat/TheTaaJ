@@ -19,7 +19,7 @@ use gfx::{Format, Rect, Surface};
 /// something is added to the stable interface, the major when anything
 /// in it is taken away or changed - an application built for one major
 /// version builds against any later minor one of it.
-pub const VERSION: (u16, u16) = (2, 2);
+pub const VERSION: (u16, u16) = (2, 3);
 
 use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
@@ -80,7 +80,10 @@ impl Theme {
             panel: p(0x28, 0x30, 0x44),
             text: p(0xF0, 0xD8, 0xA0),
             button: p(0x40, 0x58, 0x80),
-            button_pressed: p(0x58, 0x78, 0xA8),
+            // Was 0x5878A8: the button's text on it 3.94:1, under WCAG's
+            // 4.5:1 (k275-theme-1's role test found it) - a shade darker,
+            // still lighter than the button.
+            button_pressed: p(0x4C, 0x6C, 0x9C),
             button_edge: p(0x90, 0xA8, 0xC8),
             button_text: p(0xF4, 0xF0, 0xE0),
         }
@@ -143,6 +146,157 @@ impl Theme {
             button_edge: white,
             button_text: white,
         }
+    }
+
+    /// A role's colour (toolkit 2.3, k275-theme-1), as a pixel of the
+    /// theme's format: the stable way to ask the theme. The fields are
+    /// the window server's own and may change; a role stays, and means
+    /// what its documentation says, in every theme.
+    pub fn role(&self, role: Role) -> u32 {
+        match role {
+            Role::Window => self.panel,
+            Role::Text => self.text,
+            Role::Accent => self.title_focused,
+            Role::Button => self.button,
+            Role::ButtonPressed => self.button_pressed,
+            Role::ButtonText => self.button_text,
+            Role::Edge => self.button_edge,
+            Role::Focus => self.title_focused,
+            Role::Selection => self.title_focused,
+            Role::SelectionText => self.title_text,
+            Role::SelectionUnfocused => self.title_unfocused,
+            Role::TextSelection => self.button,
+            Role::Border => self.border,
+            Role::Alert => self.close,
+        }
+    }
+
+    /// A size, in pixels at the window's own scale (toolkit 2.3). The
+    /// same in every theme today; asked of the theme so that a theme with
+    /// larger text can change it without changing the interface.
+    pub fn metric(&self, metric: Metric) -> u32 {
+        match metric {
+            Metric::TextHeight => text_height(),
+            Metric::CellWidth => crate::widgets::CELL_WIDTH,
+            // libtaajui's text view's ROW_HEIGHT and widgets::List's
+            // row_height: their tests hold them to these.
+            Metric::LineHeight => text_height() + 2,
+            Metric::ListRow => text_height() + 8,
+            Metric::ScrollBar => crate::widgets::SCROLL_BAR,
+        }
+    }
+}
+
+/// What a colour of the theme is for (toolkit 2.3, k275-theme-1): the
+/// stable interface to the theme. Ask `Theme::role`.
+///
+/// - Each variant's number is fixed for ever - libtaajui's
+///   `TAAJ_UI_COLOR_*` are the same numbers - and never reused.
+/// - New roles are added at the end (a minor version): the enum is
+///   `#[non_exhaustive]`, so a program's `match` on it already has a
+///   `_` arm.
+/// - What colour a role is changes with the theme (dark, light, high
+///   contrast) and may change between versions; what it is for does
+///   not. In every theme these are at least 4.5:1 (WCAG AA, host
+///   tested): `Text` on `Window` and on `TextSelection`, `ButtonText`
+///   on `Button` and `ButtonPressed`, `SelectionText` on `Selection`
+///   and `SelectionUnfocused`.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    /// A window's background, behind what a program draws.
+    Window = 0,
+    /// Text on `Window`.
+    Text = 1,
+    /// The system's colour: a cursor, a mark, a highlight.
+    Accent = 2,
+    /// A button's face.
+    Button = 3,
+    /// A button's face while it is pressed.
+    ButtonPressed = 4,
+    /// Text on `Button` and `ButtonPressed`.
+    ButtonText = 5,
+    /// The edge of a field, a button, a check box without the focus.
+    Edge = 6,
+    /// The edge of what has the keyboard's focus.
+    Focus = 7,
+    /// A selected row of a list that has the focus.
+    Selection = 8,
+    /// Text on `Selection` and `SelectionUnfocused`.
+    SelectionText = 9,
+    /// A selected row of a list without the focus.
+    SelectionUnfocused = 10,
+    /// Behind selected text in a field or an editor; the text on it
+    /// stays `Text`.
+    TextSelection = 11,
+    /// A line between parts; a scroll bar's track.
+    Border = 12,
+    /// Something wrong or dangerous: a close box, a mark asking for
+    /// attention.
+    Alert = 13,
+}
+
+impl Role {
+    /// Every role, in number order.
+    pub(crate) const ALL: [Role; 14] = [
+        Role::Window,
+        Role::Text,
+        Role::Accent,
+        Role::Button,
+        Role::ButtonPressed,
+        Role::ButtonText,
+        Role::Edge,
+        Role::Focus,
+        Role::Selection,
+        Role::SelectionText,
+        Role::SelectionUnfocused,
+        Role::TextSelection,
+        Role::Border,
+        Role::Alert,
+    ];
+
+    /// The role numbered `code`, or None for one this toolkit does not
+    /// know (a later version's).
+    pub fn from_code(code: u32) -> Option<Role> {
+        Role::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+
+    /// Its number (TAAJ_UI_COLOR_*).
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+}
+
+/// A size the theme says (toolkit 2.3, k275-theme-1): `Theme::metric`.
+/// Numbered and added to as `Role` is (libtaajui's `TAAJ_UI_METRIC_*`).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Metric {
+    /// A line of text's height.
+    TextHeight = 0,
+    /// One character's advance: text is this wide a character.
+    CellWidth = 1,
+    /// A line of a multi-line editor (the text view), from one line's
+    /// top to the next's.
+    LineHeight = 2,
+    /// A row of a list.
+    ListRow = 3,
+    /// A scroll bar's width.
+    ScrollBar = 4,
+}
+
+impl Metric {
+    /// Every metric, in number order.
+    pub(crate) const ALL: [Metric; 5] = [Metric::TextHeight, Metric::CellWidth, Metric::LineHeight, Metric::ListRow, Metric::ScrollBar];
+
+    /// The metric numbered `code`, or None for a later version's.
+    pub fn from_code(code: u32) -> Option<Metric> {
+        Metric::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+
+    /// Its number (TAAJ_UI_METRIC_*).
+    pub fn code(self) -> u32 {
+        self as u32
     }
 }
 
@@ -690,6 +844,82 @@ mod tests {
                 assert!(ratio >= 450, "{name}: {what} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
             }
         }
+    }
+
+    /// The pairs a role promises (k275-theme-1, `Role`'s documentation
+    /// and taaj/ui.h's "The theme"), in every theme.
+    #[test]
+    fn every_theme_keeps_the_roles_contrast_promises() {
+        let f = Format::XRGB8888;
+        for (name, t) in [("dark", Theme::new(f)), ("light", Theme::light(f)), ("high contrast", Theme::high_contrast(f))] {
+            for (fore, back) in [
+                (Role::Text, Role::Window),
+                (Role::Text, Role::TextSelection),
+                (Role::ButtonText, Role::Button),
+                (Role::ButtonText, Role::ButtonPressed),
+                (Role::SelectionText, Role::Selection),
+                (Role::SelectionText, Role::SelectionUnfocused),
+            ] {
+                let ratio = contrast_ratio(t.role(fore), t.role(back));
+                assert!(ratio >= 450, "{name}: {fore:?} on {back:?} is {}.{:02}:1, under 4.5:1", ratio / 100, ratio % 100);
+            }
+        }
+    }
+
+    #[test]
+    fn roles_and_metrics_keep_their_numbers() {
+        for (n, role) in Role::ALL.iter().enumerate() {
+            assert_eq!(role.code(), n as u32);
+            assert_eq!(Role::from_code(n as u32), Some(*role));
+        }
+        assert_eq!(Role::from_code(Role::ALL.len() as u32), None);
+        assert_eq!(Role::from_code(u32::MAX), None);
+        assert_eq!((Role::Window.code(), Role::Text.code(), Role::Accent.code()), (0, 1, 2), "libtaajui 1.0's PANEL, TEXT, ACCENT");
+        for (n, metric) in Metric::ALL.iter().enumerate() {
+            assert_eq!(metric.code(), n as u32);
+            assert_eq!(Metric::from_code(n as u32), Some(*metric));
+        }
+        assert_eq!(Metric::from_code(Metric::ALL.len() as u32), None);
+    }
+
+    /// The roles are what the widgets draw with: a focused field's edge
+    /// is `Focus`, an unfocused one's `Edge`, its inside `Window`.
+    #[test]
+    fn the_widgets_draw_in_the_roles_colours() {
+        use crate::widgets::{List, TextField};
+        let f = Format::XRGB8888;
+        let t = Theme::light(f);
+        let mut pixels = vec![0u32; 200 * 40];
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        let field = TextField::new(Rect::new(0, 0, 200, 40), 10);
+        field.draw(&mut s, &t, true, &mut None, &f);
+        assert_eq!(pixels[0], t.role(Role::Focus));
+        assert_eq!(pixels[20 * 200 + 100], t.role(Role::Window));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        field.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[0], t.role(Role::Edge));
+        // Selected text: TextSelection behind it (two rows above the
+        // glyphs, inside the band), Window past it.
+        let mut field = TextField::new(Rect::new(0, 0, 200, 40), 10);
+        field.set_text("abc");
+        field.key(crate::text::Key::Home, true);
+        assert_eq!(field.selection(), Some((0, 3)));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        field.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[10 * 200 + 6], t.role(Role::TextSelection));
+        assert_eq!(pixels[10 * 200 + 150], t.role(Role::Window));
+        // A list's selected row: Selection with the focus, the other without.
+        let mut list = List::new(Rect::new(0, 0, 200, 40));
+        list.set_items(vec!["a".into()]);
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        list.draw(&mut s, &t, true, &mut None, &f);
+        let row = pixels[10 * 200 + 150];
+        assert_eq!(row, t.role(Role::Selection));
+        let mut s = Surface::new(&mut pixels, 200, 40, 200).unwrap();
+        list.draw(&mut s, &t, false, &mut None, &f);
+        assert_eq!(pixels[10 * 200 + 150], t.role(Role::SelectionUnfocused));
+        assert_eq!(list.row_height, t.metric(Metric::ListRow));
+        assert_eq!(t.metric(Metric::CellWidth), crate::widgets::CELL_WIDTH);
     }
 
     #[test]

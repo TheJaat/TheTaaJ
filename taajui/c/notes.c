@@ -22,6 +22,11 @@
    it), and Ctrl+Shift+V makes a new note of what is pasted - through the
    window's COPY, CUT and PASTE handlers.
 
+   The theme (k275-theme-1): the sketch's edge is the theme's EDGE role;
+   notes says the theme it starts in, and each change of it (its window's
+   THEME signal) - libtaajui draws the widgets, and asks the sketch to
+   draw again, by itself.
+
    Everything it does is said as "[notes] ..." lines in the system log
    (syslog), which the boot tests read. */
 
@@ -235,7 +240,7 @@ static void on_draw(taaj_ui_widget *widget, const struct taaj_ui_event *event, v
     taaj_ui_canvas *c = event->canvas;
     must(taaj_ui_canvas_set_color(c, 0x16324F), "a colour");
     must(taaj_ui_canvas_fill_rect(c, 0, 0, event->width, event->height), "the paper");
-    must(taaj_ui_canvas_set_theme_color(c, TAAJ_UI_COLOR_ACCENT), "the accent");
+    must(taaj_ui_canvas_set_theme_color(c, TAAJ_UI_COLOR_EDGE), "the edge's colour");
     must(taaj_ui_canvas_stroke_rect(c, 0, 0, event->width, event->height, 2), "the edge");
     if (current >= 0 && bars) {
         must(taaj_ui_canvas_set_color(c, 0x4CAF50), "a colour");
@@ -457,6 +462,27 @@ static void on_window_gone(taaj_ui_widget *widget, const struct taaj_ui_event *e
     say("window closed");
 }
 
+/* ---- the theme (k275-theme-1) --------------------------------------------- */
+
+/* The theme the window is in, said: its name, how many roles the library
+   knows, and two of them. */
+static void say_theme(const char *when) {
+    int flags = taaj_ui_theme_flags(window);
+    must(flags, "the theme");
+    uint32_t ink = 0, paper = 0;
+    must(taaj_ui_theme_color(window, TAAJ_UI_COLOR_TEXT, &ink), "the text's colour");
+    must(taaj_ui_theme_color(window, TAAJ_UI_COLOR_WINDOW, &paper), "the window's colour");
+    const char *name = (flags & TAAJ_UI_THEME_CONTRAST) ? "high contrast" : (flags & TAAJ_UI_THEME_LIGHT) ? "light" : "dark";
+    say("theme%s: %s, %d colour roles; text %06X on %06X", when, name, taaj_ui_theme_colors(), (unsigned)ink, (unsigned)paper);
+}
+
+static void on_theme(taaj_ui_widget *widget, const struct taaj_ui_event *event, void *data) {
+    (void)widget;
+    (void)event;
+    (void)data;
+    say_theme(" changed");
+}
+
 /* ---- the window ----------------------------------------------------------- */
 
 static taaj_ui_widget *button(const char *label, taaj_ui_callback clicked) {
@@ -517,6 +543,7 @@ int main(void) {
     must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_COPY, on_copy, NULL), "copy");
     must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_CUT, on_copy, NULL), "cut");
     must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_PASTE, on_paste, NULL), "paste");
+    must(taaj_ui_signal_connect(window, TAAJ_UI_SIGNAL_THEME, on_theme, NULL), "theme");
     must(taaj_ui_timer_add(app, 2000, on_timer, NULL), "the timer");
 
     add("Welcome", "Notes, in C on libtaajui.\nType here.");
@@ -532,6 +559,7 @@ int main(void) {
     uint32_t w, h;
     must(taaj_ui_widget_get_rect(sketch, &x, &y, &w, &h), "the sketch's place");
     say("window open, %dx%d; sketch at (%d, %d) %ux%u", WIDTH, HEIGHT, (int)x, (int)y, (unsigned)w, (unsigned)h);
+    say_theme("");
 
     int result = taaj_ui_app_run(app);
     must(taaj_ui_app_destroy(app), "the app");

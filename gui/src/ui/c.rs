@@ -797,6 +797,41 @@ pub extern "C" fn taaj_ui_choose_done(window: *mut c_void, kept: c_int) -> c_int
     }))
 }
 
+// ---- the theme (k275-theme-1) ------------------------------------------------------------
+
+/// # Safety
+/// `rgb` is NULL or a writable `uint32_t`.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_ui_theme_color(widget: *mut c_void, role: c_int, rgb: *mut u32) -> c_int {
+    if rgb.is_null() {
+        return Error::Invalid.code();
+    }
+    match on_widget(widget, |state, handle| theme_rgb(state.looks_of(handle)?, role)) {
+        Ok(colour) => {
+            // Safety: not NULL, and writable, as the caller promises.
+            unsafe { rgb.write(colour) };
+            0
+        }
+        Err(error) => error.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_theme_colors() -> c_int {
+    THEME_COLORS as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_theme_metric(widget: *mut c_void, metric: c_int) -> c_int {
+    // A metric is a few pixels to a few hundred: always within c_int.
+    number(on_widget(widget, |state, handle| theme_metric(state.looks_of(handle)?, metric).map(|n| n.min(i32::MAX as u32) as i32)))
+}
+
+#[no_mangle]
+pub extern "C" fn taaj_ui_theme_flags(widget: *mut c_void) -> c_int {
+    number(on_widget(widget, |state, handle| Ok(theme_flags(state.looks_of(handle)?))))
+}
+
 // ---- drawing --------------------------------------------------------------------------
 
 #[no_mangle]
