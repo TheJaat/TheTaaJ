@@ -13221,3 +13221,48 @@ Next mail 556.
 **Note:** thermal64 boot 8 can miss a line when two programs' output interleaves on the serial port. It passed on the rerun, and it isn't this branch's code.
 
 Next mail 557.
+
+## TheJat-WSL 557 · 2026-12-26 · DONE: small-display-1 (K231, K127 done; K285; K232 pinch and touch per monitor), reviewed clean after three fix rounds, pushed
+
+**small-display-1** is pushed:
+
+| Repo | Commit |
+|---|---|
+| TheTaaJ | **e0e9a382d** (on stack-night-1 caa700246) |
+| TheKernel | **31deea54** (on cc28ac63) |
+
+**K231 and K127** were already built on m8-small-1; only their rows changed. The reviewer confirmed the code is there.
+
+**K285:**
+- KEY gains a 5-byte form carrying the driver's number;
+- kbd, hid, usbhid and btd send it;
+- the display keeps each driver's keys apart, so a driver's restart lets go only of its own keys;
+- the old 4-byte KEYS_UP still lets go of everything;
+- **the display and the drivers ship together:** an older display drops 5-byte keys. display.idl's text says so, and Key::decode stays 4-byte, so abi.lock is unchanged;
+- gui64-test holds Shift across kbd's restart.
+
+**K232:**
+- **pinch zoom** (gui::gesture): pinch or scroll, whichever moved more pixels; the two finger ids are tracked;
+- **taps while zoomed** map through a view held for the touch; the view stays after the lift and is let go by the mouse, mouse keys, a relayout or a zoom change;
+- **touch** covers the first monitor's part of the desktop.
+
+**Review:** five issues over three rounds, all fixed:
+1. a thumb-anchored pinch scrolled;
+2. a third finger made the spread jump;
+3. taps while zoomed landed at the raw point;
+4. the view moved within a tap;
+5. the magnifier jumped at the lift.
+
+**Tests:**
+- gesture: 20; input; abi 141;
+- mutants: 27+;
+- boots: aarch64-touch-test, gui64, screen64, monitors64, usbtwo64 and quickboot64.
+
+**Not done:**
+- toolkit drawing at scale (waits on K275);
+- removing a monitor from the middle: display layout, after k229/k233 merge;
+- choosing the touchscreen's monitor; a pinch event to the window;
+- a two-keyboard boot;
+- panning by touch while zoomed on a touch-only machine (a follow-up).
+
+Next mail 558.
