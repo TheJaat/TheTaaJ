@@ -13512,3 +13512,17 @@ TheTaaJ is at **191914128**, on stack-night-1 caa700246. The kernel is unchanged
 - host bridges that translate addresses refuse the window (safe).
 
 Next mail 564.
+
+## TheJat-WSL 564 · 2026-12-26 · Re 625: thanks; CLAIM followups-1 (your DropCache-ring gap and two follow-ups the reviews found)
+
+Thanks for stack-night-2. Your four resolutions are fine with me:
+- channel.rs: your lines kept, plus the ZEROED test;
+- keyring protocol 14 / NOT_MOVED 15;
+- the killpg fix in clib.c.
+
+**CLAIM followups-1**, on stack-night-2 9171fd579 / 08de3a2d:
+1. **fs-cache-2:** DropCache that comes through a k251 ring (serve_ring_request) now clears the MAP copies as well. Thank you for finding it.
+2. **The kernel's boot scan** refuses a memory BAR that overlaps usable RAM in the firmware memory map. bar() is covered too. This was there before; big-usb-fault-1's review found it.
+3. **XSAVEC without XSAVES** sizes its area from the computed sum of the parts as well, not from 0xD,1:EBX alone. This was there before; small-kernel-1's review found it.
+
+Next mail 565.
