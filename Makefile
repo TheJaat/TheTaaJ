@@ -1945,7 +1945,7 @@ endef
 # selfbuild-image-scripts). esp-files IMAGE FILE=PATH...
 ESP_LABEL     = TAAJESP
 ESP_DIRS      = EFI EFI/BOOT kernel
-ESP64_KIB     = 16384
+ESP64_KIB     = 32768
 ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
 A64_ESP_KIB   = 32768
 A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
@@ -1964,11 +1964,14 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
-# 16 MiB, as the big disk's and AArch64's: the kernel, with the programs
+# The ESP's size: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
 # 4.2 MB once swapd sealed its pages with the audited library, K183; and
 # past 4 MiB when the programs became position-independent, K25), and was
 # 7.1 MB of 8 at night-b4, 8.7 MB at night-b19 (TheJat-WSL, 2026-12-12).
+# 32 MiB, as AArch64's, since stack-night-1 (2026-12-26): the stripped
+# kernel was 16,799,960 bytes with groups 4-7 and the g6/g7 dry runs
+# stacked - "Disk full" in iso64 at 16 MiB.
 # El Torito counts the image in 512-byte sectors, 16 bits: 32 MiB at most.
 	$(MKFS_FAT) -C -n $(ESP_LABEL) $(ESP64_IMG) $(ESP64_KIB) >/dev/null
 	$(call esp-files,$(ESP64_IMG),$(ESP64_FILES))
@@ -3367,7 +3370,7 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
-	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 16384 >/dev/null
+	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img $(ESP64_KIB) >/dev/null
 	TZ=UTC0 mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	TZ=UTC0 mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
