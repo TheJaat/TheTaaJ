@@ -13,6 +13,10 @@
 //!                     with 0 - so that a test can stop it under a
 //!                     debugger, and see it end by itself once the
 //!                     debugger is gone (debug-test)
+//!   nap TICKS         not forever: one sleep of TICKS ticks, then exits
+//!                     with 0 if it was whole, 3 if it was cut short - a
+//!                     debugger's stop inside it must not cut it (K262,
+//!                     debugwait-test)
 //!
 //! In the shell: run it, then press Ctrl+C. The kernel's kill self-test
 //! runs it in every mode.
@@ -35,6 +39,15 @@ fn main() -> i64 {
             core::hint::spin_loop();
         }
         return 0;
+    }
+    if mode == "nap" {
+        let ticks: u64 = arguments.get(1).and_then(|n| n.parse().ok()).unwrap_or(100);
+        println!("forever: one nap of {ticks} ticks");
+        let start = taaj::ticks();
+        let whole = taaj::sleep_unless_signalled(ticks);
+        let slept = taaj::ticks() - start;
+        println!("forever: the nap {} after {slept} ticks", if whole { "was whole" } else { "was cut short" });
+        return if whole { 0 } else { 3 };
     }
     println!("forever: {} until stopped (Ctrl+C)", if mode.is_empty() { "spin" } else { mode });
     match mode {

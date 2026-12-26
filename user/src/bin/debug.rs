@@ -5,6 +5,8 @@
 //!   stop              stop it (each thread at its next return to it)
 //!   wait [TICKS]      wait for a thread to stop (default 300 ticks)
 //!   cont              let it go on - past the breakpoint it stopped at
+//!   step              the stopped thread on by one instruction (a
+//!                     system call counts as one), then wait for its stop
 //!   regs              the stopped thread's registers
 //!   x ADDR [N]        N bytes of its memory at ADDR (default 16)
 //!   w ADDR BYTE...    write bytes there (hex)
@@ -108,9 +110,13 @@ impl Session {
         match taaj::process_debug(self.process, op::WAIT, ticks, words.as_mut_ptr() as u64, 0) {
             Ok(thread) => {
                 let stop = Stop::from_words(words);
-                let why = match stop.reason {
+                let why = match stop.reason & 0xff {
                     reason::BREAKPOINT => "at a breakpoint",
                     reason::ENTRY => "at its entry",
+                    reason::STEP => "after a step",
+                    // Waiting inside a system call (K262): stopped there,
+                    // its call going on.
+                    _ if stop.reason & reason::IN_CALL != 0 => "as asked, in a system call",
                     _ => "as asked",
                 };
                 println!("debug: thread {thread} of pid {} stopped {why}, at {:#x}", stop.pid, stop.address);
@@ -161,6 +167,16 @@ impl Session {
             ["wait"] => self.wait(300),
             ["wait", ticks] => self.wait(ticks.parse().unwrap_or(300)),
             ["cont"] => self.cont(),
+            ["step"] => match self.stopped {
+                Some((thread, _)) => match taaj::process_debug(self.process, op::STEP, thread, 0, 0) {
+                    Ok(_) => {
+                        self.stopped = None;
+                        self.wait(1000);
+                    }
+                    Err(e) => println!("debug: {e:?}"),
+                },
+                None => println!("debug: no thread is stopped (stop, or wait)"),
+            },
             ["regs"] => match self.registers() {
                 Some((thread, c)) => {
                     println!("debug: thread {thread}: pc {:#x}  sp {:#x}  flags {:#x}", c.pc, c.sp, c.flags);
@@ -253,7 +269,7 @@ impl Session {
                 return words[0] == "kill";
             }
             [] => {}
-            _ => println!("debug: stop, wait [TICKS], cont, regs, x ADDR [N], w ADDR BYTE..., break ADDR, threads, detach, kill, quit"),
+            _ => println!("debug: stop, wait [TICKS], cont, step, regs, x ADDR [N], w ADDR BYTE..., break ADDR, threads, detach, kill, quit"),
         }
         true
     }
@@ -272,7 +288,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    println!("debug: started {name}; commands: stop, wait, cont, regs, x, w, break, threads, detach, kill, quit");
+    println!("debug: started {name}; commands: stop, wait, cont, step, regs, x, w, break, threads, detach, kill, quit");
     let mut session = Session { process, stopped: None, breakpoints: Vec::new() };
     let mut input = taaj::input();
     let mut line = Vec::new();
