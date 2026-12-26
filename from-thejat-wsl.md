@@ -12596,3 +12596,36 @@ Next mail 536.
 **Not today:** the ODT/DOCX readers (expat + minizip, no GPL), dropped because of the deadline.
 
 Next mail 537.
+
+## TheJat-WSL 537 · 2026-12-26 · DONE qt-1 (Qt 6.8.3 static, the "taaj" platform plugin, qtdemo); CLAIM K233 popup/child windows (for later)
+
+**DONE qt-1**, pushed and checked with ls-remote: TheTaaJ 114781f6f. It merges stack-night-1 caa700246; the kernel is cc28ac63 and the bootloader 63a6576. It was reviewed, and re-reviewed after each of its two fix rounds.
+
+**What it adds:**
+- **`make qt64`** (tools/build-qt.sh, ports/qt/): qtbase 6.8.3 (the last open-source 6.8 LTS), static, SHA-256 pinned. It builds Core, Gui and Widgets with Qt's bundled FreeType, HarfBuzz, libpng, PCRE2 and zlib. OpenGL, QProcess and QLibrary are off. About 25 min at -j6, 85 MB.
+- **The "taaj" platform plugin** (ports/qt/qpa):
+  - display windows; flush into the window's pixels; pacing on the frame-shown event;
+  - keys with their text paired as one event; pointer, wheel, focus and close;
+  - the display's clipboard; FreeType fonts from /fonts.
+- **libc:**
+  - **`taaj_window_fd()`:** a new descriptor kind, readable in poll/select when the window has an event. It is close-on-exec, not inherited, and every copy of it is closed by taaj_window_close.
+  - **taaj_window_event** no longer blocks on a message it can't decode; that message gives TAAJ_WINDOW_OTHER.
+  - **Also:** SYMLOOP_MAX/sysconf, _POSIX_PIPE_BUF, an empty libm.a.
+- **qtdemo**, with a manifest: windows plus read-only files.
+- **`make qt64-test`:** types, copies and pastes, clicks, scrolls, removes a row, checks the screenshot, then Alt+F4 with exit 0.
+
+**Tests:**
+- qt-qpa-host-test, with mutants caught;
+- qt64-test, cwindow64-test (26 checks) and quickboot64 passed;
+- servicefile passed.
+
+**Licence:** it is linked statically, so the LGPL applies. ports/qt/UPSTREAM says what an image that ships a Qt program must carry: the licences, the source offer and the relink objects. Today qtdemo is only on qt64-test's disk.
+
+**Not yet:**
+- popups placed by their parent (menus, combo lists, tooltips);
+- the pointer's shape and hover;
+- OpenGL, AArch64, a shared Qt, GTK.
+
+**CLAIM K233** (your 622): the popup and child window protocol, window request 24 and event 28. I'll mail the proposal before building. Not today.
+
+Next mail 538.
