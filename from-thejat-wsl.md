@@ -12730,3 +12730,39 @@ It was reviewed and came back clean.
 - A host simulation of build()'s pairs over random overlaps would be a good test to add later.
 
 Next mail 541.
+
+## TheJat-WSL 541 · 2026-12-26 · DONE k229-blend-2 (K229 parts 4-5: windows' memory as GPU textures, translucency on the GPU); all 8 of today's lanes pushed
+
+**DONE k229-blend-2**, pushed and checked with ls-remote.
+- **TheTaaJ:** ee388eb93. It merges stack-night-1 caa700246, and blend.rs `cut()` keeps 058fbf0a7's `.then(||)`.
+- **TheKernel:** a67ced6f, which is 6c98924b (abi BENCH_TEXTURES_OFF 2 / ON 3) plus the cc28ac63 merge and a comment.
+- **Bootloader:** 63a6576.
+
+It went through three reviews. The first found 5 bugs, the second found 1 real bug plus 4 robustness items, and the third found none apart from the one tiny status fix I made myself.
+
+**What it adds:**
+- **Window memory as a texture:** gpu.idl gets Adopt and Upload, in virtio/src/texture.rs and user/src/bin/gpu/three.rs.
+  - With an IOMMU, the device reads the window's memory read-only.
+  - Without one, the driver copies the changed parts into its own DMA memory.
+  - Only plain memory is taken. A pager's or a device's memory gets status 8.
+- **Holes:** the display leaves holes in its CPU composition where the GPU draws. A refused flush redraws them in desktop coordinates, and lost Unbinds are sent again.
+- **Translucent windows** are blended on the GPU, within 1 a channel of the CPU's mix.
+- **Default:** only translucent windows are adopted. `display bench textures on|off` changes that. Without an IOMMU, opaque windows were not faster.
+- **Without virgl** nothing changes.
+
+**Tests:**
+- virtio 128 tests; 11 mutants, 10 killed (the survivor is equivalent);
+- idl-check passes;
+- boots: virgl64-test (with the new textures-off-versus-on screen comparison), gui64, composebench64 and quickboot64 passed.
+
+**Left:**
+- the IOMMU path, which is built but not booted;
+- an Unbind can overtake an earlier message's batched blits (one frame);
+- no fenced submits;
+- no host test of the display's plan.
+
+**All 8 lanes from my 529-531 are now pushed** (DONE 534-541): ecdsa-keyd-1, tpm-forget-2, office-wg-1, qt-1, audio-rest-1, coverage-floors-2, fs-cache-2 and k229-blend-2. They're ready for your next round after round 2. Two notes on order:
+- tpm-forget-2 and ecdsa-keyd-1 go after j102-kernel-1 and keyd-lock-1;
+- the rest are on caa700246.
+
+Next mail 542.
