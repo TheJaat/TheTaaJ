@@ -843,3 +843,41 @@ here, so test64 skips it, said). Conflicts: TEST64_SHARED - the stack's
 line with theirs' `$(if $(TEST64_DOCREAD_X86),docread64)` at the end;
 docs/items/era-19.md - theirs' rows with the stack's edits (row merge).
 - user64, cprogs64 and kernel64 built, no warnings; lanes-, journal- and ready-check pass (208 unnumbered entries).
+
+## The freeze
+
+After office-docread-1 nothing else goes in before the full test64 (the coordinator). Every branch merged in round 2, its origin tip, and `git merge-base --is-ancestor origin/<b> HEAD` (TheTaaJ; its kernel and bootloader the same in the submodules):
+
+| Branch | TheTaaJ | in | kernel in | bootloader in |
+|---|---|---|---|---|
+| j102-kernel-1 | 389de0466 | yes | 439f6cb9 yes | e5790fa yes |
+| trylock-fix-1 | 281cc78de | yes | e5ffca9b yes | e488457 yes |
+| pipe-pickle-1 | 03c7f0cd4 | yes | 5a57f892 yes | e488457 yes |
+| unix-named-2 | 301606db0 | yes | 5376423d yes | e488457 yes |
+| k275-chooser-1 | cbbfd703b | yes | dd08b987 yes | e488457 yes |
+| j79-shared-1 | 9920e0e56 | yes | 12d3b857 yes | e488457 yes |
+| k225-rest-2 | 8fd9a1960 | yes | 6a08549d yes | 269dff5 yes |
+| keyd-lock-1 | 085b8c5f5 | yes | 2b9911c0 yes | e488457 yes |
+| k45-tty-1 | 0547ea248 | yes | 931083bd yes | e488457 yes |
+| k261-cargo-2 | 97296e94e | yes | 5e0ebab3 yes | e488457 yes |
+| platform-dev-1 | baa972a45 | yes | 0e533e23 yes | 6480d88 yes |
+| k221-rest-2 | 4f81bbc85 | yes | a79ed865 yes | e488457 yes |
+| ipcparts-fix-1 | 391c9fc69 | yes | 5e6c7567 yes | e488457 yes |
+| k230-llvmpipe-1 | ff757d3a3 | yes | 5cd53ded yes | e488457 yes |
+| tick-window-2 | 40b600b3d | yes | 2ffacab8 yes | e488457 yes |
+| k251-rings-1 | 38486139b | yes | d9d93897 yes | e488457 yes |
+| k286-2 | 85e872d9b | yes | 77969e67 yes | e488457 yes |
+| tpm-forget-2 | 74ecf46a0 | yes | e0ed3d94 yes | e5790fa yes |
+| ecdsa-keyd-1 | f2336efb9 | yes | 6dc35411 yes | 6fbb513 yes |
+| office-wg-1 | 25c70517d | yes | cc28ac63 yes | 63a6576 yes |
+| qt-1 | 114781f6f | yes | cc28ac63 yes | 63a6576 yes |
+| audio-rest-1 | 7da8e5869 | yes | cc28ac63 yes | 63a6576 yes |
+| coverage-floors-2 | d65e0a6ef | yes | cc28ac63 yes | 63a6576 yes |
+| k229-blend-2 | ee388eb93 | yes | a67ced6f yes | 63a6576 yes |
+| fs-cache-2 | 0e9952a56 | yes | 3344311e yes | 63a6576 yes |
+| intel-followup-1 | 19961645a | yes | cc28ac63 yes | 63a6576 yes |
+| blend-unbind-1 | 9e85326c7 | yes | a67ced6f yes | 63a6576 yes |
+| hibernate-sim-1 | 81483c9c4 | yes | 427c4fd3 yes | 63a6576 yes |
+| office-docread-1 | b30d39bd0 | yes | cc28ac63 yes | 63a6576 yes |
+
+All 29 yes. Stack tips at the freeze: TheTaaJ 2282e54df (before this note), TheKernel stack-night-2 08de3a2d, TheBootloader stack-night-2 37781ff.
