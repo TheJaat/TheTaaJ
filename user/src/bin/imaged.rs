@@ -102,7 +102,10 @@ use taaj::services::Services;
 use taaj::{println, Handle};
 
 /// Whether a program past PAGED_MIN is composed from its own file
-/// (j29-paged-2). Off (k261-rest-1): see `image`.
+/// (j29-paged-2). Off (k261-rest-1): see `image`. Turned on, such an
+/// image is never marked as imaged's (`share::markable`), so no library
+/// can be loaded into it later - MEMORY_READ reads only marked mixed
+/// images, and the program's file is the asker's, its pager perhaps too.
 const PAGE_BIG_PROGRAMS: bool = false;
 
 taaj::program!(main);
@@ -694,8 +697,13 @@ impl State {
             // A mixed object (k261-rest-1): marked as imaged's, so that
             // MEMORY_READ reads it when a library is loaded into its
             // program later - and reads no mixed object anyone else made.
-            // Unmarked (no linker handle), such a load is refused.
-            if !self.linker.is_some_and(|linker| taaj::memory_mark_linked(linker, handle).is_ok()) {
+            // Unmarked (no linker handle), such a load is refused. Never
+            // marked with pages of the program's own file, which the asker
+            // handed in (`share::markable`): MEMORY_READ would wait on
+            // whatever pager that file has.
+            if !share::markable(&runs) {
+                line.push_str(", not marked: pages of the program's own file (no library can be loaded into it later)");
+            } else if !self.linker.is_some_and(|linker| taaj::memory_mark_linked(linker, handle).is_ok()) {
                 line.push_str(", not marked (no library can be loaded into it later)");
             }
         }

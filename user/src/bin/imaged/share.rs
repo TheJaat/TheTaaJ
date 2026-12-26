@@ -132,6 +132,17 @@ pub fn runs(pages: &[Page], zero_pages: u64) -> (Vec<(Source, u64, u64)>, u64) {
     (out, own)
 }
 
+/// Whether imaged may mark a composed image as its own (k261-rest-1:
+/// MEMORY_MARK_LINKED, which lets MEMORY_READ read a mixed object): only
+/// if every file page in it is a paged library's, which imaged got from
+/// packages - never the program's own file (`Source::File(0)`), which the
+/// asker handed in and whose pager it could run. Then reading a marked
+/// image never waits on a pager the asker runs, even with big programs
+/// paged again (imaged.rs `PAGE_BIG_PROGRAMS`).
+pub fn markable(runs: &[(Source, u64, u64)]) -> bool {
+    !runs.iter().any(|run| run.0 == Source::File(0))
+}
+
 /// A run's source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -158,6 +169,16 @@ mod tests {
     /// - shared by every program linked with them - and how many its own.
     /// `TAAJ_SHARE_PROGRAMS` (paths, space between), `TAAJ_SHARE_LIBRARIES`
     /// (their directory), `TAAJ_SHARE_PAGE` (bytes; 4096 if not set).
+    #[test]
+    fn marked_only_without_the_programs_own_file_pages() {
+        // k261-rest-1: a library's file pages, its own, zeroes, shared
+        // library pages - markable; any page of the program's file - not.
+        assert!(markable(&[(Source::Own, 0, 1), (Source::File(1), 0, 9), (Source::Zero, 0, 1), (Source::Library(0), 3, 2)]));
+        assert!(markable(&[]));
+        assert!(!markable(&[(Source::Own, 0, 1), (Source::File(0), 1, 2), (Source::File(1), 0, 9)]));
+        assert!(!markable(&[(Source::File(0), 0, 1)]));
+    }
+
     #[test]
     #[ignore]
     fn sharing_of_these() {
