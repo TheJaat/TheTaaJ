@@ -500,9 +500,12 @@ impl Firmware {
         let mut granted = alloc::vec::Vec::new();
         for c in &controllers {
             let described = acpi_pins::describe(c);
-            let Some(ask) = acpi_pins::platform_ask(c, 4096) else {
-                println!("[power] ACPI-only: {described} - not one a driver here drives");
-                continue;
+            let ask = match acpi_pins::platform_ask_or_why(c, 4096) {
+                Ok(ask) => ask,
+                Err(why) => {
+                    println!("[power] ACPI-only: {described} - {why}");
+                    continue;
+                }
             };
             let Some(platform) = platform else {
                 println!("[power] ACPI-only: {described} - no platform handle to ask the kernel with");

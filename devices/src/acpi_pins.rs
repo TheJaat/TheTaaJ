@@ -238,16 +238,22 @@ pub const ASK_SIZE_MAX: u64 = abi::device::PLATFORM_SIZE_MAX;
 /// pages, leave a page between them is not asked for, since one grant
 /// of their hull would give that page too.
 pub fn platform_ask(c: &Controller, page: u64) -> Option<Ask> {
+    platform_ask_or_why(c, page).ok()
+}
+
+/// `platform_ask`, or why it is not asked for, as power says it.
+pub fn platform_ask_or_why(c: &Controller, page: u64) -> Result<Ask, &'static str> {
     match c.kind {
         Kind::AmdGpio | Kind::IntelGpio(_) | Kind::AmdI2c { .. } => {}
-        Kind::PspI2c | Kind::IntelGpioUnknown => return None,
+        Kind::PspI2c | Kind::IntelGpioUnknown => return Err("not one a driver here drives"),
     }
-    let first = c.memory.iter().map(|&(base, _)| base).min()?;
-    let end = c.memory.iter().map(|&(base, length)| base.checked_add(length)).collect::<Option<Vec<_>>>()?.into_iter().max()?;
+    let wrong = "its memory ranges cannot be read";
+    let first = c.memory.iter().map(|&(base, _)| base).min().ok_or("no memory range")?;
+    let end = c.memory.iter().map(|&(base, length)| base.checked_add(length)).collect::<Option<Vec<_>>>().and_then(|ends| ends.into_iter().max()).ok_or(wrong)?;
     let start = first & !(page - 1);
-    let end = end.checked_add(page - 1)? & !(page - 1);
+    let end = end.checked_add(page - 1).ok_or(wrong)? & !(page - 1);
     if end - start > ASK_SIZE_MAX {
-        return None;
+        return Err("its memory ranges spread over more than the kernel gives");
     }
     // Every page of the hull in some range's pages.
     let mut pages: Vec<(u64, u64)> = c.memory.iter().map(|&(base, length)| (base & !(page - 1), (base + length + page - 1) & !(page - 1))).collect();
@@ -255,13 +261,13 @@ pub fn platform_ask(c: &Controller, page: u64) -> Option<Ask> {
     let mut covered = start;
     for (from, to) in pages {
         if from > covered {
-            return None;
+            return Err("its memory ranges leave pages between them, which one grant would give too - not asked");
         }
         covered = covered.max(to);
     }
     let ranges = c.memory.iter().map(|&(base, length)| ((base - start) as u32, length as u32)).collect();
     let route = c.interrupt.map_or(abi::device::NO_ROUTE, |l| abi::device::route(l.gsi, l.level, l.active_low));
-    Some(Ask { start, size: end - start, route, ranges })
+    Ok(Ask { start, size: end - start, route, ranges })
 }
 
 /// A controller power was granted, as told to its driver (gpio, i2chid)
@@ -660,6 +666,7 @@ mod tests {
         // one: not asked (the third review); side by side, their hull,
         // each community's offset.
         assert_eq!(platform_ask(&found[0], 0x1000), None);
+        assert_eq!(platform_ask_or_why(&found[0], 0x1000), Err("its memory ranges leave pages between them, which one grant would give too - not asked"));
         let side_by_side = Controller { memory: alloc::vec![(0xFDAF_0000, 0x10000), (0xFDAE_0000, 0x10000), (0xFDAD_0000, 0x10000), (0xFDAC_0000, 0x10000)], ..found[0].clone() };
         let intel = platform_ask(&side_by_side, 0x1000).unwrap();
         assert_eq!((intel.start, intel.size), (0xFDAC_0000, 0x4_0000));
