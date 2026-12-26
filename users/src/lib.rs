@@ -517,6 +517,136 @@ pub mod session {
     }
 }
 
+/// A volume per user (K237, small-audio-1). The machine has one volume,
+/// settingsd's `audio.volume`, which `volumed` puts on the audio
+/// service. The log-in, which alone knows who is at the keyboard, keeps
+/// each user's: at a session's start it keeps the machine's volume
+/// (`MACHINE`) and puts the user's own on (`key`); at its end it keeps
+/// what the user left as theirs and puts the machine's back. So each
+/// user hears their own volume, and the log-in screen the machine's.
+///
+/// Every value is read untrusted (`abi::audio::parse_kept_volume`):
+/// whoever holds settings.change - a user at the console too - may write
+/// any of these names. A value that is not a volume is never copied.
+pub mod volume {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use abi::audio::{kept_volume, parse_kept_volume, KEPT_VOLUME};
+
+    /// The machine's volume while a session has its own. Not under
+    /// `audio.volume`'s name as a prefix: volumed watches that prefix and
+    /// would take this for the volume.
+    pub const MACHINE: &str = "audio.machine-volume";
+
+    /// A user's own volume, by their number: `user.NUMBER.volume`.
+    pub fn key(number: u32) -> String {
+        format!("user.{number}.volume")
+    }
+
+    /// A value read, written back in its one form; None if it is not a
+    /// volume. No value at all is the mixer's start: 100, not muted.
+    fn tidy(value: Option<&str>) -> Option<String> {
+        let (level, muted) = match value {
+            None => (100, false),
+            Some(text) => parse_kept_volume(text)?,
+        };
+        let mut out = [0u8; 10];
+        Some(String::from(kept_volume(level, muted, &mut out)))
+    }
+
+    /// What to write as a user's session starts, in order
+    /// (`name`, `value`): the machine's volume now (`now`, `audio.volume`'s
+    /// value, None if unset) kept as `MACHINE`, then the user's own
+    /// (`theirs`, `key(number)`'s value) put on - if they have one, it is a
+    /// volume, and it is not already the volume.
+    pub fn at_log_in(now: Option<&str>, theirs: Option<&str>) -> Vec<(String, String)> {
+        let mut writes = Vec::new();
+        let now = tidy(now);
+        if let Some(now) = now.clone() {
+            writes.push((String::from(MACHINE), now));
+        }
+        if let Some(theirs) = theirs.and_then(|text| tidy(Some(text))) {
+            if now.as_deref() != Some(theirs.as_str()) {
+                writes.push((String::from(KEPT_VOLUME), theirs));
+            }
+        }
+        writes
+    }
+
+    /// What to write as user `number`'s session ends, in order: the volume
+    /// they left (`now`) kept as theirs, then the machine's
+    /// (`machine`, `MACHINE`'s value) put back - if it is a volume, and not
+    /// already the volume.
+    pub fn at_log_out(number: u32, now: Option<&str>, machine: Option<&str>) -> Vec<(String, String)> {
+        let mut writes = Vec::new();
+        let now = tidy(now);
+        if let Some(now) = now.clone() {
+            writes.push((key(number), now));
+        }
+        if let Some(machine) = machine.and_then(|text| tidy(Some(text))) {
+            if now.as_deref() != Some(machine.as_str()) {
+                writes.push((String::from(KEPT_VOLUME), machine));
+            }
+        }
+        writes
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::volume::{at_log_in, at_log_out, key, MACHINE};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    fn w(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(a, b)| (String::from(*a), String::from(*b))).collect()
+    }
+
+    #[test]
+    fn each_user_gets_their_own_volume_and_the_machine_its_own_back() {
+        assert_eq!(key(1001), "user.1001.volume");
+        assert!(!MACHINE.starts_with(abi::audio::KEPT_VOLUME), "volumed would take it for the volume");
+        // bob, with none of his own yet: the machine's kept, nothing put on.
+        assert_eq!(at_log_in(Some("60"), None), w(&[(MACHINE, "60")]));
+        // He leaves it at 30: kept as his, the machine's 60 back.
+        assert_eq!(at_log_out(1001, Some("30"), Some("60")), w(&[("user.1001.volume", "30"), ("audio.volume", "60")]));
+        // Next time his 30 is put on.
+        assert_eq!(at_log_in(Some("60"), Some("30")), w(&[(MACHINE, "60"), ("audio.volume", "30")]));
+        // Muted is a volume too.
+        assert_eq!(at_log_in(Some("60"), Some("45 muted")), w(&[(MACHINE, "60"), ("audio.volume", "45 muted")]));
+        assert_eq!(at_log_out(1000, Some("45 muted"), Some("60")), w(&[("user.1000.volume", "45 muted"), ("audio.volume", "60")]));
+    }
+
+    #[test]
+    fn no_volume_set_is_the_mixers_start_and_nothing_is_written_twice() {
+        // Never set: the mixer's 100, kept and put back as such.
+        assert_eq!(at_log_in(None, Some("30")), w(&[(MACHINE, "100"), ("audio.volume", "30")]));
+        assert_eq!(at_log_out(1001, None, Some("40")), w(&[("user.1001.volume", "100"), ("audio.volume", "40")]));
+        // Already the volume: not written again.
+        assert_eq!(at_log_in(Some("30"), Some("30")), w(&[(MACHINE, "30")]));
+        assert_eq!(at_log_out(1001, Some("60"), Some("60")), w(&[("user.1001.volume", "60")]));
+        // No machine volume kept (an older log-in): the user's stays on.
+        assert_eq!(at_log_out(1001, Some("30"), None), w(&[("user.1001.volume", "30")]));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_volume_is_never_copied() {
+        for bad in ["loud", "101", "-1", "50 quiet", "50  muted", "", " 50", "1000", "50\nx"] {
+            // The volume now not one: nothing kept from it; the user's own still put on.
+            assert_eq!(at_log_in(Some(bad), Some("30")), w(&[("audio.volume", "30")]), "{bad:?}");
+            // Theirs not one: not put on.
+            assert_eq!(at_log_in(Some("60"), Some(bad)), w(&[(MACHINE, "60")]), "{bad:?}");
+            // At the end: what they left not one is not kept; the machine's still back.
+            assert_eq!(at_log_out(1001, Some(bad), Some("60")), w(&[("audio.volume", "60")]), "{bad:?}");
+            // The machine's not one: not put back.
+            assert_eq!(at_log_out(1001, Some("30"), Some(bad)), w(&[("user.1001.volume", "30")]), "{bad:?}");
+        }
+        // Leading zeros are read as the level, written in one form.
+        assert_eq!(at_log_in(Some("060"), Some("007")), w(&[(MACHINE, "60"), ("audio.volume", "7")]));
+    }
+}
+
 #[cfg(test)]
 mod session_tests {
     use super::session::{format, parse, Session};

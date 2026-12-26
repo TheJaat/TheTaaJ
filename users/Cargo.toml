@@ -6,6 +6,8 @@ description = "TheTaaJ's users (K108, users-3): the user list /etc/users, passwo
 publish = false
 
 [dependencies]
+# abi::audio's volume setting, read untrusted (K237, small-audio-1).
+abi = { path = "../kernel/abi" }
 crypto = { path = "../crypto" }
 # The SSH wire reader and key blobs, for logind's proofs and key lists
 # (K185 step 4, logind-1).
