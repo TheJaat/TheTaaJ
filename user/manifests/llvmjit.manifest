@@ -1,0 +1,4 @@
+# llvmjit (K230, k230-llvmpipe-1): LLVM's JIT on TheTaaJ - MCJIT and ORC
+# compile functions and run them, then W^X is checked on that code. The
+# jit handle, nothing else.
+uses jit

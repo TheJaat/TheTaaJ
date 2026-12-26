@@ -48,6 +48,101 @@ void *DynamicLibrary::HandleSet::DLSym(void *Handle, const char *Symbol) {
   return ::dlsym(Handle, Symbol);
 }
 
+#elif defined(__TAAJ__) // !HAVE_DLOPEN
+
+// TheTaaJ (K230, k230-llvmpipe-1): its programs are static and stripped,
+// so there is no symbol table for a dlsym to read. "This program" -
+// dlopen(nullptr), which EngineBuilder (MCJIT) and LLJIT ask for before
+// anything else - is therefore the C library's functions that code a
+// JIT compiles may call by name: the memory functions LLVM emits calls
+// to for its intrinsics, and libm's, which llvm.sin, llvm.pow and the
+// rest become where the CPU has no instruction for them. Any other
+// symbol a JIT's code needs is given by name with AddSymbol
+// (LLVMAddSymbol), as on any system. A library file is still not
+// opened: TheTaaJ's own dlopen loads only what imaged links.
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char TaajProgram;
+
+DynamicLibrary::HandleSet::~HandleSet() {}
+
+void *DynamicLibrary::HandleSet::DLOpen(const char *File, std::string *Err) {
+  if (File == nullptr)
+    return &TaajProgram;
+  if (Err)
+    *Err = "dlopen() of a library is not supported here: TheTaaJ's programs are static";
+  return &Invalid;
+}
+
+void DynamicLibrary::HandleSet::DLClose(void *Handle) {}
+
+void *DynamicLibrary::HandleSet::DLSym(void *Handle, const char *Symbol) {
+  if (Handle != &TaajProgram)
+    return nullptr;
+  struct Entry {
+    const char *Name;
+    void *Address;
+  };
+#define TAAJ_SYMBOL(NAME, TYPE)                                                \
+  { #NAME, reinterpret_cast<void *>(static_cast<TYPE>(&::NAME)) }
+  static const Entry Table[] = {
+      TAAJ_SYMBOL(memcpy, void *(*)(void *, const void *, size_t)),
+      TAAJ_SYMBOL(memmove, void *(*)(void *, const void *, size_t)),
+      TAAJ_SYMBOL(memset, void *(*)(void *, int, size_t)),
+      TAAJ_SYMBOL(memcmp, int (*)(const void *, const void *, size_t)),
+      TAAJ_SYMBOL(malloc, void *(*)(size_t)),
+      TAAJ_SYMBOL(calloc, void *(*)(size_t, size_t)),
+      TAAJ_SYMBOL(realloc, void *(*)(void *, size_t)),
+      TAAJ_SYMBOL(free, void (*)(void *)),
+      TAAJ_SYMBOL(abort, void (*)()),
+      TAAJ_SYMBOL(sinf, float (*)(float)),
+      TAAJ_SYMBOL(cosf, float (*)(float)),
+      TAAJ_SYMBOL(tanf, float (*)(float)),
+      TAAJ_SYMBOL(expf, float (*)(float)),
+      TAAJ_SYMBOL(exp2f, float (*)(float)),
+      TAAJ_SYMBOL(logf, float (*)(float)),
+      TAAJ_SYMBOL(log2f, float (*)(float)),
+      TAAJ_SYMBOL(log10f, float (*)(float)),
+      TAAJ_SYMBOL(powf, float (*)(float, float)),
+      TAAJ_SYMBOL(fmodf, float (*)(float, float)),
+      TAAJ_SYMBOL(sqrtf, float (*)(float)),
+      TAAJ_SYMBOL(floorf, float (*)(float)),
+      TAAJ_SYMBOL(ceilf, float (*)(float)),
+      TAAJ_SYMBOL(truncf, float (*)(float)),
+      TAAJ_SYMBOL(roundf, float (*)(float)),
+      TAAJ_SYMBOL(rintf, float (*)(float)),
+      TAAJ_SYMBOL(nearbyintf, float (*)(float)),
+      TAAJ_SYMBOL(fmaf, float (*)(float, float, float)),
+      TAAJ_SYMBOL(ldexpf, float (*)(float, int)),
+      TAAJ_SYMBOL(sin, double (*)(double)),
+      TAAJ_SYMBOL(cos, double (*)(double)),
+      TAAJ_SYMBOL(tan, double (*)(double)),
+      TAAJ_SYMBOL(exp, double (*)(double)),
+      TAAJ_SYMBOL(exp2, double (*)(double)),
+      TAAJ_SYMBOL(log, double (*)(double)),
+      TAAJ_SYMBOL(log2, double (*)(double)),
+      TAAJ_SYMBOL(log10, double (*)(double)),
+      TAAJ_SYMBOL(pow, double (*)(double, double)),
+      TAAJ_SYMBOL(fmod, double (*)(double, double)),
+      TAAJ_SYMBOL(sqrt, double (*)(double)),
+      TAAJ_SYMBOL(floor, double (*)(double)),
+      TAAJ_SYMBOL(ceil, double (*)(double)),
+      TAAJ_SYMBOL(trunc, double (*)(double)),
+      TAAJ_SYMBOL(round, double (*)(double)),
+      TAAJ_SYMBOL(rint, double (*)(double)),
+      TAAJ_SYMBOL(nearbyint, double (*)(double)),
+      TAAJ_SYMBOL(fma, double (*)(double, double, double)),
+      TAAJ_SYMBOL(ldexp, double (*)(double, int)),
+  };
+#undef TAAJ_SYMBOL
+  for (const Entry &E : Table)
+    if (!strcmp(Symbol, E.Name))
+      return E.Address;
+  return nullptr;
+}
+
 #else // !HAVE_DLOPEN
 
 DynamicLibrary::HandleSet::~HandleSet() {}

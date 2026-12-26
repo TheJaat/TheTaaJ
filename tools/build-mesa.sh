@@ -2,7 +2,7 @@
 # build-mesa.sh - Mesa 25.0.7 (ports/mesa, K230) for TheTaaJ: its
 # software renderer (gallium's softpipe) behind OSMesa, built static.
 #
-#   usage: build-mesa.sh ARCH OUT CFLAGS CXXFLAGS LDFLAGS CXX_LDFLAGS LIBCXX_A LIBC_A
+#   usage: build-mesa.sh ARCH OUT CFLAGS CXXFLAGS LDFLAGS CXX_LDFLAGS LIBCXX_A LIBC_A [LLVM_JIT]
 #          build-mesa.sh host OUT
 #
 #   ARCH         x86_64 or aarch64 (mesa-2); or
@@ -24,6 +24,14 @@
 #   CXX_LDFLAGS  its TAAJ_CXX_LDFLAGS (for a program with C++ in it:
 #                Mesa's GLSL compiler is C++, so every program using it)
 #   LIBCXX_A     the C++ port's libc++.a; LIBC_A TheTaaJ's C library
+#   LLVM_JIT     (k230-llvmpipe-1) the tree of LLVM's JIT libraries for
+#                TheTaaJ (make llvm-jit64: tools/build-llvm.py's lib:
+#                mode): Mesa is then built with llvmpipe beside softpipe,
+#                llvmpipe first - its shaders compiled to machine code by
+#                LLVM as the program runs, in a program given the jit
+#                handle (its manifest's `uses jit`); without the handle
+#                Mesa says so and takes softpipe (05-llvmpipe-jit.patch).
+#                Mesa finds LLVM through OUT/llvm-config, written here.
 #
 # Mesa's build is Meson's, and Mesa makes many of its sources with Python
 # scripts that use Mako templates. Neither Meson nor Mako is a package of
@@ -81,6 +89,13 @@ if [ "$ARCH" != host ]; then
     CXX_LDFLAGS=$(absolute "$6")
     LIBCXX_A=$(cd "$(dirname "$7")" && pwd)/$(basename "$7")
     LIBC_A=$(cd "$(dirname "$8")" && pwd)/$(basename "$8")
+    LLVM_JIT=
+    if [ -n "${9:-}" ]; then
+        [ -d "$9/lib" ] || { echo "build-mesa: no LLVM JIT libraries in $9 (make llvm-jit64)" >&2; exit 1; }
+        LLVM_JIT=$(cd "$9" && pwd)
+    fi
+else
+    LLVM_JIT=
 fi
 PORT=$ROOT/ports/mesa
 VERSION=25.0.7
@@ -192,6 +207,11 @@ fi
 # made afresh, which would build all of Mesa again.
 cmp -s "$PORT/osmesa-test.c" "$SRC/src/gallium/targets/osmesa/taaj-osmesa-test.c" \
     || cp "$PORT/osmesa-test.c" "$SRC/src/gallium/targets/osmesa/taaj-osmesa-test.c"
+# And vkspin, beside lavapipe (06-lavapipe-static.patch), with LLVM's JIT.
+if [ -n "$LLVM_JIT" ]; then
+    cmp -s "$PORT/vkspin.c" "$SRC/src/gallium/targets/lavapipe/taaj-vkspin.c" \
+        || cp "$PORT/vkspin.c" "$SRC/src/gallium/targets/lavapipe/taaj-vkspin.c"
+fi
 
 # Meson's list of strings, from a shell word list.
 strings() {
@@ -247,6 +267,48 @@ for mode in c c++; do
     rm -f "$OUT/taaj-cc-$mode.new"
 done
 
+# LLVM for Mesa's Meson (its config-tool way): what Meson asks
+# llvm-config, answered for the JIT libraries build-llvm.py made for
+# TheTaaJ. The version and the components are the host's LLVM's (the
+# same release, ports/llvm); the libraries are every one built there -
+# lib: mode built each library a component needs with all it needs in
+# turn, and ld.lld takes archives in any order. Static, no RTTI (LLVM
+# is built without, so Mesa's C++ is too: -Dcpp_rtti=false), and no
+# system libraries: all LLVM needs of the system is in libc.a.
+if [ -n "$LLVM_JIT" ]; then
+    HOST_CONFIG=$ROOT/host-tools/llvm-23.1.5/bin/llvm-config
+    [ -x "$HOST_CONFIG" ] || { echo "build-mesa: no $HOST_CONFIG (make host-llvm)" >&2; exit 1; }
+    LLVM_VERSION=$("$HOST_CONFIG" --version)
+    LLVM_COMPONENTS=$("$HOST_CONFIG" --components)
+    LLVM_ARCHIVES=$(ls "$LLVM_JIT"/lib/LLVM*.a | tr '\n' ' ')
+    {
+        echo "#!/bin/sh"
+        echo "# Made by tools/build-mesa.sh: llvm-config for LLVM's JIT for TheTaaJ"
+        echo "# ($LLVM_JIT), for Mesa's Meson build."
+        echo 'for word; do'
+        echo '    case $word in'
+        echo "        --version) echo '$LLVM_VERSION' ;;"
+        echo "        --components) echo '$LLVM_COMPONENTS' ;;"
+        echo "        --cppflags | --cflags | --cxxflags) echo '-I$LLVM_JIT/gen/include -I$ROOT/ports/llvm/llvm/include -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS' ;;"
+        echo "        --libs | --libfiles) echo '$LLVM_ARCHIVES' ;;"
+        echo "        --ldflags) echo '-L$LLVM_JIT/lib' ;;"
+        echo "        --libdir) echo '$LLVM_JIT/lib' ;;"
+        echo "        --includedir) echo '$ROOT/ports/llvm/llvm/include' ;;"
+        echo '        --shared-mode) echo static ;;'
+        echo '        --has-rtti) echo NO ;;'
+        echo '        --system-libs | --link-static) ;;'
+        echo '        --*) echo "llvm-config (TheTaaJ'"'"'s, for Mesa): $word is not answered" >&2; exit 1 ;;'
+        echo '    esac'
+        echo 'done'
+    } > "$OUT/llvm-config.new"
+    chmod +x "$OUT/llvm-config.new"
+    cmp -s "$OUT/llvm-config.new" "$OUT/llvm-config" 2>/dev/null || mv "$OUT/llvm-config.new" "$OUT/llvm-config"
+    rm -f "$OUT/llvm-config.new"
+    LLVM_BINARY="llvm-config = '$OUT/llvm-config'"
+else
+    LLVM_BINARY=
+fi
+
 # __TAAJ__ says which system it is, as in the C++ and CMake ports.
 cat > "$OUT/machine.ini.new" <<EOF
 # TheTaaJ ($ARCH), for Mesa's Meson build: tools/build-mesa.sh writes this.
@@ -259,6 +321,7 @@ strip = '$(command -v llvm-strip)'
 # dependencies - zlib, expat, libdrm, ... - are said off on the command
 # line, or not found).
 pkg-config = 'false'
+$LLVM_BINARY
 
 [built-in options]
 c_args = [$(strings "$CFLAGS -D__TAAJ__ $MAP")]
@@ -294,6 +357,22 @@ OPTIONS="$MACHINE --buildtype=release --default-library=static
     -Dgallium-rusticl=false -Dmicrosoft-clc=disabled
     -Dperfetto=false -Dteflon=false -Dhtml-docs=disabled
     -Dlegacy-x11=none"
+# With LLVM's JIT (k230-llvmpipe-1): llvmpipe beside softpipe, the draw
+# module's vertex shaders through LLVM too, MCJIT (Mesa's default on
+# x86_64; ORC is built beside it), LLVM static and without RTTI; and
+# lavapipe, Vulkan on llvmpipe, static (06-lavapipe-static.patch), with
+# vkspin linked to it. Mesa's Vulkan runtime compiles its own GLSL
+# shaders with glslangValidator as it builds: the pinned host tool
+# (make host-glslang), found first on PATH.
+if [ -n "$LLVM_JIT" ]; then
+    OPTIONS=$(echo "$OPTIONS" | sed -e 's/-Dgallium-drivers=softpipe/-Dgallium-drivers=softpipe,llvmpipe/' \
+                                    -e 's/-Dvulkan-drivers=/-Dvulkan-drivers=swrast/' \
+                                    -e 's/-Dllvm=disabled/-Dllvm=enabled -Dshared-llvm=disabled -Ddraw-use-llvm=true -Dllvm-orcjit=false -Dcpp_rtti=false/')
+    GLSLANG=$ROOT/host-tools/glslang-16.7.0/bin
+    [ -x "$GLSLANG/glslangValidator" ] || { echo "build-mesa: no $GLSLANG/glslangValidator (make host-glslang)" >&2; exit 1; }
+    PATH=$GLSLANG:$PATH
+    export PATH
+fi
 echo "$OPTIONS" > "$OUT/options.new"
 # Configured afresh when the cross file or the options change; again,
 # keeping what is compiled (ninja then builds what the new headers
@@ -318,12 +397,35 @@ else
         touch "$BUILD/build.ninja"
     fi
 fi
-echo "  MESA    softpipe and OSMesa $VERSION ($ARCH)"
+# Meson does not know LLVM's archives (they come from llvm-config as
+# words): a newer one (make llvm-jit64 again) and the programs Meson
+# links are linked again.
+if [ -n "$LLVM_JIT" ]; then
+    for program in "$BUILD/src/gallium/targets/osmesa/osmesa-test" "$BUILD/src/gallium/targets/lavapipe/vkspin"; do
+        if [ -f "$program" ] && [ -n "$(find "$LLVM_JIT/lib" -name 'LLVM*.a' -newer "$program")" ]; then
+            rm -f "$program"
+        fi
+    done
+fi
+echo "  MESA    ${LLVM_JIT:+llvmpipe, lavapipe, }softpipe and OSMesa $VERSION ($ARCH)"
 "$NINJA" -C "$BUILD" -j"${JOBS:-4}" > "$OUT/build.log" 2>&1 \
     || { grep -E -B2 -A6 'error|FAILED' "$OUT/build.log" | head -60 >&2; echo "build-mesa: Mesa did not build (all of it: $OUT/build.log)" >&2; exit 1; }
 cp "$BUILD/src/gallium/targets/osmesa/osmesa-test" "$OUT/osmesa-test.new"
+# With llvmpipe, LLVM's code generator may run on the calling thread's
+# stack (llvmpipe's own compiles run on its threads; lavapipe's and the
+# draw module's on the caller's): 8 MiB, what LLVM's tools ask
+# (tools/set-stack.py), not the 64 KiB the kernel gives a program that
+# does not ask.
+LLVM_STACK=$((8 << 20))
+[ -z "$LLVM_JIT" ] || python3 "$ROOT/tools/set-stack.py" "$OUT/osmesa-test.new" $LLVM_STACK
 mv "$OUT/osmesa-test.new" "$OUT/osmesa-test"
 echo "  MESA    $OUT/osmesa-test ($(wc -c < "$OUT/osmesa-test") bytes)"
+if [ -n "$LLVM_JIT" ]; then
+    cp "$BUILD/src/gallium/targets/lavapipe/vkspin" "$OUT/vkspin.new"
+    python3 "$ROOT/tools/set-stack.py" "$OUT/vkspin.new" $LLVM_STACK
+    mv "$OUT/vkspin.new" "$OUT/vkspin"
+    echo "  MESA    $OUT/vkspin ($(wc -c < "$OUT/vkspin") bytes)"
+fi
 
 # glspin (mesa-3): GL in a window, through ports/mesa/glwindow.c, and
 # glwindow.c itself as OUT/libglwindow.a for other programs. Built here,
@@ -349,7 +451,12 @@ if [ "$ARCH" = host ]; then
         clang++ "$OUT/glspin.o" "$LIBOSMESA" -pthread -lm -o "$OUT/glspin"
     fi
 else
-    if stale "$OUT/glspin" "$PORT/glspin.c" "$PORT/glwindow.c" "$PORT/glwindow.h" "$LIBOSMESA" "$LIBC_A" "$OUT/taaj-cc-c"; then
+    # LLVM's libraries after Mesa's, with llvmpipe (libOSMesa.a does not
+    # hold them: they are Meson's dependency, not Mesa's own).
+    LLVM_LINK=
+    [ -z "$LLVM_JIT" ] || LLVM_LINK=$(ls "$LLVM_JIT"/lib/LLVM*.a | tr '\n' ' ')
+    # shellcheck disable=SC2086 # the archives are words
+    if stale "$OUT/glspin" "$PORT/glspin.c" "$PORT/glwindow.c" "$PORT/glwindow.h" "$LIBOSMESA" "$LIBC_A" "$OUT/taaj-cc-c" $LLVM_LINK; then
         # shellcheck disable=SC2086 # the flags are words
         "$OUT/taaj-cc-c" $CFLAGS -D__TAAJ__ $MAP $GL_WARNINGS -I"$SRC/include" -c "$PORT/glwindow.c" -o "$OUT/glwindow.o"
         # shellcheck disable=SC2086
@@ -357,7 +464,9 @@ else
         rm -f "$OUT/libglwindow.a"
         llvm-ar rcs "$OUT/libglwindow.a" "$OUT/glwindow.o"
         # C++'s link (taaj-cc c++): Mesa's GLSL compiler is C++.
-        "$OUT/taaj-cc-c++" "$OUT/glspin.o" "$OUT/libglwindow.a" "$LIBOSMESA" -o "$OUT/glspin.new"
+        # shellcheck disable=SC2086 # the archives are words
+        "$OUT/taaj-cc-c++" "$OUT/glspin.o" "$OUT/libglwindow.a" "$LIBOSMESA" $LLVM_LINK -o "$OUT/glspin.new"
+        [ -z "$LLVM_JIT" ] || python3 "$ROOT/tools/set-stack.py" "$OUT/glspin.new" $LLVM_STACK
         mv "$OUT/glspin.new" "$OUT/glspin"
     fi
 fi

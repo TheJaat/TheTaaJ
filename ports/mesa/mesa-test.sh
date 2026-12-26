@@ -19,7 +19,10 @@
 #   osmesa-test     "[osmesa-test] softpipe, ... hash a8574d7c2aa91e15",
 #                   its times (not checked: only said), "[osmesa-test] ok",
 #                   and exit 0
-#   glspin --still --frames N   (mesa-3) GL in a window: a turning cube,
+#   glspin --still --frames N --driver softpipe
+#                   (mesa-3) GL in a window: a turning cube, on softpipe
+#                   (where llvmpipe is built too, glspin's default:
+#                   llvmpipe-test.sh tests that, k230-llvmpipe-1),
 #                   its first frame drawn into the window's pixels and
 #                   held; its hash said must be the host's (AArch64's
 #                   own: below), and so must the window's pixels on the
@@ -86,9 +89,10 @@ keys() {
 [ -f "$PROGRAM" ] || fail "no $PROGRAM: make mesa64 (or mesa-aarch64) first"
 [ -f "$GLSPIN" ] || fail "no $GLSPIN: make mesa64 (or mesa-aarch64) first"
 rm -f "$DISK" "$LOG".*.ppm
-# 48 MiB: osmesa-test and glspin are 13 MB each (all of Mesa's GL, GLSL
-# and softpipe, static).
-"$TFSTOOL" mkfs "$DISK" 12288 > /dev/null && truncate -s 48M "$DISK" || fail "cannot make the disk"
+# 160 MiB: osmesa-test and glspin are 13 MB each with softpipe alone
+# (all of Mesa's GL and GLSL, static), 54 MB with llvmpipe and LLVM in
+# them (k230-llvmpipe-1, the PC's).
+"$TFSTOOL" mkfs "$DISK" 40960 > /dev/null && truncate -s 160M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" osmesa-test "$PROGRAM" > /dev/null || fail "cannot put osmesa-test on the disk"
 "$TFSTOOL" put "$DISK" glspin "$GLSPIN" > /dev/null || fail "cannot put glspin on the disk"
 
@@ -100,7 +104,7 @@ steps="$(keys 'osmesa-test') ret ~~"
 # screen's top-left corner (it starts in the middle, where the window
 # opens); each picture taken twice, as cwindow-test does, since the
 # frame may follow its log line by a tick.
-steps="$steps $(keys "glspin --still --frames $FRAMES") ret see~~:[glspin],still:,g,goes,on"
+steps="$steps $(keys "glspin --still --frames $FRAMES --driver softpipe") ret see~~:[glspin],still:,g,goes,on"
 if [ "$ARCH" = aarch64 ]; then
     # The tablet's place, absolute (gui-test.sh's `go`).
     steps="$steps @use,Tablet @at,0,0"

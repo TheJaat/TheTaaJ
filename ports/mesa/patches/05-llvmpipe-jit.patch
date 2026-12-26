@@ -1,0 +1,94 @@
+diff --git a/include/drm-uapi/drm.h b/include/drm-uapi/drm.h
+index 4e4f7c2..3c49b31 100644
+--- a/include/drm-uapi/drm.h
++++ b/include/drm-uapi/drm.h
+@@ -44,7 +44,11 @@ typedef unsigned int drm_handle_t;
+ #else /* One of the BSDs */
+ 
+ #include <stdint.h>
++/* TheTaaJ (k230-llvmpipe-1) has no ioctl numbers: llvmpipe takes only
++ * drm_fourcc.h's format names from here. */
++#ifndef __TAAJ__
+ #include <sys/ioccom.h>
++#endif
+ #include <sys/types.h>
+ typedef int8_t   __s8;
+ typedef uint8_t  __u8;
+diff --git a/src/gallium/auxiliary/draw/draw_context.c b/src/gallium/auxiliary/draw/draw_context.c
+index 4ade8b6..6782ebb 100644
+--- a/src/gallium/auxiliary/draw/draw_context.c
++++ b/src/gallium/auxiliary/draw/draw_context.c
+@@ -56,7 +56,12 @@
+ bool
+ draw_get_option_use_llvm(void)
+ {
+-#if DRAW_LLVM_AVAILABLE
++#if DRAW_LLVM_AVAILABLE && defined(__TAAJ__)
++   /* And only where code may be made at run time (k230-llvmpipe-1):
++    * softpipe's shader limits follow this answer, so it must be the
++    * draw module's too. */
++   return debug_get_bool_option("DRAW_USE_LLVM", true) && lp_build_init();
++#elif DRAW_LLVM_AVAILABLE
+    return debug_get_bool_option("DRAW_USE_LLVM", true);
+ #else
+    return false;
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init.c b/src/gallium/auxiliary/gallivm/lp_bld_init.c
+index d6171bb..100b844 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_init.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_init.c
+@@ -37,6 +37,12 @@
+ #include "lp_bld_debug.h"
+ #include "lp_bld_misc.h"
+ #include "lp_bld_init.h"
++
++#ifdef __TAAJ__
++#include <stdio.h>
++/* TheTaaJ's libc (jit-1): 1 if this program holds the jit handle. */
++int __taaj_has_jit(void);
++#endif
+ #include "lp_bld_coro.h"
+ #include "lp_bld_printf.h"
+ 
+@@ -301,6 +307,24 @@ lp_build_init(void)
+    if (gallivm_initialized)
+       return true;
+ 
++#ifdef __TAAJ__
++   /* TheTaaJ (k230-llvmpipe-1): code made at run time only in a program
++    * given the jit handle, which its manifest asks for (`uses jit`);
++    * libc's mprotect(PROT_EXEC) is EACCES in any other. Without it no
++    * shader could run: no LLVM here, said once - llvmpipe then makes no
++    * screen (softpipe is tried next), the draw module interprets, and
++    * lavapipe has no device. */
++   if (!__taaj_has_jit()) {
++      static bool said;
++      if (!said) {
++         said = true;
++         fprintf(stderr, "gallivm: no jit handle (the program's manifest does not say `uses jit`): "
++                         "no code made at run time - llvmpipe off\n");
++      }
++      return false;
++   }
++#endif
++
+ 
+    /* LLVMLinkIn* are no-ops at runtime.  They just ensure the respective
+     * component is linked at buildtime, which is sufficient for its static
+diff --git a/src/gallium/drivers/llvmpipe/lp_screen.c b/src/gallium/drivers/llvmpipe/lp_screen.c
+index df865f3..b59e639 100644
+--- a/src/gallium/drivers/llvmpipe/lp_screen.c
++++ b/src/gallium/drivers/llvmpipe/lp_screen.c
+@@ -1043,6 +1043,13 @@ llvmpipe_create_screen(struct sw_winsys *winsys)
+ {
+    struct llvmpipe_screen *screen;
+ 
++#ifdef __TAAJ__
++   /* No code made at run time in this program (lp_build_init says why,
++    * k230-llvmpipe-1): no screen, so the next driver is tried. */
++   if (!lp_build_init())
++      return NULL;
++#endif
++
+    glsl_type_singleton_init_or_ref();
+ 
+    LP_DEBUG = debug_get_flags_option("LP_DEBUG", lp_debug_flags, 0 );

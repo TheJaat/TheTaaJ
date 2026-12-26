@@ -129,17 +129,29 @@ pixels, damage, pace to the display.
 
 ### 1. Mesa's llvmpipe: real OpenGL for ported programs
 
+**It runs (k230-llvmpipe-1, 2026-12-25).** On the PC, `make mesa64`
+builds Mesa with llvmpipe beside softpipe, LLVM's JIT for TheTaaJ
+(`make llvm-jit64`: MCJIT, ORC and the X86 code generator, built by
+build-llvm.py's `lib:` mode) linked into each program. A program whose
+manifest says `uses jit` (glspin, vkspin, llvmjit) draws with llvmpipe:
+LLVM writes each shader's code into read-write pages and libc's
+`mprotect(PROT_READ|PROT_EXEC)` turns them read-and-run through the
+kernel's jit handle (jit-1, the user's option A - one way, never W+X).
+Any other program is told (`gallivm: no jit handle ...`) and gets
+softpipe; `glspin --driver softpipe` asks for it. `make
+llvmpipe64-test` boots llvmjit (LLVM alone, and W^X on its code),
+osmesa-test (no handle: softpipe), glspin on both drivers and vkspin on
+lavapipe. The numbers are in k230-llvmpipe-1's journal entry.
+
 Mesa is the open-source OpenGL (and GL ES, and Vulkan) of Linux and
 the BSDs. Its **llvmpipe** driver runs on the CPU - shaders compiled to
 machine code by LLVM, run on every core - and is what a port needs:
 GLSL, every GL version to 4.5, the C API programs call.
-- It needs: K216 (shared libraries - libGL and LLVM are large; static is
-  possible but each program would carry LLVM), threads (there), and a
-  way to put LLVM's code into executable memory: the same W^X question
-  as a JavaScript JIT (docs/browser.md; the choices are set out in
-  k230-vulkan-1's journal entry, see "3. Vulkan"). Until that is decided,
-  **softpipe** (Mesa's interpreter, no JIT) runs the same programs,
-  slower.
+- It needed: threads (there), a way to put LLVM's code into executable
+  memory - decided (the jit handle, jit-1) and built - and LLVM for
+  TheTaaJ as a library (llvm-jit64). Still static: each program carries
+  LLVM (glspin is about 50 MB); K216's shared libraries would
+  let them share one.
 - The window system: Mesa's "kms_swrast"/"swrast" draws into memory a
   small EGL platform gives it - TheTaaJ's is the window's pixels (the
   same as `gl::Target::copy_to` today).
@@ -179,17 +191,17 @@ Vulkan).
   TheTaaJ refuses that by design: libc's mmap and mprotect say EACCES,
   the kernel's MEMORY_PROTECT has no execute access, and the only way
   for code into a running program is an image imaged linked from the
-  system's libraries. **Neither llvmpipe nor lavapipe can run until the
-  user decides the JIT door.** The choices and the recommended one
-  (one-way read-execute pages for programs given a JIT handle) are in
-  k230-vulkan-1's journal entry.
-- **glslang on the build machine:** Mesa's Vulkan runtime compiles its
-  own GLSL shaders to SPIR-V as it builds. A host tool to add, pinned,
-  once the JIT is decided.
-- **LLVM for TheTaaJ as a library:** host-tools' LLVM is the host's
-  (and has no ExecutionEngine); ports/llvm built by build-llvm.py's
-  `lib:` mode, as rustc's LLVM is, is the way, with an `llvm-config`
-  for Mesa's Meson.
+  system's libraries. The user decided the JIT door (A: one-way
+  read-execute pages for programs given a jit handle, jit-1), and
+  k230-llvmpipe-1 built the rest:
+- **glslang on the build machine:** `make host-glslang`, glslang 16.7.0
+  pinned by its source's SHA-256 (tools/build-host-glslang.sh).
+- **LLVM for TheTaaJ as a library:** `make llvm-jit64`, with an
+  `llvm-config` build-mesa.sh writes for Mesa's Meson.
+- **lavapipe static** (06-lavapipe-static.patch), vkspin linked to it
+  and run in llvmpipe64-test. Not yet: `make vulkan-host` (the same
+  Mesa and LLVM on Linux, for a reference picture: the host's LLVM has
+  no ExecutionEngine), and AArch64.
 
 **No Vulkan loader, at first.** The driver is linked into the program,
 and the program takes every function from the driver's own
@@ -203,8 +215,8 @@ drawn offscreen, copied into memory the program reads, then into a
 window's pixels on TheTaaJ; its SPIR-V written by the program itself
 (no GLSL compiler for Vulkan on the build machines). It runs on Linux
 on the host's lavapipe with no loader (about 1.2 ms a 640x480 frame,
-softpipe's glspin 3.5-5 ms); on TheTaaJ it compiles, and waits for
-lavapipe.
+softpipe's glspin 3.5-5 ms); on TheTaaJ it runs on lavapipe
+(k230-llvmpipe-1).
 
 ## How it fits the microkernel
 
@@ -235,5 +247,7 @@ lavapipe.
   frame drawn at 640x480 and frames a second shown (mesa64-test's last
   line); `glspin --headless --frames 50` the same without a window, on
   Linux too (`make mesa-host` runs it).
-- Next, when llvmpipe runs: the same scene in both, and glmark2's
-  scores against Linux's llvmpipe on the same machine.
+- llvmpipe (k230-llvmpipe-1): llvmpipe64-test's last lines - glspin's
+  microseconds a frame on softpipe and on llvmpipe in one boot, the
+  speed-up, and vkspin's on lavapipe.
+- Next: glmark2's scores against Linux's llvmpipe on the same machine.

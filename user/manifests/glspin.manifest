@@ -1,4 +1,8 @@
 # glspin (K230, mesa-3): Mesa's OpenGL in a window (ports/mesa) - a
-# window, nothing else. (`glspin --headless FILE.ppm`, for the host,
+# window, and (k230-llvmpipe-1) the jit handle: llvmpipe compiles its
+# shaders to machine code with LLVM as it draws (code made at run time,
+# jit-1: read-write pages turned read-and-run, never both). Without it
+# Mesa takes softpipe. (`glspin --headless FILE.ppm`, for the host,
 # would need files; on TheTaaJ headless runs without one.)
 uses windows
+uses jit

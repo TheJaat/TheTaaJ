@@ -5564,15 +5564,21 @@ endif
 # AArch64. Mesa's build is long (878 steps, ~900 MB) but is done once:
 # again only when ports/mesa's patches or taaj-cc change (the whole
 # tree), or the C library does (configured again, little recompiled).
+# k230-llvmpipe-1: on the PC, llvmpipe beside softpipe and first - Mesa's
+# driver that compiles its shaders to machine code with LLVM as the
+# program runs (llvm-jit64's libraries, built first: half an hour,
+# once), in a program whose manifest says `uses jit`; any other takes
+# softpipe and says why. MESA_LLVM=no builds softpipe alone, as before.
 .PHONY: mesa64 mesa-aarch64 mesa-host mesa64-test aarch64-mesa-test
+MESA_LLVM    ?= yes
 MESA_X86_DIR  = $(BUILD_DIR)/mesa/x86_64
 MESA_A64_DIR  = $(BUILD_DIR)/mesa/aarch64
 MESA_HOST_DIR = $(BUILD_DIR)/mesa/host
 MESA64_LOG    = $(BUILD_DIR)/mesa64.log
 MESA_A64_LOG  = $(BUILD_DIR)/aarch64/mesa.log
-mesa64: cxx64
+mesa64: cxx64 $(if $(filter yes,$(MESA_LLVM)),llvm-jit64 host-glslang)
 ifeq ($(HAVE_CC),yes)
-	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A)
+	@tools/build-mesa.sh x86_64 $(MESA_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_CXXFLAGS)" "$(TAAJ_LDFLAGS)" "$(TAAJ_CXX_LDFLAGS)" $(CXX_X86_DIR)/libc++.a $(LIBC_A) $(if $(filter yes,$(MESA_LLVM)),$(LLVM_JIT_X86_DIR))
 else
 	@echo "Clang or lld not found: no Mesa (sudo apt install clang lld)"
 endif
@@ -5610,6 +5616,46 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@echo "aarch64-mesa-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Mesa boot is not run"
+endif
+
+# LLVM's JIT on TheTaaJ (K230, k230-llvmpipe-1): llvmjit
+# (ports/llvm/taaj/llvmjit.cpp) compiles a function with MCJIT and with
+# ORC, as llvmpipe does, runs it, and checks W^X on the code LLVM made -
+# linked with llvm-jit64's libraries, its stack 8 MiB (tools/set-stack.py)
+# as LLVM's tools'.
+.PHONY: llvmjit64 llvmpipe64-test
+LLVMJIT_X86 = $(LLVM_JIT_X86_DIR)/bin/llvmjit
+llvmjit64: llvm-jit64
+ifeq ($(HAVE_CC),yes)
+	@mkdir -p $(LLVM_JIT_X86_DIR)/bin
+	@echo "  CXX     llvmjit"
+	@clang++ $(TAAJ_LLVM_CXXFLAGS) -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -DNDEBUG \
+	    -include cctype -include ctime -I$(LLVM_JIT_X86_DIR)/gen/include -Iports/llvm/llvm/include \
+	    -c ports/llvm/taaj/llvmjit.cpp -o $(LLVM_JIT_X86_DIR)/bin/llvmjit.o
+	@ld.lld $(TAAJ_CXX_LDFLAGS) $(LLVM_JIT_X86_DIR)/bin/llvmjit.o --start-group $(LLVM_JIT_X86_DIR)/lib/LLVM*.a --end-group \
+	    $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o $(LLVMJIT_X86).new
+	@python3 tools/set-stack.py $(LLVMJIT_X86).new 8388608
+	@mv $(LLVMJIT_X86).new $(LLVMJIT_X86)
+	@echo "  LD      $(LLVMJIT_X86) ($$(wc -c < $(LLVMJIT_X86)) bytes)"
+else
+	@echo "Clang or lld not found: no llvmjit (sudo apt install clang lld)"
+endif
+
+# llvmpipe on TheTaaJ (k230-llvmpipe-1, ports/mesa/llvmpipe-test.sh):
+# llvmjit's checks; osmesa-test, which has no jit handle, told so and
+# drawing with softpipe; glspin (`uses jit`) on llvmpipe by default and
+# on softpipe when asked, both first frames on the screen and close
+# (the same cube, not the same bits), and each timed: the speed-up; and
+# vkspin, the cube through Vulkan on lavapipe (static, linked in), near
+# glspin's frame on llvmpipe and timed.
+LLVMPIPE64_LOG = $(BUILD_DIR)/llvmpipe64.log
+llvmpipe64-test: iso64 mesa64 llvmjit64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) ports/mesa/llvmpipe-test.sh $(ISO64_IMG) $(LLVMPIPE64_LOG).disk $(LLVMPIPE64_LOG) \
+	    $(MESA_X86_DIR)/osmesa-test $(MESA_X86_DIR)/glspin $(LLVMJIT_X86) $(MESA_X86_DIR)/vkspin
+	@echo "llvmpipe64-test passed"
+else
+	@echo "FAIL: llvmpipe needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
 # A C++ project under CMake on TheTaaJ, with TheTaaJ's own clang++
@@ -7992,6 +8038,13 @@ TAAJ_A64_LLVM_CFLAGS   = --target=aarch64-unknown-none-elf -std=c11 -O2 -fno-sta
 host-llvm:
 	@sh tools/build-host-llvm.sh
 
+# glslang 16.7.0's glslangValidator for the host (k230-llvmpipe-1),
+# pinned by its source's SHA-256: Mesa's Vulkan build compiles its own
+# shaders with it (lavapipe). A minute or two, once.
+.PHONY: host-glslang
+host-glslang:
+	@sh tools/build-host-glslang.sh
+
 llvm64: cxx64 host-llvm
 ifeq ($(HAVE_CC),yes)
 	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
@@ -8038,6 +8091,32 @@ ifeq ($(HAVE_CC),yes)
 	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS) lldb
 else
 	@echo "Clang or lld not found: no LLDB for AArch64 (sudo apt install clang lld)"
+endif
+
+# LLVM's JIT for TheTaaJ (K230, k230-llvmpipe-1): the libraries Mesa's
+# llvmpipe links - LLVM's code generator for this CPU, MCJIT and ORC
+# (ExecutionEngine), the new pass manager - built by tools/build-llvm.py's
+# lib: mode (archived, linked into nothing) and named for Mesa's build
+# by the llvm-config tools/build-mesa.sh writes. With threads (LLVM_
+# ENABLE_THREADS=1, as rustc's LLVM): llvmpipe's and lavapipe's
+# compiles may run on more than one thread; and with this CPU's target
+# named the native one (LLVM_NATIVE_TARGET=1: InitializeNativeTarget,
+# which every JIT calls, sets up X86). So its own tree, not llvm64's:
+# config.h and llvm-config.h differ, and every object with them. Code made
+# at run time goes through LLVM's own SectionMemoryManager: mmap(RW),
+# write, mprotect(RX) - libc passes it to the kernel's jit handle
+# (jit-1) in a program whose manifest says `uses jit`. Some 1800 files,
+# about half an hour at LLVM_JOBS=6.
+LLVM_JIT_X86_DIR = $(BUILD_DIR)/llvm/x86_64-jit
+LLVM_JIT_LIBS    = lib:MCJIT lib:OrcJIT lib:X86CodeGen lib:X86AsmParser lib:X86Disassembler lib:MCDisassembler \
+                   lib:BitWriter lib:Coroutines lib:Passes lib:ipo lib:InstCombine lib:ScalarOpts lib:TransformUtils
+.PHONY: llvm-jit64
+llvm-jit64: cxx64 host-llvm
+ifeq ($(HAVE_CC),yes)
+	@LLVM_TBLGEN=$(LLVM_TBLGEN) LLVM_AR=$(LLVM_AR) LLVM_ENABLE_THREADS=1 LLVM_NATIVE_TARGET=1 \
+	    python3 tools/build-llvm.py x86_64 $(LLVM_JIT_X86_DIR) "$(TAAJ_LLVM_CXXFLAGS)" "$(TAAJ_LLVM_CFLAGS)" $(LLVM_JIT_LIBS)
+else
+	@echo "Clang or lld not found: no LLVM JIT (sudo apt install clang lld)"
 endif
 
 # LLVM's tools - llvm-tblgen, llc, llvm-mc, clang, ld.lld - and work for
@@ -8516,10 +8595,12 @@ TEST64_A64_TOOL_PARTS = $(if $(TEST64_A64_LLVM),aarch64-clang-test aarch64-llvm-
 TEST64_MESA ?= auto
 TEST64_MESA_X86 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_X86_DIR)/osmesa-test),yes)))
 TEST64_MESA_A64 = $(if $(filter yes,$(TEST64_MESA)),yes,$(if $(filter auto,$(TEST64_MESA)),$(if $(wildcard $(MESA_A64_DIR)/osmesa-test),yes)))
-TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_A64),aarch64-mesa-test)
+# llvmpipe64-test with them where Mesa has LLVM (MESA_LLVM, the default).
+TEST64_MESA_LLVM = $(if $(TEST64_MESA_X86),$(filter yes,$(MESA_LLVM)))
+TEST64_MESA_PARTS = $(if $(TEST64_MESA_X86),mesa64-test) $(if $(TEST64_MESA_LLVM),llvmpipe64-test) $(if $(TEST64_MESA_A64),aarch64-mesa-test)
 # RISC-V's kernel and disk (rv-tests-1, K169): built here, once, for
 # riscv64-test, riscv64-disk-test, riscv64-pci-test and riscv64-net-test.
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_A64),mesa-aarch64)
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 $(if $(TEST64_A64_LLVM),llvm-aarch64) pdpmake64 pdpmake-aarch64 kernel-riscv64 riscv64-disk $(if $(TEST64_MESA_X86),mesa64) $(if $(TEST64_MESA_LLVM),llvmjit64) $(if $(TEST64_MESA_A64),mesa-aarch64)
 
 test64-shared: $(TEST64_SHARED)
 

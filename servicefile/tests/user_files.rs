@@ -110,7 +110,9 @@ fn what_must_not_swap_says_so() {
 fn who_may_make_code_says_so() {
     let mut jit: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_jit(text)).map(|(name, _)| *name).collect();
     jit.sort_unstable();
-    assert_eq!(jit, ["jitcheck"], "the manifests that say `uses jit`");
+    // glspin, llvmjit and vkspin (k230-llvmpipe-1): llvmpipe, LLVM's JIT
+    // and lavapipe.
+    assert_eq!(jit, ["glspin", "jitcheck", "llvmjit", "vkspin"], "the manifests that say `uses jit`");
     for (name, text) in services::FILES {
         let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
         assert!(service.grants.iter().all(|grant| grant.handle != servicefile::JIT_NAME), "{name}.service is granted jit");

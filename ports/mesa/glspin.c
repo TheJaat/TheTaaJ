@@ -1,14 +1,17 @@
 /* glspin.c - a turning, lit cube drawn by Mesa in a TheTaaJ window
  * (ports/mesa, K230, mesa-3): the first OpenGL program on the screen.
  *
- *   glspin [--still] [--frames N] [--size WxH]
- *   glspin --headless [--frames N] [FILE.ppm]
+ *   glspin [--still] [--frames N] [--size WxH] [--driver NAME]
+ *   glspin --headless [--frames N] [--driver NAME] [FILE.ppm]
  *
  * In a window (glwindow.c: OSMesa drawing into the window's pixels) of
  * 640x480 unless --size says, until its close box, Alt+F4, q or Esc. It
  * is Mesa's whole path each frame: the compatibility profile's vertex
  * arrays and fixed-function lighting (Mesa makes the shaders, GLSL's
- * compiler and NIR), the depth test, softpipe's rasteriser.
+ * compiler and NIR), the depth test, the driver's rasteriser: llvmpipe
+ * (k230-llvmpipe-1: its shaders compiled to machine code by LLVM while
+ * it runs - on TheTaaJ only with the jit handle, which glspin's manifest
+ * asks for) where it is built, else softpipe (which interprets them).
  *
  *   --still     the first frame only, until g is pressed (then it
  *               turns): what boot tests take a picture of
@@ -18,6 +21,11 @@
  *               and, with FILE, written as a PPM; with --frames, N more
  *               drawn and timed. On Linux (make mesa-host) this gives
  *               the hash TheTaaJ's first frame must have.
+ *   --driver NAME  Mesa's driver, softpipe or llvmpipe (GALLIUM_DRIVER,
+ *               set before the context is made): mesa-test.sh draws
+ *               softpipe's frame, the host's to the bit, and
+ *               llvmpipe-test.sh times the two in one boot. It says
+ *               "renderer: ..." either way.
  *
  * The first frame is made to be the same on every machine to the bit:
  * its cube's turn is a fixed matrix written out below, not sinf and
@@ -234,6 +242,7 @@ static int headless(const char *file, long frames)
     OSMesaPixelStore(OSMESA_Y_UP, 0);
     glViewport(0, 0, WIDTH, HEIGHT);
     setup();
+    say("renderer: %s", (const char *)glGetString(GL_RENDERER));
     project(WIDTH, HEIGHT);
     long long made = now_us();
     draw(0);
@@ -285,6 +294,7 @@ static int windowed(uint32_t width, uint32_t height, int still, long frames)
         return 1;
     }
     setup();
+    say("renderer: %s", (const char *)glGetString(GL_RENDERER));
     project(width, height);
     long long made = now_us();
     draw(0);
@@ -371,7 +381,7 @@ int main(int argc, char **argv)
     int still = 0, bad = 0;
     long frames = 0;
     unsigned width = WIDTH, height = HEIGHT;
-    const char *file = NULL;
+    const char *file = NULL, *driver = NULL;
     int window = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--still") == 0)
@@ -382,6 +392,8 @@ int main(int argc, char **argv)
             frames = strtol(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc && sscanf(argv[i + 1], "%ux%u", &width, &height) == 2)
             i++;
+        else if (strcmp(argv[i], "--driver") == 0 && i + 1 < argc)
+            driver = argv[++i];
         else if (argv[i][0] != '-' && file == NULL)
             file = argv[i];
         else {
@@ -390,10 +402,14 @@ int main(int argc, char **argv)
         }
     }
     if (bad || frames < 0 || width == 0 || height == 0) {
-        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH]\n"
-                        "       glspin --headless [--frames N] [FILE.ppm]\n");
+        fprintf(stderr, "usage: glspin [--still] [--frames N] [--size WxH] [--driver NAME]\n"
+                        "       glspin --headless [--frames N] [--driver NAME] [FILE.ppm]\n");
         return 2;
     }
+    /* Read by Mesa when the context's screen is made (inline_sw_helper.h):
+     * the one driver asked for, and no other if it cannot start. */
+    if (driver != NULL && setenv("GALLIUM_DRIVER", driver, 1) != 0)
+        return fail("setenv GALLIUM_DRIVER");
     if (!window)
         return headless(file, frames);
 #ifdef __TAAJ__
