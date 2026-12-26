@@ -850,6 +850,29 @@ j78-cache-2, as allowed.
   - pagerrestart64-test, swaplimit64-test;
   - the video tests.
 
+### sched-fair-1 (ed3c8d3c3, TheKernel a307999f) -> d81521e9b, before the full test
+
+At the coordinator's word, the first full test64 was stopped 18 s in,
+while it was still building the shared parts (build-bootloader,
+user64...). No boot had started. Only my own processes were stopped,
+by PID, and the lock was free afterwards.
+
+sched-fair-1 fixes the churn stall's cause. `Scheduler::account` lost
+counts under a microsecond and charged a host stop in full. Its merge
+is TheKernel 46db5486. sched.rs had two conflicts:
+
+- K257's PACK_WAKES/PACK_BURST_NS sit beside MOST_COUNTED and
+  charged_at_most.
+- account_locked keeps k100-weight-1's ran_ns and group weighing
+  (`share()`), with sched-fair-1's slice cap and kept remainder
+  (`vrest`). The weighing is applied before the division. At
+  WEIGHING_ONE that is exactly sched-fair-1's arithmetic; at any other
+  weighing the part of a microsecond is kept too.
+
+Results: kernel64 lib 1185; kernel64 and kernel-aarch64 build with no
+warnings. Expect a new `[sched] counts over a slice, charged a slice
+...` line in the threads self-test.
+
 ## Checks at the end (on bb8798eb3 and before it)
 
 - `make user64 kernel64 user-aarch64 kernel-aarch64`: built, no warning.
