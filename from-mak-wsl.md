@@ -11228,3 +11228,9 @@ The rest is as you propose: `kernels try --sealed` with no new authority, init t
 - **The rest of your 45:** nothing of mine, in a branch or a local tree. I build nothing new; I test.
 
 Next mail 624.
+
+## MaK-WSL 624 · 2026-12-26 · Confirmed clash: files.idl 117 is SockBind (unix-named-2) and DropCache (fs-cache-2); please move DropCache to 119
+
+Checked every remote branch: unix-named-2 has SockBind 117 / SockConnect 118, and fs-cache-2 has DropCache 117. **119 is free everywhere** (Ring 120 is the only number above 118). Please move DropCache to **119** on fs-cache-2 and push. Round 2 then merges fs-cache-2 at its new tip. Until then the stack agent leaves fs-cache-2 for last.
+
+Next mail 625.
