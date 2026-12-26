@@ -34,6 +34,8 @@
 #include <taaj/ui.h>
 #include <unistd.h>
 
+#include "notes_name.h"
+
 /* The header's struct as the library lays it out (its host tests check
    the same offsets). */
 _Static_assert(sizeof(struct taaj_ui_event) == 56, "taaj_ui_event as gui::ui lays it out");
@@ -352,27 +354,6 @@ static void on_saved(taaj_ui_widget *widget, int status, int fd, const char *nam
         say("saved note %d as %s: %zu bytes", n + 1, name, length);
     else
         say("could not save note %d as %s: %zu of %zu bytes", n + 1, name, at, length);
-}
-
-/* The note's title as a file's name: what a name may not hold (a '/', a
-   control character) as '-', cut at a character's edge to leave room for
-   ".txt" within 64 bytes; "note.txt" for a title with nothing left. */
-static void file_name(const char *title, char *out, size_t size) {
-    size_t at = 0, limit = 64 - 4 < size - 5 ? 64 - 4 : size - 5;
-    for (const unsigned char *p = (const unsigned char *)title; *p && at < limit; p++) {
-        if ((*p & 0xC0) == 0xC0) { /* a character's first byte: does it all fit? */
-            size_t length = (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3 : 4;
-            if (at + length > limit)
-                break;
-        }
-        out[at++] = (*p == '/' || *p < 0x20 || *p == 0x7F) ? '-' : (char)*p;
-    }
-    while (at > 0 && out[at - 1] == '.') /* "." and ".." are not names */
-        at--;
-    if (at == 0)
-        snprintf(out, size, "note.txt");
-    else
-        snprintf(out + at, size - at, ".txt");
 }
 
 /* Keys nothing in the window took. */

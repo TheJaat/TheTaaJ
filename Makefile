@@ -3294,6 +3294,9 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/ctype.o $(LIBC_DIR)/target/host/stdlib.o \
 	    $(LIBC_DIR)/target/host/stdlib_test.o -o $(LIBC_DIR)/target/host/stdlib-test
 	$(LIBC_DIR)/target/host/stdlib-test
+	@# notes' suggested file names, each one the chooser takes (k275-chooser-1).
+	clang $(HOST_CFLAGS) $(TAAJUI_DIR)/c/notes_name_test.c -o $(LIBC_DIR)/target/host/notes-name-test
+	$(LIBC_DIR)/target/host/notes-name-test
 	@# J40: the wide printf family against the host's, in its UTF-8 locale.
 	clang $(HOST_CFLAGS) -D_POSIX_C_SOURCE=200809L $(WIDE_RENAMED) -c $(LIBC_DIR)/c/wide.c -o $(LIBC_DIR)/target/host/wide.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/wide_test.c -o $(LIBC_DIR)/target/host/wide_test.o
