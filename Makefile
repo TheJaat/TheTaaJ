@@ -540,6 +540,10 @@ C_PROGRAMS  += mmappaged
 # manifest, and jitdeny - the same program with no manifest - for
 # jit64-test and aarch64-jit-test.
 C_PROGRAMS  += jitcheck jitdeny
+# build-code (k261-macros-2): codeload, given it by its manifest, starts
+# codecheck (linked with libc.so), which loads an unsigned library - for
+# imaged64-test and aarch64-imaged-test.
+C_PROGRAMS  += codeload
 # termios (J85): ctty finds the terminal as its shell left it, makes it
 # raw, and reads three keys - Ctrl+C among them, a key there and not a
 # signal - once it says it is raw (see:), and puts the mode back.
@@ -884,7 +888,7 @@ EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: argumen
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\]- running  forever sleep > flog;^\[3\]\+ running  forever yield;^\[3\] killed  forever yield;^\[2\] killed  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^\[[0-9]+\] forever sleep\s*$$;^\[[0-9]+\]\+ running  forever sleep\s*$$;\[shell\] fg: job [0-9]+ in the foreground;\[shell\] ctrl\+z: SIGTSTP to 1 program;\[shell\] job [0-9]+ stopped by SIGTSTP;^\[[0-9]+\]\+ stopped  forever sleep\s*$$;\[shell\] bg: job [0-9]+ continued \(SIGCONT\);^\[[0-9]+\]\+ forever sleep &;\[shell\] fg: job [0-9]+ over, no job in the foreground;^fg: no current job;^bg: no current job;^kill: no such job;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^\[[0-9]+\]\+ stopped  cat > ttinf\s*$$;\[shell\] job [0-9]+: asks for the keyboard in the background - stopped \(SIGTTIN, K45\);^\[[0-9]+\]\+ stopped \(wants input\)  cat > ttinf\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
 # EXPECT_NAMES: the names the shell may ask for, in shell.service's order
 # (gpu3d, after files.slots: k229-virgl-1's, added here by k229-blend-1).
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged jit files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged jit carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -8842,14 +8846,17 @@ IMAGED_A64_LOG = $(BUILD_DIR)/aarch64/imaged.log
 # a program linked with it has of its own) - and the C programs in
 # LIBC_SO_PROGRAMS linked with it, in build/c/dynamic. imaged links them
 # with /system/lib/libc.so ahead of time. tools/build-libc-so.sh says how.
-LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice dynbig
+# codecheck (k261-macros-2) loads libunsigned.so, in no package, by its
+# path with build-code; codecarry (k261-cargo-1) carries build-code, as
+# cargo does, and hands it to the signed /bin/rustc alone.
+LIBC_SO_PROGRAMS = chello clib dyntls dlopentest dynwait dynnice dynbig codecheck codecarry
 # Test libraries for them (shlib-3): libc/programs/libNAME.c; those only
 # dlopentest loads later (shlib-8), never linked with a program. libbig
 # (6 MiB of constants) is dynbig's, for dynpaged-test (j29-paged-2);
 # liblatetlsuse uses the program's and liblatetls's thread-locals
-# (k261-macros-1).
-export LIBC_SO_LIBRARIES = tls latedep late latetls big latetlsuse
-export LIBC_SO_LATE = latedep late latetls latetlsuse
+# (k261-macros-1); libunsigned is in no package (k261-macros-2).
+export LIBC_SO_LIBRARIES = tls latedep late latetls big latetlsuse unsigned
+export LIBC_SO_LATE = latedep late latetls latetlsuse unsigned
 libc-shared64: libc64
 ifeq ($(HAVE_CC),yes)
 	@LLVM_OBJCOPY=$(LLVM_OBJCOPY) LLVM_AR=$(LLVM_AR) tools/build-libc-so.sh x86_64 $(C_BIN) "$(TAAJ_CFLAGS)" "$(LIBC_C_X86)" "$(LIBC_SO_PROGRAMS)" $(LIBC_RUST_PRIVATE)
@@ -10608,6 +10615,70 @@ rustc64-test: iso64 cprogs64 tfstool-rs rustc64
 	$(call sign-disk-for,$(RUSTC64_LOG).disk,rustc=$(RUSTC_TAAJ))
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
 	@echo "rustc64-test passed"
+
+# Rust proc-macros on TheTaaJ (k261-macros-2, K261): rustc as a dynamic
+# program (tools/build-rustc-dynamic.sh: `make rustc-dynamic64`, about
+# an hour, 5.4 GB of host-tools/rustc-1.100.0/build-dyn), and the test:
+# rustc compiles a derive into an unsigned proc-macro and loads it into
+# itself through build-code (its manifest's), the program using it runs;
+# without build-code, refused (scripts/procmacro-test.sh). lld for
+# TheTaaJ from `make llvm64`, or PROCMACRO_LLD from another tree. A
+# proc-macro has std inside it (rustc links its std statically unless
+# -C prefer-dynamic), so needs libc.so and libunwind.so only. A 576 MiB
+# disk: rustc 161 MiB, std 114 (rlibs and their metadata), lld 51.
+RUSTC_DYN_DIR  = host-tools/rustc-1.100.0/build-dyn
+RUSTC_DYN      = $(RUSTC_DYN_DIR)/x86_64-unknown-taaj/stage2/bin/rustc
+# std for it: what x.py's stamp lists (the sysroot's directory holds
+# the compiler's own crates too).
+RUSTC_DYN_STAMP = $(RUSTC_DYN_DIR)/x86_64-unknown-linux-gnu/stage1-std/x86_64-unknown-taaj/dist/.libstd-stamp
+RUSTC_DYN_STD  = $(BUILD_DIR)/procmacro/std
+PROCMACRO_LLD ?= $(LLVM_X86_DIR)/bin/lld
+PROCMACRO64_LOG = $(BUILD_DIR)/procmacro64.log
+PROCMACRO_LIB  = $(BUILD_DIR)/procmacro/lib
+.PHONY: rustc-dynamic64
+rustc-dynamic64: libc-shared64 cxx-package64
+	@sh tools/build-rustc.sh
+	@tools/build-rustc-dynamic.sh
+# What both proc-macro boots put on their disks: std's files, and what
+# programs and libraries are linked with.
+.PHONY: procmacro-files
+procmacro-files: iso64 cprogs64 libc-shared64 tfstool-rs cxx-package64
+	@[ -x $(RUSTC_DYN) ] || { echo "FAIL: no $(RUSTC_DYN) (make rustc-dynamic64)" >&2; exit 1; }
+	@rm -rf $(RUSTC_DYN_STD) && mkdir -p $(PROCMACRO_LIB) $(RUSTC_DYN_STD)
+	@tr '\0' '\n' < $(RUSTC_DYN_STAMP) | sed 's/^[a-z]//' | xargs cp -f -t $(RUSTC_DYN_STD)
+	@cp -f $(C_BIN)/libc.a user/cxx.ld $(C_BIN)/libc.so $(C_BIN)/libc_nonshared.a $(C_BIN)/pic/library_note.o $(CXX_X86_DIR)/shared/libunwind.so $(PROCMACRO_LIB)/
+	@$(LLVM_AR) rcs $(PROCMACRO_LIB)/libunwind.a.new $(CXX_X86_DIR)/obj/unwind/*.o && mv -f $(PROCMACRO_LIB)/libunwind.a.new $(PROCMACRO_LIB)/libunwind.a
+	@for l in m rt pthread util dl; do [ -f $(PROCMACRO_LIB)/lib$$l.a ] || $(LLVM_AR) rc $(PROCMACRO_LIB)/lib$$l.a; done
+procmacro64-test: TEST_LIBC_PACKAGE = yes
+procmacro64-test: procmacro-files
+	$(call make-test-disk,$(PROCMACRO64_LOG).disk,147456)
+	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(PROCMACRO64_LOG).disk,$(LIBCXX_PKG_X86),libc++)
+	$(call sign-disk-for,$(PROCMACRO64_LOG).disk,rustc=$(RUSTC_DYN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(PROCMACRO64_LOG).disk $(PROCMACRO64_LOG) \
+	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
+	@echo "procmacro64-test passed"
+
+# cargo with proc-macros (k261-cargo-1, the user's choice: cargo carries
+# build-code and hands it to the rustc it starts alone): procmacro64-test's
+# disk and steps, and cargo (make cargo64; signed, run by name, its
+# manifest says `carries build-code`) building a derive crate - whose
+# build script's own rustc is refused the macro - and serde with its
+# derive from a local mirror (tools/cargo-mirror.py of the release's
+# vendored crates); then cargo with nothing to carry, refused. 768 MiB:
+# cargo, the mirror and two projects' target/ more.
+CARGO_PROCMACRO64_LOG = $(BUILD_DIR)/cargo-procmacro64.log
+.PHONY: cargo-procmacro64-test
+cargo-procmacro64-test: TEST_LIBC_PACKAGE = yes
+cargo-procmacro64-test: procmacro-files cargo64
+	$(call make-test-disk,$(CARGO_PROCMACRO64_LOG).disk,196608)
+	$(call put-store-package,$(CARGO_PROCMACRO64_LOG).disk,$(LIBUNWIND_PKG_X86),libunwind)
+	$(call put-store-package,$(CARGO_PROCMACRO64_LOG).disk,$(LIBCXX_PKG_X86),libc++)
+	$(call sign-disk-for,$(CARGO_PROCMACRO64_LOG).disk,rustc=$(RUSTC_DYN) cargo=$(CARGO_DIR)/cargo)
+	@TFSTOOL=$(TFSTOOL_RS) CARGO=$(CARGO_DIR)/cargo MIRROR_FROM=$(abspath $(CARGO_MIRROR_VENDOR)) \
+	    $(KERNEL64_DIR)/scripts/procmacro-test.sh $(ISO64_IMG) $(CARGO_PROCMACRO64_LOG).disk $(CARGO_PROCMACRO64_LOG) \
+	    $(RUSTC_DYN) $(RUSTC_DYN_STD) $(PROCMACRO_LLD) $(PROCMACRO_LIB)
+	@echo "cargo-procmacro64-test passed"
 
 # Every layer: host unit tests, a normal boot (BIOS and UEFI) with its
 # self-tests, the fault boots, and the AArch64 kernel.

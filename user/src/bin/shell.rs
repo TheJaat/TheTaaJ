@@ -131,6 +131,15 @@ taaj::program!(main);
 #[allow(dead_code)]
 mod sh;
 
+// What libc's posix_spawn decides before a start (K216): whether a
+// program is linked against shared libraries, and what imaged's answer
+// means. The same code, so that a program typed by name and one started
+// by another program are started alike (k261-macros-2: a dynamic rustc,
+// run by name, gets its manifest's names - build-code among them).
+#[path = "../../../libc/src/imaged.rs"]
+#[allow(dead_code)]
+mod imaged_decide;
+
 const LINE_MAX: usize = input::discipline::LINE_MAX;
 /// The most the terminal sends at once: a whole line and its "\n".
 const PIECE_MAX: usize = input::discipline::PIECE_MAX;
@@ -183,6 +192,22 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
         with_swap(&mut names);
     }
     names
+}
+
+/// Whether the program read into `image` is linked against shared
+/// libraries (libc's `imaged::dynamic`, as posix_spawn decides it): only
+/// such a rustc is given build-code (k261-cargo-2, second review). Not
+/// readable: no.
+fn image_dynamic(image: Handle) -> bool {
+    let (Ok(size), Ok(address)) = (taaj::memory_size(image), taaj::memory_map(image, false)) else {
+        return false;
+    };
+    // SAFETY: a read-only mapping of the object's `size` bytes, unmapped
+    // below after its only use.
+    let bytes = unsafe { core::slice::from_raw_parts(address, size as usize) };
+    let dynamic = imaged_decide::dynamic(bytes) == Some(true);
+    let _ = taaj::memory_unmap(address);
+    dynamic
 }
 
 /// "swap" added to `names`, if they are not empty and it is not there
@@ -3112,6 +3137,86 @@ impl Shell {
         }
     }
 
+    /// What init is handed for the program in `image` (its sealed file):
+    /// the file itself, or - for a program linked against shared
+    /// libraries - the image imaged prepares, the file then let go of
+    /// (k261-macros-2; libc's spawn.rs `prepared` does the same for
+    /// posix_spawn, through the same decision). Refused by imaged: why
+    /// (the file let go of).
+    fn prepared(&self, name: &str, image: Handle) -> Result<Handle, String> {
+        use imaged_decide::{decide, Answer, Ask, Start, PATIENCE_TICKS, REASON_MAX};
+        let (Ok(size), Ok(address)) = (taaj::memory_size(image), taaj::memory_map(image, false)) else {
+            return Ok(image);
+        };
+        // SAFETY: a read-only mapping of the object's `size` bytes,
+        // unmapped below after its last use.
+        let bytes = unsafe { core::slice::from_raw_parts(address, size as usize) };
+        struct Imaged<'a> {
+            file: Handle,
+            services: &'a Services,
+        }
+        impl Ask for Imaged<'_> {
+            type Handle = Handle;
+            fn ask<'b>(&mut self, request: &[u8], reason: &'b mut [u8; REASON_MAX]) -> Answer<'b, Handle> {
+                use taaj::rights::{READ, TRANSFER};
+                let Ok(service) = self.services.lookup("imaged") else { return Answer::None };
+                let (Ok(file), Ok((ours, theirs))) = (taaj::duplicate(self.file, READ | TRANSFER), taaj::channel_create()) else {
+                    let _ = taaj::close(service);
+                    return Answer::None;
+                };
+                let sent = taaj::send(service, request, &[file, theirs]);
+                let _ = taaj::close(service);
+                if sent.is_err() {
+                    close_all([file, theirs, ours]);
+                    return Answer::None;
+                }
+                let mut message = [0u8; 4 + REASON_MAX];
+                let mut handles = [0 as Handle; 1];
+                let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
+                    Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                    _ => Err(Error::TimedOut),
+                };
+                let _ = taaj::close(ours);
+                let (n, count) = match got {
+                    Ok(got) => got,
+                    Err(Error::PeerClosed) => return Answer::Gone,
+                    Err(_) => return Answer::None,
+                };
+                let image = (count > 0).then_some(handles[0]);
+                match imaged_decide::prepared(&message[..n]) {
+                    Some((status, text)) => {
+                        reason[..text.len()].copy_from_slice(text.as_bytes());
+                        Answer::Given { status, reason: core::str::from_utf8(&reason[..text.len()]).unwrap_or(""), image }
+                    }
+                    None => {
+                        close_all(image);
+                        Answer::None
+                    }
+                }
+            }
+            fn close(&mut self, handle: Handle) {
+                let _ = taaj::close(handle);
+            }
+        }
+        // As posix_spawn names it: the file service's name, no leading
+        // "/" (imaged writes one before it in its log).
+        let path = self.program_path(name);
+        let mut reason = [0u8; REASON_MAX];
+        let start = decide(&mut Imaged { file: image, services: &self.services }, bytes, &path, &mut reason);
+        let _ = taaj::memory_unmap(address);
+        match start {
+            Start::File => Ok(image),
+            Start::Image(prepared) => {
+                let _ = taaj::close(image);
+                Ok(prepared)
+            }
+            Start::Refused(why) => {
+                let _ = taaj::close(image);
+                Err(alloc::format!("imaged refused it: {why}"))
+            }
+        }
+    }
+
     /// The manifest's names for the program `name`, read into `image`
     /// (sealed by `program_image`), only if it is signed (K106,
     /// `taaj::signed`): an unsigned one gets none, said in the log and on
@@ -3168,7 +3273,8 @@ impl Shell {
                 taaj::signed::Developer::NotHome => {}
                 // A user's own program's heap may be swapped too: its
                 // pages count against it (swap-default-1).
-                taaj::signed::Developer::Signed(mut uses) => {
+                taaj::signed::Developer::Signed(uses) => {
+                    let mut uses = servicefile::code_checked(uses, true, image_dynamic(image));
                     with_swap(&mut uses);
                     return (uses, false);
                 }
@@ -3180,7 +3286,12 @@ impl Shell {
             }
         }
         match trust.check(&path, image, size) {
-            taaj::signed::Answer::Signed | taaj::signed::Answer::NotChecked => (manifest(name), manifest_fullscreen(name)),
+            // build-code (k261-cargo-2, second review): only to a program
+            // a trusted key signed - never on a disk with no key - and,
+            // to use, only to a dynamic one (servicefile::code_checked).
+            // Full screen (k125-lock-1) as its manifest says, either way.
+            taaj::signed::Answer::Signed => (servicefile::code_checked(manifest(name), true, image_dynamic(image)), manifest_fullscreen(name)),
+            taaj::signed::Answer::NotChecked => (servicefile::code_checked(manifest(name), false, false), manifest_fullscreen(name)),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
@@ -3591,6 +3702,21 @@ impl Shell {
         } else {
             names
         };
+        // build-code is never a name (k261-cargo-2, the second review's
+        // design). A program whose manifest says `uses build-code` - rustc,
+        // signed and dynamic (servicefile::code_checked) - is asked of init
+        // on `carried.build-code`'s channel with CARRY_CODE, its file sent
+        // rather than an image: init checks that file itself, and hands
+        // build-code as a startup handle if it may.
+        let code = (servicefile::BUILD_CODE_NAME, servicefile::BUILD_CODE_NAME);
+        let carry = grant == Grant::Usual && names.contains(&code);
+        let without_code: Vec<(&str, &str)>;
+        let names = if names.iter().any(|&(given, _)| given == code.0) {
+            without_code = names.iter().copied().filter(|&(given, _)| given != code.0).collect();
+            &without_code[..]
+        } else {
+            names
+        };
         // In a user's session (K108, users-3) a program is given what it
         // asks for that the session has: its manifest's "proc" or "mnt",
         // which a user is not given, are left out - the program then has
@@ -3598,6 +3724,11 @@ impl Shell {
         // start refused (users64-test's fourth run: every ls and cat).
         let session_names: Vec<(&str, &str)>;
         let has = self.session_has();
+        // build-code asked for only by a shell that holds carried.build-code
+        // - this one, or a session given it (USER_NAMES); a remote
+        // session (logind's REMOTE_NAMES) is not: rustc then starts as any
+        // dynamic program, without build-code, instead of not at all.
+        let carry = carry && has.as_ref().is_none_or(|has| has.iter().any(|name| name == imaged_decide::CARRIED_CODE));
         let names = match &*has {
             Some(has) => {
                 session_names = names.iter().copied().filter(|&(_, old)| has.iter().any(|name| name == old)).collect();
@@ -3692,6 +3823,21 @@ impl Shell {
         if errors_elsewhere && stderr.is_some() {
             flags |= abi::startup::ERROR_ELSEWHERE as u16;
         }
+        if carry {
+            flags |= abi::init::CARRY_CODE;
+        }
+        // A program linked against shared libraries is started from the
+        // image imaged prepares, as posix_spawn starts one
+        // (k261-macros-2); a static one asks nothing.
+        let image = match image.map(|image| if carry { Ok(image) } else { self.prepared(name, image) }) {
+            Some(Err(why)) => {
+                close_all([stdout, services, stdin, stderr].into_iter().flatten());
+                tell!(self, "run: {name}: {why}\n");
+                return None;
+            }
+            Some(Ok(image)) => Some(image),
+            None => None,
+        };
         // In the order of the flags' bits, which is the order init
         // expects the handles in.
         let offered = [
@@ -3771,21 +3917,72 @@ impl Shell {
             tell!(self, "run: {name}: the arguments and the environment are too long\n");
             return None;
         };
-        let sent = match self.init {
-            Some(init) => taaj::send(init, &message[..length], handles),
-            None => Err(Error::InvalidArgument),
+        // build-code asked for: on carried.build-code's channel, looked
+        // up for this start (the shell holds the name; a user's session
+        // too, USER_NAMES). Not there: not started.
+        let carried = match carry {
+            true => match self.services.lookup(imaged_decide::CARRIED_CODE) {
+                Ok(channel) => Some(channel),
+                Err(error) => {
+                    close_all(handles.iter().copied().chain([answer]));
+                    tell!(self, "run: {name}: build-code cannot be asked for: {}\n", error.describe());
+                    return None;
+                }
+            },
+            false => None,
         };
-        if sent.is_err() {
-            close_all(handles.iter().copied().chain([answer])); // not sent: still ours
-            self.tell(b"cannot reach init: cannot run programs\n");
-            return None;
-        }
+        // Busy (abi::init::BUSY, k261-cargo-2's third review): init could
+        // not check one more start for build-code now, and handed the
+        // handles back but the answer's channel - asked again a little
+        // later with them, as libc's posix_spawn does, then not started.
+        let mut handles = handles.to_vec();
+        let mut answer = answer;
+        let mut busy = 0;
         let mut reply = [0u8; 64];
-        let mut handle = [0u64; 1];
-        // An init that ends with the request in hand closes its end: an
-        // error here, not a wait for ever.
-        let answered = taaj::receive(answer, &mut reply, &mut handle);
-        let _ = taaj::close(answer);
+        let mut handle = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let answered = loop {
+            let sent = match carried.or(self.init) {
+                Some(init) => taaj::send(init, &message[..length], &handles),
+                None => Err(Error::InvalidArgument),
+            };
+            if sent.is_err() {
+                close_all(handles.iter().copied().chain([answer]).chain(carried)); // not sent: still ours
+                self.tell(b"cannot reach init: cannot run programs\n");
+                return None;
+            }
+            // An init that ends with the request in hand closes its end:
+            // an error here, not a wait for ever.
+            let answered = taaj::receive(answer, &mut reply, &mut handle);
+            let _ = taaj::close(answer);
+            match answered {
+                Ok((n, count)) if carried.is_some() && &reply[..n] == abi::init::BUSY && count + 1 == handles.len() => {
+                    busy += 1;
+                    // As libc's posix_spawn: again after a drawn wait, some
+                    // 2 to 3 s in all - then nothing started, and said.
+                    match imaged_decide::after_busy(busy, taaj::monotonic_ns() ^ taaj::process_id()) {
+                        imaged_decide::AfterBusy::Again(ticks) => taaj::sleep(ticks),
+                        imaged_decide::AfterBusy::Without(_) => {
+                            close_all(handle[..count].iter().copied().chain(carried));
+                            tell!(self, "run: {name}: init is checking as many rustc starts for build-code as it can; try again\n");
+                            return None;
+                        }
+                    }
+                    let Ok((ours, theirs)) = taaj::channel_create() else {
+                        close_all(handle[..count].iter().copied().chain(carried));
+                        self.tell(b"cannot reach init: cannot run programs\n");
+                        return None;
+                    };
+                    answer = ours;
+                    handles.clear();
+                    handles.extend_from_slice(&handle[..count]);
+                    handles.push(theirs);
+                }
+                answered => break answered,
+            }
+        };
+        if let Some(channel) = carried {
+            let _ = taaj::close(channel);
+        }
         match answered {
             Ok((2, 1)) if &reply[..2] == b"ok" => {
                 // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
@@ -3794,7 +3991,8 @@ impl Shell {
                 let _ = taaj::process_notify(handle[0], abi::signal::SIGCHLD);
                 Some(handle[0])
             }
-            Ok((n, _)) => {
+            Ok((n, count)) => {
+                close_all(handle[..count].iter().copied());
                 self.tell(&reply[..n]);
                 self.tell(b"\n");
                 None

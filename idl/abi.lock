@@ -946,3 +946,10 @@ keyring 13 Answer reply status:u8 data:bytes
 files 3 SockBind 117 name:text16 number:u64 data:bytes &answer &port
 files 3 SockConnect 118 name:text16 number:u64 data:bytes &answer &connection
 window 1 CheckLocked reply kind:u8
+imaged 4 Version 0 version:u16 &answer
+imaged 4 Prepare 1 version:u16 flags:u16 length:u16 path:text &file &answer
+imaged 4 Prepared reply status:u32 reason:text &image
+imaged 4 Load 2 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images
+imaged 4 Image 3 index:u8 global:u8 &image
+imaged 4 Reserve 4 low:i64 high:i64
+imaged 4 LoadFile 5 version:u16 flags:u16 count:u8 length:u16 name:text &answer &images &library

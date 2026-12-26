@@ -1336,7 +1336,13 @@ impl Shell {
 /// from the PC does not change how it behaves for whoever is at it (U3).
 // "jit" (jit-1): a user's programs whose manifest says `uses jit` may
 // make code at run time, as the machine's shell's may.
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit"];
+// "carried.build-code" (k261-cargo-2): init's channel to ask on for
+// build-code - a user's rustc, whose manifest says `uses build-code`, is
+// started there by the session's shell, as the machine shell's is, and a
+// user's cargo, whose manifest says `carries build-code`, is given it as
+// itself. build-code itself is no namespace's (the second review's
+// design): init hands it to the signed, dynamic /bin/rustc alone.
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));

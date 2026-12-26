@@ -114,6 +114,14 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
+// libc's decisions for a start (K216, k261-cargo-2): whether a program
+// is linked against shared libraries, what imaged's answer to a Prepare
+// means, and init's four checks before it hands build-code - the same
+// code, tested on the host (`make libc-test`).
+#[path = "../../../libc/src/imaged.rs"]
+#[allow(dead_code)]
+mod imaged_decide;
+
 /// What the shell may ask init to run: programs, not services - and
 /// the terminal and the shell, for another terminal (K?-more-terminals,
 /// the shell's `terminal`). Those are services when init starts them,
@@ -440,8 +448,9 @@ const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
 /// init.power, the GPU's driver (desktop-8), the screens a display
 /// driver makes (K217), usbstorage's names (K78), power.watch (K159),
 /// pkgboot's channel while it runs (J102), /etc/init/enabled's reader
-/// while it reads (sshd-boot-1), and power's profile (K246).
-const WATCHED_OWN: usize = 11;
+/// while it reads (sshd-boot-1), power's profile (K246), and the
+/// requests on `carried.build-code`'s channel (k261-cargo-2).
+const WATCHED_OWN: usize = 12;
 /// Each service's at most: its process, its watchdog's answers, its hold.
 const WATCHED_PER_SERVICE: usize = 3;
 // Every service init can start has a file (SERVICE_FILES): checked when
@@ -2466,6 +2475,12 @@ fn main() -> i64 {
     let has_terminal = framebuffer.is_some() && !serial_terminal;
     let screen = if has_terminal { term_text_tx } else { display_tx };
     let Ok((requests, shell_requests)) = keeper.pair("requests") else { return 2 };
+    // Starts that may be handed build-code (k261-cargo-2, the second
+    // review's design): "carry.requests", which the registry serves as
+    // `build-code.carry` - what `carried.build-code` means - so a request
+    // on it comes from a holder of that name. Its own channel, beside
+    // "init"'s: who sent a message is known by where it came.
+    let Ok((carry_requests, carry_requests_out)) = keeper.pair("carry.requests") else { return 2 };
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
@@ -2502,6 +2517,12 @@ fn main() -> i64 {
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
     // Prepared images (K216): imaged's requests, from libc's posix_spawn.
     let Ok((imaged_in, imaged_out)) = keeper.pair("imaged.in") else { return 2 };
+    // And imaged's second (k261-macros-2): "build-code", unsigned
+    // libraries (Rust proc-macros) loaded into a program. Its sending end
+    // is init's alone, never the registry's (k261-cargo-2's second
+    // review): handed as a startup handle to the signed, dynamic
+    // /bin/rustc only (`carried_code`).
+    let Ok((build_code_in, build_code_out)) = keeper.pair("build-code.in") else { return 2 };
     // The keyring's two (K182): keys made and used, and the ring
     // unlocked, locked and its kept keys listed and forgotten too.
     let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
@@ -2737,7 +2758,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 217] = [
+    let named: [(&str, Handle); 220] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -2750,6 +2771,7 @@ fn main() -> i64 {
         ("screen", screen),
         // Requests to init, and about its services (K144).
         ("shell.requests", shell_requests),
+        ("carry.requests", carry_requests_out),
         ("services.out", services_out),
         ("off.out", off_out),
         ("watch.out", watch_out),
@@ -2769,6 +2791,8 @@ fn main() -> i64 {
         // Prepared images, asked of imaged (K216).
         ("imaged.in", imaged_in),
         ("imaged.out", imaged_out),
+        ("build-code.in", build_code_in),
+        ("build-code.out", build_code_out),
         // The keyring (K182).
         ("keyring.in", keyring_in),
         ("keyring.out", keyring_out),
@@ -3824,6 +3848,10 @@ fn main() -> i64 {
     let file_service = services.iter().any(|s| s.name == "fs" && !s.absent);
     let mut kept_read = if when_asked && file_service { read_enabled(files_out) } else { None };
 
+    // What a start asking for build-code needs (k261-cargo-2), and the
+    // threads such starts are served on.
+    let carry = Carry { files: files_out, imaged: imaged_out, code: build_code_out };
+    let mut carrying: Vec<taaj::thread::JoinHandle> = Vec::new();
     // When the watchdog next had something to do, as last reckoned.
     let mut due = u64::MAX;
     let mut alive_at = 0;
@@ -3862,6 +3890,10 @@ fn main() -> i64 {
         }
         watched[count] = requests;
         let processes = count;
+        // And the starts asked on carried.build-code's channel (k261-cargo-2).
+        count += 1;
+        watched[count] = carry_requests;
+        let carry_index = count;
 
         // The watchdog. Ask whoever is due; end whoever has been silent
         // too long - its process then ends, and is restarted below like
@@ -3981,7 +4013,11 @@ fn main() -> i64 {
             }
         };
         if index == processes {
-            serve_request(launcher, requests);
+            serve_request(launcher, requests, carry, false, Some(&mut carrying));
+            continue;
+        }
+        if index == carry_index {
+            serve_request(launcher, carry_requests, carry, true, Some(&mut carrying));
             continue;
         }
         if index == names_index {
@@ -4083,7 +4119,7 @@ fn main() -> i64 {
             // from power must not be one of them.
             routes.settle(power_ask);
             keeper.alive(0);
-            shut_down(&mut services, action, power_ask, (launcher, requests));
+            shut_down(&mut services, action, power_ask, (launcher, requests, carry));
         }
         if index >= holds_from {
             let service = &services[which[index]];
@@ -4214,7 +4250,7 @@ fn main() -> i64 {
                 match hibernate_by_keyring(launcher, &handed, b"image") {
                     Some(0) => {
                         println!("[init] power asks to hibernate: the image is written - switching off");
-                        shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                        shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests, carry));
                     }
                     // The machine was resumed from this image (k245-user-1):
                     // the drivers restarted here, as `hibernate` asks
@@ -4250,7 +4286,7 @@ fn main() -> i64 {
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
                 keeper.alive(0);
-                shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests));
+                shut_down(&mut services, abi::power::OFF, power_ask, (launcher, requests, carry));
             }
             continue;
         }
@@ -4350,15 +4386,101 @@ fn main() -> i64 {
 /// The shell reads the file, not init. init restarts the file service
 /// when it crashes; if init itself waited on the file service, a hung
 /// one would stop the only process able to fix it.
-fn serve_request(launcher: Handle, requests: Handle) {
-    use abi::init::{Run, BUILT_IN, IMAGE};
-    use abi::startup::{ARGUMENTS, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
-
+///
+/// One exception, and only on a thread of its own: a start that asks for
+/// build-code (abi::init::CARRY_CODE, k261-cargo-2's second review) on
+/// carried.build-code's channel (`on_carried`) is checked by init itself
+/// - the trusted keys and /bin/signed read, the program hashed, imaged
+/// asked to prepare it (`carried_code`) - so it is served on a thread
+/// (`carrying`, at most CARRY_THREADS_MAX at once), and init's loop goes
+/// on supervising meanwhile. Never on the loop (the third review): with
+/// every thread taken, no thread to be had, or `carrying` None (a
+/// shutdown's grace), it is refused busy (abi::init::BUSY), its handles
+/// handed back. Asked on "init", which every program that starts
+/// programs holds, CARRY_CODE is ignored: the start is served here as
+/// any other, and does no more work than any other
+/// (`imaged_decide::carry_serving`).
+fn serve_request(launcher: Handle, requests: Handle, carry: Carry, on_carried: bool, carrying: Option<&mut Vec<taaj::thread::JoinHandle>>) {
+    use imaged_decide::{carry_serving, Serving};
     // Room for any message and any number of handles: a request that
     // did not fit would stay at the head of the queue forever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
+    let shutting_down = carrying.is_none();
+    let mut threads = carrying;
+    if let Some(threads) = threads.as_deref_mut() {
+        // Those done let go of first: each holds its stack until joined.
+        let mut at = 0;
+        while at < threads.len() {
+            if threads[at].is_finished() {
+                threads.swap_remove(at).join();
+            } else {
+                at += 1;
+            }
+        }
+    }
+    let run = abi::init::Run::decode(&message[..n]);
+    let asks = run.as_ref().is_some_and(|run| run.carries_code());
+    let free = threads.as_deref().is_some_and(|threads| threads.len() < CARRY_THREADS_MAX);
+    match carry_serving(asks, on_carried, free, shutting_down) {
+        Serving::Here => start_program(launcher, requests, &message[..n], &handles[..count], carry, on_carried),
+        Serving::Thread => {
+            let (asked, given) = (message[..n].to_vec(), handles[..count].to_vec());
+            // Not started: the closure is dropped, its copies with it -
+            // the handles are numbers there, still held: refused busy.
+            match taaj::thread::spawn_with(CARRY_STACK, move || start_program(launcher, requests, &asked, &given, carry, on_carried)) {
+                Ok(thread) => {
+                    if let Some(threads) = threads {
+                        threads.push(thread);
+                    }
+                }
+                Err(_) => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+            }
+        }
+        Serving::Busy => refuse_busy(run.as_ref().is_some_and(|run| run.replies_apart()), &handles[..count]),
+    }
+}
+
+/// A start asking for build-code that init cannot check now
+/// (`serve_request`): abi::init::BUSY on the asker's reply channel (the
+/// last handle, `replies_apart`), with every other handle back, in order
+/// - the asker may ask again with them. Without a reply channel the
+/// request is not one init takes (`carried_request_ok`): its handles
+/// closed, nothing answered.
+fn refuse_busy(replies_apart: bool, handles: &[Handle]) {
+    match handles.split_last() {
+        Some((&reply, given)) if replies_apart => {
+            if taaj::send(reply, abi::init::BUSY, given).is_err() {
+                for &handle in given {
+                    let _ = taaj::close(handle);
+                }
+            }
+            let _ = taaj::close(reply);
+        }
+        // Nothing written on the carry channel, which every holder of
+        // carried.build-code shares (the fourth review): its handles let
+        // go of, and that is all.
+        _ => {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+}
+
+/// The most starts asking for build-code served at once on threads of
+/// their own (`serve_request`): cargo starts rustc once per job.
+const CARRY_THREADS_MAX: usize = 8;
+/// Each one's stack: the trusted keys read, imaged's Prepare (4 KiB
+/// of path), a few reasons.
+const CARRY_STACK: usize = 256 * 1024;
+
+/// One request from `serve_request`: `message`, with `handles`.
+fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[Handle], carry: Carry, on_carried: bool) {
+    use abi::init::{Run, BUILT_IN, IMAGE};
+    use abi::startup::{ARGUMENTS, CODE, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
+    let (n, count) = (message.len(), handles.len());
     let close = |handles: &[Handle]| {
         for &handle in handles {
             let _ = taaj::close(handle);
@@ -4380,12 +4502,22 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // TAAJ_SPAWN_TIMES=1, init says how long its part of the start took
     // (the log, after the reply: the asker is not kept waiting for it).
     let started_at = taaj::monotonic_ns();
+    // build-code asked for, on carried.build-code's channel: asked on
+    // "init", CARRY_CODE is ignored (`serve_request`) - taken off below,
+    // the start as any other.
+    let carries = |run: &Run| run.carries_code() && on_carried;
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
         // ERROR_ELSEWHERE (j82-shell-1): no handle, passed on as SCREEN is.
-        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | u64::from(abi::init::SHELL)) == 0
+        let asked = u64::from(abi::init::SHELL | abi::init::CARRY_CODE);
+        flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | asked) == 0
+            // build-code is asked for a program's file, started - never
+            // a built-in one, nor an exec (k261-cargo-2) - never started
+            // stopped, and with a reply channel of the asker's own (the
+            // third review).
+            && (!carries(run) || imaged_decide::carried_request_ok(run.what() == IMAGE, run.is_exec(), run.stopped(), run.replies_apart()))
             && count
                 == usize::from(run.what() == IMAGE)
                     + (flags & HANDLES).count_ones() as usize
@@ -4458,6 +4590,23 @@ fn serve_request(launcher: Handle, requests: Handle) {
         reply(b"error: no such program, on the disk or built in", &[]);
         return;
     }
+    // build-code asked for (k261-cargo-2): `image` is then the program's
+    // sealed file, which init checks, has imaged prepare, and starts -
+    // with build-code (`code`) if init's four checks hold.
+    let (image, code) = match (carries(&run), image) {
+        (true, Some(file)) => match carried_code(&run, file, carry, on_carried) {
+            Ok((image, code)) => (Some(image), code),
+            Err(why) => {
+                close(passed);
+                if let Some(group) = asked_group {
+                    close(&[group]);
+                }
+                reply(why.as_bytes(), &[]);
+                return;
+            }
+        },
+        (_, image) => (image, None),
+    };
 
     // The arguments, waiting in a channel of their own - and the
     // directory the program starts in, in another. The root, which
@@ -4482,6 +4631,16 @@ fn serve_request(launcher: Handle, requests: Handle) {
         // Then, if the asker gave one, the environment (abi::init::
         // ENVIRONMENT): a third message.
         let (arguments, environment) = run.parts();
+        // Given build-code, rustc is not given RUSTC_BOOTSTRAP (the third
+        // review: it would let a release rustc take -Z options).
+        let kept: Vec<u8>;
+        let environment = match code {
+            Some(_) => {
+                kept = environment.split(|&byte| byte == 0).filter(|entry| !entry.is_empty() && imaged_decide::environment_kept(entry)).flat_map(|entry| entry.iter().copied().chain([0])).collect();
+                &kept[..]
+            }
+            None => environment,
+        };
         let sent = taaj::send(tx, arguments, &[])
             .and_then(|()| taaj::send(tx, &program[..length], &[]))
             .and_then(|()| if environment.is_empty() { Ok(()) } else { taaj::send(tx, environment, &[]) });
@@ -4499,7 +4658,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
                     close(&[*rx]);
                 }
             }
-            close(&handles[..count]);
+            // What came (the image perhaps imaged's now, not the file
+            // that came: `carried_code`), and build-code's copy.
+            close(passed);
+            close(image.iter().chain(&asked_group).chain(&code).copied().collect::<Vec<_>>().as_slice());
             let error = arguments.err().or(directory.err()).unwrap_or(Error::InvalidArgument);
             let mut text = Buffer::<64>::new();
             let _ = write!(text, "error: {error:?}");
@@ -4512,12 +4674,12 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // arguments, services, directory, stdin, stderr, descriptors. What
     // the shell passed is cut down to the one thing it is for: an output
     // to send on, an input to receive from.
-    let mut given = [(0u64, 0u32); 8];
+    let mut given = [(0u64, 0u32); 9];
     let mut length = 0;
     // Without GROUP: it is set again below with the group handed over,
     // the asker's or one of init's choosing - never a bit without its
     // handle. Nor SHELL, which is for the log line below only.
-    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL));
+    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL | abi::init::CARRY_CODE));
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }
@@ -4554,6 +4716,14 @@ fn serve_request(launcher: Handle, requests: Handle) {
             flags |= flag;
         }
     }
+    // build-code (k261-cargo-2), after the descriptors' in the flags'
+    // order: to send on alone - no DUPLICATE, no TRANSFER, so the program
+    // can hand it to nobody.
+    if let Some(code) = code {
+        given[length] = (code, SEND);
+        length += 1;
+        flags |= CODE;
+    }
     // Its group (K100): the asker's, or one of its own among the
     // sessions' - a program asked for is a session's, not a service.
     if let Some(group) = asked_group.or_else(|| if run.is_exec() { None } else { group_for(run.name, true) }) {
@@ -4585,6 +4755,31 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // kernel's log costs 0.1-3 ms here (the serial port's
             // interrupt, filled byte by byte, often on this CPU), which
             // the asker waited for when the line came first.
+            // Given build-code, the asker gets a handle to wait for it
+            // and end it, nothing more (the third review): no DEBUG, no
+            // DUPLICATE (TRANSFER kept: without it the handle cannot be
+            // sent, and handed on it can still only wait and end). Not
+            // made: it is ended - it was
+            // started with build-code, for an asker who could debug it.
+            let process = match code {
+                Some(_) => match taaj::duplicate(process, abi::init::CODE_PROCESS_RIGHTS) {
+                    Ok(reduced) => {
+                        close(&[process]);
+                        Some(reduced)
+                    }
+                    Err(_) => {
+                        let _ = taaj::kill(process);
+                        close(&[process]);
+                        None
+                    }
+                },
+                None => Some(process),
+            };
+            let Some(process) = process else {
+                reply(b"error: the started program's handle could not be cut down: ended", &[]);
+                println!("[init] ended {} for {}: its handle could not be cut down", imaged_decide::Escaped(run.name.as_bytes()), if run.for_shell() { "the shell" } else { "a program" });
+                return;
+            };
             // Not sent (the asker gone): closed here, not kept - a program
             // started stopped then goes on, as its debugger let go of it.
             if taaj::send(to, b"ok", &[process]).is_err() {
@@ -4594,7 +4789,7 @@ fn serve_request(launcher: Handle, requests: Handle) {
             let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
             println!(
                 "[init] {what} {} for {asker}{}{}",
-                run.name,
+                imaged_decide::Escaped(run.name.as_bytes()),
                 if image.is_some() { ", from a file" } else { "" },
                 if run.stopped() { ", stopped at its entry" } else { "" }
             );
@@ -4628,9 +4823,170 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // - libc's EIO for spawn-stdin-1's stdin opened read-write,
             // with nothing in the log to say what was refused, or why.
             let asker = if run.for_shell() { "the shell" } else { "a program" };
-            println!("[init] did not start {} for {asker}: {error:?}", run.name);
+            println!("[init] did not start {} for {asker}: {error:?}", imaged_decide::Escaped(run.name.as_bytes()));
         }
     }
+}
+
+/// What init needs to hand build-code (k261-cargo-2, the second review's
+/// design): its channels to the file service (the trusted keys and
+/// /bin/signed, read from the root), to imaged (to prepare the program
+/// it checked), and to build-code itself, which init holds and nobody
+/// else does - handed as a startup handle (abi::startup::CODE), never put
+/// in a namespace.
+#[derive(Clone, Copy)]
+struct Carry {
+    files: Handle,
+    imaged: Handle,
+    code: Handle,
+}
+
+/// How long the keys and /bin/signed are waited for: a file service that
+/// does not answer signs nothing.
+const TRUST_PATIENCE: u64 = 5 * TICKS_PER_SECOND;
+
+/// A start that asked for build-code (abi::init::CARRY_CODE): `file` is
+/// the program's sealed file (never an image, which init could not check
+/// against /bin/signed). init's four checks (`imaged_decide::code_refusal`)
+/// all run here, on this very object:
+///   - `on_carried`: asked on `carried.build-code`'s channel;
+///   - CARRY_CODE set (it is, or this is not called - checked again);
+///   - the signature: /bin/rustc's entry in /bin/signed, by the keys
+///     trusted at the root, against the object's bytes - the path is
+///     CARRIED_TO's, never the one the asker names; the size the file's,
+///     asked again, so a file changed since it was read is not signed.
+///     `Trust::check` seals the object first: what is read after is what
+///     was hashed;
+///   - dynamic: read from the sealed object.
+/// Then imaged is asked to prepare that object, and its image is what
+/// starts (`file` itself for a static program). If a check fails, the
+/// program starts all the same, without build-code; the log says which.
+/// Ok: the image to start, and build-code's copy (SEND | TRANSFER, init's
+/// to pass on) if handed. Err: the reply, the start refused (imaged
+/// refused the program) - `file` let go of either way it is not started.
+fn carried_code(run: &abi::init::Run, file: Handle, carry: Carry, on_carried: bool) -> Result<(Handle, Option<Handle>), alloc::string::String> {
+    use imaged_decide::{code_arguments_refusal, code_refusal, decide, dynamic, object_fits, Answer, Ask, Escaped, Start, CARRIED_TO, CODE_NAME, PATIENCE_TICKS, REASON_MAX};
+    let program = CARRIED_TO.iter().find(|&&(what, _)| what == CODE_NAME).map_or("", |&(_, to)| to);
+    let asked = run.carries_code();
+    // Started as the path whose signature is checked (the fourth
+    // review): rustc takes its standard library from beside itself - a
+    // second line only, as the arguments' check: the asker chooses the
+    // namespace those paths mean something in (the fifth review).
+    let named = imaged_decide::started_as(run.file, program);
+    let files = taaj::files::Files::with_patience(carry.files, TRUST_PATIENCE);
+    // The file's size, as /bin/signed lists it: hashed only when the
+    // cheap checks hold (rustc is some 160 MB).
+    let size = if on_carried && asked { files.size(&alloc::format!("/{program}")).ok() } else { None };
+    let Ok(have) = taaj::memory_size(file) else {
+        let _ = taaj::close(file);
+        return Err(alloc::format!("error: {} cannot be read", run.name));
+    };
+    // No larger than the file, to its page (the third review): what is
+    // past the bytes hashed is only the last page's rest - zero, checked
+    // below once sealed. (Not knowing the size, the signature fails.)
+    let fits = size.is_none_or(|size| object_fits(have, size, taaj::page_size()));
+    let signed = fits && size.is_some_and(|size| matches!(taaj::signed::Trust::load(&files, "/").check(program, file, size), taaj::signed::Answer::Signed));
+    let length = if fits { have } else { size.map_or(have, |size| size.min(have)) };
+    let Ok(address) = taaj::memory_map(file, false) else {
+        let _ = taaj::close(file);
+        return Err(alloc::format!("error: {} cannot be read", run.name));
+    };
+    // SAFETY: a read-only mapping of `length` bytes at most of the
+    // object's, unmapped below after its last use.
+    let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
+    let fits = fits && size.is_none_or(|size| bytes.get(size as usize..).is_some_and(|rest| rest.iter().all(|&byte| byte == 0)));
+    let linked = dynamic(bytes);
+    let refusal = code_refusal(on_carried, asked, named, fits, signed, linked, code_arguments_refusal(abi::arguments::decode(run.parts().0)));
+    // imaged asked on init's own channel to it, for this object.
+    struct Imaged {
+        file: Handle,
+        imaged: Handle,
+    }
+    impl Ask for Imaged {
+        type Handle = Handle;
+        fn ask<'a>(&mut self, request: &[u8], reason: &'a mut [u8; REASON_MAX]) -> Answer<'a, Handle> {
+            let (Ok(file), Ok((ours, theirs))) = (taaj::duplicate(self.file, READ | TRANSFER), taaj::channel_create()) else {
+                return Answer::None;
+            };
+            if taaj::send(self.imaged, request, &[file, theirs]).is_err() {
+                for handle in [file, theirs, ours] {
+                    let _ = taaj::close(handle);
+                }
+                return Answer::None;
+            }
+            let mut message = [0u8; 4 + REASON_MAX];
+            let mut handles = [0 as Handle; 1];
+            let got = match taaj::object_wait_until(&[ours], taaj::ticks() + PATIENCE_TICKS) {
+                Ok(Some(_)) => taaj::receive(ours, &mut message, &mut handles),
+                _ => Err(Error::TimedOut),
+            };
+            let _ = taaj::close(ours);
+            let (n, count) = match got {
+                Ok(got) => got,
+                Err(Error::PeerClosed) => return Answer::Gone,
+                Err(_) => return Answer::None,
+            };
+            let image = (count > 0).then_some(handles[0]);
+            match imaged_decide::prepared(&message[..n]) {
+                Some((status, text)) => {
+                    reason[..text.len()].copy_from_slice(text.as_bytes());
+                    Answer::Given { status, reason: core::str::from_utf8(&reason[..text.len()]).unwrap_or(""), image }
+                }
+                None => {
+                    if let Some(image) = image {
+                        let _ = taaj::close(image);
+                    }
+                    Answer::None
+                }
+            }
+        }
+        fn close(&mut self, handle: Handle) {
+            let _ = taaj::close(handle);
+        }
+    }
+    let path = run.file.trim_start_matches('/');
+    let mut reason = [0u8; REASON_MAX];
+    let start = decide(&mut Imaged { file, imaged: carry.imaged }, bytes, path, &mut reason);
+    let _ = taaj::memory_unmap(address);
+    let image = match start {
+        Start::File => file,
+        Start::Image(image) => {
+            let _ = taaj::close(file);
+            image
+        }
+        Start::Refused(why) => {
+            let _ = taaj::close(file);
+            return Err(alloc::format!("error: imaged refused {}: {why}", run.name));
+        }
+    };
+    let code = match refusal {
+        None => match taaj::duplicate(carry.code, SEND | TRANSFER) {
+            Ok(code) => {
+                // An argument file (cargo's, when the arguments do not
+                // fit a request) is not read (the fifth review): said,
+                // its path escaped, once imaged prepared the object - the
+                // first ARGFILES_SAID, then a count (the sixth review).
+                let unread = imaged_decide::UnreadFiles::of(abi::arguments::decode(run.parts().0));
+                for path in unread.said() {
+                    println!("[init] {}: argument file {} not read; the stable channel guards it", Escaped(run.name.as_bytes()), Escaped(path));
+                }
+                if unread.more() > 0 {
+                    println!("[init] {}: and {} more argument files not read", Escaped(run.name.as_bytes()), unread.more());
+                }
+                println!("[init] build-code handed to {}: asked on carried.build-code's channel, /{program} as /bin/signed lists it, linked against shared libraries", Escaped(run.name.as_bytes()));
+                Some(code)
+            }
+            Err(error) => {
+                println!("[init] build-code not handed to {}: no copy of it ({error:?})", Escaped(run.name.as_bytes()));
+                None
+            }
+        },
+        Some(why) => {
+            println!("[init] build-code not handed to {}: {why}", Escaped(run.name.as_bytes()));
+            None
+        }
+    };
+    Ok((image, code))
 }
 
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):
@@ -5022,16 +5378,16 @@ fn forgive(service: &Service) {
 /// asked of init: with init only waiting for the shell, each waited for
 /// the other until SIGKILL, and nothing was saved (power64-test,
 /// night-b8).
-fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Handle)>) -> bool {
+fn end_gently(process: Handle, name: &str, grace: u64, runs: Option<(Handle, Handle, Carry)>) -> bool {
     let ended = |ticks: u64| {
         let until = taaj::ticks() + ticks;
         loop {
-            let Some((launcher, requests)) = runs else {
+            let Some((launcher, requests, carry)) = runs else {
                 return matches!(taaj::object_wait_until(&[process], until), Ok(Some(_)));
             };
             // The process first: ended, nothing more is started.
             match taaj::object_wait_until(&[process, requests], until) {
-                Ok(Some(1)) if taaj::ticks() < until => serve_request(launcher, requests),
+                Ok(Some(1)) if taaj::ticks() < until => serve_request(launcher, requests, carry, false, None),
                 Ok(Some(0)) => return true,
                 _ => return false,
             }
@@ -5413,7 +5769,7 @@ const SHUTDOWN_GRACE: u64 = 10;
 // `stop after SECONDS`, 0 to 30, `servicefile::STOP_GRACE_DEFAULT` (3) if
 // it says none - `service.file.stop_grace`.
 
-fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle)) {
+fn shut_down(services: &mut [Service], action: u8, power: Handle, runs: (Handle, Handle, Carry)) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     // A start that came up and is shut down cleanly before pkgboot's
     // grace is over is no failed start (J102): told first, while the

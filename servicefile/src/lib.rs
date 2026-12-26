@@ -74,7 +74,20 @@
 //! the program's NAME (`uses files from files.look`: the files, to read
 //! only). A program without one is given nothing. `uses jit` (jit-1) lets
 //! the program make code at run time; jit is never given under another
-//! name, nor another name as jit.
+//! name, nor another name as jit. `uses build-code` (k261-macros-2) lets the program load a library that is no signed
+//! package's (rustc, its proc-macros). Since k261-cargo-2's second
+//! review build-code is no name: the shell asks init to start such a
+//! program with it (abi::init::CARRY_CODE), on `carried.build-code`'s
+//! channel, and init hands it as a startup handle to the signed, dynamic
+//! /bin/rustc alone - checked by init on the object it starts.
+//! `carries build-code` (k261-cargo-1, cargo) gives `carried.build-code`
+//! - init's channel to ask on, never build-code itself: libc's
+//! posix_spawn asks there for a start of /bin/rustc, and init decides.
+//! The shell has `carried.build-code` from init (its service file's
+//! `uses`) and gives it as itself (k261-cargo-2: only init makes a
+//! carried name). A carrier cannot load code itself, nor give anything
+//! but /bin/rustc build-code; only a signed program's manifest says
+//! `carries` all the same.
 //!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
@@ -465,6 +478,12 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                     _ => return Err(fail("grant HANDLE RIGHTS...")),
                 }
             }
+            // A carried name (k261-cargo-2) only as the shell holds one:
+            // `carried.build-code`, meaning build-code, to give on as
+            // itself. init's namespace is the only place one is made.
+            "uses" if words[1..].iter().any(|name| name.starts_with(CARRIED_PREFIX) && *name != CARRIED_BUILD_CODE) => {
+                return Err(fail("only build-code is carried: uses carried.build-code"))
+            }
             "uses" if words.len() > 1 => service.uses.extend_from_slice(&words[1..]),
             "swap" => {
                 no_swap(&words, &mut swap_said).map_err(fail)?;
@@ -608,6 +627,11 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
     let mut full_said = false;
     for (line, words) in lines(text) {
         match words[..] {
+            // A carried name (k261-cargo-1) is said with `carries`, and
+            // means only what it carries.
+            ["uses", name] | ["uses", name, "from", _] | ["uses", _, "from", name] if name.starts_with(CARRIED_PREFIX) => {
+                return Err(Error { line, what: "a carried name is said with carries: carries build-code" })
+            }
             ["uses", name] => uses.push((name, name)),
             // The jit handle (jit-1) only under its own name: libc asks
             // for "jit", and a manifest says plainly that its program
@@ -615,8 +639,23 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             ["uses", name, "from", other] if (name == JIT_NAME) != (other == JIT_NAME) => {
                 return Err(Error { line, what: "jit is given only as itself: uses jit" })
             }
+            // build-code (k261-macros-2) only under its own name: libc
+            // asks for "build-code", and a manifest says plainly that
+            // its program loads unsigned code.
+            ["uses", name, "from", other] if (name == BUILD_CODE_NAME) != (other == BUILD_CODE_NAME) => {
+                return Err(Error { line, what: "build-code is given only as itself: uses build-code" })
+            }
             ["uses", name, "from", other] => uses.push((name, other)),
             ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
+            // k261-cargo-1, the user's choice for cargo: build-code held
+            // to hand on to the programs it starts that may have it (the
+            // signed rustc, libc's posix_spawn decides), never used by
+            // the carrier itself - its name for it is `carried.build-code`,
+            // which the registry never answers a lookup of. Given as the
+            // shell's own `carried.build-code` (k261-cargo-2: the
+            // registry never makes a carried name from a plain one).
+            ["carries", BUILD_CODE_NAME] => uses.push((CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)),
+            ["carries", ..] => return Err(Error { line, what: "only build-code is carried: carries build-code" }),
             ["swap", ..] => no_swap(&words, &mut swap_said).map_err(|what| Error { line, what })?,
             // k125-lock-1: its windows may cover the screen when it asks
             // (`fullscreen`, below) - once, and nothing after the word.
@@ -625,6 +664,10 @@ pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
             ["fullscreen", ..] => return Err(Error { line, what: "fullscreen, alone" }),
             _ => return Err(Error { line, what: "not a line a manifest has" }),
         }
+    }
+    // Used or carried, not both; and said once.
+    if uses.iter().filter(|&&(_, from)| from == BUILD_CODE_NAME || from == CARRIED_BUILD_CODE).count() > 1 {
+        return Err(Error { line: 0, what: "build-code is used or carried, once" });
     }
     Ok(uses)
 }
@@ -657,6 +700,59 @@ pub const JIT_NAME: &str = "jit";
 /// nothing.
 pub fn uses_jit(text: &str) -> bool {
     manifest(text).is_ok_and(|uses| uses.contains(&(JIT_NAME, JIT_NAME)))
+}
+
+/// The right to load unsigned code (k261-macros-2, the user's option A
+/// for Rust proc-macros): imaged's "build-code" channel, the only one it
+/// takes LoadFile on - a library that is no signed package's, handed
+/// over as a file. A program's manifest says `uses build-code` to have
+/// it; since k261-cargo-2's second review init alone hands it, as a
+/// startup handle, to the signed, dynamic /bin/rustc - no namespace
+/// holds it.
+pub const BUILD_CODE_NAME: &str = "build-code";
+
+/// Whether a program whose manifest is `text` may load unsigned code
+/// (k261-macros-2): it says `uses build-code`. A manifest that cannot be
+/// read gives nothing.
+pub fn uses_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(BUILD_CODE_NAME, BUILD_CODE_NAME)))
+}
+
+/// A carried name's prefix (k261-cargo-1): the registry's
+/// (`registry::protocol::CARRIED_PREFIX`).
+pub const CARRIED_PREFIX: &str = "carried.";
+
+/// build-code as a carrier holds it (k261-cargo-1): `carries build-code`
+/// - init's channel to ask on for build-code for /bin/rustc
+/// (k261-cargo-2's second review), never build-code itself.
+pub const CARRIED_BUILD_CODE: &str = "carried.build-code";
+
+/// Whether a program whose manifest is `text` carries build-code to hand
+/// on (k261-cargo-1): it says `carries build-code` (cargo). A manifest
+/// that cannot be read gives nothing.
+pub fn carries_build_code(text: &str) -> bool {
+    manifest(text).is_ok_and(|uses| uses.contains(&(CARRIED_BUILD_CODE, CARRIED_BUILD_CODE)))
+}
+
+/// A manifest's names as the shell takes them (k261-cargo-2, second
+/// review) - build-code meaning "asked of init", which checks again
+/// itself: build-code only if a trusted key signed the program
+/// (`signed` - not a disk with no key, where nothing is checked) and its
+/// image is dynamic (`dynamic`: a static rustc loads no proc-macro, and
+/// the libc.a it was linked with may predate the rule that withholds
+/// build-code from what it starts); `carried.build-code` only if signed.
+/// Every other name as it is. A developer who wants rustc's proc-macros
+/// on their own disk trusts a key of their own (packages/trusted) and
+/// signs /bin/rustc and /bin/cargo with it (`pkgtool sign-bin`).
+pub fn code_checked<'a>(names: Vec<(&'a str, &'a str)>, signed: bool, dynamic: bool) -> Vec<(&'a str, &'a str)> {
+    names
+        .into_iter()
+        .filter(|&(given, _)| match given {
+            BUILD_CODE_NAME => signed && dynamic,
+            CARRIED_BUILD_CODE => signed,
+            _ => true,
+        })
+        .collect()
 }
 
 /// The name a heap that may be swapped is given (swap-default-1).

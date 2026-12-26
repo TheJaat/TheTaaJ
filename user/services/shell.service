@@ -10,6 +10,15 @@ uses settings settings.change settings.admin audit swap keyring keyring.admin ke
 # whose manifest says `uses jit` (servicefile's checks), and to a user's
 # session (USER_NAMES), whose programs may say so too.
 uses jit
+# carried.build-code (k261-cargo-2): init's channel to ask on for
+# build-code - loading unsigned code, rustc's proc-macros - which init
+# hands, as a startup handle, to the signed, dynamic /bin/rustc alone
+# (the second review's design: no namespace holds build-code itself, the
+# shell's neither). The shell asks there for a program whose manifest
+# says `uses build-code` (rustc), and gives the name as itself to those
+# whose manifest says `carries build-code` (cargo), and to a user's
+# session. Only init makes a carried name.
+uses carried.build-code
 # keyring.host (keyhost-1): for keycheck's checks of it. The shell holds
 # keyring.admin, which opens every kept key, so it gains no power; it is
 # in taaj::session::ADMIN_ONLY, so no user's or SSH session is given it.

@@ -298,8 +298,15 @@ fn the_files_init_is_built_with_are_right() {
     // makes, that the registry lets GIVE (K108, users-2's GIVE_NAME).
     let shell = names.iter().position(|name| name == "shell").unwrap();
     let shell = service("shell", &texts[shell]).unwrap();
+    // A carried name (k261-cargo-2's second review) means its own
+    // service, what it carries with ".carry" (init's carry.requests, as
+    // init.conf serves `build-code.carry`): served if that is.
     for used in &shell.uses {
-        assert!(*used == "registry.give" || all_names.contains(used), "the shell uses {used}, which nobody serves");
+        let meant = match used.strip_prefix(CARRIED_PREFIX) {
+            Some(carried) => alloc::format!("{carried}.carry"),
+            None => String::from(*used),
+        };
+        assert!(*used == "registry.give" || all_names.contains(&meant.as_str()), "the shell uses {used}, which nobody serves");
     }
     assert!(shell.uses.contains(&"registry.give"), "the shell is the log-in: it gives users' sessions their names");
     // settings.admin (settings-guard-1) changes the guarded settings -
@@ -415,6 +422,35 @@ fn a_manifest_says_what_a_program_is_given() {
     assert!(!uses_jit("uses windows\n"), "not said: no code made");
     assert!(!uses_jit("uses jit from system\n"), "a manifest that cannot be read gives nothing");
     assert!(!uses_jit("uses jitter\n"));
+    // k261-macros-2: build-code, by its own name only.
+    assert_eq!(manifest("uses build-code\nuses files\n").unwrap(), vec![("build-code", "build-code"), ("files", "files")]);
+    assert_eq!(manifest("uses build-code from build-code\n").unwrap(), vec![("build-code", "build-code")]);
+    let only = Error { line: 2, what: "build-code is given only as itself: uses build-code" };
+    assert_eq!(manifest("uses dev\nuses build-code from imaged\n").unwrap_err(), only, "something else as build-code");
+    assert_eq!(manifest("uses dev\nuses imaged from build-code\n").unwrap_err(), only, "build-code under another name");
+    assert!(uses_build_code("# rustc\nuses files\nuses build-code\n"));
+    assert!(!uses_build_code("uses files\nuses imaged\n"), "not said: signed libraries only");
+    assert!(!uses_build_code("uses build-code from imaged\n"), "a manifest that cannot be read gives nothing");
+    assert!(!uses_build_code("uses build-codes\nuses build\n"));
+    // k261-cargo-1: carried, to hand on - as `carried.build-code`.
+    // k261-cargo-2: as the shell's own carried.build-code, which init
+    // made - the registry never makes a carried name from build-code.
+    assert_eq!(manifest("uses files\ncarries build-code\n").unwrap(), vec![("files", "files"), ("carried.build-code", "carried.build-code")]);
+    assert!(carries_build_code("# cargo\nuses init\ncarries build-code\n"));
+    assert!(!uses_build_code("carries build-code\n"), "carried is not used");
+    assert!(!carries_build_code("uses build-code\n"), "used is not carried");
+    let only = Error { line: 1, what: "only build-code is carried: carries build-code" };
+    assert_eq!(manifest("carries files\n").unwrap_err(), only);
+    assert_eq!(manifest("carries build-code files\n").unwrap_err(), only);
+    assert_eq!(manifest("carries\n").unwrap_err(), only);
+    let said = Error { line: 2, what: "a carried name is said with carries: carries build-code" };
+    assert_eq!(manifest("uses files\nuses carried.build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses carried.build-code from build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses build-code from carried.build-code\n").unwrap_err(), said);
+    assert_eq!(manifest("uses files\nuses files from carried.files\n").unwrap_err(), said);
+    let once = Error { line: 0, what: "build-code is used or carried, once" };
+    assert_eq!(manifest("uses build-code\ncarries build-code\n").unwrap_err(), once);
+    assert_eq!(manifest("carries build-code\ncarries build-code\n").unwrap_err(), once);
 }
 
 /// swap-default-1: a heap may be swapped unless the file says why not,
@@ -429,6 +465,13 @@ fn a_swap_line_says_why_a_heap_is_never_swapped() {
     // Not a use: a use also orders restarts after a resume.
     assert!(service("a", "swap no x\n").unwrap().uses.is_empty());
     assert!(service("a", "uses files\ngrant names send\n").unwrap().uses == vec!["files"]);
+    // k261-cargo-2: a service holds a carried name only as the shell
+    // does, carried.build-code - never another, nor one carried twice.
+    assert_eq!(service("a", "uses files carried.build-code\ngrant names send\n").unwrap().uses, vec!["files", "carried.build-code"]);
+    let carried = Error { line: 1, what: "only build-code is carried: uses carried.build-code" };
+    for text in ["uses carried.files\ngrant names send\n", "uses files carried.carried.build-code\ngrant names send\n", "uses carried.\ngrant names send\n"] {
+        assert_eq!(service("a", text).unwrap_err(), carried, "{text}");
+    }
     // A manifest: read and checked; `swaps` says what it means.
     assert_eq!(manifest("uses dev\nswap no a reason\n").unwrap(), vec![("dev", "dev")]);
     assert_eq!(manifest("swap no\n").unwrap_err(), Error { line: 1, what: "swap no REASON..." });
@@ -481,7 +524,11 @@ fn the_manifests_the_shell_is_built_with_are_right() {
         let uses = manifest(&text).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
         assert!(!uses.is_empty(), "{path:?} gives nothing: then it needs no manifest");
         for &(_, given) in &uses {
-            assert!(shell.uses.contains(&given), "{path:?}: the shell cannot give {given}");
+            // build-code is no name the shell gives (k261-cargo-2, the
+            // second review's design): it asks init on carried.build-code's
+            // channel, which it holds, and init hands build-code itself.
+            let needs = if given == BUILD_CODE_NAME { CARRIED_BUILD_CODE } else { given };
+            assert!(shell.uses.contains(&needs), "{path:?}: the shell cannot give {given}");
         }
         // The guarded settings (settings-guard-1): only `setting` is given
         // settings.admin, and under its own name - never as "settings",
@@ -643,4 +690,22 @@ fn a_weight_is_read_within_its_range() {
     assert_eq!(fails("weight heavy").what, "not a number");
     assert_eq!(fails("weight").what, "weight N");
     assert_eq!(fails("weight 1 2").what, "weight N");
+}
+
+/// k261-cargo-2, second review: build-code only to a program a trusted
+/// key signed and that is dynamic (a static rustc loads no proc-macro,
+/// and its libc.a may predate the rule that withholds build-code from
+/// its children); the carried name only to a program a key signed. A
+/// disk with no trusted key gives neither.
+#[test]
+fn build_code_needs_a_signature_and_a_dynamic_image() {
+    let rustc = manifest("uses files\nuses init\nuses build-code\n").unwrap();
+    let cargo = manifest("uses files\nuses init\ncarries build-code\n").unwrap();
+    assert_eq!(code_checked(rustc.clone(), true, true), rustc);
+    assert_eq!(code_checked(rustc.clone(), true, false), vec![("files", "files"), ("init", "init")], "a static rustc");
+    assert_eq!(code_checked(rustc.clone(), false, true), vec![("files", "files"), ("init", "init")], "no trusted key");
+    assert_eq!(code_checked(cargo.clone(), true, false), cargo, "a static carrier carries");
+    assert_eq!(code_checked(cargo.clone(), false, false), vec![("files", "files"), ("init", "init")], "no trusted key: nothing carried");
+    let plain = manifest("uses files\nuses tmp\n").unwrap();
+    assert_eq!(code_checked(plain.clone(), false, false), plain, "other names as they are");
 }

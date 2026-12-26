@@ -44,7 +44,7 @@ request Give 8
 reply Answer
     status: u8
 
-# What List is answered: OK and the names.
+# What List is answered: OK and the names - or NOT_FOUND alone, never an OK with fewer, if they do not fit (k261-cargo-2).
 reply Names
     status: u8
     names: words

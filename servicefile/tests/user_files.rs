@@ -117,3 +117,50 @@ fn who_may_make_code_says_so() {
         assert!(!service.uses.contains(&servicefile::JIT_NAME) || *name == "shell", "{name}.service uses jit: only the shell, which gives it on");
     }
 }
+
+/// Who may load unsigned code (k261-macros-2, the user's option A for
+/// Rust proc-macros): the programs whose manifest says `uses build-code`
+/// - rustc, which loads the proc-macros cargo has just built - those
+/// that carry it to hand on
+/// (cargo; k261-cargo-1 - imaged64-test's carrier runs as /bin/cargo,
+/// k261-cargo-2, so no test program's manifest carries it) - and no
+/// service: imaged serves it, init alone holds it and hands it to rustc
+/// (k261-cargo-2), and the shell holds its carried name. Adding a program
+/// here is a choice made in this list, not by accident.
+#[test]
+fn who_may_load_unsigned_code_says_so() {
+    let mut code: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::uses_build_code(text)).map(|(name, _)| *name).collect();
+    code.sort_unstable();
+    assert_eq!(code, ["rustc"], "the manifests that say `uses build-code` (k261-cargo-2, second review: codeload's is gone - no test program's manifest in every shell holds it)");
+    // Carried (k261-cargo-1, the user's choice): cargo alone, which hands
+    // it to the signed rustc alone.
+    let carried: Vec<&str> = manifests::FILES.iter().filter(|(_, text)| servicefile::carries_build_code(text)).map(|(name, _)| *name).collect();
+    assert_eq!(carried, ["cargo"], "the manifests that say `carries build-code`");
+    for (name, text) in manifests::FILES {
+        let names = servicefile::manifest(text).unwrap_or_default();
+        assert!(
+            names.iter().all(|&(given, from)| !(given.starts_with(servicefile::CARRIED_PREFIX) || from.starts_with(servicefile::CARRIED_PREFIX)) || (given, from) == (servicefile::CARRIED_BUILD_CODE, servicefile::CARRIED_BUILD_CODE)),
+            "{name}.manifest has a carried name other than by `carries build-code`"
+        );
+    }
+    for (name, text) in services::FILES {
+        let service = servicefile::service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        assert!(service.grants.iter().all(|grant| grant.handle != "build-code.out"), "{name}.service is granted build-code's sending end");
+        assert!(service.grants.iter().all(|grant| grant.handle != "build-code.in") || *name == "imaged", "{name}.service is granted build-code's requests: only imaged");
+        // Nor serves it (k261-cargo-2's second review): init alone holds
+        // build-code.out, and the registry has no build-code to find.
+        assert!(service.serves.iter().all(|serve| serve.name != servicefile::BUILD_CODE_NAME && serve.handle != "build-code.out"), "{name}.service serves build-code: init alone holds it");
+        // k261-cargo-2, the second review's design: build-code is no
+        // namespace's - init hands it to rustc as a startup handle - so
+        // no service uses it, the shell included.
+        assert!(!service.uses.contains(&servicefile::BUILD_CODE_NAME), "{name}.service uses build-code: no namespace holds it");
+        // And what carried.build-code means, init's carry.requests: served
+        // by init alone (init.conf), granted to no service.
+        assert!(service.grants.iter().all(|grant| grant.handle != "carry.requests"), "{name}.service is granted init's carry.requests");
+        assert!(service.serves.iter().all(|serve| serve.name != "build-code.carry" && serve.handle != "carry.requests"), "{name}.service serves build-code.carry: only init");
+        // k261-cargo-2: the carried name too - init makes it in the
+        // shell's namespace alone, which gives it to cargo as itself.
+        assert_eq!(service.uses.contains(&servicefile::CARRIED_BUILD_CODE), *name == "shell", "{name}.service: only the shell uses carried.build-code, and it does");
+        assert!(service.uses.iter().all(|used| !used.starts_with(servicefile::CARRIED_PREFIX) || *used == servicefile::CARRIED_BUILD_CODE), "{name}.service uses a carried name other than carried.build-code");
+    }
+}

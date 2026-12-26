@@ -297,3 +297,54 @@ UNWANTED 0x75, GIVE_BACK 0x47, and the control bytes 0x03, 0x1c, 0x1a,
 - user/src/bin/shell.rs `Job::new`: the stack's (errors, the pumped
   channels) with k45-tty-1's `mode: None`.
 - kernel64 and cprogs64 built, no warnings.
+
+### 10. k261-cargo-2 (97296e94e; TheKernel 5e0ebab3)
+
+Proc-macros for cargo: build-code (loading unsigned code) handed by
+init, as a startup handle (abi::startup::CODE 1 << 12), to the signed,
+dynamic /bin/rustc alone, asked on `carried.build-code` with
+abi::init::CARRY_CODE (1 << 14, beside SHELL 1 << 15). Every startup
+bit differs (0-12, EXEC 20).
+
+- Kernel: clean merge.
+- idl/abi.lock: both (`imaged 4` appended).
+- Makefile: C_PROGRAMS both (mmappaged, jitcheck/jitdeny; codeload);
+  EXPECT_NAMES in shell.service's merged order (`... imaged jit
+  carried.build-code files.unlock files.slots gpu3d windows.sessions efi
+  efi.look`); LIBC_SO_PROGRAMS with dynbig and codecheck, codecarry;
+  LIBC_SO_LIBRARIES with big and unsigned.
+- docs/items/era-25.md K261: the stack's row (cargo-curl-1 merged,
+  k261-tls-1, k261-arm-1) with k261-cargo-2's proc-macro sentences;
+  "Left: proc-macros on AArch64, git over HTTPS". K262's row the stack's
+  (k262-4).
+- user/manifests/cargo.manifest (added on both sides): the stack's
+  (`uses net`, k261-tls-1) and `carries build-code` with its comment.
+- user/services/shell.service: the stack's lines (nic.wlan,
+  keyring.kernels, bluetooth.audio, jit) and `uses carried.build-code`.
+- libc/src/spawn.rs: `ask_init` takes the stack's `grants` and k45's
+  `group`, and k261's `size`, `listed`, `carry`. The registry handed
+  down: `(None, None)` is k261-cargo-2's `child_registry` (a namespace
+  of the child's own when this program holds a withheld name; fails
+  closed); `(Some, None)` the sandbox; `(root, Some(uses))` j99's
+  package registry. **New on the stack:** `package_registry` now leaves
+  out withheld names (`imaged::handed_on`), as `child_registry` and
+  `sandbox_registry` do - otherwise a package's manifest naming
+  `carried.build-code` would have handed it on through posix_spawn,
+  which k261-cargo-2 rules out for every program.
+- servicefile: the module doc says both (`uses jit`, `uses build-code`,
+  `carries build-code`); the parser checks both (jit and build-code each
+  only as itself); `fullscreen`, JIT_NAME/uses_jit and BUILD_CODE_NAME,
+  carried names, code_checked all kept; tests both (weight and
+  build-code; who_may_make_code_says_so and
+  who_may_load_unsigned_code_says_so). servicefile tests: 57 + 7 passed.
+- user/src/bin/shell.rs: the trust check returns (names, fullscreen):
+  names through `code_checked` (Signed: true and the image's dynamic
+  bit; NotChecked: false, false), fullscreen from the manifest either
+  way. The start: ERROR_ELSEWHERE (j82-shell-1) and CARRY_CODE, then
+  k261's shell-side `prepared` image.
+- user/src/bin/init.rs: `named` has 220 (the stack's 217 and k261's
+  three); a shell's start may carry ERROR_ELSEWHERE and CARRY_CODE, with
+  k261's carried-request check.
+- user/src/bin/shell/login.rs USER_NAMES: both `jit` and
+  `carried.build-code`, both comments.
+- kernel64 and cprogs64 built, no warnings; libc choice test 4 passed.

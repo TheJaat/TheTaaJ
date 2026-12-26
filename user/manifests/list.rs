@@ -109,6 +109,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("record", include_str!("record.manifest")),
     ("rm", include_str!("rm.manifest")),
     ("route", include_str!("route.manifest")),
+    ("rustc", include_str!("rustc.manifest")),
     ("say", include_str!("say.manifest")),
     ("sc", include_str!("sc.manifest")),
     ("scrub", include_str!("scrub.manifest")),

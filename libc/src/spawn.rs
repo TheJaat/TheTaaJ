@@ -1609,9 +1609,40 @@ fn start(
         // In its own tree, it starts at its root.
         Ok((file, directory, memory, size, grants)) => {
             let directory = if root.is_some() { String::new() } else { directory };
+            // k261-cargo-2: this program's names, asked of the registry
+            // at every start - never kept from an earlier answer - and an
+            // error refuses the start: what it starts must never be
+            // handed a copy of a namespace that holds a withheld name
+            // (`imaged::withheld`). A program in a tree of its own lists
+            // them itself (`sandbox_registry`).
+            let listed = match root {
+                Some(_) => Vec::new(),
+                None => match taaj::services().ok_or(EPERM).and_then(|services| services.list().map_err(|_| EPERM)) {
+                    Ok(listed) => listed,
+                    Err(code) => {
+                        let _ = taaj::close(memory);
+                        standard.close();
+                        return Err(code);
+                    }
+                },
+            };
+            // k261-cargo-2, second review: a start of the system's rustc
+            // asks init for build-code (abi::init::CARRY_CODE), and init
+            // decides - on the very object it starts, so it is handed the
+            // sealed file, never an image: init checks it and has imaged
+            // prepare it. Not for an exec, nor in a tree of its own; only
+            // by a program holding carried.build-code, and never started
+            // stopped for a scheduling level (init refuses it: the
+            // process handle would come back with DEBUG) - the third
+            // review.
+            let carry = root.is_none() && !exec && level.is_none() && crate::imaged::asks_on_carried(&listed, &file);
             // K216: a program linked against shared libraries is started
             // from the image imaged prepares; a static one asks nothing.
-            let image = match prepared(&file, memory, size) {
+            let image = match carry {
+                true => Ok(memory),
+                false => prepared(&file, memory, size),
+            };
+            let image = match image {
                 Ok(image) => image,
                 Err(code) => {
                     let _ = taaj::close(memory);
@@ -1620,7 +1651,7 @@ fn start(
                 }
             };
             times.mark(5);
-            let asked = ask_init(&file, &directory, image, name, arguments, standard, environment, root.as_ref(), grants.as_deref(), exec, level.is_some(), group);
+            let asked = ask_init(&file, &directory, image, size, name, arguments, standard, environment, root.as_ref(), grants.as_deref(), exec, level.is_some(), group, &listed, carry);
             // Started stopped (ask_init's `stopped`): its priority, then let go.
             let asked = match (asked, level) {
                 (Ok(process), Some(level)) => give_scheduling(process, level),
@@ -1891,6 +1922,41 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
     })
 }
 
+/// The registry handed to a program this one starts (k261-cargo-2), from
+/// this program's names, `listed` (asked at this start): a copy of this
+/// program's own if none is withheld (`imaged::withheld`, a carried name
+/// or build-code); else a namespace of the child's own with every name
+/// but those (`imaged::handed_on`) - /bin/rustc's too, whose build-code
+/// init hands it itself. Ok(None): it gets no names (none kept, or the
+/// copy could not be made, as before). A namespace that cannot be made
+/// refuses the start (EPERM): never the copy instead.
+fn child_registry(services: &taaj::services::Services, name: &str, listed: &[String]) -> Result<Option<Handle>, c_int> {
+    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
+    let handing = crate::imaged::handing(listed);
+    crate::imaged::registry_for(
+        handing,
+        || taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+        || {
+            let kept: Vec<(&str, &str)> = listed.iter().filter_map(|listed| crate::imaged::handed_on(listed)).collect();
+            services.narrow(&registry_label(name), &kept).map_err(|_| EPERM)
+        },
+    )
+}
+
+/// A namespace's label for the registry's log, from the program's name,
+/// as the shell makes one: the last part of a path, each character a
+/// name may not have (registry::protocol::valid_name) as '-' - a label
+/// the registry refuses would refuse the start.
+fn registry_label(name: &str) -> String {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let label: String = last
+        .chars()
+        .take(32) // registry::protocol::NAME_MAX
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' { c } else { '-' })
+        .collect();
+    if label.is_empty() { String::from("program") } else { label }
+}
+
 /// A registry for a program in a tree of its own: this program's names,
 /// each meaning what it means here, but the file services - "files",
 /// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
@@ -1900,11 +1966,18 @@ pub(crate) fn find_command(name: &str) -> Option<String> {
 /// nothing is left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
-    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).map(|name| (name, name)).collect();
+    // Nor a carried name (k261-cargo-1), nor build-code (k261-cargo-2):
+    // a box is never handed one.
+    let kept: Vec<(&str, &str)> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages") && !crate::imaged::withheld(name))
+        .map(|name| (name, name))
+        .collect();
     if kept.is_empty() {
         return Ok(None);
     }
-    services.narrow(name, &kept).map(Some).map_err(|_| EPERM)
+    services.narrow(&registry_label(name), &kept).map(Some).map_err(|_| EPERM)
 }
 
 /// A registry for a package's program (J99, j99-system-2): of `uses` -
@@ -1918,7 +1991,16 @@ fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'
         return Ok(None);
     }
     let listed = services.list().map_err(|_| EPERM)?;
-    let has: Vec<&str> = listed.iter().map(String::as_str).filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).collect();
+    // Never a withheld name (k261-cargo-2: a carried name, build-code),
+    // whatever a package's manifest says it uses - as `child_registry`
+    // and `sandbox_registry` hand none (stack-night-2: j99-system-2's
+    // package programs met k261-cargo-2 here).
+    let has: Vec<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages"))
+        .filter(|name| crate::imaged::handed_on(name).is_some())
+        .collect();
     let given = crate::command::granted(uses, &has);
     if given.is_empty() {
         return Ok(None);
@@ -1969,6 +2051,7 @@ fn ask_init(
     file: &str,
     directory: &str,
     image: Handle,
+    file_size: u64,
     name: &str,
     arguments: &[String],
     standard: Standard,
@@ -1978,6 +2061,8 @@ fn ask_init(
     exec: bool,
     stopped: bool,
     group: Option<Handle>,
+    listed: &[String],
+    carry: bool,
 ) -> Result<Handle, c_int> {
     use abi::startup::{ERROR_ELSEWHERE, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -1999,10 +2084,18 @@ fn ask_init(
         standard.close();
         return Err(EPERM); // not given the right to start programs
     };
-    // A copy to hand down, which the new program may hand down again.
-    use taaj::rights::{DUPLICATE, SEND, TRANSFER};
+    // A copy to hand down, which the new program may hand down again -
+    // or, from a program holding a withheld name, a namespace of the
+    // child's own (k261-cargo-1, k261-cargo-2).
     let registry = match (root, grants) {
-        (None, None) => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+        (None, None) => match child_registry(&services, name, listed) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
+                return Err(code);
+            }
+        },
         // In a tree of its own: every name this program has, but the
         // files. None at all if those were all.
         (Some(_), None) => match sandbox_registry(&services, name) {
@@ -2143,10 +2236,32 @@ fn ask_init(
     // is its file's own name, cut there if need be. Which file it is goes
     // apart, in `file`.
     let name = process_name(name);
-    let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
+    // build-code asked for (k261-cargo-2; `carry`): on carried.build-code's
+    // channel, which this program holds - asked only then (the third
+    // review: on init's own channel init ignores it). The channel is
+    // looked up for this start and let go of after it; not found, the
+    // start is refused (EPERM), as every failure on this path.
+    let mut carried = match carry {
+        true => match services.lookup(crate::imaged::CARRIED_CODE) {
+            Ok(channel) => Some(channel),
+            Err(_) => {
+                close_given(&given);
+                return Err(EPERM);
+            }
+        },
+        false => None,
+    };
+    // Until the request is sent: the handles, and that channel too.
+    let give_up = |given: &[Handle], carried: Option<Handle>| {
+        close_given(given);
+        if let Some(channel) = carried {
+            let _ = taaj::close(channel);
+        }
+    };
+    let encode = |flags: u16, message: &mut [u8]| abi::init::Run { kind, flags, name, directory, file: &whole, arguments }.encode(message);
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let Some(size) = request.encode(&mut message) else {
-        close_given(&given);
+    let Some(mut size) = encode(if carry { flags | abi::init::CARRY_CODE } else { flags }, &mut message) else {
+        give_up(&given, carried);
         return Err(E2BIG);
     };
     // An exec's (J57, abi::init::EXEC): this process's ticket, last
@@ -2156,45 +2271,98 @@ fn ask_init(
         match taaj::exec_ticket() {
             Ok(ticket) => given.push(ticket),
             Err(_) => {
-                close_given(&given);
+                give_up(&given, carried);
                 return Err(ENOMEM);
             }
         }
     }
-    let Ok((mine, theirs)) = taaj::channel_create() else {
-        close_given(&given);
-        return Err(ENOMEM);
-    };
-    given.push(theirs);
-    // One call for the request and its answer (call-reply-1, K212): init
-    // is woken onto this CPU and the answer back, where a send and then
-    // a receive woke each across CPUs (spawn-7). The request goes on the
-    // channel every asker shares; the answer comes at `mine`, whose far
-    // end the request carries. (How much a start gains depends on init
-    // waiting soon after it answers: call-reply-1's journal.)
     let mut answer = [0u8; 128];
-    let mut process = [0u64; 1];
-    let mut sent = taaj::call_reply(init, &message[..size], &given, mine, &mut answer, &mut process, None);
-    // init's end gone, the request not sent (spawn-10): the handle kept
-    // is an init's that has ended - an init started again has another.
-    // Looked up afresh, and asked once more; the handles are still ours.
-    if let Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }) = sent {
-        if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
-            sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+    // Room for every handle sent: a busy answer brings them all back.
+    let mut process = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let mut busy = 0;
+    let (reply, mine) = loop {
+        let Ok((mine, theirs)) = taaj::channel_create() else {
+            give_up(&given, carried);
+            return Err(ENOMEM);
+        };
+        given.push(theirs);
+        // One call for the request and its answer (call-reply-1, K212):
+        // init is woken onto this CPU and the answer back, where a send
+        // and then a receive woke each across CPUs (spawn-7). The request
+        // goes on the channel every asker shares; the answer comes at
+        // `mine`, whose far end the request carries. (How much a start
+        // gains depends on init waiting soon after it answers:
+        // call-reply-1's journal.)
+        let mut sent = taaj::call_reply(carried.unwrap_or(init), &message[..size], &given, mine, &mut answer, &mut process, None);
+        // init's end gone, the request not sent (spawn-10): the handle
+        // kept is an init's that has ended - an init started again has
+        // another. Looked up afresh, and asked once more; the handles are
+        // still ours. (carried.build-code's channel, just looked up, is
+        // not kept.)
+        if let (Err(taaj::CallReplyError { error: taaj::Error::PeerClosed, sent: false }), None) = (&sent, carried) {
+            if let Some(again) = taaj::start::kept_again(taaj::start::Kept::Init, init) {
+                sent = taaj::call_reply(again, &message[..size], &given, mine, &mut answer, &mut process, None);
+            }
         }
-    }
-    let reply = match sent {
-        Ok(reply) => Ok(reply),
-        Err(failed) if !failed.sent => {
-            close_given(&given); // not sent: still ours
-            let _ = taaj::close(mine);
-            return Err(EIO);
+        let reply = match sent {
+            Ok(reply) => Ok(reply),
+            Err(failed) if !failed.sent => {
+                give_up(&given, carried); // not sent: still ours
+                let _ = taaj::close(mine);
+                return Err(EIO);
+            }
+            // Sent, the wait broken off (a signal's handler ran): the
+            // answer still comes to `mine` - waited for there, never asked
+            // twice.
+            Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
+            Err(failed) => Err(failed.error),
+        };
+        // Busy (abi::init::BUSY, the third review): init could not check
+        // one more start for build-code now, and handed every handle but
+        // the reply's channel back, in order. Asked again a little later
+        // (`after_busy`: longer each time, drawn, some 2 to 3 s in all);
+        // then without build-code, on init's own channel, from the image
+        // imaged prepares (as any start) - said on standard error, never
+        // silently (the fourth review).
+        match reply {
+            Ok((n, count)) if carried.is_some() && &answer[..n] == abi::init::BUSY && count + 1 == given.len() => {
+                let _ = taaj::close(mine);
+                given.clear();
+                given.extend_from_slice(&process[..count]);
+                busy += 1;
+                match crate::imaged::after_busy(busy, taaj::monotonic_ns() ^ taaj::process_id()) {
+                    crate::imaged::AfterBusy::Again(ticks) => {
+                        taaj::sleep(ticks);
+                        continue;
+                    }
+                    crate::imaged::AfterBusy::Without(said) => {
+                        let line = alloc::format!("posix_spawn: {said}\n");
+                        // SAFETY: the line's bytes, for as long as the call.
+                        let _ = unsafe { crate::descriptors::write(2, line.as_ptr().cast(), line.len()) };
+                    }
+                }
+                if let Some(channel) = carried.take() {
+                    let _ = taaj::close(channel);
+                }
+                match prepared(file, given[0], file_size) {
+                    Ok(image) => given[0] = image,
+                    Err(code) => {
+                        close_given(&given);
+                        return Err(code);
+                    }
+                }
+                let Some(length) = encode(flags, &mut message) else {
+                    close_given(&given);
+                    return Err(E2BIG);
+                };
+                size = length;
+            }
+            reply => break (reply, mine),
         }
-        // Sent, the wait broken off (a signal's handler ran): the answer
-        // still comes to `mine` - waited for there, never asked twice.
-        Err(taaj::CallReplyError { error: taaj::Error::Interrupted, .. }) => taaj::receive(mine, &mut answer, &mut process),
-        Err(failed) => Err(failed.error),
     };
+    if let Some(channel) = carried {
+        let _ = taaj::close(channel);
+    }
     // No answer taken, the request sent: it may still be at `mine` (one
     // too big for `answer`, no room for its handle; call-reply-1's
     // BufferTooSmall keeps it there). Taken and its handle closed first
@@ -2209,9 +2377,7 @@ fn ask_init(
     match reply {
         Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
         Ok((n, count)) => {
-            if count > 0 {
-                let _ = taaj::close(process[0]);
-            }
+            close_given(&process[..count]);
             Err(if answer[..n].ends_with(b"is not a program") { ENOEXEC } else { EIO })
         }
         Err(_) => Err(EIO),
