@@ -3760,11 +3760,16 @@ fn main() -> i64 {
     // The platform handles sealed (the third review of platform-dev-1):
     // the device tree's nodes the `dt` rows name were asked for above,
     // and no new platform device is given from now on - a driver started
-    // again is given its node's device again. On a PC power seals once
-    // it has asked for what the AML describes (it runs on, and its asks
-    // may come after this); init asks for nothing with the handle there,
-    // and keeps it only to give a power started again.
-    if platform != 0 && !power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI) {
+    // again is given its node's device again. On a PC whose power runs
+    // with the handle, power seals once it has asked for what the AML
+    // describes (it runs on, and its asks may come after this); init asks
+    // for nothing with the handle then, and keeps it only to give a power
+    // started again - sealing it itself if power is given up on. Anywhere
+    // else - a tree's machine, or a PC where no power runs with it (a
+    // recovery start, say) - init seals now (the fourth review).
+    let acpi = power.is_some_and(|(info, _, _)| info.kind == abi::power::ACPI);
+    let power_holds = services.iter().any(|s| !s.absent && !s.given_up && s.grants.iter().any(|&(handle, _)| handle == platform));
+    if platform != 0 && !(acpi && power_holds) {
         match taaj::device::platform_seal(platform) {
             Ok(()) => println!("[init] the platform handle sealed: no new platform device from now on"),
             Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
@@ -4288,6 +4293,16 @@ fn main() -> i64 {
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
             let_go_of_hold(&keeper, service.name);
+            // The platform handle's holder will not come back to seal it
+            // (power, on a PC, dying before its asks were done): sealed
+            // here, so that nothing asks again later (platform-dev-1's
+            // fourth review).
+            if platform != 0 && service.grants.iter().any(|&(handle, _)| handle == platform) {
+                match taaj::device::platform_seal(platform) {
+                    Ok(()) => println!("[init] the platform handle sealed: {} was given up on", service.name),
+                    Err(error) => println!("[init] the platform handle could not be sealed ({error:?})"),
+                }
+            }
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
