@@ -37,14 +37,24 @@ X264_SHA=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 VPX_TAR=$TOOLS/libvpx-1.17.0.tar.gz
 VPX_SHA=1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
 stamp="9.1 $X264_COMMIT 1.17.0"
-if [ -x "$PREFIX/bin/ffmpeg" ] && [ "$(cat "$PREFIX/.stamp" 2>/dev/null)" = "$stamp" ]; then
-    echo "$PREFIX/bin/ffmpeg"
-    exit 0
-fi
+# A whole build is there: the stamp is written after the install.
+built() {
+    if [ -x "$PREFIX/bin/ffmpeg" ] && [ "$(cat "$PREFIX/.stamp" 2>/dev/null)" = "$stamp" ]; then
+        echo "$PREFIX/bin/ffmpeg"
+        exit 0
+    fi
+}
+built
 
 mkdir -p "$TOOLS"
 exec 9> "$TOOLS/ffmpeg-host.lock"
 flock 9
+# Asked again with the lock held: a call that waited here for another
+# to build must use that build, not delete it below and build again -
+# test64's video-codecs64 and aarch64-video-codecs parts call this at
+# once, and the second's `rm -rf "$PREFIX"` took the first's ffmpeg
+# away while it ran (stack-night-1's test64).
+built
 fetch() { # fetch FILE URL SHA256
     if [ ! -f "$1" ]; then
         echo "host-ffmpeg: downloading $(basename "$1")..." >&2

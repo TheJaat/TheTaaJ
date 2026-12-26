@@ -70,7 +70,10 @@ impl State {
         };
         let (good, trying, left) = (field(b"good=")?, field(b"try=")?, field(b"left=")?);
         (matches!(good, b'a' | b'b') && matches!(trying, b'a' | b'b' | b'-') && left.is_ascii_digit())
-            .then_some(State { good, trying, left: left - b'0' })
+            // `then`, not `then_some`: the State is built only once
+            // `left` is known to be a digit; eagerly, a corrupt
+            // boot.state's non-digit below b'0' underflows `left - b'0'`.
+            .then(|| State { good, trying, left: left - b'0' })
     }
 
     fn text(&self) -> [u8; STATE_SIZE] {
