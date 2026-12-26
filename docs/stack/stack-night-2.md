@@ -514,3 +514,16 @@ TheTaaJ:
   the image, inside k220-k245-1's `resume_or_why`: `Err((1,
   NotResumed::NoImage))` - the image is already removed.
 - kernel64 built, no warnings.
+
+### 13. ipcparts-fix-1 (391c9fc69; TheKernel 5e6c7567)
+
+Already in, in substance: main's ipcparts-line-1 (entry 1316) carries
+the same fix (`ipcbench ways` after the untraced calls) and its journal
+(1254-k251-parts-1's bug 1, the same text) - the merge changes no file.
+- kernel64/scripts/ipcparts-test.sh: ours (ipcparts-line-1's STEPS: each
+  trace started on its program's line, `ipcbench ways` after the
+  untraced calls); theirs' STEPS was the same but for the trace on a
+  line of its own, which ipcparts-line-1 fixed.
+- user/src/bin/ipcbench.rs: ours (`ways` with k251-regs-1's register
+  comparison and k251's both ways; theirs' `ways` has the second only).
+- Nothing to build beyond the test script (`sh -n` passes).
