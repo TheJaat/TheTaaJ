@@ -189,9 +189,16 @@ unsafe fn set(target: Result<Option<Target>, c_int>, name: *const c_char, value:
         Ok(None) => return fail(EPERM),
         Err(code) => return fail(code),
     };
+    // The type it has, kept if the value fits it. A file's channel opened
+    // to write only (O_WRONLY: the file service refuses it the
+    // attributes, NotPermitted - they are user data, k275-chooser-1)
+    // cannot say: the value is written as given, raw - unless the caller
+    // asked that it be there already or not (XATTR_CREATE, XATTR_REPLACE),
+    // which cannot be told either: EPERM.
     let had = match target.read(attribute) {
         Ok((kind, _)) => Some(kind),
         Err(FileError::Refused(Status::NoAttribute)) => None,
+        Err(FileError::Refused(Status::NotPermitted)) if flags == 0 => None,
         Err(error) => return fail(refused(error)),
     };
     match (had, flags) {

@@ -28,11 +28,11 @@
 //! else. And a file opened with `open::WRITE` but not `open::READ` is
 //! written only (k275-chooser-1): its channel refuses every request that
 //! would give what is in the file (`gives_contents`: READ, READ_INTO,
-//! READ_INTO_AT, MAP, STREAM_IN; and LIST, QUERY and READLINK, which a
-//! file never answers anyway) with NotPermitted, and no channel that
-//! reads can be opened from it - so a program can be handed one file to
-//! write, as the file chooser hands a save, and not read it. Its STAT
-//! and its attributes are still said (`gives_contents` says why). One
+//! READ_INTO_AT, MAP, STREAM_IN, ATTRS, ATTR_READ; and LIST, QUERY and
+//! READLINK, which a file never answers anyway) with NotPermitted, and
+//! no channel that reads can be opened from it - so a program can be
+//! handed one file to write, as the file chooser hands a save, and not
+//! read it. Its STAT is still said, as fstat on O_WRONLY. One
 //! exception, POSIX's: a file opened to read from a channel
 //! that may change files may still be marked changed now (TOUCH), as
 //! anyone who may write a file may stamp it (futimens on O_RDONLY).
@@ -1073,21 +1073,28 @@ fn list_seen(store: &mut impl Store, dir: &str, from: u64, ids: bool, out: &mut 
     Ok(listing.length())
 }
 
-/// Whether request `op` gives what is in a file - its bytes - and so
-/// is refused on a file's channel opened to write only (`Node::reads`).
-/// MAP is here whether it is asked for reading or writing: the pages
-/// hold the file's bytes either way. LIST, QUERY and READLINK no file
-/// answers at all (NotDirectory, not a link): here so that none ever
-/// could.
+/// Whether request `op` gives what is in a file - its bytes, or its
+/// attributes - and so is refused on a file's channel opened to write
+/// only (`Node::reads`). MAP is here whether it is asked for reading or
+/// writing: the pages hold the file's bytes either way. The attributes
+/// (ATTRS, ATTR_READ) are user data on TaajFS (J111's tags, ratings),
+/// and a kept save's file is given the replaced file's before the
+/// rename (`save::put_in_place`): the channel is the whole permission
+/// here, as Linux's inode MAY_READ check is there. LIST, QUERY and
+/// READLINK no file answers at all (NotDirectory, not a link): here so
+/// that none ever could. (`no_request_on_a_write_only_channel_gives_what_
+/// the_file_holds` sends every request byte there is.)
 ///
 /// Answered still: what says *of* the file - STAT, ACCESS, WATCH, LOCK's
-/// GET - as fstat does on a descriptor opened O_WRONLY; and its
-/// attributes (ATTRS, ATTR_READ), as Linux's fgetxattr and flistxattr
-/// are on one: libc's fsetxattr reads an attribute's type before it
-/// writes it (`xattr.rs`'s `set`), and cp gives a copy its attributes
-/// through the descriptor it writes.
+/// GET - as fstat does on a descriptor opened O_WRONLY. Writing an
+/// attribute (ATTR_WRITE, ATTR_REMOVE) is a change, allowed; libc's
+/// fsetxattr, which asks an attribute's type first to keep it, writes
+/// as given when that is refused (`xattr.rs`'s `set`).
 fn gives_contents(op: u8) -> bool {
-    matches!(op, protocol::READ | protocol::READ_INTO | protocol::READ_INTO_AT | protocol::MAP | protocol::STREAM_IN | protocol::LIST | protocol::QUERY | protocol::READLINK)
+    matches!(
+        op,
+        protocol::READ | protocol::READ_INTO | protocol::READ_INTO_AT | protocol::MAP | protocol::STREAM_IN | protocol::ATTRS | protocol::ATTR_READ | protocol::LIST | protocol::QUERY | protocol::READLINK
+    )
 }
 
 /// A node's record (`describe`) has a view: a bit of its fourth byte.
@@ -2062,6 +2069,48 @@ mod tests {
         assert_eq!(&into, b"...window...");
     }
 
+    /// Every request byte there is, on a write-only file's channel (the
+    /// second review's W1): none answers with what the file holds - its
+    /// bytes, an attribute's name or value - and each `gives_contents`
+    /// names is refused NotPermitted. A request added later that gives
+    /// them, and is not named there, fails here. The same requests on a
+    /// channel that reads do give them (the check can see a leak).
+    #[test]
+    fn no_request_on_a_write_only_channel_gives_what_the_file_holds() {
+        const BYTES: &[u8] = b"bytes-of-the-file";
+        const NAME: &str = "name-of-an-attribute";
+        const VALUE: &[u8] = b"value-of-an-attribute";
+        let holds = |payload: &[u8]| [BYTES, NAME.as_bytes(), VALUE].iter().any(|secret| payload.windows(secret.len()).any(|w| w == *secret));
+        let mut leaked_when_read = 0;
+        for op in 0..=255u8 {
+            // The service's own test requests: stop it, or hold it.
+            if matches!(op, protocol::CRASH | protocol::STALL) {
+                continue;
+            }
+            for writes_only in [true, false] {
+                let mut store = disk();
+                let mut nodes = Nodes::new(&mut store);
+                assert_eq!(write(&mut nodes, &mut store, ROOT, "f", BYTES), Status::Ok);
+                let mut data = [0u8; 64];
+                let length = protocol::attribute_data(&mut data, NAME, VALUE).unwrap();
+                assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "f", u64::from(taajfs::format::attribute_type::RAW), &data[..length]).0, Status::Ok);
+                let flags = if writes_only { open::WRITE } else { open::READ | open::WRITE };
+                let id = open_node(&mut nodes, &mut store, ROOT, "f", flags).unwrap();
+                // The attribute's name as the data: what ATTR_READ asks by.
+                let (status, payload) = ask(&mut nodes, &mut store, id, op, "", 0, NAME.as_bytes());
+                if !writes_only {
+                    leaked_when_read += usize::from(holds(&payload));
+                    continue;
+                }
+                assert!(!holds(&payload), "request {op} gave what the file holds ({status:?})");
+                if gives_contents(op) {
+                    assert_eq!(status, Status::NotPermitted, "request {op}");
+                }
+            }
+        }
+        assert!(leaked_when_read >= 3, "READ, ATTRS and ATTR_READ give them on a channel that reads ({leaked_when_read})");
+    }
+
     /// k275-chooser-1: a file opened with WRITE and not READ is written
     /// only - the file chooser hands a save so. Every request that would
     /// give what it holds is refused, and no channel that reads comes
@@ -2081,8 +2130,10 @@ mod tests {
             for (op, data) in [(protocol::READ, &[][..]), (protocol::READLINK, &[][..]), (protocol::LIST, &[][..]), (protocol::QUERY, &b"rating == 3"[..])] {
                 assert_eq!(ask(nodes, store, id, op, "", 0, data).0, Status::NotPermitted, "op {op}");
             }
-            // Its attributes are said, as fgetxattr on O_WRONLY.
-            assert_eq!(ask(nodes, store, id, protocol::ATTR_READ, "", 0, b"rating").0, Status::Ok);
+            // Nor its attributes (user data: the replaced file's, after a
+            // kept save).
+            assert_eq!(ask(nodes, store, id, protocol::ATTR_READ, "", 0, b"rating").0, Status::NotPermitted);
+            assert_eq!(ask(nodes, store, id, protocol::ATTRS, "", 0, &[]).0, Status::NotPermitted);
             assert_eq!(ask(nodes, store, id, protocol::STAT, "", 0, &[]).0, Status::Ok, "as fstat on O_WRONLY");
             let mut message = [0u8; MESSAGE_MAX];
             let mut reply = [0u8; MESSAGE_MAX];
@@ -2120,9 +2171,17 @@ mod tests {
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
         let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::DIRECTORY | open::WRITE).unwrap();
         assert_eq!(ask(&mut nodes, &mut store, dir, protocol::LIST, "", 0, &[]).0, Status::Ok);
-        // Renamed over another file, as a kept save is: still written only.
+        // Renamed over another file, as a kept save is - the target's
+        // attributes given to it first (save::put_in_place): still
+        // written only, and the replaced file's attributes not said.
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/target", b"the user's"), Status::Ok);
+        let tag = protocol::attribute_data(&mut data, "tag", b"private").unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "d/target", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_WRITE, "secret", u64::from(taajfs::format::attribute_type::RAW), &data[..tag]).0, Status::Ok);
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::RENAME, "secret", 0, b"d/target").0, Status::Ok);
         refused(&mut nodes, &mut store, saving);
+        assert_eq!(ask(&mut nodes, &mut store, saving, protocol::ATTR_READ, "", 0, b"tag").0, Status::NotPermitted);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::ATTR_READ, "d/target", 0, b"tag").0, Status::Ok, "it is there");
         // Kept with the hold and restored: written only still. A record
         // saying a directory is written only is nonsense.
         let record = nodes.describe(saving).unwrap();
