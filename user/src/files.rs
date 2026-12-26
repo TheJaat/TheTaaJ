@@ -224,13 +224,13 @@ pub struct Files {
     /// (unix-named-2's reviews): the file service counts a bind's port
     /// against the client of the channel it came on, and `requests` - a
     /// root's - is every program's that was given it. A bind or connect
-    /// whose way is `requests` goes on this twin, and never on
-    /// `requests` itself (`socket_way`). Opened at the first, under the
-    /// lock - a thread that finds another opening it waits for it -
-    /// and opened again, once a request, if it is gone (the service
-    /// started again) or was refused. Kept as an `Arc` so a twin found
-    /// gone is closed only once no thread asks on it any more. Shared as
-    /// `root` is.
+    /// whose way is `requests` goes on a twin (open::SOCKETS), never on
+    /// `requests` itself (`socket_exchange`). The lock is only ever
+    /// tried, and held for no system call and no wait: a thread that
+    /// finds it held - another thread, or itself in a signal handler -
+    /// opens a twin of its own for the one request. Kept as an `Arc` so
+    /// a twin replaced is closed only once no thread asks on it any
+    /// more. Shared as `root` is.
     socket_twin: Arc<Mutex<Option<Arc<File>>>>,
     /// The channels whose service answered a MAP NotPermitted - it keeps
     /// no copies: the memory store, ext4, FAT, packages - and until when
@@ -327,7 +327,7 @@ impl PrivateRoot {
         if self.state.compare_exchange(ROOT_NOT_YET, ROOT_OPENING, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return None;
         }
-        let Some(file) = open_twin(requests, patience) else {
+        let Some(file) = open_twin(requests, patience, 0) else {
             self.state.store(ROOT_NEVER, Ordering::Release);
             return None;
         };
@@ -340,13 +340,14 @@ impl PrivateRoot {
     }
 }
 
-/// A twin of the directory `requests` is (open::TWIN, with open::HERE),
-/// asked the old way on `requests`: answered in place from then on. None
-/// if the service refuses it or does not answer.
-fn open_twin(requests: Handle, patience: u64) -> Option<File> {
+/// A twin of the directory `requests` is (open::TWIN, with open::HERE,
+/// and `more`: open::SOCKETS or nothing), asked the old way on
+/// `requests`: answered in place from then on. None if the service
+/// refuses it or does not answer.
+fn open_twin(requests: Handle, patience: u64, more: u64) -> Option<File> {
     let (ours, theirs) = crate::channel_create().ok()?;
     let mut reply = MessageBuffer::zeroed();
-    match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE), &[theirs], &mut reply) {
+    match exchange(requests, patience, Request::new(protocol::OPEN, "", open::TWIN | open::HERE | more), &[theirs], &mut reply) {
         Ok(_) => Some(File { channel: ours, kind: Kind::Directory, patience, line: Line::on() }),
         Err(_) => {
             let _ = crate::close(ours);
@@ -618,26 +619,59 @@ impl Files {
         (self.privately(way, op, number, &sent), sent, mount)
     }
 
-    /// This program's twin of `requests` for a named socket's request
-    /// (`socket_twin`): the one open, or one opened now - once, if there
-    /// is none or the one there is gone. WouldBlock (EAGAIN) if the
-    /// service will not make one now (its table full, a timeout): never
-    /// `requests` in its place, where the bind would count against every
-    /// root holder's one client (the third review).
-    fn socket_way(&self) -> Result<Arc<File>, FileError> {
-        let mut twin = self.socket_twin.lock();
-        if let Some(file) = twin.as_ref() {
-            // Between requests nothing waits on the twin: ready means the
-            // service that made it has ended (`PrivateRoot::get`).
-            if matches!(crate::poll(&[file.channel]), Ok(None)) {
-                return Ok(Arc::clone(file));
+    /// A named socket's `request` whose way is `requests`, on this
+    /// program's twin of it (`socket_twin`), with the far end of a
+    /// channel `make` makes: this end, and how the request went. Never
+    /// on `requests`, where the bind would count against every root
+    /// holder's one client (the third review). The twin kept, or one
+    /// opened now; if the one kept is found gone - the request refused
+    /// PeerClosed, its channel closed - one more is opened and the
+    /// request asked once more on it. Busy if the service will not make
+    /// one (its open-files table full, a timeout): libc says ENOBUFS for
+    /// a bind, EAGAIN - not asked again - for a connect.
+    fn socket_exchange(&self, request: Request, make: fn() -> Result<(Handle, Handle), crate::Error>, reply: &mut [u8; MESSAGE_MAX]) -> Result<(Handle, Result<usize, FileError>), FileError> {
+        // Only tried, and held for a clone: never a wait (`socket_twin`).
+        let seen = self.socket_twin.try_lock().map(|slot| slot.clone());
+        let (mut twin, mut fresh) = match seen {
+            Some(Some(file)) => (file, false),
+            Some(None) => (self.socket_twin_opened(Some(None))?, true),
+            None => (self.socket_twin_opened(None)?, true),
+        };
+        loop {
+            let (ours, theirs) = make().map_err(FileError::Unreachable)?;
+            match exchange(twin.way(), self.patience, request, &[theirs], reply) {
+                // The channel closed under it: the twin is gone (`ids_past`
+                // in serve.rs says how one was). Readiness would not say
+                // so - an answer to another thread may lie there.
+                Err(FileError::Unreachable(crate::Error::PeerClosed)) if !fresh => {
+                    let _ = crate::close(ours);
+                    twin = self.socket_twin_opened(Some(Some(&twin)))?;
+                    fresh = true;
+                }
+                done => return Ok((ours, done)),
             }
         }
-        // None yet, or gone: dropped here (closed once the last thread
-        // asking on it lets go), and one asked for again, once.
-        *twin = None;
-        let file = Arc::new(open_twin(self.requests, self.patience).ok_or(FileError::Refused(Status::WouldBlock))?);
-        *twin = Some(Arc::clone(&file));
+    }
+
+    /// A twin for sockets opened now (`socket_exchange`): put in
+    /// `socket_twin` if the slot still holds what was `seen` there (None:
+    /// the slot was not looked at, or is held now - then the twin serves
+    /// this request alone, and is closed after it). What it replaces is
+    /// closed after the lock is let go, once nobody asks on it.
+    fn socket_twin_opened(&self, seen: Option<Option<&Arc<File>>>) -> Result<Arc<File>, FileError> {
+        let file = Arc::new(open_twin(self.requests, self.patience, open::SOCKETS).ok_or(FileError::Refused(Status::Busy))?);
+        let mut replaced = None;
+        if let (Some(seen), Some(mut slot)) = (seen, self.socket_twin.try_lock()) {
+            let same = match (slot.as_ref(), seen) {
+                (None, None) => true,
+                (Some(there), Some(seen)) => Arc::ptr_eq(there, seen),
+                _ => false,
+            };
+            if same {
+                replaced = slot.replace(Arc::clone(&file));
+            }
+        }
+        drop(replaced);
         Ok(file)
     }
 
@@ -833,16 +867,18 @@ impl Files {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (channel, sent, _) = self.route_for(op, number, &name);
-            // A named socket's request on `requests`: on this program's
-            // own twin, or not at all (`socket_way`).
-            let twin = match (op, channel) {
-                (protocol::SOCK_BIND | protocol::SOCK_CONNECT, way) if way.line.is_none() && way.channel == self.requests => Some(self.socket_way()?),
-                _ => None,
-            };
-            let channel = twin.as_ref().map_or(channel, |file| file.way());
-            let (ours, theirs) = make().map_err(FileError::Unreachable)?;
+            let request = Request { op, name: &sent, number, data };
             let mut reply = MessageBuffer::zeroed();
-            match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
+            // A named socket's request on `requests`: on this program's
+            // own twin, or not at all (`socket_exchange`).
+            let socket = matches!(op, protocol::SOCK_BIND | protocol::SOCK_CONNECT) && channel.line.is_none() && channel.channel == self.requests;
+            let (ours, done) = if socket {
+                self.socket_exchange(request, make, &mut reply)?
+            } else {
+                let (ours, theirs) = make().map_err(FileError::Unreachable)?;
+                (ours, exchange(channel, self.patience, request, &[theirs], &mut reply))
+            };
+            match done {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec(), self.path(&name))),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
@@ -1370,8 +1406,8 @@ impl Files {
     /// connector's end. Exists for a name in use; NotSupported where the
     /// store has no socket nodes. A symbolic link as the last name is
     /// not followed (Exists, as Linux's EADDRINUSE). Asked on this
-    /// program's own twin of the root (`socket_way`): WouldBlock (EAGAIN)
-    /// if the service will not make one now. So is `sock_connect`.
+    /// program's own twin of the root (`socket_exchange`): Busy if the
+    /// service will not make one. So is `sock_connect`.
     pub fn sock_bind(&self, path: &str, kind: u64, mode: u32, pid: u32) -> Result<Handle, FileError> {
         let mut data = [0u8; 8];
         data[..4].copy_from_slice(&mode.to_le_bytes());

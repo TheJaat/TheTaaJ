@@ -255,6 +255,13 @@ pub mod protocol {
         /// that answers in place takes it, anything else refuses it
         /// (BadRequest) and the client goes on asking here.
         pub const TWIN: u64 = 512;
+        /// With TWIN (unix-named-2's fourth review): the twin is for a
+        /// program's named sockets' requests (SOCK_BIND, SOCK_CONNECT),
+        /// which have no other channel to go on - the root's own would
+        /// count them against every root holder. Not a saving of time,
+        /// so not held to TWIN's three quarters of the open-files table:
+        /// refused Busy only where an open is, at OPEN_MAX. Not in ALL.
+        pub const SOCKETS: u64 = 1024;
     }
 
     /// A request's first byte with this bit set (j115-13): answer it on

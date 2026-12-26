@@ -672,7 +672,8 @@ impl Nodes {
     /// channel means what it means on this one, and is allowed or
     /// refused the same. As `open` replies. Counted as any open node, and
     /// refused Busy past three quarters of OPEN_MAX: the client then goes
-    /// on with `id`'s channel.
+    /// on with `id`'s channel. A twin for sockets (open::SOCKETS) is
+    /// refused only at OPEN_MAX.
     pub fn twin(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<NodeId>) {
         self.last_opened = Opened::Unchanged;
         match self.twinned(store, id, message, &mut reply[1..]) {
@@ -689,9 +690,10 @@ impl Nodes {
 
     fn twinned(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<(usize, NodeId), Status> {
         let request = Request::decode(message).filter(|request| request.op == protocol::OPEN).ok_or(Status::BadRequest)?;
-        if request.number != open::TWIN || !request.name.is_empty() {
+        if request.number & !open::SOCKETS != open::TWIN || !request.name.is_empty() {
             return Err(Status::BadRequest);
         }
+        let for_sockets = request.number & open::SOCKETS != 0;
         let node = self.get(id).ok_or(Status::BadRequest)?;
         if node.gone {
             return Err(Status::NotFound);
@@ -699,10 +701,14 @@ impl Nodes {
         if node.kind != Kind::Directory {
             return Err(Status::NotDirectory);
         }
-        // A twin only saves time: refused while a quarter of the table is
-        // all that is left, so that clients' twins never take the room
-        // their real opens need. The client goes on without (Busy).
-        if self.open_count() >= protocol::OPEN_MAX / 4 * 3 {
+        // A private root only saves time: refused while a quarter of the
+        // table is all that is left, so that clients' twins never take
+        // the room their real opens need - the client goes on without
+        // (Busy). A twin for sockets (open::SOCKETS) is needed - its
+        // requests go nowhere else - so it may take that last quarter, as
+        // an open may.
+        let most = if for_sockets { protocol::OPEN_MAX } else { protocol::OPEN_MAX / 4 * 3 };
+        if self.open_count() >= most {
             return Err(Status::Busy);
         }
         let node = Node { path: node.path.clone(), kind: Kind::Directory, access: node.access, may_touch: node.may_touch, removed: false, gone: false, view: node.view.clone(), client: node.client };
@@ -1508,8 +1514,13 @@ mod tests {
 
     /// A twin (open::TWIN) of node `id`.
     fn twin_of(nodes: &mut Nodes, store: &mut impl Store, id: NodeId) -> Result<NodeId, Status> {
+        twin_with(nodes, store, id, open::TWIN)
+    }
+
+    /// A twin of node `id` asked with `flags`.
+    fn twin_with(nodes: &mut Nodes, store: &mut impl Store, id: NodeId, flags: u64) -> Result<NodeId, Status> {
         let mut message = [0u8; MESSAGE_MAX];
-        let length = Request::new(protocol::OPEN, "", open::TWIN).encode(&mut message).unwrap();
+        let length = Request::new(protocol::OPEN, "", flags).encode(&mut message).unwrap();
         let mut reply = [0u8; MESSAGE_MAX];
         match nodes.twin(store, id, &message[..length], &mut reply) {
             (n, Some(node)) => {
@@ -2217,6 +2228,33 @@ mod tests {
         assert!(twin_of(&mut nodes, &mut store, ROOT).is_ok(), "the last twin there is room for");
         assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy));
         assert!(open_node(&mut nodes, &mut store, ROOT, "f", open::READ).is_ok(), "a real open still has room");
+    }
+
+    /// A twin for sockets (unix-named-2's fourth review) is what a
+    /// program's binds and connects go on, nowhere else: at three
+    /// quarters of the table, where a private root is refused, it is
+    /// made - up to the table's end, where an open is refused too. A
+    /// root's, it is in the root holders' pool.
+    #[test]
+    fn a_twin_for_sockets_has_the_last_quarter_of_the_table_too() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"x"), Status::Ok);
+        while nodes.open_count() < protocol::OPEN_MAX / 4 * 3 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert_eq!(twin_of(&mut nodes, &mut store, ROOT), Err(Status::Busy), "a private root: refused");
+        let sockets = twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).unwrap();
+        assert_eq!(nodes.client(sockets).unwrap() & ROOT_POOL, ROOT_POOL);
+        while nodes.open_count() < protocol::OPEN_MAX - 1 {
+            open_node(&mut nodes, &mut store, ROOT, "f", open::READ).unwrap();
+        }
+        assert!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS).is_ok(), "the table's last slot");
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::TWIN | open::SOCKETS), Err(Status::Busy), "the table full");
+        // SOCKETS is a TWIN's alone: not with a name, not on a plain open.
+        nodes.close(&mut store, sockets);
+        assert_eq!(twin_with(&mut nodes, &mut store, ROOT, open::SOCKETS), Err(Status::BadRequest));
+        assert_eq!(open_node(&mut nodes, &mut store, ROOT, "", open::SOCKETS | open::DIRECTORY | open::READ), Err(Status::BadRequest));
     }
 
     #[test]

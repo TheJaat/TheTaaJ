@@ -1108,10 +1108,13 @@ fn unix_files() -> Result<Arc<taaj::files::Files>, c_int> {
 /// The file service's refusal of a bind or connect as errno: the
 /// channel's permission is EACCES, as Linux's for a directory one may
 /// not write; a name in use EADDRINUSE; a store without socket nodes
-/// EOPNOTSUPP; the service's table of ports full ENOBUFS.
+/// EOPNOTSUPP; the service's table of ports full ENOBUFS, and so its
+/// table of open files, where no channel of this program's own could be
+/// had for the request (Busy, `Files::sock_bind`).
 fn unix_reason(error: taaj::files::FileError) -> c_int {
     use taaj::files::{FileError, Status};
     match error {
+        FileError::Refused(Status::Busy) => ENOBUFS,
         FileError::Refused(Status::ReadOnly) => EACCES,
         FileError::Refused(Status::Exists) => EADDRINUSE,
         FileError::Refused(Status::NotSupported) => EOPNOTSUPP,
@@ -1155,6 +1158,8 @@ const CONNECT_AGAIN_NS: u64 = 2_000_000;
 /// kept and its port let go (nobody can connect to it after). A full
 /// queue: EAGAIN non-blocking, else asked again until there is room or
 /// a handler without SA_RESTART ends the wait (EINTR).
+/// No channel of this program's own for it (the file service's open
+/// files full): EAGAIN, at once.
 ///
 /// # Safety
 /// As `connect`'s.
@@ -1178,6 +1183,10 @@ unsafe fn unix_connect(socket: &mut Socket, address: *const c_void, length: c_ui
                     return Err(EINTR);
                 }
             }
+            // No channel of this program's own for the request (the
+            // service's open files full): EAGAIN, as Linux's connect says
+            // for no room - not asked again every 2 ms.
+            Err(taaj::files::FileError::Refused(taaj::files::Status::Busy)) => return Err(EAGAIN),
             Err(error) => return Err(unix_reason(error)),
         }
     };
